@@ -28,8 +28,10 @@ A session's chat gremlin is owned by a single long-lived task
   project root, env, requested + discovered skills, and caller turn token) and
   sends it onto the handle's bounded(1) `prompt_tx`. Busy sessions reject new
   prompts; this queue is not a correction or execution-input handle.
-- Targeted `chat` uses `input::bind` and the same exact execution inbox and
-  canonical supervisor controller claim as `input`. It cannot bypass a held
+- Targeted `chat` uses `SessionTaskHandle::bind_input` in `../session_task.rs`,
+  which owns session authorization, exact inbox resolution, and session-tracked
+  controller claims. It shares the canonical supervisor claim with global
+  `session_task::bind_global` and session `input`. It cannot bypass a held
   controller claim or fall back to a fresh prompt. Its nonce is an input
   freshness check, not an attachment lease or display capability.
 - `chat_gremlin_task` loops one `PromptMsg` at a time (racing the persistent

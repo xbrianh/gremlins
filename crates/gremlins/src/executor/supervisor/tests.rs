@@ -1,6 +1,5 @@
 //! Tests for the supervisor module.
 
-mod input_wiring;
 mod paused_chat;
 mod resume_context;
 mod resume_dispatch;

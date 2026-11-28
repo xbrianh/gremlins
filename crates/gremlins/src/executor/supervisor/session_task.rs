@@ -16,7 +16,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+
+use serde_json::Value;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -27,9 +29,124 @@ use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::ChatGremlinHandle;
-use super::lifecycle;
-use super::run_registry::RunRegistry;
+use super::run_registry::{ControllerClaim, RunRegistry};
 use super::SessionRegistry;
+use super::{input_rules, lifecycle};
+use crate::clients::execution_input::{ExecutionIdentity, InputSender};
+
+/// Exact input capability whose controller claim can be released by its session.
+pub(crate) struct BoundInput {
+    pub(crate) sender: InputSender,
+    pub(crate) identity: ExecutionIdentity,
+    claim: Arc<InputClaim>,
+}
+
+struct InputClaim {
+    claim: Mutex<Option<ControllerClaim>>,
+    closed: watch::Sender<bool>,
+}
+
+impl InputClaim {
+    fn release(&self) {
+        self.claim.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.closed.send_replace(true);
+    }
+}
+
+impl BoundInput {
+    /// Serialize submission with session release: a retired capability cannot send.
+    pub(crate) fn enqueue(
+        &self,
+        send: impl FnOnce(&InputSender) -> Result<crate::clients::execution_input::Receipt, String>,
+    ) -> Result<crate::clients::execution_input::Receipt, String> {
+        let claim = self.claim.claim.lock().unwrap_or_else(|e| e.into_inner());
+        if claim.is_none() {
+            return Err("input binding is closed".into());
+        }
+        send(&self.sender)
+    }
+
+    pub(crate) fn release_claim(&self) {
+        self.claim.release();
+    }
+
+    /// Completes when ownership is released, including session closure.
+    pub(crate) async fn closed(&self) {
+        let mut closed = self.claim.closed.subscribe();
+        let _ = closed.wait_for(|closed| *closed).await;
+    }
+}
+
+/// Resolve global input without granting authority over session chat runs.
+pub(super) async fn bind_global(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+) -> Result<BoundInput, Value> {
+    resolve_input(request, registry, None).await
+}
+
+async fn resolve_input(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    chat_ids: Option<&HashSet<String>>,
+) -> Result<BoundInput, Value> {
+    let error = |message: &str| input_rules::error(request, message);
+    let descriptor = input_rules::descriptor(request).map_err(|message| error(&message))?;
+    let (interactive, store, _) = registry
+        .get_run_interactive(descriptor.run_id)
+        .await
+        .ok_or_else(|| error("run is not live"))?;
+    if store.read_str("kind") == "chat"
+        && !chat_ids.is_some_and(|ids| ids.contains(descriptor.run_id))
+    {
+        let message = if request.get("op").and_then(Value::as_str) == Some("chat") {
+            format!("target {}: not owned by this session", descriptor.run_id)
+        } else {
+            "chat input requires its owning session".into()
+        };
+        return Err(error(&message));
+    }
+    let (identity, sender) = interactive
+        .resolve_input(descriptor.run_id, descriptor.stage_run_id, descriptor.stage)
+        .ok_or_else(|| {
+            let target = interactive.target();
+            let message = if target.stage_run_id() == Some(descriptor.stage_run_id)
+                && !target.end_signal().is_ended()
+            {
+                if target.accepts_commands() {
+                    "execution input is unavailable: input registration is not ready (execution may be preparing)"
+                } else {
+                    "execution input is unavailable: execution/backend does not support input"
+                }
+            } else {
+                "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"
+            };
+            error(message)
+        })?;
+    if descriptor
+        .nonce
+        .is_some_and(|nonce| sender.nonce() != Some(nonce))
+    {
+        return Err(error("execution has been replaced; target is stale"));
+    }
+    let claim = registry
+        .claim_controller(&identity.run_id, &identity.stage_run_id)
+        .map_err(error)?;
+    // Best-effort pre-check only; revocation can still race the subsequent send,
+    // whose rejection remains authoritative.
+    if sender.is_closed() {
+        return Err(error("execution input is revoked"));
+    }
+    let (closed, _) = watch::channel(false);
+    Ok(BoundInput {
+        sender,
+        identity,
+        claim: Arc::new(InputClaim {
+            claim: Mutex::new(Some(claim)),
+            closed,
+        }),
+    })
+}
 
 // ---------------------------------------------------------------------------
 // SessionState
@@ -65,6 +182,7 @@ pub(crate) struct SessionState {
     pub closed: bool,
     /// Set when teardown has begun. Makes teardown idempotent.
     pub torn_down: bool,
+    input_claims: Vec<Weak<InputClaim>>,
     retirement_done: Option<watch::Receiver<bool>>,
     /// Skill names the operator explicitly requested on the last turn.
     pub operator_skills: Vec<String>,
@@ -92,11 +210,22 @@ impl SessionState {
             aux_sockets: Vec::new(),
             closed: false,
             torn_down: false,
+            input_claims: Vec::new(),
             retirement_done: None,
             operator_skills: Vec::new(),
             model_loaded_skills: Vec::new(),
             chat_handle: None,
             state_root: PathBuf::new(),
+        }
+    }
+
+    fn release_input_claims(&mut self) {
+        for claim in self
+            .input_claims
+            .drain(..)
+            .filter_map(|claim| claim.upgrade())
+        {
+            claim.release();
         }
     }
 
@@ -130,6 +259,7 @@ impl SessionState {
         }
         self.torn_down = true;
         self.closed = true;
+        self.release_input_claims();
 
         let retirement = self.take_chat_retirement();
         let aux_sockets = std::mem::take(&mut self.aux_sockets);
@@ -191,6 +321,12 @@ impl SessionState {
         } else {
             Some(model)
         }
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.release_input_claims();
     }
 }
 
@@ -308,6 +444,10 @@ pub(crate) enum SessionTaskMsg {
     /// event loop knows the operator hit double-Esc (hard).
     SetTurnHard {
         respond: oneshot::Sender<()>,
+    },
+    BindInput {
+        request: Value,
+        respond: oneshot::Sender<Result<BoundInput, Value>>,
     },
     IsClosed {
         respond: oneshot::Sender<bool>,
@@ -549,6 +689,18 @@ impl SessionTaskHandle {
             return;
         }
         let _ = rx.await;
+    }
+
+    pub(crate) async fn bind_input(&self, request: &Value) -> Result<BoundInput, Value> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::BindInput {
+                request: request.clone(),
+                respond,
+            })
+            .map_err(|_| input_rules::error(request, "session is closed"))?;
+        rx.await
+            .unwrap_or_else(|_| Err(input_rules::error(request, "session is closed")))
     }
 
     /// `true` when the session is gone or has been marked closed.
@@ -952,6 +1104,19 @@ async fn run_session_task(
                 let _ = respond.send(());
             }
 
+            SessionTaskMsg::BindInput { request, respond } => {
+                let result = if state.closed || state.torn_down {
+                    Err(input_rules::error(&request, "session is closed"))
+                } else {
+                    resolve_input(&request, &registry, Some(&state.chat_ids)).await
+                };
+                if let Ok(bound) = &result {
+                    state.input_claims.retain(|claim| claim.strong_count() != 0);
+                    state.input_claims.push(Arc::downgrade(&bound.claim));
+                }
+                let _ = respond.send(result);
+            }
+
             SessionTaskMsg::IsClosed { respond } => {
                 let _ = respond.send(state.closed);
             }
@@ -962,6 +1127,7 @@ async fn run_session_task(
 
             SessionTaskMsg::MarkClosed { respond } => {
                 state.closed = true;
+                state.release_input_claims();
                 if let Some(cur) = &state.current_turn {
                     cur.cancel.cancel();
                 }
@@ -1091,6 +1257,7 @@ async fn run_session_task(
 
             SessionTaskMsg::PushAuxSocket { task, respond } => {
                 if !state.closed {
+                    state.aux_sockets.retain(|task| !task.is_finished());
                     state.aux_sockets.push(task);
                 } else {
                     task.abort();

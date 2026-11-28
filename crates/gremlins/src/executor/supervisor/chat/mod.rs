@@ -32,7 +32,6 @@ use std::sync::{Arc, OnceLock};
 use serde_json::{Map, Value};
 
 use crate::clients::client::{Client as ModelClient, ModelURI};
-use crate::clients::execution_input::Delivery;
 use crate::config;
 use crate::definition::ChatDefinition;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
@@ -98,7 +97,7 @@ pub(crate) async fn handle_chat(
 
     if let Err(message) = input_rules::chat_preflight(request) {
         let _ = writer
-            .write_json_line(&input_rules::enqueue_error(request, &message))
+            .write_json_line(&input_rules::error(request, &message))
             .await;
         return;
     }
@@ -154,19 +153,7 @@ pub(crate) async fn handle_chat(
     // through the exact execution's input inbox — never through the
     // session's persistent chat-gremlin task queue.
     if request.get("target").is_some() {
-        let output = writer.clone();
-        let closed = writer.clone();
-        targeted_chat_io(
-            request,
-            registry,
-            session_task,
-            move |frame| {
-                let output = output.clone();
-                async move { output.write_json_line(&frame).await }
-            },
-            async move { closed.closed().await },
-        )
-        .await;
+        super::input::handle_correction(request, session_task, writer).await;
         return;
     }
 
@@ -299,69 +286,6 @@ pub(crate) async fn handle_chat(
     // caller's token; an execution identity exists only when its stage starts.
     let ack = serde_json::json!({"chat_run_id": handle.id, "enqueued": true, "turn": turn, "req_id": request.get("req_id")});
     let _ = writer.write_json_line(&ok_response(ack)).await;
-}
-
-pub(super) async fn targeted_chat_io<W, F, C>(
-    request: &Value,
-    registry: &Arc<RunRegistry>,
-    session_task: &SessionTaskHandle,
-    write: W,
-    closed: C,
-) where
-    W: Fn(Value) -> F + Send + 'static,
-    F: std::future::Future<Output = Result<(), String>> + Send,
-    C: std::future::Future<Output = ()> + Send + 'static,
-{
-    let bound = match super::input_state::bind(request, registry, Some(session_task)).await {
-        Ok(bound) => bound,
-        Err(frame) => {
-            let _ = write(frame).await;
-            return;
-        }
-    };
-    let identity = bound.identity.clone();
-    let enqueue = super::input_flow::enqueue_and_release(bound, |bound| {
-        bound.sender.try_send(
-            request
-                .get("req_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            request
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-        )
-    });
-    let receipt = match enqueue {
-        Ok(receipt) => receipt,
-        Err(error) => {
-            let _ = write(input_rules::enqueue_error(request, &error.to_string())).await;
-            return;
-        }
-    };
-    if write(input_rules::chat_queued(request, &identity))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    // Retain only wire correlation fields, not correction text or context.
-    let delivered = input_rules::chat_settled(request, &identity, Delivery::Delivered);
-    let dropped = input_rules::chat_settled(request, &identity, Delivery::NotDelivered);
-    tokio::spawn(async move {
-        let delivery = tokio::select! {
-            _ = closed => return,
-            result = receipt => result.unwrap_or(Delivery::NotDelivered),
-        };
-        let frame = if delivery == Delivery::Delivered {
-            delivered
-        } else {
-            dropped
-        };
-        let _ = write(frame).await;
-    });
 }
 
 /// Resolve the session's chat gremlin handle — reuse, resume, or fresh.

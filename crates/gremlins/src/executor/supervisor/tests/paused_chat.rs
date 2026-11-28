@@ -9,10 +9,11 @@ use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::time::timeout;
 
-use super::{create_session, read_until_type, spawn_test_actor};
+use super::{create_session, spawn_test_actor};
+use crate::clients::execution_input::{Delivery, InputControl};
 use crate::executor::socket::{read_json_line, write_json_line};
+use crate::executor::supervisor::handle_session_main;
 use crate::executor::supervisor::test_provider::pending_request;
-use crate::executor::supervisor::{handle_session_main, input};
 use crate::test_support::Sandbox;
 
 const FIRST: &str = "Review my first draft.";
@@ -123,46 +124,19 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
     let current = session.get_current_turn().await.expect("active turn");
     let execution = current.stage_run_id.expect("exact execution identity");
     let target = json!({"id": id, "stage_run_id": execution});
-    let (control, server) = UnixStream::pair().unwrap();
-    let input_registry = registry.clone();
-    let input_session = session.clone();
-    let input_server = tokio::spawn(async move {
-        let (read, write) = server.into_split();
-        let mut reader = BufReader::new(read);
-        let request = read_json_line(&mut reader).await.unwrap().unwrap();
-        input::handle_input(
-            &request,
-            &input_registry,
-            Some(&input_session),
-            reader,
-            &SharedWriter::new(write),
-        )
-        .await;
-    });
-    let (read, mut control_write) = control.into_split();
-    let mut control = BufReader::new(read);
-    write_json_line(
-        &mut control_write,
-        &json!({"op": "input", "target": target, "req_id": "bind"}),
-    )
-    .await
-    .unwrap();
-    let bound = read_until_type(&mut control, "input_bound").await;
-    assert_eq!(bound["id"], id);
-    assert_eq!(bound["stage_run_id"], execution);
-    write_json_line(
-        &mut control_write,
-        &json!({"cmd": "pause", "req_id": "pause"}),
-    )
-    .await
-    .unwrap();
+    let bound = session
+        .bind_input(&json!({"op": "input", "target": target, "req_id": "bind"}))
+        .await
+        .unwrap();
+    assert_eq!(bound.identity.run_id, id);
+    assert_eq!(bound.identity.stage_run_id, execution);
+    let pause = bound
+        .sender
+        .try_control("pause".into(), InputControl::Pause)
+        .unwrap();
     assert_eq!(
-        read_until_type(&mut control, "queued").await["req_id"],
-        "pause"
-    );
-    assert_eq!(
-        read_until_type(&mut control, "delivered").await["req_id"],
-        "pause"
+        timeout(WAIT, pause).await.unwrap().unwrap(),
+        Delivery::Delivered
     );
 
     if lose_chat_writer {
@@ -181,10 +155,8 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
         let _guard = BusSubGuard::new(sub);
         session.cancel_turn(Some(id)).await.expect("active turn");
         expect_cancellation(&mut events, id, "interrupted").await;
-        read_until_type(&mut control, "ended").await;
-        drop(control_write);
-        drop(control);
-        timeout(WAIT, input_server).await.unwrap().unwrap();
+        timeout(WAIT, bound.sender.closed()).await.unwrap();
+        drop(bound);
         drop(write);
         timeout(WAIT, chat_server).await.unwrap().unwrap();
         return;
@@ -201,7 +173,7 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
     )
     .await
     .unwrap();
-    // Keep the paused controller connected; cancellation must wake the runner.
+    // Keep the paused controller bound; cancellation must wake the runner.
     let reason = if mode == "hard" {
         "cancelled"
     } else {
@@ -211,7 +183,7 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
     expect_cancellation(&mut events, id, reason).await;
     expect_quiet(&mut chat).await;
     // Input revocation is separate from the classified bus outcome.
-    read_until_type(&mut control, "ended").await;
+    timeout(WAIT, bound.sender.closed()).await.unwrap();
     while let Ok(event) = events.try_recv() {
         assert!(
             !matches!(event.kind(), EventKind::PromptRequest { .. }),
@@ -225,9 +197,7 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
             .expect("permanent stop must exit the chat task");
         assert!(handle.is_finished());
     }
-    drop(control_write);
-    drop(control);
-    timeout(WAIT, input_server).await.unwrap().unwrap();
+    drop(bound);
 
     let _held_followup = if mode == "permanent" {
         None
@@ -240,11 +210,14 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
         let restarted = session.get_current_turn().await.expect("restarted turn");
         assert_ne!(restarted.stage_run_id.as_deref(), Some(execution.as_str()));
         let stale = json!({"op": "input", "target": target, "req_id": "stale"});
-        let error = match input::bind(&stale, &registry, Some(&session)).await {
+        let error = match session.bind_input(&stale).await {
             Ok(_) => panic!("old execution accepted input after restart"),
             Err(error) => error,
         };
-        assert!(error.contains("stale"), "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains("stale"),
+            "{error}"
+        );
         expect_quiet(&mut chat).await;
         let messages = request["messages"].to_string();
         assert!(messages.contains(FOLLOWUP), "{messages}");
@@ -261,10 +234,11 @@ async fn cancel_paused_chat(mode: &str, lose_chat_writer: bool) {
 async fn review_input_disconnect_keeps_real_agent_paused_until_cancelled() {
     use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
     use crate::clients::error::ClientError;
-    use crate::clients::execution_input::{ExecutionIdentity, InputRegistry};
-    use crate::executor::supervisor::{handle_connection, CancelToken};
+    use crate::clients::execution_input::{
+        Delivery, ExecutionIdentity, InputControl, InputRegistry,
+    };
+    use crate::executor::supervisor::CancelToken;
     use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as Event};
-    use tokio::io::AsyncWriteExt;
 
     let dir = tempfile::tempdir().unwrap();
     let id = "paused-review-wire";
@@ -295,36 +269,16 @@ async fn review_input_disconnect_keeps_real_agent_paused_until_cancelled() {
     let mut execution = gremlin.next_interactive_session();
     execution.bind_input(&inputs, identity.clone(), true, Some(&cancel));
 
-    // Only exact input: no watch, bus-derived selector, or session ownership.
-    let (mut control, server) = UnixStream::pair().unwrap();
-    let input_server = tokio::spawn(handle_connection(
-        server,
-        registry.clone(),
-        Default::default(),
-    ));
-    write_json_line(
-        &mut control,
-        &json!({"op": "input", "id": id, "stage": "review",
-            "stage_run_id": identity.stage_run_id, "req_id": "bind"}),
-    )
-    .await
-    .unwrap();
-    let (control_read, mut control_write) = control.into_split();
-    let mut control = BufReader::new(control_read);
-    let bound = read_until_type(&mut control, "input_bound").await;
-    assert_eq!(bound["id"], id);
-    assert_eq!(bound["stage"], "review");
-    assert_eq!(bound["stage_run_id"], identity.stage_run_id);
-    write_json_line(
-        &mut control_write,
-        &json!({"cmd": "pause", "req_id": "pause"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        read_until_type(&mut control, "queued").await["req_id"],
-        "pause"
-    );
+    let (_, session) = super::create_session(&registry).await;
+    let bound = session
+        .bind_input(&json!({"op": "input", "id": id, "stage": "review",
+            "stage_run_id": identity.stage_run_id, "req_id": "bind"}))
+        .await
+        .unwrap();
+    let pause = bound
+        .sender
+        .try_control("pause".into(), InputControl::Pause)
+        .unwrap();
 
     let model = MockCompletionModel::from_stream_turns([
         vec![
@@ -352,16 +306,15 @@ async fn review_input_disconnect_keeps_real_agent_paused_until_cancelled() {
     ));
     // Only the real agent's inbox boundary can apply this pause and settle it.
     assert_eq!(
-        read_until_type(&mut control, "delivered").await["req_id"],
-        "pause"
+        timeout(WAIT, pause).await.unwrap().unwrap(),
+        Delivery::Delivered
     );
     assert!(model.requests().is_empty());
     assert!(!dir.path().join("review-progress.txt").exists());
 
-    control_write.shutdown().await.unwrap();
-    timeout(WAIT, input_server).await.unwrap().unwrap();
-    drop(control);
-    // A ready model would write and finish if EOF synthesized resume. A live
+    bound.release_claim();
+    drop(bound);
+    // A ready model would write and finish if claim release synthesized resume. A live
     // inbox plus no requests rules out termination masquerading as a pause.
     assert!(handle.input_sender(&identity).is_some());
     assert!(timeout(Duration::from_millis(100), &mut agent)
@@ -383,6 +336,7 @@ async fn review_input_disconnect_keeps_real_agent_paused_until_cancelled() {
     assert!(!dir.path().join("review-progress.txt").exists());
     assert!(handle.input_sender(&identity).is_none());
     registry.stop_run(id).await.unwrap();
+    super::teardown_session(&session).await;
 }
 
 #[tokio::test]

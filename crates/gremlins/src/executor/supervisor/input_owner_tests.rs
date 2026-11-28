@@ -1,0 +1,301 @@
+use super::*;
+use crate::clients::{
+    client::ModelURI,
+    execution_input::{
+        ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
+    },
+};
+use crate::executor::supervisor::{chat, session_task::spawn_session_task, CancelToken};
+use serde_json::json;
+
+struct Fixture {
+    registry: Arc<RunRegistry>,
+    inputs: InputRegistry,
+    _gremlin: crate::executor::gremlin::Gremlin,
+    _dir: tempfile::TempDir,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let gremlin = chat::create_chat_gremlin(
+            "owner",
+            &ModelURI::parse("cmd/echo").unwrap(),
+            "helpful",
+            dir.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        gremlin
+            .state
+            .patch(&[], json!({"kind":"pipeline"}).as_object().unwrap());
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let gremlin = registry
+            .register_chat_gremlin("owner".into(), gremlin, CancelToken::new())
+            .await;
+        let inputs = InputRegistry::default();
+        registry
+            .get_run_interactive("owner")
+            .await
+            .unwrap()
+            .0
+            .set_input_registry(inputs.clone());
+        Self {
+            registry,
+            inputs,
+            _gremlin: gremlin,
+            _dir: dir,
+        }
+    }
+    fn inbox(&self) -> (InputReceiver, Arc<InputRevoker>) {
+        self.inputs.register_with_nonce(
+            ExecutionIdentity {
+                run_id: "owner".into(),
+                stage_name: "build".into(),
+                stage_run_id: "execution".into(),
+            },
+            Some(7),
+            |_| {},
+        )
+    }
+    fn request(&self) -> Value {
+        json!({"op":"input", "id":"owner", "stage":"build", "stage_run_id":"execution", "req_id":"bind"})
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ack_failure_and_timeout_release_without_dispatch() {
+    for timeout in [false, true] {
+        let fixture = Fixture::new().await;
+        let (mut inbox, _revoker) = fixture.inbox();
+        let request = fixture.request();
+        let bound = bind_global(&request, &fixture.registry).await.unwrap();
+        let reader = BufReader::new(&b"{\"cmd\":\"bail\",\"req_id\":\"buffered\"}\n"[..]);
+        let serving = serve_bound_io(&request, &bound, reader, move |_| async move {
+            if timeout {
+                std::future::pending::<()>().await;
+            }
+            Err("ack failed".into())
+        });
+        tokio::pin!(serving);
+        tokio::select! {
+            _ = &mut serving => {},
+            _ = async {
+                tokio::task::yield_now().await;
+                tokio::time::advance(WRITE_TIMEOUT).await;
+            }, if timeout => { serving.await; }
+        }
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let _claim = fixture
+            .registry
+            .claim_controller("owner", "execution")
+            .unwrap();
+    }
+
+    let fixture = Fixture::new().await;
+    let (mut inbox, _revoker) = fixture.inbox();
+    let session = spawn_session_task(
+        fixture._dir.path().to_path_buf(),
+        "sess-owner".into(),
+        fixture.registry.clone(),
+        None,
+    );
+    let request = fixture.request();
+    let bound = session.bind_input(&request).await.unwrap();
+    let reader = BufReader::new(&b"{\"cmd\":\"bail\",\"req_id\":\"buffered\"}\n"[..]);
+    let (started, mut ack_started) = mpsc::unbounded_channel();
+    let serving = serve_bound_io(&request, &bound, reader, move |_| {
+        let started = started.clone();
+        async move {
+            started.send(()).unwrap();
+            std::future::pending::<Result<(), String>>().await
+        }
+    });
+    tokio::pin!(serving);
+    tokio::select! {
+        _ = ack_started.recv() => {}
+        _ = &mut serving => panic!("ACK writer must remain pending"),
+    }
+    session.mark_closed().await;
+    let _claim = fixture
+        .registry
+        .claim_controller("owner", "execution")
+        .unwrap();
+    serving.await;
+    assert!(matches!(
+        inbox.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+struct RaceReader {
+    command: Option<&'static [u8]>,
+    settle: Option<Box<dyn FnOnce() + Send>>,
+}
+impl tokio::io::AsyncRead for RaceReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(command) = self.command.take() {
+            buf.put_slice(command);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if let Some(settle) = self.settle.take() {
+            settle();
+        }
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn revoke_preserves_original_delivered_before_ended() {
+    let fixture = Fixture::new().await;
+    let (mut inbox, _revoker) = fixture.inbox();
+    let (close, closed) = tokio::sync::oneshot::channel();
+    let (selected, selection) = tokio::sync::oneshot::channel();
+    let request = fixture.request();
+    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let reader = RaceReader {
+        command: Some(b"{\"cmd\":\"message\",\"text\":\"fix\",\"req_id\":\"race\"}\n"),
+        settle: Some(Box::new(move || {
+            let InputCommand::Correction(correction) = inbox.try_recv().unwrap() else {
+                panic!("expected correction")
+            };
+            close.send(()).unwrap();
+            tokio::spawn(async move {
+                // Closure has been selected with the original receipt still pending.
+                selection.await.unwrap();
+                assert!(correction.incorporate(|_, _| {}));
+                drop(inbox);
+            });
+        })),
+    };
+    let (output, mut frames) = mpsc::unbounded_channel();
+    serve_pending_io(
+        Some(&bound),
+        Some(BufReader::new(reader)),
+        None,
+        async move {
+            closed.await.unwrap();
+            selected.send(()).unwrap();
+        },
+        move |frame| {
+            let output = output.clone();
+            async move { output.send(frame).map_err(|e| e.to_string()) }
+        },
+    )
+    .await;
+    let mut kinds = Vec::new();
+    while let Some(frame) = frames.recv().await {
+        let kind = frame["type"].as_str().unwrap();
+        if matches!(kind, "delivered" | "ended") {
+            kinds.push(kind.to_owned());
+        }
+    }
+    assert_eq!(kinds, ["delivered", "ended"]);
+}
+
+#[tokio::test]
+async fn correction_releases_before_shared_settlement() {
+    let fixture = Fixture::new().await;
+    let (_inbox, _revoker) = fixture.inbox();
+    let request = fixture.request();
+    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let mut request = request;
+    request["text"] = json!("fix");
+    let mut receipt = correction(&request, &bound).unwrap();
+    assert!(matches!(
+        receipt.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let _claim = fixture
+        .registry
+        .claim_controller("owner", "execution")
+        .unwrap();
+}
+
+// The capability, not the select-loop's prior closure poll, owns authorization.
+#[tokio::test]
+async fn released_binding_rejects_dispatch() {
+    let fixture = Fixture::new().await;
+    let (mut inbox, _revoker) = fixture.inbox();
+    let bound = bind_global(&fixture.request(), &fixture.registry)
+        .await
+        .unwrap();
+    bound.release_claim();
+    let _claim = fixture
+        .registry
+        .claim_controller("owner", "execution")
+        .unwrap();
+    assert!(bound
+        .enqueue(|sender| command(Command::Bail { req_id: "late" }, sender))
+        .is_err());
+    assert!(matches!(
+        inbox.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn connected_one_shot_waits_for_slow_final_write() {
+    let (settle, receipt) = tokio::sync::oneshot::channel();
+    settle.send(Delivery::Delivered).unwrap();
+    let (output, mut frames) = mpsc::unbounded_channel();
+    serve_pending_io::<BufReader<tokio::io::Empty>, _, _>(
+        None,
+        None,
+        Some((json!({"req_id":"slow"}), Ok(receipt))),
+        std::future::pending(),
+        move |frame| {
+            let output = output.clone();
+            async move {
+                if frame["type"] == "delivered" {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                output.send(frame).map_err(|error| error.to_string())
+            }
+        },
+    )
+    .await;
+    assert_eq!(frames.recv().await.unwrap()["type"], "queued");
+    assert_eq!(frames.recv().await.unwrap()["type"], "delivered");
+}
+
+#[tokio::test]
+async fn failed_enqueue_releases_without_queued() {
+    let fixture = Fixture::new().await;
+    let (_inbox, _revoker) = fixture.inbox();
+    let request = fixture.request();
+    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let mut held = Vec::new();
+    while let Ok(receipt) = bound.sender.try_send("fill".into(), "fill".into()) {
+        held.push(receipt);
+    }
+    let mut request = request;
+    request["text"] = json!("fix");
+    let result = correction(&request, &bound);
+    assert!(result.is_err());
+    let _claim = fixture
+        .registry
+        .claim_controller("owner", "execution")
+        .unwrap();
+    let (output, mut frames) = mpsc::unbounded_channel();
+    serve_pending_io::<BufReader<tokio::io::Empty>, _, _>(
+        None,
+        None,
+        Some((request, result)),
+        std::future::pending(),
+        move |frame| {
+            let output = output.clone();
+            async move { output.send(frame).map_err(|e| e.to_string()) }
+        },
+    )
+    .await;
+    assert_eq!(frames.recv().await.unwrap()["type"], "error");
+    assert!(frames.recv().await.is_none());
+}

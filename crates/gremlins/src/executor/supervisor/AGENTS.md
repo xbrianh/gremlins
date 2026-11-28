@@ -22,9 +22,9 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
 | `log_handler.rs` | Streaming log handler (`handle_log`) and `LogSource` enum. |
 | `attachment.rs` | Passive `handle_watch`: filtered run/stage/invocation bus display, lifecycle, and replay. No control ownership or pause-on-entry. |
-| `input.rs` | Exact execution input: resolve a live inbox, acquire a supervisor controller claim, and deliver commands/receipts independently of display. |
+| `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
-| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
+| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
 | `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
@@ -152,10 +152,11 @@ without creating a run. Closed/torn-down sessions reject replacement.
 - **Display is not input authority.** Bus display/lifecycle frames carry identity
   and descriptive `stage_type`, never a writable capability. Agent type does not
   guarantee backend input support or continued liveness.
-- **Control is exclusive per exact execution.** `input::bind` resolves the live
-  inbox and claims canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
+- **Control is exclusive per exact execution.** `session_task::bind_global` and
+  `SessionTaskHandle::bind_input` resolve the live inbox and claim canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
   global/session input and targeted chat receive `controller_busy`. The claim's
-  drop only releases ownership: disconnect never sends resume or other controls.
+  release/drop only releases ownership; session closure also releases its claims.
+  Disconnect never sends resume or other controls.
 - **Input commands are explicit.** A bound connection accepts only `message`,
   `pause`, `step`, `resume`, and `bail`; it cannot retarget a successor execution.
   Chat input requires the trusted owning session, not a request-supplied session id.
@@ -171,6 +172,6 @@ without creating a run. Closed/torn-down sessions reject replacement.
 | Change the event bus | `gremlins_magic_bus::concrete` (`init_bus`, `subscribe_run`, `emit_event`) |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
 | Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |
-| Understand passive watch / exact input | `attachment.rs::handle_watch`, `input.rs::bind` / `handle_input`, `run_registry.rs::ControllerClaim` |
+| Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input`, `run_registry.rs::ControllerClaim` |
 | Read gremlin state for a query | `state_view.rs::state_view_for_id` |
 | Change socket/lock protocol | `supervisor` delegates to `crate::executor::socket` |

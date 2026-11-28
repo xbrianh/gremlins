@@ -1,41 +1,10 @@
-//! Pure exact-input validation, binding decisions, and receipt bookkeeping.
+//! Pure exact-input validation and receipt bookkeeping.
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
 use super::input_wire::{self, Command, Descriptor};
 use crate::clients::execution_input::{Delivery, ExecutionIdentity};
-
-#[derive(Debug, Clone)]
-pub(super) struct OwnerSnapshot {
-    pub(super) closed: bool,
-    pub(super) chat_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct Snapshot {
-    pub(super) live: bool,
-    pub(super) kind: String,
-    pub(super) owner: Option<OwnerSnapshot>,
-    pub(super) resolved: Option<(ExecutionIdentity, Option<u64>)>,
-    pub(super) target_stage_run_id: Option<String>,
-    pub(super) target_ended: bool,
-    pub(super) target_accepts_commands: bool,
-    pub(super) sender_closed: bool,
-    pub(super) claim_free: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Effect {
-    Bind(ExecutionIdentity),
-    Reject,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Decision {
-    pub(super) frame: Value,
-    pub(super) effect: Effect,
-}
 
 fn is_chat(request: &Value) -> bool {
     request.get("op").and_then(Value::as_str) == Some("chat")
@@ -114,41 +83,10 @@ pub(super) fn error(request: &Value, message: &str) -> Value {
     frame
 }
 
-pub(super) fn enqueue_error(request: &Value, message: &str) -> Value {
-    error(request, message)
-}
-
 pub(super) fn input_bound(identity: &ExecutionIdentity, request: &Value) -> Value {
     json!({"type":"input_bound", "id":identity.run_id,
         "stage":identity.stage_name, "stage_run_id":identity.stage_run_id,
         "req_id":request.get("req_id")})
-}
-
-/// Requires a targeted chat request accepted by `descriptor` and the binding rules.
-pub(super) fn chat_queued(request: &Value, identity: &ExecutionIdentity) -> Value {
-    super::ok_response(json!({"id":identity.run_id, "status":"queued",
-        "nonce":request["target"]["nonce"],
-        "stage_run_id":request["target"]["stage_run_id"],
-        "req_id":request.get("req_id").and_then(Value::as_str)}))
-}
-
-/// Requires the same validated targeted request used for `chat_queued`.
-pub(super) fn chat_settled(
-    request: &Value,
-    identity: &ExecutionIdentity,
-    delivery: Delivery,
-) -> Value {
-    let mut frame = json!({"id":identity.run_id,
-        "stage_run_id":request["target"]["stage_run_id"],
-        "req_id":request.get("req_id").and_then(Value::as_str)});
-    if delivery == Delivery::Delivered {
-        frame["type"] = json!("delivered");
-        frame["nonce"] = request["target"]["nonce"].clone();
-    } else {
-        frame["type"] = json!("correction_dropped");
-        frame["reason"] = json!("agent exited before incorporation");
-    }
-    frame
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -176,89 +114,10 @@ pub(super) fn command_action<'a>(
     }
 }
 
-fn reject(request: &Value, message: &str) -> Decision {
-    Decision {
-        frame: error(request, message),
-        effect: Effect::Reject,
-    }
-}
-
 pub(super) fn validate_wire(request: &Value) -> Result<(), Value> {
     input_wire::required(request, "req_id")
         .map(|_| ())
         .map_err(|message| bound_error(request, &message))
-}
-
-#[cfg(test)]
-fn bind_wire(request: &Value, snapshot: &Snapshot) -> Decision {
-    if let Err(frame) = validate_wire(request) {
-        return Decision {
-            frame,
-            effect: Effect::Reject,
-        };
-    }
-    bind(request, snapshot)
-}
-
-#[cfg(test)]
-pub(super) fn bind(request: &Value, snapshot: &Snapshot) -> Decision {
-    let descriptor = match descriptor(request) {
-        Ok(descriptor) => descriptor,
-        Err(message) => return reject(request, &message),
-    };
-    bind_descriptor(request, &descriptor, snapshot)
-}
-
-pub(super) fn bind_descriptor(
-    request: &Value,
-    descriptor: &Descriptor<'_>,
-    snapshot: &Snapshot,
-) -> Decision {
-    if !snapshot.live {
-        return reject(request, "run is not live");
-    }
-    if snapshot.kind == "chat"
-        && !snapshot.owner.as_ref().is_some_and(|owner| {
-            !owner.closed && owner.chat_ids.iter().any(|id| id == descriptor.run_id)
-        })
-    {
-        let message = if is_chat(request) {
-            format!("target {}: not owned by this session", descriptor.run_id)
-        } else {
-            "chat input requires its owning session".into()
-        };
-        return reject(request, &message);
-    }
-    let Some((identity, nonce)) = &snapshot.resolved else {
-        let message = if snapshot.target_stage_run_id.as_deref() == Some(descriptor.stage_run_id)
-            && !snapshot.target_ended
-        {
-            if snapshot.target_accepts_commands {
-                "execution input is unavailable: input registration is not ready (execution may be preparing)"
-            } else {
-                "execution input is unavailable: execution/backend does not support input"
-            }
-        } else {
-            "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"
-        };
-        return reject(request, message);
-    };
-    if descriptor
-        .nonce
-        .is_some_and(|expected| Some(expected) != *nonce)
-    {
-        return reject(request, "execution has been replaced; target is stale");
-    }
-    if !snapshot.claim_free {
-        return reject(request, "controller_busy");
-    }
-    if snapshot.sender_closed {
-        return reject(request, "execution input is revoked");
-    }
-    Decision {
-        frame: input_bound(identity, request),
-        effect: Effect::Bind(identity.clone()),
-    }
 }
 
 #[derive(Debug, Default)]
@@ -322,262 +181,12 @@ impl PendingReceipts {
 mod tests {
     use super::*;
 
-    #[test]
-    fn internal_binding_does_not_require_wire_correlation() {
-        for req_id in [None, Some(Value::Null), Some(json!(42)), Some(json!(" "))] {
-            let mut request = request();
-            request.as_object_mut().unwrap().remove("req_id");
-            if let Some(req_id) = req_id {
-                request["req_id"] = req_id;
-            }
-            assert!(matches!(
-                bind(&request, &snapshot()).effect,
-                Effect::Bind(_)
-            ));
-            let decision = bind_wire(&request, &snapshot());
-            assert_eq!(decision.effect, Effect::Reject);
-            assert_eq!(
-                decision.frame,
-                bound_error(&request, "missing or invalid 'req_id'")
-            );
-        }
-    }
-
-    #[test]
-    fn wire_correlation_validation_precedes_descriptor_validation() {
-        let request = json!({"stage_id":null});
-        assert_eq!(
-            bind_wire(&request, &snapshot()).frame,
-            json!({"type":"error", "req_id":null, "message":"missing or invalid 'req_id'"})
-        );
-        assert_ne!(
-            bind(&request, &snapshot()).frame["message"],
-            "missing or invalid 'req_id'"
-        );
-    }
-
-    #[test]
-    fn ineligible_binding_snapshots_are_rejected() {
-        let mut foreign = snapshot();
-        foreign.kind = "chat".into();
-        let mut stale = snapshot();
-        stale.resolved.as_mut().unwrap().1 = Some(8);
-        let mut missing_id = request();
-        missing_id.as_object_mut().unwrap().remove("req_id");
-        for (request, state) in [
-            (request(), foreign),
-            (request(), stale),
-            (missing_id, snapshot()),
-        ] {
-            let decision = bind_wire(&request, &state);
-            assert_eq!(decision.effect, Effect::Reject);
-        }
-    }
-
     fn request() -> Value {
         json!({"op":"input", "req_id":"r", "id":"run", "stage_run_id":"invocation", "nonce":7})
     }
 
     fn chat(target: Value) -> Value {
         json!({"op":"chat", "text":"fix", "req_id":"r", "target":target})
-    }
-
-    fn snapshot() -> Snapshot {
-        Snapshot {
-            live: true,
-            kind: "agent".into(),
-            owner: None,
-            resolved: Some((
-                ExecutionIdentity {
-                    run_id: "run".into(),
-                    stage_name: "build".into(),
-                    stage_run_id: "invocation".into(),
-                },
-                Some(7),
-            )),
-            target_stage_run_id: Some("invocation".into()),
-            target_ended: false,
-            target_accepts_commands: true,
-            sender_closed: false,
-            claim_free: true,
-        }
-    }
-
-    fn rejection(request: &Value, snapshot: &Snapshot, message: &str) {
-        let decision = bind_wire(request, snapshot);
-        assert_eq!(decision.effect, Effect::Reject);
-        assert_eq!(decision.frame, error(request, message));
-    }
-
-    #[test]
-    fn binding_rejection_table_and_precedence() {
-        let request = request();
-        let mut state = snapshot();
-        rejection(
-            &json!({"stage_id":null}),
-            &state,
-            "missing or invalid 'req_id'",
-        );
-        state.live = false;
-        state.kind = "chat".into();
-        state.resolved = None;
-        state.claim_free = false;
-        state.sender_closed = true;
-        rejection(&request, &state, "run is not live");
-        state.live = true;
-        rejection(&request, &state, "chat input requires its owning session");
-        for owner in [
-            None,
-            Some(OwnerSnapshot {
-                closed: true,
-                chat_ids: vec!["run".into()],
-            }),
-            Some(OwnerSnapshot {
-                closed: false,
-                chat_ids: vec!["other".into()],
-            }),
-        ] {
-            state.owner = owner;
-            rejection(&request, &state, "chat input requires its owning session");
-            rejection(
-                &chat(json!({"id":"run","stage_run_id":"invocation","nonce":7})),
-                &state,
-                "target run: not owned by this session",
-            );
-        }
-        state.owner = Some(OwnerSnapshot {
-            closed: false,
-            chat_ids: vec!["run".into()],
-        });
-        for (target_id, ended, accepts, message) in [
-            (Some("invocation"), false, true, "execution input is unavailable: input registration is not ready (execution may be preparing)"),
-            (Some("invocation"), false, false, "execution input is unavailable: execution/backend does not support input"),
-            (Some("other"), false, true, "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"),
-            (Some("invocation"), true, true, "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"),
-            (None, false, false, "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"),
-        ] {
-            state.target_stage_run_id = target_id.map(str::to_owned);
-            state.target_ended = ended;
-            state.target_accepts_commands = accepts;
-            rejection(&request, &state, message);
-        }
-        state.resolved = snapshot().resolved;
-        for nonce in [None, Some(8)] {
-            state.resolved.as_mut().unwrap().1 = nonce;
-            rejection(
-                &request,
-                &state,
-                "execution has been replaced; target is stale",
-            );
-        }
-        state.resolved = snapshot().resolved;
-        rejection(&request, &state, "controller_busy");
-        state.claim_free = true;
-        rejection(&request, &state, "execution input is revoked");
-        state.sender_closed = false;
-        assert!(matches!(bind(&request, &state).effect, Effect::Bind(_)));
-    }
-
-    #[test]
-    fn required_binding_rejections_are_correlated() {
-        let mut cases = Vec::new();
-        let mut state = snapshot();
-        state.live = false;
-        cases.push((state, "run is not live"));
-        for owner in [
-            None,
-            Some(OwnerSnapshot {
-                closed: true,
-                chat_ids: vec!["run".into()],
-            }),
-            Some(OwnerSnapshot {
-                closed: false,
-                chat_ids: vec!["foreign".into()],
-            }),
-        ] {
-            let mut state = snapshot();
-            state.kind = "chat".into();
-            state.owner = owner;
-            cases.push((state, "chat input requires its owning session"));
-        }
-        for (target_id, accepts, message) in [
-            (Some("invocation"), true, "execution input is unavailable: input registration is not ready (execution may be preparing)"),
-            (Some("invocation"), false, "execution input is unavailable: execution/backend does not support input"),
-            (None, false, "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"),
-        ] {
-            let mut state = snapshot();
-            state.resolved = None;
-            state.target_stage_run_id = target_id.map(str::to_owned);
-            state.target_accepts_commands = accepts;
-            cases.push((state, message));
-        }
-        let mut stale = snapshot();
-        stale.resolved.as_mut().unwrap().1 = Some(8);
-        cases.push((stale, "execution has been replaced; target is stale"));
-        let mut busy = snapshot();
-        busy.claim_free = false;
-        cases.push((busy, "controller_busy"));
-        let mut revoked = snapshot();
-        revoked.sender_closed = true;
-        cases.push((revoked, "execution input is revoked"));
-        let mut cases: Vec<_> = cases
-            .into_iter()
-            .map(|(state, message)| (request(), state, message))
-            .collect();
-        let mut malformed = request();
-        malformed["stage_run_id"] = Value::Null;
-        let mut retired = request();
-        retired["target"] = json!({"execution_id":null});
-        let mut top_level = chat(json!({"id":"run", "nonce":7, "stage_run_id":"invocation"}));
-        top_level["stage_run_id"] = json!("invocation");
-        cases.extend([
-            (malformed, snapshot(), "missing or invalid 'stage_run_id'"),
-            (retired, snapshot(), "target.execution_id is retired; use target.stage_run_id"),
-            (top_level, snapshot(), "top-level stage-run selectors are not supported; use target with id, nonce, and stage_run_id"),
-        ]);
-        assert_eq!(cases.len(), 13);
-        for (index, (mut request, state, message)) in cases.into_iter().enumerate() {
-            let req_id = json!(format!("rejection-{index}"));
-            request["req_id"] = req_id.clone();
-            let decision = bind(&request, &state);
-            assert_eq!(decision.effect, Effect::Reject, "{message}");
-            assert_eq!(decision.frame["type"], "error");
-            assert_eq!(decision.frame["message"], message);
-            assert_eq!(decision.frame["req_id"], req_id);
-        }
-    }
-
-    #[test]
-    fn chat_alias_frames_echo_client_selector_not_canonical_invocation() {
-        let identity = snapshot().resolved.unwrap().0;
-        for req_id in [json!(" r "), Value::Null, json!(42)] {
-            let mut request = chat(json!({"id":"run", "stage_run_id":"build", "nonce":7}));
-            request["req_id"] = req_id.clone();
-            let expected_id = req_id.as_str().map(str::to_owned);
-            assert_eq!(
-                bind(&request, &snapshot()).effect,
-                Effect::Bind(identity.clone())
-            );
-            assert_eq!(
-                input_bound(&identity, &request)["stage_run_id"],
-                "invocation"
-            );
-            assert_eq!(
-                chat_queued(&request, &identity),
-                json!({"type":"ok", "status":"queued",
-                "id":"run", "nonce":7, "stage_run_id":"build", "req_id":expected_id})
-            );
-            assert_eq!(
-                chat_settled(&request, &identity, Delivery::Delivered),
-                json!({"type":"delivered", "id":"run", "nonce":7,
-                    "stage_run_id":"build", "req_id":expected_id})
-            );
-            assert_eq!(
-                chat_settled(&request, &identity, Delivery::NotDelivered),
-                json!({"type":"correction_dropped", "id":"run", "stage_run_id":"build",
-                    "req_id":expected_id, "reason":"agent exited before incorporation"})
-            );
-        }
     }
 
     #[test]
@@ -620,83 +229,6 @@ mod tests {
             CommandAction::Reject(empty.command(&invalid).unwrap_err())
         );
         assert_eq!(pending.len(), 32);
-    }
-
-    #[test]
-    fn bound_commands_cannot_spoof_chat_error_correlation() {
-        let request = json!({"op":"chat", "cmd":"pause"});
-        let mut pending = PendingReceipts::new();
-        assert_eq!(
-            command_action(&request, &pending, 2),
-            CommandAction::Reject(json!({"type":"error", "req_id":null,
-                "message":"missing or invalid 'req_id'"}))
-        );
-        for i in 0..32 {
-            pending.queued(json!(i));
-        }
-        assert_eq!(
-            command_action(&request, &pending, 2),
-            CommandAction::Reject(json!({"type":"error", "req_id":null,
-                "message":"too many pending input receipts"}))
-        );
-        let mut actual_chat = chat(Value::Null);
-        actual_chat.as_object_mut().unwrap().remove("req_id");
-        let decision = bind(&actual_chat, &snapshot());
-        assert_eq!(decision.effect, Effect::Reject);
-        assert_eq!(
-            decision.frame,
-            json!({"type":"error", "message":"target must be an object"})
-        );
-    }
-
-    #[test]
-    fn enqueue_failure_emits_only_error_and_allocates_no_receipt() {
-        let pending = PendingReceipts::new();
-        for request in [
-            json!({"cmd":"message", "req_id":"r", "text":"fix"}),
-            chat(json!({"id":"run", "nonce":7, "stage_run_id":"build"})),
-        ] {
-            assert_eq!(
-                enqueue_error(&request, "execution input inbox is full"),
-                json!({"type":"error", "message":"execution input inbox is full", "req_id":"r"})
-            );
-            assert!(pending.is_empty());
-        }
-        assert_eq!(
-            enqueue_error(&json!({"op":"chat"}), "full"),
-            json!({"type":"error", "message":"full"})
-        );
-        assert_eq!(
-            enqueue_error(&json!({"cmd":"pause"}), "full"),
-            json!({"type":"error", "message":"full", "req_id":null})
-        );
-    }
-
-    #[test]
-    fn successful_routes_use_resolved_identity_and_optional_nonce() {
-        let state = snapshot();
-        let target = json!({"id":"run", "stage_run_id":"build", "nonce":7});
-        for request in [
-            json!({"op":"input", "req_id":"r", "id":"run", "stage_run_id":"build", "nonce":7}),
-            json!({"op":"input", "req_id":"r", "target":target}),
-            chat(target),
-        ] {
-            let decision = bind(&request, &state);
-            assert_eq!(
-                decision.effect,
-                Effect::Bind(state.resolved.as_ref().unwrap().0.clone())
-            );
-            assert_eq!(
-                decision.frame,
-                json!({"type":"input_bound", "req_id":"r", "id":"run",
-                "stage":"build", "stage_run_id":"invocation"})
-            );
-        }
-        let mut request = request();
-        request.as_object_mut().unwrap().remove("nonce");
-        let mut state = snapshot();
-        state.resolved.as_mut().unwrap().1 = None;
-        assert!(matches!(bind(&request, &state).effect, Effect::Bind(_)));
     }
 
     #[test]
@@ -746,20 +278,6 @@ mod tests {
             descriptor(&chat(json!({"id":"bad/id", "nonce":7}))).unwrap_err(),
             "target.stage_run_id is required"
         );
-    }
-
-    #[test]
-    fn retired_chat_errors_match_attachment_frames() {
-        for key in ["stage_id", "execution_id"] {
-            let mut request = chat(json!({}));
-            request["target"][key] = Value::Null;
-            let mut expected = super::super::attachment::retired_target_error(&request).unwrap();
-            expected["req_id"] = request["req_id"].clone();
-            assert_eq!(
-                enqueue_error(&request, &chat_preflight(&request).unwrap_err()),
-                expected
-            );
-        }
     }
 
     #[test]
