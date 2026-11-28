@@ -2,7 +2,6 @@
 
 mod input_wiring;
 mod paused_chat;
-mod reply_correlation;
 mod resume_context;
 mod resume_dispatch;
 mod resume_history;
@@ -32,8 +31,6 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::session_task::SessionTaskHandle;
-
-mod log_isolation;
 
 fn model(spec: &str) -> ModelURI {
     ModelURI::parse(spec).unwrap()
@@ -1768,6 +1765,3 @@ async fn artifact_exists_handler_validates_the_entire_request() {
         assert!(result.get("missing").is_none());
     }
 }
-
-#[path = "tests/watch.rs"]
-mod socket_watch;

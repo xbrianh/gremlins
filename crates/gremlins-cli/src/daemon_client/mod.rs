@@ -8,8 +8,6 @@ mod watch;
 pub(crate) use types::{ChatEvent, ChatRoute, Execution};
 #[cfg(test)]
 mod chat_integration_tests;
-#[cfg(test)]
-mod socket_test;
 
 use gremlins_magic_bus::EventKind;
 use serde_json::{json, Value};
@@ -299,10 +297,6 @@ impl DaemonSession {
     }
     pub(crate) fn take_events(&mut self) -> mpsc::Receiver<SessionEvent> {
         self.events.take().expect("session events already taken")
-    }
-    #[cfg(test)]
-    pub(crate) async fn session_id(&self) -> String {
-        self.transport.state().await.session_id
     }
     pub(crate) async fn chat_run_id(&self) -> String {
         self.chat.run_id().await

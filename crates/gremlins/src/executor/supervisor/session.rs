@@ -332,18 +332,6 @@ pub(crate) async fn handle_session_op(
     }
 }
 
-/// Serve a single auxiliary connection. First request names a streaming op
-/// (`log`/`attach`).
-#[cfg(test)]
-pub(crate) async fn handle_session_aux(
-    read_half: OwnedReadHalf,
-    write_half: tokio::net::unix::OwnedWriteHalf,
-    session_id: String,
-    registry: Arc<RunRegistry>,
-) {
-    handle_session_aux_owned(read_half, write_half, session_id, registry, None).await;
-}
-
 async fn handle_session_aux_owned(
     read_half: OwnedReadHalf,
     write_half: tokio::net::unix::OwnedWriteHalf,
@@ -460,6 +448,18 @@ mod definition_tests {
     use crate::test_support::Sandbox;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn session_id_validation_rejects_invalid_missing_and_mismatched_targets() {
+        for id in ["", "../sess-a", "sess/a", "sess.a", "sess a", "séss-a"] {
+            assert!(validate_session_id(id).is_err(), "{id:?}");
+            assert!(verify_session_id(&json!({"session_id": id}), "sess-a").is_err());
+        }
+        assert!(verify_session_id(&json!({}), "sess-a").is_err());
+        assert!(verify_session_id(&json!({"session_id": "sess-b"}), "sess-a").is_err());
+        assert!(validate_session_id("sess-A_1").is_ok());
+        assert!(verify_session_id(&json!({"session_id": "sess-A_1"}), "sess-A_1").is_ok());
+    }
 
     fn definition(name: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({"default_model": "cmd/true", "stages": [

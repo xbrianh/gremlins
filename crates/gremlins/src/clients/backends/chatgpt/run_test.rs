@@ -1314,7 +1314,7 @@ fn find_files(dir: &Path, name: &str, found: &mut Vec<PathBuf>) {
 
 fn judge_verdict_path(request: &CapturedHttpRequest) -> PathBuf {
     let body = String::from_utf8(request.body.to_vec()).unwrap();
-    let rest = body.split("Your only writable file is `").nth(1).unwrap();
+    let rest = body.split("Write only to `").nth(1).expect("judge prompt must name its verdict file");
     PathBuf::from(rest.split('`').next().unwrap())
 }
 

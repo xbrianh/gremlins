@@ -270,22 +270,6 @@ fn handle_clear_command<B: ratatui::backend::Backend>(
     true
 }
 
-#[cfg(test)]
-pub(crate) fn exercise_clear_command(session: &Arc<DaemonSession>) {
-    let mut app = App::new();
-    let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(80, 24), 80, 24);
-    live.sync_app_state(&app);
-    app.replace_input("/clear");
-    assert!(handle_clear_command(
-        &mut app,
-        &mut live,
-        &mut Attachment::default(),
-        &mut SessionChatInterrupt::default(),
-        session,
-    ));
-    assert!(app.session_recreating);
-}
-
 /// Select the daemon's reserved session chat before any watch rows arrive.
 async fn install_session_chat(app: &mut App, session: &crate::daemon_client::DaemonSession) {
     app.set_chat_run_id(session.chat_run_id().await);

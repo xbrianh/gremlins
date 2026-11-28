@@ -322,22 +322,11 @@ pub(crate) async fn handle_log(
         return;
     };
 
-    if replay
-        && writer
-            .write_json_line(&serde_json::json!({
-                "type": "replay_checkpoint",
-                "id": id,
-                "scope": "log",
-                "offset": offset,
-                "through_sequence": if through_sequence == 0 { None } else { Some(through_sequence) },
-                // Only the serialized writer snapshot establishes coverage.
-                "complete": through_sequence != 0,
-            }))
-            .await
-            .is_err()
-    {
-        unsubscribe(&log_sub);
-        return;
+    if let Some(checkpoint) = log_checkpoint(replay, id, offset, through_sequence) {
+        if writer.write_json_line(&checkpoint).await.is_err() {
+            unsubscribe(&log_sub);
+            return;
+        }
     }
 
     // 4. Drain and follow live events.
@@ -348,6 +337,20 @@ pub(crate) async fn handle_log(
     }
 
     unsubscribe(&log_sub);
+}
+
+// Only the serialized writer snapshot establishes coverage, never the bus head.
+fn log_checkpoint(replay: bool, id: &str, offset: u64, through_sequence: u64) -> Option<Value> {
+    replay.then(|| {
+        serde_json::json!({
+            "type": "replay_checkpoint",
+            "id": id,
+            "scope": "log",
+            "offset": offset,
+            "through_sequence": (through_sequence != 0).then_some(through_sequence),
+            "complete": through_sequence != 0,
+        })
+    })
 }
 
 #[cfg(test)]

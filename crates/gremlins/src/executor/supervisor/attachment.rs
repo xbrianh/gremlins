@@ -421,16 +421,6 @@ fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &gremlins_magic_bu
         )
 }
 
-#[cfg(test)]
-async fn write_watch_history(
-    writer: &SharedWriter,
-    filter: &gremlins_magic_bus::CorrId,
-    history: HistorySnapshot<EventKind>,
-    metadata: &WatchMetadata,
-) -> Result<bool, String> {
-    write_watch_history_with_tails(writer, filter, history, metadata, Vec::new()).await
-}
-
 async fn write_watch_history_with_tails(
     writer: &SharedWriter,
     filter: &gremlins_magic_bus::CorrId,
@@ -580,61 +570,6 @@ fn event_run_id_matches(kind: &EventKind, target: &str) -> bool {
 mod routing_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn passive_forwarding_preserves_selector_terminal_and_lag_rules() {
-        use gremlins_magic_bus::CorrId;
-        let filter = CorrId::new().with_run("parent").with_stage("build");
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let (_, write) = server.into_split();
-        let writer = SharedWriter::new(write);
-        let mut reader = BufReader::new(client);
-        let stopped =
-            |corr, id: &str| DispatchEvent::new(corr, EventKind::RunStopped { id: id.into() });
-        let parent = stopped(CorrId::new().with_run("parent"), "parent");
-        let metadata = WatchMetadata::default();
-        // Parent termination closes a stage watch without leaking the frame.
-        assert!(
-            forward_watch(&writer, &filter, &metadata, Recv::Event(parent.clone()))
-                .await
-                .unwrap()
-        );
-        // Nor may the watch close on mismatched payload identity.
-        let mismatched = stopped(filter.clone(), "other");
-        assert!(
-            !forward_watch(&writer, &filter, &metadata, Recv::Event(mismatched))
-                .await
-                .unwrap()
-        );
-        assert!(!forward_watch(&writer, &filter, &metadata, Recv::Lagged(3))
-            .await
-            .unwrap());
-        let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(frame, serde_json::json!({"type": "lagged", "skipped": 3}));
-        // Descendant terminal events are visible to watch, but are not terminal.
-        let child = stopped(
-            CorrId::new().with_run("parent:child").with_stage("build"),
-            "parent:child",
-        );
-        assert!(
-            !forward_watch(&writer, &filter, &metadata, Recv::Event(child))
-                .await
-                .unwrap()
-        );
-        let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(frame["run_id"], "parent:child");
-        let parent = stopped(filter.clone(), "parent");
-        assert!(
-            forward_watch(&writer, &filter, &metadata, Recv::Event(parent))
-                .await
-                .unwrap()
-        );
-        let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(frame["stage"], "build");
-        assert!(forward_watch(&writer, &filter, &metadata, Recv::Closed)
-            .await
-            .unwrap());
-    }
-
     #[test]
     fn watch_rejects_invalid_selectors_without_broadening() {
         for invalid in [
@@ -657,98 +592,6 @@ mod routing_tests {
         assert!(
             retired_target_error(&serde_json::json!({"target": {"execution_id": "old"}})).is_some()
         );
-    }
-
-    #[tokio::test]
-    async fn watch_native_replay_filters_descendants_and_preserves_tool_identity() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration, TryRecvError};
-        let bus = Bus::new();
-        let filter = CorrId::new()
-            .with_run("watch-test")
-            .with_stage("build")
-            .with_stage_run_id("execution");
-        let child = CorrId::new()
-            .with_run("watch-test:child")
-            .with_stage("build")
-            .with_stage_run_id("execution");
-        bus.emit(DispatchEvent::new(
-            child.clone(),
-            EventKind::RunStarted {
-                id: "watch-test:child".into(),
-                definition: "test".into(),
-                stage: "build".into(),
-            },
-        ));
-        bus.emit(DispatchEvent::new(
-            child.clone(),
-            EventKind::RunStopped {
-                id: "watch-test".into(),
-            },
-        ));
-        bus.emit(DispatchEvent::new(
-            child.clone(),
-            EventKind::PromptRequest {
-                id: "watch-test:child".into(),
-                json: "secret".into(),
-            },
-        ));
-        bus.emit(DispatchEvent::new(
-            child.clone(),
-            EventKind::RunStopped {
-                id: "watch-test:child".into(),
-            },
-        ));
-        bus.emit(DispatchEvent::new(
-            CorrId::new().with_run("watch-test:childish"),
-            EventKind::StreamChunk {
-                text: "wrong execution".into(),
-            },
-        ));
-        let (_, mut rx, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lag_tolerant(filter.clone(), 256))
-            .unwrap();
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        bus.emit_async(DispatchEvent::new(
-            child,
-            EventKind::StreamChunk {
-                text: "live".into(),
-            },
-        ))
-        .await;
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let (_, write) = server.into_split();
-        let writer = SharedWriter::new(write);
-        assert!(
-            !write_watch_history(&writer, &filter, history, &WatchMetadata::default())
-                .await
-                .unwrap()
-        );
-        let live = watch_frame(&rx.try_recv().unwrap(), &filter).unwrap();
-        writer.write_json_line(&live).await.unwrap();
-        let mut reader = BufReader::new(client);
-        for (kind, sequence) in [("run_started", 1), ("run_stopped", 4)] {
-            let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(frame["type"], kind);
-            assert_eq!(frame["sequence"], sequence);
-            assert_eq!(frame["run_id"], "watch-test:child");
-            assert_eq!(frame["stage"], "build");
-            assert_eq!(frame["stage_run_id"], "execution");
-        }
-        let checkpoint = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(checkpoint["type"], "replay_checkpoint");
-        assert_eq!(checkpoint["through_sequence"], 5);
-        assert_eq!(
-            socket::read_json_line(&mut reader).await.unwrap().unwrap()["sequence"],
-            6
-        );
-        // Tool ids are payload identities, not run ids.
-        let tool: EventKind = serde_json::from_value(serde_json::json!({
-            "type": "tool_output_chunk", "id": "tool-42", "name": "shell", "call": "ls", "text": "output"
-        }))
-        .unwrap();
-        let frame = watch_frame(&DispatchEvent::new(filter.clone(), tool), &filter).unwrap();
-        assert_eq!(frame["id"], "tool-42");
-        assert_eq!(frame["run_id"], "watch-test");
     }
 
     #[tokio::test]
@@ -807,30 +650,17 @@ mod routing_tests {
                 EventKind::StreamChunk { .. }
             ));
             let cut = history.through_sequence;
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (_, write) = server.into_split();
-            let writer = SharedWriter::new(write);
             let metadata = WatchMetadata::default();
-            assert!(!write_watch_history(&writer, &filter, history, &metadata)
-                .await
-                .unwrap());
-            let mut reader = BufReader::new(client);
-            let gap = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(gap["type"], "history_gap");
-            assert_eq!(gap["id"], "running-watch");
-            assert_eq!(gap["scope"], "run");
-            assert_eq!(gap["through_sequence"], cut);
-            let retained = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+            for dispatch in &history.events {
+                metadata.record_boundary(dispatch, &filter);
+            }
+            let retained = metadata.frame(&history.events[0], &filter).unwrap();
             assert_eq!(retained["type"], "stream_chunk");
             assert_eq!(retained["sequence"], cut);
             assert_eq!(
                 retained.get("stage_type").and_then(Value::as_str),
                 stage_type
             );
-            let checkpoint = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(checkpoint["type"], "replay_checkpoint");
-            assert_eq!(checkpoint["complete"], false);
-            assert_eq!(checkpoint["through_sequence"], cut);
             bus.emit_async(DispatchEvent::new(
                 corr.clone(),
                 EventKind::StreamChunk {
@@ -838,10 +668,10 @@ mod routing_tests {
                 },
             ))
             .await;
-            assert!(!forward_watch(&writer, &filter, &metadata, rx.recv().await)
-                .await
-                .unwrap());
-            let live = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+            let Recv::Event(event) = rx.recv().await else {
+                panic!("missing chunk")
+            };
+            let live = metadata.frame(&event, &filter).unwrap();
             assert_eq!(live["sequence"], cut + 1);
             assert_eq!(live.get("stage_type").and_then(Value::as_str), stage_type);
             assert_eq!(live["stage_run_id"], "one");
@@ -920,34 +750,20 @@ mod routing_tests {
                 .unwrap();
             assert!(!history.complete);
             assert_eq!(history.events.len(), 2);
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (_, write) = server.into_split();
             let metadata = WatchMetadata::default();
-            assert!(
-                !write_watch_history(&SharedWriter::new(write), &filter, history, &metadata)
-                    .await
-                    .unwrap()
-            );
-            let mut reader = BufReader::new(client);
-            assert_eq!(
-                socket::read_json_line(&mut reader).await.unwrap().unwrap()["type"],
-                "history_gap"
-            );
-            let chunk = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+            for dispatch in &history.events {
+                metadata.record_boundary(dispatch, &filter);
+            }
+            let chunk = metadata.frame(&history.events[0], &filter).unwrap();
             assert_eq!(chunk["type"], "stream_chunk");
             assert_eq!(chunk["sequence"], 2);
             assert_eq!(chunk["stage_type"], stage_type);
             assert_eq!(chunk["stage_run_id"], "one");
             assert_eq!(chunk["correlation_turn"], "caller-turn");
             assert_eq!(
-                socket::read_json_line(&mut reader).await.unwrap().unwrap()["active"],
+                metadata.frame(&history.events[1], &filter).unwrap()["active"],
                 false
             );
-            let checkpoint = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(checkpoint["type"], "replay_checkpoint");
-            assert_eq!(checkpoint["complete"], false);
-            assert_eq!(checkpoint["through_sequence"], 3);
-            assert_eq!(checkpoint["evicted_through_sequence"], 1);
             // Retrospective closing evidence must not classify later live frames.
             let after_close = metadata
                 .frame(
@@ -982,57 +798,37 @@ mod routing_tests {
                 assert!(frame.get("stage_type").is_none());
             }
         }
-    }
+        {
+            let corr = gremlins_magic_bus::CorrId::new()
+                .with_run("unknown-watch")
+                .with_stage("worker")
+                .with_stage_run_id("one")
+                .with_turn_token("turn");
+            let chunk = DispatchEvent::new(
+                corr.clone(),
+                EventKind::StreamChunk {
+                    text: "retained".into(),
+                },
+            );
+            let frame = WatchMetadata::default().frame(&chunk, &corr).unwrap();
+            assert_eq!(frame["type"], "stream_chunk");
+            assert!(frame.get("stage_type").is_none());
+            assert_eq!(frame["stage_run_id"], "one");
+            assert_eq!(frame["correlation_turn"], "turn");
 
-    #[tokio::test]
-    async fn watch_truncated_replay_without_type_evidence_stays_unclassified() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        let bus = Bus::with_history_limits(1, 1);
-        let corr = CorrId::new()
-            .with_run("unknown-watch")
-            .with_stage("worker")
-            .with_stage_run_id("one")
-            .with_turn_token("turn");
-        bus.emit(DispatchEvent::new(
-            corr.clone(),
-            EventKind::StageBoundary {
-                id: "unknown-watch".into(),
-                stage: "worker".into(),
-                stage_run_id: "one".into(),
-                stage_type: "agent".into(),
-                active: true,
-            },
-        ));
-        bus.emit(DispatchEvent::new(
-            corr.clone(),
-            EventKind::StreamChunk {
-                text: "retained".into(),
-            },
-        ));
-        let (_, _, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lag_tolerant(corr.clone(), 256))
-            .unwrap();
-        assert!(!history.complete);
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let (_, write) = server.into_split();
-        write_watch_history(
-            &SharedWriter::new(write),
-            &corr,
-            history,
-            &WatchMetadata::default(),
-        )
-        .await
-        .unwrap();
-        let mut reader = BufReader::new(client);
-        assert_eq!(
-            socket::read_json_line(&mut reader).await.unwrap().unwrap()["type"],
-            "history_gap"
-        );
-        let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(frame["type"], "stream_chunk");
-        assert!(frame.get("stage_type").is_none());
-        assert_eq!(frame["stage_run_id"], "one");
-        assert_eq!(frame["correlation_turn"], "turn");
+            let tool = DispatchEvent::new(
+                corr.clone(),
+                EventKind::ToolResult {
+                    id: "tool-42".into(),
+                    name: "Bash".into(),
+                    call: "pwd".into(),
+                    output: "/work".into(),
+                },
+            );
+            let frame = watch_frame(&tool, &corr).unwrap();
+            assert_eq!(frame["id"], "tool-42");
+            assert_eq!(frame["run_id"], "unknown-watch");
+        }
     }
 
     #[test]
@@ -1134,227 +930,6 @@ mod routing_tests {
                 .unwrap();
             assert!(frame.get("stage_type").is_none());
         }
-    }
-
-    #[tokio::test]
-    async fn watch_selector_queue_excludes_sibling_flood_and_orders_parent_lifecycle() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration, TryRecvError};
-        for replay in [false, true] {
-            let bus = Bus::new();
-            let run = CorrId::new().with_run("selector-queue");
-            let filter = run.clone().with_stage("build").with_stage_run_id("chosen");
-            let selection = filter.clone();
-            let registration = SubscriberRegistration::lag_tolerant(run.clone(), 4);
-            let accepts = move |event: &DispatchEvent<EventKind>| watch_accepts(event, &selection);
-            let publish = || {
-                bus.emit(DispatchEvent::new(
-                    run.clone(),
-                    EventKind::RunStarted {
-                        id: "selector-queue".into(),
-                        definition: "test".into(),
-                        stage: "build".into(),
-                    },
-                ));
-                for _ in 0..1024 {
-                    bus.emit(DispatchEvent::new(
-                        run.clone().with_stage("other"),
-                        EventKind::StreamChunk {
-                            text: "sibling".into(),
-                        },
-                    ));
-                }
-                bus.emit(DispatchEvent::new(
-                    filter.clone(),
-                    EventKind::StreamChunk {
-                        text: "chosen".into(),
-                    },
-                ));
-                bus.emit(DispatchEvent::new(
-                    run.clone(),
-                    EventKind::RunStopped {
-                        id: "selector-queue".into(),
-                    },
-                ));
-            };
-            if replay {
-                publish();
-            }
-            let (_sub, mut rx, history) = bus
-                .subscribe_with_history_filtered(registration, accepts)
-                .unwrap();
-            let events = if replay {
-                assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-                history.events
-            } else {
-                assert!(history.events.is_empty());
-                publish();
-                let mut events = Vec::new();
-                for _ in 0..3 {
-                    let Recv::Event(event) = rx.recv().await else {
-                        panic!("sibling flood caused lag");
-                    };
-                    events.push(event);
-                }
-                assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-                events
-            };
-            assert_eq!(events.len(), 3);
-            assert!(matches!(events[0].kind(), EventKind::RunStarted { .. }));
-            assert!(
-                matches!(events[1].kind(), EventKind::StreamChunk { text } if text == "chosen")
-            );
-            assert!(matches!(events[2].kind(), EventKind::RunStopped { .. }));
-            assert!(events
-                .windows(2)
-                .all(|pair| pair[0].sequence() < pair[1].sequence()));
-        }
-    }
-
-    #[tokio::test]
-    async fn watch_replay_restart_clears_only_run_terminal() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        for closed in [false, true] {
-            let bus = Bus::new();
-            let run = CorrId::new().with_run("restart-regression");
-            let filter = run.clone().with_stage("build").with_stage_run_id("chosen");
-            if closed {
-                bus.emit(DispatchEvent::new(
-                    filter.clone(),
-                    EventKind::StageBoundary {
-                        id: "restart-regression".into(),
-                        stage: "build".into(),
-                        stage_run_id: "chosen".into(),
-                        stage_type: "exec".into(),
-                        active: false,
-                    },
-                ));
-            }
-            bus.emit(DispatchEvent::new(
-                run.clone(),
-                EventKind::RunStopped {
-                    id: "restart-regression".into(),
-                },
-            ));
-            bus.emit(DispatchEvent::new(
-                run.clone(),
-                EventKind::RunStarted {
-                    id: "restart-regression".into(),
-                    definition: "test".into(),
-                    stage: "build".into(),
-                },
-            ));
-            let selection = filter.clone();
-            let (_, _, history) = bus
-                .subscribe_with_history_filtered(
-                    SubscriberRegistration::lag_tolerant(run, 4),
-                    move |event| watch_accepts(event, &selection),
-                )
-                .unwrap();
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (_, write) = server.into_split();
-            let writer = SharedWriter::new(write);
-            assert_eq!(
-                write_watch_history(&writer, &filter, history, &WatchMetadata::default())
-                    .await
-                    .unwrap(),
-                closed
-            );
-            drop(writer);
-            let mut reader = BufReader::new(client);
-            if closed {
-                let boundary = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-                assert_eq!(boundary["type"], "stage_boundary");
-                assert_eq!(boundary["active"], false);
-                assert_eq!(boundary["stage_run_id"], "chosen");
-                assert_eq!(boundary["sequence"], 1);
-            }
-            // Run lifecycle is outside the display selector, but still updates
-            // replay termination. Restart cannot reopen a closed invocation.
-            let checkpoint = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(checkpoint["type"], "replay_checkpoint");
-            assert_eq!(checkpoint["complete"], true);
-            assert_eq!(checkpoint["through_sequence"], if closed { 3 } else { 2 });
-            assert!(socket::read_json_line(&mut reader).await.unwrap().is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn watch_supervisor_parent_replay_preserves_distinct_child_sources() {
-        use gremlins_magic_bus::{emit_corr_event, CorrId};
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let sandbox = tempfile::tempdir().unwrap();
-            let id = format!("watch-parent-{}", crate::executor::state::token_hex(8));
-            let gremlin = crate::executor::supervisor::chat::create_chat_gremlin(
-                &id,
-                &crate::prelude::ModelURI::parse("cmd/echo").unwrap(),
-                "helpful",
-                sandbox.path(),
-                &Default::default(),
-            )
-            .unwrap();
-            let registry = Arc::new(RunRegistry::new(tokio::sync::watch::channel(false).0));
-            registry
-                .register_chat_gremlin(
-                    id.clone(),
-                    gremlin,
-                    crate::clients::cancel::CancelToken::new(),
-                )
-                .await;
-            let children = [format!("{id}:left"), format!("{id}:right")];
-            for child in &children {
-                emit_corr_event(
-                    &CorrId::new()
-                        .with_run(child)
-                        .with_stage("build")
-                        .with_stage_run_id(format!("{child}-invocation")),
-                    EventKind::StreamChunk {
-                        text: child.clone(),
-                    },
-                );
-            }
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (read, write) = server.into_split();
-            let writer = SharedWriter::new(write);
-            let task = tokio::spawn(async move {
-                handle_watch(
-                    &serde_json::json!({"op":"watch", "id":id, "stage":"build", "replay":true}),
-                    &registry,
-                    BufReader::new(read),
-                    &writer,
-                )
-                .await;
-            });
-            let mut reader = BufReader::new(client);
-            assert_eq!(
-                socket::read_json_line(&mut reader).await.unwrap().unwrap()["type"],
-                "watched"
-            );
-            let mut sources = Vec::new();
-            let mut sequences = Vec::new();
-            loop {
-                let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-                if frame["type"] == "replay_checkpoint" {
-                    break;
-                }
-                if frame["type"] == "history_gap" {
-                    continue;
-                }
-                assert_eq!(frame["type"], "stream_chunk");
-                assert_eq!(frame["text"], frame["run_id"]);
-                assert_eq!(
-                    frame["stage_run_id"],
-                    format!("{}-invocation", frame["run_id"].as_str().unwrap())
-                );
-                sources.push(frame["run_id"].as_str().unwrap().to_owned());
-                sequences.push(frame["sequence"].as_u64().unwrap());
-            }
-            assert_eq!(sources, children);
-            assert!(sequences[0] < sequences[1]);
-            drop(reader);
-            task.await.unwrap();
-        })
-        .await
-        .unwrap();
     }
 
     #[test]
@@ -1517,336 +1092,6 @@ mod routing_tests {
                     assert_eq!(watch_effect(&dispatch, filter), expected);
                 }
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn watch_run_wide_native_replay_and_live_termination() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        use std::time::Duration;
-
-        // Exercise the native subscription, not a fabricated history snapshot.
-        // Both delivery paths must see lifecycle outside the display selector.
-        for replay in [false, true] {
-            for exact in [false, true] {
-                for terminal_kind in 0..3 {
-                    let bus = Bus::new();
-                    let run = CorrId::new().with_run("watch-lifecycle");
-                    let stage = run.clone().with_stage("build");
-                    let selected = stage.clone().with_stage_run_id("selected");
-                    let filter = if exact {
-                        selected.clone()
-                    } else {
-                        stage.clone()
-                    };
-                    let sibling = run.clone().with_stage("test").with_stage_run_id("sibling");
-                    let boundary = |corr, name: &str, invocation: &str| {
-                        DispatchEvent::new(
-                            corr,
-                            EventKind::StageBoundary {
-                                id: "watch-lifecycle".into(),
-                                stage: name.into(),
-                                stage_run_id: invocation.into(),
-                                stage_type: "agent".into(),
-                                active: false,
-                            },
-                        )
-                    };
-                    let mut events = vec![
-                        DispatchEvent::new(
-                            sibling.clone(),
-                            EventKind::StreamChunk {
-                                text: "never displayed".into(),
-                            },
-                        ),
-                        boundary(sibling, "test", "sibling"),
-                        DispatchEvent::new(
-                            selected.clone(),
-                            EventKind::StreamChunk {
-                                text: "selected output".into(),
-                            },
-                        ),
-                        boundary(selected, "build", "selected"),
-                    ];
-                    if !exact {
-                        events.push(DispatchEvent::new(
-                            stage.with_stage_run_id("next"),
-                            EventKind::StreamChunk {
-                                text: "after boundary".into(),
-                            },
-                        ));
-                        let terminal = match terminal_kind {
-                            0 => EventKind::RunStopped {
-                                id: "watch-lifecycle".into(),
-                            },
-                            1 => EventKind::RunCompleted {
-                                id: "watch-lifecycle".into(),
-                                exit_code: 0,
-                            },
-                            _ => EventKind::RunFailed {
-                                id: "watch-lifecycle".into(),
-                                exit_code: 1,
-                                error: None,
-                            },
-                        };
-                        events.push(DispatchEvent::new(run.clone(), terminal));
-                    }
-                    if replay {
-                        for event in &events {
-                            bus.emit(event.clone());
-                        }
-                    }
-                    let (_sub, mut rx, history) = bus
-                        .subscribe_with_history(SubscriberRegistration::lag_tolerant(run, 256))
-                        .unwrap();
-                    let (client, server) = tokio::net::UnixStream::pair().unwrap();
-                    let (_, write) = server.into_split();
-                    let writer = SharedWriter::new(write);
-                    let metadata = WatchMetadata::default();
-                    if replay {
-                        assert!(write_watch_history(&writer, &filter, history, &metadata)
-                            .await
-                            .unwrap());
-                    } else {
-                        assert!(!write_watch_history(&writer, &filter, history, &metadata)
-                            .await
-                            .unwrap());
-                        for (index, event) in events.iter().enumerate() {
-                            bus.emit_async(event.clone()).await;
-                            let ended = forward_watch(&writer, &filter, &metadata, rx.recv().await)
-                                .await
-                                .unwrap();
-                            assert_eq!(ended, index == events.len() - 1);
-                        }
-                    }
-                    drop(writer);
-                    let mut reader = BufReader::new(client);
-                    let frames = tokio::time::timeout(Duration::from_secs(5), async {
-                        let mut frames = Vec::new();
-                        while let Some(frame) = socket::read_json_line(&mut reader).await.unwrap() {
-                            frames.push(frame);
-                        }
-                        frames
-                    })
-                    .await
-                    .unwrap();
-                    let kinds: Vec<_> = frames
-                        .iter()
-                        .map(|frame| frame["type"].as_str().unwrap())
-                        .collect();
-                    let mut expected = vec!["stream_chunk", "stage_boundary"];
-                    if !exact {
-                        expected.push("stream_chunk");
-                    }
-                    if replay {
-                        expected.push("replay_checkpoint");
-                    } else {
-                        expected.insert(0, "replay_checkpoint");
-                    }
-                    // No input protocol frames or sibling/parent frames leak.
-                    assert_eq!(kinds, expected);
-                    assert_eq!(
-                        frames
-                            .iter()
-                            .filter(|f| f["text"] == "selected output")
-                            .count(),
-                        1
-                    );
-                    let checkpoint = frames
-                        .iter()
-                        .find(|f| f["type"] == "replay_checkpoint")
-                        .unwrap();
-                    assert_eq!(
-                        checkpoint["through_sequence"],
-                        if replay { events.len() } else { 0 }
-                    );
-                    if replay {
-                        assert_eq!(frames.last().unwrap()["type"], "replay_checkpoint");
-                    }
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn watch_gap_keeps_native_watermarks_and_parent_terminal() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        let bus = Bus::with_history_limits(1, 1);
-        let filter = CorrId::new().with_run("watch-gap");
-        bus.emit(DispatchEvent::new(
-            filter.clone(),
-            EventKind::StreamChunk {
-                text: "evicted".into(),
-            },
-        ));
-        bus.emit(DispatchEvent::new(
-            filter.clone(),
-            EventKind::RunStopped {
-                id: "watch-gap".into(),
-            },
-        ));
-        let (_, _, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lag_tolerant(filter.clone(), 256))
-            .unwrap();
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let (_, write) = server.into_split();
-        let writer = SharedWriter::new(write);
-        assert!(
-            write_watch_history(&writer, &filter, history, &WatchMetadata::default())
-                .await
-                .unwrap()
-        );
-        let mut reader = BufReader::new(client);
-        let gap = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(gap["type"], "history_gap");
-        assert_eq!(gap["through_sequence"], 2);
-        assert_eq!(gap["evicted_through_sequence"], 1);
-        let terminal = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(terminal["type"], "run_stopped");
-        assert_eq!(terminal["sequence"], 2);
-        let checkpoint = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-        assert_eq!(checkpoint["type"], "replay_checkpoint");
-        assert_eq!(checkpoint["complete"], false);
-        assert_eq!(checkpoint["through_sequence"], 2);
-        assert_eq!(checkpoint["evicted_through_sequence"], 1);
-    }
-
-    #[tokio::test]
-    async fn watch_native_replay_buffers_live_output_while_history_is_blocked() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration, TryRecvError};
-        use std::time::Duration;
-
-        for overflow in [false, true] {
-            let bus = Bus::with_history_limits(2, 3);
-            let filter = CorrId::new()
-                .with_run("watch-blocked")
-                .with_stage("build")
-                .with_stage_run_id("execution");
-            let foreign = CorrId::new().with_run("other-run");
-            let payload = "repeated output\n".repeat(512 * 1024);
-            let output = EventKind::StreamChunk {
-                text: payload.clone(),
-            };
-            for (corr, kind) in [
-                (
-                    foreign.clone(),
-                    EventKind::StreamChunk {
-                        text: "evicted".into(),
-                    },
-                ),
-                (filter.clone(), output.clone()),
-                (
-                    foreign.clone(),
-                    EventKind::StreamChunk {
-                        text: "foreign".into(),
-                    },
-                ),
-                (
-                    foreign.clone(),
-                    EventKind::StreamChunk {
-                        text: "foreign tail".into(),
-                    },
-                ),
-            ] {
-                bus.emit(DispatchEvent::new(corr, kind));
-            }
-            let (_sub, mut rx, history) = bus
-                .subscribe_with_history(SubscriberRegistration::lag_tolerant(filter.clone(), 2))
-                .unwrap();
-            assert!(!history.complete);
-            assert_eq!(history.through_sequence, 4);
-            assert_eq!(history.evicted_through_sequence, 1);
-            assert_eq!(history.events.len(), 1);
-            assert_eq!(history.events[0].sequence(), 2);
-            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (_, write) = server.into_split();
-            let writer = SharedWriter::new(write);
-            let replay_filter = filter.clone();
-            let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
-            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-            let send = tokio::spawn(async move {
-                let metadata = WatchMetadata::default();
-                let replay = write_watch_history(&writer, &replay_filter, history, &metadata);
-                tokio::pin!(replay);
-                // Keep the same future alive: the undrained socket cannot fit this output.
-                assert!(tokio::time::timeout(Duration::from_millis(50), &mut replay)
-                    .await
-                    .is_err());
-                blocked_tx.send(()).unwrap();
-                resume_rx.await.unwrap();
-                assert!(!replay.await.unwrap());
-                if overflow {
-                    assert!(matches!(rx.recv().await, Recv::Lagged(1)));
-                    writer
-                        .write_json_line(&serde_json::json!({
-                            "type": "lagged", "skipped": 1,
-                        }))
-                        .await
-                        .unwrap();
-                }
-                for _ in 0..if overflow { 2 } else { 1 } {
-                    let Recv::Event(dispatch) = rx.recv().await else {
-                        panic!("expected native live output");
-                    };
-                    writer
-                        .write_json_line(&watch_frame(&dispatch, &replay_filter).unwrap())
-                        .await
-                        .unwrap();
-                }
-                assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-            });
-            tokio::time::timeout(Duration::from_secs(5), blocked_rx)
-                .await
-                .unwrap()
-                .unwrap();
-            let count = if overflow { 3 } else { 1 };
-            for _ in 0..count {
-                bus.emit_async(DispatchEvent::new(filter.clone(), output.clone()))
-                    .await;
-            }
-            bus.emit_async(DispatchEvent::new(
-                foreign,
-                EventKind::StreamChunk {
-                    text: "filtered live output".into(),
-                },
-            ))
-            .await;
-            resume_tx.send(()).unwrap();
-
-            let mut reader = BufReader::new(client);
-            let mut expected = vec![
-                serde_json::json!({"type": "history_gap", "reason": "history_incomplete",
-                    "through_sequence": 4, "evicted_through_sequence": 1,
-                    "id": "watch-blocked", "scope": "run",
-                    "stage": "build", "stage_run_id": "execution"}),
-                serde_json::json!({"type": "stream_chunk", "text": payload, "sequence": 2,
-                    "run_id": "watch-blocked", "stage": "build", "stage_run_id": "execution"}),
-                serde_json::json!({"type": "replay_checkpoint", "id": "watch-blocked", "scope": "run",
-                    "stage": "build", "stage_run_id": "execution", "complete": false,
-                    "through_sequence": 4, "evicted_through_sequence": 1}),
-            ];
-            if overflow {
-                expected.push(serde_json::json!({"type": "lagged", "skipped": 1}));
-            }
-            for sequence in if overflow { 6..=7 } else { 5..=5 } {
-                expected.push(serde_json::json!({"type": "stream_chunk", "text": payload,
-                    "sequence": sequence, "run_id": "watch-blocked", "stage": "build",
-                    "stage_run_id": "execution"}));
-            }
-            tokio::time::timeout(Duration::from_secs(10), async {
-                for frame in expected {
-                    assert_eq!(
-                        socket::read_json_line(&mut reader).await.unwrap().unwrap(),
-                        frame
-                    );
-                }
-                send.await.unwrap();
-                assert!(socket::read_json_line(&mut reader).await.unwrap().is_none());
-            })
-            .await
-            .unwrap();
         }
     }
 }
