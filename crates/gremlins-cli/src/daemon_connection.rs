@@ -12,13 +12,12 @@
 //! a dedicated passive bus watch supplies display events. Each request socket
 //! owns its own response FIFO and background reader.
 
-mod session_chat;
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use super::protocol::Execution;
+use crate::daemon_client::watch::follow_watch;
+use crate::daemon_client::{ChatEvent, Execution};
 use gremlins::executor::socket;
 use gremlins_magic_bus::EventKind;
 use serde_json::{json, Value};
@@ -26,9 +25,6 @@ use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, Mutex};
-
-/// A session_chat event, its wire turn tag, and its exact agent execution when advertised.
-pub(crate) type ChatEvent = (EventKind, Option<String>, Option<Execution>);
 
 /// Outbound side of a single daemon socket connection.
 struct OutState {
@@ -49,7 +45,7 @@ struct Connection {
     /// Pending response waiters in request order. The daemon processes
     /// requests sequentially on a connection and writes each response in
     /// order, so FIFO delivery is correct.
-    responses: Arc<Mutex<VecDeque<oneshot::Sender<Value>>>>,
+    responses: Arc<Mutex<VecDeque<oneshot::Sender<ReplyEnvelope>>>>,
     /// Handle for the background read-loop task. Aborted on shutdown to
     /// close the socket read half.
     read_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -65,27 +61,24 @@ pub(crate) struct FakeRequest {
 
 // Allocate at delivery, not when a request's continuation happens to resume.
 static REPLY_ORDER: AtomicU64 = AtomicU64::new(1);
-const REPLY_ORDER_FIELD: &str = "__client_reply_order";
+use crate::daemon_client::transport::ReplyEnvelope;
 
-fn stamp_reply(mut value: Value) -> Value {
-    if value["type"] == "ok" && value["enqueued"] == true && value["chat_run_id"].is_string() {
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                REPLY_ORDER_FIELD.into(),
-                REPLY_ORDER.fetch_add(1, Ordering::Relaxed).into(),
-            );
-        }
+pub(crate) fn stamp_reply(value: Value) -> ReplyEnvelope {
+    ReplyEnvelope {
+        value,
+        order: REPLY_ORDER.fetch_add(1, Ordering::Relaxed),
     }
-    value
 }
 
 #[cfg(test)]
-pub(crate) struct FakeReply(oneshot::Sender<Result<Value, String>>);
+pub(crate) struct FakeReply(pub(crate) oneshot::Sender<Result<ReplyEnvelope, String>>);
 
 #[cfg(test)]
 impl FakeReply {
     pub(crate) fn send(self, value: Result<Value, String>) -> Result<(), Result<Value, String>> {
-        self.0.send(value.map(stamp_reply))
+        self.0
+            .send(value.map(stamp_reply))
+            .map_err(|reply| reply.map(|reply| reply.value))
     }
 }
 
@@ -99,13 +92,10 @@ struct WriteState {
     write_half: RequestWriter,
     /// `Some` for the session connection; `None` for the control socket.
     session_id: Option<String>,
-    /// Registry-reserved session_chat identity belonging to the same session socket.
-    chat_run_id: Option<String>,
     /// Monotonic generation of the installed session. Incremented each time
     /// [`Connection::restart`] swaps in a replacement session socket.
     generation: u64,
     retired: bool,
-    confirmation_order: u64,
 }
 
 impl Connection {
@@ -113,17 +103,14 @@ impl Connection {
     fn fake(
         requests: mpsc::UnboundedSender<FakeRequest>,
         session_id: Option<String>,
-        chat_run_id: Option<String>,
         out: Arc<OutState>,
     ) -> Self {
         Self {
             write: Arc::new(Mutex::new(WriteState {
                 write_half: RequestWriter::Fake(requests),
                 session_id,
-                chat_run_id,
                 generation: 0,
                 retired: false,
-                confirmation_order: 0,
             })),
             responses: Arc::new(Mutex::new(VecDeque::new())),
             read_handle: Mutex::new(None),
@@ -135,19 +122,16 @@ impl Connection {
         reader: BufReader<OwnedReadHalf>,
         write_half: OwnedWriteHalf,
         session_id: Option<String>,
-        chat_run_id: Option<String>,
         out: Arc<OutState>,
         #[cfg(test)] retain_write_until_reader_stops: bool,
     ) -> Self {
-        let responses: Arc<Mutex<VecDeque<oneshot::Sender<Value>>>> =
+        let responses: Arc<Mutex<VecDeque<oneshot::Sender<ReplyEnvelope>>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let write = Arc::new(Mutex::new(WriteState {
             write_half: RequestWriter::Socket(write_half),
             session_id,
-            chat_run_id,
             generation: 0,
             retired: false,
-            confirmation_order: 0,
         }));
         let read_out = Arc::clone(&out);
         let read_responses = Arc::clone(&responses);
@@ -174,13 +158,17 @@ impl Connection {
     /// Serialises waiter registration and the socket write under the same
     /// lock so that request order on the wire matches response order.
     async fn send(&self, request: Value) -> Result<Value, String> {
-        self.send_with(request, false, None, false).await
+        self.send_with(request, false, None, false)
+            .await
+            .map(|reply| reply.value)
     }
 
     /// Send a request on the session connection, stamping the session id
     /// that is atomically paired with the current session write half.
     async fn send_on_session(&self, request: Value) -> Result<Value, String> {
-        self.send_with(request, true, None, false).await
+        self.send_with(request, true, None, false)
+            .await
+            .map(|reply| reply.value)
     }
 
     /// Send a session request only if the connection still belongs to the
@@ -192,6 +180,7 @@ impl Connection {
     ) -> Result<Value, String> {
         self.send_with(request, true, Some(expected_generation), false)
             .await
+            .map(|reply| reply.value)
     }
 
     async fn send_with(
@@ -200,7 +189,7 @@ impl Connection {
         session_scoped: bool,
         expected_generation: Option<u64>,
         lifecycle: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<ReplyEnvelope, String> {
         let (tx, rx) = oneshot::channel();
 
         // Hold the write lock across stamping, enqueue, and write so
@@ -276,7 +265,6 @@ impl Connection {
         reader: BufReader<OwnedReadHalf>,
         write_half: OwnedWriteHalf,
         new_session_id: String,
-        new_chat_run_id: String,
     ) {
         // Abort and await the old reader first. Awaiting guarantees its
         // terminal queue clear can no longer race the new connection's
@@ -290,10 +278,8 @@ impl Connection {
         let mut write = self.write.lock().await;
         write.write_half = RequestWriter::Socket(write_half);
         write.session_id = Some(new_session_id);
-        write.chat_run_id = Some(new_chat_run_id);
         write.generation += 1;
         write.retired = false;
-        write.confirmation_order = 0;
         self.responses.lock().await.clear();
 
         let read_out = Arc::clone(&self.out);
@@ -348,7 +334,6 @@ pub struct DaemonClient {
     out: Arc<OutState>,
     /// Serializes recreation and shutdown, not ordinary request replies.
     session_recreate: Mutex<()>,
-    pub(crate) chat_watch: StdMutex<std::sync::Weak<crate::daemon_client::chat::ChatWatch>>,
     selected_inputs: StdMutex<SelectedInputs>,
     input_epoch: AtomicU64,
     #[cfg(test)]
@@ -367,7 +352,6 @@ impl DaemonClient {
             session,
             out,
             session_recreate: Mutex::new(()),
-            chat_watch: StdMutex::new(std::sync::Weak::new()),
             selected_inputs: StdMutex::new(HashMap::new()),
             input_epoch: AtomicU64::new(0),
             #[cfg(test)]
@@ -386,7 +370,7 @@ impl DaemonClient {
         mpsc::UnboundedReceiver<ChatEvent>,
         mpsc::UnboundedReceiver<Value>,
     ) {
-        let (session_id, chat_run_id) = parse_session_setup(&response).unwrap();
+        let (session_id, _) = parse_session_setup(&response).unwrap();
         let (requests, request_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (chat_tx, chat_rx) = mpsc::unbounded_channel();
@@ -398,13 +382,8 @@ impl DaemonClient {
         });
         (
             Self::new(
-                Connection::fake(requests.clone(), None, None, Arc::clone(&out)),
-                Connection::fake(
-                    requests,
-                    Some(session_id),
-                    Some(chat_run_id),
-                    Arc::clone(&out),
-                ),
+                Connection::fake(requests.clone(), None, Arc::clone(&out)),
+                Connection::fake(requests, Some(session_id), Arc::clone(&out)),
                 out,
                 // Reject auxiliary socket attempts instead of reaching the real daemon.
                 Some(VecDeque::new()),
@@ -457,7 +436,7 @@ impl DaemonClient {
         mpsc::UnboundedReceiver<ChatEvent>,
         mpsc::UnboundedReceiver<Value>,
     ) {
-        let (session_id, chat_run_id) = parse_session_setup(&response).unwrap();
+        let (session_id, _) = parse_session_setup(&response).unwrap();
         let (control, control_peer) = tokio::net::UnixStream::pair().unwrap();
         let (session, session_peer) = tokio::net::UnixStream::pair().unwrap();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -476,7 +455,6 @@ impl DaemonClient {
                     BufReader::new(control_read),
                     control_write,
                     None,
-                    None,
                     Arc::clone(&out),
                     retain_write_until_reader_stops,
                 ),
@@ -484,7 +462,6 @@ impl DaemonClient {
                     BufReader::new(session_read),
                     session_write,
                     Some(session_id),
-                    Some(chat_run_id),
                     Arc::clone(&out),
                     retain_write_until_reader_stops,
                 ),
@@ -502,26 +479,6 @@ impl DaemonClient {
     /// [`Connection::write`].
     pub async fn session_id(&self) -> String {
         self.session.current_session_id().await
-    }
-
-    /// The registry-reserved session_chat run id paired with the current session socket.
-    pub async fn chat_run_id(&self) -> String {
-        self.session
-            .write
-            .lock()
-            .await
-            .chat_run_id
-            .clone()
-            .expect("session connection has a session_chat run id")
-    }
-
-    pub(crate) async fn chat_identity(&self) -> (u64, String, String) {
-        let write = self.session.write.lock().await;
-        (
-            write.generation,
-            write.session_id.clone().unwrap_or_default(),
-            write.chat_run_id.clone().unwrap_or_default(),
-        )
     }
 
     /// The generation of the current session socket. Callers capture this
@@ -543,7 +500,7 @@ impl DaemonClient {
     /// session write half, so a `/clear` restart can never write a request
     /// bearing the old id to the new socket.
     pub async fn send_session_request(&self, request: Value) -> Result<Value, String> {
-        self.send_session_chat_or_session(request, None).await
+        self.session.send_on_session(request).await
     }
 
     /// Send a session request only if the connection still belongs to
@@ -558,7 +515,8 @@ impl DaemonClient {
         request: Value,
         expected_generation: u64,
     ) -> Result<Value, String> {
-        self.send_session_chat_or_session(request, Some(expected_generation))
+        self.session
+            .send_on_session_for_generation(request, expected_generation)
             .await
     }
 
@@ -569,6 +527,13 @@ impl DaemonClient {
     /// these connections as session-owned and closes them when the session
     /// dies.
     pub async fn open_aux_stream(&self) -> Result<tokio::net::UnixStream, String> {
+        self.open_session_stream(&self.session_id().await).await
+    }
+
+    async fn open_session_stream(
+        &self,
+        session_id: &str,
+    ) -> Result<tokio::net::UnixStream, String> {
         #[cfg(test)]
         if let Some(streams) = self.aux_streams.lock().await.as_mut() {
             return streams
@@ -576,7 +541,7 @@ impl DaemonClient {
                 .ok_or_else(|| "no fake auxiliary stream available".to_owned());
         }
         let state_root = gremlins::config::state_root();
-        socket::connect_session_socket(&state_root, &self.session_id().await).await
+        socket::connect_session_socket(&state_root, session_id).await
     }
 
     /// Send exactly one correction on a socket pinned to the operator's execution.
@@ -796,15 +761,11 @@ impl DaemonClient {
     /// conversation) rather than the old `stop` + client-side `chat_id`
     /// dance. The old session socket is closed by the daemon after its
     /// `close_session` ack.
-    pub async fn recreate_session(&self) -> Result<(), String> {
+    pub async fn recreate_session(&self) -> Result<String, String> {
         let _recreate_guard = self.session_recreate.lock().await;
 
         self.session.write.lock().await.retired = true;
         self.invalidate_inputs();
-        let hook = self.chat_watch.lock().unwrap().upgrade();
-        if let Some(hook) = &hook {
-            hook.retire().await;
-        }
         let close_request = serde_json::json!({"op": "close_session"});
         let _ = self
             .session
@@ -813,22 +774,17 @@ impl DaemonClient {
 
         let create_request = serde_json::json!({"op": "create_session"});
         let resp = self.control.send(create_request).await?;
-        let (new_session_id, new_chat_run_id) = parse_session_setup(&resp)?;
+        let (new_session_id, initial_run) = parse_session_setup(&resp)?;
 
         #[cfg(test)]
         {
             let mut write = self.session.write.lock().await;
             if matches!(&write.write_half, RequestWriter::Fake(_)) {
                 write.session_id = Some(new_session_id);
-                write.chat_run_id = Some(new_chat_run_id);
                 write.generation += 1;
                 write.retired = false;
-                write.confirmation_order = 0;
                 drop(write);
-                if let Some(hook) = hook {
-                    hook.reset().await;
-                }
-                return Ok(());
+                return Ok(initial_run);
             }
         }
 
@@ -837,22 +793,15 @@ impl DaemonClient {
         let (read_half, write_half) = stream.into_split();
         let reader = BufReader::new(read_half);
         self.session
-            .restart(reader, write_half, new_session_id, new_chat_run_id)
+            .restart(reader, write_half, new_session_id)
             .await;
-        if let Some(hook) = hook {
-            hook.reset().await;
-        }
-        Ok(())
+        Ok(initial_run)
     }
 
-    /// Retire pending session_chat acquisitions and abort the background readers.
+    /// Retire the session transport and abort its background readers.
     pub async fn shutdown(&self) {
         let _recreate_guard = self.session_recreate.lock().await;
         self.session.write.lock().await.retired = true;
-        let hook = self.chat_watch.lock().unwrap().upgrade();
-        if let Some(hook) = hook {
-            hook.close().await;
-        }
         self.session.write.lock().await.generation += 1;
         self.invalidate_inputs();
         self.control.shutdown().await;
@@ -867,6 +816,7 @@ impl DaemonClient {
     }
 }
 
+#[cfg(test)]
 async fn follow_run(
     stream: tokio::net::UnixStream,
     session_id: &str,
@@ -875,48 +825,56 @@ async fn follow_run(
     follow_watch(stream, session_id, id, None, None, true).await
 }
 
-pub(crate) async fn follow_watch(
-    mut stream: tokio::net::UnixStream,
-    session_id: &str,
-    id: &str,
-    stage: Option<&str>,
-    stage_run_id: Option<&str>,
-    replay: bool,
-) -> Result<(mpsc::Receiver<Value>, tokio::task::JoinHandle<()>), String> {
-    let mut request =
-        json!({"op":"watch", "scope":"run", "id":id, "session_id":session_id, "replay":replay});
-    for (key, value) in [("stage", stage), ("stage_run_id", stage_run_id)] {
-        if let Some(value) = value {
-            request[key] = json!(value);
-        }
-    }
-    socket::write_json_line(&mut stream, &request).await?;
-    let mut reader = BufReader::new(stream);
-    let ack = socket::read_json_line(&mut reader)
-        .await?
-        .ok_or("executor closed connection before watch acknowledgment")?;
-    if ack["type"] == "error" {
-        return Err(ack["message"].as_str().unwrap_or("watch failed").to_owned());
-    }
-    if ack["type"] != "watched"
-        || ack["scope"] != "run"
-        || ack["id"] != id
-        || ack["replay"] != replay
-        || ack.get("stage") != Some(&json!(stage))
-        || ack.get("stage_run_id") != Some(&json!(stage_run_id))
-    {
-        return Err(format!("unexpected watch acknowledgment: {ack}"));
-    }
-
-    let (tx, rx) = mpsc::channel(256);
-    let handle = tokio::spawn(async move {
-        while let Some(frame) = socket::read_json_line(&mut reader).await.ok().flatten() {
-            if tx.send(frame).await.is_err() {
-                break;
+impl crate::daemon_client::transport::ChatTransport for DaemonClient {
+    fn state(
+        &self,
+    ) -> crate::daemon_client::transport::BoxFuture<
+        '_,
+        crate::daemon_client::transport::TransportState,
+    > {
+        Box::pin(async move {
+            let write = self.session.write.lock().await;
+            crate::daemon_client::transport::TransportState {
+                generation: write.generation,
+                session_id: write.session_id.clone().unwrap_or_default(),
+                retired: write.retired,
             }
-        }
-    });
-    Ok((rx, handle))
+        })
+    }
+    fn send(
+        &self,
+        request: Value,
+        generation: u64,
+    ) -> crate::daemon_client::transport::BoxFuture<'_, Result<ReplyEnvelope, String>> {
+        Box::pin(
+            self.session
+                .send_with(request, true, Some(generation), false),
+        )
+    }
+    fn open_watch(
+        &self,
+        session: String,
+        run: String,
+        replay: bool,
+    ) -> crate::daemon_client::transport::BoxFuture<
+        '_,
+        Result<(mpsc::Receiver<Value>, tokio::task::JoinHandle<()>), String>,
+    > {
+        Box::pin(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let stream = self.open_session_stream(&session).await?;
+                follow_watch(stream, &session, &run, None, None, replay).await
+            })
+            .await
+            .map_err(|_| "session chat watch timed out".to_owned())?
+        })
+    }
+    fn chat_sender(&self) -> mpsc::UnboundedSender<ChatEvent> {
+        self.out.chat_tx.clone()
+    }
+    fn publish_raw(&self, frame: Value) {
+        let _ = self.out.raw_tx.send(frame);
+    }
 }
 
 fn check_response(response: &Value) -> Result<(), String> {
@@ -950,6 +908,7 @@ pub async fn connect() -> Result<
         mpsc::UnboundedReceiver<EventKind>,
         mpsc::UnboundedReceiver<ChatEvent>,
         mpsc::UnboundedReceiver<Value>,
+        String,
     ),
     String,
 > {
@@ -979,12 +938,11 @@ pub async fn connect() -> Result<
         Some(v) => v,
         None => return Err("executor closed connection during create_session".to_string()),
     };
-    let (session_id, chat_run_id) = parse_session_setup(&create_resp)?;
+    let (session_id, initial_run) = parse_session_setup(&create_resp)?;
 
     let control = Connection::new(
         control_reader,
         control_write_half,
-        None,
         None,
         Arc::clone(&out),
         #[cfg(test)]
@@ -1000,7 +958,6 @@ pub async fn connect() -> Result<
         session_reader,
         session_write_half,
         Some(session_id),
-        Some(chat_run_id),
         Arc::clone(&out),
         #[cfg(test)]
         false,
@@ -1017,6 +974,7 @@ pub async fn connect() -> Result<
         event_rx,
         chat_rx,
         raw_rx,
+        initial_run,
     ))
 }
 
@@ -1029,7 +987,7 @@ pub async fn connect() -> Result<
 async fn read_loop(
     mut reader: BufReader<OwnedReadHalf>,
     out: Arc<OutState>,
-    responses: Arc<Mutex<VecDeque<oneshot::Sender<Value>>>>,
+    responses: Arc<Mutex<VecDeque<oneshot::Sender<ReplyEnvelope>>>>,
 ) {
     loop {
         let value = match socket::read_json_line(&mut reader).await {
@@ -1786,6 +1744,210 @@ mod replay_fallback_tests {
 mod socketless_request_tests {
     use super::*;
 
+    async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(3), future)
+            .await
+            .expect("test timed out")
+    }
+
+    #[tokio::test]
+    async fn daemon_client_session_request_is_rejected_during_recreate_and_after_shutdown() {
+        daemon_client_retirement_rejects_without_writing(false).await;
+    }
+
+    #[tokio::test]
+    async fn daemon_client_generation_request_is_rejected_during_recreate_and_after_shutdown() {
+        daemon_client_retirement_rejects_without_writing(true).await;
+    }
+
+    async fn daemon_client_retirement_rejects_without_writing(generation_checked: bool) {
+        let (client, mut requests, _events, _chat, _raw) =
+            DaemonClient::fake_with_requests(json!({"session_id":"old", "chat_run_id":"reserved"}));
+        let client = Arc::new(client);
+        let generation = client.session_generation().await;
+        let recreating_client = client.clone();
+        let recreating = tokio::spawn(async move { recreating_client.recreate_session().await });
+        let close = bounded(requests.recv()).await.unwrap();
+        assert_eq!(
+            close.request,
+            json!({"op":"close_session", "session_id":"old"})
+        );
+
+        // Withhold the close reply: these must fail before recreation can finish.
+        assert_daemon_client_requests_rejected(&client, generation_checked, generation).await;
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(!recreating.is_finished());
+        close.reply.send(Ok(json!({"type":"closed"}))).unwrap();
+        let create = bounded(requests.recv()).await.unwrap();
+        assert_eq!(create.request, json!({"op":"create_session"}));
+        create
+            .reply
+            .send(Ok(json!({"session_id":"new", "chat_run_id":"fresh"})))
+            .unwrap();
+        assert_eq!(bounded(recreating).await.unwrap().unwrap(), "fresh");
+
+        bounded(client.shutdown()).await;
+        // Use the current generation so a stale-generation check cannot mask a
+        // missing retirement check after shutdown.
+        let generation = client.session_generation().await;
+        assert_daemon_client_requests_rejected(&client, generation_checked, generation).await;
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    async fn assert_daemon_client_requests_rejected(
+        client: &DaemonClient,
+        generation_checked: bool,
+        generation: u64,
+    ) {
+        for request in [
+            json!({"op":"status"}),
+            json!({"op":"chat", "target":"execution", "message":"hello"}),
+        ] {
+            let response = if generation_checked {
+                bounded(client.send_session_request_for_generation(request, generation)).await
+            } else {
+                bounded(client.send_session_request(request)).await
+            };
+            assert!(response.is_err(), "retired session request was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn default_chat_is_raw_transport_without_watch_or_identity_publication() {
+        use crate::daemon_client::transport::ChatTransport;
+        let (client, mut requests, _events, mut chat, mut raw) = DaemonClient::fake_with_requests(
+            json!({"session_id":"owner", "chat_run_id":"reserved"}),
+        );
+        let client = Arc::new(client);
+        let sender = client.clone();
+        let pending = tokio::spawn(async move {
+            sender
+                .send_session_request(json!({"op":"chat", "text":"hello"}))
+                .await
+        });
+        let request = requests.recv().await.unwrap();
+        assert_eq!(
+            request.request,
+            json!({"op":"chat", "text":"hello", "session_id":"owner"})
+        );
+        // No chat acknowledgment validation belongs in this transport.
+        request
+            .reply
+            .send(Ok(json!({"arbitrary":"reply"})))
+            .unwrap();
+        let response = pending.await.unwrap().unwrap();
+        assert_eq!(response, json!({"arbitrary":"reply"}));
+        assert!(chat.try_recv().is_err());
+        assert!(raw.try_recv().is_err());
+        let state = client.state().await;
+        assert_eq!(state.session_id, "owner");
+        assert_eq!(state.generation, 0);
+        assert!(!state.retired);
+        client.publish_raw(json!({"raw":true}));
+        assert_eq!(raw.recv().await.unwrap(), json!({"raw":true}));
+        client.shutdown().await;
+        assert!(client.state().await.retired);
+        assert!(client
+            .send_session_request(json!({"op":"status"}))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn open_watch_uses_injected_stream_and_captured_session() {
+        use crate::daemon_client::transport::ChatTransport;
+
+        for replay in [false, true] {
+            let (stream, peer) = tokio::net::UnixStream::pair().unwrap();
+            let (client, _peers) = DaemonClient::fake_with_aux_streams(
+                json!({"session_id":"current", "chat_run_id":"reserved"}),
+                vec![stream],
+            );
+            let server = tokio::spawn(async move {
+                let mut peer = BufReader::new(peer);
+                let request = socket::read_json_line(&mut peer).await.unwrap().unwrap();
+                assert_eq!(
+                    request,
+                    json!({"op":"watch", "scope":"run",
+                    "session_id":"captured", "id":"run", "replay":replay})
+                );
+                socket::write_json_line(
+                    peer.get_mut(),
+                    &json!({"type":"watched",
+                    "scope":"run", "id":"run", "replay":replay,
+                    "stage":null, "stage_run_id":null}),
+                )
+                .await
+                .unwrap();
+                socket::write_json_line(peer.get_mut(), &json!({"text":"frame"}))
+                    .await
+                    .unwrap();
+            });
+            let (mut frames, handle) =
+                bounded(client.open_watch("captured".into(), "run".into(), replay))
+                    .await
+                    .unwrap();
+            assert_eq!(bounded(frames.recv()).await, Some(json!({"text":"frame"})));
+            bounded(server).await.unwrap();
+            bounded(handle).await.unwrap();
+            assert!(client
+                .open_watch("captured".into(), "run".into(), replay)
+                .await
+                .unwrap_err()
+                .contains("no fake auxiliary stream available"));
+            client.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn every_reply_gets_delivery_order_without_mutating_wire_values() {
+        let rejected = json!({"type":"error", "message":"no", "__client_reply_order":42});
+        let first = stamp_reply(rejected.clone());
+        let second = stamp_reply(Value::Null);
+        assert!(first.order < second.order);
+        assert_eq!(first.value, rejected);
+        assert_eq!(second.value, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn ordinary_control_and_session_replies_are_unchanged() {
+        let (client, mut requests, _events, _chat, _raw) = DaemonClient::fake_with_requests(
+            json!({"session_id":"owner", "chat_run_id":"reserved"}),
+        );
+        let client = Arc::new(client);
+        for session in [false, true] {
+            for response in [
+                json!({"type":"ok", "__client_reply_order":17}),
+                json!({"type":"error", "message":"rejected"}),
+                json!([1, 2]),
+                Value::Null,
+            ] {
+                let sender = client.clone();
+                let pending = tokio::spawn(async move {
+                    if session {
+                        sender.send_session_request(json!({"op":"status"})).await
+                    } else {
+                        sender.send_control_request(json!({"op":"status"})).await
+                    }
+                });
+                requests
+                    .recv()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(Ok(response.clone()))
+                    .unwrap();
+                assert_eq!(pending.await.unwrap().unwrap(), response);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn overlapping_requests_have_independent_replies() {
         let (client, mut requests, _events, _chat, _raw) =
@@ -1815,7 +1977,8 @@ mod socketless_request_tests {
         assert_eq!(second.await.unwrap(), Err("second failed".into()));
         assert!(!first.is_finished());
         first_request.reply.send(Ok(json!({"first":true}))).unwrap();
-        assert_eq!(first.await.unwrap().unwrap(), json!({"first":true}));
+        let response = first.await.unwrap().unwrap();
+        assert_eq!(response, json!({"first":true}));
     }
 
     #[tokio::test]
@@ -1838,9 +2001,8 @@ mod socketless_request_tests {
             .reply
             .send(Ok(json!({"session_id":"new", "chat_run_id":"chat-new"})))
             .unwrap();
-        recreate.await.unwrap().unwrap();
+        assert_eq!(recreate.await.unwrap().unwrap(), "chat-new");
         assert_eq!(client.session_id().await, "new");
-        assert_eq!(client.chat_run_id().await, "chat-new");
         assert_eq!(client.session_generation().await, 1);
         assert!(client.input_epoch() > epoch);
         let stale = client
@@ -1878,24 +2040,23 @@ mod session_identity_tests {
     }
 
     #[tokio::test]
-    async fn restart_replaces_socket_and_both_identities() {
+    async fn restart_replaces_socket_session_and_generation() {
         let (client, _peers) = DaemonClient::fake_with_identity(json!({
             "session_id": "old-session", "chat_run_id": "reserved-old"
         }));
         assert_eq!(client.session_id().await, "old-session");
-        assert_eq!(client.chat_run_id().await, "reserved-old");
         let (stream, peer) = tokio::net::UnixStream::pair().unwrap();
         let (read, write) = stream.into_split();
-        let (session_id, chat_run_id) = parse_session_setup(&json!({
+        let (session_id, initial_run) = parse_session_setup(&json!({
             "session_id": "new-session", "chat_run_id": "registry-new"
         }))
         .unwrap();
         client
             .session
-            .restart(BufReader::new(read), write, session_id, chat_run_id)
+            .restart(BufReader::new(read), write, session_id)
             .await;
         assert_eq!(client.session_id().await, "new-session");
-        assert_eq!(client.chat_run_id().await, "registry-new");
+        assert_eq!(initial_run, "registry-new");
         assert_eq!(client.session_generation().await, 1);
         assert!(client
             .send_session_request_for_generation(json!({"op": "status"}), 0)
@@ -1912,7 +2073,8 @@ mod session_identity_tests {
         };
         let (response, ()) =
             tokio::join!(client.send_session_request(json!({"op": "status"})), server);
-        assert_eq!(response.unwrap(), json!({"ok": true}));
+        let response = response.unwrap();
+        assert_eq!(response, json!({"ok":true}));
         client.shutdown().await;
     }
 }

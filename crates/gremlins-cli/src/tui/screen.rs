@@ -2793,7 +2793,8 @@ mod tests {
 
     #[test]
     fn receipt_preserves_history_search_and_composer() {
-        use crate::tui::app::{ComposerAction, Execution};
+        use crate::daemon_client::Execution;
+        use crate::tui::app::ComposerAction;
 
         for success in [true, false] {
             let mut live = new_live(90, 20);
@@ -2844,7 +2845,8 @@ mod tests {
 
     #[test]
     fn background_receipt_preserves_composers_and_updates_only_its_transcript() {
-        use crate::tui::app::{ComposerAction, Execution, Target};
+        use crate::daemon_client::Execution;
+        use crate::tui::app::{ComposerAction, Target};
         for success in [true, false] {
             let mut live = new_live(90, 20);
             let mut app = App::new();

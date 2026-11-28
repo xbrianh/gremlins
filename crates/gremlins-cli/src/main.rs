@@ -26,6 +26,8 @@ use gremlins::schemas::bootstrap;
 use serde_json::Value;
 
 mod daemon_client;
+#[allow(dead_code)]
+mod daemon_connection;
 mod display;
 mod input;
 mod spawn;

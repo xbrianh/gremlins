@@ -1,8 +1,8 @@
 use std::{io, time::Instant};
 
 use super::{
-    app::App, finish_session_chat_request, new_reasoning_band, protocol, screen::LiveArea,
-    stats_title, SessionChatInterrupt, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
+    app::App, finish_session_chat_request, new_reasoning_band, screen::LiveArea, stats_title,
+    SessionChatInterrupt, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
 };
 
 pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
@@ -54,7 +54,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     interrupt: &mut SessionChatInterrupt,
     event: gremlins_magic_bus::EventKind,
     turn: Option<String>,
-    execution: Option<protocol::Execution>,
+    execution: Option<crate::daemon_client::Execution>,
 ) -> io::Result<()> {
     let session_chat = app.session_chat_target();
     if turn.is_none() {

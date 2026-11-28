@@ -4,7 +4,7 @@ pub mod buffer;
 mod chat_context;
 mod chat_prefetch;
 #[allow(dead_code)]
-pub mod client;
+use crate::daemon_connection as client;
 pub mod commands;
 pub mod completion;
 pub mod editor;
@@ -17,7 +17,7 @@ pub mod motif;
 mod protocol;
 pub mod screen;
 pub mod theme;
-mod watch_replay;
+pub(crate) mod watch_replay;
 pub mod widgets;
 
 #[cfg(test)]
@@ -70,7 +70,7 @@ type ChatModelQuery = (u64, Result<Option<String>, String>);
 struct AttachmentFrame {
     generation: u64,
     target: Target,
-    execution: Option<protocol::Execution>,
+    execution: Option<crate::daemon_client::Execution>,
     value: serde_json::Value,
 }
 
@@ -80,7 +80,7 @@ struct Attachment {
     control_sequence: u64,
     task: Option<AbortOnDrop>,
     target: Option<Target>,
-    execution: Option<protocol::Execution>,
+    execution: Option<crate::daemon_client::Execution>,
     observed_sequences: HashMap<Target, SequenceRanges>,
     client: Option<Arc<client::DaemonClient>>,
     receipts: Option<mpsc::UnboundedSender<AttachmentFrame>>,
@@ -149,8 +149,8 @@ impl Attachment {
 }
 
 /// Select the daemon's reserved session chat before any watch rows arrive.
-async fn install_session_chat(app: &mut App, client: &client::DaemonClient) {
-    app.set_chat_run_id(client.chat_run_id().await);
+async fn install_session_chat(app: &mut App, session: &crate::daemon_client::DaemonSession) {
+    app.set_chat_run_id(session.chat_run_id().await);
     app.selected_target = app.session_chat_target();
 }
 
@@ -367,7 +367,7 @@ fn pin_exact_execution(app: &mut App, target: &Target, attachment: &mut Attachme
         .live_executions
         .values()
         .find(|e| e.target() == *target && e.stage_type == "agent")
-        .map(|e| protocol::Execution {
+        .map(|e| crate::daemon_client::Execution {
             run_id: e.run_id.clone(),
             stage_run_id: e.stage_run_id.clone(),
             nonce: 0,
@@ -1244,7 +1244,7 @@ fn build_chat_request(
 fn send_chat_input<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
     app: &mut App,
-    client: &Arc<client::DaemonClient>,
+    session: &crate::daemon_client::DaemonSession,
     input: String,
     turn_gen: &mut u64,
     session_generation: u64,
@@ -1263,7 +1263,8 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     let turn_id = turn_gen.to_string();
     app.set_conversation_status(app.session_chat_target(), ConversationStatus::Running);
     app.conversations.begin_session_chat_turn(turn_id.clone());
-    let client_for_chat = Arc::clone(client);
+    let client_for_chat = Arc::clone(session.client());
+    let chat = session.chat_handle();
     let chat_tx = client_for_chat.chat_sender();
     // The operator's project root, resolved the same way the info bar does.
     let project_root = gremlins::config::project_root();
@@ -1333,10 +1334,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
             &env,
             &active_skills,
         );
-        match client_for_chat
-            .send_session_request_for_generation(request, session_generation)
-            .await
-        {
+        match chat.submit(request, session_generation).await {
             Ok(resp) => {
                 // A chat ack is `{"type":"ok",...}`; an error response is
                 // `{"type":"error",...}`. Surface a setup failure as a chat
@@ -1731,7 +1729,7 @@ struct LoopSnapshot {
     session_recreating: bool,
     reset_rejection: Option<&'static str>,
     session_turn: Option<String>,
-    session_execution: Option<protocol::Execution>,
+    session_execution: Option<crate::daemon_client::Execution>,
     session_transcript: String,
     session_response: String,
     old_session_transcript: String,
@@ -1808,7 +1806,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     app.input_history = load_history();
 
     // ── Connect to the daemon socket ──────────────────────────────
-    install_session_chat(&mut app, &client).await;
+    install_session_chat(&mut app, session).await;
 
     // ── Initial state snapshot ────────────────────────────────────
     match client
@@ -2447,11 +2445,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         // `/clear` requests until the replacement
                                         // session socket is installed. Recreate
                                         // requests are also serialized inside
-                                        // `DaemonClient::recreate_session`.
-                                        let c = Arc::clone(&client);
+                                        // `DaemonSession::recreate_session`.
+                                        let recreate = session.recreate_session();
                                         let tx = reset_tx.clone();
                                         tokio::spawn(async move {
-                                            let result = c.recreate_session().await;
+                                            let result = recreate.await;
                                             let _ = tx.send(result);
                                         });
                                     }
@@ -2549,7 +2547,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 send_chat_input(
                                     live_area,
                                     &mut app,
-                                    &client,
+                                    session,
                                     input,
                                     &mut turn_gen,
                                     session_generation,
@@ -2932,7 +2930,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
             // ── Session recreation completion ─────────────
             Some(result) = reset_rx.recv() => {
-                let new_chat_id = client.chat_run_id().await;
+                let new_chat_id = session.chat_run_id().await;
                 if install_reset_reply(&mut app, live_area, new_chat_id, result) {
                         let c = Arc::clone(&client);
                         let tx = model_tx.clone();
@@ -3306,7 +3304,7 @@ mod attachment_tests {
         live.select_conversation(&mut app, target.clone());
         app.conversations.set_execution(
             target.clone(),
-            Some(protocol::Execution {
+            Some(crate::daemon_client::Execution {
                 run_id: "run".into(),
                 stage_run_id: "execution".into(),
                 nonce: 7,
@@ -4341,7 +4339,8 @@ mod tests {
 
     #[test]
     fn editor_allows_writable_correction_while_session_chat_is_running() {
-        use super::{app::Execution, selected_session_chat_turn_active, ComposerAction, Target};
+        use super::{selected_session_chat_turn_active, ComposerAction, Target};
+        use crate::daemon_client::Execution;
 
         let mut app = App::new();
         app.conversations
@@ -4392,7 +4391,8 @@ mod tests {
 
     #[test]
     fn hard_interrupt_retires_session_chat_turn_without_dismissing_its_correction() {
-        use super::{app::Execution, clear_active_turn_ui, ComposerAction, LiveArea};
+        use super::{clear_active_turn_ui, ComposerAction, LiveArea};
+        use crate::daemon_client::Execution;
         use ratatui::backend::TestBackend;
 
         let mut app = App::new();

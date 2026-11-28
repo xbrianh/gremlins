@@ -1,4 +1,5 @@
-use super::{app::App, protocol::Execution, reconcile_session_chat_follow, Attachment, Target};
+use super::{app::App, reconcile_session_chat_follow, Attachment, Target};
+use crate::daemon_client::Execution;
 
 #[test]
 fn identity_ack_retires_selected_passive_follow_without_retiring_session_owner() {

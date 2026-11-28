@@ -1,6 +1,7 @@
 //! Resolve operator input against the current execution when Enter is pressed.
 
-use super::{Execution, InputBuffer, Target};
+use super::{InputBuffer, Target};
+use crate::daemon_client::Execution;
 use std::collections::HashMap;
 
 #[derive(Debug, Eq, PartialEq)]

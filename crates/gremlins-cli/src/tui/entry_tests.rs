@@ -17,12 +17,13 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn own_client(client: client::DaemonClient) -> crate::daemon_client::DaemonSession {
+    fn own_client(client: client::DaemonClient, run: &str) -> crate::daemon_client::DaemonSession {
         crate::daemon_client::DaemonSession::from_client(
             client,
             mpsc::unbounded_channel().1,
             mpsc::unbounded_channel().1,
             mpsc::unbounded_channel().1,
+            run.into(),
         )
     }
 
@@ -31,7 +32,7 @@ impl Fixture {
             json!({"session_id":"test", "chat_run_id":"session_chat"}),
         );
         let (tx, rx) = mpsc::unbounded_channel();
-        let session = Self::own_client(client);
+        let session = Self::own_client(client, "session_chat");
         Self {
             app: {
                 let mut app = App::new();
@@ -75,7 +76,7 @@ impl Fixture {
             json!({"session_id":"test", "chat_run_id":"session_chat"}),
             streams,
         );
-        f.session = Self::own_client(client);
+        f.session = Self::own_client(client, "session_chat");
         f.client = f.session.client().clone();
         f.peers = peers;
         f
@@ -293,7 +294,7 @@ async fn watch_enter_commits_identity_only_after_preview_is_selected() {
 #[tokio::test]
 async fn reserved_session_chat_row_is_enterable_before_first_run_snapshot() {
     let mut f = Fixture::new();
-    install_session_chat(&mut f.app, &f.client).await;
+    install_session_chat(&mut f.app, &f.session).await;
     assert!(f.app.active_runs.is_empty());
     assert_eq!(f.app.watch_ids(), vec!["session_chat"]);
     f.app.replace_input("reserved draft");
@@ -588,7 +589,7 @@ async fn exact_inline_watch_renders_identity_free_lag_warning_but_rejects_siblin
 #[tokio::test]
 async fn session_chat_selection_preserves_idle_and_streaming_drafts_without_attachment_or_send() {
     let mut f = Fixture::new();
-    install_session_chat(&mut f.app, &f.client).await;
+    install_session_chat(&mut f.app, &f.session).await;
     f.app
         .upsert_run_from_ls(&json!({"id":"session_chat", "status":"running"}));
     f.app.replace_input("unsent session_chat draft");
@@ -606,7 +607,7 @@ async fn session_chat_selection_preserves_idle_and_streaming_drafts_without_atta
     assert!(f.attachment.task.is_none());
     assert!(!f.control("/continue"));
     f.assert_unsent();
-    let owner = protocol::Execution {
+    let owner = crate::daemon_client::Execution {
         run_id: "session_chat".into(),
         stage_run_id: "owner".into(),
         nonce: 7,
@@ -643,7 +644,7 @@ async fn session_chat_selection_preserves_idle_and_streaming_drafts_without_atta
 #[tokio::test]
 async fn session_install_uses_authoritative_identity_before_turn_started() {
     let mut f = Fixture::new();
-    install_session_chat(&mut f.app, &f.client).await;
+    install_session_chat(&mut f.app, &f.session).await;
     assert_eq!(f.app.chat_run_id.as_deref(), Some("session_chat"));
     f.app
         .conversations
@@ -676,6 +677,7 @@ async fn session_install_uses_authoritative_identity_before_turn_started() {
     let (replacement, _peers) = client::DaemonClient::fake_with_identity(
         json!({"session_id":"sess-other", "chat_run_id":"chat-reserved"}),
     );
+    let mut replacement = Fixture::own_client(replacement, "chat-reserved");
     install_session_chat(&mut f.app, &replacement).await;
     assert_eq!(f.app.chat_run_id.as_deref(), Some("chat-reserved"));
     for (run_id, expected) in [
@@ -701,7 +703,7 @@ async fn session_install_uses_authoritative_identity_before_turn_started() {
         f.attachment.invalidate(&mut f.app);
     }
     f.assert_unsent();
-    replacement.shutdown().await;
+    replacement.close().await;
     f.client.shutdown().await;
 }
 
@@ -732,7 +734,7 @@ async fn session_chat_selection_without_run_is_passive() {
 #[tokio::test]
 async fn watch_enter_exact_invocation_outside_retention_is_passive_and_isolates_drafts() {
     let mut f = Fixture::with_watch_socket(2);
-    install_session_chat(&mut f.app, &f.client).await;
+    install_session_chat(&mut f.app, &f.session).await;
     f.app.replace_input("session_chat private draft");
     f.app
         .upsert_run_from_ls(&json!({"id":"run", "stage":"newer", "status":"running"}));
@@ -948,7 +950,7 @@ async fn opening_inline_follow_preserves_passive_replay_until_incomplete_checkpo
 #[tokio::test]
 async fn watch_authoritative_session_chat_preserves_idle_and_streaming_drafts_without_socket() {
     let mut f = Fixture::with_socket();
-    install_session_chat(&mut f.app, &f.client).await;
+    install_session_chat(&mut f.app, &f.session).await;
     assert_eq!(f.app.chat_run_id.as_deref(), Some("session_chat"));
     for streaming in [false, true] {
         f.app.active_request = streaming;
@@ -1110,7 +1112,12 @@ impl Fixture {
         self.live.submit_prompt(format!("prompt {turn}"));
     }
 
-    fn session_chat_output(&mut self, turn: &str, text: &str, execution: protocol::Execution) {
+    fn session_chat_output(
+        &mut self,
+        turn: &str,
+        text: &str,
+        execution: crate::daemon_client::Execution,
+    ) {
         self.session_chat_event(
             turn,
             json!({"type":"stream_chunk","text":text}),
@@ -1122,7 +1129,7 @@ impl Fixture {
         &mut self,
         turn: &str,
         value: Value,
-        execution: Option<protocol::Execution>,
+        execution: Option<crate::daemon_client::Execution>,
     ) {
         apply_session_chat_event(
             &mut self.app,
@@ -1151,7 +1158,7 @@ impl Fixture {
         send_chat_input(
             &mut self.live,
             &mut self.app,
-            &self.client,
+            &self.session,
             input,
             generation,
             0,
@@ -1164,7 +1171,7 @@ impl Fixture {
     fn session_chat_bus(&mut self, frame: Value) {
         let turn = frame["correlation_turn"].as_str().unwrap().to_owned();
         let execution = (frame["stage_type"] == "agent")
-            .then(|| protocol::Execution::from_bus_frame(&frame))
+            .then(|| crate::daemon_client::Execution::from_bus_frame(&frame))
             .flatten();
         self.session_chat_event(&turn, frame, execution);
     }
@@ -1174,7 +1181,7 @@ impl Fixture {
     async fn connect_session_chat_queues(
         &mut self,
     ) -> (
-        mpsc::UnboundedReceiver<client::ChatEvent>,
+        mpsc::UnboundedReceiver<crate::daemon_client::ChatEvent>,
         mpsc::UnboundedReceiver<Value>,
     ) {
         let listener = socket::bind_socket(&gremlins::config::state_root()).unwrap();
@@ -1197,9 +1204,10 @@ impl Fixture {
             [control.into_inner(), session]
         };
         let (connected, peers) = tokio::join!(client::connect(), server);
-        let (client, events, chat, raw) = connected.unwrap();
+        let (client, events, chat, raw, run) = connected.unwrap();
         self.session.close().await;
-        self.session = crate::daemon_client::DaemonSession::from_client(client, events, chat, raw);
+        self.session =
+            crate::daemon_client::DaemonSession::from_client(client, events, chat, raw, run);
         self.client = self.session.client().clone();
         let chat = self.session.take_chat_rx();
         let raw = self.session.take_raw_rx();
@@ -1257,8 +1265,8 @@ impl Fixture {
     }
 }
 
-fn session_chat_execution() -> protocol::Execution {
-    protocol::Execution {
+fn session_chat_execution() -> crate::daemon_client::Execution {
+    crate::daemon_client::Execution {
         run_id: "session_chat".into(),
         stage_run_id: "exec-A".into(),
         nonce: 23,
@@ -1390,7 +1398,7 @@ async fn session_chat_rejected_corrections_recover_in_transcript_and_require_exp
 async fn session_chat_late_terminals_cannot_finish_or_rebind_active_replacement() {
     let mut f = Fixture::new();
     f.start_session_chat("B");
-    let b = protocol::Execution {
+    let b = crate::daemon_client::Execution {
         stage_run_id: "exec-B".into(),
         nonce: 24,
         ..session_chat_execution()
@@ -1521,7 +1529,7 @@ async fn session_chat_late_delivery_for_a_cannot_clear_b_draft() {
     f.session_chat_event(
         "B",
         json!({"type":"stream_chunk","text":"B"}),
-        Some(protocol::Execution {
+        Some(crate::daemon_client::Execution {
             stage_run_id: "exec-B".into(),
             nonce: 24,
             ..session_chat_execution()
@@ -1761,7 +1769,7 @@ async fn session_chat_authoritative_identity_and_display_events_render_output_on
             assert!(f.app.active_request);
             assert_eq!(f.app.conversations.session_chat_turn(), Some("1"));
         }
-        let execution = protocol::Execution {
+        let execution = crate::daemon_client::Execution {
             run_id: id.into(),
             stage_run_id: "early-exec".into(),
             nonce: 0,
@@ -1903,7 +1911,7 @@ async fn session_chat_terminal_presentation_allows_fresh_turn_without_losing_dra
         assert!(!f.submit(&tx), "{mode}: fresh prompt refused");
         assert_eq!(f.app.input.text(), "second prompt");
         f.start_session_chat("B");
-        let b = protocol::Execution {
+        let b = crate::daemon_client::Execution {
             run_id: "session_chat".into(),
             stage_run_id: "exec-B".into(),
             nonce: 24,
@@ -2502,7 +2510,7 @@ async fn returning_session_chat_routes_parked_text_only_to_current_live_b() {
     f.session_chat_output(
         "B",
         "B working",
-        protocol::Execution {
+        crate::daemon_client::Execution {
             run_id: "session_chat".into(),
             stage_run_id: "exec-B".into(),
             nonce: 0,

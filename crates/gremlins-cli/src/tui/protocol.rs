@@ -1,6 +1,8 @@
-//! Native bus identities and exact execution input requests.
+//! Native bus identities.
 
-use serde_json::{json, Value};
+use serde_json::Value;
+
+use crate::daemon_client::Execution;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Invocation {
@@ -25,14 +27,6 @@ pub(super) fn invocation_from_frame(frame: &Value) -> Option<Invocation> {
     })
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct Execution {
-    pub run_id: String,
-    pub stage_run_id: String,
-    // Zero denotes an unpinned native bus identity; never send it as a nonce.
-    pub nonce: u64,
-}
-
 impl Execution {
     /// Native watch identity, independent of debugger attachment metadata.
     pub(super) fn from_bus_frame(frame: &Value) -> Option<Self> {
@@ -43,31 +37,21 @@ impl Execution {
             nonce: 0,
         })
     }
-
-    pub(super) fn input_request(&self, session: &str, req_id: &str) -> Value {
-        let mut request = json!({"op":"input", "session_id":session,
-            "id":self.run_id, "stage_run_id":self.stage_run_id, "req_id":req_id});
-        if self.nonce != 0 {
-            request["nonce"] = json!(self.nonce);
-        }
-        request
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn native_bus_identity_needs_no_debugger_metadata() {
         let frame = json!({"type":"stream_chunk", "run_id":"session_chat", "stage":"chat",
             "stage_run_id":"invocation", "sequence":12, "text":"hello"});
         let execution = Execution::from_bus_frame(&frame).unwrap();
-        assert_eq!(
-            execution.input_request("owner", "7"),
-            json!({"op":"input",
-            "session_id":"owner", "id":"session_chat", "stage_run_id":"invocation", "req_id":"7"})
-        );
+        assert_eq!(execution.run_id, "session_chat");
+        assert_eq!(execution.stage_run_id, "invocation");
+        assert_eq!(execution.nonce, 0);
         for key in ["run_id", "stage_run_id"] {
             for value in [Value::Null, json!(""), json!(" "), json!(9)] {
                 let mut invalid = frame.clone();
@@ -75,8 +59,5 @@ mod tests {
                 assert!(Execution::from_bus_frame(&invalid).is_none());
             }
         }
-        let mut pinned = execution;
-        pinned.nonce = 9;
-        assert_eq!(pinned.input_request("owner", "7")["nonce"], 9);
     }
 }

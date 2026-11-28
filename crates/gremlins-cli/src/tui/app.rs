@@ -3,7 +3,8 @@ use std::collections::HashMap;
 mod conversations;
 
 const PENDING_SESSION_ID: &str = "tui-session-pending";
-pub(crate) use super::protocol::Execution;
+#[cfg(test)]
+use crate::daemon_client::Execution;
 pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
 
 use crate::tui::completion::CompletionState;

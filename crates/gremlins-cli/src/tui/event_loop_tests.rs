@@ -94,7 +94,11 @@ impl Harness {
         let (watch_selection_override, selection_rx) = mpsc::unbounded_channel();
         let io = LoopIo {
             session: crate::daemon_client::DaemonSession::from_client(
-                client, event_rx, chat_rx, raw_rx,
+                client,
+                event_rx,
+                chat_rx,
+                raw_rx,
+                "session_chat".into(),
             ),
             ct_rx,
             suspend_handle: SuspendHandle::new().0,
@@ -251,8 +255,13 @@ async fn daemon_session_close_is_idempotent() {
             json!({"session_id":"test", "chat_run_id":"session_chat"}),
             Vec::new(),
         );
-    let mut daemon =
-        crate::daemon_client::DaemonSession::from_client(client, event_rx, chat_rx, raw_rx);
+    let mut daemon = crate::daemon_client::DaemonSession::from_client(
+        client,
+        event_rx,
+        chat_rx,
+        raw_rx,
+        "session_chat".into(),
+    );
     let client = Arc::clone(daemon.client());
     daemon.close().await;
     assert!(client.chat_sender().is_closed());
@@ -321,7 +330,11 @@ async fn resize_error_closes_control_and_session_sockets() {
     let (_selection_tx, selection_rx) = mpsc::unbounded_channel();
     let io = LoopIo {
         session: crate::daemon_client::DaemonSession::from_client(
-            client, event_rx, chat_rx, raw_rx,
+            client,
+            event_rx,
+            chat_rx,
+            raw_rx,
+            "session_chat".into(),
         ),
         ct_rx,
         suspend_handle: SuspendHandle::new().0,

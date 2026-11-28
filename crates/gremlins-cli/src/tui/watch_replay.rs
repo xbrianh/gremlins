@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::tui::client::DaemonClient;
+use crate::daemon_connection::DaemonClient;
 use crate::tui::AbortOnDrop;
 
 fn find_in_tree(stages: &Value, name: &str) -> Option<String> {
