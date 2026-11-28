@@ -761,7 +761,7 @@ impl App {
             self.replay_executions.insert(source, replay);
             return;
         }
-        if kind == "history_gap" {
+        if matches!(kind, "history_gap" | "lagged") {
             let replay = self
                 .replay_executions
                 .entry(source)

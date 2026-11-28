@@ -95,7 +95,8 @@ pub(crate) async fn handle_create_session(
 
 // Query ops
 pub(crate) use query::{
-    handle_artifact, handle_info, handle_ls, handle_snapshot, handle_status, resolve_store_for_id,
+    handle_artifact, handle_definition, handle_info, handle_ls, handle_snapshot, handle_status,
+    resolve_store_for_id,
 };
 
 // Model ops

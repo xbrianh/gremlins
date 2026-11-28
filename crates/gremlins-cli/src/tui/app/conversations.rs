@@ -131,11 +131,6 @@ impl Conversations {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn snapshot_execution(&self, target: &Target) -> Option<Execution> {
-        self.live.get(target).cloned()
-    }
-
     pub fn submit(&mut self, target: &Target, input: &InputBuffer) -> ComposerAction {
         if input.is_empty() {
             return ComposerAction::Blocked("empty draft");

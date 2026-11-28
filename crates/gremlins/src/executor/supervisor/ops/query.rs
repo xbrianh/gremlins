@@ -161,6 +161,46 @@ pub(crate) async fn handle_status(request: &Value, registry: &Arc<RunRegistry>) 
 // info
 // ---------------------------------------------------------------------------
 
+pub(crate) async fn handle_definition(request: &Value, registry: &Arc<RunRegistry>) -> Value {
+    use std::io::Read;
+
+    let id = match valid_id(request) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let _guard = registry.acquire_id_lock(id).await;
+    let store = match resolve_store_for_id(id, registry).await {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let bytes = match store
+        .read_field("definition_revision")
+        .and_then(|value| value.as_str().map(str::to_owned))
+    {
+        Some(revision) => store.read_definition_revision(&revision),
+        None => store
+            .open("definition.json", state::BlobMode::Read)
+            .map_err(|error| error.to_string())
+            .and_then(|mut reader| {
+                let mut bytes = Vec::new();
+                reader
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                Ok(bytes)
+            }),
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return error_response(&format!("gremlin {id}: cannot read definition: {error}"))
+        }
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(definition) => ok_response(serde_json::json!({"id": id, "definition": definition})),
+        Err(error) => error_response(&format!("gremlin {id}: invalid definition: {error}")),
+    }
+}
+
 pub(crate) async fn handle_info(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
         Ok(id) => id,

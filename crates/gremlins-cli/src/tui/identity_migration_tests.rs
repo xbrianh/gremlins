@@ -32,6 +32,100 @@ fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
 }
 
 #[test]
+fn acknowledgments_only_migrate_the_latest_submitted_turn_without_restarting_it() {
+    for completed in [false, true] {
+        let mut app = App::new();
+        let mut live = live_area(&app);
+        app.conversations.begin_session_chat_turn("latest".into());
+        if completed {
+            app.conversations.retire_session_chat_turn();
+        }
+        let original = app.session_chat_target();
+        for turn in ["old", ""] {
+            apply_session_chat_identity(
+                &mut app,
+                &mut live,
+                &json!({"type":"session_chat_run_identity", "turn":turn, "id":"stale"}),
+            );
+            assert_eq!(app.session_chat_target(), original);
+        }
+        apply_session_chat_identity(
+            &mut app,
+            &mut live,
+            &json!({"type":"session_chat_run_identity", "turn":"latest", "id":"replacement"}),
+        );
+        assert_eq!(app.session_chat_target(), run("replacement"));
+        assert_eq!(
+            app.conversations.session_chat_turn(),
+            (!completed).then_some("latest")
+        );
+        assert_eq!(app.conversations.latest_session_chat_turn(), Some("latest"));
+    }
+}
+
+#[test]
+fn aggregate_inline_watch_routes_child_frames_by_subscription() {
+    let mut app = App::new();
+    let mut live = live_area(&app);
+    app.watch_following = Some("pipeline-root".into());
+    live.show_runs();
+    let frame = json!({"type":"transport_error", "run_id":"child-run", "reason":"child failure"});
+    super::apply_watch_frame(&mut app, &mut live, &frame, 8, &Some(9));
+    assert!(app.watch_follow_error.is_none());
+    super::apply_watch_frame(&mut app, &mut live, &frame, 9, &Some(9));
+    assert_eq!(app.watch_follow_error.as_deref(), Some("child failure"));
+}
+
+#[test]
+fn late_start_does_not_revive_a_retired_turn() {
+    let mut app = App::new();
+    let mut live = live_area(&app);
+    app.conversations.begin_session_chat_turn("retired".into());
+    app.conversations.retire_session_chat_turn();
+    apply_session_chat_event(
+        &mut app,
+        &mut live,
+        &mut SessionChatInterrupt::default(),
+        gremlins_magic_bus::EventKind::TurnStarted {
+            stage_run_id: "stage".into(),
+        },
+        Some("retired".into()),
+        None,
+    )
+    .unwrap();
+    assert!(app.conversations.session_chat_turn().is_none());
+}
+
+#[test]
+fn submission_failure_only_ends_its_own_turn() {
+    let mut app = App::new();
+    let mut live = live_area(&app);
+    app.conversations.begin_session_chat_turn("current".into());
+    app.active_request = true;
+    for turn in ["stale", "current"] {
+        apply_session_chat_event(
+            &mut app,
+            &mut live,
+            &mut SessionChatInterrupt::default(),
+            gremlins_magic_bus::EventKind::Error {
+                message: format!("failed {turn}"),
+                turn: None,
+            },
+            Some(turn.into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            app.conversations.session_chat_turn(),
+            (turn == "stale").then_some("current")
+        );
+    }
+    let text = rendered(&app, &mut live);
+    assert!(text.contains("failed current"));
+    assert!(!text.contains("failed stale"));
+}
+
+#[test]
 fn late_earlier_turn_done_does_not_end_current_turn() {
     let mut app = App::new();
     let target = app.session_chat_target();
@@ -127,6 +221,57 @@ fn turnless_warning_is_displayed_independent_of_active_turn() {
 }
 
 #[test]
+fn routed_gap_rejects_retired_identity_and_preserves_other_conversation() {
+    let mut app = App::new();
+    app.set_chat_run_id("retired".into());
+    let mut live = live_area(&app);
+    app.set_chat_run_id("current".into());
+    live.select_conversation(&mut app, run("other"));
+    app.replace_input("other draft");
+    for id in ["retired", "current"] {
+        super::apply_routed_chat_event(
+            &mut app,
+            &mut live,
+            &mut SessionChatInterrupt::default(),
+            gremlins_magic_bus::EventKind::SystemWarning {
+                message: crate::daemon_client::chat::DISCONTINUITY_NOTICE.into(),
+                turn: None,
+            },
+            None,
+            Some(crate::daemon_client::ChatRoute::Discontinuity { run_id: id.into() }),
+        )
+        .unwrap();
+    }
+    assert_eq!(app.selected_target, run("other"));
+    assert_eq!(app.input.text(), "other draft");
+    assert!(app.conversations.session_chat_turn().is_none());
+    assert!(!rendered(&app, &mut live).contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+    live.select_conversation(&mut app, run("retired"));
+    assert!(!rendered(&app, &mut live).contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+    live.select_conversation(&mut app, run("current"));
+    assert!(rendered(&app, &mut live).contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+}
+
+#[test]
+fn reset_preserves_background_attachment() {
+    let mut app = App::new();
+    let mut live = live_area(&app);
+    let mut attachment = super::Attachment {
+        target: Some(run("background")),
+        subscription: Some(42),
+        ..Default::default()
+    };
+    assert!(super::initiate_session_reset(
+        &mut app,
+        &mut live,
+        &mut attachment
+    ));
+    assert_eq!(attachment.subscription, Some(42));
+    assert_eq!(attachment.target, Some(run("background")));
+    assert_eq!(attachment.generation, 0);
+}
+
+#[test]
 fn app_preinstall_identity_is_nonempty_and_has_consistent_ownership() {
     let app = App::new();
     let id = app.chat_run_id.as_deref().expect("preinstall identity");
@@ -200,7 +345,6 @@ fn selected_destination_migration_loads_source_transcript_status_and_model_not_d
         &mut live,
         &json!({"type":"session_chat_run_identity", "generation":7,
             "turn":"turn", "id":"replacement"}),
-        7,
     );
 
     assert_eq!(app.selected_target, destination);

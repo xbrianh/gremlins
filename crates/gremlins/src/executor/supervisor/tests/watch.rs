@@ -15,6 +15,9 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::socket;
 use crate::executor::supervisor::{handle_connection, session::handle_session_aux, CancelToken};
 
+use crate::executor::state::BlobMode;
+use std::io::Write;
+
 const LIMIT: Duration = Duration::from_secs(5);
 const SESSION: &str = "sess-watch-tests";
 
@@ -415,6 +418,77 @@ async fn control_and_verified_aux_replay_retained_events_once_before_live_barrie
         // A second ordered barrier also rules out duplicate live delivery.
         assert_wire(&peer.frame().await, &identity, &terminal);
         peer.closed().await;
+        registry.stop_run(&id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn incomplete_watch_serves_disk_tails_without_covering_retained_or_live_sequences() {
+    // Force an incomplete global journal without filling this run's history.
+    let foreign = CorrId::new().with_run("watch-tail-eviction");
+    for _ in 0..16_385 {
+        emit_corr_event(
+            &foreign,
+            EventKind::RunStopped {
+                id: "watch-tail-eviction".into(),
+            },
+        );
+    }
+    for aux in [false, true] {
+        let id = format!("watch-tail-{aux}");
+        let (registry, _gremlin, _dir) = live(&id).await;
+        let store = registry.get_run_store(&id).await.unwrap();
+        store
+            .initialize_definition(
+                &serde_json::to_vec(&json!({
+                    "default_model":"cmd/true", "stages":[
+                        {"name":"build", "type":"exec", "options":{"cmds":["true"]}}
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .open("command_logs/exec-build.log", BlobMode::Write)
+            .unwrap()
+            .write_all(b"disk-only tail\n")
+            .unwrap();
+        let identity = corr(&id, "build", "execution");
+        emit_corr_event(&identity, tool());
+        let mut peer =
+            Peer::watch(&registry, aux, &id, json!({"replay":true,"stage":"build"})).await;
+        emit_corr_event(&identity, tool());
+        assert_eq!(peer.frame().await["type"], "history_gap");
+        let tail = peer.frame().await;
+        assert_eq!(tail["type"], "persisted_tail");
+        assert_eq!(tail["blob"], "command_logs/exec-build.log");
+        assert_eq!(tail["lines"], json!(["disk-only tail"]));
+        assert_eq!(tail["through_sequence"], Value::Null);
+        assert_eq!(tail["covered_sequences"], Value::Null);
+        assert!(tail.get("sequence").is_none());
+        assert!(tail.get("stage_run_id").is_none());
+        let retained = assert_wire(&peer.frame().await, &identity, &tool());
+        let checkpoint = peer.frame().await;
+        assert_eq!(checkpoint["type"], "replay_checkpoint");
+        assert_eq!(checkpoint["complete"], false);
+        let cut = checkpoint["through_sequence"].as_u64().unwrap();
+        assert!(cut >= retained);
+        assert!(assert_wire(&peer.frame().await, &identity, &tool()) > cut);
+        drop(peer);
+
+        // Exact execution selection must never borrow an unscoped disk tail.
+        let mut exact = Peer::watch(
+            &registry,
+            aux,
+            &id,
+            json!({"replay":true,"stage":"build","stage_run_id":"execution"}),
+        )
+        .await;
+        assert_eq!(exact.frame().await["type"], "history_gap");
+        assert_wire(&exact.frame().await, &identity, &tool());
+        assert_wire(&exact.frame().await, &identity, &tool());
+        assert_eq!(exact.frame().await["type"], "replay_checkpoint");
+        drop(exact);
         registry.stop_run(&id).await.unwrap();
     }
 }

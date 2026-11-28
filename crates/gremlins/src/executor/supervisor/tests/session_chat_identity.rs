@@ -205,6 +205,89 @@ async fn create_session_unused_session_chat_reservation_is_owned_and_torn_down()
     assert!(sessions.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn replace_chat_waits_for_active_turn_retires_parked_run_and_keeps_session() {
+    let (_sandbox, project_root, _) = sandbox_dirs(None);
+    let (registry, _) = spawn_test_actor().await;
+    let sessions: super::super::SessionRegistry = Default::default();
+    let (response, session) = reserved_session(&registry, &sessions).await;
+    let handle = super::super::chat::resolve_chat_handle(
+        &registry,
+        &session,
+        &model("cmd/echo"),
+        "helpful",
+        &project_root,
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+    let old_id = handle.id.clone();
+    assert!(session.get_chat_gremlin_keys().await.contains(&old_id));
+    let cancel = super::super::CancelToken::new();
+    let (done_tx, done_rx) = watch::channel(false);
+    session
+        .set_current_turn(super::super::CurrentTurn {
+            id: old_id.clone(),
+            turn: Some("held".into()),
+            cancel: cancel.clone(),
+            done: done_rx,
+            hard: Arc::new(AtomicBool::new(false)),
+            stage_run_id: None,
+        })
+        .await;
+    let replacing = session.clone();
+    let mut replacement = tokio::spawn(async move { replacing.replace_chat().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cancel.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut replacement)
+            .await
+            .is_err()
+    );
+    assert!(registry.contains_run(&old_id).await);
+    assert!(session.get_chat_ids().await.is_empty());
+    assert!(session.get_chat_run_id().await.is_none());
+    done_tx.send(true).unwrap();
+    let new_id = tokio::time::timeout(Duration::from_secs(5), replacement)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_ne!(new_id, old_id);
+    assert!(!registry.contains_run(&old_id).await);
+    assert!(!registry.contains_run(&new_id).await);
+    assert_eq!(session.get_chat_ids().await, vec![new_id.clone()]);
+    assert_eq!(session.get_chat_run_id().await, Some(new_id));
+    assert!(session.get_chat_gremlin_keys().await.is_empty());
+    assert!(session.get_chat_handle().await.is_none());
+    assert!(!session.is_closed().await);
+    assert!(sessions
+        .lock()
+        .unwrap()
+        .contains_key(response["session_id"].as_str().unwrap()));
+    assert!(crate::config::state_root()
+        .join(response["socket"].as_str().unwrap())
+        .exists());
+    teardown_session(&session).await;
+}
+
+#[tokio::test]
+async fn replace_chat_rejects_torn_down_session() {
+    let (_sandbox, _, _) = sandbox_dirs(None);
+    let (registry, _) = spawn_test_actor().await;
+    let sessions = Default::default();
+    let (_, session) = reserved_session(&registry, &sessions).await;
+    teardown_session(&session).await;
+    assert!(session.replace_chat().await.is_err());
+    assert!(session.get_chat_ids().await.is_empty());
+    assert!(session.get_chat_run_id().await.is_none());
+}
+
 async fn session_chat_frame(reader: &mut tokio::io::BufReader<tokio::net::UnixStream>) -> Value {
     tokio::time::timeout(Duration::from_secs(10), socket::read_json_line(reader))
         .await

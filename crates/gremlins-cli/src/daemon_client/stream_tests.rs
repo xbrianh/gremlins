@@ -1,4 +1,5 @@
 use super::*;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -63,7 +64,76 @@ async fn replay_dedups_sequences_not_content_and_does_not_resend() {
 }
 
 #[tokio::test]
-async fn overflow_is_nonblocking_and_reports_gap_without_another_frame() {
+async fn daemon_history_gap_is_reported_once_across_replay() {
+    let (tx, initial, _) = connection();
+    let (replay_tx, replay, _) = connection();
+    let mut replay = Some(replay);
+    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
+        let opened = replay.take();
+        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
+    });
+    let gap = json!({"type":"history_gap", "id":"run",
+        "reason":"history_incomplete", "through_sequence":10,
+        "evicted_through_sequence":5});
+    tx.send(gap.clone()).await.unwrap();
+    tx.send(frame(6)).await.unwrap();
+    assert_eq!(next(&mut rx).await, gap);
+    assert_eq!(next(&mut rx).await, frame(6));
+    drop(tx);
+    replay_tx.send(gap.clone()).await.unwrap();
+    replay_tx.send(frame(6)).await.unwrap();
+    replay_tx.send(frame(10)).await.unwrap();
+    assert_eq!(next(&mut rx).await, frame(10));
+    // A different retained-history cut is a new gap, not a duplicate.
+    let mut new_gap = gap;
+    new_gap["evicted_through_sequence"] = json!(8);
+    replay_tx.send(new_gap.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, new_gap);
+    settle().await;
+    assert!(rx.try_recv().is_err());
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn daemon_history_gap_survives_a_full_output_queue_once() {
+    let (tx, initial, _) = connection();
+    let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
+    for seq in 1..=CAPACITY as u64 {
+        tx.send(frame(seq)).await.unwrap();
+    }
+    let gap = json!({"type":"history_gap", "id":"run",
+        "reason":"history_incomplete", "through_sequence":1000,
+        "evicted_through_sequence":500});
+    tx.send(gap.clone()).await.unwrap();
+    tx.send(gap.clone()).await.unwrap();
+    settle().await;
+    assert_eq!(tx.capacity(), 1024);
+    for seq in 1..=CAPACITY as u64 {
+        assert_eq!(next(&mut rx).await, frame(seq));
+    }
+    assert_eq!(next(&mut rx).await, gap);
+    settle().await;
+    assert!(rx.try_recv().is_err());
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn global_sequence_skips_in_filtered_watch_are_not_history_gaps() {
+    let (tx, initial, _) = connection();
+    let (mut watch, mut rx) = spawn("run".into(), initial, || async {
+        Err("unexpected reconnect".into())
+    });
+    for seq in [2, 10, 100] {
+        tx.send(frame(seq)).await.unwrap();
+        assert_eq!(next(&mut rx).await, frame(seq));
+    }
+    settle().await;
+    assert!(rx.try_recv().is_err());
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     let (tx, initial, _) = connection();
     let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
     for seq in 1..=300 {
@@ -76,7 +146,7 @@ async fn overflow_is_nonblocking_and_reports_gap_without_another_frame() {
         assert_eq!(next(&mut rx).await, frame(seq));
     }
     let gap = next(&mut rx).await;
-    assert_eq!(gap["type"], "history_gap");
+    assert_eq!(gap["type"], "lagged");
     assert!(gap["message"].as_str().unwrap().contains("overflow"));
     settle().await;
     assert!(rx.try_recv().is_err());
@@ -332,7 +402,7 @@ async fn replay_only_reconnect_does_not_reset_outage_warning() {
 }
 
 #[tokio::test]
-async fn terminal_retained_on_overflow_follows_gap_and_stops() {
+async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     let (tx, initial, abort) = connection();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -349,7 +419,7 @@ async fn terminal_retained_on_overflow_follows_gap_and_stops() {
     for seq in 1..=256 {
         assert_eq!(next(&mut rx).await, frame(seq));
     }
-    assert_eq!(next(&mut rx).await["type"], "history_gap");
+    assert_eq!(next(&mut rx).await["type"], "lagged");
     assert_eq!(next(&mut rx).await, terminal);
     assert!(timeout(Duration::from_secs(1), rx.recv())
         .await
@@ -362,7 +432,7 @@ async fn terminal_retained_on_overflow_follows_gap_and_stops() {
 }
 
 #[tokio::test]
-async fn pending_gap_drops_bursts_without_advancing_cursor() {
+async fn pending_lag_drops_bursts_without_advancing_cursor() {
     let (tx, initial, _) = connection();
     let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
     for seq in 1..=CAPACITY as u64 + 1 {
@@ -378,7 +448,7 @@ async fn pending_gap_drops_bursts_without_advancing_cursor() {
     for seq in 1..=CAPACITY as u64 {
         assert_eq!(next(&mut rx).await, frame(seq));
     }
-    assert_eq!(next(&mut rx).await["type"], "history_gap");
+    assert_eq!(next(&mut rx).await["type"], "lagged");
     settle().await;
     assert!(rx.try_recv().is_err());
     tx.send(frame(CAPACITY as u64 + 1)).await.unwrap();
@@ -405,6 +475,242 @@ async fn duplicate_terminal_does_not_stop_live_stream() {
         .unwrap()
         .is_none());
     watch.cancel().await;
+}
+
+#[tokio::test]
+async fn general_opener_replays_each_scope_and_closes_without_extra_open() {
+    for scope in ["run", "stage", "log", "chat"] {
+        let (tx, initial, initial_abort) = connection();
+        let (replay_tx, replay, replay_abort) = connection();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let mut replay = Some(replay);
+        let (mut watch, mut rx) = spawn_with_terminal(
+            scope.into(),
+            initial,
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let opened = replay.take();
+                async move { opened.ok_or_else(|| "unexpected reopen".into()) }
+            },
+            move |frame| frame["type"] == "finished" && frame["scope"] == scope,
+        );
+        tx.send(frame(1)).await.unwrap();
+        assert_eq!(next(&mut rx).await, frame(1));
+        drop(tx);
+        replay_tx.send(frame(1)).await.unwrap();
+        replay_tx.send(frame(2)).await.unwrap();
+        let foreign = json!({"type":"finished", "scope":"other"});
+        replay_tx.send(foreign.clone()).await.unwrap();
+        let terminal = json!({"type":"finished", "scope":scope});
+        replay_tx.send(terminal.clone()).await.unwrap();
+        assert_eq!(next(&mut rx).await, frame(2));
+        assert_eq!(next(&mut rx).await, foreign);
+        assert_eq!(next(&mut rx).await, terminal);
+        assert!(timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .is_none());
+        watch.cancel().await;
+        assert!(initial_abort.is_finished());
+        assert!(replay_abort.is_finished());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn selectors_and_completion_match_native_protocol() {
+    assert_eq!(
+        watch_request("r".into(), None, None).unwrap()["scope"],
+        "run"
+    );
+    let stage = watch_request("r".into(), Some("s".into()), None).unwrap();
+    assert_eq!(stage["scope"], "run");
+    assert_eq!(stage["stage"], "s");
+    assert!(stage.get("stage_run_id").is_none());
+    let run = watch_request("r".into(), None, None).unwrap();
+    assert!(run.get("stage").is_none());
+    assert!(run.get("stage_run_id").is_none());
+    let invocation = watch_request("r".into(), None, Some("i".into())).unwrap();
+    assert!(invocation.get("stage").is_none());
+    assert_eq!(invocation["stage_run_id"], "i");
+    let exact = watch_request("r".into(), Some("s".into()), Some("i".into())).unwrap();
+    let end = json!({"type":"stage_boundary","id":"r","run_id":"r",
+        "stage":"s","stage_run_id":"i","stage_type":"agent","active":false,"sequence":42});
+    assert!(subscription_terminal(&exact, &end));
+    assert!(subscription_terminal(&invocation, &end));
+    let mut other_stage = end.clone();
+    other_stage["stage"] = json!("other");
+    assert!(subscription_terminal(&invocation, &other_stage));
+    assert!(!subscription_terminal(&exact, &other_stage));
+    let mut other_invocation = end.clone();
+    other_invocation["stage_run_id"] = json!("other");
+    assert!(!subscription_terminal(&invocation, &other_invocation));
+    assert!(!subscription_terminal(&stage, &end));
+    assert!(!subscription_terminal(&run, &end));
+    for (key, value) in [
+        ("type", json!("stage_completed")),
+        ("active", json!(true)),
+        ("active", Value::Null),
+        ("active", json!("false")),
+        ("id", json!("child")),
+        ("id", Value::Null),
+        ("run_id", json!("child")),
+        ("stage", json!("other")),
+        ("stage_run_id", json!("replacement")),
+        ("stage_run_id", Value::Null),
+        ("correlation_stage", json!("other")),
+    ] {
+        let mut foreign = end.clone();
+        foreign[key] = value;
+        assert!(!subscription_terminal(&exact, &foreign), "{foreign}");
+    }
+    for kind in [
+        "run_completed",
+        "run_failed",
+        "run_stopped",
+        "run_removed",
+        "ended",
+    ] {
+        assert!(subscription_terminal(
+            &exact,
+            &json!({"type":kind,"id":"r"})
+        ));
+        assert!(!subscription_terminal(
+            &exact,
+            &json!({"type":kind,"id":"other"})
+        ));
+    }
+    assert!(!subscription_terminal(
+        &exact,
+        &json!({"type":"ended","id":"r","turn":"t"})
+    ));
+    let log = json!({"op":"log","id":"r"});
+    assert!(!subscription_terminal(
+        &log,
+        &json!({"type":"run_completed","id":"r"})
+    ));
+    assert!(subscription_terminal(
+        &log,
+        &json!({"type":"log_completed","id":"r"})
+    ));
+}
+
+#[tokio::test]
+async fn native_boundary_closes_only_exact_watch_without_reopening() {
+    for (stage, exact) in [(Some("s"), false), (Some("s"), true), (None, true)] {
+        let request = watch_request(
+            "r".into(),
+            stage.map(str::to_owned),
+            exact.then(|| "i".into()),
+        )
+        .unwrap();
+        let (tx, initial, reader) = connection();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (mut watch, mut rx) = spawn_with_terminal(
+            "r".into(),
+            initial,
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Err("unexpected reopen".into()) }
+            },
+            move |frame| subscription_terminal(&request, frame),
+        );
+        for (sequence, invocation, active) in [(1, "i", true), (2, "child", false), (3, "i", false)]
+        {
+            let boundary = json!({"type":"stage_boundary","id":"r","run_id":"r",
+                "stage":"s","stage_run_id":invocation,"stage_type":"agent",
+                "active":active,"sequence":sequence});
+            tx.send(boundary.clone()).await.unwrap();
+            assert_eq!(next(&mut rx).await, boundary);
+        }
+        if !exact {
+            let replacement = json!({"type":"stage_boundary","id":"r","run_id":"r",
+                "stage":"s","stage_run_id":"replacement","stage_type":"agent",
+                "active":true,"sequence":4});
+            tx.send(replacement.clone()).await.unwrap();
+            assert_eq!(next(&mut rx).await, replacement);
+            let end = json!({"type":"run_completed","id":"r","run_id":"r","sequence":5});
+            tx.send(end.clone()).await.unwrap();
+            assert_eq!(next(&mut rx).await, end);
+        }
+        assert!(timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .is_none());
+        watch.cancel().await;
+        assert!(reader.is_finished());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn log_replay_uses_offsets_and_preserves_multiline_sequences() {
+    let (tx, initial, _) = connection();
+    let request = json!({"op":"log","id":"r"});
+    let (mut watch, mut rx) = spawn_with_terminal(
+        "r".into(),
+        initial,
+        || async { Err("unexpected reopen".into()) },
+        move |frame| subscription_terminal(&request, frame),
+    );
+    for offset in [0, 1, 0, 1, 2] {
+        tx.send(json!({"type":"log_line","id":"r","offset":offset,"sequence":10,"line":"same"}))
+            .await
+            .unwrap();
+    }
+    // Legacy log frames without offsets fall back to sequence deduplication.
+    for sequence in [11, 11, 12] {
+        tx.send(json!({"type":"log_line","id":"r","sequence":sequence,"line":"legacy"}))
+            .await
+            .unwrap();
+    }
+    tx.send(json!({"type":"log_completed","id":"r"}))
+        .await
+        .unwrap();
+    for offset in 0..3 {
+        assert_eq!(next(&mut rx).await["offset"], offset);
+    }
+    for sequence in [11, 12] {
+        assert_eq!(next(&mut rx).await["sequence"], sequence);
+    }
+    assert_eq!(next(&mut rx).await["type"], "log_completed");
+    assert!(timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .is_none());
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn id_only_run_removed_closes_without_reopening() {
+    let request = watch_request("r".into(), None, Some("i".into())).unwrap();
+    let (tx, initial, reader) = connection();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (mut watch, mut rx) = spawn_with_terminal(
+        "r".into(),
+        initial,
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { Err("unexpected reopen".into()) }
+        },
+        move |frame| subscription_terminal(&request, frame),
+    );
+    let foreign = json!({"type":"run_removed","id":"other"});
+    tx.send(foreign.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, foreign);
+    let removed = json!({"type":"run_removed","id":"r"});
+    tx.send(removed.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, removed);
+    assert!(timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .is_none());
+    watch.cancel().await;
+    assert!(reader.is_finished());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

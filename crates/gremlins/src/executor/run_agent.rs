@@ -1545,7 +1545,7 @@ mod tests {
                         .unwrap();
                 let (client, server) = tokio::net::UnixStream::pair().unwrap();
                 let (read, write) = server.into_split();
-                let writer = gremlins_magic_bus::connection::SharedWriter::new(write);
+                let writer = crate::executor::supervisor::SharedWriter::new(write);
                 let request = serde_json::json!({
                     "op": "watch", "id": gremlin.id.as_str(),
                     "stage_run_id": invocation.stage_run_id, "replay": true

@@ -5,8 +5,8 @@ use std::{future::Future, sync::Arc};
 #[path = "input_adapter_tests.rs"]
 mod adapter_tests;
 
+use super::rpc::ReplyWriter as SharedWriter;
 use futures::{stream::FuturesUnordered, StreamExt};
-use gremlins_magic_bus::connection::SharedWriter;
 use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::net::unix::OwnedReadHalf;

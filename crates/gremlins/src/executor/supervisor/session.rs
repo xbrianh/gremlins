@@ -14,11 +14,12 @@ use tokio::sync::{mpsc, watch};
 
 use crate::executor::socket;
 
-use gremlins_magic_bus::connection::{ConnectionGuard, SharedWriter};
+use gremlins_magic_bus::connection::ConnectionGuard;
 
 use super::chat::{handle_cancel_chat, handle_chat};
 use super::log_handler::handle_log;
 use super::ops::{handle_chat_model, handle_compact, handle_session_stop};
+use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
 use super::session_task::SessionTaskHandle;
 use super::{error_response, ok_response};
@@ -192,7 +193,7 @@ pub(crate) async fn handle_session_main(
     // Wait for either the socket to die or the dispatcher to finish. When
     // the reader exits first, let the dispatcher observe the session-closed
     // flag and drain queued requests before teardown. When the dispatcher
-    // exits first (the graceful `close_session` path), stop the reader
+    // exits first, stop the reader
     // immediately so the main writer and connection-count guard are released
     // without waiting for the client to close its write half.
     tokio::select! {
@@ -237,11 +238,6 @@ pub(crate) async fn run_session_main_reader(
     }
 }
 
-pub(crate) enum SessionOp {
-    Continue,
-    CloseRequested,
-}
-
 /// Process session-socket requests sequentially (FIFO response order).
 pub(crate) async fn run_session_dispatcher(
     mut request_rx: mpsc::Receiver<Value>,
@@ -264,11 +260,11 @@ pub(crate) async fn run_session_dispatcher(
         log::debug!("session {session_id}: received op={op:?}");
 
         if let Err(resp) = verify_session_id(&request, &session_id) {
-            let _ = writer.write_json_line(&resp).await;
+            let _ = writer.for_request(&request).write_json_line(&resp).await;
             continue;
         }
 
-        match handle_session_op(
+        handle_session_op(
             op.as_str(),
             &request,
             &writer,
@@ -276,14 +272,7 @@ pub(crate) async fn run_session_dispatcher(
             &registry,
             &session_task,
         )
-        .await
-        {
-            // `handle_session_op` already tore the session down (and awaited
-            // it) before acknowledging, so the client cannot race ahead while
-            // the gremlin is still live.
-            SessionOp::CloseRequested => return,
-            SessionOp::Continue => {}
-        }
+        .await;
 
         // EOF may have been observed while this op was still running. Stop
         // processing queued requests for the now-dead session.
@@ -300,54 +289,45 @@ pub(crate) async fn handle_session_op(
     _session_id: &str,
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
-) -> SessionOp {
+) {
+    let writer = &writer.for_request(request);
     match op {
         "chat" => {
             handle_chat(request, writer, registry, session_task).await;
-            SessionOp::Continue
         }
         "chat_model" => {
             let resp = handle_chat_model(request, session_task).await;
             let _ = writer.write_json_line(&resp).await;
-            SessionOp::Continue
         }
         "cancel_chat" => {
             handle_cancel_chat(request, writer, session_task).await;
-            SessionOp::Continue
         }
         "compact" => {
             let resp = handle_compact(request, session_task).await;
             let _ = writer.write_json_line(&resp).await;
-            SessionOp::Continue
         }
         "stop" => {
             let resp = handle_session_stop(request, registry, session_task).await;
             let _ = writer.write_json_line(&resp).await;
-            SessionOp::Continue
         }
         "read_blob" => {
             let resp = handle_read_blob(request, registry).await;
             let _ = writer.write_json_line(&resp).await;
-            SessionOp::Continue
         }
         "read_definition" => {
             let resp = handle_read_definition(request, registry).await;
             let _ = writer.write_json_line(&resp).await;
-            SessionOp::Continue
         }
-        "close_session" => {
-            // Tear down before acknowledging so the client cannot race ahead
-            // while the gremlin is still live.
-            session_task.teardown(true).await;
-            let _ = writer
-                .write_json_line(&ok_response(serde_json::json!({})))
-                .await;
-            SessionOp::CloseRequested
+        "replace_chat" => {
+            let response = match session_task.replace_chat().await {
+                Ok(id) => ok_response(serde_json::json!({"chat_run_id": id})),
+                Err(error) => error_response(&error),
+            };
+            let _ = writer.write_json_line(&response).await;
         }
         _ => {
             let resp = error_response(&format!("unknown session op: {op:?}"));
             let _ = writer.write_json_line(&resp).await;
-            SessionOp::Continue
         }
     }
 }
@@ -395,6 +375,7 @@ async fn handle_session_aux_owned(
         }
     };
 
+    let writer = writer.for_request(&request);
     if let Err(resp) = verify_session_id(&request, &session_id) {
         let _ = writer.write_json_line(&resp).await;
         return;
@@ -431,35 +412,11 @@ async fn handle_read_blob(request: &Value, registry: &Arc<RunRegistry>) -> Value
         Err(resp) => return resp,
     };
     let blob = request.get("blob").and_then(|v| v.as_str()).unwrap_or("");
-    // Restrict reads to the three blob families the plan allows:
-    // the operational log, agent stream artifacts, and exec command logs.
-    if blob.is_empty()
-        || blob.contains("..")
-        || blob.starts_with('/')
-        || !(blob == "log"
-            || blob.starts_with("artifacts/stream-")
-            || blob.starts_with("command_logs/exec-"))
-    {
-        return error_response("invalid blob path");
-    }
     let tail = request.get("tail").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
 
-    let store = match super::ops::resolve_store_for_id(&id, registry).await {
-        Ok(store) => store,
-        Err(resp) => return resp,
-    };
-
-    let lines = if blob == "log" {
-        match registry.get_run_log_tail_snapshot(&id, tail).await {
-            Some(snapshot) => snapshot.tail(tail),
-            None => crate::executor::blob_io::read_store_blob_tail(&store, blob, tail).await,
-        }
-    } else if blob.starts_with("command_logs/exec-") {
-        crate::executor::blob_io::read_exec_tail(&store, blob, tail)
-            .await
-            .0
-    } else {
-        crate::executor::blob_io::read_store_blob_tail(&store, blob, tail).await
+    let lines = match super::persisted::read_blob_tail(&id, blob, tail, registry).await {
+        Ok(lines) => lines,
+        Err(response) => return response,
     };
     ok_response(serde_json::json!({
         "lines": lines,
@@ -474,46 +431,9 @@ async fn handle_read_definition(request: &Value, registry: &Arc<RunRegistry>) ->
         Err(resp) => return resp,
     };
 
-    let store = match super::ops::resolve_store_for_id(&id, registry).await {
-        Ok(store) => store,
-        Err(resp) => return resp,
-    };
-
-    // The committed revision is authoritative; the alias is only for legacy runs.
-    let store_for_read = store;
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        use std::io::Read;
-        let snapshot = store_for_read.state_tree();
-        let bytes = match snapshot.get("definition_revision") {
-            Some(revision) => {
-                let revision = revision
-                    .as_str()
-                    .ok_or_else(|| "invalid definition_revision: expected a string".to_string())?;
-                store_for_read
-                    .read_definition_revision(revision)
-                    .map_err(|e| format!("failed to read definition revision: {e}"))?
-            }
-            None => {
-                let mut blob = store_for_read
-                    .open("definition.json", crate::executor::state::BlobMode::Read)
-                    .map_err(|e| format!("failed to open definition: {e}"))?;
-                let mut bytes = Vec::new();
-                blob.read_to_end(&mut bytes)
-                    .map_err(|e| format!("failed to read definition: {e}"))?;
-                bytes
-            }
-        };
-        let def = crate::definition::StaticDefinition::from_expanded_bytes(&bytes, None, None)
-            .map_err(|e| format!("failed to parse definition: {e}"))?;
-        Ok(def.to_expanded_json())
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))
-    .and_then(|r| r);
-
-    match result {
-        Ok(json) => ok_response(json),
-        Err(msg) => error_response(&msg),
+    match super::persisted::read_definition(&id, registry).await {
+        Ok(definition) => ok_response(definition.to_expanded_json()),
+        Err(response) => response,
     }
 }
 

@@ -104,3 +104,55 @@ fn snapshot_rejects_stale_state_without_replacing_active_revision() {
         b"original"
     );
 }
+
+#[tokio::test]
+async fn definition_dispatch_reads_active_snapshot_not_mutable_source() {
+    use super::super::super::rpc::ReplyWriter as SharedWriter;
+    use crate::executor::socket;
+    use tokio::io::BufReader;
+    use tokio::net::UnixStream;
+
+    let sandbox = Sandbox::with_config(None);
+    let dir = sandbox.join("state/gr-definition-0001");
+    fs::create_dir_all(&dir).unwrap();
+    let store = FileSystemStateStore::from_path(dir.clone());
+    store
+        .write_state(
+            json!({"id":"gr-definition", "status":"done"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    store
+        .initialize_definition(br#"{"stages":[{"name":"original"}]}"#)
+        .unwrap();
+    let expected = store.state_tree();
+    store
+        .publish_snapshot_conditional(&expected, br#"{"stages":[{"name":"active"}]}"#)
+        .unwrap();
+    // A stale legacy alias must not override the authoritative revision.
+    fs::write(dir.join("definition.json"), r#"{"stages":[]}"#).unwrap();
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(tx));
+    let sessions = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let (server, peer) = UnixStream::pair().unwrap();
+    let (_, write) = server.into_split();
+    let writer = SharedWriter::new(write);
+    let mut reader = BufReader::new(peer);
+    for (id, expected_type) in [("gr-definition", "ok"), ("gr-missing", "error")] {
+        super::super::super::dispatch_op(
+            "definition",
+            &json!({"id":id,"req_id":"definition-read"}),
+            &registry,
+            &writer,
+            &sessions,
+        )
+        .await;
+        let response = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+        assert_eq!(response["type"], expected_type, "{response}");
+        assert_eq!(response["req_id"], "definition-read");
+        if expected_type == "ok" {
+            assert_eq!(response["definition"]["stages"][0]["name"], "active");
+        }
+    }
+}

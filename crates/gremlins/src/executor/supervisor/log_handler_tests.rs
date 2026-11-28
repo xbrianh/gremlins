@@ -16,6 +16,120 @@ use crate::test_support::Sandbox;
 
 const LIMIT: Duration = Duration::from_secs(15);
 
+#[tokio::test]
+async fn replay_wire_preserves_live_sequence_and_completes_after_lines() {
+    timeout(LIMIT, async {
+        let id = format!("log-live-wire-{}", token_hex(8));
+        let (sub, rx) = subscribe(&id);
+        let (client, server) = UnixStream::pair().unwrap();
+        let (read, write) = server.into_split();
+        let writer = SharedWriter::new(write);
+        let target = id.clone();
+        let task = tokio::spawn(async move {
+            let log_sub = Some(sub);
+            let out = LogOutput {
+                writer: &writer,
+                log_sub: &log_sub,
+                replay: true,
+                id: &target,
+            };
+            drain_and_follow(&target, rx, &out, BufReader::new(read), 0, &mut 0).await;
+        });
+        emit_line(&id, "same\nsame", Timestamp::now());
+        init_bus().emit(DispatchEvent::new(
+            CorrId::new().with_run(&id),
+            EventKind::RunStopped { id: id.clone() },
+        ));
+        let mut reader = BufReader::new(client);
+        let first = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+        let second = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+        assert_eq!(first["type"], "log_line");
+        assert!(first["sequence"].as_u64().unwrap() > 0);
+        assert_eq!(first["sequence"], second["sequence"]);
+        assert_eq!(first["offset"], 0);
+        assert_eq!(second["offset"], 1);
+        assert_eq!(first["line"], second["line"]);
+        assert_eq!(
+            socket::read_json_line(&mut reader).await.unwrap().unwrap()["type"],
+            "log_completed"
+        );
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn log_checkpoint_is_opt_in_and_uses_writer_cut() {
+    timeout(LIMIT, async {
+        let sandbox = Sandbox::new();
+        let id = format!("log-wire-cut-{}", token_hex(8));
+        let gremlin = super::super::chat::create_chat_gremlin(
+            &id,
+            &ModelURI::parse("cmd/echo").unwrap(),
+            "helpful",
+            sandbox.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let registry = Arc::new(RunRegistry::new(tokio::sync::watch::channel(false).0));
+        registry
+            .register_chat_gremlin(
+                id.clone(),
+                gremlin,
+                crate::clients::cancel::CancelToken::new(),
+            )
+            .await;
+        // An empty writer has no persisted sequence coverage.
+        for (line, expected_offset) in [(None, 0), (Some("history\n"), 2)] {
+            if let Some(line) = line {
+                emit_line(&id, line, Timestamp::now());
+            }
+            let cut = registry.get_run_log_snapshot(&id).await.unwrap();
+            for replay in [false, true] {
+                let (client, server) = UnixStream::pair().unwrap();
+                let (read, write) = server.into_split();
+                let writer = SharedWriter::new(write);
+                handle_log(
+                    &serde_json::json!({"op":"log", "id":id, "replay":replay}),
+                    &registry,
+                    BufReader::new(read),
+                    &writer,
+                )
+                .await;
+                drop(writer);
+                let mut reader = BufReader::new(client);
+                for offset in 0..expected_offset {
+                    let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+                    assert_eq!(frame["type"], "log_line");
+                    assert_eq!(frame["offset"], offset);
+                }
+                if replay {
+                    let frame = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+                    assert_eq!(frame["type"], "replay_checkpoint");
+                    assert_eq!(frame["scope"], "log");
+                    assert_eq!(frame["id"], id);
+                    assert_eq!(frame["offset"], expected_offset);
+                    assert_eq!(frame["complete"], cut.through_sequence != 0);
+                    assert_eq!(
+                        frame["through_sequence"].as_u64(),
+                        (cut.through_sequence != 0).then_some(cut.through_sequence)
+                    );
+                }
+                if replay {
+                    let completed = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+                    assert_eq!(completed["type"], "log_completed");
+                    assert_eq!(completed["id"], id);
+                }
+                assert!(socket::read_json_line(&mut reader).await.unwrap().is_none());
+            }
+        }
+        registry.stop_run(&id).await;
+    })
+    .await
+    .expect("wire checkpoint test timed out");
+}
+
 fn subscribe(
     id: &str,
 ) -> (
@@ -224,6 +338,8 @@ async fn blocked_replay_follows_identical_retry_and_drains_after_queued_terminal
             let out = LogOutput {
                 writer: &writer,
                 log_sub: &log_sub,
+                replay: false,
+                id: &follow_id,
             };
             let mut offset = replay_history(&cut.content, &out)
                 .await

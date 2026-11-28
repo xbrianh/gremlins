@@ -140,6 +140,30 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    async fn writer_preserves_json_without_rpc_policy() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_read, write) = socket.into_split();
+        let writer = SharedWriter::new(write);
+        let mut reader = BufReader::new(peer);
+        for value in [
+            serde_json::json!({"type":"ok"}),
+            serde_json::json!({"type":"error", "req_id":null}),
+            serde_json::json!({"type":"event", "req_id":"opaque"}),
+        ] {
+            writer.write_json_line(&value).await.unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.ends_with('\n'));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                value
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn reader_closure_is_latched_across_writer_clones() {
         let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
         let (_read, write) = socket.into_split();

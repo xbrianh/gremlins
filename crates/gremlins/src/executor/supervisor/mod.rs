@@ -24,7 +24,9 @@ pub(crate) mod lifecycle;
 pub(crate) mod log_handler;
 pub(crate) mod ops;
 pub(crate) mod pending_scope;
+mod persisted;
 pub(crate) mod prompt_msg;
+mod rpc;
 pub(crate) mod run_registry;
 pub(crate) mod session;
 pub(crate) mod session_task;
@@ -44,8 +46,8 @@ use tokio::io::BufReader;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
+pub(crate) use self::rpc::ReplyWriter as SharedWriter;
 use crate::executor::socket::{self, GremlinsDaemonLock};
-use gremlins_magic_bus::connection::SharedWriter;
 use gremlins_magic_bus::{init_bus, subscribe_all};
 
 use self::run_registry::RunRegistry;
@@ -65,8 +67,8 @@ pub(crate) use self::chat::base_process_env;
 pub(crate) use self::lifecycle::LogRelay;
 pub(crate) use self::log_handler::handle_log;
 pub(crate) use self::ops::{
-    handle_artifact, handle_create_session, handle_info, handle_launch, handle_ls, handle_model,
-    handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
+    handle_artifact, handle_create_session, handle_definition, handle_info, handle_launch,
+    handle_ls, handle_model, handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
     stop_session_chat_gremlin,
 };
 pub(crate) use self::run_registry::LaunchResult;
@@ -258,6 +260,7 @@ async fn handle_connection(
 
         if op == "attach" {
             let _ = writer
+                .for_request(&request)
                 .write_json_line(&error_response(
                     "attach is retired; use watch or exact execution input",
                 ))
@@ -283,9 +286,22 @@ async fn handle_connection(
             init_bus().unsubscribe(&event_sub);
             let _ = event_handle.await;
             if op == "input" {
-                input::handle_input(&request, &registry, None, reader, &writer).await;
+                input::handle_input(
+                    &request,
+                    &registry,
+                    None,
+                    reader,
+                    &writer.for_request(&request),
+                )
+                .await;
             } else {
-                attachment::handle_watch(&request, &registry, reader, &writer).await;
+                attachment::handle_watch(
+                    &request,
+                    &registry,
+                    reader,
+                    &writer.for_request(&request),
+                )
+                .await;
             }
             // The loop-scope teardown was already performed above;
             // return directly so we don't try to abort the already-
@@ -314,7 +330,7 @@ async fn handle_connection(
     let _ = event_handle.await;
 
     if let Some((request, reader)) = log_request {
-        handle_log(&request, &registry, reader, &writer).await;
+        handle_log(&request, &registry, reader, &writer.for_request(&request)).await;
     }
 
     // After this connection drops the `ConnectionGuard` will fire a
@@ -332,6 +348,7 @@ pub(crate) async fn dispatch_op(
     writer: &SharedWriter,
     sessions: &SessionRegistry,
 ) {
+    let writer = writer.for_request(request);
     let resp = match op {
         "version" => ok_response(serde_json::json!({"version": crate::VERSION})),
         "launch" => handle_launch(request, registry).await,
@@ -347,6 +364,7 @@ pub(crate) async fn dispatch_op(
         "rm" => handle_rm(request, registry).await,
         "status" => handle_status(request, registry).await,
         "info" => handle_info(request, registry).await,
+        "definition" => handle_definition(request, registry).await,
         "artifact" => handle_artifact(request, registry).await,
         "snapshot" => handle_snapshot(request, registry).await,
         "model" => handle_model(request).await,

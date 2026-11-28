@@ -20,7 +20,14 @@ impl Execution {
     }
 }
 
-pub(crate) type ChatEvent = (EventKind, Option<String>, Option<Execution>);
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum ChatRoute {
+    Execution(Execution),
+    Discontinuity { run_id: String },
+}
+
+/// Event, correlation turn, and display ownership (not necessarily an input address).
+pub(crate) type ChatEvent = (EventKind, Option<String>, Option<ChatRoute>);
 
 #[cfg(test)]
 mod tests {

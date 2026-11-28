@@ -7,7 +7,7 @@ is spawned by the CLI for every command that needs a daemon (`launch`, `stop`,
 
 The module was split from a monolithic `supervisor.rs` during the
 `break-executor` refactor. `mod.rs` remains the hub: it holds the accept loop,
-`dispatch_op`, shared helpers (`SharedWriter`, `ok_response`/`error_response`),
+`dispatch_op`, shared helpers (`ok_response`/`error_response`),
 and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 `CurrentTurn` in `chat/mod.rs`.
 
@@ -17,12 +17,13 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 |---|---|
 | `mod.rs` | Hub: module declarations, accept loop (`run_supervisor`, `handle_connection`), `dispatch_op`, `ok_response`/`error_response`, and all pub(crate) re-exports. |
 | (bus crate) | The global event bus (`Bus<EventKind>`), `init_bus`, `subscribe_all`/`subscribe_run`, `emit_event`, `SharedWriter`, `BusSubGuard`, and `ConnectionGuard` live in the `gremlins-magic-bus` crate (`concrete.rs`, `connection.rs`). |
+| `rpc.rs` | `ReplyWriter`: request-local reply correlation over the bus crate's domain-neutral `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
 | `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, `reap_client_for`, `terminate_and_reap`, and `LogRelay`. |
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
 | `log_handler.rs` | Streaming log handler (`handle_log`) and `LogSource` enum. |
 | `attachment.rs` | Passive `handle_watch`: filtered run/stage/invocation bus display, lifecycle, and replay. No control ownership or pause-on-entry. |
 | `input.rs` | Exact execution input: resolve a live inbox, acquire a supervisor controller claim, and deliver commands/receipts independently of display. |
-| `session.rs` | Client session IO layer: `SessionOp` enum, `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
+| `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
 | `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
 | `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
@@ -87,6 +88,13 @@ that terminal publication and cleanup.
 | `chat` | `handle_chat` | `chat/mod.rs` |
 | `create_session` | `handle_create_session` | `ops/mod.rs` |
 | `session_stop` | `handle_session_stop` | `ops/control.rs` |
+| `replace_chat` | `SessionTaskHandle::replace_chat` (session main socket only) | `session.rs`, `session_task.rs` |
+
+`replace_chat` replies `{ "type": "ok", "chat_run_id": "chat-…" }` after
+retiring the old chat. It preserves the session id, main socket, listener and
+auxiliary sockets. Retirement cancels the persistent chat task, waits for the
+turn's done signal, removes/stops/reaps old run ids, then reserves a new id
+without creating a run. Closed/torn-down sessions reject replacement.
 
 ### Conservative run replay
 
@@ -98,6 +106,11 @@ that terminal publication and cleanup.
   display frames with their original `sequence`, then `replay_checkpoint`
   (`complete`, `through_sequence`, `evicted_through_sequence`) before live frames.
   Live run display frames carry `sequence` even without replay negotiation.
+- Incomplete replay also sends applicable `persisted_tail` frames after the gap
+  and before retained bus events. These raw log/agent/exec tails may overlap
+  retained/live output; `through_sequence` and `covered_sequences` are null.
+  Exact `stage_run_id` selectors never receive unscoped persisted tails.
+  Shared blob and committed-definition readers live in `persisted.rs`.
 - Completeness is conservative and bus-global: any eviction or retention omission
   makes it false, even for unrelated run filters. This is an in-memory cut, not
   proof that a disk tail covers live output. Lag-tolerant delivery can still lag.
@@ -105,6 +118,10 @@ that terminal publication and cleanup.
   `through_sequence: null` and `covered_sequences: null`. Exec `.events` sidecars
   are neither written nor trusted: process-local sequence values can collide
   across restarts. Empty/missing tails also assert no coverage.
+- `log` with `"replay": true` sends persisted `log_line` history followed by a
+  `replay_checkpoint` with `scope: "log"`, next-line `offset`, `complete`, and
+  `through_sequence` before following live output. A missing persistence cut
+  yields `complete: false` and `through_sequence: null`; clients need not read disk.
 - Ordinary full operational `log` follow retains its separate log-writer
   persistence cut: the serialized writer snapshots persisted content and its
   sequence for history/live suppression. Bounded tails use zero coverage.

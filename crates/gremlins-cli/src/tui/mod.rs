@@ -3,8 +3,7 @@ pub mod app;
 pub mod buffer;
 mod chat_context;
 mod chat_prefetch;
-#[allow(dead_code)]
-use crate::daemon_connection as client;
+use crate::daemon_client::{DaemonSession, SessionRequest};
 pub mod commands;
 pub mod completion;
 pub mod editor;
@@ -17,15 +16,8 @@ pub mod motif;
 mod protocol;
 pub mod screen;
 pub mod theme;
-pub(crate) mod watch_replay;
 pub mod widgets;
 
-#[cfg(test)]
-mod entry_tests;
-#[cfg(test)]
-mod event_loop_tests;
-#[cfg(test)]
-mod identity_follow_tests;
 #[cfg(test)]
 mod identity_migration_tests;
 
@@ -49,10 +41,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind};
-#[cfg(test)]
-use gremlins::executor::socket;
-#[cfg(test)]
-use tokio::io::BufReader;
 use tokio::sync::mpsc;
 
 use crate::display;
@@ -63,9 +51,122 @@ use editor::{open_editor, ReaderChannels, SuspendHandle};
 use input_buffer::InputBuffer;
 use screen::{new_reasoning_band, LiveArea};
 
-/// A daemon `chat_model` lookup result tagged with the session generation it
-/// was issued for. Stale generations are ignored by the event loop.
-type ChatModelQuery = (u64, Result<Option<String>, String>);
+fn encode_target(target: &Target) -> serde_json::Value {
+    match target {
+        Target::Run { run_id } => serde_json::json!({"run_id":run_id}),
+        Target::Invocation {
+            run_id,
+            stage,
+            stage_run_id,
+        } => serde_json::json!({"run_id":run_id,"stage":stage,"stage_run_id":stage_run_id}),
+    }
+}
+
+fn decode_target(value: &serde_json::Value) -> Option<Target> {
+    let run_id = value["run_id"].as_str()?.to_owned();
+    if let Some(stage_run_id) = value["stage_run_id"].as_str() {
+        Some(Target::Invocation {
+            run_id,
+            stage: value["stage"].as_str()?.to_owned(),
+            stage_run_id: stage_run_id.to_owned(),
+        })
+    } else {
+        Some(Target::Run { run_id })
+    }
+}
+
+fn request_chat_model(session: &Arc<DaemonSession>, target: &Target) {
+    session.request_async(
+        serde_json::json!({"kind":"model","target":encode_target(target)}),
+        SessionRequest::Model,
+    );
+}
+
+fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<SessionRequest, String> {
+    let id = || {
+        payload["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("/{op} requires a run id"))
+    };
+    match op {
+        "launch" => Ok(SessionRequest::Launch {
+            definition: payload["definition"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("/launch requires a definition")?
+                .to_owned(),
+            args: payload["args"]
+                .as_array()
+                .ok_or("/launch requires args")?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "invalid launch argument".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        "ls" => Ok(SessionRequest::List),
+        "definition" => Ok(SessionRequest::Definition { id: id()? }),
+        "status" => Ok(SessionRequest::Status { id: id()? }),
+        "info" => Ok(SessionRequest::Info { id: id()? }),
+        "rm" => Ok(SessionRequest::Remove {
+            id: id()?,
+            purge: payload["purge"] == true,
+        }),
+        "artifact" => Ok(SessionRequest::Artifact {
+            id: id()?,
+            uri: payload["artifact"].as_str().map(str::to_owned),
+            json_path: payload["json_path"].as_str().map(str::to_owned),
+        }),
+        "config" => Ok(SessionRequest::Config),
+        "stop" => Ok(SessionRequest::Stop { id: id()? }),
+        "resume" => Ok(SessionRequest::Resume { id: id()? }),
+        "compact" => Ok(SessionRequest::Compact),
+        "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel),
+        "model" => Ok(match payload["model"].as_str() {
+            Some(model) => SessionRequest::SetModel {
+                model: model.to_owned(),
+            },
+            None => SessionRequest::Model,
+        }),
+        _ => Err(format!("/{op} is not supported by the session API")),
+    }
+}
+
+// Gap identities route warnings only; they are not native input addresses.
+fn apply_routed_chat_event<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    interrupt: &mut SessionChatInterrupt,
+    event: gremlins_magic_bus::EventKind,
+    turn: Option<String>,
+    route: Option<crate::daemon_client::ChatRoute>,
+) -> io::Result<()> {
+    if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
+        if let gremlins_magic_bus::EventKind::SystemWarning { message, .. } = &event {
+            if message == crate::daemon_client::chat::DISCONTINUITY_NOTICE {
+                let target = Target::Run {
+                    run_id: run_id.clone(),
+                };
+                if target != app.session_chat_target() || app.session_recreating {
+                    return Ok(());
+                }
+                live_area.with_target_transcript(&target, |transcript, _| {
+                    transcript.push_transcript_line(format!("⚠ {message}"));
+                });
+            }
+        }
+        return Ok(());
+    }
+    let execution = match route {
+        Some(crate::daemon_client::ChatRoute::Execution(execution)) => Some(execution),
+        _ => None,
+    };
+    apply_session_chat_event(app, live_area, interrupt, event, turn, execution)
+}
 
 struct AttachmentFrame {
     generation: u64,
@@ -78,12 +179,11 @@ struct AttachmentFrame {
 struct Attachment {
     generation: u64,
     control_sequence: u64,
-    task: Option<AbortOnDrop>,
+    subscription: Option<u64>,
     target: Option<Target>,
     execution: Option<crate::daemon_client::Execution>,
     observed_sequences: HashMap<Target, SequenceRanges>,
-    client: Option<Arc<client::DaemonClient>>,
-    receipts: Option<mpsc::UnboundedSender<AttachmentFrame>>,
+    session: Option<Arc<DaemonSession>>,
 }
 
 /// Sorted, disjoint inclusive ranges; retained across selection changes.
@@ -121,10 +221,11 @@ impl SequenceRanges {
 impl Attachment {
     fn invalidate(&mut self, app: &mut App) {
         app.abandon_pipeline_replay();
-        if let Some(client) = &self.client {
-            client.release_inputs();
+        if let (Some(session), Some(id)) = (self.session.clone(), self.subscription.take()) {
+            tokio::spawn(async move {
+                session.close_subscription(id).await;
+            });
         }
-        self.task = None;
         self.generation = self.generation.wrapping_add(1);
         if let Some(target) = self.target.take() {
             if app.is_session_chat(&target)
@@ -146,6 +247,43 @@ impl Attachment {
                 || self.execution.is_none()
                 || self.execution == frame.execution)
     }
+}
+
+fn handle_clear_command<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    attachment: &mut Attachment,
+    interrupt: &mut SessionChatInterrupt,
+    session: &Arc<DaemonSession>,
+) -> bool {
+    if !matches!(dispatch(app.input.text()), Some(CommandResult::RestartChat)) {
+        return false;
+    }
+    let input = app.input.text().to_owned();
+    if initiate_session_reset(app, live, attachment) {
+        if app.push_history(input) {
+            save_history(&app.input_history);
+        }
+        *interrupt = SessionChatInterrupt::default();
+        session.request_async(serde_json::json!({"kind":"reset"}), SessionRequest::Clear);
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_clear_command(session: &Arc<DaemonSession>) {
+    let mut app = App::new();
+    let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(80, 24), 80, 24);
+    live.sync_app_state(&app);
+    app.replace_input("/clear");
+    assert!(handle_clear_command(
+        &mut app,
+        &mut live,
+        &mut Attachment::default(),
+        &mut SessionChatInterrupt::default(),
+        session,
+    ));
+    assert!(app.session_recreating);
 }
 
 /// Select the daemon's reserved session chat before any watch rows arrive.
@@ -184,7 +322,13 @@ fn initiate_session_reset<B: ratatui::backend::Backend>(
         live.push_transcript_line(reason.into());
         return false;
     }
-    attachment.invalidate(app);
+    if attachment
+        .target
+        .as_ref()
+        .is_some_and(|target| app.is_session_chat(target))
+    {
+        attachment.invalidate(app);
+    }
     live.clear_current_turn();
     live.clear_transcript();
     for line in motif::banner() {
@@ -232,9 +376,8 @@ fn install_reset_reply<B: ratatui::backend::Backend>(
 fn route_submission<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
-    client: &Arc<client::DaemonClient>,
+    session: &Arc<DaemonSession>,
     _attachment: &Attachment,
-    delivery_tx: &mpsc::UnboundedSender<(u64, Result<(), String>)>,
 ) -> bool {
     if app.input.is_empty() {
         return true;
@@ -257,19 +400,8 @@ fn route_submission<B: ratatui::backend::Backend>(
             app.take_input();
             app.clear_completion();
             live.reset_input_scroll();
-            let c = Arc::clone(client);
-            let tx = delivery_tx.clone();
-            let epoch = c.input_epoch();
-            tokio::spawn(async move {
-                let outcome = c
-                    .selected_input_at(
-                        epoch,
-                        &execution,
-                        serde_json::json!({"cmd":"message", "req_id":id.to_string(), "text":text}),
-                    )
-                    .await;
-                let _ = tx.send((id, outcome));
-            });
+            session.request_async(serde_json::json!({"kind":"delivery","id":id}),
+                SessionRequest::Input { execution, command: serde_json::json!({"cmd":"message", "req_id":id.to_string(), "text":text}) });
             true
         }
     }
@@ -319,24 +451,13 @@ fn selected_control<B: ratatui::backend::Backend>(
         if op == "bail" {
             request["reason"] = serde_json::json!(reason);
         }
-        if let (Some(client), Some(tx), Some(execution)) = (
-            attachment.client.clone(),
-            attachment.receipts.clone(),
-            attachment.execution.clone(),
-        ) {
-            let target = app.selected_target.clone();
-            let generation = attachment.generation;
-            let epoch = client.input_epoch();
-            tokio::spawn(async move {
-                let result = client.selected_input_at(epoch, &execution, request).await;
-                let _ = tx.send(AttachmentFrame {
-                    generation,
-                    target,
-                    execution: Some(execution),
-                    value: serde_json::json!({"_control_receipt":true, "command":op,
-                        "error":result.err()}),
-                });
-            });
+        if let (Some(session), Some(execution)) =
+            (attachment.session.clone(), attachment.execution.clone())
+        {
+            session.request_async(serde_json::json!({"kind":"control","target":encode_target(&app.selected_target),
+                "generation":attachment.generation,"command":op,
+                "execution":{"run_id":execution.run_id,"stage_run_id":execution.stage_run_id,"nonce":execution.nonce}}),
+                SessionRequest::Input { execution, command: request });
         } else {
             live.push_transcript_line(
                 "selected conversation has no live agent execution".to_string(),
@@ -347,17 +468,16 @@ fn selected_control<B: ratatui::backend::Backend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn watch_enter<B: ratatui::backend::Backend>(
+async fn watch_enter<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
-    client: &Arc<client::DaemonClient>,
+    session: &Arc<DaemonSession>,
     attachment: &mut Attachment,
-    tx: &mpsc::UnboundedSender<AttachmentFrame>,
-    follow: &mut Option<tokio::task::JoinHandle<()>>,
+    follow: &mut Option<u64>,
 ) {
     if let Some(target) = app.watch_target() {
-        close_watch_follow(app, live, follow);
-        select_passive_watch(app, live, client, target, attachment, tx);
+        close_watch_follow(app, live, session, follow);
+        select_passive_watch(app, live, session, target, attachment).await;
     }
 }
 
@@ -388,17 +508,15 @@ fn pin_exact_execution(app: &mut App, target: &Target, attachment: &mut Attachme
 }
 
 #[allow(clippy::too_many_arguments)]
-fn select_passive_watch<B: ratatui::backend::Backend>(
+async fn select_passive_watch<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
-    client: &Arc<client::DaemonClient>,
+    session: &Arc<DaemonSession>,
     target: Target,
     attachment: &mut Attachment,
-    tx: &mpsc::UnboundedSender<AttachmentFrame>,
 ) {
     attachment.invalidate(app);
-    attachment.client = Some(Arc::clone(client));
-    attachment.receipts = Some(tx.clone());
+    attachment.session = Some(Arc::clone(session));
     if !app.is_session_chat(&target) {
         pin_exact_execution(app, &target, attachment);
     }
@@ -423,44 +541,12 @@ fn select_passive_watch<B: ratatui::backend::Backend>(
         app.conversations.set_execution(target.clone(), None);
     }
     attachment.target = Some(target.clone());
-    let generation = attachment.generation;
-    let client = Arc::clone(client);
-    let tx = tx.clone();
-    attachment.task = Some(AbortOnDrop(tokio::spawn(async move {
-        let send = |mut value: serde_json::Value| {
-            value["_passive_watch"] = serde_json::json!(true);
-            tx.send(AttachmentFrame {
-                generation,
-                target: target.clone(),
-                execution: None,
-                value,
-            })
-            .map_err(|_| ())
-        };
-        match client
-            .follow_watch(&run_id, stage.as_deref(), stage_run_id.as_deref())
-            .await
-        {
-            Ok((mut frames, reader)) => {
-                let _reader = AbortOnDrop(reader);
-                let _ = send(serde_json::json!({
-                    "type":"watched", "replay":true, "id":run_id,
-                    "stage":stage, "stage_run_id":stage_run_id
-                }));
-                while let Some(value) = frames.recv().await {
-                    if send(value).is_err() {
-                        return;
-                    }
-                }
-                let _ = send(
-                    serde_json::json!({"type":"transport_error", "reason":"watch disconnected"}),
-                );
-            }
-            Err(reason) => {
-                let _ = send(serde_json::json!({"type":"transport_error", "reason":reason}));
-            }
-        }
-    })));
+    attachment.subscription = Some(session.open_watch_async(
+        serde_json::json!({"kind":"attachment"}),
+        run_id,
+        stage,
+        stage_run_id,
+    ));
 }
 
 /// Raw event identity does not require a start frame, stage type, or nonce.
@@ -705,21 +791,13 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
     });
 }
 
-/// Drop-guard that aborts a JoinHandle on drop, ensuring a dedicated
-/// log-follow socket is closed even when the outer forwarding task is
-/// cancelled via `abort()`.
-pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Abort the dedicated log-follow task for the watch stream pane.
-fn abort_watch_follow(handle: &mut Option<tokio::task::JoinHandle<()>>) {
-    if let Some(handle) = handle.take() {
-        handle.abort();
+/// Release the session-owned subscription without blocking key routing.
+fn abort_watch_follow(session: &Arc<DaemonSession>, handle: &mut Option<u64>) {
+    if let Some(id) = handle.take() {
+        let session = Arc::clone(session);
+        tokio::spawn(async move {
+            session.close_subscription(id).await;
+        });
     }
 }
 
@@ -728,12 +806,13 @@ fn abort_watch_follow(handle: &mut Option<tokio::task::JoinHandle<()>>) {
 fn close_watch_follow<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) {
     if app.watch_following.is_some() {
         app.abandon_inline_pipeline_replay();
     }
-    abort_watch_follow(watch_follow_handle);
+    abort_watch_follow(session, watch_follow_handle);
     app.watch_following = None;
     app.watch_follow_error = None;
     live_area.clear_watch_stream();
@@ -760,198 +839,114 @@ struct ResyncRun {
 /// terminal during broadcast lag its last `TokenUsage` may be
 /// permanently skipped; the persisted cost and usage carried here
 /// ensure the /watch columns are never left stale.
-fn fetch_run_statuses(
-    client: &Arc<client::DaemonClient>,
-    status_tx: &tokio::sync::mpsc::UnboundedSender<(Vec<ResyncRun>, u64)>,
-    generation: u64,
-) {
-    let c = Arc::clone(client);
-    let tx = status_tx.clone();
-    tokio::spawn(async move {
-        if let Ok(resp) = c
-            .send_control_request(serde_json::json!({"op": "ls"}))
-            .await
-        {
-            let mut runs = Vec::new();
-            if let Some(gremlins) = resp.get("gremlins").and_then(|v| v.as_array()) {
-                for entry in gremlins {
-                    if let (Some(id), Some(status)) = (
-                        entry.get("id").and_then(|v| v.as_str()),
-                        entry.get("status").and_then(|v| v.as_str()),
-                    ) {
-                        runs.push(ResyncRun {
-                            id: id.to_string(),
-                            status: status.to_string(),
-                            prompt_tokens: entry.get("prompt_tokens").and_then(|v| v.as_u64()),
-                            completion_tokens: entry
-                                .get("completion_tokens")
-                                .and_then(|v| v.as_u64()),
-                            reasoning_tokens: entry
-                                .get("reasoning_tokens")
-                                .and_then(|v| v.as_u64()),
-                            cached_input_tokens: entry
-                                .get("cached_input_tokens")
-                                .and_then(|v| v.as_u64()),
-                            cache_creation_input_tokens: entry
-                                .get("cache_creation_input_tokens")
-                                .and_then(|v| v.as_u64()),
-                            turns: entry
-                                .get("turns")
-                                .and_then(|v| v.as_u64())
-                                .map(|v| v as usize),
-                            cost_usd: entry.get("cost_usd").and_then(|v| v.as_f64()),
-                            last_prompt_tokens: entry
-                                .get("last_prompt_tokens")
-                                .and_then(|v| v.as_u64()),
-                            last_cached_input_tokens: entry
-                                .get("last_cached_input_tokens")
-                                .and_then(|v| v.as_u64()),
-                        });
-                    }
-                }
-            }
-            let _ = tx.send((runs, generation));
-        }
-    });
+fn fetch_run_statuses(session: &Arc<DaemonSession>, generation: u64) {
+    session.request_async(
+        serde_json::json!({"kind":"status","generation":generation}),
+        SessionRequest::List,
+    );
 }
 
-/// Open (or switch) the watch stream pane for `id`.
-///
-/// At most one watch follow socket exists at a time: any prior follow is
-/// aborted before the new one is spawned. Lines are scoped through the
-/// existing `view_log` channel so queued lines from a superseded follow are
-/// never painted into the new pane.
-fn start_watch_follow<B: ratatui::backend::Backend>(
+fn parse_resync_runs(resp: &serde_json::Value) -> Vec<ResyncRun> {
+    let mut runs = Vec::new();
+    if let Some(gremlins) = resp.get("gremlins").and_then(|v| v.as_array()) {
+        for entry in gremlins {
+            if let (Some(id), Some(status)) = (
+                entry.get("id").and_then(|v| v.as_str()),
+                entry.get("status").and_then(|v| v.as_str()),
+            ) {
+                runs.push(ResyncRun {
+                    id: id.to_string(),
+                    status: status.to_string(),
+                    prompt_tokens: entry.get("prompt_tokens").and_then(|v| v.as_u64()),
+                    completion_tokens: entry.get("completion_tokens").and_then(|v| v.as_u64()),
+                    reasoning_tokens: entry.get("reasoning_tokens").and_then(|v| v.as_u64()),
+                    cached_input_tokens: entry.get("cached_input_tokens").and_then(|v| v.as_u64()),
+                    cache_creation_input_tokens: entry
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_u64()),
+                    turns: entry
+                        .get("turns")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize),
+                    cost_usd: entry.get("cost_usd").and_then(|v| v.as_f64()),
+                    last_prompt_tokens: entry.get("last_prompt_tokens").and_then(|v| v.as_u64()),
+                    last_cached_input_tokens: entry
+                        .get("last_cached_input_tokens")
+                        .and_then(|v| v.as_u64()),
+                });
+            }
+        }
+    }
+    runs
+}
+
+/// Open the pane using a session-owned, identity-scoped watch subscription.
+async fn start_watch_follow<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    client: &Arc<client::DaemonClient>,
+    session: &Arc<DaemonSession>,
     id: String,
-    log_tx: &mpsc::UnboundedSender<serde_json::Value>,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
-    watch_follow_generation: &mut u64,
+    watch_follow_handle: &mut Option<u64>,
 ) {
     let execution = app.live_executions.get(&id).cloned();
     let Some(id) = app.watch_run_id(&id).map(str::to_owned) else {
         return;
     };
-    abort_watch_follow(watch_follow_handle);
-    app.abandon_inline_pipeline_replay();
-    live_area.clear_watch_stream();
+    close_watch_follow(app, live_area, session, watch_follow_handle);
     app.watch_following = Some(id.clone());
-    app.watch_follow_error = None;
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
         view.watch_execution = execution.clone();
     }
-
-    // Each follow is tagged with a unique generation so messages queued by
-    // an aborted/superseded follow are never accepted after the same id is
-    // reopened.
-    *watch_follow_generation = watch_follow_generation.wrapping_add(1);
-    let generation = *watch_follow_generation;
-
-    let log_tx = log_tx.clone();
-    let client = Arc::clone(client);
-    let follow_id = id.clone();
-
-    // Snapshot the current stage and sub_stage so we know which blob
-    // to replay. For terminal runs (done/failed/stopped), always
-    // select the operational log so final diagnostics remain visible.
-    let run = app.active_runs.get(&follow_id);
-    let is_terminal =
-        run.is_none_or(|r| matches!(r.status.as_str(), "done" | "failed" | "stopped"));
-    // Use sub_stage (leaf) for blob lookup when available; falls back
-    // to stage for top-level stages and terminal runs.
-    let replay_stage = if is_terminal {
-        String::new()
-    } else if let Some(r) = run {
-        if r.sub_stage.is_empty() {
-            r.stage.clone()
-        } else {
-            r.sub_stage.clone()
-        }
-    } else {
-        String::new()
-    };
-
-    let follow_task = tokio::spawn(async move {
-        watch_replay::replay_selection(
-            client,
-            follow_id,
-            execution,
-            replay_stage,
-            generation,
-            log_tx,
-        )
-        .await;
-    });
-    *watch_follow_handle = Some(follow_task);
+    let stage = execution.as_ref().map(|e| e.stage.clone());
+    let stage_run_id = execution.as_ref().map(|e| e.stage_run_id.clone());
+    *watch_follow_handle = Some(session.open_watch_async(
+        serde_json::json!({"kind":"inline"}),
+        id,
+        stage,
+        stage_run_id,
+    ));
 }
 
 fn apply_watch_frame<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    raw: &serde_json::Value,
-    generation: u64,
-    follow: &mut Option<tokio::task::JoinHandle<()>>,
+    frame: &serde_json::Value,
+    subscription: u64,
+    follow: &Option<u64>,
 ) {
-    let Some(id) = raw.get("id").and_then(|v| v.as_str()) else {
+    if *follow != Some(subscription) || app.watch_following.is_none() {
+        return;
+    }
+    // Aggregate watches contain child runs; the subscription owns routing.
+    let kind = frame["type"].as_str().unwrap_or("");
+    let Some(view) = live_area.runs_view_mut() else {
         return;
     };
-    if app.watch_following.as_deref() != Some(id)
-        || raw.get("generation").and_then(|v| v.as_u64()) != Some(generation)
-    {
+    if let Some(execution) = &view.watch_execution {
+        if let Some(target) = watch_frame_target(frame) {
+            if target != execution.target() {
+                return;
+            }
+        }
+    }
+    if kind == "watched" {
+        view.watch_pending = false;
+    } else if matches!(kind, "transport_error" | "error") {
+        view.watch_pending = false;
+        app.abandon_inline_pipeline_replay();
+        let reason = frame["message"]
+            .as_str()
+            .or_else(|| frame["reason"].as_str())
+            .unwrap_or("watch disconnected");
+        app.watch_follow_error = Some(reason.to_owned());
+        live_area.push_watch_line(format!("error: {reason}"));
+        return;
+    } else if view.watch_pending {
         return;
     }
-    match raw.get("type").and_then(|v| v.as_str()) {
-        Some("view_log") => {
-            if let Some(native) = raw.get("native") {
-                let Some(view) = live_area.runs_view_mut() else {
-                    return;
-                };
-                if native["type"] == "watched" {
-                    view.watch_pending = false;
-                } else if view.watch_pending {
-                    return;
-                }
-                if let Some(execution) = &view.watch_execution {
-                    if let Some(target) = watch_frame_target(native) {
-                        if target != execution.target() {
-                            return;
-                        }
-                    } else if !matches!(
-                        native["type"].as_str(),
-                        Some("watched" | "history_gap" | "replay_checkpoint" | "lagged")
-                    ) {
-                        return;
-                    }
-                }
-                app.observe_inline_pipeline_frame(native);
-            }
-            if let Some(line) = raw.get("line").and_then(|v| v.as_str()) {
-                live_area.push_watch_line(line.to_string());
-            }
-        }
-        Some("view_error") => {
-            app.abandon_inline_pipeline_replay();
-            if let Some(view) = live_area.runs_view_mut() {
-                view.watch_pending = false;
-            }
-            // Terminal runs can reach normal EOF after replaying history.
-            let is_terminal = app
-                .active_runs
-                .get(id)
-                .is_some_and(|r| r.status != "running");
-            if !is_terminal || raw["force"] == true {
-                if let Some(message) = raw.get("message").and_then(|v| v.as_str()) {
-                    live_area.push_watch_line(format!("error: {message}"));
-                    app.watch_follow_error = Some(message.to_string());
-                    abort_watch_follow(follow);
-                }
-            }
-        }
-        _ => {}
-    }
+    app.observe_inline_pipeline_frame(frame);
+    live_area.push_watch_line(frame.to_string());
 }
 
 /// What a `Ctrl+W` press should do given the current app state.
@@ -1076,7 +1071,8 @@ impl SessionChatInterrupt {
 fn exit_current_screen<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) -> bool {
     if !app.exit_screen() {
         return false;
@@ -1084,7 +1080,7 @@ fn exit_current_screen<B: ratatui::backend::Backend>(
 
     live_area.exit_screen_view();
 
-    close_watch_follow(app, live_area, watch_follow_handle);
+    close_watch_follow(app, live_area, session, watch_follow_handle);
 
     true
 }
@@ -1096,27 +1092,25 @@ fn exit_current_screen<B: ratatui::backend::Backend>(
 fn dismiss_non_chat_layer<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) -> bool {
     if app.screen == Screen::Runs && app.watch_following.is_some() {
-        close_watch_follow(app, live_area, watch_follow_handle);
+        close_watch_follow(app, live_area, session, watch_follow_handle);
         return true;
     }
-    exit_current_screen(app, live_area, watch_follow_handle)
+    exit_current_screen(app, live_area, session, watch_follow_handle)
 }
 
 /// Fire a `cancel_chat` request at the daemon without blocking the event loop.
-fn send_cancel_chat(client: &Arc<client::DaemonClient>, active_turn: Option<&str>, mode: &str) {
-    let c = Arc::clone(client);
-    let cancel_turn = active_turn.map(String::from);
-    let mode = mode.to_string();
-    tokio::spawn(async move {
-        let mut req = serde_json::json!({"op": "cancel_chat", "mode": mode});
-        if let Some(t) = cancel_turn {
-            req["turn"] = serde_json::Value::String(t);
-        }
-        let _ = c.send_session_request(req).await;
-    });
+fn send_cancel_chat(session: &Arc<DaemonSession>, active_turn: Option<&str>, mode: &str) {
+    session.request_async(
+        serde_json::json!({"kind":"cancel","turn":active_turn,"mode":mode}),
+        SessionRequest::CancelChat {
+            turn: active_turn.map(str::to_owned),
+            mode: mode.to_owned(),
+        },
+    );
 }
 
 /// The live flag mirrors the selected target; session chat also has a parked flag
@@ -1141,19 +1135,17 @@ fn clear_active_turn_ui<B: ratatui::backend::Backend>(app: &mut App, live_area: 
 }
 
 /// Request a soft interrupt for the active turn without tearing down the UI.
-fn soft_interrupt_active_turn(client: &Arc<client::DaemonClient>, app: &App) {
-    send_cancel_chat(client, app.conversations.session_chat_turn(), "soft");
+fn soft_interrupt_active_turn(session: &Arc<DaemonSession>, app: &App) {
+    send_cancel_chat(session, app.conversations.session_chat_turn(), "soft");
 }
 
 /// Hard-cancel the active turn and invalidate its pending events.
 fn hard_cancel_active_turn<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    turn_gen: &mut u64,
-    client: &Arc<client::DaemonClient>,
+    session: &Arc<DaemonSession>,
 ) {
-    *turn_gen += 1;
-    send_cancel_chat(client, app.conversations.session_chat_turn(), "hard");
+    send_cancel_chat(session, app.conversations.session_chat_turn(), "hard");
     clear_active_turn_ui(app, live_area);
 }
 
@@ -1169,14 +1161,15 @@ fn hard_cancel_active_turn<B: ratatui::backend::Backend>(
 fn handle_esc_reset<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) -> bool {
     // Note: Esc only clears the ephemeral tool slot when it actually cancels
     // an in-flight turn (via `clear_current_turn` below). Clearing it up
     // front was wrong: Esc on the Runs screen (closing a pane or returning
     // to chat) while a turn streams in the background must not wipe that
     // turn's live tool streams.
-    if dismiss_non_chat_layer(app, live_area, watch_follow_handle) {
+    if dismiss_non_chat_layer(app, live_area, session, watch_follow_handle) {
         return true;
     }
 
@@ -1192,23 +1185,11 @@ fn handle_esc_reset<B: ratatui::backend::Backend>(
     false
 }
 
-/// Overall deadline for the whole repository-context snapshot. Each git
-/// subprocess is individually capped, but several run in sequence; this
-/// bounds the total so a hung `git` cannot stall request construction for
-/// tens of seconds.
-const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Build the `chat` request payload sent to the daemon. Carries the operator's
 /// project root so the chat gremlin anchors against the actual project rather
 /// than the daemon's own working directory.
-///
-/// `context` is the repository-context snapshot gathered off the UI thread by
-/// the caller (see [`send_chat_input`]). It is carried as a separate request
-/// field so the daemon can append it to the chat system prompt as low-trust
-/// metadata rather than folding it into the operator's message.
 fn build_chat_request(
     text: &str,
-    turn: &str,
     project_root: &str,
     context: &str,
     env: &HashMap<String, String>,
@@ -1217,7 +1198,6 @@ fn build_chat_request(
     let mut request = serde_json::json!({
         "op": "chat",
         "text": text,
-        "turn": turn,
         "project_root": project_root,
         "env": env,
     });
@@ -1235,21 +1215,59 @@ fn build_chat_request(
     request
 }
 
+async fn enrich_chat_request(
+    input: String,
+    project_root: String,
+    skills: Vec<String>,
+) -> serde_json::Value {
+    const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + CONTEXT_TIMEOUT;
+    let prefetch_input = input.clone();
+    let prefetch_root = project_root.clone();
+    let enriched_input = match tokio::time::timeout(
+        CONTEXT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            chat_prefetch::prefetch_context(&prefetch_input, &prefetch_root, deadline)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(prefetch)) if !prefetch.is_empty() => format!("{prefetch}\n\n---\n\n{input}"),
+        _ => input,
+    };
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::ZERO);
+    let context_root = project_root.clone();
+    let context = match tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || chat_context::build_chat_context(&context_root)),
+    )
+    .await
+    {
+        Ok(Ok(context)) => context,
+        _ => String::new(),
+    };
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    // Interactive chat disables automatic compaction unless explicitly configured.
+    env.entry("GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_string())
+        .or_insert_with(|| u64::MAX.to_string());
+    build_chat_request(&enriched_input, &project_root, &context, &env, &skills)
+}
+
 /// Submit plain-text chat input to the daemon.
 ///
 /// This is the shared tail of the Enter and `Ctrl+G`-editor paths. Caller
 /// is responsible for taking the input, recording history, and stopping any
 /// log follow first. Routing has already validated the session chat address and session.
-#[allow(clippy::too_many_arguments)]
 fn send_chat_input<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
     app: &mut App,
-    session: &crate::daemon_client::DaemonSession,
+    session: &Arc<crate::daemon_client::DaemonSession>,
     input: String,
-    turn_gen: &mut u64,
-    session_generation: u64,
-    model_tx: mpsc::UnboundedSender<ChatModelQuery>,
 ) -> io::Result<()> {
+    let turn = session.reserve_chat_turn();
+    app.conversations.begin_session_chat_turn(turn.clone());
     // Start a new turn with the prompt.
     live_area.clear_tool_output();
     live_area.submit_prompt(input.clone());
@@ -1259,166 +1277,49 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     live_area.compose(app)?;
 
     app.active_request = true;
-    *turn_gen += 1;
-    let turn_id = turn_gen.to_string();
-    app.set_conversation_status(app.session_chat_target(), ConversationStatus::Running);
-    app.conversations.begin_session_chat_turn(turn_id.clone());
-    let client_for_chat = Arc::clone(session.client());
-    let chat = session.chat_handle();
-    let chat_tx = client_for_chat.chat_sender();
-    // The operator's project root, resolved the same way the info bar does.
-    let project_root = gremlins::config::project_root();
-    // Snapshot active skills before the spawn so the borrow of `app` is released.
-    let active_skills = app.active_skills.clone();
-    tokio::spawn(async move {
-        // Gather the repository-context snapshot off the runtime's worker
-        // threads (git subprocesses are blocking) and under one overall
-        // deadline, so a hung `git` cannot stall the chat turn or starve the
-        // event loop. On timeout or failure the prompt is sent without a
-        // context block rather than being dropped.
-        let project_root_str = project_root.to_string_lossy().into_owned();
-        // Establish a shared absolute deadline so pre-fetch and the static
-        // context snapshot together fit within CONTEXT_TIMEOUT rather than
-        // each getting an independent timeout.
-        let shared_deadline = Instant::now() + CONTEXT_TIMEOUT;
-
-        // Pre-fetch context from the operator's message (gremlin IDs, file
-        // paths, definition names) so the model doesn't burn its first turn
-        // on discovery tools. Passes the shared deadline so the matchers
-        // return completed sections when time runs out.
-        let prefetch_input = input.clone();
-        let prefetch_root = project_root_str.clone();
-        let enriched_input = match tokio::time::timeout(
-            CONTEXT_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                chat_prefetch::prefetch_context(&prefetch_input, &prefetch_root, shared_deadline)
+    let target = app.session_chat_target();
+    app.set_conversation_status(target.clone(), ConversationStatus::Running);
+    // Ownership is established before asynchronous context enrichment.
+    let session = Arc::clone(session);
+    let project_root = gremlins::config::project_root()
+        .to_string_lossy()
+        .into_owned();
+    let skills = app.active_skills.clone();
+    session.request_async(
+        serde_json::json!({"kind":"chat","turn":turn.clone(),"target":encode_target(&target)}),
+        SessionRequest::Chat {
+            request: Box::pin(async move {
+                let mut request = enrich_chat_request(input, project_root, skills).await;
+                request["turn"] = serde_json::json!(turn);
+                request
             }),
-        )
-        .await
-        {
-            Ok(Ok(pf)) if !pf.is_empty() => format!("{pf}\n\n---\n\n{input}"),
-            _ => input,
-        };
-
-        // Use the remaining budget from the shared deadline for the static
-        // context snapshot.
-        let remaining = shared_deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or(Duration::ZERO);
-        let context = match tokio::time::timeout(
-            remaining,
-            tokio::task::spawn_blocking(move || {
-                chat_context::build_chat_context(&project_root_str)
-            }),
-        )
-        .await
-        {
-            Ok(Ok(ctx)) => ctx,
-            Ok(Err(_)) | Err(_) => String::new(),
-        };
-        // Forward the TUI process's environment so the chat gremlin's Bash
-        // tool runs commands under the operator's environment rather than an
-        // empty one. Collected here (on the chat submission path) so it
-        // reflects the operator's shell at submit time. The chat gremlin is
-        // interactive, so automatic compaction is disabled by pinning the
-        // token threshold to u64::MAX (18446744073709551615); set
-        // GREMLINS_COMPACTION_THRESHOLD_TOKENS yourself to opt back in.
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.entry("GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_string())
-            .or_insert_with(|| u64::MAX.to_string());
-        let request = build_chat_request(
-            &enriched_input,
-            &turn_id,
-            &project_root.to_string_lossy(),
-            &context,
-            &env,
-            &active_skills,
-        );
-        match chat.submit(request, session_generation).await {
-            Ok(resp) => {
-                // A chat ack is `{"type":"ok",...}`; an error response is
-                // `{"type":"error",...}`. Surface a setup failure as a chat
-                // error so `active_request` is cleared.
-                if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
-                    let msg = resp
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown error")
-                        .to_string();
-                    let _ = chat_tx.send((
-                        gremlins_magic_bus::EventKind::Error {
-                            message: msg,
-                            turn: Some(turn_id.clone()),
-                        },
-                        Some(turn_id.clone()),
-                        None,
-                    ));
-                } else {
-                    // The chat turn is now airborne: the daemon has created
-                    // (or refreshed) the session's chat gremlin and patched
-                    // its `state.json` model. Refresh the info-bar cache from
-                    // the daemon, which owns model state. Spawn rather than
-                    // await so this task finishes as soon as the ack is
-                    // handled and never borrows the client longer than needed.
-                    let client_for_model = Arc::clone(&client_for_chat);
-                    let model_tx = model_tx.clone();
-                    tokio::spawn(async move {
-                        let result = query_chat_model(&client_for_model, session_generation).await;
-                        let _ = model_tx.send(result);
-                    });
-                }
-            }
-            Err(e) => {
-                let _ = chat_tx.send((
-                    gremlins_magic_bus::EventKind::Error {
-                        message: e,
-                        turn: Some(turn_id.clone()),
-                    },
-                    Some(turn_id.clone()),
-                    None,
-                ));
-            }
-        }
-    });
+        },
+    );
 
     Ok(())
 }
 
-/// Query the daemon for the active chat gremlin's model and return the
-/// result tagged with the session generation the query was issued for.
+/// Parse the daemon's active chat model response.
 ///
 /// The response has `model` as a string or `null` when the session has no
 /// chat gremlin yet. A non-`ok` reply, a missing `model` key, or a
 /// non-string/non-null model is treated as an error so a malformed reply can
 /// never silently clear the info bar. The TUI never reads `tui.json` or
 /// `state.json`; the daemon owns model state.
-async fn query_chat_model(
-    client: &Arc<client::DaemonClient>,
-    session_generation: u64,
-) -> ChatModelQuery {
-    let result = client
-        .send_session_request_for_generation(
-            serde_json::json!({ "op": "chat_model" }),
-            session_generation,
-        )
-        .await
-        .and_then(|resp| {
-            if resp.get("type").and_then(|v| v.as_str()) != Some("ok") {
-                return Err(resp
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("chat_model request failed")
-                    .to_string());
-            }
+fn parse_chat_model(resp: &serde_json::Value) -> Result<Option<String>, String> {
+    if resp.get("type").and_then(|v| v.as_str()) != Some("ok") {
+        return Err(resp
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("chat_model request failed")
+            .to_string());
+    }
 
-            match resp.get("model") {
-                Some(serde_json::Value::Null) => Ok(None),
-                Some(serde_json::Value::String(model)) => Ok(Some(model.clone())),
-                _ => Err("chat_model response missing 'model' field".to_string()),
-            }
-        });
-
-    (session_generation, result)
+    match resp.get("model") {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(model)) => Ok(Some(model.clone())),
+        _ => Err("chat_model response missing 'model' field".to_string()),
+    }
 }
 
 /// Read a canonical token/cache field from a usage object.
@@ -1703,45 +1604,18 @@ fn spawn_terminal_reader(reader: ReaderChannels, ct_tx: mpsc::UnboundedSender<Ev
 }
 
 struct LoopIo {
-    session: crate::daemon_client::DaemonSession,
+    session: Arc<crate::daemon_client::DaemonSession>,
+    events: mpsc::Receiver<crate::daemon_client::SessionEvent>,
     ct_rx: mpsc::UnboundedReceiver<Event>,
     suspend_handle: SuspendHandle,
-    #[cfg(test)]
-    observe: Option<mpsc::UnboundedSender<LoopSnapshot>>,
-    #[cfg(test)]
-    watch_selection_override: mpsc::UnboundedReceiver<String>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug)]
-struct LoopSnapshot {
-    selected_target: Target,
-    attachment_generation: u64,
-    attachment_target: Option<Target>,
-    screen: Screen,
-    input: String,
-    watch_selection: Option<String>,
-    watch_following: Option<String>,
-    watch_follow_error: Option<String>,
-    watch_ids: Vec<String>,
-    chat_run_id: Option<String>,
-    active_request: bool,
-    session_recreating: bool,
-    reset_rejection: Option<&'static str>,
-    session_turn: Option<String>,
-    session_execution: Option<crate::daemon_client::Execution>,
-    session_transcript: String,
-    session_response: String,
-    old_session_transcript: String,
-    selected_transcript: String,
-    session_has_turn: bool,
-    width: u16,
 }
 
 async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
-    let session = crate::daemon_client::DaemonSession::connect()
+    let mut session = crate::daemon_client::DaemonSession::connect(true)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
+    let events = session.take_events();
+    let session = Arc::new(session);
     let (suspend_handle, reader) = SuspendHandle::new();
     let (ct_tx, ct_rx) = mpsc::unbounded_channel::<Event>();
     spawn_terminal_reader(reader, ct_tx);
@@ -1749,24 +1623,13 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
         live_area,
         LoopIo {
             session,
+            events,
             ct_rx,
             suspend_handle,
-            #[cfg(test)]
-            observe: None,
-            #[cfg(test)]
-            watch_selection_override: mpsc::unbounded_channel().1,
         },
         LiveArea::resize,
     )
     .await
-}
-
-#[cfg(test)]
-async fn run_app_with_io<B: ratatui::backend::Backend>(
-    live_area: &mut LiveArea<B>,
-    io: LoopIo,
-) -> io::Result<()> {
-    run_app_loop(live_area, io, |_, _, _| Ok(())).await
 }
 
 async fn run_app_loop<B: ratatui::backend::Backend>(
@@ -1786,19 +1649,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 ) -> io::Result<()> {
     let LoopIo {
         session,
+        events: event_rx,
         ct_rx,
         suspend_handle,
-        #[cfg(test)]
-        observe,
-        #[cfg(test)]
-        watch_selection_override,
     } = io;
-    let client = Arc::clone(session.client());
-    let mut event_rx = session.take_event_rx();
-    let mut chat_rx = session.take_chat_rx();
-    let mut raw_rx = session.take_raw_rx();
-    #[cfg(test)]
-    let mut observed_width = live_area.size().0;
+    let client = Arc::clone(session);
     let mut app = App::new();
 
     // Seed the in-memory history from the persisted file before the event
@@ -1809,64 +1664,19 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     install_session_chat(&mut app, session).await;
 
     // ── Initial state snapshot ────────────────────────────────────
-    match client
-        .send_control_request(serde_json::json!({"op": "ls"}))
-        .await
-    {
-        Ok(resp) => {
-            if let Some(gremlins) = resp.get("gremlins").and_then(|v| v.as_array()) {
-                for entry in gremlins {
-                    app.upsert_run_from_ls(entry);
-                }
-            }
-        }
-        Err(e) => {
-            let msg = format!("error fetching initial state: {e}");
-            live_area.push_transcript_line(msg);
-        }
-    }
+    client.request_async(serde_json::json!({"kind":"initial"}), SessionRequest::List);
 
     // Query the daemon for the active chat model before the first prompt so
     // the info bar can show a restored session's model immediately.
-    let session_generation = client.session_generation().await;
-    match query_chat_model(&client, session_generation).await {
-        (_, Ok(model)) => app.chat_model = model,
-        (_, Err(e)) => log::debug!("initial chat_model query failed: {e}"),
-    }
-
-    // ── Channel for socket-op results ─────────────────────────────
-    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<Vec<String>>();
-
-    // ── Channel for session-recreation completion ─────────────────
-    let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<Result<(), String>>();
-
-    // ── Channel for daemon chat-model lookups ─────────────────────
-    let (model_tx, mut model_rx) = mpsc::unbounded_channel::<ChatModelQuery>();
-
-    // ── Channel for lightweight status resync after event_lagged ──
-    let (status_tx, mut status_rx) = mpsc::unbounded_channel::<(Vec<ResyncRun>, u64)>();
+    request_chat_model(&client, &app.session_chat_target());
     let mut status_generation: u64 = 0;
 
     // ── Log follow state ──────────────────────────────────────────
-    let mut log_follow_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut log_follow_handle: Option<u64> = None;
     // Dedicated follow for the inline watch stream pane.
-    let mut watch_follow_handle: Option<tokio::task::JoinHandle<()>> = None;
-    // Monotonic token for the current watch follow; queued lines must match
-    // both id and generation before being painted.
-    let mut watch_follow_generation: u64 = 0;
-    // ── Chat turn state ────────────────────────────────────────
-    // (the chat request is sent from a detached task; we no longer need to
-    // abort it, so no JoinHandle is kept)
-    // Monotonic turn id, bumped on every submit and every Esc so that a
-    // stale turn's terminal events (which arrive after a cancel or a new
-    // submit) can be recognised and dropped.
-    let mut turn_gen: u64 = 0;
-    // The turn id of the currently active turn, if any.
+    let mut watch_follow_handle: Option<u64> = None;
     // A navigation shortcut must not replace the very draft being parked.
     let mut attachment = Attachment::default();
-    let (attach_tx, mut attach_rx) = mpsc::unbounded_channel::<AttachmentFrame>();
-    let (delivery_tx, mut delivery_rx) = mpsc::unbounded_channel::<(u64, Result<(), String>)>();
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<serde_json::Value>();
 
     // ── Startup banner ────────────────────────────────────────────
     for line in motif::banner() {
@@ -1882,56 +1692,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     loop {
         let (cols, _rows) = live_area.size();
         app.width = cols;
-        #[cfg(test)]
-        while let Ok(selection) = watch_selection_override.try_recv() {
-            app.watch_selection = Some(selection);
-        }
         interrupt.disarm_if_stale(&app, Instant::now());
         live_area.compose(&app)?;
-        #[cfg(test)]
-        if let Some(observe) = &observe {
-            let session_target = app.session_chat_target();
-            let mut session_transcript = String::new();
-            let mut session_response = String::new();
-            let mut old_session_transcript = String::new();
-            let mut selected_transcript = String::new();
-            live_area.with_target_transcript(&session_target, |t, _| {
-                session_transcript = t.snapshot_text();
-                session_response = t.response_accumulator().to_owned();
-            });
-            live_area.with_target_transcript(
-                &Target::Run {
-                    run_id: "session_chat".into(),
-                },
-                |t, _| old_session_transcript = t.snapshot_text(),
-            );
-            live_area.with_target_transcript(&app.selected_target, |t, _| {
-                selected_transcript = t.snapshot_text()
-            });
-            let _ = observe.send(LoopSnapshot {
-                selected_target: app.selected_target.clone(),
-                attachment_generation: attachment.generation,
-                attachment_target: attachment.target.clone(),
-                screen: app.screen.clone(),
-                input: app.input.text().to_owned(),
-                watch_selection: app.watch_selection.clone(),
-                watch_following: app.watch_following.clone(),
-                watch_follow_error: app.watch_follow_error.clone(),
-                watch_ids: app.watch_ids(),
-                chat_run_id: app.chat_run_id.clone(),
-                active_request: app.active_request,
-                session_recreating: app.session_recreating,
-                reset_rejection: reset_eligibility(&app).err(),
-                session_turn: app.conversations.session_chat_turn().map(str::to_owned),
-                session_execution: app.conversations.snapshot_execution(&session_target),
-                session_transcript,
-                session_response,
-                old_session_transcript,
-                selected_transcript,
-                session_has_turn: live_area.target_has_current_turn(&session_target),
-                width: observed_width,
-            });
-        }
 
         tokio::select! {
             // ── Crossterm events ──────────────────────────────
@@ -1984,6 +1746,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 if dismiss_non_chat_layer(
                                     &mut app,
                                     live_area,
+                                    session,
                                     &mut watch_follow_handle,
                                 ) {
                                     continue;
@@ -1996,7 +1759,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         hard_cancel_active_turn(
                                             &mut app,
                                             live_area,
-                                            &mut turn_gen,
                                             &client,
                                         );
                                     }
@@ -2024,6 +1786,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if handle_esc_reset(
                                 &mut app,
                                 live_area,
+                                session,
                                 &mut watch_follow_handle,
                             ) {
                                 continue;
@@ -2054,17 +1817,15 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             };
                             if app.watch_following.as_deref() == Some(selected.as_str()) {
-                                close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                             } else {
                                 start_watch_follow(
                                     &mut app,
                                     live_area,
                                     &client,
                                     selected,
-                                    &log_tx,
                                     &mut watch_follow_handle,
-                                    &mut watch_follow_generation,
-                                );
+                                ).await;
                             }
                         }
                         KeyCode::Char('w')
@@ -2074,15 +1835,15 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             match watch_key_action(&app) {
                                 WatchKeyAction::NoOp => continue,
                                 WatchKeyAction::EnterRuns => {
-                                    close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                    close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                                     app.show_runs();
                                     live_area.show_runs();
                                     app.ensure_watch_selection();
                                     status_generation = status_generation.wrapping_add(1);
-                                    fetch_run_statuses(&client, &status_tx, status_generation);
+                                    fetch_run_statuses(&client, status_generation);
                                 }
                                 WatchKeyAction::ClosePane => {
-                                    close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                    close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                                 }
                                 WatchKeyAction::OpenPane(selected) => {
                                     start_watch_follow(
@@ -2090,10 +1851,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         live_area,
                                         &client,
                                         selected,
-                                        &log_tx,
                                         &mut watch_follow_handle,
-                                        &mut watch_follow_generation,
-                                    );
+                                    ).await;
                                 }
                                 WatchKeyAction::ExitToChat => {
                                     app.exit_screen();
@@ -2201,6 +1960,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if dismiss_non_chat_layer(
                                 &mut app,
                                 live_area,
+                                session,
                                 &mut watch_follow_handle,
                             ) {
                                 continue;
@@ -2223,7 +1983,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         hard_cancel_active_turn(
                                             &mut app,
                                             live_area,
-                                            &mut turn_gen,
                                             &client,
                                         );
                                     }
@@ -2355,7 +2114,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
                             // Runs screen: Enter opens the selected gremlin.
                             if app.screen == Screen::Runs {
-                                watch_enter(&mut app, live_area, &client, &mut attachment, &attach_tx, &mut watch_follow_handle);
+                                watch_enter(&mut app, live_area, &client, &mut attachment, &mut watch_follow_handle).await;
                                 continue;
                             }
 
@@ -2368,24 +2127,15 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if selected_control(&mut app, live_area, &mut attachment) {
                                 continue;
                             }
+                            if handle_clear_command(&mut app, live_area, &mut attachment, &mut interrupt, &client) {
+                                continue;
+                            }
                             let command = dispatch(app.input.text());
-                            let reset_input = if matches!(command, Some(CommandResult::RestartChat)) {
-                                let cursor = app.input_cursor;
-                                let draft = app.take_input();
-                                if !initiate_session_reset(&mut app, live_area, &mut attachment) {
-                                    app.input = draft;
-                                    app.input_cursor = cursor;
-                                    continue;
-                                }
-                                Some(draft)
-                            } else {
-                                None
-                            };
-                            if command.is_none() && route_submission(&mut app, live_area, &client, &attachment, &delivery_tx) {
+                            if command.is_none() && route_submission(&mut app, live_area, &client, &attachment) {
                                 continue;
                             }
 
-                            let input_buf: InputBuffer = reset_input.unwrap_or_else(|| app.take_input());
+                            let input_buf: InputBuffer = app.take_input();
                             let display_input = input_buf.text().to_string();
                             let input = input_buf.resolve();
                             app.input_cursor = 0;
@@ -2405,20 +2155,20 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
                             // Stop log following on any new command.
                             if let Some(handle) = log_follow_handle.take() {
-                                handle.abort();
+                                session.close_subscription(handle).await;
                                 app.following_log = None;
                             }
 
                             if let Some(result) = command {
                                 match result {
                                     CommandResult::ShowRuns => {
-                                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                        close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                                         app.show_runs();
                                         live_area.show_runs();
                                         // Trigger a fresh ls so the table reflects the daemon's
                                         // current state, including any gremlins rm'd outside the TUI.
                                         status_generation = status_generation.wrapping_add(1);
-                                        fetch_run_statuses(&client, &status_tx, status_generation);
+                                        fetch_run_statuses(&client, status_generation);
                                     }
                                     CommandResult::Lines(lines) => {
                                         let mut block = Vec::with_capacity(lines.len() + 1);
@@ -2426,33 +2176,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         block.extend(lines.iter().cloned());
                                         live_area.push_transcript_block(block);
                                     }
-                                    CommandResult::RestartChat => {
-                                        // `/clear` closes the current session and
-                                        // opens a fresh one. The daemon cancels
-                                        // any in-flight turn and drops the old
-                                        // chat gremlin when the session closes.
-                                        // Drop every socket/stream that belonged
-                                        // to the dying session first, before the
-                                        // new session is installed.
-                                        turn_gen += 1;
-                                        interrupt = SessionChatInterrupt::default();
-                                        if let Some(handle) = log_follow_handle.take() {
-                                            handle.abort();
-                                        }
-                                        app.following_log = None;
-                                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
-                                        // Block new chat submissions and further
-                                        // `/clear` requests until the replacement
-                                        // session socket is installed. Recreate
-                                        // requests are also serialized inside
-                                        // `DaemonSession::recreate_session`.
-                                        let recreate = session.recreate_session();
-                                        let tx = reset_tx.clone();
-                                        tokio::spawn(async move {
-                                            let result = recreate.await;
-                                            let _ = tx.send(result);
-                                        });
-                                    }
+                                    CommandResult::RestartChat => unreachable!("handled before follow cleanup"),
                                     CommandResult::Quit => {
                                         break;
                                     }
@@ -2492,66 +2216,33 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                                 .map(String::from)
                                             {
                                                 app.following_log = Some(id.clone());
-                                                let log_tx = log_tx.clone();
-                                                let client = Arc::clone(&client);
-                                                let follow_task = tokio::spawn(async move {
-                                                    match client.follow_log(&id).await {
-                                                        Ok((mut rx, handle)) => {
-                                                            let _guard = AbortOnDrop(handle);
-                                                            while let Some(line) = rx.recv().await {
-                                                                if log_tx.send(line).is_err() {
-                                                                    break;
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = log_tx.send(
-                                                                serde_json::json!({
-                                                                    "type": "error",
-                                                                    "message": e,
-                                                                }),
-                                                            );
-                                                        }
-                                                    }
-                                                });
-                                                log_follow_handle = Some(follow_task);
+                                                log_follow_handle = Some(session.open_log_async(
+                                                    serde_json::json!({"kind":"log"}), id,
+                                                    payload.get("stream").and_then(|v| v.as_str()).unwrap_or("log").to_owned(),
+                                                ));
                                             }
                                         } else {
                                             // Request-response op.
-                                            let c = Arc::clone(&client);
-                                            let tx = result_tx.clone();
-                                            tokio::spawn(async move {
-                                                let result = if op == "compact" {
-                                                    c.send_session_request(payload).await
-                                                } else {
-                                                    c.send_control_request(payload).await
-                                                };
-                                                let lines = match result {
-                                                    Ok(resp) => format_socket_response(&op, &resp),
-                                                    Err(e) => vec![format!("error: {e}")],
-                                                };
-                                                let _ = tx.send(lines);
-                                            });
+                                            let operation = match typed_socket_operation(&op, &payload) {
+                                                Ok(operation) => operation,
+                                                Err(error) => {
+                                                    live_area.push_transcript_line(format!("error: {error}"));
+                                                    continue;
+                                                }
+                                            };
+                                            client.request_async(serde_json::json!({"kind":"socket","op":op,
+                                                "target":encode_target(&app.selected_target)}), operation);
                                         }
                                     }
                                 }
                             } else {
                                 // Plain text — send to chat agent.
-                                // Capture the session generation at submission
-                                // time. If `/clear` recreates the session while
-                                // repository context is still being gathered,
-                                // the request is discarded atomically before it
-                                // can execute in the new conversation.
-                                let session_generation = client.session_generation().await;
                                 interrupt = SessionChatInterrupt::default();
                                 send_chat_input(
                                     live_area,
                                     &mut app,
                                     session,
                                     input,
-                                    &mut turn_gen,
-                                    session_generation,
-                                    model_tx.clone(),
                                 )?;
                             }
                         }
@@ -2666,18 +2357,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 );
                                 continue;
                             }
-                            let c = Arc::clone(&client);
-                            let tx = result_tx.clone();
-                            tokio::spawn(async move {
-                                let result = c
-                                    .send_control_request(serde_json::json!({"op": "stop", "id": selected}))
-                                    .await;
-                                let lines = match result {
-                                    Ok(resp) => format_socket_response("stop", &resp),
-                                    Err(e) => vec![format!("error: {e}")],
-                                };
-                                let _ = tx.send(lines);
-                            });
+                            client.request_async(serde_json::json!({"kind":"socket","op":"stop","target":encode_target(&app.selected_target)}),
+                                SessionRequest::Stop { id: selected });
                         }
                         KeyCode::Char('r')
                             if key.modifiers.is_empty()
@@ -2696,18 +2377,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 );
                                 continue;
                             }
-                            let c = Arc::clone(&client);
-                            let tx = result_tx.clone();
-                            tokio::spawn(async move {
-                                let result = c
-                                    .send_control_request(serde_json::json!({"op": "resume", "id": selected}))
-                                    .await;
-                                let lines = match result {
-                                    Ok(resp) => format_socket_response("resume", &resp),
-                                    Err(e) => vec![format!("error: {e}")],
-                                };
-                                let _ = tx.send(lines);
-                            });
+                            client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":encode_target(&app.selected_target)}),
+                                SessionRequest::Resume { id: selected });
                         }
                         KeyCode::Char(ch) => {
                             if app.history_search.is_some() {
@@ -2770,19 +2441,15 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     },
                     Event::Resize(cols, rows) => {
                         resize(live_area, cols, rows)?;
-                        #[cfg(test)]
-                        { observed_width = cols; }
                     }
                     _ => {}
                 }
             }
 
             // ── Daemon events ─────────────────────────────────
-            Some(event) = event_rx.recv() => {
-                // EventKind drops envelope correlation, but identified boundary
-                // payloads still carry enough identity to maintain invocation rows.
-                // client::read_loop routes each frame exclusively to event_rx,
-                // chat_rx, a response waiter, or raw_rx, never both event/raw.
+            Some(session_event) = event_rx.recv() => {
+                match session_event {
+                crate::daemon_client::SessionEvent::Bus(event) => {
                 if matches!(&event, gremlins_magic_bus::EventKind::StageBoundary { .. }) {
                     if let Ok(value) = serde_json::to_value(&event) {
                         app.observe_live_pipeline_frame(&value);
@@ -2826,7 +2493,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     gremlins_magic_bus::EventKind::RunRemoved { id } => {
                         log::info!("[run removed] {id}");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
-                            close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                            close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                         }
                         app.on_run_removed(&id);
                         // Invalidate any in-flight ls snapshot so a stale
@@ -2872,10 +2539,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
 
-            // ── Raw lines (non-event JSON from the main socket) ─
-            Some(raw) = raw_rx.recv() => {
+                crate::daemon_client::SessionEvent::Raw(raw) => {
                 let previous_session = app.session_chat_target();
-                apply_session_chat_identity(&mut app, live_area, &raw, client.session_generation().await);
+                apply_session_chat_identity(&mut app, live_area, &raw);
                 reconcile_session_chat_follow(&mut app, &mut attachment, &previous_session);
                 app.observe_live_pipeline_frame(&raw);
                 if raw.get("type").and_then(|v| v.as_str()) == Some("event_lagged") {
@@ -2883,7 +2549,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     // events (RunCompleted / RunFailed / RunStopped) that
                     // were dropped are not permanently stuck at "running".
                     status_generation = status_generation.wrapping_add(1);
-                    fetch_run_statuses(&client, &status_tx, status_generation);
+                    fetch_run_statuses(&client, status_generation);
                 } else if raw.get("type").and_then(|v| v.as_str()) == Some("error") {
                     let msg = raw
                         .get("message")
@@ -2894,8 +2560,60 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
 
-            // ── Log follow lines (from dedicated connections) ──
-            Some(raw) = log_rx.recv() => {
+                crate::daemon_client::SessionEvent::SubscriptionCompleted { id } => {
+                    if log_follow_handle == Some(id) {
+                        log_follow_handle = None;
+                        app.following_log = None;
+                    }
+                    session.close_subscription(id).await;
+                }
+                crate::daemon_client::SessionEvent::SubscriptionOpened { id, tag, result } => {
+                    let _ = tag;
+                    let raw = match result {
+                        Ok(()) => serde_json::json!({"type":"watched", "replay":true}),
+                        Err(reason) => serde_json::json!({"type":"transport_error", "reason":reason}),
+                    };
+                    if attachment.subscription == Some(id) {
+                        if let Some(target) = attachment.target.clone() {
+                            let mut value = raw;
+                            value["_passive_watch"] = serde_json::json!(true);
+                            let frame = AttachmentFrame { generation: attachment.generation,
+                                target, execution: attachment.execution.clone(), value };
+                            apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
+                        }
+                    } else if watch_follow_handle == Some(id) {
+                        apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
+                    } else if log_follow_handle == Some(id) && raw["type"] == "transport_error" {
+                        app.following_log = None;
+                        log_follow_handle = None;
+                        live_area.push_transcript_line(format!("error: {}", raw["reason"].as_str().unwrap_or("log disconnected")));
+                    } else if log_follow_handle != Some(id) {
+                        let session = Arc::clone(session);
+                        tokio::spawn(async move { session.close_subscription(id).await; });
+                    }
+                }
+                crate::daemon_client::SessionEvent::Subscription { id, frame: mut raw } => {
+                    if attachment.subscription == Some(id) {
+                        raw["_passive_watch"] = serde_json::json!(true);
+                        let Some(target) = attachment.target.clone() else {
+                            continue;
+                        };
+                        let frame = AttachmentFrame {
+                            generation: attachment.generation,
+                            target,
+                            execution: attachment.execution.clone(),
+                            value: raw,
+                        };
+                        apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
+                        continue;
+                    }
+                    if Some(id) == watch_follow_handle {
+                        apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
+                        continue;
+                    }
+                    if Some(id) != log_follow_handle {
+                        continue;
+                    }
                 match raw.get("type").and_then(|v| v.as_str()) {
                     Some("log_line") => {
                         if let Some(line) = raw.get("line").and_then(|v| v.as_str()) {
@@ -2903,15 +2621,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 live_area.push_transcript_line(line.to_string());
                             }
                         }
-                    }
-                    Some("view_log" | "view_error") => {
-                        apply_watch_frame(
-                            &mut app,
-                            live_area,
-                            &raw,
-                            watch_follow_generation,
-                            &mut watch_follow_handle,
-                        );
                     }
                     Some("error") => {
                         let msg = raw
@@ -2922,34 +2631,52 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         if app.following_log.is_some() {
                             live_area.push_transcript_line(full.clone());
                             app.following_log = None;
+                            log_follow_handle = None;
+                            session.close_subscription(id).await;
                         }
                     }
                     _ => {}
                 }
             }
 
-            // ── Session recreation completion ─────────────
-            Some(result) = reset_rx.recv() => {
-                let new_chat_id = session.chat_run_id().await;
-                if install_reset_reply(&mut app, live_area, new_chat_id, result) {
-                        let c = Arc::clone(&client);
-                        let tx = model_tx.clone();
-                        tokio::spawn(async move {
-                            let session_generation = c.session_generation().await;
-                            let result = query_chat_model(&c, session_generation).await;
-                            let _ = tx.send(result);
-                        });
+                crate::daemon_client::SessionEvent::Chat((event, turn, execution)) => {
+                    apply_routed_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution)?;
                 }
-            }
-
-            // ── Daemon chat-model lookup results ──────────
-            Some((query_generation, result)) = model_rx.recv() => {
-                let current_generation = client.session_generation().await;
-                if query_generation != current_generation {
-                    log::debug!(
-                        "dropping stale chat_model query for generation {query_generation} \
-                         (current {current_generation})"
-                    );
+                crate::daemon_client::SessionEvent::Request { tag, result } => {
+                match tag["kind"].as_str() {
+                Some("initial") => {
+                    match result {
+                        Ok(resp) => {
+                            if let Some(runs) = resp["gremlins"].as_array() {
+                                for entry in runs { app.upsert_run_from_ls(entry); }
+                            }
+                        }
+                        Err(e) => live_area.push_transcript_line(format!("error fetching initial state: {e}")),
+                    }
+                }
+                Some("cancel") => {
+                    if let Err(error) = result { log::debug!("cancel_chat failed: {error}"); }
+                }
+                Some("reset") => {
+                    let new_chat_id = result.as_ref().ok().and_then(|v| v["chat_run_id"].as_str()).unwrap_or_default().to_owned();
+                    if install_reset_reply(&mut app, live_area, new_chat_id, result.map(|_| ())) {
+                        request_chat_model(&client, &app.session_chat_target());
+                    }
+                }
+                Some("chat") => {
+                    if let Err(error) = result {
+                        apply_session_chat_event(
+                            &mut app, live_area, &mut interrupt,
+                            gremlins_magic_bus::EventKind::Error { message: error, turn: None },
+                            tag["turn"].as_str().map(str::to_owned), None,
+                        )?;
+                    }
+                }
+                Some("model") => {
+                let Some(query_target) = decode_target(&tag["target"]) else { continue; };
+                let result = result.and_then(|resp| parse_chat_model(&resp));
+                if query_target != app.session_chat_target() {
+                    log::debug!("dropping stale chat_model query");
                     continue;
                 }
                 match result {
@@ -2964,8 +2691,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
 
-            // ── Status resync after event_lagged / ShowRuns ─
-            Some((runs, generation)) = status_rx.recv() => {
+                Some("status") => {
+                let generation = tag["generation"].as_u64().unwrap_or_default();
+                let Ok(response) = result else { continue; };
+                let runs = parse_resync_runs(&response);
                 // Drop stale responses — a newer fetch already superseded this one,
                 // or a lifecycle event (RunStarted / RunRemoved) invalidated the
                 // snapshot.
@@ -2987,7 +2716,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     .collect();
                 for id in &stale {
                     if app.watch_following.as_deref() == Some(id.as_str()) {
-                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                        close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                     }
                     app.on_run_removed(id);
                 }
@@ -3014,26 +2743,40 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
 
-            Some(frame) = attach_rx.recv() => {
-                apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
-            }
-
-            Some((id, result)) = delivery_rx.recv() => {
-                if let Some(receipt) = app.finish_delivery(id, result) {
-                    live_area.show_receipt(&app, receipt);
+                Some("control") => {
+                    let Some(target) = decode_target(&tag["target"]) else { continue; };
+                    let execution = Some(crate::daemon_client::Execution {
+                        run_id: tag["execution"]["run_id"].as_str().unwrap_or_default().to_owned(),
+                        stage_run_id: tag["execution"]["stage_run_id"].as_str().unwrap_or_default().to_owned(),
+                        nonce: tag["execution"]["nonce"].as_u64().unwrap_or_default(),
+                    });
+                    let error = result.err();
+                    let frame = AttachmentFrame {
+                        generation: tag["generation"].as_u64().unwrap_or_default(), target, execution,
+                        value: serde_json::json!({"_control_receipt":true,"command":tag["command"],"error":error}),
+                    };
+                    apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
+                }
+                Some("delivery") => {
+                    let Some(id) = tag["id"].as_u64() else { continue; };
+                    if let Some(receipt) = app.finish_delivery(id, result.map(|_| ())) {
+                        live_area.show_receipt(&app, receipt);
+                    }
+                }
+                Some("socket") => {
+                    let lines = match result {
+                        Ok(resp) => format_socket_response(tag["op"].as_str().unwrap_or_default(), &resp),
+                        Err(e) => vec![format!("error: {e}")],
+                    };
+                    if let Some(target) = decode_target(&tag["target"]) {
+                        live_area.with_target_transcript(&target, |transcript, _| transcript.push_transcript_block(lines));
+                    }
+                }
+                _ => {}
+                }
+                }
                 }
             }
-
-            // ── Socket-op results ─────────────────────────────
-            Some(lines) = result_rx.recv() => {
-                live_area.push_transcript_block(lines);
-            }
-
-            // ── Chat events ────────────────────────────────
-            Some((event, turn, execution)) = chat_rx.recv() => {
-                apply_session_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution)?;
-            }
-
         }
     }
 
@@ -3042,14 +2785,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     // The daemon owns the conversation; nothing to commit on exit.
     app.active_request = false;
 
-    // Abort any lingering log follow on exit.
+    // Close any lingering log subscription on exit.
     if let Some(handle) = log_follow_handle.take() {
-        handle.abort();
+        session.close_subscription(handle).await;
     }
 
-    // Abort any lingering watch follow on exit.
+    // Close any lingering watch subscription on exit.
     if let Some(handle) = watch_follow_handle.take() {
-        handle.abort();
+        session.close_subscription(handle).await;
     }
 
     attachment.invalidate(&mut app);
@@ -3315,6 +3058,45 @@ mod attachment_tests {
             ..Default::default()
         };
         (app, live, attachment, target)
+    }
+
+    #[test]
+    fn retired_gap_warning_does_not_restore_old_chat_or_bind_input() {
+        let mut app = App::new();
+        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
+        let selected = app.session_chat_target();
+        live.compose(&app).unwrap();
+        let routed = Target::Run {
+            run_id: "old-chat-run".into(),
+        };
+        let message = crate::daemon_client::chat::DISCONTINUITY_NOTICE;
+        apply_routed_chat_event(
+            &mut app,
+            &mut live,
+            &mut SessionChatInterrupt::default(),
+            gremlins_magic_bus::EventKind::SystemWarning {
+                message: message.into(),
+                turn: None,
+            },
+            None,
+            Some(crate::daemon_client::ChatRoute::Discontinuity {
+                run_id: "old-chat-run".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(app.selected_target, selected);
+        assert!(!rendered_attachment(&mut live, &app).contains(message));
+        app.replace_input("test input");
+        assert!(matches!(
+            app.conversations.submit(&selected, &app.input),
+            ComposerAction::SessionChatPrompt
+        ));
+        assert!(matches!(
+            app.conversations.submit(&routed, &app.input),
+            ComposerAction::Blocked(_)
+        ));
+        live.select_conversation(&mut app, routed);
+        assert!(!rendered_attachment(&mut live, &app).contains(message));
     }
 
     fn pending_correction(app: &mut App, target: &Target, text: &str) -> u64 {
@@ -3952,6 +3734,68 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn slash_socket_operations_use_typed_requests() {
+        use super::typed_socket_operation;
+        use crate::daemon_client::SessionRequest;
+        use serde_json::json;
+        assert!(matches!(
+            typed_socket_operation("ls", &json!({})),
+            Ok(SessionRequest::List)
+        ));
+        assert!(matches!(
+            typed_socket_operation("model", &json!({})),
+            Ok(SessionRequest::Model)
+        ));
+        assert!(
+            matches!(typed_socket_operation("model", &json!({"model":"test"})),
+            Ok(SessionRequest::SetModel { model }) if model == "test")
+        );
+        assert!(
+            matches!(typed_socket_operation("stop", &json!({"id":"run"})),
+            Ok(SessionRequest::Stop { id }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("resume", &json!({"id":"run"})),
+            Ok(SessionRequest::Resume { id }) if id == "run")
+        );
+        assert!(matches!(
+            typed_socket_operation("compact", &json!({})),
+            Ok(SessionRequest::Compact)
+        ));
+        assert!(matches!(
+            typed_socket_operation("model", &json!({"clear":true})),
+            Ok(SessionRequest::ClearModel)
+        ));
+        assert!(
+            matches!(typed_socket_operation("info", &json!({"id":"run"})),
+            Ok(SessionRequest::Info { id }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("status", &json!({"id":"run"})),
+            Ok(SessionRequest::Status { id }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("rm", &json!({"id":"run", "purge":true})),
+            Ok(SessionRequest::Remove { id, purge: true }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("artifact", &json!({"id":"run", "list":true})),
+            Ok(SessionRequest::Artifact { id, uri: None, json_path: None }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("artifact", &json!({"id":"run", "artifact":"artifact://result", "json_path":"$.value"})),
+            Ok(SessionRequest::Artifact { id, uri: Some(uri), json_path: Some(path) })
+                if id == "run" && uri == "artifact://result" && path == "$.value")
+        );
+        assert!(matches!(
+            typed_socket_operation("config", &json!({})),
+            Ok(SessionRequest::Config)
+        ));
+        assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
+        assert!(typed_socket_operation("stop", &json!({})).is_err());
+    }
+
+    #[test]
     fn stats_title_formats_compact_token_cache_summary() {
         let stats = serde_json::json!({
             "turn": 3,
@@ -4217,13 +4061,36 @@ mod tests {
         assert_eq!(lines, vec!["chat model: not configured".to_string()]);
     }
 
+    #[tokio::test]
+    async fn enrichment_preserves_prompt_environment_context_and_skills() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("Cargo.toml"), "").unwrap();
+        let root = project.path().to_string_lossy().into_owned();
+        let request =
+            super::enrich_chat_request("hello".into(), root.clone(), vec!["pdf".into()]).await;
+        assert_eq!(request["text"], "hello");
+        assert_eq!(request["project_root"], root);
+        assert_eq!(request["skills"], serde_json::json!(["pdf"]));
+        assert!(request["context"]
+            .as_str()
+            .unwrap()
+            .contains("Rust (Cargo)"));
+        let env = request["env"].as_object().unwrap();
+        assert_eq!(
+            env["GREMLINS_COMPACTION_THRESHOLD_TOKENS"],
+            std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+                .unwrap_or_else(|_| u64::MAX.to_string())
+        );
+        assert!(request.get("turn").is_none());
+    }
+
     #[test]
     fn chat_request_carries_project_root() {
         let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
-        let req = build_chat_request("push this branch", "3", "/home/user/proj", "", &env, &[]);
+        let req = build_chat_request("push this branch", "/home/user/proj", "", &env, &[]);
         assert_eq!(req["op"], "chat");
         assert_eq!(req["text"], "push this branch");
-        assert_eq!(req["turn"], "3");
+        assert!(req.get("turn").is_none());
         assert_eq!(req["project_root"], "/home/user/proj");
         assert_eq!(req["env"]["PATH"], "/usr/bin");
         assert!(req.get("id").is_none());
@@ -4232,7 +4099,7 @@ mod tests {
     #[test]
     fn chat_request_does_not_carry_a_gremlin_id() {
         let env = HashMap::new();
-        let req = build_chat_request("hi", "2", "/p", "", &env, &[]);
+        let req = build_chat_request("hi", "/p", "", &env, &[]);
         assert!(req.get("id").is_none());
         assert_eq!(req["project_root"], "/p");
     }
@@ -4240,7 +4107,7 @@ mod tests {
     #[test]
     fn chat_request_keeps_context_separate_from_text() {
         let env = HashMap::new();
-        let req = build_chat_request("hello", "1", "/p", "Current branch: main", &env, &[]);
+        let req = build_chat_request("hello", "/p", "Current branch: main", &env, &[]);
         assert_eq!(req["text"], "hello");
         assert_eq!(req["context"], "Current branch: main");
     }
@@ -4248,7 +4115,7 @@ mod tests {
     #[test]
     fn chat_request_omits_empty_context() {
         let env = HashMap::new();
-        let req = build_chat_request("hello", "1", "/p", "", &env, &[]);
+        let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert!(req.get("context").is_none());
         assert_eq!(req["text"], "hello");
     }
@@ -4257,11 +4124,11 @@ mod tests {
     fn chat_request_always_includes_skills_array() {
         let env = HashMap::new();
         // Skills present.
-        let req = build_chat_request("hello", "1", "/p", "", &env, &["pdf".to_string()]);
+        let req = build_chat_request("hello", "/p", "", &env, &["pdf".to_string()]);
         assert_eq!(req["skills"].as_array().unwrap().len(), 1);
         assert_eq!(req["skills"][0], "pdf");
         // Skills empty (so /clear resets the daemon).
-        let req = build_chat_request("hello", "1", "/p", "", &env, &[]);
+        let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert_eq!(req["skills"].as_array().unwrap().len(), 0);
     }
 

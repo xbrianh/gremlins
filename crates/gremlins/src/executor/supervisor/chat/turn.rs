@@ -33,13 +33,13 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
+use super::super::rpc::ReplyWriter as SharedWriter;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
 use crate::definition::ChatDefinition;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::run_agent;
 use crate::executor::stage_boundary::StageInvocation;
-use gremlins_magic_bus::connection::SharedWriter;
 use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
 
 use super::super::chat_handle::ChatGremlinHandle;

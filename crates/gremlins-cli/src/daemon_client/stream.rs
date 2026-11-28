@@ -79,16 +79,39 @@ impl State {
 /// Start with an already successful subscription. Every subsequent opener call
 /// must return a fresh subscription including its replay. Only successfully
 /// enqueued sequence numbers advance the replay cursor; unsequenced frames are
-/// never content-deduplicated. No execution/input requests are made here.
+/// never content-deduplicated, except repeated daemon history-gap notices.
+/// No execution/input requests are made here.
 pub(crate) fn spawn<F, Fut>(
     run: String,
     initial: Opened,
-    mut opener: F,
+    opener: F,
 ) -> (WatchStream, mpsc::Receiver<Value>)
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<Opened, String>> + Send + 'static,
 {
+    let identity = run.clone();
+    spawn_with_terminal(run, initial, opener, move |frame| {
+        is_terminal(&identity, frame)
+    })
+}
+
+/// General replay stream for run, stage, log, or chat subscriptions. The opener
+/// captures the subscription selector and performs only passive replay setup.
+/// The terminal predicate must enforce that selector's identity. Using a
+/// predicate keeps wire-specific terminal semantics outside the replay engine.
+pub(crate) fn spawn_with_terminal<F, Fut, T>(
+    identity: String,
+    initial: Opened,
+    mut opener: F,
+    terminal: T,
+) -> (WatchStream, mpsc::Receiver<Value>)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Opened, String>> + Send + 'static,
+    T: Fn(&Value) -> bool + Send + 'static,
+{
+    let run = identity;
     let (tx, rx) = mpsc::channel(CAPACITY);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     // Install ownership before spawning so even immediate cancellation aborts
@@ -97,28 +120,49 @@ where
     let task = tokio::spawn(async move {
         let mut state = State::Connected(initial);
         let mut cursor = None;
+        let mut log_offset = None;
         let mut gap = None;
+        let mut pending_history_gap = None;
+        let mut last_history_gap = None;
         let mut pending_terminal = None;
         let mut failures = 0u32;
         let mut warned = false;
         let mut recovering = false;
         loop {
-            if matches!(state, State::Done) && gap.is_none() && pending_terminal.is_none() {
+            if matches!(state, State::Done)
+                && gap.is_none()
+                && pending_history_gap.is_none()
+                && pending_terminal.is_none()
+            {
                 break;
             }
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => break,
                 _ = tx.closed() => break,
-                permit = tx.reserve(), if gap.is_some() || pending_terminal.is_some() => {
+                permit = tx.reserve(), if gap.is_some() || pending_history_gap.is_some() || pending_terminal.is_some() => {
                     let Ok(permit) = permit else { break };
-                    permit.send(gap.take().or_else(|| pending_terminal.take()).unwrap());
+                    permit.send(gap.take().or_else(|| pending_history_gap.take()).or_else(|| pending_terminal.take()).unwrap());
                 }
                 event = state.next() => match event {
                     Event::Frame(Some(frame)) => {
-                        let terminal = is_terminal(&run, &frame);
-                        let sequence = frame["sequence"].as_u64();
-                        if sequence.zip(cursor).is_some_and(|(seq, last)| seq <= last) {
+                        // Sequences are daemon-global: filtered watches legitimately skip
+                        // numbers. Only the daemon can identify missing retained history.
+                        if frame["type"] == "history_gap" {
+                            if last_history_gap.as_ref() != Some(&frame) {
+                                last_history_gap = Some(frame.clone());
+                                pending_history_gap = Some(frame);
+                            }
+                            continue;
+                        }
+                        let terminal = terminal(&frame);
+                        let offset = (frame["type"] == "log_line")
+                            .then(|| frame["offset"].as_u64()).flatten();
+                        // Offsets identify individual log lines sharing one event sequence.
+                        // Legacy lines without offsets still use sequence deduplication.
+                        let sequence = if offset.is_some() { None } else { frame["sequence"].as_u64() };
+                        if offset.zip(log_offset).is_some_and(|(next, last)| next <= last)
+                            || sequence.zip(cursor).is_some_and(|(seq, last)| seq <= last) {
                             continue;
                         }
                         {
@@ -130,7 +174,7 @@ where
                             }
                             // Never let new output overtake a pending gap. Keep only
                             // the gap and (if encountered) one terminal outside the queue.
-                            let sent = if gap.is_some() {
+                            let sent = if gap.is_some() || pending_history_gap.is_some() {
                                 Err(mpsc::error::TrySendError::Full(frame))
                             } else {
                                 tx.try_send(frame)
@@ -140,13 +184,16 @@ where
                                     if let Some(sequence) = sequence {
                                         cursor = Some(sequence);
                                     }
+                                    if let Some(offset) = offset {
+                                        log_offset = Some(offset);
+                                    }
                                 }
                                 Err(mpsc::error::TrySendError::Full(frame)) => {
                                     if terminal {
                                         pending_terminal = Some(frame);
                                     }
                                     gap.get_or_insert_with(|| json!({
-                                        "type":"history_gap", "id":run,
+                                        "type":"lagged", "id":run,
                                         "message":"watch output overflow: frames were dropped"
                                     }));
                                 }
@@ -205,15 +252,63 @@ where
     }))
 }
 
+/// Construct only selectors accepted by the passive watch protocol.
+pub(crate) fn watch_request(
+    id: String,
+    stage: Option<String>,
+    stage_run_id: Option<String>,
+) -> Result<Value, String> {
+    if id.is_empty() || stage.as_deref() == Some("") || stage_run_id.as_deref() == Some("") {
+        return Err("watch selectors must not be empty".into());
+    }
+    let mut request = json!({"op":"watch", "scope":"run", "id":id, "replay":true});
+    if let Some(stage) = stage {
+        request["stage"] = json!(stage);
+    }
+    if let Some(stage_run_id) = stage_run_id {
+        request["stage_run_id"] = json!(stage_run_id);
+    }
+    Ok(request)
+}
+
+pub(crate) fn subscription_terminal(request: &Value, frame: &Value) -> bool {
+    let Some(run) = request["id"].as_str() else {
+        return false;
+    };
+    if frame["run_id"].as_str().or_else(|| frame["id"].as_str()) != Some(run) {
+        return false;
+    }
+    if request["op"] == "log" {
+        return frame["type"] == "log_completed";
+    }
+    if is_terminal(run, frame) {
+        return true;
+    }
+    // Name-only stage subscriptions follow retries; exact invocations end once.
+    let Some(invocation) = request["stage_run_id"].as_str() else {
+        return false;
+    };
+    frame["type"] == "stage_boundary"
+        && frame["active"].as_bool() == Some(false)
+        && frame["id"].as_str() == Some(run)
+        && frame["stage_run_id"] == invocation
+        && request["stage"]
+            .as_str()
+            .is_none_or(|stage| frame["stage"] == stage)
+        && frame["correlation_stage"]
+            .as_str()
+            .is_none_or(|stage| Some(stage) == frame["stage"].as_str())
+}
+
 fn is_terminal(run: &str, frame: &Value) -> bool {
     let terminal = match frame["type"].as_str() {
-        Some("run_completed" | "run_failed" | "run_stopped") => true,
+        Some("run_completed" | "run_failed" | "run_stopped" | "run_removed") => true,
         Some("ended") => ["correlation_turn", "turn", "chat_turn"]
             .iter()
             .all(|key| frame[*key].is_null()),
         _ => false,
     };
-    terminal && frame["id"].as_str().or_else(|| frame["run_id"].as_str()) == Some(run)
+    terminal && frame["run_id"].as_str().or_else(|| frame["id"].as_str()) == Some(run)
 }
 
 #[cfg(test)]

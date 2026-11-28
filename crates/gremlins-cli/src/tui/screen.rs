@@ -1549,11 +1549,6 @@ impl RunsView {
     }
 
     /// Clear the inline stream pane's log buffer.
-    #[cfg(test)]
-    pub(crate) fn stream_contains(&self, text: &str) -> bool {
-        self.stream_lines.iter().any(|line| line.contains(text))
-    }
-
     pub fn clear_stream(&mut self) {
         self.watch_pending = false;
         self.watch_execution = None;

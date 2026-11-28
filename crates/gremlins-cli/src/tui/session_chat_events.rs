@@ -9,25 +9,23 @@ pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
     raw: &serde_json::Value,
-    session_generation: u64,
 ) {
-    if raw.get("type").and_then(|v| v.as_str()) != Some("session_chat_run_identity")
-        || raw.get("generation").and_then(|v| v.as_u64()) != Some(session_generation)
-    {
+    if raw.get("type").and_then(|v| v.as_str()) != Some("session_chat_run_identity") {
         return;
     }
-    // The raw identity acknowledgment and terminal display use separate channels.
-    // Prefer the current owner; only use the latest submission after it retires,
-    // when display completion wins the race with the acknowledgment.
-    let Some(active) = app
-        .conversations
-        .session_chat_turn()
-        .or_else(|| app.conversations.latest_session_chat_turn())
-        .filter(|turn| !turn.is_empty())
-    else {
+    if app.session_recreating {
+        return;
+    }
+    let Some(turn) = raw["turn"].as_str().filter(|turn| !turn.is_empty()) else {
         return;
     };
-    if raw.get("turn").and_then(|v| v.as_str()) != Some(active) {
+    // Acknowledgments may migrate a completed latest turn, but never own a turn.
+    if app.conversations.latest_session_chat_turn() != Some(turn)
+        || app
+            .conversations
+            .session_chat_turn()
+            .is_some_and(|active| active != turn)
+    {
         return;
     }
     if let Some(id) = raw

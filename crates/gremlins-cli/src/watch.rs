@@ -1,11 +1,11 @@
-//! Passive JSONL observation. No sessions, leases, input, or detach commands.
+//! Passive JSONL observation through a daemon session. No input or detach commands.
 use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 
-use gremlins::executor::{gremlin::validate_gremlin_id, socket};
+use crate::daemon_client::{DaemonSession, SessionEvent};
+use gremlins::executor::gremlin::validate_gremlin_id;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[cfg(unix)]
 fn consumer_closed(stdout: &std::io::Stdout) -> bool {
@@ -37,72 +37,96 @@ pub(crate) async fn run(
         }
     }
     gremlins::config::init_global().map_err(|error| error.to_string())?;
-    // SIGINT retains its default disposition: exiting closes the socket, with
-    // no detach/control write, including while stdout is backpressured.
-    let mut stream = crate::spawn::connect().await?;
-    crate::spawn::check_version(&mut stream).await?;
-    let mut request = json!({"op":"watch", "scope":"run", "id":id, "replay":true});
-    for (key, value) in [("stage", stage), ("stage_run_id", stage_run_id)] {
-        if let Some(value) = value {
-            request[key] = json!(value);
-        }
+    // SIGINT retains its default disposition, including under backpressure.
+    let mut session = crate::spawn::connect().await?;
+    let result = observe(&mut session, id, stage, stage_run_id, snapshot).await;
+    session.close().await;
+    result
+}
+
+fn write_frame(output: &mut impl Write, frame: &Value) -> Result<bool, String> {
+    let line = format!("{frame}\n");
+    match output
+        .write_all(line.as_bytes())
+        .and_then(|_| output.flush())
+    {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(format!("write watch stdout: {error}")),
     }
-    socket::write_json_line(&mut stream, &request).await?;
-    let mut reader = BufReader::new(stream);
+}
+
+async fn observe(
+    session: &mut DaemonSession,
+    id: &str,
+    stage: Option<&str>,
+    stage_run_id: Option<&str>,
+    snapshot: bool,
+) -> Result<(), String> {
+    let mut events = session.take_events();
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
-    let mut acknowledged = false;
+    let subscription = match session
+        .open_watch(
+            id.to_owned(),
+            stage.map(str::to_owned),
+            stage_run_id.map(str::to_owned),
+        )
+        .await
+    {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            if !write_frame(&mut output, &json!({"type":"error", "message":error}))? {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    // The session validates and consumes the acknowledgment before returning.
+    if !write_frame(
+        &mut output,
+        &json!({
+            "type":"watched", "scope":"run", "id":id, "replay":true,
+            "stage":stage, "stage_run_id":stage_run_id
+        }),
+    )? {
+        return Ok(());
+    }
     let mut checkpoint_seen = false;
-    let mut line = String::new();
     let mut closure_check = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
-        let count = {
-            let read = reader.read_line(&mut line);
-            tokio::pin!(read);
-            loop {
-                tokio::select! {
-                    result = &mut read => break result.map_err(|error| format!("read watch: {error}"))?,
-                    _ = closure_check.tick() => {
-                        // Detect a closed consumer even when the server is idle. poll
-                        // only observes stdout; it never injects probe bytes.
-                        if consumer_closed(&stdout) {
-                            return Ok(());
-                        }
-                        continue;
-                    }
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = closure_check.tick() => {
+                // Observe stdout without injecting probe bytes, even while idle.
+                if consumer_closed(&stdout) {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let frame = match event {
+            Some(SessionEvent::Subscription { id, frame }) if id == subscription => frame,
+            Some(SessionEvent::SubscriptionCompleted { id }) if id == subscription => {
+                return if checkpoint_seen {
+                    Ok(())
+                } else {
+                    Err("executor closed connection before replay checkpoint".into())
+                };
+            }
+            Some(_) => continue,
+            None => {
+                return if checkpoint_seen {
+                    Ok(())
+                } else {
+                    Err("executor closed connection before replay checkpoint".into())
                 }
             }
         };
-        if count == 0 {
-            return if !acknowledged {
-                Err("executor closed connection before watch acknowledgment".into())
-            } else if !checkpoint_seen {
-                Err("executor closed connection before replay checkpoint".into())
-            } else {
-                Ok(())
-            };
-        }
-        if !line.ends_with('\n') {
-            return Err("truncated watch frame".into());
-        }
-        let frame: Value = serde_json::from_str(&line)
-            .map_err(|error| format!("malformed watch frame: {error}"))?;
         let kind = frame
             .get("type")
             .and_then(Value::as_str)
             .ok_or("malformed watch frame: missing string type")?;
-        if !acknowledged && kind != "error" {
-            if kind != "watched"
-                || frame["scope"] != "run"
-                || frame["id"] != id
-                || frame["replay"] != true
-                || frame["stage"] != json!(stage)
-                || frame["stage_run_id"] != json!(stage_run_id)
-            {
-                return Err(format!("unexpected watch acknowledgment: {frame}"));
-            }
-            acknowledged = true;
-        }
         let checkpoint = kind == "replay_checkpoint";
         if checkpoint {
             if frame["scope"] != "run"
@@ -117,16 +141,9 @@ pub(crate) async fn run(
             }
             checkpoint_seen = true;
         }
-        // Preserve wire JSON, including unknown fields, gaps, and checkpoints.
-        if let Err(error) = output
-            .write_all(line.as_bytes())
-            .and_then(|_| output.flush())
-        {
-            return if error.kind() == std::io::ErrorKind::BrokenPipe {
-                Ok(())
-            } else {
-                Err(format!("write watch stdout: {error}"))
-            };
+        // Preserve all JSON fields, including unknown fields, gaps, and checkpoints.
+        if !write_frame(&mut output, &frame)? {
+            return Ok(());
         }
         if kind == "error" {
             return Err(frame
@@ -138,6 +155,43 @@ pub(crate) async fn run(
         if snapshot && checkpoint {
             return Ok(());
         }
-        line.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonl_preserves_unknown_fields_and_errors() {
+        let mut output = Vec::new();
+        let frames = [
+            json!({"type":"replay_checkpoint", "complete":false, "extra":{"x":1}}),
+            json!({"type":"error", "message":"watch failed", "extra":true}),
+        ];
+        for frame in &frames {
+            assert!(write_frame(&mut output, frame).unwrap());
+        }
+        let text = String::from_utf8(output).unwrap();
+        let decoded: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(decoded, frames);
+        assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn broken_pipe_is_a_clean_exit() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(!write_frame(&mut Closed, &json!({"type":"event"})).unwrap());
     }
 }

@@ -2,6 +2,7 @@
 
 mod input_wiring;
 mod paused_chat;
+mod reply_correlation;
 mod resume_context;
 mod resume_dispatch;
 mod resume_history;
@@ -11,6 +12,7 @@ mod session_chat_bus;
 mod session_chat_identity;
 
 use super::chat::{add_usage_stats, usage_stats_from_state};
+use super::rpc::ReplyWriter as SharedWriter;
 use super::{
     create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
     handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
@@ -21,7 +23,6 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::socket;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
-use gremlins_magic_bus::connection::SharedWriter;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;

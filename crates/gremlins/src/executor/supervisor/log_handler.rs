@@ -15,8 +15,8 @@ use crate::config;
 use crate::executor::gremlin::validate_gremlin_id;
 use crate::executor::state::{self, FileSystemStateStore};
 
+use super::rpc::ReplyWriter as SharedWriter;
 use crate::executor::socket;
-use gremlins_magic_bus::connection::SharedWriter;
 use gremlins_magic_bus::Subscriber;
 use gremlins_magic_bus::{init_bus, EventKind};
 
@@ -61,13 +61,35 @@ async fn resolve_log_source(
 struct LogOutput<'a> {
     writer: &'a SharedWriter,
     log_sub: &'a Option<Subscriber<EventKind>>,
+    replay: bool,
+    id: &'a str,
 }
 
 impl LogOutput<'_> {
+    async fn complete(&self) {
+        if self.replay {
+            let _ = self
+                .writer
+                .write_json_line(&serde_json::json!({
+                    "type":"log_completed", "id":self.id, "scope":"log"
+                }))
+                .await;
+        }
+    }
     /// Send a `{"type":"log_line", "line":…, "offset":…}` JSON payload.
     /// Returns `true` on success, `false` when the write fails (client gone).
     async fn send_line(&self, line: &str, offset: &mut u64) -> bool {
-        let payload = serde_json::json!({"type": "log_line", "line": line, "offset": *offset});
+        self.send_live_line(line, offset, None).await
+    }
+
+    async fn send_live_line(&self, line: &str, offset: &mut u64, sequence: Option<u64>) -> bool {
+        let mut payload = serde_json::json!({"type": "log_line", "line": line, "offset": *offset});
+        if self.replay {
+            payload["id"] = serde_json::json!(self.id);
+            if let Some(sequence) = sequence.filter(|sequence| *sequence != 0) {
+                payload["sequence"] = serde_json::json!(sequence);
+            }
+        }
         if self.writer.write_json_line(&payload).await.is_err() {
             unsubscribe(self.log_sub);
             return false;
@@ -139,7 +161,7 @@ async fn drain_and_follow(
                                 );
                                 for part in line.split('\n') {
                                     let stamped = format!("{ts} {part}");
-                                    if !out.send_line(&stamped, offset).await {
+                                    if !out.send_live_line(&stamped, offset, Some(dispatch.sequence())).await {
                                         return;
                                     }
                                 }
@@ -164,22 +186,28 @@ async fn drain_and_follow(
                                         );
                                         for part in line.split('\n') {
                                             let stamped = format!("{ts} {part}");
-                                            if !out.send_line(&stamped, offset).await {
+                                            if !out.send_live_line(&stamped, offset, Some(dispatch.sequence())).await {
                                                 return;
                                             }
                                         }
                                     }
                                 }
+                                out.complete().await;
                                 return;
                             }
                             _ => continue,
                         }
                     }
                     gremlins_magic_bus::Recv::Lagged(n) => {
-                        if !out.send_line(
-                            &format!("[skipped {n} lines]"),
-                            offset,
-                        ).await {
+                        let sent = if out.replay {
+                            out.writer.write_json_line(&serde_json::json!({
+                                "type":"lagged", "id":id, "scope":"log", "dropped":n,
+                                "message":format!("log subscription skipped {n} events")
+                            })).await.is_ok()
+                        } else {
+                            out.send_line(&format!("[skipped {n} lines]"), offset).await
+                        };
+                        if !sent {
                             return;
                         }
                     }
@@ -211,6 +239,30 @@ pub(crate) async fn handle_log(
         let _ = writer.write_json_line(&resp).await;
         return;
     }
+
+    if request
+        .get("stream")
+        .is_some_and(|stream| stream.as_str() != Some("log"))
+    {
+        let _ = writer
+            .write_json_line(&error_response("unsupported log stream; expected 'log'"))
+            .await;
+        return;
+    }
+
+    // Checkpoints are opt-in so existing line-only consumers remain unchanged.
+    let replay = match request.get("replay") {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(replay) => replay,
+            None => {
+                let _ = writer
+                    .write_json_line(&error_response("'replay' must be a boolean"))
+                    .await;
+                return;
+            }
+        },
+    };
 
     // 1. Resolve the log source.
     let (source, unknown) = resolve_log_source(id, registry).await;
@@ -251,6 +303,8 @@ pub(crate) async fn handle_log(
     let out = LogOutput {
         writer,
         log_sub: &log_sub,
+        replay,
+        id,
     };
 
     // 3. Replay persisted history. Bail on client disconnect.
@@ -268,9 +322,29 @@ pub(crate) async fn handle_log(
         return;
     };
 
+    if replay
+        && writer
+            .write_json_line(&serde_json::json!({
+                "type": "replay_checkpoint",
+                "id": id,
+                "scope": "log",
+                "offset": offset,
+                "through_sequence": if through_sequence == 0 { None } else { Some(through_sequence) },
+                // Only the serialized writer snapshot establishes coverage.
+                "complete": through_sequence != 0,
+            }))
+            .await
+            .is_err()
+    {
+        unsubscribe(&log_sub);
+        return;
+    }
+
     // 4. Drain and follow live events.
     if let Some(log_rx) = log_rx {
         drain_and_follow(id, log_rx, &out, reader, through_sequence, &mut offset).await;
+    } else {
+        out.complete().await;
     }
 
     unsubscribe(&log_sub);

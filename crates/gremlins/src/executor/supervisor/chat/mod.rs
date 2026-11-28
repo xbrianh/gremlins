@@ -39,10 +39,10 @@ use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::state;
 
 use super::input_rules;
+use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
 use super::session_task::SessionTaskHandle;
 use super::{error_response, ok_response};
-use gremlins_magic_bus::connection::SharedWriter;
 use tokio::sync::watch;
 
 use crate::clients::cancel::CancelToken;

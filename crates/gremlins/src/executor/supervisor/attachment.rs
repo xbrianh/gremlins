@@ -9,10 +9,11 @@ use serde_json::Value;
 use tokio::io::BufReader;
 
 use super::error_response;
+use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
 use crate::executor::socket;
-use gremlins_magic_bus::connection::{BusSubGuard, SharedWriter};
+use gremlins_magic_bus::connection::BusSubGuard;
 use gremlins_magic_bus::{DispatchEvent, EventKind, HistorySnapshot, Recv};
 use tokio::net::unix::OwnedReadHalf;
 
@@ -181,16 +182,24 @@ async fn write_history(
     filter: &gremlins_magic_bus::CorrId,
     metadata: &WatchMetadata,
     history: HistorySnapshot<EventKind>,
+    tails: Vec<Value>,
 ) -> Result<bool, String> {
     if !history.complete {
         writer
             .write_json_line(&serde_json::json!({
                 "type": "history_gap",
+                "id": filter.run(), "scope": "run",
+                "stage": filter.stage(), "stage_run_id": filter.stage_run_id(),
                 "reason": "history_incomplete",
                 "through_sequence": history.through_sequence,
                 "evicted_through_sequence": history.evicted_through_sequence,
             }))
             .await?;
+        // Disk tails are unscoped snapshots, not a bridge across the bus gap.
+        // They can overlap retained/live output and never establish coverage.
+        for tail in tails {
+            writer.write_json_line(&tail).await?;
+        }
     }
     let mut run_terminal = false;
     let mut invocation_terminal = false;
@@ -412,18 +421,29 @@ fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &gremlins_magic_bu
         )
 }
 
+#[cfg(test)]
 async fn write_watch_history(
     writer: &SharedWriter,
     filter: &gremlins_magic_bus::CorrId,
     history: HistorySnapshot<EventKind>,
     metadata: &WatchMetadata,
 ) -> Result<bool, String> {
+    write_watch_history_with_tails(writer, filter, history, metadata, Vec::new()).await
+}
+
+async fn write_watch_history_with_tails(
+    writer: &SharedWriter,
+    filter: &gremlins_magic_bus::CorrId,
+    history: HistorySnapshot<EventKind>,
+    metadata: &WatchMetadata,
+    tails: Vec<Value>,
+) -> Result<bool, String> {
     // A retained closing boundary remains authoritative when entry was evicted.
     // Collect before writing so earlier retained chunks carry the same identity.
     for dispatch in &history.events {
         metadata.record_boundary(dispatch, filter);
     }
-    write_history(writer, filter, metadata, history).await
+    write_history(writer, filter, metadata, history, tails).await
 }
 
 /// Observe native history/live events without acquiring an input lease.
@@ -486,7 +506,14 @@ pub(crate) async fn handle_watch(
     }
     let metadata = WatchMetadata::default();
     if let Some(history) = history {
-        match write_watch_history(writer, &filter, history, &metadata).await {
+        // Registration and the history cut precede all persistence I/O. Live
+        // events remain queued with their original bus sequences during reads.
+        let tails = if history.complete {
+            Vec::new()
+        } else {
+            super::persisted::watch_tails(&filter, registry).await
+        };
+        match write_watch_history_with_tails(writer, &filter, history, &metadata, tails).await {
             Ok(false) => {}
             Ok(true) | Err(_) => return,
         }
@@ -790,6 +817,9 @@ mod routing_tests {
             let mut reader = BufReader::new(client);
             let gap = socket::read_json_line(&mut reader).await.unwrap().unwrap();
             assert_eq!(gap["type"], "history_gap");
+            assert_eq!(gap["id"], "running-watch");
+            assert_eq!(gap["scope"], "run");
+            assert_eq!(gap["through_sequence"], cut);
             let retained = socket::read_json_line(&mut reader).await.unwrap().unwrap();
             assert_eq!(retained["type"], "stream_chunk");
             assert_eq!(retained["sequence"], cut);
@@ -1788,7 +1818,9 @@ mod routing_tests {
             let mut reader = BufReader::new(client);
             let mut expected = vec![
                 serde_json::json!({"type": "history_gap", "reason": "history_incomplete",
-                    "through_sequence": 4, "evicted_through_sequence": 1}),
+                    "through_sequence": 4, "evicted_through_sequence": 1,
+                    "id": "watch-blocked", "scope": "run",
+                    "stage": "build", "stage_run_id": "execution"}),
                 serde_json::json!({"type": "stream_chunk", "text": payload, "sequence": 2,
                     "run_id": "watch-blocked", "stage": "build", "stage_run_id": "execution"}),
                 serde_json::json!({"type": "replay_checkpoint", "id": "watch-blocked", "scope": "run",

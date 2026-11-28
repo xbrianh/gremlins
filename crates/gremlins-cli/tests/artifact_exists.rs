@@ -1,4 +1,4 @@
-//! `gremlins artifact <id> --exists` through the real CLI and executor socket.
+//! `gremlins artifact <id> --exists` persisted-file and CLI validation tests.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -174,7 +174,7 @@ async fn exists_contract_on_persisted_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scope_token_must_be_valid_and_known() {
+async fn scope_token_requires_utf8_but_is_ignored_for_registered_reads() {
     use std::os::unix::ffi::OsStrExt;
     let fx = Fixture::new();
     let marker = fx.artifacts.join("marker");
@@ -189,13 +189,13 @@ async fn scope_token_must_be_valid_and_known() {
             .unwrap()
     };
     let non_utf8 = run(std::ffi::OsStr::from_bytes(&[0xff, 0xfe]));
-    let guessed = run(std::ffi::OsStr::new("guessed-token"));
-    for out in [&non_utf8, &guessed] {
-        assert!(out.status.code().is_some_and(|c| c >= 2), "{}", stderr(out));
-        assert!(!stderr(out).is_empty());
-        assert!(!stderr(out).contains("guessed-token"));
-        assert!(out.stdout.is_empty());
-    }
+    assert!(
+        non_utf8.status.code().is_some_and(|c| c >= 2),
+        "{}",
+        stderr(&non_utf8)
+    );
+    assert!(!stderr(&non_utf8).is_empty());
+    assert!(non_utf8.stdout.is_empty());
     // Registered reads must ignore the token entirely.
     let read = fx
         .command()
@@ -215,173 +215,4 @@ fn invalid_config_is_not_a_missing_artifact() {
     let out = fx.cli("gr-1", &["--exists", "artifact://a"]);
     assert!(out.status.code().is_some_and(|c| c >= 2));
     assert!(out.stdout.is_empty() && !out.stderr.is_empty());
-}
-
-#[test]
-fn unavailable_socket_is_not_a_missing_artifact() {
-    let fx = Fixture::new();
-    // Prevent the CLI's normal bind-or-connect fallback from starting a daemon.
-    std::fs::create_dir(gremlins::executor::socket::GremlinsDaemonLock::lock_path(
-        &gremlins::config::state_root(),
-    ))
-    .unwrap();
-    let out = fx.cli("gr-1", &["--exists", "artifact://a"]);
-    assert!(out.status.code().is_some_and(|c| c >= 2));
-    assert!(out.stdout.is_empty() && !out.stderr.is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn malformed_reply_from_executor_is_not_a_missing_artifact() {
-    use gremlins::executor::socket::{bind_socket, read_json_line, write_json_line};
-    use serde_json::json;
-
-    let fx = Fixture::new();
-    let listener = bind_socket(&gremlins::config::state_root()).unwrap();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut read = tokio::io::BufReader::new(read);
-        let version = read_json_line(&mut read).await.unwrap().unwrap();
-        assert_eq!(version["op"], "version");
-        write_json_line(
-            &mut write,
-            &json!({"type":"ok", "version":gremlins::VERSION}),
-        )
-        .await
-        .unwrap();
-        let request = read_json_line(&mut read).await.unwrap().unwrap();
-        assert_eq!(request["exists"], json!(["artifact://a"]));
-        assert_eq!(request["scope"], "opaque-check-token");
-        write_json_line(
-            &mut write,
-            &json!({"type":"ok", "id":"gr-1", "missing":["artifact://other"]}),
-        )
-        .await
-        .unwrap();
-    });
-    let out = fx
-        .command()
-        .args(["artifact", "gr-1", "--exists", "artifact://a"])
-        .env("GREMLINS_ARTIFACT_CHECK_SCOPE", "opaque-check-token")
-        .output()
-        .unwrap();
-    assert!(out.status.code().is_some_and(|c| c >= 2));
-    assert!(out.stdout.is_empty() && stderr(&out).contains("protocol mismatch"));
-    assert!(!stderr(&out).contains("opaque-check-token"));
-    server.await.unwrap();
-}
-
-async fn bounded_output(cmd: Command) -> Output {
-    let mut cmd = tokio::process::Command::from(cmd);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        cmd.kill_on_drop(true).output(),
-    )
-    .await
-    .expect("CLI blocked while producer was held")
-    .unwrap()
-}
-
-async fn check_pending(fx: &Fixture, id: &str, token: Option<&str>, uri: &str, expected: i32) {
-    let mut cmd = fx.command();
-    cmd.args(["artifact", id, "--exists", uri]);
-    if let Some(token) = token {
-        cmd.env("GREMLINS_ARTIFACT_CHECK_SCOPE", token);
-    }
-    let out = bounded_output(cmd).await;
-    let code = out.status.code().expect("CLI was signalled");
-    let diagnostic = stderr(&out);
-    assert!(out.stdout.is_empty());
-    assert!(!diagnostic.contains(fx.root.path().to_str().unwrap()));
-    if let Some(token) = token {
-        assert!(!diagnostic.contains(token));
-    }
-    match expected {
-        0 => {
-            assert_eq!(code, 0, "{diagnostic}");
-            assert!(diagnostic.is_empty());
-        }
-        1 => {
-            assert_eq!(code, 1, "{diagnostic}");
-            assert_eq!(diagnostic, format!("{uri}\n"));
-        }
-        _ => {
-            assert!(code >= 2, "{diagnostic}");
-            assert!(!diagnostic.is_empty());
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn pending_scopes_for_a_live_producer() {
-    use gremlins::executor::supervisor::ArtifactTestSupervisor;
-    use std::time::Duration;
-    use tokio::time::{sleep, timeout};
-    let fx = Fixture::new();
-    let root = fx.root.path();
-    let supervisor = ArtifactTestSupervisor::start();
-    let defs = root.join(".gremlins");
-    std::fs::create_dir_all(&defs).unwrap();
-    std::fs::write(defs.join("held.json5"), r#"{
-      default_model: 'cmd/echo', stages: [{name:'hold', type:'exec', options:{cmds:[
-        'touch "$GREMLINS_PROJECT_ROOT/ready"; for i in $(seq 1 600); do test -f "$GREMLINS_PROJECT_ROOT/release" && break; sleep 0.1; done'
-      ]}}]
-    }"#).unwrap();
-    let mut launch = fx.command();
-    launch
-        .env("GREMLINS_PROJECT_ROOT", root)
-        .args(["launch", "held"]);
-    let launch = bounded_output(launch).await;
-    assert!(launch.status.success(), "{}", stderr(&launch));
-    let id = std::str::from_utf8(&launch.stdout).unwrap().trim();
-    timeout(Duration::from_secs(5), async {
-        while !root.join("ready").exists() {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("producer did not enter exec stage");
-
-    let uri = "artifact://marker";
-    let (a, b) = (root.join("checkout-a"), root.join("checkout-b"));
-    for dir in [&a, &b] {
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-    }
-    let open =
-        |dir: &Path| supervisor.open(id, dir, vec![(uri.into(), dir.join("sub/nondefault"))]);
-    let (token_a, guard_a) = open(&a);
-    let (token_b, _guard_b) = open(&b);
-    let owner = tokio::spawn(async move {
-        let _guard = guard_a;
-        std::future::pending::<()>().await;
-    });
-    let marker = a.join("sub/nondefault");
-    std::fs::write(&marker, "").unwrap();
-    check_pending(&fx, id, Some(&token_a), uri, 0).await;
-    check_pending(&fx, id, Some(&token_b), uri, 1).await;
-    check_pending(&fx, id, None, uri, 1).await;
-    check_pending(&fx, id, Some(&token_a), "artifact://undeclared", 2).await;
-    check_pending(&fx, "gr-1", Some(&token_a), uri, 2).await;
-    check_pending(&fx, id, Some("guessed"), uri, 2).await;
-    std::fs::remove_dir(b.join("sub")).unwrap();
-    std::os::unix::fs::symlink(a.join("sub"), b.join("sub")).unwrap();
-    check_pending(&fx, id, Some(&token_b), uri, 2).await;
-    std::fs::remove_file(b.join("sub")).unwrap();
-
-    owner.abort();
-    assert!(owner.await.unwrap_err().is_cancelled());
-    let (retry, guard_retry) = open(&a);
-    assert!(retry != token_a);
-    check_pending(&fx, id, Some(&token_a), uri, 2).await;
-    check_pending(&fx, id, Some(&retry), uri, 0).await;
-    drop(guard_retry);
-    check_pending(&fx, id, Some(&retry), uri, 2).await;
-    FileSystemStateStore::open(id)
-        .unwrap()
-        .commit(uri, marker.to_str().unwrap())
-        .await
-        .unwrap();
-    check_pending(&fx, id, None, uri, 0).await;
-    check_pending(&fx, id, Some(&token_b), uri, 1).await;
-    std::fs::write(root.join("release"), "").unwrap();
 }

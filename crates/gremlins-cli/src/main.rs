@@ -26,10 +26,8 @@ use gremlins::schemas::bootstrap;
 use serde_json::Value;
 
 mod daemon_client;
-#[allow(dead_code)]
-mod daemon_connection;
+use daemon_client::SessionRequest;
 mod display;
-mod input;
 mod spawn;
 mod tui;
 mod watch;
@@ -423,10 +421,11 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 /// Send a request to the executor and return the response.
 ///
 /// Checks CLI/daemon version match before dispatching the caller's request.
-async fn executor_request(request: serde_json::Value) -> Result<serde_json::Value, String> {
-    let mut stream = spawn::ensure_executor().await?;
-    spawn::check_version(&mut stream).await?;
-    spawn::send_request(&mut stream, request).await
+async fn executor_request(request: SessionRequest) -> Result<serde_json::Value, String> {
+    let session = spawn::ensure_executor().await?;
+    let result = session.execute(request).await;
+    session.close().await;
+    result
 }
 
 /// Print CLI and daemon build versions.
@@ -436,8 +435,10 @@ async fn version_cmd() -> Result<(), String> {
     println!("gremlins CLI {}", gremlins::VERSION);
 
     match spawn::connect().await {
-        Ok(mut stream) => {
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "version"})).await {
+        Ok(session) => {
+            let response = session.execute(SessionRequest::Version).await;
+            session.close().await;
+            match response {
                 Ok(resp) => {
                     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
                         let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -541,9 +542,10 @@ async fn ls(here: bool) -> Result<(), String> {
 
     // Try the executor first — but only connect, don't become one.
     let response = match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "ls"})).await {
+        Ok(session) => {
+            let response = session.execute(SessionRequest::CliList).await;
+            session.close().await;
+            match response {
                 Ok(r) => r,
                 Err(_) => return ls_direct(here, &cwd),
             }
@@ -831,11 +833,12 @@ async fn status(id: &str) -> Result<(), String> {
 
     // Try executor first — but only connect, don't become one.
     let response = match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "status", "id": id}))
-                .await
-            {
+        Ok(session) => {
+            let response = session
+                .execute(SessionRequest::CliStatus { id: id.to_owned() })
+                .await;
+            session.close().await;
+            match response {
                 Ok(r) => r,
                 Err(_) => return status_direct(id),
             }
@@ -985,11 +988,12 @@ async fn info(id: &str) -> Result<(), String> {
 
     // Try executor first — but only connect, don't become one.
     let response = match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "info", "id": id}))
-                .await
-            {
+        Ok(session) => {
+            let response = session
+                .execute(SessionRequest::CliInfo { id: id.to_owned() })
+                .await;
+            session.close().await;
+            match response {
                 Ok(r) => r,
                 Err(_) => return info_direct(id),
             }
@@ -1062,7 +1066,7 @@ async fn stop(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let response = executor_request(serde_json::json!({"op": "stop", "id": id})).await?;
+    let response = executor_request(SessionRequest::Stop { id: id.to_owned() }).await?;
     check_error(&response)?;
 
     let status = response
@@ -1086,15 +1090,12 @@ async fn stop(id: &str) -> Result<(), String> {
 // resume
 // ---------------------------------------------------------------------------
 
-fn resume_request(id: &str, stage: Option<&str>, model: Option<&str>) -> Value {
-    let mut request = serde_json::json!({"op": "resume", "id": id});
-    if let Some(stage) = stage {
-        request["stage"] = Value::String(stage.to_string());
+fn resume_request(id: &str, stage: Option<&str>, model: Option<&str>) -> SessionRequest {
+    SessionRequest::ResumeWithOptions {
+        id: id.to_owned(),
+        stage: stage.map(str::to_owned),
+        model: model.map(str::to_owned),
     }
-    if let Some(model) = model {
-        request["model"] = Value::String(model.to_string());
-    }
-    request
 }
 
 async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<(), String> {
@@ -1128,7 +1129,7 @@ async fn snapshot(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let response = executor_request(serde_json::json!({ "op": "snapshot", "id": id })).await?;
+    let response = executor_request(SessionRequest::Snapshot { id: id.to_owned() }).await?;
     check_error(&response)?;
 
     let path = response
@@ -1181,14 +1182,19 @@ async fn query_missing(
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
-    let mut request = serde_json::json!({ "op": "artifact", "id": id, "exists": uris });
-    if let Some(scope) = scope {
-        let scope = scope
-            .into_string()
-            .map_err(|_| format!("{ARTIFACT_CHECK_SCOPE_ENV} is not valid UTF-8"))?;
-        request["scope"] = Value::String(scope);
-    }
-    let response = executor_request(request).await?;
+    let scope = scope
+        .map(|scope| {
+            scope
+                .into_string()
+                .map_err(|_| format!("{ARTIFACT_CHECK_SCOPE_ENV} is not valid UTF-8"))
+        })
+        .transpose()?;
+    let response = executor_request(SessionRequest::ArtifactExists {
+        id: id.to_owned(),
+        uris: uris.to_vec(),
+        scope,
+    })
+    .await?;
     check_error(&response)?;
     if response.get("type").and_then(Value::as_str) != Some("ok")
         || response.get("id").and_then(Value::as_str) != Some(id)
@@ -1249,9 +1255,12 @@ async fn artifact_cmd(
         if artifact_uri.is_some() {
             return Err("--list takes no <artifact> URI".to_string());
         }
-        let response =
-            executor_request(serde_json::json!({ "op": "artifact", "id": id, "list": true }))
-                .await?;
+        let response = executor_request(SessionRequest::Artifact {
+            id: id.to_owned(),
+            uri: None,
+            json_path: None,
+        })
+        .await?;
         check_error(&response)?;
         let keys = response
             .get("keys")
@@ -1277,18 +1286,19 @@ async fn artifact_cmd(
         return Err("--put and --json-path are mutually exclusive".to_string());
     }
 
-    let mut request = serde_json::json!({ "op": "artifact", "id": id, "artifact": uri });
-    if let Some(content) = put {
-        request
-            .as_object_mut()
-            .unwrap()
-            .insert("put".to_string(), Value::String(content.to_string()));
-    } else if let Some(jp) = json_path {
-        request
-            .as_object_mut()
-            .unwrap()
-            .insert("json_path".to_string(), Value::String(jp.to_string()));
-    }
+    let request = if let Some(content) = put {
+        SessionRequest::ArtifactPut {
+            id: id.to_owned(),
+            uri: uri.to_owned(),
+            content: content.to_owned(),
+        }
+    } else {
+        SessionRequest::Artifact {
+            id: id.to_owned(),
+            uri: Some(uri.to_owned()),
+            json_path: json_path.map(str::to_owned),
+        }
+    };
 
     let response = executor_request(request).await?;
     check_error(&response)?;
@@ -1333,26 +1343,39 @@ async fn log_gremlin(id: &str) -> Result<(), String> {
         }
     };
 
-    spawn::check_version(&mut stream).await?;
-
-    let request = serde_json::json!({"op": "log", "id": id, "follow": follow});
-    socket::write_json_line(&mut stream, &request).await?;
-
-    let mut reader = tokio::io::BufReader::new(&mut stream);
-    while let Some(line) = socket::read_json_line(&mut reader).await? {
-        if line.get("type").and_then(|v| v.as_str()) == Some("error") {
-            let msg = line
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(msg.to_string());
+    let mut events = stream.take_events();
+    let subscription = stream.open_log(id.to_owned(), "log".into()).await?;
+    let result = async {
+        while let Some(event) = events.recv().await {
+            let line = match event {
+                daemon_client::SessionEvent::Subscription { id, frame } if id == subscription => {
+                    frame
+                }
+                daemon_client::SessionEvent::SubscriptionCompleted { id } if id == subscription => {
+                    break
+                }
+                _ => continue,
+            };
+            if !follow && line["type"] == "replay_checkpoint" {
+                break;
+            }
+            if line.get("type").and_then(|v| v.as_str()) == Some("error") {
+                let msg = line
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                return Err(msg.to_string());
+            }
+            if let Some(text) = line.get("line").and_then(|v| v.as_str()) {
+                println!("{text}");
+            }
         }
-        if let Some(text) = line.get("line").and_then(|v| v.as_str()) {
-            println!("{text}");
-        }
+
+        Ok(())
     }
-
-    Ok(())
+    .await;
+    stream.close().await;
+    result
 }
 
 /// Input-only session bound to one exact stage invocation.
@@ -1362,142 +1385,140 @@ async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let mut stream = spawn::connect().await?;
-    spawn::check_version(&mut stream).await?;
-    let input = input::InputClient::bind(
-        stream,
-        serde_json::json!({
-            "op": "input", "id": id, "stage_run_id": stage_run_id, "req_id": "bind"
-        }),
-    )
-    .await?;
+    let stream = spawn::connect().await?;
+    let input = std::sync::Arc::new(stream);
+    let execution = daemon_client::Execution {
+        run_id: id.to_owned(),
+        stage_run_id: stage_run_id.to_owned(),
+        nonce: 0,
+    };
 
-    const MAX_LINE_BYTES: usize = 64 * 1024;
-    const MAX_OUTSTANDING: usize = 128;
-    // Backpressure the pipe without blocking controls behind delivery receipts.
-    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(16);
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut stdin = stdin.lock();
-        loop {
-            let mut line = String::new();
-            if stdin_tx.is_closed() {
-                break;
-            }
-            let mut limited = std::io::Read::take(&mut stdin, (MAX_LINE_BYTES + 1) as u64);
-            match std::io::BufRead::read_line(&mut limited, &mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line.len() > MAX_LINE_BYTES {
-                        let _ = stdin_tx.blocking_send(Err(format!(
-                            "stdin line exceeds {MAX_LINE_BYTES} bytes"
-                        )));
-                        break;
-                    }
-                    let command = line.trim();
-                    let closes =
-                        matches!(command, "/exit" | "/quit") || command.starts_with("/quit ");
-                    if stdin_tx.blocking_send(Ok(line)).is_err() || closes {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    let _ = stdin_tx.blocking_send(Err(format!("read stdin: {error}")));
+    let result = async {
+        const MAX_LINE_BYTES: usize = 64 * 1024;
+        const MAX_OUTSTANDING: usize = 128;
+        // Backpressure the pipe without blocking controls behind delivery receipts.
+        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(16);
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            loop {
+                let mut line = String::new();
+                if stdin_tx.is_closed() {
                     break;
                 }
+                let mut limited = std::io::Read::take(&mut stdin, (MAX_LINE_BYTES + 1) as u64);
+                match std::io::BufRead::read_line(&mut limited, &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.len() > MAX_LINE_BYTES {
+                            let _ = stdin_tx.blocking_send(Err(format!(
+                                "stdin line exceeds {MAX_LINE_BYTES} bytes"
+                            )));
+                            break;
+                        }
+                        let command = line.trim();
+                        let closes =
+                            matches!(command, "/exit" | "/quit") || command.starts_with("/quit ");
+                        if stdin_tx.blocking_send(Ok(line)).is_err() || closes {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = stdin_tx.blocking_send(Err(format!("read stdin: {error}")));
+                        break;
+                    }
+                }
             }
-        }
-    });
+        });
 
-    let mut counter = 0u64;
-    let mut closing = false;
-    let mut session_failure = None;
-    let mut receipts = tokio::task::JoinSet::<Result<(), String>>::new();
-    loop {
-        if closing {
-            stdin_rx.close();
-            if receipts.is_empty() {
-                return session_failure.map_or(Ok(()), Err);
+        let mut counter = 0u64;
+        let mut closing = false;
+        let mut receipts = tokio::task::JoinSet::<Result<(), String>>::new();
+        loop {
+            if closing {
+                stdin_rx.close();
+                if receipts.is_empty() {
+                    return Ok(());
+                }
             }
-        }
-        let line = tokio::select! {
-            biased;
-            // Final receipts own the delivery outcome. Once closing, a later
-            // end/disconnect must not override confirmations already received.
-            receipt = receipts.join_next(), if !receipts.is_empty() => {
-                receipt.unwrap().map_err(|error| format!("receipt task failed: {error}"))??;
+            let line = tokio::select! {
+                biased;
+                // Final receipts own the delivery outcome. Once closing, a later
+                // end/disconnect must not override confirmations already received.
+                receipt = receipts.join_next(), if !receipts.is_empty() => {
+                    receipt.unwrap().map_err(|error| format!("receipt task failed: {error}"))??;
+                    continue;
+                },
+                line = stdin_rx.recv(), if !closing => match line {
+                    Some(line) => line?,
+                    None => {
+                        closing = true;
+                        continue;
+                    }
+                },
+            };
+            let text = line.strip_suffix('\n').unwrap_or(&line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            let command = text.trim();
+            if command.is_empty() {
                 continue;
-            },
-            error = input.wait_failed(), if !closing => {
-                // The transport has already resolved every registered receipt.
-                // Drain those results before reporting a session-level failure.
-                session_failure = Some(error);
+            }
+            if command == "/exit" {
                 closing = true;
                 continue;
-            },
-            line = stdin_rx.recv(), if !closing => match line {
-                Some(line) => line?,
-                None => {
-                    closing = true;
-                    continue;
-                }
-            },
-        };
-        let text = line.strip_suffix('\n').unwrap_or(&line);
-        let text = text.strip_suffix('\r').unwrap_or(text);
-        let command = text.trim();
-        if command.is_empty() {
-            continue;
-        }
-        if command == "/exit" {
-            closing = true;
-            continue;
-        }
-        if command == "/help" {
-            eprintln!("available commands:");
-            eprintln!("  /pause          — pause the stage");
-            eprintln!("  /step           — run one turn, then re-pause");
-            eprintln!("  /continue       — resume without closing input");
-            eprintln!("  /quit [reason]  — bail the stage (default: operator stopped), then close");
-            eprintln!("  /exit           — close locally (EOF does the same)");
-            eprintln!("  /help           — show this help");
-            eprintln!("  <anything else> — send a message");
-            eprintln!("Delivery waits for final receipts; observe via the bus-backed UI.");
-            continue;
-        }
-
-        let mut request = match command {
-            "/pause" => serde_json::json!({"cmd": "pause"}),
-            "/step" => serde_json::json!({"cmd": "step"}),
-            "/continue" => serde_json::json!({"cmd": "resume"}),
-            "/quit" => serde_json::json!({"cmd": "bail", "reason": "operator stopped"}),
-            _ => {
-                if let Some(reason) = command.strip_prefix("/quit ") {
-                    serde_json::json!({"cmd": "bail", "reason": reason.trim()})
-                } else {
-                    serde_json::json!({"cmd": "message", "text": text})
-                }
             }
-        };
-        if receipts.len() >= MAX_OUTSTANDING {
-            return Err(format!(
+            if command == "/help" {
+                eprintln!("available commands:");
+                eprintln!("  /pause          — pause the stage");
+                eprintln!("  /step           — run one turn, then re-pause");
+                eprintln!("  /continue       — resume without closing input");
+                eprintln!(
+                    "  /quit [reason]  — bail the stage (default: operator stopped), then close"
+                );
+                eprintln!("  /exit           — close locally (EOF does the same)");
+                eprintln!("  /help           — show this help");
+                eprintln!("  <anything else> — send a message");
+                eprintln!("Delivery waits for final receipts; observe via the bus-backed UI.");
+                continue;
+            }
+
+            let mut request = match command {
+                "/pause" => serde_json::json!({"cmd": "pause"}),
+                "/step" => serde_json::json!({"cmd": "step"}),
+                "/continue" => serde_json::json!({"cmd": "resume"}),
+                "/quit" => serde_json::json!({"cmd": "bail", "reason": "operator stopped"}),
+                _ => {
+                    if let Some(reason) = command.strip_prefix("/quit ") {
+                        serde_json::json!({"cmd": "bail", "reason": reason.trim()})
+                    } else {
+                        serde_json::json!({"cmd": "message", "text": text})
+                    }
+                }
+            };
+            if receipts.len() >= MAX_OUTSTANDING {
+                return Err(format!(
                 "outstanding input limit ({MAX_OUTSTANDING}) exceeded; delivery may be unconfirmed"
             ));
-        }
-        let bail = request["cmd"] == "bail";
-        counter += 1;
-        let req_id = format!("input-{counter}");
-        request["req_id"] = serde_json::json!(req_id);
-        let receipt = input.send(request);
-        receipts.spawn(async move {
-            receipt.await?;
-            eprintln!("debug: delivered {req_id}");
-            Ok(())
-        });
-        if bail {
-            closing = true;
+            }
+            let bail = request["cmd"] == "bail";
+            counter += 1;
+            let req_id = format!("input-{counter}");
+            request["req_id"] = serde_json::json!(req_id);
+            // Enqueue in stdin order; final delivery receipts remain concurrent.
+            let receipt = input.enqueue_input(execution.clone(), request).await?;
+            receipts.spawn(async move {
+                receipt.await?;
+                eprintln!("debug: delivered {req_id}");
+                Ok(())
+            });
+            if bail {
+                closing = true;
+            }
         }
     }
+    .await;
+    input.close().await;
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1524,14 +1545,14 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
 
     // Try the daemon first so it broadcasts RunRemoved.
     match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-
-            let response = spawn::send_request(
-                &mut stream,
-                serde_json::json!({"op": "rm", "id": id, "purge": purge}),
-            )
-            .await;
+        Ok(session) => {
+            let response = session
+                .execute(SessionRequest::CliRemove {
+                    id: id.to_owned(),
+                    purge,
+                })
+                .await;
+            session.close().await;
             match response {
                 Ok(resp) => {
                     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
@@ -1711,11 +1732,14 @@ async fn rm_all_entry(
 /// Returns `Ok(true)` if live, `Ok(false)` if confirmed not live,
 /// or `Err(...)` if the executor is unreachable and liveness cannot be determined.
 async fn is_live_in_executor(id: &str) -> Result<bool, String> {
-    let mut stream = spawn::connect()
+    let session = spawn::connect()
         .await
         .map_err(|e| format!("cannot reach executor daemon to verify gremlin {id}: {e}"))?;
-    let response = spawn::send_request(&mut stream, serde_json::json!({"op": "status", "id": id}))
-        .await
+    let response = session
+        .execute(SessionRequest::CliStatus { id: id.to_owned() })
+        .await;
+    session.close().await;
+    let response = response
         .map_err(|e| format!("executor request failed while checking gremlin {id}: {e}"))?;
     Ok(response.get("status").and_then(|v| v.as_str()) == Some("running"))
 }
@@ -2142,14 +2166,13 @@ async fn launch(
     let prepared = prepare_launch(definition, raw_args, cli_model).await?;
 
     // Send launch request to executor.
-    let response = executor_request(serde_json::json!({
-        "op": "launch",
-        "definition": prepared.definition,
-        "args": prepared.resolved_args,
-        "project_root": prepared.project_root.to_string_lossy(),
-        "ephemeral": ephemeral,
-        "model": prepared.model_override.as_deref(),
-    }))
+    let response = executor_request(SessionRequest::LaunchWithOptions {
+        definition: prepared.definition,
+        args: prepared.resolved_args,
+        project_root: prepared.project_root.to_string_lossy().into_owned(),
+        ephemeral,
+        model: prepared.model_override,
+    })
     .await?;
 
     check_error(&response)?;
@@ -2903,9 +2926,19 @@ mod tests {
             let Some(Cmds::Resume { id, stage, model }) = cli.command else {
                 panic!("expected resume command");
             };
+            let SessionRequest::ResumeWithOptions { id, stage, model } =
+                resume_request(&id, stage.as_deref(), model.as_deref())
+            else {
+                panic!("expected typed resume request");
+            };
+            assert_eq!(id, expected["id"].as_str().unwrap());
             assert_eq!(
-                resume_request(&id, stage.as_deref(), model.as_deref()),
-                expected
+                stage.as_deref(),
+                expected.get("stage").and_then(Value::as_str)
+            );
+            assert_eq!(
+                model.as_deref(),
+                expected.get("model").and_then(Value::as_str)
             );
         }
     }

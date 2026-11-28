@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use gremlins_magic_bus::connection::{BusSubGuard, SharedWriter};
+use super::super::rpc::ReplyWriter as SharedWriter;
+use gremlins_magic_bus::connection::BusSubGuard;
 use gremlins_magic_bus::{subscribe_run, EventKind, ReceiverHalf, Recv};
 use serde_json::json;
 use tokio::io::BufReader;

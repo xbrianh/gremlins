@@ -1,4 +1,5 @@
 //! Socket smoke tests; validation and receipt state tables live in input_rules.
+use super::super::rpc::ReplyWriter as SharedWriter;
 use super::{create_chat_gremlin, create_session, model, spawn_test_actor, TestRegistry};
 use crate::clients::execution_input::{
     ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
@@ -7,7 +8,6 @@ use crate::executor::{
     socket,
     supervisor::{handle_connection, session, session_task::SessionTaskHandle, CancelToken},
 };
-use gremlins_magic_bus::connection::SharedWriter;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::{

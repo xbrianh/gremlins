@@ -916,16 +916,6 @@ impl TranscriptWidget {
         self.response_accumulator.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn snapshot_text(&self) -> String {
-        self.scrollable
-            .visible_lines()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     /// Borrow the raw response accumulator.
     #[cfg(test)]
     pub fn response_accumulator(&self) -> &str {
