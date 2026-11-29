@@ -11,9 +11,10 @@ use rig_core::http_client::HttpClientExt;
 use rig_core::model::ModelList;
 use rig_core::providers::copilot::model_listing::Models;
 
-use super::{
-    resolve_catalog_session, CopilotSession, CopilotTokenRefreshMiddleware,
-    COPILOT_APP_REFRESH_ERROR, NO_COPILOT_CREDENTIALS,
+use super::auth::{
+    authenticated_copilot_parts, resolve_catalog_session, CopilotSession,
+    CopilotTokenRefreshMiddleware, RenewalError, COPILOT_APP_REFRESH_ERROR,
+    NO_COPILOT_CREDENTIALS,
 };
 
 /// Copilot advertises chat, embedding and completion models together.
@@ -110,7 +111,7 @@ async fn list_models_for_session(
             .or_else(crate::clients::copilot_test_catalog_base),
         ..session
     };
-    let (config, transport) = super::authenticated_copilot_parts(http, session, middleware);
+    let (config, transport) = authenticated_copilot_parts(http, session, middleware);
     let list = Model::new(Models::new(config), transport)
         .list()
         .await
@@ -148,12 +149,12 @@ fn catalog_error_message(error: ProviderError) -> String {
         // status reply rather than as a bare connection failure.
         ProviderError::Http(error) => {
             if let rig_core::http_client::Error::Instance(source) = error.as_ref() {
-                return match source.downcast_ref::<super::RenewalError>() {
-                    Some(super::RenewalError::AppRefresh(Some(status))) => {
+                return match source.downcast_ref::<RenewalError>() {
+                    Some(RenewalError::AppRefresh(Some(status))) => {
                         format!("{APP_REFRESH_ERROR} (HTTP {})", status.as_u16())
                     }
-                    Some(super::RenewalError::AppRefresh(None)) => APP_REFRESH_ERROR.to_owned(),
-                    Some(super::RenewalError::Exchange(message)) => {
+                    Some(RenewalError::AppRefresh(None)) => APP_REFRESH_ERROR.to_owned(),
+                    Some(RenewalError::Exchange(message)) => {
                         catalog_credential_message(message.clone())
                     }
                     None => CATALOG_TRANSPORT_ERROR.to_owned(),
@@ -188,7 +189,10 @@ fn catalog_status_message(status: http::StatusCode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{CopilotSessionProvider, CopilotTokenExchanger, StaticTokenProvider, static_session, static_session_middleware};
+    use super::super::auth::{
+        static_session, static_session_middleware, CopilotSessionProvider,
+        CopilotTokenExchanger, StaticTokenProvider,
+    };
     use std::sync::Arc;
     use rig_core::http_client::DynHttpClient;
     use rig_core::providers::copilot::DIALECT;
@@ -213,9 +217,7 @@ mod tests {
     async fn renewal_rejection_is_an_exchange_error_not_a_catalog_failure() {
         let expired = CopilotSession { expires_at: Some(0), ..static_session("expired".into()) };
         let provider = CopilotSessionProvider::with_session(
-            Arc::new(StaticTokenProvider {
-                token: "gh-secret".into(),
-            }),
+            Arc::new(StaticTokenProvider::new("gh-secret".into())),
             Arc::new(FailingExchange),
             expired.clone(),
         );
