@@ -8,13 +8,20 @@ pub mod commands;
 pub mod completion;
 pub mod editor;
 mod session_chat_events;
-use session_chat_events::{apply_session_chat_event, apply_session_chat_identity};
+#[cfg(test)]
+use session_chat_events::interrupt_press;
+use session_chat_events::{
+    apply_session_chat_event, apply_session_chat_identity, finish_session_chat_request,
+    InterruptAction, SessionChatInterrupt, PENDING_QUIT_WINDOW,
+};
 pub mod input_buffer;
 pub mod markdown;
 pub mod motif;
 #[cfg_attr(not(test), allow(dead_code))]
 mod protocol;
+mod render_context;
 pub mod screen;
+mod screen_app;
 pub mod theme;
 pub mod widgets;
 
@@ -44,9 +51,13 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
 use crate::display;
-use crate::presentation::{compact_tokens, format_cache_pct, usage_field, Usage};
 #[cfg(test)]
-use crate::presentation::{format_cost_usd, format_token_count};
+use crate::presentation::{
+    compact_tokens, format_cache_pct, format_cost_usd, format_token_count, usage_field,
+};
+use crate::presentation::{
+    stats_title, Usage, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
+};
 
 use app::{App, ComposerAction, ConversationStatus, Screen, Target};
 use commands::{dispatch, CommandResult};
@@ -366,7 +377,7 @@ fn install_reset_reply<B: ratatui::backend::Backend>(
             let selected = app.selected_target == previous;
             app.set_chat_run_id(new_chat_id);
             if selected {
-                live.select_conversation(app, app.session_chat_target());
+                screen_app::select_conversation(live, app, app.session_chat_target());
                 app.chat_model = None;
             }
             true
@@ -531,7 +542,7 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
     }
     app.screen = Screen::Chat;
     live.exit_screen_view();
-    live.select_conversation(app, target.clone());
+    screen_app::select_conversation(live, app, target.clone());
     let (run_id, stage, stage_run_id) = match &target {
         Target::Run { .. } if app.is_session_chat(&target) => return,
         Target::Run { run_id } => (run_id.clone(), None, None),
@@ -998,11 +1009,6 @@ fn watch_key_action(app: &App) -> WatchKeyAction {
     }
 }
 
-/// Ctrl+C is treated as a reset key (exactly like Esc). A second press
-/// within this window quits the TUI; a later press becomes a fresh first
-/// press. `/quit` and Ctrl+D on empty input remain the explicit exits.
-const PENDING_QUIT_WINDOW: Duration = Duration::from_secs(1);
-
 fn selected_session_chat_turn_active(app: &App) -> bool {
     app.is_session_chat(&app.selected_target) && app.conversations.session_chat_turn().is_some()
 }
@@ -1019,60 +1025,6 @@ fn ctrl_c_should_quit(pending_quit: &mut Option<Instant>, now: Instant) -> bool 
         *pending_quit = Some(now);
     }
     quit
-}
-
-/// What a press should do while a chat turn is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InterruptAction {
-    SendSoft,
-    SendHard,
-    NoOp,
-}
-
-/// Count an ESC/Ctrl+C press for the selected session chat turn owner.
-///
-/// The first press requests a soft interrupt, the second press within
-/// [`PENDING_QUIT_WINDOW`] requests a hard cancel, and any further presses in
-/// the same window are no-ops. After the window expires the count resets.
-fn interrupt_press(count: &mut u8, window: &mut Option<Instant>, now: Instant) -> InterruptAction {
-    let within_window =
-        window.is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW);
-    if within_window {
-        *count = count.saturating_add(1);
-    } else {
-        *count = 1;
-        *window = Some(now);
-    }
-    match *count {
-        1 => InterruptAction::SendSoft,
-        2 => InterruptAction::SendHard,
-        _ => InterruptAction::NoOp,
-    }
-}
-
-/// Escalation belongs to the session chat conversation and only lasts one gesture.
-#[derive(Default)]
-struct SessionChatInterrupt {
-    count: u8,
-    window: Option<Instant>,
-    ended_turn: Option<String>,
-}
-
-impl SessionChatInterrupt {
-    fn in_window(&self, now: Instant) -> bool {
-        self.window
-            .is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW)
-    }
-
-    fn disarm_if_stale(&mut self, app: &App, now: Instant) {
-        if !app.is_session_chat(&app.selected_target) || !self.in_window(now) {
-            *self = Self::default();
-        }
-    }
-
-    fn press(&mut self, now: Instant) -> InterruptAction {
-        interrupt_press(&mut self.count, &mut self.window, now)
-    }
 }
 
 /// Exit any non-chat screen and tear down its session-owned aux sockets.
@@ -1121,21 +1073,6 @@ fn send_cancel_chat(session: &Arc<DaemonSession>, active_turn: Option<&str>, mod
             mode: mode.to_owned(),
         },
     );
-}
-
-/// The live flag mirrors the selected target; session chat also has a parked flag
-/// that must be retired even if its terminal event arrives off screen.
-fn finish_session_chat_request<B: ratatui::backend::Backend>(
-    app: &mut App,
-    live_area: &mut LiveArea<B>,
-) {
-    let target = app.session_chat_target();
-    app.set_conversation_status(target.clone(), ConversationStatus::Idle);
-    live_area.set_target_active_request(&target, false);
-    if app.is_session_chat(&app.selected_target) {
-        app.active_request = false;
-    }
-    app.conversations.retire_session_chat_turn();
 }
 
 /// Retire the interrupted turn without dismissing its addressed draft.
@@ -1284,7 +1221,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
 
     // Force an immediate frame so the pinned prompt appears without waiting
     // for the first daemon event.
-    live_area.compose(app)?;
+    screen_app::compose(live_area, app)?;
 
     app.active_request = true;
     let target = app.session_chat_target();
@@ -1330,66 +1267,6 @@ fn parse_chat_model(resp: &serde_json::Value) -> Result<Option<String>, String> 
         Some(serde_json::Value::String(model)) => Ok(Some(model.clone())),
         _ => Err("chat_model response missing 'model' field".to_string()),
     }
-}
-
-/// Placeholder reasoning title shown as soon as the first reasoning chunk of
-/// a turn arrives, and the fixed label prefix of the live stats title. Shared
-/// by [`stats_title`] and the reasoning band in `screen.rs` so the
-/// placeholder→stats handoff can never drift between two hard-coded strings.
-pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
-
-/// Finished reasoning title used when the agent calls `Done`. Used by
-/// `LiveArea::relabel_reasoning_title` (in `screen.rs`) so the active→finished
-/// handoff can never drift between two hard-coded strings.
-pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
-
-/// Format one usage object as the compact token/cache portion of the live
-/// stats title: prompt (`↑`), completion (`↓`), and reasoning (`∴`) token
-/// counts separated by ` · `, plus a single `cache <pct>%` group derived
-/// from `cached_input_tokens / prompt_tokens`.
-///
-/// `usage` is the per-turn delta; `total` is the cumulative conversation-wide
-/// total. Completion (`↓`) and reasoning (`∴`) values are drawn from `total`
-/// when available and fall back to `usage` so the title never regresses. Prompt
-/// (`↑`) and cache are always sourced from the per-turn `usage`.
-/// Missing values render as dashes. A zero or absent prompt denominator
-/// renders `cache -` and never divides by zero.
-pub(crate) fn usage_title_part(
-    usage: Option<&serde_json::Value>,
-    total: Option<&serde_json::Value>,
-) -> String {
-    let prompt = usage_field(usage, "prompt_tokens");
-    let cache = format!(
-        "cache {}",
-        format_cache_pct(prompt, usage_field(usage, "cached_input_tokens"))
-    );
-
-    // Cumulative figures for completion and reasoning; fall back to per-turn.
-    let completion =
-        usage_field(total, "completion_tokens").or_else(|| usage_field(usage, "completion_tokens"));
-    let reasoning =
-        usage_field(total, "reasoning_tokens").or_else(|| usage_field(usage, "reasoning_tokens"));
-
-    format!(
-        "↑{} · ↓{} · ∴{} · {cache}",
-        compact_tokens(prompt),
-        compact_tokens(completion),
-        compact_tokens(reasoning)
-    )
-}
-
-/// Build the reasoning-stream stats title shown on each `TurnComplete`:
-/// the `clanking` header label followed by the turn number and the compact
-/// per-turn and cumulative token/cache summary.
-fn stats_title(
-    turn: usize,
-    stats: Option<&serde_json::Value>,
-    total: Option<&serde_json::Value>,
-) -> String {
-    format!(
-        "{REASONING_PLACEHOLDER_TITLE} · turn {turn} · {}",
-        usage_title_part(stats, total)
-    )
 }
 
 /// Fatal TUI error, classified by whether it has already been reported on
@@ -1665,7 +1542,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
-        live_area.compose(&app)?;
+        screen_app::compose(live_area, &app)?;
 
         tokio::select! {
             // ── Crossterm events ──────────────────────────────
@@ -1744,7 +1621,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             // any press inside it as a no-op so Ctrl+C never
                             // arms the quit path while the turn is being
                             // torn down.
-                            if interrupt.in_window(now) && interrupt.count >= 2
+                            if interrupt.hard_cancel_requested(now)
                             {
                                 continue;
                             }
@@ -1942,7 +1819,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if !app.input.is_empty()
                                 && (!app.is_session_chat(&app.selected_target) || selected_session_chat_turn_active(&app))
                             {
-                                live_area.clear_target_input(&app.selected_target.clone(), &mut app);
+                                screen_app::clear_target_input(live_area, &app.selected_target.clone(), &mut app);
                                 continue;
                             }
                             // Idle ESC is inert — the input bar is left intact.
@@ -2732,7 +2609,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 Some("delivery") => {
                     let Some(id) = tag["id"].as_u64() else { continue; };
                     if let Some(receipt) = app.finish_delivery(id, result.map(|_| ())) {
-                        live_area.show_receipt(&app, receipt);
+                        screen_app::show_receipt(live_area, &app, receipt);
                     }
                 }
                 Some("socket") => {
@@ -2951,7 +2828,7 @@ mod attachment_tests {
         let target = Target::Run {
             run_id: "run".into(),
         };
-        live.select_conversation(&mut app, target.clone());
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
         let attachment = Attachment {
             target: Some(target.clone()),
             ..Default::default()
@@ -3077,7 +2954,7 @@ mod attachment_tests {
         app.replace_input("origin draft");
         attachment.invalidate(&mut app);
         let selected = app.session_chat_target();
-        live.select_conversation(&mut app, selected.clone());
+        screen_app::select_conversation(&mut live, &mut app, selected.clone());
         app.replace_input("current draft");
         let frame = AttachmentFrame {
             generation: u64::MAX,
@@ -3100,13 +2977,13 @@ mod attachment_tests {
         assert!(app.finish_delivery(id, Ok(())).is_none());
         assert_eq!(app.selected_target, selected);
         assert_eq!(app.input.text(), "current draft");
-        live.select_conversation(&mut app, origin);
+        screen_app::select_conversation(&mut live, &mut app, origin);
         assert_eq!(app.input.text(), "origin draft");
         assert_count(&mut live, &app, "continue failed: cannot continue", 1);
     }
 
     fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
-        live.compose(app).unwrap();
+        screen_app::compose(live, app).unwrap();
         let buffer = live.backend().buffer();
         buffer
             .content
@@ -3168,7 +3045,7 @@ mod attachment_tests {
         let identity = watch_frame_target(&event).unwrap();
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
         attachment.invalidate(&mut app);
-        live.select_conversation(&mut app, identity.clone());
+        screen_app::select_conversation(&mut live, &mut app, identity.clone());
         attachment.target = Some(identity.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
         assert_count(&mut live, &app, "routed-token", 1);
@@ -3179,7 +3056,7 @@ mod attachment_tests {
         assert_count(&mut live, &app, "routed-token", 1);
         attachment.invalidate(&mut app);
         attachment.target = Some(selector.clone());
-        live.select_conversation(&mut app, selector.clone());
+        screen_app::select_conversation(&mut live, &mut app, selector.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event);
         assert_count(&mut live, &app, "routed-token", 1);
         for target in [selector, identity] {
@@ -3217,7 +3094,7 @@ mod attachment_tests {
             stage: "review".into(),
             stage_run_id: "execution".into(),
         };
-        live.select_conversation(&mut app, target.clone());
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
         attachment.target = Some(target.clone());
         passive_frame(
             &mut app,
@@ -3256,10 +3133,12 @@ mod attachment_tests {
 
 #[cfg(test)]
 mod tests {
+    use crate::presentation::usage_title_part;
+
     use super::{
         build_chat_request, compact_tokens, ctrl_c_should_quit, format_cache_pct, format_cost_usd,
         format_ls_response, format_socket_response, format_token_count, interrupt_press,
-        stats_title, usage_field, usage_title_part, watch_key_action, App, InterruptAction, Screen,
+        screen_app, stats_title, usage_field, watch_key_action, App, InterruptAction, Screen,
         WatchKeyAction,
     };
     use std::collections::HashMap;
@@ -3703,18 +3582,18 @@ mod tests {
             stage: "review".into(),
             stage_run_id: "review-turn".into(),
         };
-        area.select_conversation(&mut app, stage.clone());
+        screen_app::select_conversation(&mut area, &mut app, stage.clone());
         assert!(!app.active_request);
         app.active_request = true;
         finish_session_chat_request(&mut app, &mut area);
         assert!(app.active_request, "the visible stage is unaffected");
         let target = app.session_chat_target();
-        area.select_conversation(&mut app, target);
+        screen_app::select_conversation(&mut area, &mut app, target);
         assert!(
             !app.active_request,
             "session chat must not restore a stale request"
         );
-        area.select_conversation(&mut app, stage);
+        screen_app::select_conversation(&mut area, &mut app, stage);
         assert!(app.active_request);
     }
 
@@ -3826,7 +3705,7 @@ mod tests {
                 .submit(&app.session_chat_target(), &app.input),
             ComposerAction::Correction { .. }
         ));
-        area.clear_target_input(&app.session_chat_target(), &mut app);
+        screen_app::clear_target_input(&mut area, &app.session_chat_target(), &mut app);
         assert!(app.input.is_empty());
     }
 

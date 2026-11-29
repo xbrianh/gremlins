@@ -111,6 +111,66 @@ pub(crate) fn compact_tokens(value: Option<u64>) -> String {
     }
 }
 
+/// Placeholder reasoning title shown as soon as the first reasoning chunk of
+/// a turn arrives, and the fixed label prefix of the live stats title. Shared
+/// by [`stats_title`] and the reasoning band in `screen.rs` so the
+/// placeholder→stats handoff can never drift between two hard-coded strings.
+pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
+
+/// Finished reasoning title used when the agent calls `Done`. Used by
+/// `LiveArea::relabel_reasoning_title` (in `screen.rs`) so the active→finished
+/// handoff can never drift between two hard-coded strings.
+pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
+
+/// Format one usage object as the compact token/cache portion of the live
+/// stats title: prompt (`↑`), completion (`↓`), and reasoning (`∴`) token
+/// counts separated by ` · `, plus a single `cache <pct>%` group derived
+/// from `cached_input_tokens / prompt_tokens`.
+///
+/// `usage` is the per-turn delta; `total` is the cumulative conversation-wide
+/// total. Completion (`↓`) and reasoning (`∴`) values are drawn from `total`
+/// when available and fall back to `usage` so the title never regresses. Prompt
+/// (`↑`) and cache are always sourced from the per-turn `usage`.
+/// Missing values render as dashes. A zero or absent prompt denominator
+/// renders `cache -` and never divides by zero.
+pub(crate) fn usage_title_part(
+    usage: Option<&serde_json::Value>,
+    total: Option<&serde_json::Value>,
+) -> String {
+    let prompt = usage_field(usage, "prompt_tokens");
+    let cache = format!(
+        "cache {}",
+        format_cache_pct(prompt, usage_field(usage, "cached_input_tokens"))
+    );
+
+    // Cumulative figures for completion and reasoning; fall back to per-turn.
+    let completion =
+        usage_field(total, "completion_tokens").or_else(|| usage_field(usage, "completion_tokens"));
+    let reasoning =
+        usage_field(total, "reasoning_tokens").or_else(|| usage_field(usage, "reasoning_tokens"));
+
+    format!(
+        "↑{} · ↓{} · ∴{} · {cache}",
+        compact_tokens(prompt),
+        compact_tokens(completion),
+        compact_tokens(reasoning)
+    )
+}
+
+/// Build the reasoning-stream stats title shown on each `TurnComplete`:
+/// the `clanking` header label followed by the turn number and the compact
+/// per-turn and cumulative token/cache summary.
+pub(crate) fn stats_title(
+    turn: usize,
+    stats: Option<&serde_json::Value>,
+    total: Option<&serde_json::Value>,
+) -> String {
+    format!(
+        "{REASONING_PLACEHOLDER_TITLE} · turn {turn} · {}",
+        usage_title_part(stats, total)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

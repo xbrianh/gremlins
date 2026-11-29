@@ -3,6 +3,7 @@ use std::collections::HashMap;
 mod conversations;
 
 const PENDING_SESSION_ID: &str = "tui-session-pending";
+pub use super::render_context::{ActiveRun, ConversationStatus, LiveExecution, Target};
 #[cfg(test)]
 use crate::daemon_client::Execution;
 pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
@@ -13,7 +14,7 @@ use crate::tui::input_buffer::InputBuffer;
 /// Application state for the TUI.
 ///
 /// Pure display state, no I/O and no widget ownership. Owned by the event
-/// loop and passed immutably to [`LiveArea::compose`](crate::tui::screen::LiveArea::compose)
+/// loop and passed immutably to [`screen_app::compose`](crate::tui::screen_app::compose)
 /// on each frame. The rendering widgets (transcript, reasoning, tools, input
 /// bar, info bar) live in `LiveArea`; `App` only carries the read-only state
 /// those widgets consume via their render context.
@@ -78,15 +79,6 @@ pub struct App {
     pub history_search: Option<HistorySearch>,
 }
 
-/// One lifecycle-confirmed stage invocation. Keys are opaque watch selections.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveExecution {
-    pub run_id: String,
-    pub stage: String,
-    pub stage_type: String,
-    pub stage_run_id: String,
-}
-
 impl From<super::protocol::Invocation> for LiveExecution {
     fn from(invocation: super::protocol::Invocation) -> Self {
         Self {
@@ -95,23 +87,6 @@ impl From<super::protocol::Invocation> for LiveExecution {
             stage_type: invocation.stage_type,
             stage_run_id: invocation.stage_run_id,
         }
-    }
-}
-
-impl LiveExecution {
-    pub fn target(&self) -> Target {
-        Target::Invocation {
-            run_id: self.run_id.clone(),
-            stage: self.stage.clone(),
-            stage_run_id: self.stage_run_id.clone(),
-        }
-    }
-
-    pub fn key(&self) -> String {
-        format!(
-            "invocation:{}",
-            serde_json::json!([self.run_id, self.stage, self.stage_run_id])
-        )
     }
 }
 
@@ -146,55 +121,6 @@ impl ExecutionReplay {
         !matches!(&self.run_id, Some(id) if id != &execution.run_id)
             && !matches!(&self.stage, Some(stage) if stage != &execution.stage)
             && !matches!(&self.stage_run_id, Some(id) if id != &execution.stage_run_id)
-    }
-}
-
-/// One tracked gremlin run.
-#[derive(Debug, Clone)]
-pub struct ActiveRun {
-    /// "running", "done", "failed", or "stopped".
-    pub status: String,
-    /// Most recent stage reported by the daemon.
-    pub stage: String,
-    /// Active leaf stage for blob lookup during nested execution.
-    pub sub_stage: String,
-    /// Pipeline name carried by [`gremlins_magic_bus::EventKind::RunStarted`].
-    pub definition: String,
-    /// Project associated with the run.
-    pub project: String,
-    /// Token usage fields from the daemon's ls response.
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: Option<u64>,
-    pub reasoning_tokens: Option<u64>,
-    pub cached_input_tokens: Option<u64>,
-    pub cache_creation_input_tokens: Option<u64>,
-    pub turns: Option<usize>,
-    /// Total cost in USD from the daemon's ls response.
-    pub cost_usd: Option<f64>,
-    /// Per-turn prompt tokens from the most recently completed turn.
-    pub last_prompt_tokens: Option<u64>,
-    /// Per-turn cached input tokens from the most recently completed turn.
-    pub last_cached_input_tokens: Option<u64>,
-}
-
-impl ActiveRun {
-    pub fn new(status: impl Into<String>) -> Self {
-        Self {
-            status: status.into(),
-            stage: String::new(),
-            sub_stage: String::new(),
-            definition: String::new(),
-            project: String::new(),
-            prompt_tokens: None,
-            completion_tokens: None,
-            reasoning_tokens: None,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            turns: None,
-            cost_usd: None,
-            last_prompt_tokens: None,
-            last_cached_input_tokens: None,
-        }
     }
 }
 
@@ -246,57 +172,6 @@ impl Screen {
     /// Each non-chat screen is a full-screen view.
     pub fn is_chat(&self) -> bool {
         matches!(self, Screen::Chat)
-    }
-}
-
-/// Identifies a conversation target in the TUI.
-///
-/// The session chat is an aggregate run; `/clear` replaces its run identity.
-/// An invocation is pinned by run id, stage, and stage-run id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Target {
-    /// An aggregate run conversation, distinct from any invocation.
-    Run { run_id: String },
-    /// A pinned invocation, never a replacement with the same stage name.
-    Invocation {
-        run_id: String,
-        stage: String,
-        stage_run_id: String,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConversationStatus {
-    Idle,
-    ReadOnly,
-    Running,
-    Paused,
-    Ended,
-}
-
-impl ConversationStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::ReadOnly => "read-only",
-            Self::Running => "running",
-            Self::Paused => "paused",
-            Self::Ended => "ended",
-        }
-    }
-}
-
-impl Target {
-    /// Short label for display in the info bar.
-    pub fn label(&self) -> String {
-        match self {
-            Target::Run { run_id } => run_id.clone(),
-            Target::Invocation {
-                run_id,
-                stage,
-                stage_run_id,
-            } => format!("{run_id}:{stage}:{stage_run_id}"),
-        }
     }
 }
 

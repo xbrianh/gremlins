@@ -1,9 +1,96 @@
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use super::{
-    app::App, finish_session_chat_request, new_reasoning_band, screen::LiveArea, stats_title,
-    SessionChatInterrupt, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
+    app::{App, ConversationStatus},
+    screen::{new_reasoning_band, LiveArea},
+    screen_app,
 };
+use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
+
+/// Ctrl+C is treated as a reset key (exactly like Esc). A second press
+/// within this window quits the TUI; a later press becomes a fresh first
+/// press. `/quit` and Ctrl+D on empty input remain the explicit exits.
+pub(super) const PENDING_QUIT_WINDOW: Duration = Duration::from_secs(1);
+
+/// What a press should do while a chat turn is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InterruptAction {
+    SendSoft,
+    SendHard,
+    NoOp,
+}
+
+/// Count an ESC/Ctrl+C press for the selected session chat turn owner.
+///
+/// The first press requests a soft interrupt, the second press within
+/// [`PENDING_QUIT_WINDOW`] requests a hard cancel, and any further presses in
+/// the same window are no-ops. After the window expires the count resets.
+pub(super) fn interrupt_press(
+    count: &mut u8,
+    window: &mut Option<Instant>,
+    now: Instant,
+) -> InterruptAction {
+    let within_window =
+        window.is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW);
+    if within_window {
+        *count = count.saturating_add(1);
+    } else {
+        *count = 1;
+        *window = Some(now);
+    }
+    match *count {
+        1 => InterruptAction::SendSoft,
+        2 => InterruptAction::SendHard,
+        _ => InterruptAction::NoOp,
+    }
+}
+
+/// Escalation belongs to the session chat conversation and only lasts one gesture.
+#[derive(Default)]
+pub(super) struct SessionChatInterrupt {
+    count: u8,
+    window: Option<Instant>,
+    pub(super) ended_turn: Option<String>,
+}
+
+impl SessionChatInterrupt {
+    pub(super) fn in_window(&self, now: Instant) -> bool {
+        self.window
+            .is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW)
+    }
+
+    pub(super) fn hard_cancel_requested(&self, now: Instant) -> bool {
+        self.in_window(now) && self.count >= 2
+    }
+
+    pub(super) fn disarm_if_stale(&mut self, app: &App, now: Instant) {
+        if !app.is_session_chat(&app.selected_target) || !self.in_window(now) {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn press(&mut self, now: Instant) -> InterruptAction {
+        interrupt_press(&mut self.count, &mut self.window, now)
+    }
+}
+
+/// The live flag mirrors the selected target; session chat also has a parked flag
+/// that must be retired even if its terminal event arrives off screen.
+pub(super) fn finish_session_chat_request<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+) {
+    let target = app.session_chat_target();
+    app.set_conversation_status(target.clone(), ConversationStatus::Idle);
+    live_area.set_target_active_request(&target, false);
+    if app.is_session_chat(&app.selected_target) {
+        app.active_request = false;
+    }
+    app.conversations.retire_session_chat_turn();
+}
 
 pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
     app: &mut App,
@@ -37,11 +124,11 @@ pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
         let new_target = super::app::Target::Run {
             run_id: id.to_owned(),
         };
-        live_area.sync_app_state(app);
+        screen_app::sync_app_state(live_area, app);
         live_area.migrate_target(&old_target, new_target.clone());
         app.migrate_chat_run_id(id.to_owned());
         if app.selected_target == new_target {
-            live_area.copy_app_state_to(app);
+            screen_app::copy_app_state_to(live_area, app);
         }
     }
 }
@@ -225,7 +312,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
             });
             finish_session_chat_request(app, live_area);
-            live_area.compose(app)?;
+            screen_app::compose(live_area, app)?;
         }
         gremlins_magic_bus::EventKind::Ended { reason, .. } => {
             // Transcript absence is not owner absence: a submitted turn can end
@@ -249,7 +336,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             } else {
                 interrupt.ended_turn = None;
             }
-            live_area.compose(app)?;
+            screen_app::compose(live_area, app)?;
         }
         gremlins_magic_bus::EventKind::Error { message: msg, .. } => {
             // submission can fail before execution creates a transcript turn.
@@ -265,7 +352,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);
             });
-            live_area.compose(app)?;
+            screen_app::compose(live_area, app)?;
         }
         gremlins_magic_bus::EventKind::SystemWarning { message: msg, .. } => {
             if !live_area.target_has_current_turn(&session_chat) {

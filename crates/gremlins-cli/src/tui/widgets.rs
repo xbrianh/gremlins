@@ -8,7 +8,7 @@
 //! [`LiveAreaWidget::min_height`] and [`LiveAreaWidget::flexible`]) and paint
 //! itself (via [`LiveAreaWidget::render`]).
 //!
-//! [`LiveArea::compose`](crate::tui::screen::LiveArea::compose) iterates the
+//! [`screen_app::compose`](crate::tui::screen_app::compose) iterates the
 //! widgets top-to-bottom, splits the screen by their minimum heights and
 //! flexibility, and collects any overflow lines returned by the transcript
 //! widget. Widgets
@@ -26,149 +26,17 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::app::{ActiveRun, ConversationStatus};
 use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height, LineBuffer};
 use crate::tui::markdown;
 use crate::tui::motif::{self, glyph};
+#[cfg(test)]
+use crate::tui::render_context::ConversationIdentity;
+use crate::tui::render_context::ConversationStatus;
+pub use crate::tui::render_context::{HistorySearchRender, RenderContext};
 use crate::tui::theme::DEFAULT_THEME;
-/// Stable identifiers and optional human-readable conversation descriptions.
-#[derive(Default)]
-pub struct ConversationIdentity {
-    pub run_id: String,
-    pub definition: Option<String>,
-    pub stage: Option<String>,
-    pub stage_run_id: Option<String>,
-}
-
-impl ConversationIdentity {
-    fn label_with(&self, fitted_definition: &str, fitted_stage: &str) -> String {
-        let mut label = String::from("Gremlin: ");
-        if !fitted_definition.is_empty() {
-            label.push_str(fitted_definition);
-            label.push_str(" · ");
-        }
-        label.push_str(&self.run_id);
-        if !fitted_stage.is_empty() || self.stage_run_id.is_some() {
-            label.push_str(" / ");
-            label.push_str(fitted_stage);
-            if let Some(id) = &self.stage_run_id {
-                if !fitted_stage.is_empty() {
-                    label.push_str(" · ");
-                }
-                label.push_str(id);
-            }
-        }
-        label
-    }
-
-    /// Sacrifice descriptions before allowing the terminal to clip stable IDs.
-    fn fitted_label(&self, width: usize) -> String {
-        // Cache grapheme boundaries and cumulative widths in one pass per description.
-        // Removing a suffix then costs O(1), without splitting a grapheme or
-        // repeatedly rebuilding and measuring the label.
-        fn prefixes(text: &str) -> Vec<(usize, usize)> {
-            let mut columns = 0;
-            text.grapheme_indices(true)
-                .map(|(start, grapheme)| {
-                    columns += grapheme.width();
-                    (start + grapheme.len(), columns)
-                })
-                .collect()
-        }
-
-        fn columns(prefixes: &[(usize, usize)]) -> usize {
-            prefixes.last().map_or(0, |&(_, width)| width + 3)
-        }
-
-        let definition = self.definition.as_deref().unwrap_or("").trim();
-        let stage = self.stage.as_deref().unwrap_or("").trim();
-        let mut definition_prefixes = prefixes(definition);
-        let mut stage_prefixes = prefixes(stage);
-        let fixed_width = self.label_with("", "").width();
-
-        // Shrink the longer description first. Only choose nonempty prefixes:
-        // even zero-column graphemes must make progress on a narrow terminal.
-        while fixed_width + columns(&definition_prefixes) + columns(&stage_prefixes) > width {
-            if definition_prefixes.is_empty() && stage_prefixes.is_empty() {
-                break;
-            }
-            if stage_prefixes.is_empty()
-                || (!definition_prefixes.is_empty()
-                    && columns(&definition_prefixes) >= columns(&stage_prefixes))
-            {
-                definition_prefixes.pop();
-            } else {
-                stage_prefixes.pop();
-            }
-        }
-
-        let definition_end = definition_prefixes.last().map_or(0, |&(end, _)| end);
-        let stage_end = stage_prefixes.last().map_or(0, |&(end, _)| end);
-        self.label_with(
-            definition[..definition_end].trim_end(),
-            stage[..stage_end].trim_end(),
-        )
-    }
-}
-
-/// Shared read-only state handed to each widget's [`LiveAreaWidget::render`]
-/// and [`LiveAreaWidget::min_height`].
-///
-/// Stateless widgets (input bar, info bar) read their content from here
-/// rather than owning buffers of their own.
-pub struct RenderContext<'a> {
-    /// Current input-bar text.
-    pub input: &'a str,
-    /// Cursor byte index into `input`.
-    pub cursor: usize,
-    /// Gremlin id currently being followed, if any.
-    pub following_log: Option<&'a str>,
-    /// Cached active-gremlin count string.
-    pub gremlin_count: &'a str,
-    /// Cached project name.
-    pub project_name: &'a str,
-    /// Cached active chat gremlin model, daemon-derived.
-    pub chat_model: Option<&'a str>,
-    /// Identity of the currently selected conversation.
-    pub identity: ConversationIdentity,
-    /// Whether the dedicated watch screen is active.
-    pub watch_screen: bool,
-    /// Whether the selected target is the session chat (also controls input).
-    pub target_is_session_chat: bool,
-    /// Reserved session-chat run, including before daemon registration.
-    pub chat_run_id: Option<&'a str>,
-    pub conversation_status: ConversationStatus,
-    /// The daemon-derived run table (source of truth for the runs view).
-    pub active_runs: &'a HashMap<String, ActiveRun>,
-    /// App-owned row order, shared with watch navigation.
-    pub watch_ids: Vec<String>,
-    pub live_executions: &'a HashMap<String, super::app::LiveExecution>,
-    /// Highlighted gremlin id on the `/watch` screen.
-    pub watch_selection: Option<&'a str>,
-    /// Gremlin whose inline watch stream pane is open, if any.
-    pub watch_following: Option<&'a str>,
-    /// Error from the current watch follow, if the dedicated socket died.
-    pub watch_follow_error: Option<&'a str>,
-    /// Inline completion preview suffix (paint-only, never submitted).
-    pub completion_preview: Option<&'a str>,
-    /// Active reverse history search state, if any.
-    pub history_search: Option<HistorySearchRender<'a>>,
-}
-
-/// Pre-computed reverse history search render state.
-///
-/// Decouples the input bar widget from the `HistorySearch` state machine
-/// in `app` — the widget only needs to know whether the search failed and
-/// what match text (if any) to display.
-pub struct HistorySearchRender<'a> {
-    /// Whether no history entries matched the query.
-    pub failed: bool,
-    /// The current match text, or `None` when no matches exist.
-    pub match_text: Option<&'a str>,
-}
 
 /// A single LiveArea rendering region.
 ///
@@ -410,7 +278,7 @@ impl TranscriptWidget {
             StreamingWidget::tool(Self::STREAM_MAX_ROWS).render_title_when_empty()
         });
         // Title: kind prefix + formatted call, plus compact token stats when present.
-        let stats_title = crate::tui::usage_title_part(stats, total);
+        let stats_title = crate::presentation::usage_title_part(stats, total);
         let base = if kind.is_empty() {
             call.to_string()
         } else if call.is_empty() {
@@ -2900,12 +2768,11 @@ impl LiveAreaWidget for InfoBarWidget {
         let malachite = band.fg(DEFAULT_THEME.success);
         let brass = band.fg(DEFAULT_THEME.code_border);
 
-        let running = ctx
-            .active_runs
-            .values()
-            .filter(|r| r.status == "running")
-            .count();
-        let count_style = if running > 0 { malachite } else { brass };
+        let count_style = if ctx.has_running_runs {
+            malachite
+        } else {
+            brass
+        };
 
         // Keep optional information in whole segments, in priority order.
         let mut segments = Vec::new();
@@ -4942,14 +4809,17 @@ mod tests {
     // ── input bar cursor positioning ────────────────────────────
 
     fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> {
+        use crate::tui::render_context::{ActiveRun, LiveExecution};
+
         static EMPTY: std::sync::OnceLock<HashMap<String, ActiveRun>> = std::sync::OnceLock::new();
-        static EXECUTIONS: std::sync::OnceLock<HashMap<String, super::super::app::LiveExecution>> =
+        static EXECUTIONS: std::sync::OnceLock<HashMap<String, LiveExecution>> =
             std::sync::OnceLock::new();
         RenderContext {
             input,
             cursor,
             following_log: None,
             gremlin_count: "0",
+            has_running_runs: false,
             project_name: "",
             chat_model: None,
             identity: ConversationIdentity::default(),
@@ -5148,6 +5018,33 @@ mod tests {
         assert_eq!(identity.fitted_label(17), "Gremlin: 👩‍💻 · run");
         identity.definition = Some("e\u{0301}".repeat(10_000));
         assert_eq!(identity.fitted_label(16), "Gremlin: e\u{0301} · run");
+    }
+
+    #[test]
+    fn info_bar_uses_precomputed_running_indicator() {
+        let mut ctx = input_ctx("", 0);
+        ctx.identity.run_id = "界 · run".into();
+        let area = Rect::new(0, 0, 160, 1);
+        for running in [false, true] {
+            ctx.has_running_runs = running;
+            let mut buf = Buffer::empty(area);
+            InfoBarWidget.render(area, &mut buf, &ctx);
+            let label = "0 running";
+            let column = (0..=area.width - label.len() as u16)
+                .find(|&x| {
+                    label
+                        .chars()
+                        .enumerate()
+                        .all(|(offset, ch)| buf[(x + offset as u16, 0)].symbol() == ch.to_string())
+                })
+                .expect("running count is visible");
+            let expected = if running {
+                DEFAULT_THEME.success
+            } else {
+                DEFAULT_THEME.code_border
+            };
+            assert_eq!(buf[(column, 0)].fg, expected);
+        }
     }
 
     #[test]

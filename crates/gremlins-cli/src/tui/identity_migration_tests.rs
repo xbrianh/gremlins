@@ -1,6 +1,7 @@
 use super::{
     app::{App, ConversationStatus, Target},
     screen::LiveArea,
+    screen_app,
     session_chat_events::{apply_session_chat_event, apply_session_chat_identity},
     SessionChatInterrupt,
 };
@@ -14,12 +15,12 @@ fn run(id: &str) -> Target {
 
 fn live_area(app: &App) -> LiveArea<TestBackend> {
     let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
-    live.sync_app_state(app);
+    screen_app::sync_app_state(&mut live, app);
     live
 }
 
 fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
-    live.compose(app).unwrap();
+    screen_app::compose(live, app).unwrap();
     let buffer = live.backend().buffer();
     let area = buffer.area;
     (area.y..area.bottom())
@@ -175,7 +176,7 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
             live.push_response("current response");
         }
         let status = app.conversation_status(&target);
-        live.select_conversation(&mut app, run("other"));
+        screen_app::select_conversation(&mut live, &mut app, run("other"));
         app.replace_input("other draft");
         app.input_cursor = 2;
         for id in if routed {
@@ -212,10 +213,10 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
             assert_eq!(app.input.text(), "other draft");
             assert_eq!(app.input_cursor, 2);
             if routed && id == "retired" {
-                live.select_conversation(&mut app, target.clone());
+                screen_app::select_conversation(&mut live, &mut app, target.clone());
                 assert!(!rendered(&app, &mut live)
                     .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
-                live.select_conversation(&mut app, run("other"));
+                screen_app::select_conversation(&mut live, &mut app, run("other"));
                 assert_eq!(app.selected_target, run("other"));
                 assert_eq!(app.input.text(), "other draft");
                 assert_eq!(app.input_cursor, 2);
@@ -229,11 +230,11 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
             assert_eq!(app.conversation_status(&target), status);
             assert_eq!(live.target_has_current_turn(&target), active);
         }
-        live.select_conversation(&mut app, run("retired"));
+        screen_app::select_conversation(&mut live, &mut app, run("retired"));
         assert!(
             !rendered(&app, &mut live).contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE)
         );
-        live.select_conversation(&mut app, target);
+        screen_app::select_conversation(&mut live, &mut app, target);
         let text = rendered(&app, &mut live);
         assert!(text.contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
         if active {
@@ -276,16 +277,16 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
         app.replace_input("source draft");
         app.input_cursor = 3;
         live.push_transcript_line("source transcript".into());
-        live.select_conversation(&mut app, destination.clone());
+        screen_app::select_conversation(&mut live, &mut app, destination.clone());
         app.chat_model = Some("destination-model".into());
         app.replace_input("destination draft");
         app.input_cursor = 5;
         live.push_transcript_line("destination transcript".into());
         assert!(!app.active_request);
         match selected {
-            "source" => live.select_conversation(&mut app, source.clone()),
+            "source" => screen_app::select_conversation(&mut live, &mut app, source.clone()),
             "other" => {
-                live.select_conversation(&mut app, run("other"));
+                screen_app::select_conversation(&mut live, &mut app, run("other"));
                 app.replace_input("other draft");
                 app.input_cursor = 2;
             }
@@ -334,7 +335,7 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
             }
         );
         assert_eq!(app.input_cursor, if selected == "other" { 2 } else { 5 });
-        live.select_conversation(&mut app, destination.clone());
+        screen_app::select_conversation(&mut live, &mut app, destination.clone());
         for _ in 0..2 {
             assert_eq!(app.input.text(), "destination draft");
             assert_eq!(app.input_cursor, 5);
@@ -343,10 +344,10 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
             let text = rendered(&app, &mut live);
             assert!(text.contains("source transcript"));
             assert!(!text.contains("destination transcript"));
-            live.select_conversation(&mut app, run("other"));
-            live.select_conversation(&mut app, destination.clone());
+            screen_app::select_conversation(&mut live, &mut app, run("other"));
+            screen_app::select_conversation(&mut live, &mut app, destination.clone());
         }
-        live.select_conversation(&mut app, source);
+        screen_app::select_conversation(&mut live, &mut app, source);
         assert!(app.input.is_empty());
         assert_eq!(app.input_cursor, 0);
         assert!(!rendered(&app, &mut live).contains("source transcript"));
@@ -360,7 +361,7 @@ fn parked_chat_model_reply_is_restored_on_conversation_selection() {
     let other = run("other");
     let mut live = live_area(&app);
     app.chat_model = Some("old-model".into());
-    live.select_conversation(&mut app, other.clone());
+    screen_app::select_conversation(&mut live, &mut app, other.clone());
     app.chat_model = Some("other-model".into());
     app.replace_input("other draft");
     app.input_cursor = 4;
@@ -368,13 +369,13 @@ fn parked_chat_model_reply_is_restored_on_conversation_selection() {
     assert_eq!(app.selected_target, other);
     assert_eq!(app.chat_model.as_deref(), Some("other-model"));
     assert_eq!(app.input.text(), "other draft");
-    live.select_conversation(&mut app, session.clone());
+    screen_app::select_conversation(&mut live, &mut app, session.clone());
     assert_eq!(app.chat_model.as_deref(), Some("queried-model"));
-    live.select_conversation(&mut app, other);
+    screen_app::select_conversation(&mut live, &mut app, other);
     assert_eq!(app.chat_model.as_deref(), Some("other-model"));
     assert_eq!(app.input.text(), "other draft");
     assert_eq!(app.input_cursor, 4);
     live.set_target_chat_model(&session, None);
-    live.select_conversation(&mut app, session);
+    screen_app::select_conversation(&mut live, &mut app, session);
     assert_eq!(app.chat_model, None);
 }
