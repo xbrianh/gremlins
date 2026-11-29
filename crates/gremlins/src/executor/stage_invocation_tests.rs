@@ -144,6 +144,38 @@ fn assert_pair(events: &[DispatchEvent<EventKind>], run: &str, name: &str, kind:
     }
 }
 
+fn assert_nested_pairs(events: &[DispatchEvent<EventKind>], run: &str, leaf: &str, kind: &str) {
+    assert_eq!(events.len(), 4);
+    assert_pair(
+        &[events[0].clone(), events[3].clone()],
+        run,
+        "outer",
+        "sequence",
+    );
+    assert_pair(&events[1..3], run, leaf, kind);
+}
+
+fn chat_fixture(
+    stage: StageSpec,
+) -> (
+    Sandbox,
+    Gremlin,
+    ExecutorStage,
+    crate::clients::interactive::InteractiveHandle,
+) {
+    let (sandbox, mut gremlin, node) = fixture(stage);
+    gremlin.state.patch(
+        &[],
+        &[("kind".into(), serde_json::json!("chat"))]
+            .into_iter()
+            .collect(),
+    );
+    let (sessions, handle) = crate::clients::interactive::InteractiveSessionFactory::for_chat();
+    handle.set_input_registry(gremlin.execution_inputs.clone());
+    gremlin.interactive_sessions = Some(sessions);
+    (sandbox, gremlin, node, handle)
+}
+
 fn assert_exec_envelopes(events: &[DispatchEvent<EventKind>], pair: &[DispatchEvent<EventKind>]) {
     let mut stdout = false;
     let mut stderr = false;
@@ -523,14 +555,7 @@ async fn exec_and_preparation_failures_close_leaf_and_enclosing_sequence() {
         let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
         assert!(run_stage(&node, &mut gremlin).await.is_err());
         let events = bus.boundaries();
-        assert_eq!(events.len(), 4);
-        assert_pair(
-            &[events[0].clone(), events[3].clone()],
-            gremlin.id.as_str(),
-            "outer",
-            "sequence",
-        );
-        assert_pair(&events[1..3], gremlin.id.as_str(), "bad", kind);
+        assert_nested_pairs(&events, gremlin.id.as_str(), "bad", kind);
     }
 }
 
@@ -780,14 +805,7 @@ async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
         .find(|e| matches!(e.kind(), EventKind::LogLine { line, .. } if line == "backend entered"))
         .unwrap();
     let boundaries: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
-    assert_eq!(boundaries.len(), 4);
-    assert_pair(
-        &[boundaries[0].clone(), boundaries[3].clone()],
-        &id,
-        "outer",
-        "sequence",
-    );
-    assert_pair(&boundaries[1..3], &id, "agent", "agent");
+    assert_nested_pairs(&boundaries, &id, "agent", "agent");
     assert_eq!(
         marker.corr_id(),
         boundaries[1].corr_id(),
@@ -888,16 +906,7 @@ async fn chat_input_and_output_use_invocation_identity() {
             .prompt("hi")
             .build()
             .unwrap();
-        let (_sandbox, mut gremlin, node) = fixture(stage);
-        gremlin.state.patch(
-            &[],
-            &[("kind".into(), serde_json::json!("chat"))]
-                .into_iter()
-                .collect(),
-        );
-        let (sessions, handle) = crate::clients::interactive::InteractiveSessionFactory::for_chat();
-        handle.set_input_registry(gremlin.execution_inputs.clone());
-        gremlin.interactive_sessions = Some(sessions);
+        let (_sandbox, mut gremlin, node, handle) = chat_fixture(stage);
         let id = gremlin.id.to_string();
         let mut bus = Subscription::new(CorrId::new().with_run(&id));
         let node = Arc::new(node);
@@ -1039,16 +1048,7 @@ async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
         .prompt("hi")
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin, node) = fixture(stage);
-    gremlin.state.patch(
-        &[],
-        &[("kind".into(), serde_json::json!("chat"))]
-            .into_iter()
-            .collect(),
-    );
-    let (sessions, handle) = crate::clients::interactive::InteractiveSessionFactory::for_chat();
-    handle.set_input_registry(gremlin.execution_inputs.clone());
-    gremlin.interactive_sessions = Some(sessions);
+    let (_sandbox, mut gremlin, node, handle) = chat_fixture(stage);
     let target = gremlin
         .prepare_interactive_target_with_commands(true)
         .unwrap();
@@ -1110,14 +1110,7 @@ async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() 
     assert_eq!(after.nonce(), before.nonce());
     assert!(!after.accepts_commands());
     let events = bus.boundaries();
-    assert_eq!(events.len(), 4);
-    assert_pair(
-        &[events[0].clone(), events[3].clone()],
-        gremlin.id.as_str(),
-        "outer",
-        "sequence",
-    );
-    assert_pair(&events[1..3], gremlin.id.as_str(), "bad", "agent");
+    assert_nested_pairs(&events, gremlin.id.as_str(), "bad", "agent");
 }
 
 #[tokio::test]
@@ -1143,14 +1136,7 @@ async fn missing_output_bail_closes_leaf_and_enclosing_sequence() {
         Err(super::RunError::Bail { .. })
     ));
     let events = bus.boundaries();
-    assert_eq!(events.len(), 4);
-    assert_pair(
-        &[events[0].clone(), events[3].clone()],
-        gremlin.id.as_str(),
-        "outer",
-        "sequence",
-    );
-    assert_pair(&events[1..3], gremlin.id.as_str(), "writer", "agent");
+    assert_nested_pairs(&events, gremlin.id.as_str(), "writer", "agent");
 }
 
 #[tokio::test]

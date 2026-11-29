@@ -1415,11 +1415,7 @@ mod tests {
     #[tokio::test]
     async fn session_chat_real_loop_correction_and_next_turn_usage() {
         use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         gremlin.state.patch(
             &[],
             serde_json::json!({
@@ -1553,15 +1549,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_pipeline_done_waits_for_commit_and_accounting() {
+    async fn native_done_waits_for_commit_and_accounting() {
         use crate::executor::stage_boundary::StageInvocation;
-        for missing_output in [false, true] {
-            let stage = AgentBuilder::new("chat-0001")
-                .prompt(CHAT_A)
-                .build()
-                .unwrap();
-            let (_sandbox, mut gremlin) = test_gremlin(stage);
-            let spec = "anthropic/pipeline-done-barrier";
+        // The chat + missing-output case also covers native_chat_commit_failure_emits_no_done:
+        // a failed commit must not publish Done, even after native usage is recorded.
+        for (is_chat, missing_output) in [(false, false), (false, true), (true, true)] {
+            let (_sandbox, mut gremlin) = chat_gremlin();
+            if is_chat {
+                gremlin.state.patch(
+                    &[],
+                    serde_json::json!({"kind": "chat"}).as_object().unwrap(),
+                );
+            }
+            let spec = "anthropic/native-done-barrier";
             install_test_backend(
                 &ModelURI::parse(spec).unwrap().to_string(),
                 Arc::new(NativeLoopBackend {
@@ -1603,11 +1603,7 @@ mod tests {
     #[tokio::test]
     async fn session_chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         gremlin.state.patch(
             &[],
             serde_json::json!({"kind": "chat"}).as_object().unwrap(),
@@ -1754,6 +1750,16 @@ mod tests {
         (sandbox, gremlin)
     }
 
+    // CHAT_A is an arbitrary shared prompt; only conversation replay tests depend on its text.
+    fn chat_gremlin() -> (Sandbox, Gremlin) {
+        test_gremlin(
+            AgentBuilder::new("chat-0001")
+                .prompt(CHAT_A)
+                .build()
+                .unwrap(),
+        )
+    }
+
     const CHAT_A: &str = "A: remember the cobalt lighthouse";
     const CHAT_B: &str = "B: investigate the interrupted amber bridge";
     const CHAT_C: &str = "C: continue with the violet observatory";
@@ -1859,41 +1865,6 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn native_chat_commit_failure_emits_no_done() {
-        use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
-        gremlin.state.patch(
-            &[],
-            serde_json::json!({"kind": "chat"}).as_object().unwrap(),
-        );
-        let spec = "anthropic/native-chat-commit-failure";
-        let backend = Arc::new(SessionChatUsageBackend {
-            baselines: Mutex::new(vec![]),
-        });
-        install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend);
-        gremlin.model_override = Some(spec.into());
-        let mut node = chat_node(1, CHAT_A).await;
-        let ExecutorStage::Agent { stage, model, .. } = &mut node else {
-            unreachable!()
-        };
-        *model = Some(ModelURI::parse(spec).unwrap());
-        stage
-            .outputs_map
-            .insert("missing".into(), "artifact://missing-output".into());
-        let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
-        let result = run_agent(&node, &mut gremlin, &invocation, "", "", None, None).await;
-        assert!(result.is_err(), "missing output must fail commit");
-        while let Ok(event) = rx.try_recv() {
-            assert!(!matches!(event.kind(), EventKind::Done { .. }));
-        }
-    }
-
     struct CmdUsageBackend;
 
     #[async_trait::async_trait]
@@ -1939,75 +1910,74 @@ mod tests {
 
     #[tokio::test]
     async fn session_chat_legacy_native_cmd_native_preserves_separate_balances() {
-        use crate::executor::stage_boundary::StageInvocation;
         for legacy_field in ["session_chat_outer_usage", "token_usage"] {
-            let stage = AgentBuilder::new("chat-0001")
-                .prompt(CHAT_A)
-                .build()
-                .unwrap();
-            let (_sandbox, mut gremlin) = test_gremlin(stage);
+            let (_sandbox, mut gremlin) = chat_gremlin();
             let mut fields =
                 serde_json::json!({"kind": "chat", "token_usage": {"prompt_tokens": 900}});
             fields[legacy_field] = serde_json::json!({"prompt_tokens": 40});
             gremlin.state.patch(&[], fields.as_object().unwrap());
             let spec = format!("anthropic/session_chat-transition-{legacy_field}");
-            let backend = Arc::new(SessionChatUsageBackend {
-                baselines: Mutex::new(vec![]),
-            });
-            install_test_backend(
-                &ModelURI::parse(&spec).unwrap().to_string(),
-                backend.clone(),
-            );
-            let cmd = format!("cmd/session_chat-transition-{legacy_field}");
-            install_test_backend(&cmd, Arc::new(CmdUsageBackend));
-            let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
-            for (turn, model) in [(1, spec.as_str()), (2, cmd.as_str()), (3, spec.as_str())] {
-                gremlin.model_override = Some(model.into());
-                gremlin.client = Client::parse(model).unwrap();
-                let node = chat_node(turn, CHAT_A).await;
-                let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-                run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
+            assert_native_cmd_native_usage(&mut gremlin, &spec, [40, 57], 11, [46, 57, 63]).await;
+        }
+    }
+
+    async fn assert_native_cmd_native_usage(
+        gremlin: &mut Gremlin,
+        spec: &str,
+        baselines: [u64; 2],
+        cmd_tokens: u64,
+        terminal_totals: [u64; 3],
+    ) {
+        use crate::executor::stage_boundary::StageInvocation;
+        let backend = Arc::new(SessionChatUsageBackend {
+            baselines: Mutex::new(vec![]),
+        });
+        install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
+        let cmd = format!("cmd/{}", spec.strip_prefix("anthropic/").unwrap());
+        install_test_backend(&cmd, Arc::new(CmdUsageBackend));
+        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        for (turn, model) in [(1, spec), (2, cmd.as_str()), (3, spec)] {
+            gremlin.model_override = Some(model.into());
+            gremlin.client = Client::parse(model).unwrap();
+            let node = chat_node(turn, CHAT_A).await;
+            let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
+            run_agent(&node, gremlin, &invocation, "", "", None, None)
+                .await
+                .unwrap();
+            if turn == 2 {
+                persist_chat_conversation_turn(gremlin, turn, &[Message::user(CHAT_A)])
                     .await
                     .unwrap();
-                if turn == 2 {
-                    persist_chat_conversation_turn(&gremlin, turn, &[Message::user(CHAT_A)])
-                        .await
-                        .unwrap();
-                }
             }
-            assert_eq!(*backend.baselines.lock().unwrap(), [40, 57]);
-            assert_eq!(
-                gremlin
-                    .state
-                    .read_field("session_chat_starting_usage")
-                    .unwrap()["prompt_tokens"],
-                40
-            );
-            assert_eq!(
-                gremlin.state.read_field("session_chat_cmd_usage").unwrap()["prompt_tokens"],
-                11
-            );
-            assert_eq!(
-                session_chat_native_usage(&gremlin).unwrap().prompt_tokens,
-                Some(63)
-            );
-            let mut terminal = vec![];
-            while let Ok(event) = rx.try_recv() {
-                if let EventKind::Done { usage, .. } = event.kind() {
-                    terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap());
-                }
-            }
-            assert_eq!(terminal, [46, 57, 63]);
         }
+        assert_eq!(*backend.baselines.lock().unwrap(), baselines);
+        assert_eq!(
+            gremlin
+                .state
+                .read_field("session_chat_starting_usage")
+                .unwrap()["prompt_tokens"],
+            40
+        );
+        assert_eq!(
+            gremlin.state.read_field("session_chat_cmd_usage").unwrap()["prompt_tokens"],
+            cmd_tokens
+        );
+        assert_eq!(
+            session_chat_native_usage(gremlin).unwrap().prompt_tokens,
+            Some(terminal_totals[2])
+        );
+        let mut terminal = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let EventKind::Done { usage, .. } = event.kind() {
+                terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap());
+            }
+        }
+        assert_eq!(terminal, terminal_totals);
     }
 
     #[test]
     fn session_chat_usage_migration_preserves_new_keys_and_is_idempotent() {
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, gremlin) = test_gremlin(stage);
+        let (_sandbox, gremlin) = chat_gremlin();
         let mut fields = serde_json::Map::new();
         for suffix in ["starting_usage", "cmd_usage", "outer_usage"] {
             fields.insert(
@@ -2040,12 +2010,7 @@ mod tests {
     #[tokio::test]
     async fn session_chat_migrates_home_balances_with_existing_native_journal() {
         use crate::executor::accounting::UsageRecord;
-        use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         gremlin.state.patch(
             &[],
             serde_json::json!({
@@ -2098,55 +2063,27 @@ mod tests {
                 tokens
             );
         }
-        let spec = "anthropic/session_chat-home-migration";
-        let backend = Arc::new(SessionChatUsageBackend {
-            baselines: Mutex::new(vec![]),
-        });
-        install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
-        let cmd = "cmd/session_chat-home-migration";
-        install_test_backend(cmd, Arc::new(CmdUsageBackend));
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
-        for (turn, model) in [(1, spec), (2, cmd), (3, spec)] {
-            gremlin.model_override = Some(model.into());
-            gremlin.client = Client::parse(model).unwrap();
-            let node = chat_node(turn, CHAT_A).await;
-            let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-            run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
-                .await
-                .unwrap();
-            if turn == 2 {
-                persist_chat_conversation_turn(&gremlin, turn, &[Message::user(CHAT_A)])
-                    .await
-                    .unwrap();
-            }
-        }
-        assert_eq!(*backend.baselines.lock().unwrap(), [57, 74]);
-        assert_eq!(
-            gremlin.state.read_field("session_chat_cmd_usage").unwrap()["prompt_tokens"],
-            22
-        );
-        let mut terminal = vec![];
-        while let Ok(event) = rx.try_recv() {
-            if let EventKind::Done { usage, .. } = event.kind() {
-                terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap());
-            }
-        }
-        assert_eq!(terminal, [63, 74, 80]);
+        // Reopening must retain migrated balances and the existing native journal.
+        gremlin.state = StateData::open("gr-test").unwrap();
         assert_eq!(
             session_chat_native_usage(&gremlin).unwrap().prompt_tokens,
-            Some(80)
+            Some(57)
         );
+        assert_native_cmd_native_usage(
+            &mut gremlin,
+            "anthropic/session_chat-home-migration",
+            [57, 74],
+            22,
+            [63, 74, 80],
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn session_chat_terminal_excludes_explicit_compaction_and_ledger_blocks_legacy_import() {
         use crate::executor::accounting::UsageRecord;
         use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         gremlin.state.patch(
             &[],
             serde_json::json!({"kind": "chat", "session_chat_outer_usage": {"prompt_tokens": 900}})
@@ -2206,11 +2143,7 @@ mod tests {
     #[tokio::test]
     async fn cmd_completed_usage_records_one_stage_row_and_one_run_increment() {
         use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         let prior = serde_json::json!({"turns": 4, "prompt_tokens": 100, "completion_tokens": 20});
         gremlin.state.patch(
             &[],
@@ -2311,11 +2244,7 @@ mod tests {
 
     async fn assert_failed_cmd_usage(snapshots: bool, cancelled: bool) {
         use crate::executor::stage_boundary::StageInvocation;
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         let prior_run = serde_json::json!({
             "turns": 4, "prompt_tokens": 100, "completion_tokens": 20
         });
@@ -2564,11 +2493,7 @@ mod tests {
     }
 
     async fn assert_cancelled_chat_recovery(retry: bool) {
-        let stage = AgentBuilder::new("chat-0001")
-            .prompt(CHAT_A)
-            .build()
-            .unwrap();
-        let (_sandbox, mut gremlin) = test_gremlin(stage);
+        let (_sandbox, mut gremlin) = chat_gremlin();
         gremlin.runtime_config.default_task_models = None;
         gremlin.runtime_config.resolved_model_selection = None;
         let spec = if retry {
