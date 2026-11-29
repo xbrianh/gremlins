@@ -42,7 +42,9 @@ use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory}
 use crate::config;
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::core::{discovery, env_file};
-use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
+use crate::definition::{
+    ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
+};
 use crate::executor::state::{self, BlobMode, StateData, StateStore};
 use crate::executor::str_field;
 use crate::executor::vars;
@@ -337,6 +339,22 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    /// Adapt a live executor to the model resolution inputs.
+    pub(crate) fn resolve_client(
+        &self,
+        stage: &ExecutorStage,
+        enclosing_model: Option<&ModelURI>,
+    ) -> Result<Client, RunError> {
+        super::model_resolution::resolve_client_with_context(
+            stage,
+            &self.runtime_config,
+            self.state.store_ref(),
+            self.definition.default_model(),
+            enclosing_model,
+            &self.client,
+        )
+    }
+
     pub(crate) fn ensure_accounting(
         &self,
     ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::StateError> {
@@ -3586,17 +3604,16 @@ mod tests {
         gremlin.init_runtime(None).await.unwrap();
         assert!(gremlin.runtime_config.resolved_model_selection.is_none());
         let stage = gremlin.definition.next_stage().await.unwrap();
-        let client = crate::executor::run::resolve_client(&stage, &gremlin, None).unwrap();
+        let client = gremlin.resolve_client(&stage, None).unwrap();
         assert_eq!(client.model(), "pinned");
         let mut unpinned = stage;
         if let crate::definition::ExecutorStage::Agent { model, .. } = &mut unpinned {
             *model = None;
         }
         let enclosing = ModelURI::parse("cmd/enclosing").unwrap();
-        let client =
-            crate::executor::run::resolve_client(&unpinned, &gremlin, Some(&enclosing)).unwrap();
+        let client = gremlin.resolve_client(&unpinned, Some(&enclosing)).unwrap();
         assert_eq!(client.model(), "enclosing");
-        let client = crate::executor::run::resolve_client(&unpinned, &gremlin, None).unwrap();
+        let client = gremlin.resolve_client(&unpinned, None).unwrap();
         assert_eq!(client.model(), "profile-plan");
         config::clear_global();
     }

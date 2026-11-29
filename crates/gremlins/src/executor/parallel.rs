@@ -27,7 +27,7 @@ use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::run::stage_key;
+use crate::executor::stage_boundary::stage_key;
 use crate::executor::state;
 use crate::executor::state::{BlobMode, StateStore};
 use crate::executor::supervisor::{self, LaunchResult, RunState};

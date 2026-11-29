@@ -5,19 +5,18 @@
 
 use indexmap::IndexMap;
 
+use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::client::ModelURI;
 use crate::definition::ExecutorStage;
-use crate::executor::exec_runner::{commit_exec, prepare_exec, run_shell};
+use crate::executor::exec_runner::{
+    commit_exec, exec_commit_err, exec_prepare_err, prepare_exec, run_shell,
+};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::state::{Checkout, Collision};
 use crate::executor::RunError;
 use gremlins_magic_bus::emit_corr_event;
 use gremlins_magic_bus::EventKind;
-
-use crate::executor::run::{
-    collect_checkout_keys, exec_commit_err, exec_prepare_err, stage_failed,
-};
 
 // ---------------------------------------------------------------------------
 // Exec
@@ -60,9 +59,9 @@ pub(crate) async fn run_exec(
         &exec.options,
         &loop_iter,
         &framework_subs,
-        &exec.name,
     )
-    .await?;
+    .await
+    .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
 
     let Checkout {
         store: local_registry,
@@ -71,7 +70,7 @@ pub(crate) async fn run_exec(
         .state
         .checkout_registry(&checkout_keys)
         .await
-        .map_err(|error| stage_failed(&exec.name, error))?;
+        .map_err(|error| RunError::stage_failed(&exec.name, error))?;
 
     let mut prepared = prepare_exec(
         exec,
@@ -111,7 +110,7 @@ pub(crate) async fn run_exec(
         // artifact it wrote is what the enclosing loop or the run loop reads.
         run_shell(&prepared, &gremlin.state)
             .await
-            .map_err(|error| stage_failed(&prepared.name, error))?;
+            .map_err(|error| RunError::stage_failed(&prepared.name, error))?;
     }
 
     commit_exec(&prepared, local_registry.as_ref())
@@ -123,7 +122,7 @@ pub(crate) async fn run_exec(
         .state
         .join(local_registry.as_ref(), Collision::Ignore, None)
         .await
-        .map_err(|error| stage_failed(&prepared.name, error))?;
+        .map_err(|error| RunError::stage_failed(&prepared.name, error))?;
 
     Ok(())
 }

@@ -3,32 +3,31 @@
 //! [`Gremlin::run`] walks the definition's stages and drives each through
 //! [`run_stage`]. Parallel groups delegate to [`run_parallel`].
 
+#[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
 use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use crate::artifacts::resolve::ResolveError;
-use crate::clients::backend::ClientError;
-use crate::clients::client::{Client, ModelURI};
+#[cfg(test)]
+use crate::clients::client::Client;
+use crate::clients::client::ModelURI;
 use crate::config;
 use crate::core::text::truncate;
 #[cfg(test)]
 use crate::core::text::truncate_tail;
 use crate::definition::ExecutorStage;
-use crate::executor::agent_runner::AgentError;
 use crate::executor::bootstrap::run_definition_bootstrap;
-use crate::executor::exec_runner::ExecError;
 use crate::executor::gremlin::Gremlin;
 #[cfg(test)]
 use crate::executor::gremlin::{GremlinConfig, WorkDir};
+use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::parallel::run_parallel;
 
-use crate::executor::stage_boundary::StageInvocation;
+use crate::executor::stage_boundary::{stage_key, StageInvocation};
 use crate::executor::state;
 use crate::executor::state::StateStore;
-use crate::executor::vars;
 use crate::executor::RunError;
 use gremlins_magic_bus::EventKind;
 use gremlins_magic_bus::{emit_corr_event, emit_event};
@@ -37,15 +36,6 @@ use indexmap::IndexMap;
 // ---------------------------------------------------------------------------
 // Scope bookkeeping
 // ---------------------------------------------------------------------------
-
-/// Stage identity: `{scope}/{name}` or just `name` at top level.
-pub(crate) fn stage_key(scope: &str, name: &str) -> String {
-    if scope.is_empty() {
-        name.to_string()
-    } else {
-        format!("{scope}/{name}")
-    }
-}
 
 /// Whether `key` is registered, accepting both a bare key and its `artifact://` URI:
 /// guards and stop conditions are spelled either way in the wild.
@@ -155,7 +145,16 @@ async fn run_stage_scoped(
 
     let result = match stage {
         ExecutorStage::Agent { .. } => {
-            if resolve_model_spec(stage, gremlin, enc_model)?.provider() != "cmd" {
+            if resolve_model_spec(
+                stage,
+                &gremlin.runtime_config,
+                gremlin.state.store_ref(),
+                gremlin.definition.default_model(),
+                enc_model,
+            )?
+            .provider()
+                != "cmd"
+            {
                 gremlin.ensure_accounting()?;
             }
             crate::executor::run_agent::run_agent(
@@ -219,176 +218,6 @@ async fn run_stage_scoped(
         }
     }
     result
-}
-
-/// Resolve model spec for a stage, consulting in order:
-/// 1. Stage's own `model:` (always wins)
-/// 2. Enclosing composite's explicit `model:`
-/// 3. Selected profile's `model-by-stage` (exact → longest prefix)
-/// 4. `default-model-by-stage` from runtime config
-/// 5. Definition's `default_model`
-fn resolve_model_spec(
-    stage: &ExecutorStage,
-    gremlin: &Gremlin,
-    enclosing_model: Option<&ModelURI>,
-) -> Result<ModelURI, RunError> {
-    if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
-        let path = gremlin.state.read_str("model_stage_path");
-        let path = if path.is_empty() { stage.name() } else { &path };
-        return ModelURI::parse(selection.model_for_stage(path))
-            .map_err(|error| stage_failed(stage.name(), error));
-    }
-    if let Some(spec) = stage.model() {
-        return Ok(spec.clone());
-    }
-    if let Some(model) = enclosing_model {
-        return Ok(model.clone());
-    }
-
-    let stage_name = stage.name();
-    let parse = |spec: &str| ModelURI::parse(spec).map_err(|m| stage_failed(stage_name, m));
-
-    let cfg = &gremlin.runtime_config;
-    for (exact, prefix) in [
-        (
-            &cfg.profile_stage_models_exact,
-            &cfg.profile_stage_models_prefix,
-        ),
-        (&cfg.stage_models_exact, &cfg.stage_models_prefix),
-    ] {
-        // Exact beats prefix; longest prefix wins.
-        if let Some(spec) = exact.get(stage_name).or_else(|| {
-            prefix
-                .iter()
-                .filter(|(k, _)| stage_name.starts_with(k.as_str()))
-                .max_by_key(|(k, _)| k.len())
-                .map(|(_, v)| v)
-        }) {
-            return parse(spec);
-        }
-    }
-
-    Ok(gremlin.definition.default_model().clone())
-}
-
-/// Resolve the client for a stage.
-pub(crate) fn resolve_client(
-    stage: &ExecutorStage,
-    gremlin: &Gremlin,
-    enclosing_model: Option<&ModelURI>,
-) -> Result<Client, RunError> {
-    let spec = resolve_model_spec(stage, gremlin, enclosing_model)?;
-    if &spec == gremlin.definition.default_model() {
-        Ok(gremlin.client.clone())
-    } else {
-        Client::from_uri(spec).map_err(|m| stage_failed(stage.name(), m))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Agent
-// ---------------------------------------------------------------------------
-
-/// Resolve content interpolation and collect artifact checkout keys from
-/// an outputs map and interpolation map. Shared by agent and exec paths.
-pub(crate) async fn collect_checkout_keys(
-    store: &dyn StateStore,
-    interpolation_map: &HashMap<String, String>,
-    outputs_map: &HashMap<String, String>,
-    options: &HashMap<String, serde_json::Value>,
-    loop_iter: &str,
-    framework_subs: &HashMap<String, String>,
-    stage_name: &str,
-) -> Result<Vec<String>, RunError> {
-    let str_opts = vars::string_options(options);
-    let (content_map, filepath_map) =
-        crate::artifacts::resolve::split_interpolation_map(interpolation_map);
-    let content_interpolated =
-        crate::artifacts::resolve::resolve_interpolation_map(store, &content_map, loop_iter)
-            .await
-            .map_err(|error| missing_artifact_bail_or_stage_fail(error, stage_name))?;
-
-    let mut uri_subs = content_interpolated;
-    uri_subs.extend(framework_subs.clone());
-
-    let mut keys: Vec<String> = Vec::new();
-    for raw in outputs_map.values().chain(filepath_map.values()) {
-        let resolved = vars::substitute_vars(raw, &str_opts, &uri_subs, framework_subs);
-        let resolved = resolved.split('?').next().unwrap_or("");
-        let resolved = if loop_iter.is_empty() {
-            resolved.to_string()
-        } else {
-            resolved.replace("{loop_iter}", loop_iter)
-        };
-        if resolved.starts_with("artifact://") {
-            keys.push(resolved);
-        }
-    }
-    Ok(keys)
-}
-
-/// Map a ResolveError into either Bail (missing artifact) or StageFailed.
-fn missing_artifact_bail_or_stage_fail(error: ResolveError, stage_name: &str) -> RunError {
-    match error {
-        ResolveError::MissingArtifact(key) => RunError::Bail {
-            reason: format!("artifact not bound: {key:?}"),
-        },
-        other => stage_failed(stage_name, other),
-    }
-}
-
-pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
-    RunError::StageFailed {
-        stage: stage.to_string(),
-        message: error.to_string(),
-    }
-}
-
-pub(crate) fn agent_prepare_err(error: AgentError, name: &str) -> RunError {
-    match error {
-        AgentError::Resolve {
-            source: ResolveError::MissingArtifact(key),
-            ..
-        } => RunError::Bail {
-            reason: format!("artifact not bound: {key:?}"),
-        },
-        other => stage_failed(name, other),
-    }
-}
-pub(crate) fn agent_commit_err(error: AgentError, name: &str) -> RunError {
-    match error {
-        AgentError::MissingArtifact { .. } => RunError::Bail {
-            reason: error.to_string(),
-        },
-        other => stage_failed(name, other),
-    }
-}
-pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
-    match error {
-        ExecError::Resolve {
-            source: ResolveError::MissingArtifact(key),
-            ..
-        } => RunError::Bail {
-            reason: format!("artifact not bound: {key:?}"),
-        },
-        other => stage_failed(name, other),
-    }
-}
-pub(crate) fn exec_commit_err(error: ExecError, name: &str) -> RunError {
-    match error {
-        ExecError::MissingArtifact { .. } => RunError::Bail {
-            reason: error.to_string(),
-        },
-        other => stage_failed(name, other),
-    }
-}
-
-pub(crate) fn client_run_err(error: ClientError, name: &str) -> RunError {
-    match error {
-        ClientError::Bail { reason } => RunError::Bail { reason },
-        ClientError::Cancelled => RunError::Cancelled,
-        other => stage_failed(name, other),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -769,11 +598,11 @@ impl Gremlin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::run_agent::{
+    use crate::executor::chat_conversation::{
         chat_turn_from_stage_name, clear_chat_turn_artifact, messages_from_conversation,
         persist_chat_conversation_turn, persist_compacted_conversation, read_chat_conversation,
-        resolve_task_models,
     };
+    use crate::executor::run_agent::resolve_task_models;
     use crate::executor::state::FileSystemStateStore;
     use crate::task_kind::TaskKind;
 
@@ -1201,7 +1030,7 @@ mod tests {
             Message::user("world".to_string()),
         ];
 
-        persist_chat_conversation_turn(&gremlin, 1, &messages)
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &messages)
             .await
             .unwrap();
 
@@ -1226,14 +1055,14 @@ mod tests {
         let turn1 = vec![Message::user("hello".to_string())];
         let turn2 = vec![Message::user("world".to_string())];
 
-        persist_chat_conversation_turn(&gremlin, 1, &turn1)
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &turn1)
             .await
             .unwrap();
-        persist_chat_conversation_turn(&gremlin, 2, &turn2)
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 2, &turn2)
             .await
             .unwrap();
 
-        let history = read_chat_conversation(&gremlin, None).await;
+        let history = read_chat_conversation(gremlin.state.store_ref(), None).await;
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], turn1[0]);
         assert_eq!(history[1], turn2[0]);
@@ -1247,15 +1076,23 @@ mod tests {
 
         // A long-running chat can accumulate arbitrary turn numbers; the
         // old bounded scan missed 1000+ and replayed duplicate history.
-        persist_chat_conversation_turn(&gremlin, 1, &[Message::user("old".to_string())])
-            .await
-            .unwrap();
-        persist_chat_conversation_turn(&gremlin, 1000, &[Message::user("late".to_string())])
-            .await
-            .unwrap();
+        persist_chat_conversation_turn(
+            gremlin.state.store_ref(),
+            1,
+            &[Message::user("old".to_string())],
+        )
+        .await
+        .unwrap();
+        persist_chat_conversation_turn(
+            gremlin.state.store_ref(),
+            1000,
+            &[Message::user("late".to_string())],
+        )
+        .await
+        .unwrap();
 
         let compacted = vec![Message::user("summary".to_string())];
-        persist_compacted_conversation(&gremlin, &compacted)
+        persist_compacted_conversation(gremlin.state.store_ref(), &compacted)
             .await
             .unwrap();
 
@@ -1293,7 +1130,7 @@ mod tests {
         // Write an empty diff — this must produce a valid [] artifact so
         // a rollback's stale artifact is overwritten rather than preserved.
         let empty: Vec<Message> = vec![];
-        persist_chat_conversation_turn(&gremlin, 1, &empty)
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &empty)
             .await
             .expect("persisting an empty diff must succeed");
 
@@ -1317,12 +1154,12 @@ mod tests {
         let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
 
         let t1 = vec![Message::user("ghost".to_string())];
-        persist_chat_conversation_turn(&gremlin, 1, &t1)
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &t1)
             .await
             .unwrap();
 
         // Clear must overwrite the ghost.
-        clear_chat_turn_artifact(&gremlin, 1).await;
+        clear_chat_turn_artifact(gremlin.state.store_ref(), 1).await;
 
         let json = gremlin
             .state
@@ -1394,7 +1231,14 @@ mod tests {
         let (_sandbox, mut gremlin) = test_gremlin(vec![b.build().unwrap()], "cmd/default");
         setup(&mut gremlin);
         let stage = take_first_stage(&mut gremlin).await;
-        let resolved = resolve_model_spec(&stage, &gremlin, enclosing).unwrap();
+        let resolved = resolve_model_spec(
+            &stage,
+            &gremlin.runtime_config,
+            gremlin.state.store_ref(),
+            gremlin.definition.default_model(),
+            enclosing,
+        )
+        .unwrap();
         assert_eq!(resolved.to_string(), expected);
     }
 

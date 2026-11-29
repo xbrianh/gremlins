@@ -4,33 +4,38 @@
 //! models, prepares the agent, runs the client, records token usage, persists
 //! chat conversation turns, and commits the produced artifacts.
 //!
-//! The chat conversation helpers (per-turn artifact read/write, compaction,
-//! and tool-message repair) live here alongside it.
+//! Persisted chat turns and compaction storage live in `chat_conversation`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::artifacts::uri::Uri;
+use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
 use crate::clients::client::ModelURI;
+#[cfg(test)]
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::config;
 use crate::definition::ExecutorStage;
-use crate::executor::agent_runner::{commit_agent, prepare_agent};
+use crate::executor::agent_runner::{
+    agent_commit_err, agent_prepare_err, commit_agent, prepare_agent,
+};
+#[cfg(test)]
+use crate::executor::chat_conversation::read_chat_conversation_with_context;
+use crate::executor::chat_conversation::{
+    chat_turn_from_stage_name, conversation_uri, messages_from_conversation,
+    persist_chat_conversation_turn, persist_chat_conversation_turn_with_context,
+    persist_compacted_conversation_with_context,
+};
 use crate::executor::gremlin::Gremlin;
+use crate::executor::stage_boundary::stage_key;
 use crate::executor::state;
 use crate::executor::state::{Checkout, Collision, FileSystemStateStore};
-use crate::executor::RunError;
+use crate::executor::{stage_failed, RunError};
 use crate::task_kind::TaskKind;
 use gremlins_magic_bus::{emit_corr_event, EventKind};
 use indexmap::IndexMap;
 use rig_core::completion::Message;
-
-use crate::executor::run::{
-    agent_commit_err, agent_prepare_err, client_run_err, collect_checkout_keys, resolve_client,
-    stage_failed, stage_key,
-};
 
 /// On-disk path for the agent raw stream, routed through the store's blob seam.
 pub(crate) fn agent_raw_stream_path(gremlin: &Gremlin, name: &str) -> Result<PathBuf, RunError> {
@@ -248,7 +253,7 @@ pub(crate) async fn run_agent(
         }
     };
 
-    let client = match resolve_client(node, gremlin, enclosing_model) {
+    let client = match gremlin.resolve_client(node, enclosing_model) {
         Ok(client) => client,
         Err(error) => {
             if is_chat {
@@ -295,9 +300,9 @@ pub(crate) async fn run_agent(
         &agent.options,
         &loop_iter,
         &framework_subs,
-        &agent.name,
     )
-    .await?;
+    .await
+    .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
 
     let Checkout {
         store: local_registry,
@@ -650,8 +655,12 @@ pub(crate) async fn run_agent(
                 if matches!(&error, ClientError::Cancelled) && is_chat {
                     if let Some(turn_num) = chat_turn {
                         let messages = [Message::user(prepared.user_prompt())];
-                        if let Err(e) =
-                            persist_chat_conversation_turn(gremlin, turn_num, &messages).await
+                        if let Err(e) = persist_chat_conversation_turn(
+                            gremlin.state.store_ref(),
+                            turn_num,
+                            &messages,
+                        )
+                        .await
                         {
                             log::warn!("chat: failed to persist conversation on cancel: {e}");
                         }
@@ -665,7 +674,7 @@ pub(crate) async fn run_agent(
                         },
                     );
                 }
-                return Err(client_run_err(error, &prepared.name));
+                return Err(RunError::client_run(error, &prepared.name));
             }
         };
 
@@ -706,7 +715,7 @@ pub(crate) async fn run_agent(
                     // compacted-away messages or duplicate retained ones.
                     let messages = conversation.messages();
                     if let Err(e) = persist_compacted_conversation_with_context(
-                        gremlin,
+                        gremlin.state.store_ref(),
                         &messages,
                         conversation.request_context(),
                     )
@@ -730,7 +739,7 @@ pub(crate) async fn run_agent(
                             }
                         };
                     if let Err(e) = persist_chat_conversation_turn_with_context(
-                        gremlin,
+                        gremlin.state.store_ref(),
                         turn_num,
                         &diff,
                         conversation.request_context(),
@@ -773,187 +782,6 @@ pub(crate) async fn run_agent(
     }
     .await;
     result
-}
-
-// ---------------------------------------------------------------------------
-// Chat conversation artifacts
-// ---------------------------------------------------------------------------
-
-/// Deserialize a legacy message array or a context-bearing conversation envelope.
-pub(crate) fn messages_from_conversation(
-    json: &str,
-) -> Result<Vec<rig_core::completion::Message>, String> {
-    conversation_from_json(json).map(|(messages, _)| messages)
-}
-
-fn conversation_from_json(
-    json: &str,
-) -> Result<(Vec<Message>, Option<ResolvedRequestContext>), String> {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum ConversationArtifact {
-        Legacy(Vec<Message>),
-        Envelope {
-            messages: Vec<Message>,
-            #[serde(default)]
-            request_context: Option<Box<ResolvedRequestContext>>,
-        },
-    }
-
-    match serde_json::from_str(json)
-        .map_err(|e| format!("chat: failed to parse conversation artifact: {e}"))?
-    {
-        ConversationArtifact::Legacy(messages) => Ok((messages, None)),
-        ConversationArtifact::Envelope {
-            messages,
-            request_context,
-        } => Ok((messages, request_context.map(|context| *context))),
-    }
-}
-
-/// Persist messages to `artifact://conversation/{turn:04}.json`.
-///
-/// Returns the canonical artifact path on success. Write errors are
-/// propagated so callers never mistake a lost write for a persisted turn.
-pub(crate) async fn persist_chat_conversation_turn(
-    gremlin: &Gremlin,
-    turn: usize,
-    messages: &[rig_core::completion::Message],
-) -> Result<String, Box<dyn std::error::Error>> {
-    persist_chat_conversation_turn_with_context(gremlin, turn, messages, None).await
-}
-
-/// Bind the credential-free request context atomically with its committed messages.
-async fn persist_chat_conversation_turn_with_context(
-    gremlin: &Gremlin,
-    turn: usize,
-    messages: &[Message],
-    context: Option<ResolvedRequestContext>,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let value = match context {
-        Some(context) => serde_json::json!({"messages": messages, "request_context": context}),
-        None => serde_json::to_value(messages)?,
-    };
-    let json = serde_json::to_string(&value).map_err(|e| {
-        format!("chat: failed to serialize conversation artifact for turn {turn}: {e}")
-    })?;
-    let uri = Uri::parse(&conversation_uri(turn))?;
-    gremlin.state.write_into_registry(&uri, &json).await
-}
-
-/// Format a per-turn conversation artifact URI.
-pub(crate) fn conversation_uri(turn: usize) -> String {
-    format!("artifact://conversation/{turn:04}.json")
-}
-
-/// Derive a turn number from a chat stage name like `chat-0001`.
-pub(crate) fn chat_turn_from_stage_name(name: &str) -> Option<usize> {
-    name.strip_prefix("chat-").and_then(|s| s.parse().ok())
-}
-
-/// Clear a per-turn conversation artifact by writing `[]`.
-/// Used by soft-interrupt recovery to clear partial messages from a cancelled turn.
-pub(crate) async fn clear_chat_turn_artifact(gremlin: &Gremlin, turn: usize) {
-    if let Ok(uri) = Uri::parse(&conversation_uri(turn)) {
-        let _ = gremlin.state.write_into_registry(&uri, "[]").await;
-    }
-}
-
-/// Walk per-turn conversation artifacts concatenating message arrays.
-#[cfg(test)]
-pub(crate) async fn read_chat_conversation(
-    gremlin: &Gremlin,
-    max_turn: Option<usize>,
-) -> Vec<Message> {
-    read_chat_conversation_with_context(gremlin, max_turn)
-        .await
-        .0
-}
-
-/// The last nonempty committed turn owns the context; never inherit context
-/// across a newer legacy/context-free turn. Empty cleared turns do not own it.
-pub(crate) async fn read_chat_conversation_with_context(
-    gremlin: &Gremlin,
-    max_turn: Option<usize>,
-) -> (Vec<Message>, Option<ResolvedRequestContext>) {
-    let mut all_msgs = Vec::new();
-    let mut context = None;
-    for t in 1.. {
-        if max_turn.is_some_and(|max| t > max) {
-            break;
-        }
-        let uri = conversation_uri(t);
-        match gremlin.state.content(&uri, None).await {
-            Ok(json) => match conversation_from_json(&json) {
-                Ok((msgs, turn_context)) => {
-                    if !msgs.is_empty() {
-                        context = turn_context;
-                    }
-                    all_msgs.extend(msgs);
-                }
-                Err(_) => {
-                    log::warn!("chat: conversation artifact {uri} unparseable; stopping walk");
-                    break;
-                }
-            },
-            Err(e)
-                if e.downcast_ref::<crate::executor::state::MissingArtifact>()
-                    .is_some() =>
-            {
-                break;
-            }
-            Err(_) => continue,
-        }
-    }
-    (all_msgs, context)
-}
-
-/// Overwrite per-turn conversation artifacts from a compacted conversation.
-///
-/// Writes the full compacted history as turn 0001 and clears every other
-/// registered `conversation/NNNN.json` artifact. The replacement write must
-/// succeed before any later artifact is cleared — otherwise a failure would
-/// destroy the only stored copies of those messages while still reporting
-/// success.
-#[cfg(test)]
-pub(crate) async fn persist_compacted_conversation(
-    gremlin: &Gremlin,
-    messages: &[Message],
-) -> Result<(), Box<dyn std::error::Error>> {
-    persist_compacted_conversation_with_context(gremlin, messages, None).await
-}
-
-pub(crate) async fn persist_compacted_conversation_with_context(
-    gremlin: &Gremlin,
-    messages: &[Message],
-    context: Option<ResolvedRequestContext>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Save replacement and context together before clearing the old prefix.
-    persist_chat_conversation_turn_with_context(gremlin, 1, messages, context).await?;
-
-    // Enumerate the registered conversation artifacts rather than assuming a
-    // numeric range. Turn counts are unbounded, and scanning only 2..1000
-    // would leave later artifacts in place to be replayed as duplicate history.
-    let keys = gremlin.state.keys().await;
-    for key in keys {
-        let Some(name) = key.strip_prefix("artifact://conversation/") else {
-            continue;
-        };
-        let Some(turn) = name
-            .strip_suffix(".json")
-            .and_then(|s| s.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        if turn == 1 {
-            continue;
-        }
-        let Ok(uri) = Uri::parse(&key) else {
-            continue;
-        };
-        gremlin.state.write_into_registry(&uri, "[]").await?;
-    }
-    Ok(())
 }
 
 /// The environment of the author's `done_check`: the stage environment with
@@ -1024,39 +852,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn conversation_decoder_accepts_legacy_arrays_and_envelopes() {
-        let messages = vec![Message::user("saved history")];
-        let value = serde_json::to_value(&messages).unwrap();
-        for artifact in [value.clone(), serde_json::json!({"messages": value})] {
-            let (restored, context) = conversation_from_json(&artifact.to_string()).unwrap();
-            assert_eq!(serde_json::to_value(restored).unwrap(), value);
-            assert!(context.is_none());
-        }
-
-        // Older envelopes have no provider and must remain readable.
-        let artifact = serde_json::json!({
-            "messages": value,
-            "request_context": {
-                "model": "old-model", "system": null, "tools": [],
-                "extra": null, "temperature": null, "max_tokens": null
-            }
-        });
-        let (restored, context) = conversation_from_json(&artifact.to_string()).unwrap();
-        assert_eq!(serde_json::to_value(restored).unwrap(), value);
-        let context = context.unwrap();
-        assert!(context.provider.is_empty());
-        assert!(context.system.is_none());
-        assert_eq!(context.model, "old-model");
-    }
-
-    #[test]
-    fn conversation_decoder_rejects_invalid_artifacts() {
-        for artifact in ["not json", "{}", "{\"messages\": false}", "null"] {
-            assert!(conversation_from_json(artifact).is_err());
-        }
-    }
-
     #[tokio::test]
     async fn chat_request_context_tracks_committed_history() {
         let stage = AgentBuilder::new("chat-0001")
@@ -1077,10 +872,16 @@ mod tests {
             max_tokens: Some(4096),
         };
         let messages = vec![Message::user("committed"), Message::assistant("answer")];
-        persist_chat_conversation_turn_with_context(&gremlin, 1, &messages, Some(context.clone()))
-            .await
-            .unwrap();
-        let (restored, retained) = read_chat_conversation_with_context(&gremlin, None).await;
+        persist_chat_conversation_turn_with_context(
+            gremlin.state.store_ref(),
+            1,
+            &messages,
+            Some(context.clone()),
+        )
+        .await
+        .unwrap();
+        let (restored, retained) =
+            read_chat_conversation_with_context(gremlin.state.store_ref(), None).await;
         assert_eq!(
             serde_json::to_value(restored).unwrap(),
             serde_json::to_value(&messages).unwrap()
@@ -1091,37 +892,51 @@ mod tests {
         );
 
         // Cleared artifacts must not discard the replacement prefix's context.
-        persist_chat_conversation_turn(&gremlin, 2, &[])
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 2, &[])
             .await
             .unwrap();
-        assert!(read_chat_conversation_with_context(&gremlin, None)
-            .await
-            .1
-            .is_some());
+        assert!(
+            read_chat_conversation_with_context(gremlin.state.store_ref(), None)
+                .await
+                .1
+                .is_some()
+        );
         // A newer context-free turn cannot reuse the older turn's request.
-        persist_chat_conversation_turn(&gremlin, 2, &[Message::user("legacy")])
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 2, &[Message::user("legacy")])
             .await
             .unwrap();
-        assert!(read_chat_conversation_with_context(&gremlin, None)
-            .await
-            .1
-            .is_none());
-        persist_compacted_conversation_with_context(&gremlin, &messages, Some(context.clone()))
-            .await
-            .unwrap();
+        assert!(
+            read_chat_conversation_with_context(gremlin.state.store_ref(), None)
+                .await
+                .1
+                .is_none()
+        );
+        persist_compacted_conversation_with_context(
+            gremlin.state.store_ref(),
+            &messages,
+            Some(context.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            serde_json::to_value(read_chat_conversation_with_context(&gremlin, None).await.1)
-                .unwrap(),
+            serde_json::to_value(
+                read_chat_conversation_with_context(gremlin.state.store_ref(), None)
+                    .await
+                    .1
+            )
+            .unwrap(),
             serde_json::to_value(context).unwrap()
         );
         // Replacing a context-bearing artifact without context removes it atomically.
-        persist_chat_conversation_turn(&gremlin, 1, &messages)
+        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &messages)
             .await
             .unwrap();
-        assert!(read_chat_conversation_with_context(&gremlin, None)
-            .await
-            .1
-            .is_none());
+        assert!(
+            read_chat_conversation_with_context(gremlin.state.store_ref(), None)
+                .await
+                .1
+                .is_none()
+        );
     }
 
     const CAPTURED: &str = "deliberate run_agent dispatch capture";
@@ -1436,7 +1251,8 @@ mod tests {
                     .is_none(),
                 "completed invocation A must not accept corrections on turn B"
             );
-            let (history, _) = read_chat_conversation_with_context(&gremlin, None).await;
+            let (history, _) =
+                read_chat_conversation_with_context(gremlin.state.store_ref(), None).await;
             assert_eq!(
                 serde_json::to_string(&history)
                     .unwrap()
@@ -1908,9 +1724,13 @@ mod tests {
                 .await
                 .unwrap();
             if turn == 2 {
-                persist_chat_conversation_turn(gremlin, turn, &[Message::user(CHAT_A)])
-                    .await
-                    .unwrap();
+                persist_chat_conversation_turn(
+                    gremlin.state.store_ref(),
+                    turn,
+                    &[Message::user(CHAT_A)],
+                )
+                .await
+                .unwrap();
             }
         }
         assert_eq!(*backend.baselines.lock().unwrap(), baselines);

@@ -125,18 +125,14 @@ async fn assert_runtime_default_replaced(stage: Option<&str>) {
     let pinned = worker.definition.next_stage().await.unwrap();
     assert_eq!(pinned.model().unwrap().to_string(), CONFIGURED);
     assert_eq!(
-        crate::executor::run::resolve_client(&pinned, &worker, None)
-            .unwrap()
-            .to_string(),
+        worker.resolve_client(&pinned, None).unwrap().to_string(),
         REPLACEMENT
     );
     let unpinned = worker.definition.next_stage().await.unwrap();
     assert_eq!(unpinned.name(), "run");
     assert!(unpinned.model().is_none());
     assert_eq!(
-        crate::executor::run::resolve_client(&unpinned, &worker, None)
-            .unwrap()
-            .to_string(),
+        worker.resolve_client(&unpinned, None).unwrap().to_string(),
         REPLACEMENT
     );
 

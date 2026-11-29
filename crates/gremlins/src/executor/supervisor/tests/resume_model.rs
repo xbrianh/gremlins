@@ -147,9 +147,7 @@ async fn assert_selection_resolves(worker: &mut Gremlin, concrete: &str) {
     let pinned = worker.definition.next_stage().await.unwrap();
     assert_eq!(pinned.model().unwrap().to_string(), "cmd/true");
     assert_eq!(
-        crate::executor::run::resolve_client(&pinned, worker, None)
-            .unwrap()
-            .to_string(),
+        worker.resolve_client(&pinned, None).unwrap().to_string(),
         crate::model_uri::ModelURI::parse(
             worker
                 .runtime_config
@@ -165,9 +163,7 @@ async fn assert_selection_resolves(worker: &mut Gremlin, concrete: &str) {
     assert_eq!(stage.name(), "run");
     assert!(stage.model().is_none());
     assert_eq!(
-        crate::executor::run::resolve_client(&stage, worker, None)
-            .unwrap()
-            .to_string(),
+        worker.resolve_client(&stage, None).unwrap().to_string(),
         crate::model_uri::ModelURI::parse(concrete)
             .unwrap()
             .to_string()
@@ -454,9 +450,7 @@ model-profiles:
     let pinned = worker.definition.next_stage().await.unwrap();
     assert_eq!(pinned.model().unwrap().to_string(), "cmd/true");
     assert_eq!(
-        crate::executor::run::resolve_client(&pinned, &worker, None)
-            .unwrap()
-            .to_string(),
+        worker.resolve_client(&pinned, None).unwrap().to_string(),
         crate::model_uri::ModelURI::parse("openai/replacement-stage")
             .unwrap()
             .to_string()
@@ -480,9 +474,7 @@ model-profiles:
     let unpinned = worker.definition.next_stage().await.unwrap();
     assert!(unpinned.model().is_none());
     assert_eq!(
-        crate::executor::run::resolve_client(&unpinned, &worker, None)
-            .unwrap()
-            .to_string(),
+        worker.resolve_client(&unpinned, None).unwrap().to_string(),
         crate::model_uri::ModelURI::parse(concrete)
             .unwrap()
             .to_string()

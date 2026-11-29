@@ -8,9 +8,9 @@ use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
 use crate::definition::{ExecutorStage, GremlinDefinition};
+use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::run::run_chat_stage;
-use crate::executor::run_agent;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
 use gremlins_magic_bus::connection::BusSubGuard;
@@ -112,7 +112,7 @@ impl TurnRunner {
         // Subscribe before spawning so neither skills nor Done can be lost.
         let (sub, mut rx) = subscribe_run(&self.id);
         let guard = BusSubGuard::new(sub);
-        let turn_num = run_agent::chat_turn_from_stage_name(stage.name());
+        let turn_num = chat_conversation::chat_turn_from_stage_name(stage.name());
         // Retain these outside the stage task: panic/abort drops its Gremlin.
         let accounting = Arc::clone(&gremlin.accounting);
         let store = gremlin.state.store_handle();
@@ -181,7 +181,11 @@ impl TurnRunner {
         if let Some(gremlin) = gremlin {
             if discard {
                 if let Some(turn_num) = turn_num {
-                    run_agent::clear_chat_turn_artifact(&gremlin, turn_num).await;
+                    chat_conversation::clear_chat_turn_artifact(
+                        gremlin.state.store_ref(),
+                        turn_num,
+                    )
+                    .await;
                 }
             }
             self.reinsert(gremlin).await;

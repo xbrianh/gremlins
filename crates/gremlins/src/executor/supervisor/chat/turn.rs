@@ -37,8 +37,8 @@ use super::super::rpc::ReplyWriter as SharedWriter;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
 use crate::definition::ChatDefinition;
+use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::run_agent;
 use crate::executor::stage_boundary::StageInvocation;
 use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
 
@@ -354,8 +354,8 @@ async fn run_turn(
 
     // Invalidate the per-turn artifact so a stale `conversation/NNNN.json`
     // from an abandoned branch is not loaded by `run_agent`.
-    if let Some(turn_num) = run_agent::chat_turn_from_stage_name(stage.name()) {
-        run_agent::clear_chat_turn_artifact(&gremlin, turn_num).await;
+    if let Some(turn_num) = chat_conversation::chat_turn_from_stage_name(stage.name()) {
+        chat_conversation::clear_chat_turn_artifact(gremlin.state.store_ref(), turn_num).await;
     }
 
     // Surface unresolved skill names as a non-fatal warning.

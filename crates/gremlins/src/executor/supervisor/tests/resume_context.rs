@@ -163,9 +163,9 @@ async fn child_context(explicit: bool) {
     worker.init_runtime(None).await.unwrap();
     let branch = worker.definition.next_stage().await.unwrap();
     assert_eq!(branch.name(), "branch");
-    let selected =
-        crate::executor::run::resolve_client(&branch, &worker, worker.enclosing_model.as_ref())
-            .unwrap();
+    let selected = worker
+        .resolve_client(&branch, worker.enclosing_model.as_ref())
+        .unwrap();
     assert_eq!(selected.to_string(), "cmd/echo replacement");
     assert!(matches!(
         worker.definition.next_stage().await.unwrap(),
@@ -251,9 +251,7 @@ model-profiles:
     ] {
         let stage = flagged.definition.next_stage().await.unwrap();
         assert_eq!(
-            crate::executor::run::resolve_client(&stage, &flagged, None)
-                .unwrap()
-                .to_string(),
+            flagged.resolve_client(&stage, None).unwrap().to_string(),
             expected
         );
     }
@@ -275,9 +273,7 @@ model-profiles:
     ] {
         let stage = worker.definition.next_stage().await.unwrap();
         assert_eq!(
-            crate::executor::run::resolve_client(&stage, &worker, None)
-                .unwrap()
-                .to_string(),
+            worker.resolve_client(&stage, None).unwrap().to_string(),
             expected
         );
     }

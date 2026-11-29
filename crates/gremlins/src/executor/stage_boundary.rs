@@ -2,6 +2,15 @@
 
 use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
 
+/// Stage identity: `{scope}/{name}` or just `name` at top level.
+pub(crate) fn stage_key(scope: &str, name: &str) -> String {
+    if scope.is_empty() {
+        name.to_string()
+    } else {
+        format!("{scope}/{name}")
+    }
+}
+
 /// Captured before dispatch; dropping the guard also closes aborted futures.
 ///
 /// The process-global bus must outlive every invocation (it is never shut down).

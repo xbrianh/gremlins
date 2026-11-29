@@ -23,7 +23,9 @@ semantics. Keep those seams intact.
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `RunState` channels, applies `ErrorPolicy`, merges artifacts, and cleans up children. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
-| `run_agent.rs` | Agent stage runner: `resolve_task_models`, `run_agent`, chat conversation persistence (`messages_from_conversation`, `persist_chat_conversation_turn`, `read_chat_conversation`, `append_chat_conversation_turn`, `persist_compacted_conversation`), and tool-call accounting. |
+| `run_agent.rs` | Agent stage runner: `resolve_task_models`, `run_agent`, and tool-call accounting. |
+| `chat_conversation.rs` | Chat turn serialization, persistence, history reads, and compaction storage through `StateStore`. |
+| `model_resolution.rs` | Stage model precedence and client resolution, using runtime configuration and state inputs. |
 | `run_exec.rs` | Exec stage runner: thin wrapper around `prepare_exec` + `run_shell` + `commit_exec` from `exec_runner`. |
 | `blob_io.rs` | Bounded raw blob tail reads; `read_exec_tail` ignores legacy `.events` sidecars and asserts no sequence coverage. |
 | `stage_boundary.rs` | `StageInvocation` guard: assigns exact invocation identity, emits a starting `StageBoundary` before content, and closes it on drop (including cancellation). `stage_type` is descriptive, not input authority. |
@@ -57,11 +59,18 @@ metadata or `clean` never pays for the runtime.
 `run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) and
 `skip_if_exists` guards are sequence-level concerns, not leaf concerns.
 
-Client resolution order lives in `run.rs::resolve_model_spec`:
-1. stage's own `model:`; 2. enclosing composite's explicit model;
-3. selected default profile's `model-by-stage` (exact → longest prefix);
-4. `default-model-by-stage` runtime config (exact → longest prefix);
-5. definition `default_model`.
+Client resolution lives in the narrow `model_resolution.rs::resolve_client_with_context`
+helper (using `resolve_model_spec`); `Gremlin::resolve_client` in `gremlin.rs`
+adapts the live executor to those inputs. A resolved model selection is the fast
+path, even for a pinned stage: it uses `model_stage_path` from state, falling
+back to the stage name when that path is empty. Without a resolved selection,
+the fallback order is:
+
+1. Stage's own `model:`.
+2. Enclosing composite's explicit model.
+3. Selected default profile's `model-by-stage` (exact → longest prefix).
+4. `default-model-by-stage` runtime config (exact → longest prefix).
+5. Definition `default_model`.
 
 ### State and artifacts
 
@@ -147,7 +156,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 | You want to … | Look at |
 |---|---|
 | Change the run loop / stage sequencing | `run.rs::Gremlin::run`, `run_stage_scoped`, `run_sequence` |
-| Change model selection | `run.rs::resolve_model_spec` |
+| Change model selection | `model_resolution.rs::resolve_model_spec` |
 | Add or change storage/registry behavior | `state.rs::StateStore` trait + `FileSystemStateStore` |
 | Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |

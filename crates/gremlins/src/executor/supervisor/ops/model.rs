@@ -101,7 +101,11 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
 
     let client = gremlin.client.clone();
     let (verbatim_history, request_context) =
-        crate::executor::run_agent::read_chat_conversation_with_context(&gremlin, None).await;
+        crate::executor::chat_conversation::read_chat_conversation_with_context(
+            gremlin.state.store_ref(),
+            None,
+        )
+        .await;
 
     let backend = match client.get_or_build_backend() {
         Ok(b) => b,
@@ -119,8 +123,8 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
             // Convert the error to a `String` inside the match arm so no
             // non-`Send` `Box<dyn Error>` is held across the reinsert await.
             let persist_err: Option<String> =
-                match crate::executor::run_agent::persist_compacted_conversation_with_context(
-                    &gremlin,
+                match crate::executor::chat_conversation::persist_compacted_conversation_with_context(
+                    gremlin.state.store_ref(),
                     &messages,
                     conv.request_context(),
                 )

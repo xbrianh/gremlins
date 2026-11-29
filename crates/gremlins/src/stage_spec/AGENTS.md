@@ -54,7 +54,7 @@ bare `parallel:` sugar.
   `model` key and store it as `Option<ModelURI>` on their
   `BuilderStage` variant. At runtime, an explicit leaf model takes
   precedence over an enclosing composite's model (see
-  `executor/run.rs::resolve_model_spec`).
+  `executor/model_resolution.rs::resolve_model_spec`).
 - **`skip_if_exists` is composite-only.** Set on `Sequence` and `Parallel`
   via the builder; leaf `BuilderStage` accessors return `""`.
 - **Composite bodies are fully parsed.** Children are `Vec<BuilderStage>`,

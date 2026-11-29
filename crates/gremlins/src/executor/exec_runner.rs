@@ -9,6 +9,7 @@ use crate::definition::Exec;
 use crate::executor::state::{self, StateStore};
 use crate::executor::state::{BlobMode, StateData};
 use crate::executor::vars;
+use crate::executor::RunError;
 use gremlins_magic_bus::{emit_corr_event, emit_event, CorrId};
 use tokio::sync::mpsc;
 
@@ -32,6 +33,27 @@ pub enum ExecError {
         uri: String,
     },
     Proc(ProcError),
+}
+
+pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
+    match error {
+        ExecError::Resolve {
+            source: ResolveError::MissingArtifact(key),
+            ..
+        } => RunError::Bail {
+            reason: format!("artifact not bound: {key:?}"),
+        },
+        other => RunError::stage_failed(name, other),
+    }
+}
+
+pub(crate) fn exec_commit_err(error: ExecError, name: &str) -> RunError {
+    match error {
+        ExecError::MissingArtifact { .. } => RunError::Bail {
+            reason: error.to_string(),
+        },
+        other => RunError::stage_failed(name, other),
+    }
 }
 
 impl From<ResolveError> for ExecError {

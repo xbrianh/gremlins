@@ -73,13 +73,48 @@ pub enum RunError {
     State(#[from] StateError),
 }
 
+impl RunError {
+    pub(crate) fn artifact_resolution(
+        error: crate::artifacts::resolve::ResolveError,
+        stage: &str,
+    ) -> Self {
+        match error {
+            crate::artifacts::resolve::ResolveError::MissingArtifact(key) => Self::Bail {
+                reason: format!("artifact not bound: {key:?}"),
+            },
+            other => Self::stage_failed(stage, other),
+        }
+    }
+
+    pub(crate) fn client_run(error: ClientError, stage: &str) -> Self {
+        match error {
+            ClientError::Bail { reason } => Self::Bail { reason },
+            ClientError::Cancelled => Self::Cancelled,
+            other => Self::stage_failed(stage, other),
+        }
+    }
+
+    pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> Self {
+        Self::StageFailed {
+            stage: stage.to_string(),
+            message: error.to_string(),
+        }
+    }
+}
+
+pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
+    RunError::stage_failed(stage, error)
+}
+
 pub mod accounting;
 pub mod agent_runner;
 pub mod blob_io;
 pub mod bootstrap;
+pub(crate) mod chat_conversation;
 pub(crate) mod dsl_done;
 pub mod exec_runner;
 pub mod gremlin;
+pub(crate) mod model_resolution;
 pub mod parallel;
 pub mod run;
 pub mod run_agent;
