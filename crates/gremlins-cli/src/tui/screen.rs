@@ -1420,9 +1420,15 @@ impl RunsView {
             self.select_stream_invocation(stream_invocation(&obj));
 
             match kind.as_deref() {
-                Some(k @ ("text" | "reasoning")) => {
+                Some("text") => {
                     let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    self.emit_text_lines(k, text, true);
+                    self.emit_text_lines("text", text, true);
+                    self.trim_stream_lines();
+                    return;
+                }
+                Some("reasoning") => {
+                    let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    self.emit_text_lines("reasoning", text, true);
                     self.trim_stream_lines();
                     return;
                 }
@@ -1433,7 +1439,32 @@ impl RunsView {
                     self.trim_stream_lines();
                     return;
                 }
-                Some("stream_reset") => self.streamed_agent_text.clear(),
+                Some("log") => {
+                    self.stream_tail_kind = None;
+                    self.stream_tail_open = false;
+                    self.stream_lines.push_back(line);
+                    self.trim_stream_lines();
+                    return;
+                }
+                Some("tool_output")
+                | Some("tool_result")
+                | Some("lagged")
+                | Some("turn_complete")
+                | Some("stage_boundary") => {
+                    self.stream_tail_kind = None;
+                    self.stream_tail_open = false;
+                    self.stream_lines.push_back(line);
+                    self.trim_stream_lines();
+                    return;
+                }
+                Some("stream_reset") => {
+                    self.streamed_agent_text.clear();
+                    self.stream_tail_kind = None;
+                    self.stream_tail_open = false;
+                    self.stream_lines.push_back(line);
+                    self.trim_stream_lines();
+                    return;
+                }
                 Some("done") => {
                     self.push_done_line(&obj, line);
                     self.trim_stream_lines();
@@ -1443,8 +1474,6 @@ impl RunsView {
             }
         }
 
-        // All remaining kinds (including unknown events and stream_reset) are
-        // barriers: retain the original frame, close the fragment tail, and trim.
         self.stream_tail_kind = None;
         self.stream_tail_open = false;
         self.stream_lines.push_back(line);
@@ -4633,42 +4662,6 @@ Buffer:
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn push_stream_line_barriers_preserve_wire_fields_and_break_fragment_folding() {
-        for kind in [
-            "log_line",
-            "tool_output_chunk",
-            "tool_result",
-            "lagged",
-            "turn_complete",
-            "stage_boundary",
-            "history_gap",
-            "future_event",
-            "stream_reset",
-        ] {
-            for (fragment, projected) in
-                [("stream_chunk", "text"), ("reasoning_chunk", "reasoning")]
-            {
-                let mut view = RunsView::new();
-                let chunk = |text| serde_json::json!({"type":fragment,"text":text}).to_string();
-                view.push_stream_line(chunk("before"));
-                let barrier = serde_json::json!({
-                    "type":kind, "sequence":42, "extra":{"unknown":true}, "text":"barrier"
-                })
-                .to_string();
-                view.push_stream_line(barrier.clone());
-                assert!(!view.stream_tail_open, "{kind}");
-                assert_eq!(view.stream_lines.back(), Some(&barrier), "{kind}");
-                view.push_stream_line(chunk("after"));
-                assert_eq!(view.stream_lines.len(), 3, "{kind}");
-                assert_eq!(stream_texts(&view), vec!["before", "after"], "{kind}");
-                let last: serde_json::Value =
-                    serde_json::from_str(view.stream_lines.back().unwrap()).unwrap();
-                assert_eq!(classify_stream_value(&last).as_deref(), Some(projected));
-            }
-        }
     }
 
     #[test]

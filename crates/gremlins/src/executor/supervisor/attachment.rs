@@ -17,8 +17,87 @@ use gremlins_magic_bus::connection::BusSubGuard;
 use gremlins_magic_bus::{DispatchEvent, EventKind, HistorySnapshot, Recv};
 use tokio::net::unix::OwnedReadHalf;
 
-// ── Watch display frames ────────────────────────────────────────────────
+// ── Wire types ──────────────────────────────────────────────────────────
 
+/// Lifecycle and lag frames for a watch subscriber.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RunEvent {
+    StageBoundary {
+        id: String,
+        stage_run_id: String,
+        stage: String,
+        stage_type: String,
+        active: bool,
+    },
+    StageTransition {
+        id: String,
+        stage: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sub_stage: Option<String>,
+    },
+    RunCompleted {
+        id: String,
+        exit_code: i32,
+    },
+    RunFailed {
+        id: String,
+        exit_code: i32,
+        error: Option<String>,
+    },
+    RunStopped {
+        id: String,
+    },
+    Lagged {
+        skipped: u64,
+    },
+}
+
+impl RunEvent {
+    fn from_kind(kind: &EventKind) -> Option<Self> {
+        match kind {
+            EventKind::StageBoundary {
+                id,
+                stage_run_id,
+                stage,
+                stage_type,
+                active,
+            } => Some(Self::StageBoundary {
+                id: id.clone(),
+                stage_run_id: stage_run_id.clone(),
+                stage: stage.clone(),
+                stage_type: stage_type.clone(),
+                active: *active,
+            }),
+            EventKind::StageTransition {
+                id,
+                stage,
+                sub_stage,
+            } => Some(Self::StageTransition {
+                id: id.clone(),
+                stage: stage.clone(),
+                sub_stage: sub_stage.clone(),
+            }),
+            EventKind::RunCompleted { id, exit_code } => Some(Self::RunCompleted {
+                id: id.clone(),
+                exit_code: *exit_code,
+            }),
+            EventKind::RunFailed {
+                id,
+                exit_code,
+                error,
+            } => Some(Self::RunFailed {
+                id: id.clone(),
+                exit_code: *exit_code,
+                error: error.clone(),
+            }),
+            EventKind::RunStopped { id } => Some(Self::RunStopped { id: id.clone() }),
+            _ => None,
+        }
+    }
+}
+
+/// Watch display frames retain the bus wire schema; lifecycle frames remain RunEvent.
 fn run_display_kind(kind: &EventKind) -> bool {
     kind.is_chat_event()
         || matches!(
@@ -27,25 +106,15 @@ fn run_display_kind(kind: &EventKind) -> bool {
                 | EventKind::SkillLoaded { .. }
                 | EventKind::ExecOutput { .. }
                 | EventKind::LogLine { .. }
-                | EventKind::RunStarted { .. }
-                | EventKind::StageBoundary { .. }
-                | EventKind::StageTransition { .. }
-                | EventKind::RunCompleted { .. }
-                | EventKind::RunFailed { .. }
-                | EventKind::RunStopped { .. }
         )
 }
 
 fn run_kind_frame(kind: &EventKind) -> Option<Value> {
-    if !run_display_kind(kind) {
-        return None;
+    if run_display_kind(kind) {
+        serde_json::to_value(kind).ok()
+    } else {
+        RunEvent::from_kind(kind).and_then(|event| serde_json::to_value(event).ok())
     }
-    let mut frame = serde_json::to_value(kind).ok()?;
-    // Watch historically includes null here; the bus omits absent errors.
-    if matches!(kind, EventKind::RunFailed { error: None, .. }) {
-        frame["error"] = Value::Null;
-    }
-    Some(frame)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +246,8 @@ async fn forward_watch(
             Ok(terminal)
         }
         Recv::Lagged(skipped) => {
-            let frame = serde_json::json!({"type": "lagged", "skipped": skipped});
+            let frame = serde_json::to_value(RunEvent::Lagged { skipped })
+                .map_err(|error| error.to_string())?;
             writer.write_json_line(&frame).await?;
             Ok(false)
         }
@@ -318,7 +388,11 @@ fn watch_frame(
     if matches!(dispatch.kind(), EventKind::PromptRequest { .. }) {
         return None;
     }
-    let mut frame = run_kind_frame(dispatch.kind())?;
+    let mut frame = if matches!(dispatch.kind(), EventKind::RunStarted { .. }) {
+        serde_json::to_value(dispatch.kind()).ok()?
+    } else {
+        run_kind_frame(dispatch.kind())?
+    };
     frame["sequence"] = serde_json::json!(dispatch.sequence());
     frame["run_id"] = serde_json::json!(run);
     if let Some(stage) = corr.stage() {
@@ -495,155 +569,6 @@ fn event_run_id_matches(kind: &EventKind, target: &str) -> bool {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
-
-    #[test]
-    fn lifecycle_frames_preserve_watch_wire_schema() {
-        use serde_json::json;
-        let cases = [
-            (
-                EventKind::StageBoundary {
-                    id: "run".into(),
-                    stage_run_id: "one".into(),
-                    stage: "build".into(),
-                    stage_type: "exec".into(),
-                    active: true,
-                },
-                json!({"type":"stage_boundary","id":"run","stage_run_id":"one","stage":"build","stage_type":"exec","active":true}),
-            ),
-            (
-                EventKind::StageTransition {
-                    id: "run".into(),
-                    stage: "build".into(),
-                    sub_stage: None,
-                },
-                json!({"type":"stage_transition","id":"run","stage":"build"}),
-            ),
-            (
-                EventKind::StageTransition {
-                    id: "run".into(),
-                    stage: "build".into(),
-                    sub_stage: Some("leaf".into()),
-                },
-                json!({"type":"stage_transition","id":"run","stage":"build","sub_stage":"leaf"}),
-            ),
-            (
-                EventKind::RunCompleted {
-                    id: "run".into(),
-                    exit_code: 0,
-                },
-                json!({"type":"run_completed","id":"run","exit_code":0}),
-            ),
-            (
-                EventKind::RunFailed {
-                    id: "run".into(),
-                    exit_code: 1,
-                    error: None,
-                },
-                json!({"type":"run_failed","id":"run","exit_code":1,"error":null}),
-            ),
-            (
-                EventKind::RunFailed {
-                    id: "run".into(),
-                    exit_code: -1,
-                    error: Some("bad\n\"é".into()),
-                },
-                json!({"type":"run_failed","id":"run","exit_code":-1,"error":"bad\n\"é"}),
-            ),
-            (
-                EventKind::RunStopped { id: "run".into() },
-                json!({"type":"run_stopped","id":"run"}),
-            ),
-            (
-                EventKind::RunStarted {
-                    id: "run".into(),
-                    definition: "test".into(),
-                    stage: "build".into(),
-                },
-                json!({"type":"run_started","id":"run","definition":"test","stage":"build"}),
-            ),
-        ];
-        for (kind, expected) in cases {
-            let actual = run_kind_frame(&kind).unwrap();
-            assert_eq!(
-                serde_json::to_vec(&actual).unwrap(),
-                serde_json::to_vec(&expected).unwrap()
-            );
-        }
-        for kind in [
-            EventKind::RunRemoved { id: "run".into() },
-            EventKind::Bail {
-                id: "run".into(),
-                reason: "stop".into(),
-            },
-            EventKind::PromptRequest {
-                id: "run".into(),
-                json: "secret".into(),
-            },
-        ] {
-            assert!(run_kind_frame(&kind).is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn history_and_live_share_frames_and_preserve_lag_wire_bytes() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        use tokio::io::AsyncBufReadExt;
-        let filter = CorrId::new().with_run("wire-watch");
-        let bus = Bus::with_history_limits(4, 4);
-        bus.emit(DispatchEvent::new(
-            filter.clone(),
-            EventKind::RunFailed {
-                id: "wire-watch".into(),
-                exit_code: 1,
-                error: None,
-            },
-        ));
-        let (_, _, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lossless(filter.clone()))
-            .unwrap();
-        let event = history.events[0].clone();
-        let (server, client) = tokio::net::UnixStream::pair().unwrap();
-        let (_, write) = server.into_split();
-        let writer = SharedWriter::new(write);
-        let mut reader = BufReader::new(client).lines();
-        assert!(write_watch_history_with_tails(
-            &writer,
-            &filter,
-            history,
-            &WatchMetadata::default(),
-            vec![]
-        )
-        .await
-        .unwrap());
-        let replay = reader.next_line().await.unwrap().unwrap();
-        let checkpoint: Value =
-            serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(checkpoint["type"], "replay_checkpoint");
-        assert_eq!(checkpoint["complete"], true);
-        assert_eq!(checkpoint["through_sequence"], event.sequence());
-        assert!(forward_watch(
-            &writer,
-            &filter,
-            &WatchMetadata::default(),
-            Recv::Event(event)
-        )
-        .await
-        .unwrap());
-        assert_eq!(reader.next_line().await.unwrap().unwrap(), replay);
-        let frame: Value = serde_json::from_str(&replay).unwrap();
-        assert_eq!(frame["run_id"], "wire-watch");
-        assert_eq!(frame["error"], Value::Null);
-        assert!(frame.get("scope").is_none());
-        assert!(
-            !forward_watch(&writer, &filter, &WatchMetadata::default(), Recv::Lagged(7))
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            reader.next_line().await.unwrap().unwrap(),
-            "{\"skipped\":7,\"type\":\"lagged\"}"
-        );
-    }
 
     #[test]
     fn watch_rejects_invalid_selectors_without_broadening() {

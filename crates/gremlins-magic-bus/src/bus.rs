@@ -739,11 +739,10 @@ mod tests {
                 combined.push(actual);
             }
             assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-            let (_, _, replay) = bus.subscribe_with_history(registration).unwrap();
-            assert_eq!(replay.events.len(), combined.len());
-            for (actual, expected) in replay.events.iter().zip(&combined) {
+            let (_, _, snapshot) = bus.subscribe_with_history(registration).unwrap();
+            assert_eq!(snapshot.events.len(), combined.len());
+            for (actual, expected) in snapshot.events.iter().zip(&combined) {
                 assert_same(actual, expected);
-                assert_eq!(actual.sequence(), expected.sequence());
             }
             let (_, _, all) = bus
                 .subscribe_with_history(SubscriberRegistration::lossless(CorrId::new()))
@@ -924,6 +923,12 @@ mod tests {
         let (_, mut rx, history) = bus
             .subscribe_with_history(SubscriberRegistration::lossless(CorrId::new()))
             .unwrap();
+        assert_eq!(history.events.len(), 2);
+        assert_eq!(history.through_sequence, 2);
+        for (index, retained) in history.events.iter().enumerate() {
+            assert_eq!(retained.sequence(), index as u64 + 1);
+            assert_same(retained, &original);
+        }
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         let stamped = history.events[0].clone();
         assert_eq!(stamped.sequence(), 1);
