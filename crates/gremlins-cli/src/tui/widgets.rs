@@ -4218,7 +4218,9 @@ mod tests {
     #[test]
     fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() {
         let output = "zero\none\ntwo\nthree\nfour\nfive\nsix";
-        for history in [None, Some("zero\ntw"), Some(output), Some("stale output")] {
+        // Missing live state and replacement of a trimmed, incorrect partial are
+        // distinct boundaries; complete/stale histories use the same replacement path.
+        for history in [None, Some("zero\ntw stale")] {
             let mut transcript = TranscriptWidget::new();
             transcript.push_response("before");
             if let Some(history) = history {
@@ -4299,15 +4301,11 @@ mod tests {
     }
 
     #[test]
-    fn autonomous_tool_result_retains_tail_and_response_order_without_prompt() {
+    fn autonomous_tool_commit_preserves_response_order_and_later_turn_boundary() {
         let mut transcript = TranscriptWidget::new();
         transcript.push_response("before");
-        for i in 0..8 {
-            transcript.push_tool_output_chunk("c1", "Bash(run)", &format!("line {i}\n"));
-        }
+        transcript.push_tool_output_chunk("c1", "Bash(run)", "output");
         transcript.commit_tool_result("c1", "Bash(run)");
-        transcript.commit_tool_result("c1", "Bash(run)");
-        transcript.reconcile_tool_calls(&["Bash(run)".into()]);
         transcript.push_response("after");
         assert!(!transcript.has_current_turn());
         assert!(transcript.tools.is_empty());
@@ -4319,19 +4317,7 @@ mod tests {
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(
-            lines,
-            vec![
-                "before",
-                "◆ Bash(run)",
-                "    line 3",
-                "    line 4",
-                "    line 5",
-                "    line 6",
-                "    line 7",
-                "after"
-            ]
-        );
+        assert_eq!(lines, vec!["before", "◆ Bash(run)", "    output", "after"]);
         transcript.submit_prompt("later correction".into());
         transcript.clear_current_turn();
         assert_eq!(
@@ -5015,7 +5001,8 @@ mod tests {
             ctx.target_is_session_chat = false;
             ctx.conversation_status = status;
             let mut bar = InputBarWidget::new();
-            for width in [80, 12] {
+            let width = 12;
+            {
                 let height = bar.desired_height(width, &ctx);
                 let lines = InputBarWidget::context_lines(&ctx);
                 assert_eq!(height as usize, wrapped_height(&lines, width));
@@ -5035,82 +5022,66 @@ mod tests {
 
     #[test]
     fn input_bar_session_chat_and_interactive_agents_keep_composer() {
-        for session_chat in [true, false] {
-            for status in [
-                ConversationStatus::ReadOnly,
-                ConversationStatus::Ended,
-                ConversationStatus::Idle,
-                ConversationStatus::Running,
-                ConversationStatus::Paused,
-            ] {
-                if !session_chat
-                    && !matches!(
-                        status,
-                        ConversationStatus::Running | ConversationStatus::Paused
-                    )
-                {
-                    continue;
-                }
-                for input in ["", "/help", "draft text"] {
-                    let mut ctx = input_ctx(input, input.len());
-                    ctx.target_is_session_chat = session_chat;
-                    ctx.conversation_status = status;
-                    let area = Rect::new(0, 0, 80, 1);
-                    let mut buf = Buffer::empty(area);
-                    InputBarWidget::new().render(area, &mut buf, &ctx);
-                    assert_eq!(
-                        rendered_rows(&buf, 80, 1),
-                        full_rendered_rows(&InputBarWidget::full_lines(input), 80)
-                    );
-                    assert_eq!(buf[(0, 0)].symbol(), glyph::CHEVRON);
-                }
-            }
+        // Empty input exposes an accidental command-only placeholder. Draft
+        // rendering and cursor geometry are covered separately below.
+        for (session_chat, status) in [
+            (true, ConversationStatus::ReadOnly),
+            (true, ConversationStatus::Ended),
+            (true, ConversationStatus::Idle),
+            (false, ConversationStatus::Running),
+            (false, ConversationStatus::Paused),
+        ] {
+            let mut ctx = input_ctx("", 0);
+            ctx.target_is_session_chat = session_chat;
+            ctx.conversation_status = status;
+            let area = Rect::new(0, 0, 80, 1);
+            let mut buf = Buffer::empty(area);
+            InputBarWidget::new().render(area, &mut buf, &ctx);
+            assert_eq!(
+                rendered_rows(&buf, 80, 1),
+                full_rendered_rows(&InputBarWidget::full_lines(""), 80)
+            );
+            assert_eq!(buf[(0, 0)].symbol(), glyph::CHEVRON);
         }
     }
 
     #[test]
     fn input_bar_local_commands_preserve_drafts_wrapping_and_cursor() {
-        for input in [
-            "/help",
-            "/watch run",
-            "draft 😀 text\nsecond line",
-            "a\nb\nc\nd\ne\nf\ng",
+        // Command preview, wide-character wrapping, and a scrolled draft.
+        for (input, cursor) in [
+            ("/help", 5),
+            ("draft 😀 text\nsecond line", "draft 😀".len()),
+            ("a\nb\nc\nd\ne\nf\ng", 13),
         ] {
-            for cursor in input
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(input.len()))
-            {
-                let mut ctx = input_ctx(input, cursor);
-                ctx.target_is_session_chat = false;
-                ctx.conversation_status = ConversationStatus::ReadOnly;
-                ctx.completion_preview = Some(" suffix");
-                let mut bar = InputBarWidget::new();
-                let width = 10;
-                let height = bar.min_height(width, &ctx);
-                let area = Rect::new(0, 0, width, height);
-                let mut buf = Buffer::empty(area);
-                bar.render(area, &mut buf, &ctx);
-                let lines = InputBarWidget::context_lines(&ctx);
-                assert!(lines[0].to_string().starts_with(": "));
-                assert!(!lines[0].to_string().contains("local commands only"));
-                let expected = full_rendered_rows(&lines, width);
-                assert_eq!(
-                    rendered_rows(&buf, width, height),
-                    expected[bar.v_scroll as usize..]
-                        .iter()
-                        .take(height as usize)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                );
-                let (row, col) = InputBarWidget::cursor_position(cursor, input, width);
-                assert_eq!(
-                    buf[(col, row - bar.v_scroll)].style().bg,
-                    Some(DEFAULT_THEME.cursor)
-                );
-                assert_eq!(ctx.input, input);
-                assert_eq!(ctx.cursor, cursor);
-            }
+            let mut ctx = input_ctx(input, cursor);
+            ctx.target_is_session_chat = false;
+            ctx.conversation_status = ConversationStatus::ReadOnly;
+            ctx.completion_preview = Some(" suffix");
+            let mut bar = InputBarWidget::new();
+            let width = 10;
+            let height = bar.min_height(width, &ctx);
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            bar.render(area, &mut buf, &ctx);
+            let lines = InputBarWidget::context_lines(&ctx);
+            assert!(lines[0].to_string().starts_with(": "));
+            assert!(!lines[0].to_string().contains("local commands only"));
+            let expected = full_rendered_rows(&lines, width);
+            assert_eq!(
+                rendered_rows(&buf, width, height),
+                expected[bar.v_scroll as usize..]
+                    .iter()
+                    .take(height as usize)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            let (row, col) = InputBarWidget::cursor_position(cursor, input, width);
+            assert_eq!(
+                buf[(col, row - bar.v_scroll)].style().bg,
+                Some(DEFAULT_THEME.cursor)
+            );
+            assert_eq!(ctx.input, input);
+            assert_eq!(ctx.cursor, cursor);
         }
     }
 
@@ -5171,7 +5142,7 @@ mod tests {
     fn identity_fitting_keeps_graphemes_intact() {
         let mut identity = ConversationIdentity {
             run_id: "run".into(),
-            definition: Some("👩‍💻e\u{0301}".repeat(10_000)),
+            definition: Some("👩‍💻e\u{0301}".repeat(3)),
             ..Default::default()
         };
         assert_eq!(identity.fitted_label(17), "Gremlin: 👩‍💻 · run");

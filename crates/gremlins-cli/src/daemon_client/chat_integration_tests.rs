@@ -7,7 +7,6 @@ use super::{
 use gremlins_magic_bus::EventKind;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -32,7 +31,6 @@ enum Operation {
     },
 }
 struct FakeTransport {
-    state: Mutex<TransportState>,
     requests: mpsc::UnboundedSender<Request>,
     opens: mpsc::UnboundedSender<Opening>,
     operations: mpsc::UnboundedSender<Operation>,
@@ -42,7 +40,12 @@ struct FakeTransport {
 }
 impl SessionTransport for FakeTransport {
     fn state(&self) -> BoxFuture<'_, TransportState> {
-        Box::pin(async { self.state.lock().unwrap().clone() })
+        Box::pin(async {
+            TransportState {
+                session_id: "owner".into(),
+                retired: false,
+            }
+        })
     }
     fn send(
         &self,
@@ -55,19 +58,12 @@ impl SessionTransport for FakeTransport {
             if let Some(held) = held {
                 let _ = held.await;
             }
-            let rx = {
-                let state = self.state.lock().unwrap();
-                // Epoch retirement belongs to DaemonSession, not this fake.
-                if state.retired || self.closed.load(Ordering::SeqCst) {
-                    return Err("retired session epoch".into());
-                }
-                request["session_id"] = state.session_id.clone().into();
-                let (tx, rx) = oneshot::channel();
-                self.requests
-                    .send((request, tx))
-                    .map_err(|_| "requests closed")?;
-                rx
-            };
+            // Epoch retirement belongs to DaemonSession, not this fake.
+            request["session_id"] = json!("owner");
+            let (tx, rx) = oneshot::channel();
+            self.requests
+                .send((request, tx))
+                .map_err(|_| "requests closed")?;
             rx.await.map_err(|_| "connection lost".to_owned())?
         })
     }
@@ -138,13 +134,24 @@ struct Opening {
     reply: oneshot::Sender<Result<Opened, String>>,
 }
 struct Reader {
-    tx: mpsc::Sender<Value>,
-    alive: Arc<AtomicBool>,
+    sender: mpsc::Sender<Value>,
+    task: tokio::task::AbortHandle,
 }
-struct Alive(Arc<AtomicBool>);
-impl Drop for Alive {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+impl std::ops::Deref for Reader {
+    type Target = mpsc::Sender<Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sender
+    }
+}
+impl Reader {
+    async fn completed(&self) {
+        bounded(async {
+            while !self.task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 }
 impl Opening {
@@ -155,14 +162,13 @@ impl Opening {
             json!({"op":"watch", "scope":"run", "id":run, "replay":replay})
         );
         let (tx, rx) = mpsc::channel(16);
-        let alive = Arc::new(AtomicBool::new(true));
-        let guard = Alive(alive.clone());
-        let task = tokio::spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
+        let task = tokio::spawn(std::future::pending());
+        let reader = Reader {
+            sender: tx,
+            task: task.abort_handle(),
+        };
         self.reply.send(Ok((rx, task))).unwrap();
-        Reader { tx, alive }
+        reader
     }
 }
 struct Fixture {
@@ -172,7 +178,6 @@ struct Fixture {
     opens: mpsc::UnboundedReceiver<Opening>,
     operations: mpsc::UnboundedReceiver<Operation>,
     events: mpsc::Receiver<SessionEvent>,
-    pending: VecDeque<SessionEvent>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -180,10 +185,6 @@ impl Fixture {
         let (opens_tx, opens) = mpsc::unbounded_channel();
         let (operations_tx, operations) = mpsc::unbounded_channel();
         let transport = Arc::new(FakeTransport {
-            state: Mutex::new(TransportState {
-                session_id: "owner".into(),
-                retired: false,
-            }),
             requests: requests_tx,
             opens: opens_tx,
             operations: operations_tx,
@@ -200,7 +201,6 @@ impl Fixture {
             opens,
             operations,
             events,
-            pending: VecDeque::new(),
         }
     }
     fn submit(&self, turn: &str) -> impl Future<Output = Result<Value, String>> + Send + 'static {
@@ -215,40 +215,26 @@ impl Fixture {
         );
         reply
     }
-    async fn event(&mut self, matches: impl Fn(&SessionEvent) -> bool) -> SessionEvent {
-        if let Some(index) = self.pending.iter().position(&matches) {
-            return self.pending.remove(index).unwrap();
-        }
-        loop {
-            let event = bounded(self.events.recv()).await.unwrap();
-            if matches(&event) {
-                return event;
-            }
-            self.pending.push_back(event);
-        }
+    async fn event(&mut self) -> SessionEvent {
+        bounded(self.events.recv()).await.unwrap()
     }
     async fn raw(&mut self) -> Value {
-        let SessionEvent::Raw(frame) = self.event(|e| matches!(e, SessionEvent::Raw(_))).await
-        else {
+        let SessionEvent::Raw(frame) = self.event().await else {
             unreachable!()
         };
         frame
     }
     fn no_events(&mut self) {
-        assert!(self.pending.is_empty());
         assert!(self.events.try_recv().is_err());
     }
-    async fn chunk(&mut self, reader: &Reader, run: &str, turn: &str) {
+    async fn chunk(&mut self, reader: &mpsc::Sender<Value>, run: &str, turn: &str) {
         reader
-            .tx
             .send(json!({"type":"stream_chunk", "text":"early", "run_id":run,
             "stage_type":"agent", "stage_run_id":"execution", "correlation_turn":turn,
             "turn":"lower-priority", "chat_turn":"lowest-priority"}))
             .await
             .unwrap();
-        let SessionEvent::Chat((event, actual_turn, execution)) =
-            self.event(|e| matches!(e, SessionEvent::Chat(_))).await
-        else {
+        let SessionEvent::Chat((event, actual_turn, execution)) = self.event().await else {
             unreachable!()
         };
         assert!(matches!(event, EventKind::StreamChunk { text } if text == "early"));
@@ -258,6 +244,7 @@ impl Fixture {
         };
         assert_eq!(execution.run_id, run);
         assert_eq!(execution.stage_run_id, "execution");
+        assert_eq!(execution.nonce, 0);
     }
     async fn clear(&mut self) {
         let session = self.session.clone();
@@ -300,6 +287,29 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
         .accept("reserved", false);
     let reply = f.request("one").await;
     f.chunk(&reader, "reserved", "one").await;
+    for kind in ["lagged", "history_gap"] {
+        reader
+            .send(json!({"type":kind, "run_id":"other", "turn":"stale"}))
+            .await
+            .unwrap();
+        assert!(matches!(f.event().await,
+            SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
+                Some(super::ChatRoute::Discontinuity { run_id }))) if run_id == "reserved"));
+    }
+    reader
+        .send(json!({"type":"done", "run_id":"other", "text":"foreign"}))
+        .await
+        .unwrap();
+    reader
+        .send(
+            json!({"type":"stream_chunk", "text":"fallback", "run_id":"reserved",
+        "turn":"one"}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(f.event().await,
+        SessionEvent::Chat((EventKind::StreamChunk { text }, Some(turn), _))
+        if text == "fallback" && turn == "one"));
     assert!(!first.is_finished());
     ack(reply, "reserved");
     let response = bounded(first).await.unwrap().unwrap();
@@ -307,14 +317,22 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
     let identity = f.raw().await;
     assert_eq!(identity["epoch"], 0);
     assert_eq!(identity["id"], "reserved");
-    let second = tokio::spawn(f.submit("two"));
-    let reply = f.request("two").await;
-    f.chunk(&reader, "reserved", "two").await;
+    let second = tokio::spawn(
+        f.session
+            .submit_chat_request(async { json!({"message":"hello"}) }),
+    );
+    let (request, reply) = bounded(f.requests.recv()).await.unwrap();
+    assert_eq!(request["op"], "chat");
+    assert_eq!(request["session_id"], "owner");
+    let turn = request["turn"].as_str().unwrap();
+    assert!(!turn.is_empty());
+    f.chunk(&reader, "reserved", turn).await;
     ack(reply, "reserved");
     bounded(second).await.unwrap().unwrap();
     assert!(f.opens.try_recv().is_err());
     f.session.close().await;
-    assert!(!reader.alive.load(Ordering::SeqCst));
+    assert!(reader.is_closed());
+    reader.completed().await;
     assert!(f.transport.closed.load(Ordering::SeqCst));
 }
 
@@ -333,18 +351,13 @@ async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity()
             .try_send(SessionEvent::Raw(json!({"type":"filler"})))
             .unwrap();
     }
-    old.tx
-        .send(json!({"type":"stream_chunk", "text":"obsolete", "run_id":"reserved"}))
+    old.send(json!({"type":"stream_chunk", "text":"obsolete", "run_id":"reserved"}))
         .await
         .unwrap();
     ack(reply, "confirmed");
     // Even a full event queue must not keep the retired reader alive.
-    bounded(async {
-        while old.alive.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    bounded(old.closed()).await;
+    old.completed().await;
     loop {
         let event = bounded(f.events.recv()).await.unwrap();
         if matches!(event, SessionEvent::Raw(ref frame) if frame["type"] == "session_chat_run_identity")
@@ -360,61 +373,13 @@ async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity()
     f.chunk(&fresh, "confirmed", "one").await;
     f.no_events();
     f.session.close().await;
+    fresh.completed().await;
 }
 
 #[tokio::test]
-async fn retirement_cancels_reader_and_rejects_late_ack() {
-    let mut f = Fixture::new();
-    let prompt = tokio::spawn(f.submit("one"));
-    let reader = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
-    let reply = f.request("one").await;
-    let session = f.session.clone();
-    let clearing = tokio::spawn(async move { session.clear().await });
-    while !f.session.retired.load(Ordering::SeqCst) {
-        tokio::task::yield_now().await;
-    }
-    ack(reply, "obsolete");
-    let Operation::Request { request, reply, .. } = bounded(f.operations.recv()).await.unwrap()
-    else {
-        panic!("expected replacement")
-    };
-    assert_eq!(request["op"], "replace_chat");
-    reply
-        .send(Ok(json!({"type":"ok", "chat_run_id":"next"})))
-        .unwrap();
-    bounded(clearing).await.unwrap().unwrap();
-    assert!(!reader.alive.load(Ordering::SeqCst));
-    assert!(bounded(prompt).await.unwrap().is_err());
-    assert_eq!(f.session.chat_run_id().await, "next");
-    f.no_events();
-    assert!(f.opens.try_recv().is_err());
-    f.session.close().await;
-}
-
-#[tokio::test]
-async fn held_submit_captures_epoch_before_clear_and_before_first_poll() {
+async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_retry() {
     let mut f = Fixture::new();
     let held = f.submit("held");
-    f.clear().await;
-    assert!(bounded(held).await.is_err());
-    assert!(f.requests.try_recv().is_err());
-    assert!(f.opens.try_recv().is_err());
-    f.no_events();
-    let fresh = tokio::spawn(f.submit("fresh"));
-    let reader = bounded(f.opens.recv()).await.unwrap().accept("next", false);
-    ack(f.request("fresh").await, "next");
-    bounded(fresh).await.unwrap().unwrap();
-    assert_eq!(f.raw().await["epoch"], 1);
-    f.session.close().await;
-    assert!(!reader.alive.load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn clear_interrupts_pending_chat_open_and_failed_replacement_can_retry() {
-    let mut f = Fixture::new();
     let prompt = tokio::spawn(f.submit("pending"));
     let opening = bounded(f.opens.recv()).await.unwrap();
     let session = f.session.clone();
@@ -436,13 +401,22 @@ async fn clear_interrupts_pending_chat_open_and_failed_replacement_can_retry() {
     f.clear().await;
     assert!(!f.session.retired.load(Ordering::SeqCst));
     assert_eq!(f.session.chat_run_id().await, "next");
+    assert!(bounded(held).await.is_err());
     assert!(f.requests.try_recv().is_err());
+    assert!(f.opens.try_recv().is_err());
     f.no_events();
+    let fresh = tokio::spawn(f.submit("fresh"));
+    let reader = bounded(f.opens.recv()).await.unwrap().accept("next", false);
+    ack(f.request("fresh").await, "next");
+    bounded(fresh).await.unwrap().unwrap();
+    // The failed replacement and successful retry each retire an epoch.
+    assert_eq!(f.raw().await["epoch"], 2);
     f.session.close().await;
+    assert!(reader.is_closed());
 }
 
 #[tokio::test]
-async fn async_subscription_cancel_interrupts_pending_handshake() {
+async fn subscription_handshake_cancellation_ordering_and_errors() {
     let mut f = Fixture::new();
     let id = f
         .session
@@ -452,12 +426,7 @@ async fn async_subscription_cancel_interrupts_pending_handshake() {
     assert!(opening.reply.is_closed());
     assert!(!f.session.subscriptions.lock().unwrap().contains_key(&id));
     f.no_events();
-    f.session.close().await;
-}
 
-#[tokio::test]
-async fn async_subscription_reports_open_before_frames_and_reports_errors() {
-    let mut f = Fixture::new();
     let id = f
         .session
         .open_log_async(json!("log"), "run".into(), "stdout".into());
@@ -522,33 +491,11 @@ async fn release_input_follows_enqueue_without_waiting_for_final_receipt() {
     };
     assert_eq!(released, execution);
     reply.send(Err("stale execution".into())).unwrap();
-    let SessionEvent::Request { tag, result } =
-        f.event(|e| matches!(e, SessionEvent::Request { .. })).await
-    else {
+    let SessionEvent::Request { tag, result } = f.event().await else {
         unreachable!()
     };
     assert_eq!(tag, json!("input"));
     assert_eq!(result, Err("stale execution".into()));
-    f.session.close().await;
-}
-
-#[tokio::test]
-async fn missing_turn_is_generated_at_the_session_boundary() {
-    let mut f = Fixture::new();
-    let submit = f
-        .session
-        .submit_chat_request(async { json!({"message":"hello"}) });
-    let prompt = tokio::spawn(submit);
-    let _reader = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
-    let (request, reply) = bounded(f.requests.recv()).await.unwrap();
-    assert_eq!(request["op"], "chat");
-    assert_eq!(request["session_id"], "owner");
-    assert!(!request["turn"].as_str().unwrap().is_empty());
-    ack(reply, "reserved");
-    bounded(prompt).await.unwrap().unwrap();
     f.session.close().await;
 }
 
@@ -563,10 +510,41 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
     let count = capacity + 1;
     // Leave the consumer idle while completing more requests than the queue holds.
     for tag in 0..count {
-        f.session.request_async(json!(tag), SessionRequest::Model);
-        let Operation::Request { reply, .. } = bounded(f.operations.recv()).await.unwrap() else {
+        let (operation, control, expected) = match tag {
+            0 => (
+                SessionRequest::Definition { id: "agent".into() },
+                true,
+                json!({"op":"definition", "id":"agent"}),
+            ),
+            1 => (
+                SessionRequest::CancelChat {
+                    turn: Some("turn".into()),
+                    mode: "interrupt".into(),
+                },
+                false,
+                json!({"op":"cancel_chat", "turn":"turn", "mode":"interrupt"}),
+            ),
+            2 => (
+                SessionRequest::SetModel {
+                    model: "model".into(),
+                },
+                true,
+                json!({"op":"model", "model":"model"}),
+            ),
+            3 => (SessionRequest::List, true, json!({"op":"ls"})),
+            _ => (SessionRequest::Model, false, json!({"op":"chat_model"})),
+        };
+        f.session.request_async(json!(tag), operation);
+        let Operation::Request {
+            control: actual,
+            request,
+            reply,
+        } = bounded(f.operations.recv()).await.unwrap()
+        else {
             panic!("expected request")
         };
+        assert_eq!(actual, control);
+        assert_eq!(request, expected);
         reply.send(Ok(json!({"type":"ok"}))).unwrap();
     }
     let mut seen = vec![false; count];
@@ -584,65 +562,12 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
 }
 
 #[tokio::test]
-async fn typed_requests_route_to_transport_and_preserve_result_tags() {
-    let mut f = Fixture::new();
-    for (control, operation, expected) in [
-        (true, SessionRequest::List, json!({"op":"ls"})),
-        (false, SessionRequest::Model, json!({"op":"chat_model"})),
-        (
-            true,
-            SessionRequest::Definition { id: "run".into() },
-            json!({"op":"definition","id":"run"}),
-        ),
-        (
-            false,
-            SessionRequest::CancelChat {
-                turn: Some("turn".into()),
-                mode: "interrupt".into(),
-            },
-            json!({"op":"cancel_chat","turn":"turn","mode":"interrupt"}),
-        ),
-        (
-            true,
-            SessionRequest::SetModel {
-                model: "test".into(),
-            },
-            json!({"op":"model","model":"test"}),
-        ),
-    ] {
-        let tag = json!({"control":control});
-        f.session.request_async(tag.clone(), operation);
-        let Operation::Request {
-            control: actual,
-            request,
-            reply,
-        } = bounded(f.operations.recv()).await.unwrap()
-        else {
-            panic!("expected request")
-        };
-        assert_eq!(actual, control);
-        assert_eq!(request, expected);
-        reply.send(Ok(json!({"type":"ok"}))).unwrap();
-        let SessionEvent::Request {
-            tag: actual,
-            result,
-        } = f.event(|e| matches!(e, SessionEvent::Request { .. })).await
-        else {
-            unreachable!()
-        };
-        assert_eq!(actual, tag);
-        assert_eq!(result.unwrap(), json!({"type":"ok"}));
-    }
-    f.session.close().await;
-}
-
-#[tokio::test]
 async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
     let mut f = Fixture::new();
     let (release, held) = oneshot::channel();
     *f.transport.before_write.lock().unwrap() = Some(held);
     let prompt = tokio::spawn(f.submit("held-write"));
-    let _reader = bounded(f.opens.recv())
+    let reader = bounded(f.opens.recv())
         .await
         .unwrap()
         .accept("reserved", false);
@@ -666,7 +591,7 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
         f.operations.try_recv().is_err(),
         "replacement overtook the old request"
     );
-    ack(reply, "reserved");
+    ack(reply, "obsolete");
     assert!(bounded(prompt).await.unwrap().is_err());
     let Operation::Request { request, reply, .. } = bounded(f.operations.recv()).await.unwrap()
     else {
@@ -677,6 +602,10 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
         .send(Ok(json!({"type":"ok", "chat_run_id":"next"})))
         .unwrap();
     bounded(clearing).await.unwrap().unwrap();
+    assert!(reader.is_closed());
+    assert_eq!(f.session.chat_run_id().await, "next");
+    f.no_events();
+    assert!(f.opens.try_recv().is_err());
     assert!(
         f.requests.try_recv().is_err(),
         "stale prompt reached replacement chat"

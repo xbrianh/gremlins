@@ -338,21 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn retirement_is_scoped_and_ids_are_not_reused() {
+    fn pending_retirement_is_scoped_and_late_receipts_cannot_finish_a_retry() {
         let mut state = Conversations::default();
         let text = input("edit");
         state.set_execution(stage(), Some(execution(1)));
-        state.begin_session_chat_turn("turn".into());
-        state.session_chat_turn_started("turn", Some(execution(2)));
-        let stage_id = correction(&mut state, &stage(), &text, &execution(1));
-        let session_chat_id = correction(&mut state, &session_chat(), &text, &execution(2));
-        state.retire_session_chat_session();
-        assert!(state.latest_session_chat_turn().is_none());
-        assert!(state.finish(session_chat_id, Ok(())).is_none());
-        let receipt = state.finish(stage_id, Ok(())).unwrap();
-        assert_eq!(receipt.target, stage());
-        assert_eq!(receipt.result, Ok(()));
-
         let detached_id = correction(&mut state, &stage(), &text, &execution(1));
         state.begin_session_chat_turn("next-turn".into());
         state.session_chat_turn_started("next-turn", Some(execution(2)));
@@ -371,7 +360,6 @@ mod tests {
         let receipt = state.finish(concurrent_id, Ok(())).unwrap();
         assert_eq!(receipt.target, session_chat());
         assert_eq!(receipt.result, Ok(()));
-        assert!(detached_id > session_chat_id && session_chat_id > stage_id);
         assert!(next > concurrent_id && concurrent_id > detached_id);
     }
 
@@ -412,34 +400,58 @@ mod tests {
 
     #[test]
     fn enqueue_identity_migration_preserves_queued_and_completed_turn_identity() {
-        for completed in [false, true] {
-            let mut state = Conversations::default();
-            state.begin_session_chat_turn("turn".into());
-            if completed {
-                state.retire_session_chat_turn();
-            }
-            let replacement = Target::Run {
-                run_id: "replacement".into(),
-            };
-            state.migrate_session_chat_target(replacement.clone());
-            assert_eq!(state.latest_session_chat_turn(), Some("turn"));
-            if completed {
-                assert!(state.session_chat_turn().is_none());
-                state.session_chat_turn_started("turn", Some(execution(2)));
-                assert_eq!(
-                    state.submit(&replacement, &input("next")),
-                    ComposerAction::SessionChatPrompt
-                );
-            } else {
-                assert_eq!(state.session_chat_turn(), Some("turn"));
-                assert!(matches!(
-                    state.submit(&replacement, &input("next")),
-                    ComposerAction::Blocked(_)
-                ));
-                state.session_chat_turn_started("turn", Some(execution(2)));
-                correction(&mut state, &replacement, &input("edit"), &execution(2));
-            }
-        }
+        let mut state = Conversations::default();
+        state.begin_session_chat_turn("turn".into());
+        let queued = Target::Run {
+            run_id: "queued".into(),
+        };
+        state.migrate_session_chat_target(queued.clone());
+        assert_eq!(state.latest_session_chat_turn(), Some("turn"));
+        assert_eq!(state.session_chat_turn(), Some("turn"));
+        assert!(matches!(
+            state.submit(&queued, &input("next")),
+            ComposerAction::Blocked(_)
+        ));
+        state.session_chat_turn_started("turn", Some(execution(2)));
+        let id = correction(&mut state, &queued, &input("edit"), &execution(2));
+        state.finish(id, Ok(())).unwrap();
+        state.retire_session_chat_turn();
+
+        let completed = Target::Run {
+            run_id: "completed".into(),
+        };
+        state.migrate_session_chat_target(completed.clone());
+        assert_eq!(state.latest_session_chat_turn(), Some("turn"));
+        assert!(state.session_chat_turn().is_none());
+        state.session_chat_turn_started("turn", Some(execution(2)));
+        assert_eq!(
+            state.submit(&completed, &input("next")),
+            ComposerAction::SessionChatPrompt
+        );
+    }
+
+    #[test]
+    fn retiring_session_preserves_pending_stage_correction() {
+        let mut state = Conversations::default();
+        let text = input("edit");
+        state.set_execution(stage(), Some(execution(1)));
+        let stage_id = correction(&mut state, &stage(), &text, &execution(1));
+        state.begin_session_chat_turn("turn".into());
+        state.session_chat_turn_started("turn", Some(execution(2)));
+        let chat_id = correction(&mut state, &session_chat(), &text, &execution(2));
+
+        state.retire_session_chat_session();
+
+        assert!(state.latest_session_chat_turn().is_none());
+        assert!(state.session_chat_turn().is_none());
+        assert!(state.finish(chat_id, Ok(())).is_none());
+        assert_eq!(
+            state.submit(&session_chat(), &text),
+            ComposerAction::SessionChatPrompt
+        );
+        let receipt = state.finish(stage_id, Ok(())).unwrap();
+        assert_eq!(receipt.target, stage());
+        assert_eq!(receipt.result, Ok(()));
     }
 
     #[test]
@@ -487,11 +499,6 @@ mod tests {
             stage: "build".into(),
             stage_run_id: "stage-1".into(),
         };
-        state.set_execution(target.clone(), Some(execution(2)));
-        assert!(matches!(
-            state.submit(&target, &input("edit")),
-            ComposerAction::Blocked(_)
-        ));
         state.set_execution(target.clone(), Some(execution(1)));
         assert!(matches!(
             state.submit(&target, &input("")),

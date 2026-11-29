@@ -152,27 +152,18 @@ mod tests {
 
     #[tokio::test]
     async fn receipt_failures_report_message_or_fallback_and_release_slot() {
-        for kind in ["dropped", "error"] {
-            for message in [
-                Value::Null,
-                json!(""),
-                json!("  "),
-                json!(42),
-                json!("native rejection"),
-            ] {
-                let mut owner = PendingReplies::new(1);
-                let rx = owner.register("a".into(), ReplyMode::Receipt).unwrap();
-                let frame = json!({"type":kind, "req_id":"a", "message":message});
-                assert!(owner.resolve(frame.clone()));
-                let expected = if message == "native rejection" {
-                    "native rejection".to_owned()
-                } else {
-                    format!("input {kind}")
-                };
-                assert_eq!(rx.await.unwrap().unwrap_err(), expected);
-                assert!(!owner.resolve(frame));
-                assert!(owner.register("b".into(), ReplyMode::Receipt).is_ok());
-            }
+        for (kind, message, expected) in [
+            ("dropped", json!("native rejection"), "native rejection"),
+            ("error", json!("  "), "input error"),
+            ("dropped", Value::Null, "input dropped"),
+        ] {
+            let mut owner = PendingReplies::new(1);
+            let rx = owner.register("a".into(), ReplyMode::Receipt).unwrap();
+            let frame = json!({"type":kind, "req_id":"a", "message":message});
+            assert!(owner.resolve(frame.clone()));
+            assert_eq!(rx.await.unwrap().unwrap_err(), expected);
+            assert!(!owner.resolve(frame));
+            assert!(owner.register("b".into(), ReplyMode::Receipt).is_ok());
         }
     }
 

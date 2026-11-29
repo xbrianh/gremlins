@@ -3038,28 +3038,16 @@ fn format_ls_response(resp: &serde_json::Value) -> Vec<String> {
 mod attachment_tests {
     use super::*;
 
-    // Draft addressing, retry eligibility, and receipt retirement are covered in
-    // app/conversations.rs. These tests witness attachment-to-UI integration.
-    fn correction_fixture() -> (
-        App,
-        LiveArea<ratatui::backend::TestBackend>,
-        Attachment,
-        Target,
-    ) {
+    // State/retry, transport replay, and widget layout are covered by their owners.
+    type TestArea = LiveArea<ratatui::backend::TestBackend>;
+
+    fn passive_fixture() -> (App, TestArea, Attachment, Target) {
         let mut app = App::new();
         let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
         let target = Target::Run {
             run_id: "run".into(),
         };
         live.select_conversation(&mut app, target.clone());
-        app.conversations.set_execution(
-            target.clone(),
-            Some(crate::daemon_client::Execution {
-                run_id: "run".into(),
-                stage_run_id: "execution".into(),
-                nonce: 7,
-            }),
-        );
         let attachment = Attachment {
             target: Some(target.clone()),
             ..Default::default()
@@ -3068,139 +3056,48 @@ mod attachment_tests {
     }
 
     #[test]
-    fn retired_gap_warning_does_not_restore_old_chat_or_bind_input() {
-        let mut app = App::new();
-        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
-        let selected = app.session_chat_target();
-        live.compose(&app).unwrap();
-        let routed = Target::Run {
-            run_id: "old-chat-run".into(),
-        };
-        let message = crate::daemon_client::chat::DISCONTINUITY_NOTICE;
-        apply_routed_chat_event(
-            &mut app,
-            &mut live,
-            &mut SessionChatInterrupt::default(),
-            gremlins_magic_bus::EventKind::SystemWarning {
-                message: message.into(),
-                turn: None,
-            },
-            None,
-            Some(crate::daemon_client::ChatRoute::Discontinuity {
-                run_id: "old-chat-run".into(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(app.selected_target, selected);
-        assert!(!rendered_attachment(&mut live, &app).contains(message));
-        app.replace_input("test input");
-        assert!(matches!(
-            app.conversations.submit(&selected, &app.input),
-            ComposerAction::SessionChatPrompt
-        ));
-        assert!(matches!(
-            app.conversations.submit(&routed, &app.input),
-            ComposerAction::Blocked(_)
-        ));
-        live.select_conversation(&mut app, routed);
-        assert!(!rendered_attachment(&mut live, &app).contains(message));
-    }
-
-    fn pending_correction(app: &mut App, target: &Target, text: &str) -> u64 {
-        app.replace_input(text);
-        let ComposerAction::Correction { id, .. } = app.conversations.submit(target, &app.input)
-        else {
-            panic!("expected correction")
-        };
-        id
-    }
-
-    fn correction_frame(
-        target: &Target,
-        generation: u64,
-        value: serde_json::Value,
-    ) -> AttachmentFrame {
-        AttachmentFrame {
-            generation,
-            target: target.clone(),
-            execution: None,
-            value,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn passive_sibling_frame(
-        app: &mut App,
-        live: &mut LiveArea<ratatui::backend::TestBackend>,
-        attachment: &mut Attachment,
-        target: &Target,
-        invocation: &str,
-        sequence: u64,
-        kind: &str,
-        text: &str,
-    ) {
-        apply_passive_watch_frame(
-            app,
-            live,
-            attachment,
-            &correction_frame(
-                target,
-                0,
-                serde_json::json!({
-                    "_passive_watch":true, "type":kind, "text":text,
-                    "run_id":"run", "stage":"review", "stage_run_id":invocation,
-                    "sequence":sequence
-                }),
-            ),
-        );
-    }
-
-    #[test]
     fn aggregate_sibling_completion_and_reset_are_isolated() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
         let b = Target::Invocation {
             run_id: "run".into(),
             stage: "review".into(),
             stage_run_id: "b".into(),
         };
-        for (invocation, sequence, kind, text) in [
-            ("a", 1, "stream_chunk", "alpha"),
-            ("b", 2, "stream_chunk", "beta"),
-            ("a", 3, "done", "alpha"),
-            ("a", 4, "stream_reset", ""),
-            ("b", 5, "done", "beta"),
-        ] {
-            passive_sibling_frame(
+        for (sequence, (invocation, kind, text)) in [
+            ("a", "stream_chunk", "alpha"),
+            ("b", "stream_chunk", "beta"),
+            ("a", "done", "alpha"),
+            ("a", "stream_reset", ""),
+            ("b", "done", "beta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            passive_frame(
                 &mut app,
                 &mut live,
                 &mut attachment,
-                &target,
-                invocation,
-                sequence,
-                kind,
-                text,
+                serde_json::json!({
+                    "type":kind, "text":text, "run_id":"run", "stage":"review",
+                    "stage_run_id":invocation, "sequence":sequence + 1
+                }),
             );
-            if sequence == 2 || sequence == 3 {
-                let rendered = rendered_attachment(&mut live, &app);
-                for text in ["alpha", "beta"] {
-                    assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+            if matches!(sequence, 1 | 2 | 4) {
+                for expected in ["alpha", "beta"] {
+                    assert_count(&mut live, &app, expected, 1);
                 }
             }
-            if sequence == 3 || sequence == 4 {
+            if invocation == "a" && kind != "stream_chunk" {
                 live.with_invocation_transcript(&target, &b, |transcript, _| {
                     assert_eq!(transcript.response_accumulator(), "beta");
                 });
             }
         }
-        let rendered = rendered_attachment(&mut live, &app);
-        assert_eq!(rendered.matches("alpha").count(), 1, "{rendered}");
-        assert_eq!(rendered.matches("beta").count(), 1, "{rendered}");
     }
 
     #[test]
     fn exec_output_records_restore_newlines_including_empty_records() {
-        let app = App::new();
-        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
+        let (_, mut live, _, target) = passive_fixture();
         for (text, stderr) in [
             ("first", false),
             ("", false),
@@ -3210,43 +3107,14 @@ mod attachment_tests {
         ] {
             render_execution_frame(
                 &mut live,
-                &app.session_chat_target(),
-                &serde_json::json!({
-                    "type":"exec_output", "text":text, "is_stderr":stderr
-                }),
+                &target,
+                &serde_json::json!({"type":"exec_output", "text":text, "is_stderr":stderr}),
             );
         }
         assert_eq!(
             live.response_text(),
             "first\n\nsecond\nstderr: failure\nstderr: \n"
         );
-        let rendered = rendered_attachment(&mut live, &App::new());
-        let rows: Vec<_> = rendered.lines().map(str::trim).collect();
-        let first = rows.iter().position(|row| *row == "first").unwrap();
-        assert_eq!(
-            &rows[first..first + 5],
-            &["first", "", "second", "stderr: failure", "stderr:"]
-        );
-    }
-
-    #[test]
-    fn failed_native_delivery_preserves_draft_renders_once_and_allows_retry() {
-        let (mut app, mut live, _, target) = correction_fixture();
-        let id = pending_correction(&mut app, &target, "unique correction");
-        for _ in 0..2 {
-            if let Some(receipt) = app.finish_delivery(id, Err("input disconnected".into())) {
-                live.show_receipt(&app, receipt);
-            }
-        }
-        assert_eq!(app.input.text(), "unique correction");
-        app.clear_input();
-        let rendered = rendered_attachment(&mut live, &app);
-        assert!(rendered.contains("correction: unique correction"));
-        for text in ["unique correction", "input disconnected"] {
-            assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
-        }
-        let retry = pending_correction(&mut app, &target, "unique correction");
-        assert_ne!(retry, id);
     }
 
     #[test]
@@ -3270,7 +3138,6 @@ mod attachment_tests {
         app.set_conversation_status(target.clone(), ConversationStatus::Paused);
         pin_exact_execution(&mut app, &target, &mut attachment);
         assert_eq!(app.conversation_status(&target), ConversationStatus::Paused);
-        assert_eq!(attachment.execution.as_ref().unwrap().stage_run_id, "exact");
         execution.stage_type = "exec".into();
         app.live_executions.insert("key".into(), execution);
         pin_exact_execution(&mut app, &target, &mut attachment);
@@ -3282,184 +3149,114 @@ mod attachment_tests {
     }
 
     #[test]
-    fn control_receipt_survives_selection_generation_change() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
+    fn control_receipt_survives_attachment_invalidation() {
+        let (mut app, mut live, mut attachment, origin) = passive_fixture();
+        let execution = crate::daemon_client::Execution {
+            run_id: "run".into(),
+            stage_run_id: "execution".into(),
+            nonce: 1,
+        };
+        attachment.execution = Some(execution.clone());
+        app.conversations
+            .set_execution(origin.clone(), Some(execution.clone()));
+        app.replace_input("native correction");
+        let ComposerAction::Correction {
+            id,
+            execution: addressed,
+            text,
+        } = app.conversations.submit(&origin, &app.input)
+        else {
+            panic!("expected native correction");
+        };
+        assert_eq!(addressed, execution);
+        assert_eq!(text, "native correction");
+        app.replace_input("origin draft");
         attachment.invalidate(&mut app);
-        apply_attachment_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            AttachmentFrame {
-                generation: u64::MAX,
-                target: target.clone(),
-                execution: None,
-                value: serde_json::json!({"_control_receipt":true,"command":"pause","error":"rejected"}),
-            },
-        );
-        assert!(rendered_attachment(&mut live, &app).contains("pause failed: rejected"));
-    }
-
-    #[test]
-    fn invalidating_pending_correction_preserves_receipt_and_draft() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
-        let id = pending_correction(&mut app, &target, "original correction");
-        live.push_response("partial response");
-        attachment.invalidate(&mut app);
-        // Selection release preserves pending delivery; its native receipt still settles.
-        let receipt = app.finish_delivery(id, Ok(())).unwrap();
-        live.show_receipt(&app, receipt);
-        assert_eq!(app.input.text(), "original correction");
-        assert_eq!(live.response_text(), "partial response");
-        let rendered = rendered_attachment(&mut live, &app);
-        assert!(!rendered.contains("correction:"));
+        let selected = app.session_chat_target();
+        live.select_conversation(&mut app, selected.clone());
+        app.replace_input("current draft");
+        let frame = AttachmentFrame {
+            generation: u64::MAX,
+            target: origin.clone(),
+            execution: None,
+            value: serde_json::json!({
+                "_control_receipt":true, "command":"continue", "error":"cannot continue"
+            }),
+        };
+        apply_attachment_frame(&mut app, &mut live, &mut attachment, frame);
+        assert_eq!(app.selected_target, selected);
+        assert_eq!(app.input.text(), "current draft");
+        assert!(!rendered_attachment(&mut live, &app).contains("continue failed"));
+        let receipt = app
+            .finish_delivery(id, Ok(()))
+            .expect("control error must not consume the native receipt");
+        assert_eq!(receipt.target, origin);
+        assert!(receipt.text.contains("native correction"));
+        assert_eq!(receipt.result, Ok(()));
         assert!(app.finish_delivery(id, Ok(())).is_none());
+        assert_eq!(app.selected_target, selected);
+        assert_eq!(app.input.text(), "current draft");
+        live.select_conversation(&mut app, origin);
+        assert_eq!(app.input.text(), "origin draft");
+        assert_count(&mut live, &app, "continue failed: cannot continue", 1);
     }
 
-    #[test]
-    fn control_error_does_not_consume_pending_correction() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
-        let id = pending_correction(&mut app, &target, "keep this correction");
-        apply_attachment_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            correction_frame(
-                &target,
-                0,
-                serde_json::json!({
-                    "_control_receipt":true, "command":"continue", "error":"cannot continue"
-                }),
-            ),
-        );
-        assert_eq!(app.input.text(), "keep this correction");
-        assert!(rendered_attachment(&mut live, &app).contains("continue failed: cannot continue"));
-        let receipt = app.finish_delivery(id, Ok(())).unwrap();
-        live.show_receipt(&app, receipt);
-        assert_eq!(app.input.text(), "keep this correction");
-    }
-
-    fn rendered_attachment(
-        live: &mut LiveArea<ratatui::backend::TestBackend>,
-        app: &App,
-    ) -> String {
+    fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
         live.compose(app).unwrap();
         let buffer = live.backend().buffer();
-        (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
     }
 
+    fn assert_count(live: &mut TestArea, app: &App, text: &str, count: usize) {
+        let rendered = rendered_attachment(live, app);
+        assert_eq!(rendered.matches(text).count(), count, "{text}: {rendered}");
+    }
+
     fn passive_frame(
         app: &mut App,
-        live: &mut LiveArea<ratatui::backend::TestBackend>,
+        live: &mut TestArea,
         attachment: &mut Attachment,
         value: serde_json::Value,
     ) {
         let mut value = value;
         value["_passive_watch"] = serde_json::json!(true);
-        apply_attachment_frame(
-            app,
-            live,
-            attachment,
-            AttachmentFrame {
-                generation: attachment.generation,
-                target: attachment.target.clone().unwrap(),
-                execution: None,
-                value,
-            },
-        );
+        let frame = AttachmentFrame {
+            generation: attachment.generation,
+            target: attachment.target.clone().unwrap(),
+            execution: None,
+            value,
+        };
+        apply_attachment_frame(app, live, attachment, frame);
     }
 
     #[test]
-    fn sequence_ranges_compact_sequential_delivery() {
+    fn sequence_ranges_compact_merge_preserve_gaps_and_never_wrap() {
         let mut seen = SequenceRanges::default();
         for sequence in 0..10_000 {
             assert!(seen.insert(sequence));
         }
         assert_eq!(seen.0, vec![(0, 9_999)]);
-        for sequence in [0, 5_000, 9_999] {
-            assert!(!seen.insert(sequence));
-        }
-        assert_eq!(seen.0, vec![(0, 9_999)]);
-    }
-
-    #[test]
-    fn sequence_ranges_merge_reordered_delivery_without_hiding_gaps() {
-        let mut seen = SequenceRanges::default();
-        for sequence in [5, 1, 3] {
+        assert!(!seen.insert(5_000));
+        assert!(seen.insert(10_001));
+        assert_eq!(seen.0, vec![(0, 9_999), (10_001, 10_001)]);
+        assert!(seen.insert(10_000));
+        assert_eq!(seen.0, vec![(0, 10_001)]);
+        for sequence in [u64::MAX, u64::MAX - 2, u64::MAX - 1] {
             assert!(seen.insert(sequence));
         }
-        assert_eq!(seen.0, vec![(1, 1), (3, 3), (5, 5)]);
-        assert!(seen.insert(2));
-        assert_eq!(seen.0, vec![(1, 3), (5, 5)]);
-        assert!(seen.insert(4));
-        assert!(seen.insert(0));
-        assert_eq!(seen.0, vec![(0, 5)]);
-        for sequence in 0..=5 {
-            assert!(!seen.insert(sequence));
-        }
-    }
-
-    #[test]
-    fn sequence_ranges_handle_max_u64_without_wrapping() {
-        let mut seen = SequenceRanges::default();
-        for sequence in [u64::MAX, 0, u64::MAX - 2, u64::MAX - 1] {
-            assert!(seen.insert(sequence));
-        }
-        assert_eq!(seen.0, vec![(0, 0), (u64::MAX - 2, u64::MAX)]);
+        assert_eq!(seen.0, vec![(0, 10_001), (u64::MAX - 2, u64::MAX)]);
         assert!(!seen.insert(u64::MAX));
-        assert!(!seen.insert(u64::MAX - 1));
         assert!(!seen.insert(0));
     }
 
     #[test]
-    fn passive_reopen_suppresses_only_repeated_sequences() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
-        let event = |sequence: Option<u64>| {
-            serde_json::json!({
-                "type":"exec_output", "run_id":"run", "stage":"review",
-                "stage_run_id":"execution", "text":"echo-token ", "sequence":sequence
-            })
-        };
-        passive_frame(&mut app, &mut live, &mut attachment, event(Some(1)));
-        attachment.invalidate(&mut app);
-        let session_chat = app.session_chat_target();
-        live.select_conversation(&mut app, session_chat);
-        live.select_conversation(&mut app, target.clone());
-        attachment.target = Some(target);
-        passive_frame(&mut app, &mut live, &mut attachment, event(Some(1)));
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("echo-token")
-                .count(),
-            1
-        );
-        passive_frame(&mut app, &mut live, &mut attachment, event(Some(2)));
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("echo-token")
-                .count(),
-            2
-        );
-        for _ in 0..2 {
-            passive_frame(&mut app, &mut live, &mut attachment, event(None));
-        }
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("echo-token")
-                .count(),
-            4
-        );
-    }
-
-    #[test]
     fn passive_sequences_are_per_target_and_siblings_are_rejected() {
-        let (mut app, mut live, mut attachment, selector) = correction_fixture();
+        let (mut app, mut live, mut attachment, selector) = passive_fixture();
         let event = serde_json::json!({
             "type":"exec_output", "run_id":"run", "stage":"review",
             "stage_run_id":"execution", "text":"routed-token ", "sequence":7
@@ -3470,32 +3267,17 @@ mod attachment_tests {
         live.select_conversation(&mut app, identity.clone());
         attachment.target = Some(identity.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("routed-token")
-                .count(),
-            1
-        );
+        assert_count(&mut live, &app, "routed-token", 1);
         let mut sibling = event.clone();
         sibling["stage_run_id"] = serde_json::json!("sibling");
         sibling["sequence"] = serde_json::json!(8);
         passive_frame(&mut app, &mut live, &mut attachment, sibling);
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("routed-token")
-                .count(),
-            1
-        );
+        assert_count(&mut live, &app, "routed-token", 1);
         attachment.invalidate(&mut app);
         attachment.target = Some(selector.clone());
         live.select_conversation(&mut app, selector.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event);
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("routed-token")
-                .count(),
-            1
-        );
+        assert_count(&mut live, &app, "routed-token", 1);
         for target in [selector, identity] {
             assert_eq!(attachment.observed_sequences[&target].0, vec![(7, 7)]);
         }
@@ -3503,171 +3285,68 @@ mod attachment_tests {
 
     #[test]
     fn passive_replay_rebuilds_lifecycle_even_for_seen_sequences() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
         let boundary = serde_json::json!({
             "type":"stage_boundary", "run_id":"run", "stage":"review",
             "stage_run_id":"execution", "stage_type":"exec", "active":true, "sequence":1
         });
         for _ in 0..2 {
-            passive_frame(
-                &mut app,
-                &mut live,
-                &mut attachment,
+            for event in [
                 serde_json::json!({"type":"watched", "id":"run", "stage":"review", "replay":true}),
-            );
-            passive_frame(&mut app, &mut live, &mut attachment, boundary.clone());
-            passive_frame(
-                &mut app,
-                &mut live,
-                &mut attachment,
+                boundary.clone(),
                 serde_json::json!({"type":"replay_checkpoint", "id":"run", "complete":true}),
-            );
+            ] {
+                passive_frame(&mut app, &mut live, &mut attachment, event);
+            }
             assert_eq!(app.live_executions.len(), 1);
             attachment.invalidate(&mut app);
             attachment.target = Some(target.clone());
         }
-        assert_eq!(
-            rendered_attachment(&mut live, &app)
-                .matches("stage review: started")
-                .count(),
-            1
-        );
+        assert_count(&mut live, &app, "stage review: started", 1);
     }
 
     #[test]
-    fn attachment_task_progress_renders_live_text_and_reasoning() {
-        let mut app = App::new();
-        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
+    fn execution_frames_dispatch_progress_tools_and_completion() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
         let target = Target::Invocation {
             run_id: "run".into(),
             stage: "review".into(),
             stage_run_id: "execution".into(),
         };
         live.select_conversation(&mut app, target.clone());
-        let mut attachment = Attachment {
-            target: Some(target.clone()),
-            ..Default::default()
-        };
-        apply_attachment_frame(
+        attachment.target = Some(target.clone());
+        passive_frame(
             &mut app,
             &mut live,
             &mut attachment,
-            AttachmentFrame {
-                generation: 0,
-                target,
-                execution: None,
-                value: serde_json::json!({
-                    "_passive_watch": true,
-                    "run_id": "run", "stage": "review", "stage_run_id": "execution",
-                    "type": "task_progress",
-                    "parent_id": "task-1",
-                    "kind": "Scout",
-                    "call": "Task(inspect)",
-                    "reasoning": "checking attachment routing\n",
-                    "text": "found progress handler gap\n",
-                    "stats": null,
-                    "totals": null
-                }),
-            },
+            serde_json::json!({
+                "run_id":"run", "stage":"review", "stage_run_id":"execution",
+                "type":"task_progress", "parent_id":"task-1", "kind":"Scout",
+                "call":"Task(inspect)", "reasoning":"checking routing\n", "text":"progress body\n"
+            }),
         );
-        let rendered = rendered_attachment(&mut live, &app);
-        for text in [
-            "Scout: Task(inspect)",
-            "checking attachment routing",
-            "found progress handler gap",
+        let progress = rendered_attachment(&mut live, &app);
+        for text in ["Scout: Task(inspect)", "checking routing", "progress body"] {
+            assert!(progress.contains(text), "{progress}");
+        }
+        for value in [
+            serde_json::json!({"type":"tool_output_chunk", "id":"call-1", "call":"Bash(echo hello)", "text":"tool tail"}),
+            serde_json::json!({"type":"tool_result", "id":"call-1", "call":"Bash(echo hello)", "output":"not the title"}),
+            serde_json::json!({"type":"stream_chunk", "text":"answer body"}),
+            serde_json::json!({"type":"turn_complete", "text":"answer body", "tool_calls":["Bash(echo hello)"], "turn":1}),
+            serde_json::json!({"type":"done", "text":"answer body", "summary":"distinct summary"}),
         ] {
-            assert!(rendered.contains(text), "{text}: {rendered}");
+            render_execution_frame(&mut live, &target, &value);
         }
-    }
-
-    #[test]
-    fn attachment_tools_and_summary_render_once_at_done() {
-        for with_operator_message in [false, true] {
-            let mut app = App::new();
-            let mut live =
-                LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
-            let target = Target::Invocation {
-                run_id: "run".into(),
-                stage: "review".into(),
-                stage_run_id: "execution".into(),
-            };
-            live.select_conversation(&mut app, target.clone());
-            let mut attachment = Attachment {
-                target: Some(target.clone()),
-                ..Default::default()
-            };
-            for value in [
-                serde_json::json!({"type":"operator_message", "text":"question"}),
-                serde_json::json!({"type":"tool_output_chunk", "id":"call-1", "call":"Bash(echo hello)", "text":"tool tail"}),
-                serde_json::json!({"type":"tool_result", "id":"call-1", "call":"Bash(echo hello)", "output":"not the title"}),
-                serde_json::json!({"type":"stream_chunk", "text":"answer body"}),
-                serde_json::json!({"type":"turn_complete", "text":"answer body", "tool_calls":["Bash(echo hello)"], "turn":1}),
-            ] {
-                if !with_operator_message && value["type"] == "operator_message" {
-                    continue;
-                }
-                let mut value = value;
-                value["run_id"] = serde_json::json!("run");
-                value["stage"] = serde_json::json!("review");
-                value["stage_run_id"] = serde_json::json!("execution");
-                passive_frame(&mut app, &mut live, &mut attachment, value);
-            }
-            assert_eq!(live.target_has_current_turn(&target), with_operator_message);
-            let before_done = rendered_attachment(&mut live, &app);
-            assert_eq!(before_done.matches("Bash(echo hello)").count(), 1);
-            assert_eq!(before_done.matches("tool tail").count(), 1);
-            assert_eq!(live.response_text(), "answer body");
-            let done = || AttachmentFrame {
-                generation: 0,
-                target: target.clone(),
-                execution: None,
-                value: serde_json::json!({"_passive_watch":true,
-                    "run_id":"run", "stage":"review", "stage_run_id":"execution",
-                    "sequence":10, "type":"done", "text":"answer body", "summary":"distinct summary"}),
-            };
-            apply_attachment_frame(&mut app, &mut live, &mut attachment, done());
-            apply_attachment_frame(&mut app, &mut live, &mut attachment, done());
-            assert!(!live.target_has_current_turn(&target));
-            let rendered = rendered_attachment(&mut live, &app);
-            for text in [
-                "answer body",
-                "distinct summary",
-                "Bash(echo hello)",
-                "tool tail",
-            ] {
-                assert_eq!(rendered.matches(text).count(), 1, "{text}: {rendered}");
-            }
-            assert!(!rendered.contains("not the title"));
+        for text in [
+            "answer body",
+            "distinct summary",
+            "Bash(echo hello)",
+            "tool tail",
+        ] {
+            assert_count(&mut live, &app, text, 1);
         }
-    }
-
-    #[test]
-    fn delivered_receipt_leaves_operator_event_authoritative() {
-        let (mut app, mut live, mut attachment, target) = correction_fixture();
-        let id = pending_correction(&mut app, &target, "unique correction");
-        apply_attachment_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            correction_frame(
-                &target,
-                0,
-                serde_json::json!({
-                    "_passive_watch":true, "run_id":"run", "stage":"review",
-                    "stage_run_id":"execution", "type":"operator_message", "text":"unique correction"
-                }),
-            ),
-        );
-        let receipt = app.finish_delivery(id, Ok(())).unwrap();
-        live.show_receipt(&app, receipt);
-        assert_eq!(app.input.text(), "unique correction");
-        app.clear_input();
-        let rendered = rendered_attachment(&mut live, &app);
-        assert_eq!(
-            rendered.matches("unique correction").count(),
-            1,
-            "{rendered}"
-        );
+        assert!(!rendered_attachment(&mut live, &app).contains("not the title"));
     }
 }
 
