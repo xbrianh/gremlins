@@ -233,7 +233,13 @@ async fn released_binding_rejects_dispatch() {
         .claim_controller("owner", "execution")
         .unwrap();
     assert!(bound
-        .enqueue(|sender| command(Command::Bail { req_id: "late" }, sender))
+        .enqueue(|sender| command(
+            Command::Bail {
+                req_id: "late",
+                reason: None
+            },
+            sender
+        ))
         .is_err());
     assert!(matches!(
         inbox.try_recv(),
@@ -298,4 +304,49 @@ async fn failed_enqueue_releases_without_queued() {
     .await;
     assert_eq!(frames.recv().await.unwrap()["type"], "error");
     assert!(frames.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn detach_releases_controller_before_original_receipt_settles() {
+    let fixture = Fixture::new().await;
+    let (mut inbox, _revoker) = fixture.inbox();
+    let request = fixture.request();
+    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let (mut peer, reader) = tokio::io::duplex(1024);
+    let (output, mut frames) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        serve_bound_io(&request, &bound, BufReader::new(reader), move |frame| {
+            let output = output.clone();
+            async move { output.send(frame).map_err(|e| e.to_string()) }
+        })
+        .await;
+    });
+    assert_eq!(frames.recv().await.unwrap()["type"], "input_bound");
+    for command in [
+        json!({"cmd":"message","req_id":"fix","text":"correct"}),
+        json!({"cmd":"detach"}),
+    ] {
+        crate::executor::socket::write_json_line(&mut peer, &command)
+            .await
+            .unwrap();
+    }
+    assert_eq!(frames.recv().await.unwrap()["type"], "queued");
+    assert_eq!(frames.recv().await.unwrap()["type"], "detached");
+    let _claim = fixture
+        .registry
+        .claim_controller("owner", "execution")
+        .unwrap();
+    let InputCommand::Correction(correction) = inbox.try_recv().unwrap() else {
+        panic!("expected original correction")
+    };
+    assert!(correction.incorporate(|_, _| {}));
+    assert!(matches!(
+        inbox.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        frames.recv().await.unwrap(),
+        json!({"type":"delivered","req_id":"fix"})
+    );
+    task.await.unwrap();
 }

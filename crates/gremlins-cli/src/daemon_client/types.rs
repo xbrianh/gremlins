@@ -1,7 +1,7 @@
 use gremlins_magic_bus::EventKind;
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct Execution {
     pub run_id: String,
     pub stage_run_id: String,

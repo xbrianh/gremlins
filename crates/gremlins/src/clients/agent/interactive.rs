@@ -74,7 +74,7 @@ pub(super) async fn inbox_boundary(
                 }
             }
             InputCommand::Control(control) => {
-                let mut bail = false;
+                let mut bail = None;
                 control.incorporate(|_, control| match control {
                     InputControl::Pause => {
                         session.set_inbox_paused(true);
@@ -90,12 +90,15 @@ pub(super) async fn inbox_boundary(
                         session.clear_inbox_steps();
                         step = false;
                     }
-                    InputControl::Bail => bail = true,
+                    InputControl::Bail(reason) => {
+                        bail = Some(match reason {
+                            Some(reason) => format!("operator bailed: {reason}"),
+                            None => "operator bailed".into(),
+                        });
+                    }
                 });
-                if bail {
-                    return Err(ClientError::Bail {
-                        reason: "operator bailed".into(),
-                    });
+                if let Some(reason) = bail {
+                    return Err(ClientError::Bail { reason });
                 }
             }
         }

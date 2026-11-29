@@ -11,11 +11,23 @@ pub(super) struct Descriptor<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Command<'a> {
-    Message { req_id: &'a str, text: &'a str },
-    Pause { req_id: &'a str },
-    Step { req_id: &'a str },
-    Resume { req_id: &'a str },
-    Bail { req_id: &'a str },
+    Message {
+        req_id: &'a str,
+        text: &'a str,
+    },
+    Pause {
+        req_id: &'a str,
+    },
+    Step {
+        req_id: &'a str,
+    },
+    Resume {
+        req_id: &'a str,
+    },
+    Bail {
+        req_id: &'a str,
+        reason: Option<&'a str>,
+    },
 }
 
 pub(super) fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -120,7 +132,13 @@ pub(super) fn command(request: &Value) -> Result<Command<'_>, String> {
         "pause" => Command::Pause { req_id },
         "step" => Command::Step { req_id },
         "resume" => Command::Resume { req_id },
-        "bail" => Command::Bail { req_id },
+        "bail" => Command::Bail {
+            req_id,
+            reason: request
+                .get("reason")
+                .map(|_| required(request, "reason"))
+                .transpose()?,
+        },
         _ => return Err("unknown input command".into()),
     })
 }
@@ -304,11 +322,37 @@ mod tests {
             ("pause", Command::Pause { req_id: " r " }),
             ("step", Command::Step { req_id: " r " }),
             ("resume", Command::Resume { req_id: " r " }),
-            ("bail", Command::Bail { req_id: " r " }),
+            (
+                "bail",
+                Command::Bail {
+                    req_id: " r ",
+                    reason: None,
+                },
+            ),
         ] {
             assert_eq!(
                 command(&json!({"cmd":cmd, "req_id":" r ", "text":null, "extra":true})).unwrap(),
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn bail_preserves_operator_reason() {
+        let request = json!({"cmd":"bail", "req_id":"r", "reason":" stop this run "});
+        assert_eq!(
+            command(&request).unwrap(),
+            Command::Bail {
+                req_id: "r",
+                reason: Some(" stop this run ")
+            }
+        );
+        for invalid in [json!(null), json!(5), json!("   ")] {
+            let mut request = request.clone();
+            request["reason"] = invalid;
+            assert_eq!(
+                command(&request).unwrap_err(),
+                "missing or invalid 'reason'"
             );
         }
     }

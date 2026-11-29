@@ -33,7 +33,7 @@ fn command(command: Command<'_>, sender: &InputSender) -> Result<Receipt, String
         Command::Pause { req_id } => (req_id, InputControl::Pause),
         Command::Step { req_id } => (req_id, InputControl::Step),
         Command::Resume { req_id } => (req_id, InputControl::Resume),
-        Command::Bail { req_id } => (req_id, InputControl::Bail),
+        Command::Bail { req_id, reason } => (req_id, InputControl::Bail(reason.map(str::to_owned))),
     };
     sender
         .try_control(req_id.to_owned(), control)
@@ -214,8 +214,7 @@ async fn serve_pending_io<R, W, F>(
     }));
     let mut pending = FuturesUnordered::new();
     let mut receipts = PendingReceipts::new();
-    let one_shot = initial.is_some();
-    let mut drain_output = one_shot;
+    let mut drain_output = initial.is_some();
     if let Some((request, result)) = initial {
         match result {
             Ok(receipt) => {
@@ -230,7 +229,7 @@ async fn serve_pending_io<R, W, F>(
         }
     }
     loop {
-        if one_shot && receipts.is_empty() {
+        if drain_output && receipts.is_empty() {
             break;
         }
         tokio::select! {
@@ -242,8 +241,8 @@ async fn serve_pending_io<R, W, F>(
                     }
                 }
             }
-            _ = async { bound.unwrap().closed().await }, if bound.is_some() => break,
-            _ = &mut revoked, if bound.is_some() => {
+            _ = async { bound.unwrap().closed().await }, if !drain_output && bound.is_some() => break,
+            _ = &mut revoked, if !drain_output && bound.is_some() => {
                 // Preserve original incorporation results, including races with revocation.
                 drain_output = true;
                 bound.unwrap().release_claim();
@@ -259,9 +258,15 @@ async fn serve_pending_io<R, W, F>(
             }
             _ = output.closed() => break,
             result = async { crate::executor::socket::read_json_line(reader.as_mut().unwrap()).await }, if reader.is_some() => {
-                let request = match result { Ok(Some(request)) => request, _ => break };
+                let request = match result { Ok(Some(request)) if !drain_output => request, _ => break };
                 let decoded = match input_rules::command_action(&request, &receipts, output.capacity()) {
-                    CommandAction::Detach | CommandAction::Close => break,
+                    CommandAction::Detach => {
+                        bound.unwrap().release_claim();
+                        if output.try_send(serde_json::json!({"type":"detached"})).is_err() { break; }
+                        drain_output = true;
+                        continue;
+                    }
+                    CommandAction::Close => break,
                     CommandAction::Enqueue(command) => command,
                     CommandAction::Reject(frame) => {
                         if output.try_send(frame).is_err() { break; }
@@ -285,7 +290,7 @@ async fn serve_pending_io<R, W, F>(
         bound.release_claim();
     }
     drop(output);
-    // Disconnect/detach stops publication; only connected settlement drains output.
+    // Disconnect stops publication; a connected, detached peer still gets final receipts.
     if drain_output {
         // Each write already has a deadline; a shorter overall drain could lose
         // a final receipt to a connected but backpressured peer.

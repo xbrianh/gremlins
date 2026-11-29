@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 type Request = (Value, oneshot::Sender<Result<ReplyEnvelope, String>>);
 enum Operation {
+    Release(Execution),
     Request {
         control: bool,
         request: Value,
@@ -100,7 +101,11 @@ impl SessionTransport for FakeTransport {
             rx.await.map_err(|_| "request lost".to_owned())?
         })
     }
-    fn input(&self, execution: Execution, command: Value) -> BoxFuture<'_, Result<Value, String>> {
+    fn enqueue_input(
+        self: Arc<Self>,
+        execution: Execution,
+        command: Value,
+    ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<Value, String>>, String>> {
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
             self.operations
@@ -110,7 +115,15 @@ impl SessionTransport for FakeTransport {
                     reply,
                 })
                 .map_err(|_| "operations closed")?;
-            rx.await.map_err(|_| "input lost".to_owned())?
+            Ok(
+                Box::pin(async move { rx.await.map_err(|_| "input lost".to_owned())? })
+                    as BoxFuture<'static, _>,
+            )
+        })
+    }
+    fn release_input(&self, execution: Execution) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.operations.send(Operation::Release(execution)).unwrap();
         })
     }
     fn close(&self) -> BoxFuture<'_, ()> {
@@ -478,7 +491,7 @@ async fn async_subscription_reports_open_before_frames_and_reports_errors() {
 }
 
 #[tokio::test]
-async fn typed_input_preserves_exact_execution_and_reports_errors() {
+async fn release_input_follows_enqueue_without_waiting_for_final_receipt() {
     let mut f = Fixture::new();
     let execution = Execution {
         run_id: "run".into(),
@@ -493,6 +506,7 @@ async fn typed_input_preserves_exact_execution_and_reports_errors() {
             command: command.clone(),
         },
     );
+    f.session.release_input(execution.clone());
     let Operation::Input {
         execution: actual,
         command: actual_command,
@@ -503,6 +517,10 @@ async fn typed_input_preserves_exact_execution_and_reports_errors() {
     };
     assert_eq!(actual, execution);
     assert_eq!(actual_command, command);
+    let Some(Operation::Release(released)) = bounded(f.operations.recv()).await else {
+        panic!("expected release")
+    };
+    assert_eq!(released, execution);
     reply.send(Err("stale execution".into())).unwrap();
     let SessionEvent::Request { tag, result } =
         f.event(|e| matches!(e, SessionEvent::Request { .. })).await

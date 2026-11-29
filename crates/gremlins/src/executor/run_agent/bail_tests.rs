@@ -81,7 +81,10 @@ impl Backend for BailBackend {
         }
         .expect("live execution input");
         let mut receipt = sender
-            .try_control("operator-bail".into(), InputControl::Bail)
+            .try_control(
+                "operator-bail".into(),
+                InputControl::Bail(Some("wrong deployment target".into())),
+            )
             .unwrap();
         assert!(matches!(
             receipt.try_recv(),
@@ -107,7 +110,7 @@ impl Backend for BailBackend {
         )
         .await;
         assert!(
-            matches!(&result, Err(ClientError::Bail { reason }) if reason.starts_with("operator bailed"))
+            matches!(&result, Err(ClientError::Bail { reason }) if reason == "operator bailed: wrong deployment target")
         );
         assert_eq!(receipt.await.unwrap(), Delivery::Delivered);
         self.bailed.notify_one();
@@ -210,7 +213,10 @@ async fn assert_bail_boundary(inbox: bool, fail_accounting: bool, chat: bool) {
             "accounting failure must win: {error}"
         );
     } else {
-        assert!(error.contains("bail"), "{error}");
+        assert!(
+            error.contains("operator bailed: wrong deployment target"),
+            "{error}"
+        );
         let usage = gremlin.state.read_field("token_usage").unwrap();
         assert_eq!(usage["prompt_tokens"], 17);
         assert_eq!(usage["completion_tokens"], 3);

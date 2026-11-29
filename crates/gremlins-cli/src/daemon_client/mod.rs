@@ -137,7 +137,7 @@ struct SocketTransport {
     control: SocketConnection,
     socket: SocketConnection,
     id: String,
-    inputs: Mutex<HashMap<(String, String, u64), Arc<native_input::InputConnection>>>,
+    inputs: Mutex<HashMap<Execution, native_input::InputConnection>>,
 }
 impl SessionTransport for SocketTransport {
     fn state(&self) -> BoxFuture<'_, TransportState> {
@@ -175,15 +175,20 @@ impl SessionTransport for SocketTransport {
     ) -> BoxFuture<'_, Result<stream::Opened, String>> {
         Box::pin(watch::open(session, request))
     }
-    fn input(&self, execution: Execution, command: Value) -> BoxFuture<'_, Result<Value, String>> {
-        Box::pin(async move { self.enqueue_command(execution, command).await?.await })
-    }
     fn enqueue_input(
         self: Arc<Self>,
         execution: Execution,
         command: Value,
     ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<Value, String>>, String>> {
         Box::pin(async move { self.enqueue_command(execution, command).await })
+    }
+    fn release_input(&self, execution: Execution) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut inputs = self.inputs.lock().await;
+            if let Some(connection) = inputs.remove(&execution) {
+                connection.release().await;
+            }
+        })
     }
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
@@ -201,28 +206,18 @@ impl SocketTransport {
         execution: Execution,
         command: Value,
     ) -> Result<BoxFuture<'static, Result<Value, String>>, String> {
-        let key = (
-            execution.run_id.clone(),
-            execution.stage_run_id.clone(),
-            execution.nonce,
-        );
-        let connection = {
-            let mut inputs = self.inputs.lock().await;
-            if inputs
-                .get(&key)
-                .is_some_and(|connection| connection.is_failed())
-            {
-                inputs.remove(&key);
-            }
-            if !inputs.contains_key(&key) {
-                inputs.insert(
-                    key.clone(),
-                    Arc::new(native_input::InputConnection::bind(&self.id, &execution).await?),
-                );
-            }
-            inputs[&key].clone()
-        };
-        let receipt = connection.enqueue(command)?;
+        let mut inputs = self.inputs.lock().await;
+        if inputs
+            .get(&execution)
+            .is_some_and(|connection| connection.is_failed())
+        {
+            inputs.remove(&execution);
+        }
+        if !inputs.contains_key(&execution) {
+            let connection = native_input::InputConnection::bind(&self.id, &execution).await?;
+            inputs.insert(execution.clone(), connection);
+        }
+        let receipt = inputs[&execution].enqueue(command)?;
         Ok(Box::pin(async move {
             receipt
                 .await
@@ -250,6 +245,7 @@ pub(crate) struct DaemonSession {
     retired: AtomicBool,
     lifecycle: Mutex<()>,
     chat_send: RwLock<()>,
+    input_tail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     subscriptions: std::sync::Mutex<HashMap<u64, Subscription>>,
     next_subscription: AtomicU64,
 }
@@ -291,6 +287,7 @@ impl DaemonSession {
             retired: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
             chat_send: RwLock::new(()),
+            input_tail: Default::default(),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             next_subscription: AtomicU64::new(1),
         }
@@ -367,11 +364,42 @@ impl DaemonSession {
             Ok(response.value)
         }
     }
+    // Reserve in UI call order, not task poll order. Only binding changes and
+    // command enqueue are serialized; final receipts remain independent.
+    fn queue_input_op(self: &Arc<Self>, op: impl Future<Output = ()> + Send + 'static) {
+        let (done, next) = tokio::sync::oneshot::channel();
+        let previous = self.input_tail.lock().unwrap().replace(next);
+        tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            op.await;
+            let _ = done.send(());
+        });
+    }
+
+    pub(crate) fn release_input(self: &Arc<Self>, execution: Execution) {
+        let session = self.clone();
+        self.queue_input_op(async move { session.transport.release_input(execution).await });
+    }
     pub(crate) fn request_async(self: &Arc<Self>, tag: Value, operation: SessionRequest) {
         let session = self.clone();
         // Chat captures its epoch synchronously, before task scheduling or attachment IO.
         let events = self.sender.clone();
         let operation = match operation {
+            SessionRequest::Input { execution, command } => {
+                self.queue_input_op(async move {
+                    let receipt = session.enqueue_input(execution, command).await;
+                    tokio::spawn(async move {
+                        let result = match receipt {
+                            Ok(receipt) => receipt.await,
+                            Err(error) => Err(error),
+                        };
+                        let _ = events.send(SessionEvent::Request { tag, result }).await;
+                    });
+                });
+                return;
+            }
             SessionRequest::Chat { request } => {
                 let chat = self.submit_chat_request(request);
                 tokio::spawn(async move {

@@ -27,6 +27,7 @@ pub(crate) struct InputConnection {
     pending: Arc<Mutex<PendingReplies>>,
     writer: Arc<AsyncMutex<OwnedWriteHalf>>,
     reader: Mutex<Option<JoinHandle<()>>>,
+    detached: oneshot::Receiver<()>,
     writes: Mutex<Option<oneshot::Receiver<()>>>,
 }
 impl InputConnection {
@@ -70,12 +71,19 @@ impl InputConnection {
         let (read, write) = reader.into_inner().into_split();
         let pending = Arc::new(Mutex::new(PendingReplies::new(CAPACITY)));
         let replies = ReaderReplies(pending.clone());
+        let (ack_detach, detached) = oneshot::channel();
         let task = tokio::spawn(async move {
             let replies = replies;
+            let mut ack_detach = Some(ack_detach);
             let mut reader = BufReader::new(std::io::Cursor::new(buffered).chain(read));
             loop {
                 match socket::read_json_line(&mut reader).await {
                     Ok(Some(frame)) if frame["type"] == "ended" => break,
+                    Ok(Some(frame)) if frame["type"] == "detached" => {
+                        if let Some(ack) = ack_detach.take() {
+                            let _ = ack.send(());
+                        }
+                    }
                     Ok(Some(frame)) => {
                         replies.0.lock().unwrap().resolve(frame);
                     }
@@ -91,6 +99,7 @@ impl InputConnection {
             pending,
             writer: Arc::new(AsyncMutex::new(write)),
             reader: Mutex::new(Some(task)),
+            detached,
             writes: Mutex::new(None),
         })
     }
@@ -131,6 +140,24 @@ impl InputConnection {
             let _ = done.send(());
         });
         Ok(receiver)
+    }
+
+    pub(crate) async fn release(mut self) {
+        if let Some(previous) = self.writes.get_mut().unwrap().take() {
+            let _ = previous.await;
+        }
+        if socket::write_json_line(&mut *self.writer.lock().await, &json!({"cmd":"detach"}))
+            .await
+            .is_ok()
+            && (&mut self.detached).await.is_ok()
+        {
+            // Keep both halves alive until the daemon settles accepted commands.
+            let reader = self.reader.get_mut().unwrap().take().unwrap();
+            tokio::spawn(async move {
+                let _ = reader.await;
+                drop(self);
+            });
+        }
     }
 
     pub(crate) async fn close(&self) {
@@ -184,6 +211,40 @@ fn validate_command(command: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn released_socket_reads_final_receipt_after_detach_ack() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (read, mut write) = server.into_split();
+        let mut read = BufReader::new(read);
+        let request = json!({"id":"run","stage_run_id":"stage","req_id":"bind"});
+        let binding = tokio::spawn(InputConnection::bind_socket(client, request));
+        socket::read_json_line(&mut read).await.unwrap().unwrap();
+        socket::write_json_line(
+            &mut write,
+            &json!({"type":"input_bound","id":"run","stage_run_id":"stage","req_id":"bind"}),
+        )
+        .await
+        .unwrap();
+        let connection = binding.await.unwrap().unwrap();
+        let receipt = connection.enqueue(json!({"cmd":"pause"})).unwrap();
+        let releasing = tokio::spawn(connection.release());
+        let command = socket::read_json_line(&mut read).await.unwrap().unwrap();
+        assert_eq!(command["cmd"], "pause");
+        assert_eq!(
+            socket::read_json_line(&mut read).await.unwrap().unwrap(),
+            json!({"cmd":"detach"})
+        );
+        socket::write_json_line(&mut write, &json!({"type":"detached"}))
+            .await
+            .unwrap();
+        releasing.await.unwrap();
+        let delivered = json!({"type":"delivered","req_id":command["req_id"]});
+        socket::write_json_line(&mut write, &delivered)
+            .await
+            .unwrap();
+        assert_eq!(receipt.await.unwrap().unwrap(), delivered);
+    }
 
     #[test]
     fn payload_cannot_redirect_binding() {

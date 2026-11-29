@@ -475,7 +475,7 @@ async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
         timeout(WAIT, transport.stalled.notified()).await.unwrap();
         let sender = handle.input_sender(&id).unwrap();
         let receipt = if bail_control {
-            sender.try_control("bail".into(), InputControl::Bail)
+            sender.try_control("bail".into(), InputControl::Bail(None))
         } else {
             sender.try_send("bail-text".into(), "bail".into())
         }

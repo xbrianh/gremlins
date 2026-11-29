@@ -156,7 +156,9 @@ without creating a run. Closed/torn-down sessions reject replacement.
   `SessionTaskHandle::bind_input` resolve the live inbox and claim canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
   global/session input and targeted chat receive `controller_busy`. The claim's
   release/drop only releases ownership; session closure also releases its claims.
-  Disconnect never sends resume or other controls.
+  A bound `detach` releases the claim immediately: `detached` acknowledges release,
+  and the socket remains open to deliver outstanding final receipts. Neither
+  detach nor disconnect sends resume or other controls.
 - **Input commands are explicit.** A bound connection accepts only `message`,
   `pause`, `step`, `resume`, and `bail`; it cannot retarget a successor execution.
   Chat input requires the trusted owning session, not a request-supplied session id.

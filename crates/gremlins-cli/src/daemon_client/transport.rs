@@ -45,22 +45,12 @@ pub(crate) trait SessionTransport: Send + Sync {
         session: String,
         request: Value,
     ) -> BoxFuture<'_, Result<Opened, String>>;
-    fn input(&self, execution: Execution, command: Value) -> BoxFuture<'_, Result<Value, String>>;
     fn enqueue_input(
         self: Arc<Self>,
         execution: Execution,
         command: Value,
-    ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<Value, String>>, String>>
-    where
-        Self: 'static,
-    {
-        Box::pin(async move {
-            Ok(
-                Box::pin(async move { self.input(execution, command).await })
-                    as BoxFuture<'static, Result<Value, String>>,
-            )
-        })
-    }
+    ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<Value, String>>, String>>;
+    fn release_input(&self, execution: Execution) -> BoxFuture<'_, ()>;
     fn close(&self) -> BoxFuture<'_, ()>;
 }
 const CAPACITY: usize = 256;

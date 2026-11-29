@@ -183,12 +183,12 @@ enum Payload {
     Control(InputControl),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InputControl {
     Pause,
     Step,
     Resume,
-    Bail,
+    Bail(Option<String>),
 }
 
 #[derive(Debug)]
@@ -395,12 +395,12 @@ pub(crate) struct Control {
 impl Control {
     /// Apply and acknowledge atomically with respect to revocation.
     /// `apply` must not re-enter this inbox or cancel it.
-    pub(crate) fn incorporate(self, apply: impl FnOnce(&str, InputControl)) -> bool {
+    pub(crate) fn incorporate(self, apply: impl FnOnce(&str, &InputControl)) -> bool {
         let mut state = self.shared.state.lock().unwrap();
         if !state.pending.contains_key(&self.id) {
             return false;
         }
-        apply(&self.request_id, self.control);
+        apply(&self.request_id, &self.control);
         if let Some(receipt) = state.pending.remove(&self.id) {
             let _ = receipt.send(Delivery::Delivered);
         }
@@ -504,9 +504,11 @@ mod tests {
             InputControl::Pause,
             InputControl::Step,
             InputControl::Resume,
-            InputControl::Bail,
+            InputControl::Bail(Some("stop".into())),
         ] {
-            let receipt = sender.try_control("request".into(), control).unwrap();
+            let receipt = sender
+                .try_control("request".into(), control.clone())
+                .unwrap();
             assert!(receiver.pending());
             receiver.wait_pending().await;
             let InputCommand::Control(command) = receiver.recv().await.unwrap() else {
@@ -515,7 +517,7 @@ mod tests {
             assert!(!receiver.pending());
             assert!(command.incorporate(|id, value| {
                 assert_eq!(id, "request");
-                assert_eq!(value, control);
+                assert_eq!(value, &control);
             }));
             assert_eq!(receipt.await.unwrap(), Delivery::Delivered);
         }
@@ -525,7 +527,7 @@ mod tests {
         drop(receiver.try_recv().unwrap());
         assert_eq!(dropped.await.unwrap(), Delivery::NotDelivered);
         let revoked = sender
-            .try_control("revoke".into(), InputControl::Bail)
+            .try_control("revoke".into(), InputControl::Bail(None))
             .unwrap();
         let InputCommand::Control(command) = receiver.try_recv().unwrap() else {
             panic!("expected control");

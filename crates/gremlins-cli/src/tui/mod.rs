@@ -179,6 +179,7 @@ struct AttachmentFrame {
 struct Attachment {
     generation: u64,
     control_sequence: u64,
+    input_execution: Option<crate::daemon_client::Execution>,
     subscription: Option<u64>,
     target: Option<Target>,
     execution: Option<crate::daemon_client::Execution>,
@@ -219,7 +220,26 @@ impl SequenceRanges {
 }
 
 impl Attachment {
+    fn track_input(
+        &mut self,
+        session: &Arc<DaemonSession>,
+        execution: &crate::daemon_client::Execution,
+    ) {
+        if self.input_execution.as_ref() != Some(execution) {
+            self.release_input();
+            self.input_execution = Some(execution.clone());
+            self.session = Some(session.clone());
+        }
+    }
+
+    fn release_input(&mut self) {
+        if let (Some(session), Some(execution)) = (&self.session, self.input_execution.take()) {
+            session.release_input(execution);
+        }
+    }
+
     fn invalidate(&mut self, app: &mut App) {
+        self.release_input();
         app.abandon_pipeline_replay();
         if let (Some(session), Some(id)) = (self.session.clone(), self.subscription.take()) {
             tokio::spawn(async move {
@@ -361,7 +381,7 @@ fn route_submission<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
     session: &Arc<DaemonSession>,
-    _attachment: &Attachment,
+    attachment: &mut Attachment,
 ) -> bool {
     if app.input.is_empty() {
         return true;
@@ -381,6 +401,7 @@ fn route_submission<B: ratatui::backend::Backend>(
             execution,
             text,
         } => {
+            attachment.track_input(session, &execution);
             app.take_input();
             app.clear_completion();
             live.reset_input_scroll();
@@ -438,6 +459,7 @@ fn selected_control<B: ratatui::backend::Backend>(
         if let (Some(session), Some(execution)) =
             (attachment.session.clone(), attachment.execution.clone())
         {
+            attachment.track_input(&session, &execution);
             session.request_async(serde_json::json!({"kind":"control","target":encode_target(&app.selected_target),
                 "generation":attachment.generation,"command":op,
                 "execution":{"run_id":execution.run_id,"stage_run_id":execution.stage_run_id,"nonce":execution.nonce}}),
@@ -629,6 +651,7 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
             app.conversations.set_execution(target.clone(), None);
             app.set_conversation_status(target.clone(), ConversationStatus::Ended);
             if attachment.target.as_ref() == Some(&target) {
+                attachment.release_input();
                 attachment.execution = None;
             }
         } else if (attachment.target.as_ref() != Some(&target) || attachment.execution.is_none())
@@ -2115,7 +2138,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             let command = dispatch(app.input.text());
-                            if command.is_none() && route_submission(&mut app, live_area, &client, &attachment) {
+                            if command.is_none() && route_submission(&mut app, live_area, &client, &mut attachment) {
                                 continue;
                             }
 
