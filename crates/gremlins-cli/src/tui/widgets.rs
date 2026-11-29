@@ -143,6 +143,9 @@ pub struct RenderContext<'a> {
     pub conversation_status: ConversationStatus,
     /// The daemon-derived run table (source of truth for the runs view).
     pub active_runs: &'a HashMap<String, ActiveRun>,
+    /// App-owned row order, shared with watch navigation.
+    pub watch_ids: Vec<String>,
+    pub live_executions: &'a HashMap<String, super::app::LiveExecution>,
     /// Highlighted gremlin id on the `/watch` screen.
     pub watch_selection: Option<&'a str>,
     /// Gremlin whose inline watch stream pane is open, if any.
@@ -4954,6 +4957,8 @@ mod tests {
 
     fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> {
         static EMPTY: std::sync::OnceLock<HashMap<String, ActiveRun>> = std::sync::OnceLock::new();
+        static EXECUTIONS: std::sync::OnceLock<HashMap<String, super::super::app::LiveExecution>> =
+            std::sync::OnceLock::new();
         RenderContext {
             input,
             cursor,
@@ -4967,6 +4972,8 @@ mod tests {
             chat_run_id: None,
             conversation_status: ConversationStatus::Idle,
             active_runs: EMPTY.get_or_init(HashMap::new),
+            watch_ids: Vec::new(),
+            live_executions: EXECUTIONS.get_or_init(HashMap::new),
             watch_selection: None,
             watch_following: None,
             watch_follow_error: None,

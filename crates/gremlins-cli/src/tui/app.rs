@@ -987,15 +987,17 @@ impl App {
 
     /// Move the watch selection through the stable-sorted id list.
     pub fn watch_move(&mut self, delta: i32) {
-        self.ensure_watch_selection();
-        let Some(selected) = self.watch_selection.as_ref() else {
-            return;
-        };
         let ids = self.watch_ids();
-        let Some(current) = ids.iter().position(|id| id == selected) else {
+        if ids.is_empty() {
+            self.watch_selection = None;
             return;
-        };
-        let next = (current as i64 + delta as i64).clamp(0, ids.len().saturating_sub(1) as i64);
+        }
+        let current = self
+            .watch_selection
+            .as_ref()
+            .and_then(|selected| ids.iter().position(|id| id == selected))
+            .unwrap_or(0);
+        let next = (current as i64 + delta as i64).clamp(0, (ids.len() - 1) as i64);
         self.watch_selection = Some(ids[next as usize].clone());
     }
 
@@ -1421,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_replays_preserve_live_updates_and_isolate_incomplete_cuts() {
+    fn frozen_replay_snapshots_are_immutable() {
         use super::PipelineSource::{Inline, Passive};
         for incomplete in [Passive, Inline] {
             for gap in [false, true] {
@@ -1433,6 +1435,7 @@ mod tests {
                     app.observe_inline_pipeline_frame(&start);
                     app.observe_live_pipeline_frame(&boundary("started", true));
                     app.observe_live_pipeline_frame(&boundary("ended", false));
+                    let frozen = app.watch_ids();
                     for source in [Passive, Inline] {
                         app.observe_pipeline_frame_from(source, &boundary("ended", true));
                         app.observe_pipeline_frame_from(source, &boundary("started", false));
@@ -1443,12 +1446,14 @@ mod tests {
                         };
                         app.observe_pipeline_frame_from(source, &boundary(candidate, true));
                     }
+                    assert_eq!(app.watch_ids(), frozen);
                     if gap {
                         app.observe_pipeline_frame_from(
                             incomplete,
                             &serde_json::json!({"type":"history_gap"}),
                         );
                     }
+                    assert_eq!(app.watch_ids(), frozen);
                     let second = if first == Passive { Inline } else { Passive };
                     for source in [first, second] {
                         app.observe_pipeline_frame_from(
@@ -1457,57 +1462,24 @@ mod tests {
                                 "type":"replay_checkpoint", "complete": gap || source != incomplete
                             }),
                         );
-                        assert!(app
+                        let mut actual: Vec<_> = app
                             .live_executions
                             .values()
-                            .any(|e| e.stage_run_id == "started"));
-                        assert!(app
-                            .live_executions
-                            .values()
-                            .all(|e| e.stage_run_id != "ended" && e.stage_run_id != "incomplete"));
+                            .map(|e| e.stage_run_id.as_str())
+                            .collect();
+                        actual.sort_unstable();
+                        let expected = if source != incomplete || source == second {
+                            vec!["complete", "started"]
+                        } else {
+                            vec!["started"]
+                        };
+                        assert_eq!(actual, expected);
+                        assert!(!app.replay_executions.contains_key(&source));
                     }
-                    assert_eq!(app.live_executions.len(), 2);
-                    assert!(app
-                        .live_executions
-                        .values()
-                        .any(|e| e.stage_run_id == "complete"));
                     assert!(app.replay_executions.is_empty());
                 }
             }
         }
-    }
-
-    #[test]
-    fn run_row_selection_does_not_resolve_current_stage() {
-        let mut app = super::App::new();
-        let mut run = super::ActiveRun::new("running");
-        run.stage = "work".into();
-        app.active_runs.insert("run".into(), run);
-        app.watch_selection = Some("run".into());
-        assert_eq!(
-            app.watch_target(),
-            Some(super::Target::Run {
-                run_id: "run".into(),
-            })
-        );
-    }
-
-    #[test]
-    fn session_chat_run_row_is_distinct_from_its_invocation() {
-        let mut app = super::App::new();
-        app.set_chat_run_id("run".into());
-        app.active_runs
-            .insert("run".into(), super::ActiveRun::new("running"));
-        app.watch_selection = Some("run".into());
-        assert_eq!(app.watch_target(), Some(app.session_chat_target()));
-        assert!(app.is_session_chat(&app.watch_target().unwrap()));
-        app.observe_live_pipeline_frame(&boundary("session-chat-turn", true));
-        let execution = app.live_executions.values().next().unwrap();
-        let target = execution.target();
-        app.watch_selection = Some(execution.key());
-        assert!(!app.is_session_chat(&target));
-        assert_ne!(target, app.session_chat_target());
-        assert_eq!(app.watch_target(), Some(target));
     }
 
     #[test]
@@ -1526,7 +1498,16 @@ mod tests {
         assert_eq!(app.watch_run_id(&child), Some("run"));
         app.ensure_watch_selection();
         assert_eq!(app.watch_target(), Some(app.session_chat_target()));
-        app.active_runs.insert("run".into(), ActiveRun::new("done"));
+        assert!(app.is_session_chat(&app.watch_target().unwrap()));
+        app.watch_selection = Some(child);
+        let target = app.live_executions.values().next().unwrap().target();
+        assert_eq!(app.watch_target(), Some(target.clone()));
+        assert!(!app.is_session_chat(&target));
+        let mut run = ActiveRun::new("running");
+        run.stage = "work".into();
+        app.active_runs.insert("run".into(), run);
+        app.watch_selection = Some("run".into());
+        assert_eq!(app.watch_target(), Some(app.session_chat_target()));
         assert_eq!(app.watch_ids().iter().filter(|id| *id == "run").count(), 1);
     }
 
@@ -1608,70 +1589,7 @@ mod tests {
     }
 
     #[test]
-    fn live_notifications_survive_complete_and_incomplete_replay() {
-        for complete in [false, true] {
-            for gap in [false, true] {
-                let mut app = super::App::new();
-                app.observe_live_pipeline_frame(&boundary("ended", true));
-                app.observe_pipeline_frame(&serde_json::json!({
-                    "type":"watched", "replay":true, "id":"run"
-                }));
-                app.observe_pipeline_frame(&boundary("ended", true));
-                app.observe_pipeline_frame(&boundary("started", false));
-                app.observe_live_pipeline_frame(&boundary("started", true));
-                app.observe_live_pipeline_frame(&boundary("ended", false));
-                // Older replay records must not undo the live notifications.
-                app.observe_pipeline_frame(&boundary("ended", true));
-                app.observe_pipeline_frame(&boundary("started", false));
-                assert_eq!(app.live_executions.len(), 1);
-                assert!(app
-                    .live_executions
-                    .values()
-                    .all(|e| e.stage_run_id == "started"));
-                if gap {
-                    app.observe_pipeline_frame(&serde_json::json!({"type":"history_gap"}));
-                }
-                app.observe_pipeline_frame(&serde_json::json!({
-                    "type":"replay_checkpoint", "complete":complete
-                }));
-                assert_eq!(app.live_executions.len(), 1);
-                assert!(app
-                    .live_executions
-                    .values()
-                    .all(|e| e.stage_run_id == "started"));
-            }
-        }
-    }
-
-    #[test]
-    fn repeated_agent_and_exec_starts_are_selectable_and_pins_survive_delayed_end() {
-        for stage_type in ["agent", "exec"] {
-            let mut app = super::App::new();
-            app.active_runs
-                .insert("run".into(), super::ActiveRun::new("running"));
-            let mut start = boundary("old", true);
-            start["stage_type"] = serde_json::json!(stage_type);
-            app.observe_live_pipeline_frame(&start);
-            let old = app.live_executions.values().next().unwrap().clone();
-            app.watch_selection = Some(old.key());
-            assert_eq!(app.watch_target(), Some(old.target()));
-            app.select_composer(old.target());
-            app.observe_live_pipeline_frame(&boundary("old", false));
-            start["stage_run_id"] = serde_json::json!("replacement");
-            app.observe_live_pipeline_frame(&start);
-            let replacement = app.live_executions.values().next().unwrap().clone();
-            app.watch_selection = Some(replacement.key());
-            assert_eq!(app.watch_target(), Some(replacement.target()));
-            assert_eq!(replacement.stage_type, stage_type);
-            app.observe_live_pipeline_frame(&boundary("old", false));
-            assert_eq!(app.live_executions.len(), 1);
-            assert_eq!(app.watch_target(), Some(replacement.target()));
-            assert_eq!(app.selected_target, old.target());
-        }
-    }
-
-    #[test]
-    fn concurrent_review_and_build_siblings_are_selectable_while_live() {
+    fn invocation_siblings_repeats_exact_removal_and_pinned_identity() {
         for stage_type in ["agent", "exec"] {
             let mut app = super::App::new();
             app.active_runs
@@ -1682,9 +1600,13 @@ mod tests {
                 start["stage_type"] = serde_json::json!(stage_type);
                 app.observe_live_pipeline_frame(&start);
             }
-            assert_eq!(app.live_executions.len(), 2);
+            let mut repeat = boundary("repeat", true);
+            repeat["stage"] = serde_json::json!("build");
+            repeat["stage_type"] = serde_json::json!(stage_type);
+            app.observe_live_pipeline_frame(&repeat);
+            assert_eq!(app.live_executions.len(), 3);
             let rows = app.watch_ids();
-            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.len(), 5);
             let mut selections = Vec::new();
             for (stage, id) in [("review", "review-1"), ("build", "build-1")] {
                 let execution = app
@@ -1703,44 +1625,38 @@ mod tests {
                     stage_run_id: id.into(),
                 };
                 assert_eq!(app.watch_target(), Some(target.clone()));
-                assert_eq!(app.live_executions.len(), 2);
+                assert_eq!(app.live_executions.len(), 3);
                 selections.push((key, target));
             }
             assert_ne!(selections[0].0, selections[1].0);
             assert_ne!(selections[0].1, selections[1].1);
+            let (key, pinned) = &selections[1];
+            app.select_composer(pinned.clone());
+            let mut end = boundary("review-1", false);
+            end["stage"] = serde_json::json!("review");
+            app.observe_live_pipeline_frame(&end);
+            assert_eq!(app.watch_selection.as_ref(), Some(key));
+            end["stage"] = serde_json::json!("build");
+            end["stage_run_id"] = serde_json::json!("build-1");
+            app.observe_live_pipeline_frame(&end);
+            let mut replacement = end.clone();
+            replacement["active"] = serde_json::json!(true);
+            replacement["stage_run_id"] = serde_json::json!("replacement");
+            replacement["stage_type"] = serde_json::json!(stage_type);
+            app.observe_live_pipeline_frame(&replacement);
+            app.observe_live_pipeline_frame(&end); // delayed end cannot remove replacement
+            let execution = app
+                .live_executions
+                .values()
+                .find(|e| e.stage_run_id == "replacement")
+                .unwrap()
+                .clone();
+            app.watch_selection = Some(execution.key());
+            assert_eq!(execution.stage_type, stage_type);
+            assert_eq!(app.watch_target(), Some(execution.target()));
+            assert_eq!(app.selected_target, *pinned);
+            assert_eq!(app.live_executions.len(), 2);
         }
-    }
-
-    #[test]
-    fn invocation_siblings_repeats_and_exact_removal() {
-        let mut app = super::App::new();
-        app.active_runs
-            .insert("run".into(), super::ActiveRun::new("running"));
-        for id in ["a", "b"] {
-            app.observe_pipeline_frame(&boundary(id, true));
-        }
-        assert_eq!(app.live_executions.len(), 2);
-        assert_eq!(app.watch_ids().len(), 4);
-        let key = app
-            .live_executions
-            .iter()
-            .find(|(_, e)| e.stage_run_id == "a")
-            .unwrap()
-            .0
-            .clone();
-        app.watch_selection = Some(key.clone());
-        assert_eq!(app.watch_run_id(&key), Some("run"));
-        assert!(
-            matches!(app.watch_target(), Some(super::Target::Invocation { stage_run_id, .. }) if stage_run_id == "a")
-        );
-        app.observe_pipeline_frame(&boundary("b", false));
-        assert_eq!(app.watch_selection.as_ref(), Some(&key));
-        app.observe_pipeline_frame(&boundary("c", true));
-        app.observe_pipeline_frame(&boundary("b", false));
-        assert_eq!(app.live_executions.len(), 2);
-        app.observe_pipeline_frame(&boundary("a", false));
-        assert_eq!(app.live_executions.len(), 1);
-        assert!(app.live_executions.values().all(|e| e.stage_run_id == "c"));
     }
 
     #[test]
@@ -2131,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_ids_sorts_running_first_then_id() {
+    fn watch_order_grouping_orphans_and_navigation() {
         let mut app = App::new();
         app.chat_run_id = None;
         app.on_run_started("b".into(), "def".into(), "run".into());
@@ -2139,31 +2055,54 @@ mod tests {
         app.on_run_started("c".into(), "def".into(), "run".into());
         app.on_run_completed("a".into());
         app.on_run_failed("c".into());
+        app.on_run_started("d".into(), "def".into(), "run".into());
 
-        // `b` is the only running gremlin; done/failed `a`/`c` follow, sorted
-        // by id within the non-running group.
-        assert_eq!(
-            app.watch_ids(),
-            vec!["b".to_string(), "a".to_string(), "c".to_string()]
-        );
-    }
-
-    #[test]
-    fn ensure_watch_selection_picks_first_and_falls_back_to_finished() {
-        let mut app = App::new();
+        assert_eq!(app.watch_selection.as_deref(), Some("b"));
+        let mut children = Vec::new();
+        for (run, id) in [("a", "z"), ("a", "a"), ("orphan", "z"), ("orphan", "a")] {
+            let mut frame = boundary(id, true);
+            frame["run_id"] = serde_json::json!(run);
+            app.observe_live_pipeline_frame(&frame);
+            children.push(
+                app.live_executions
+                    .values()
+                    .find(|e| e.run_id == run && e.stage_run_id == id)
+                    .unwrap()
+                    .key(),
+            );
+        }
+        let rows = vec![
+            "b".to_owned(),
+            "d".to_owned(),
+            "a".to_owned(),
+            children[1].clone(),
+            children[0].clone(),
+            "c".to_owned(),
+            children[3].clone(),
+            children[2].clone(),
+        ];
+        assert_eq!(app.watch_ids(), rows);
+        for row in &rows[1..] {
+            app.watch_move(1);
+            assert_eq!(app.watch_selection.as_ref(), Some(row));
+        }
+        app.watch_move(i32::MAX);
+        assert_eq!(app.watch_selection.as_ref(), rows.last());
+        app.watch_move(i32::MIN);
+        assert_eq!(app.watch_selection.as_deref(), Some("b"));
+        app.watch_selection = Some("stale".into());
+        app.watch_move(1); // repair to first, then move
+        assert_eq!(app.watch_selection.as_deref(), Some("d"));
+        app.active_runs.clear();
+        app.live_executions.clear();
+        app.ensure_watch_selection();
         assert_eq!(app.watch_selection, None);
-
-        // An unknown-id failure inserts a finished run; with nothing running
-        // the selection must still point at it rather than nothing.
-        app.on_run_failed("f".into());
+        app.watch_move(1);
+        assert_eq!(app.watch_selection, None);
+        app.on_run_failed("f".into()); // finished-only fallback
         assert_eq!(app.watch_selection.as_deref(), Some("f"));
-
-        // A stable selection is not yanked away when a new run starts.
         app.on_run_started("r".into(), "def".into(), "run".into());
         assert_eq!(app.watch_selection.as_deref(), Some("f"));
-
-        // Once the selected run leaves the list, selection falls back to the
-        // first listed id (running runs sort first → "r").
         app.active_runs.remove("f");
         app.ensure_watch_selection();
         assert_eq!(app.watch_selection.as_deref(), Some("r"));
@@ -2309,28 +2248,5 @@ mod tests {
             Some(2_500),
             "absent turn usage should preserve the prior turn's cached tokens"
         );
-    }
-
-    #[test]
-    fn watch_move_steps_and_clamps() {
-        let mut app = App::new();
-        app.chat_run_id = None;
-        app.on_run_started("b".into(), "def".into(), "run".into());
-        app.on_run_started("a".into(), "def".into(), "run".into());
-        app.on_run_started("c".into(), "def".into(), "run".into());
-        // First insert pins the selection; later inserts don't move it.
-        assert_eq!(app.watch_selection.as_deref(), Some("b"));
-
-        app.watch_move(1);
-        assert_eq!(app.watch_selection.as_deref(), Some("c"));
-        app.watch_move(1); // clamped at the end
-        assert_eq!(app.watch_selection.as_deref(), Some("c"));
-
-        app.watch_move(-1);
-        assert_eq!(app.watch_selection.as_deref(), Some("b"));
-        app.watch_move(-1);
-        assert_eq!(app.watch_selection.as_deref(), Some("a"));
-        app.watch_move(-1); // clamped at the start
-        assert_eq!(app.watch_selection.as_deref(), Some("a"));
     }
 }

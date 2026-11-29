@@ -3157,81 +3157,43 @@ mod attachment_tests {
 
     #[test]
     fn aggregate_sibling_completion_and_reset_are_isolated() {
-        let mut app = App::new();
-        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
-        let target = Target::Run {
-            run_id: "run".into(),
-        };
-        live.select_conversation(&mut app, target.clone());
-        let mut attachment = Attachment::default();
-        passive_sibling_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            &target,
-            "a",
-            1,
-            "stream_chunk",
-            "alpha",
-        );
-        passive_sibling_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            &target,
-            "b",
-            2,
-            "stream_chunk",
-            "beta",
-        );
-        let rendered = rendered_attachment(&mut live, &app);
-        assert_eq!(rendered.matches("alpha").count(), 1, "{rendered}");
-        assert_eq!(rendered.matches("beta").count(), 1, "{rendered}");
-        passive_sibling_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            &target,
-            "a",
-            3,
-            "done",
-            "alpha",
-        );
-        let rendered = rendered_attachment(&mut live, &app);
-        assert_eq!(rendered.matches("alpha").count(), 1, "{rendered}");
-        assert_eq!(rendered.matches("beta").count(), 1, "{rendered}");
+        let (mut app, mut live, mut attachment, target) = correction_fixture();
         let b = Target::Invocation {
             run_id: "run".into(),
             stage: "review".into(),
             stage_run_id: "b".into(),
         };
-        live.with_invocation_transcript(&target, &b, |transcript, _| {
-            assert_eq!(transcript.response_accumulator(), "beta");
-        });
-        passive_sibling_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            &target,
-            "a",
-            4,
-            "stream_reset",
-            "",
-        );
-        live.with_invocation_transcript(&target, &b, |transcript, _| {
-            assert_eq!(transcript.response_accumulator(), "beta");
-        });
-        passive_sibling_frame(
-            &mut app,
-            &mut live,
-            &mut attachment,
-            &target,
-            "b",
-            5,
-            "done",
-            "beta",
-        );
+        for (invocation, sequence, kind, text) in [
+            ("a", 1, "stream_chunk", "alpha"),
+            ("b", 2, "stream_chunk", "beta"),
+            ("a", 3, "done", "alpha"),
+            ("a", 4, "stream_reset", ""),
+            ("b", 5, "done", "beta"),
+        ] {
+            passive_sibling_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                &target,
+                invocation,
+                sequence,
+                kind,
+                text,
+            );
+            if sequence == 2 || sequence == 3 {
+                let rendered = rendered_attachment(&mut live, &app);
+                for text in ["alpha", "beta"] {
+                    assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+                }
+            }
+            if sequence == 3 || sequence == 4 {
+                live.with_invocation_transcript(&target, &b, |transcript, _| {
+                    assert_eq!(transcript.response_accumulator(), "beta");
+                });
+            }
+        }
         let rendered = rendered_attachment(&mut live, &app);
+        assert_eq!(rendered.matches("alpha").count(), 1, "{rendered}");
         assert_eq!(rendered.matches("beta").count(), 1, "{rendered}");
     }
 
@@ -3268,18 +3230,22 @@ mod attachment_tests {
     }
 
     #[test]
-    fn failed_native_delivery_preserves_draft_and_renders_error() {
+    fn failed_native_delivery_preserves_draft_renders_once_and_allows_retry() {
         let (mut app, mut live, _, target) = correction_fixture();
-        let id = pending_correction(&mut app, &target, "keep this correction");
-        let receipt = app
-            .finish_delivery(id, Err("input disconnected".into()))
-            .unwrap();
-        live.show_receipt(&app, receipt);
-        assert_eq!(app.input.text(), "keep this correction");
+        let id = pending_correction(&mut app, &target, "unique correction");
+        for _ in 0..2 {
+            if let Some(receipt) = app.finish_delivery(id, Err("input disconnected".into())) {
+                live.show_receipt(&app, receipt);
+            }
+        }
+        assert_eq!(app.input.text(), "unique correction");
+        app.clear_input();
         let rendered = rendered_attachment(&mut live, &app);
-        assert!(rendered.contains("correction: keep this correction"));
-        assert!(rendered.contains("input disconnected"));
-        let retry = pending_correction(&mut app, &target, "keep this correction");
+        assert!(rendered.contains("correction: unique correction"));
+        for text in ["unique correction", "input disconnected"] {
+            assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+        }
+        let retry = pending_correction(&mut app, &target, "unique correction");
         assert_ne!(retry, id);
     }
 
@@ -3347,30 +3313,6 @@ mod attachment_tests {
         let rendered = rendered_attachment(&mut live, &app);
         assert!(!rendered.contains("correction:"));
         assert!(app.finish_delivery(id, Ok(())).is_none());
-    }
-
-    #[test]
-    fn repeated_correction_rejections_render_once() {
-        let (mut app, mut live, _, target) = correction_fixture();
-        let id = pending_correction(&mut app, &target, "unique correction");
-        for _ in 0..2 {
-            if let Some(receipt) = app.finish_delivery(id, Err("delivery rejected".into())) {
-                live.show_receipt(&app, receipt);
-            }
-        }
-        assert_eq!(app.input.text(), "unique correction");
-        app.clear_input();
-        let rendered = rendered_attachment(&mut live, &app);
-        assert_eq!(
-            rendered.matches("delivery rejected").count(),
-            1,
-            "{rendered}"
-        );
-        assert_eq!(
-            rendered.matches("unique correction").count(),
-            1,
-            "{rendered}"
-        );
     }
 
     #[test]
@@ -4505,42 +4447,22 @@ mod tests {
     // ── watch_key_action ──
 
     #[test]
-    fn watch_key_action_enters_runs_from_chat() {
-        let app = App::new();
-        assert_eq!(watch_key_action(&app), WatchKeyAction::EnterRuns);
-    }
-
-    #[test]
-    fn watch_key_action_opens_selected_run_pane() {
+    fn watch_key_actions_follow_screen_selection_and_search_state() {
         let mut app = App::new();
+        assert_eq!(watch_key_action(&app), WatchKeyAction::EnterRuns);
         app.screen = Screen::Runs;
+        assert_eq!(watch_key_action(&app), WatchKeyAction::ExitToChat);
         app.watch_selection = Some("gr-1".to_string());
         assert_eq!(
             watch_key_action(&app),
             WatchKeyAction::OpenPane("gr-1".to_string())
         );
-    }
-
-    #[test]
-    fn watch_key_action_closes_open_pane_before_selection() {
-        let mut app = App::new();
-        app.screen = Screen::Runs;
-        app.watch_selection = Some("gr-1".to_string());
         app.watch_following = Some("gr-1".to_string());
         assert_eq!(watch_key_action(&app), WatchKeyAction::ClosePane);
-    }
-
-    #[test]
-    fn watch_key_action_exits_to_chat_when_runs_table_is_empty() {
-        let mut app = App::new();
-        app.screen = Screen::Runs;
-        assert_eq!(watch_key_action(&app), WatchKeyAction::ExitToChat);
-    }
-
-    #[test]
-    fn watch_key_action_is_inert_during_history_search() {
-        let mut app = App::new();
-        app.enter_search();
-        assert_eq!(watch_key_action(&app), WatchKeyAction::NoOp);
+        for screen in [Screen::Runs, Screen::Chat] {
+            app.screen = screen;
+            app.enter_search();
+            assert_eq!(watch_key_action(&app), WatchKeyAction::NoOp);
+        }
     }
 }
