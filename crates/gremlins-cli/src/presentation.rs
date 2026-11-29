@@ -1,0 +1,210 @@
+//! Shared usage parsing and presentation. Depends only on std and serde_json.
+
+/// Read a canonical nonnegative integer counter from a usage object.
+pub(crate) fn usage_field(usage: Option<&serde_json::Value>, field: &str) -> Option<u64> {
+    usage.and_then(|v| v.get(field)).and_then(|v| v.as_u64())
+}
+
+/// Parsed usage counters, preserving the distinction between zero and missing.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Usage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub turns: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    /// Cost is supplied separately because callers may store it outside usage.
+    pub fn from_json(usage: Option<&serde_json::Value>, cost: Option<f64>) -> Self {
+        Self {
+            prompt_tokens: usage_field(usage, "prompt_tokens"),
+            completion_tokens: usage_field(usage, "completion_tokens"),
+            reasoning_tokens: usage_field(usage, "reasoning_tokens"),
+            cached_input_tokens: usage_field(usage, "cached_input_tokens"),
+            cache_creation_input_tokens: usage_field(usage, "cache_creation_input_tokens"),
+            turns: usage_field(usage, "turns"),
+            cost_usd: cost,
+        }
+    }
+
+    /// Prompt, completion, reasoning, cache ratio, cache creation, turns, cost.
+    /// The cache denominator may differ from the displayed cumulative prompt count.
+    pub fn cells(&self, cache_prompt: Option<u64>) -> [String; 7] {
+        let [prompt, completion, reasoning, cache, cost] = self.summary_cells(cache_prompt);
+        [
+            prompt,
+            completion,
+            reasoning,
+            cache,
+            format_token_count(self.cache_creation_input_tokens),
+            self.turns
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into()),
+            cost,
+        ]
+    }
+
+    /// Prompt, completion, reasoning, cache ratio, cost, using the supplied cache denominator.
+    pub fn summary_cells(&self, cache_prompt: Option<u64>) -> [String; 5] {
+        [
+            format_token_count(self.prompt_tokens),
+            format_token_count(self.completion_tokens),
+            format_token_count(self.reasoning_tokens),
+            format_cache_pct(cache_prompt, self.cached_input_tokens),
+            format_cost_usd(self.cost_usd),
+        ]
+    }
+}
+
+pub(crate) fn format_token_count(v: Option<u64>) -> String {
+    match v {
+        Some(n) => {
+            let s = n.to_string();
+            let mut result = String::new();
+            for (i, c) in s.chars().rev().enumerate() {
+                if i > 0 && i % 3 == 0 {
+                    result.push(',');
+                }
+                result.push(c);
+            }
+            result.chars().rev().collect()
+        }
+        None => "-".to_string(),
+    }
+}
+
+pub(crate) fn format_cache_pct(prompt: Option<u64>, cached: Option<u64>) -> String {
+    match (prompt, cached) {
+        (Some(p), Some(c)) if p > 0 => format!("{:.0}%", (c as f64 / p as f64) * 100.0),
+        _ => "-".to_string(),
+    }
+}
+
+pub(crate) fn format_cost_usd(v: Option<f64>) -> String {
+    match v {
+        Some(c) => format!("${c:.4}"),
+        None => "-".to_string(),
+    }
+}
+
+/// Compact counts: raw below 1000, one-decimal thousands, two-decimal
+/// millions (trimming the second decimal when zero). Promote at 999_950.
+pub(crate) fn compact_tokens(value: Option<u64>) -> String {
+    match value {
+        None => "-".to_string(),
+        Some(v) if v < 1_000 => v.to_string(),
+        Some(v) if v < 999_950 => format!("{:.1}k", v as f64 / 1_000.0),
+        Some(v) => {
+            let s = format!("{:.2}M", v as f64 / 1_000_000.0);
+            if s.ends_with("0M") && s.as_bytes()[s.len() - 4] == b'.' {
+                let mut trimmed = s.into_bytes();
+                trimmed.remove(trimmed.len() - 2);
+                String::from_utf8(trimmed).unwrap()
+            } else {
+                s
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn missing_and_malformed_counters_are_absent() {
+        for value in [json!(null), json!(false), json!(42), json!([]), json!({})] {
+            assert_eq!(Usage::from_json(Some(&value), None), Usage::default());
+        }
+        assert_eq!(Usage::from_json(None, None), Usage::default());
+        let malformed = json!({
+            "prompt_tokens": -1, "completion_tokens": "12", "reasoning_tokens": 1.5,
+            "cached_input_tokens": false, "cache_creation_input_tokens": [], "turns": null,
+            "cost_usd": 99
+        });
+        assert_eq!(Usage::from_json(Some(&malformed), None), Usage::default());
+    }
+
+    #[test]
+    fn zero_is_not_missing_and_cost_is_supplied_separately() {
+        let value = json!({
+            "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0,
+            "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0
+        });
+        let usage = Usage::from_json(Some(&value), Some(0.0));
+        assert_eq!(usage.cached_input_tokens, Some(0));
+        assert_eq!(
+            usage.cells(usage.prompt_tokens),
+            ["0", "0", "0", "-", "0", "0", "$0.0000"]
+        );
+        assert_eq!(Usage::default().cells(None), ["-"; 7]);
+    }
+
+    #[test]
+    fn cell_order_and_cache_ratios() {
+        let value = json!({
+            "prompt_tokens": 1000, "completion_tokens": 2000, "reasoning_tokens": 3000,
+            "cached_input_tokens": 250, "cache_creation_input_tokens": 4000, "turns": 5000
+        });
+        let usage = Usage::from_json(Some(&value), Some(1.25));
+        assert_eq!(
+            usage.cells(usage.prompt_tokens),
+            ["1,000", "2,000", "3,000", "25%", "4,000", "5000", "$1.2500"]
+        );
+        assert_eq!(
+            usage.summary_cells(usage.prompt_tokens),
+            ["1,000", "2,000", "3,000", "25%", "$1.2500"]
+        );
+        assert_eq!(format_cache_pct(Some(3), Some(1)), "33%");
+        assert_eq!(format_cache_pct(Some(10), Some(15)), "150%");
+        assert_eq!(format_cache_pct(Some(10), Some(0)), "0%");
+        assert_eq!(format_cache_pct(None, Some(1)), "-");
+        assert_eq!(format_cache_pct(Some(10), None), "-");
+    }
+
+    #[test]
+    fn cache_denominator_is_independent_of_displayed_prompt() {
+        let usage = Usage {
+            prompt_tokens: Some(10_000),
+            cached_input_tokens: Some(750),
+            ..Usage::default()
+        };
+        for (denominator, expected_cache) in [(Some(1_000), "75%"), (Some(0), "-"), (None, "-")] {
+            let summary = usage.summary_cells(denominator);
+            let full = usage.cells(denominator);
+            assert_eq!(summary[0], "10,000");
+            assert_eq!(summary[3], expected_cache);
+            assert_eq!(full[0], summary[0]);
+            assert_eq!(full[3], summary[3]);
+        }
+    }
+
+    #[test]
+    fn formatting_boundaries() {
+        for (value, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1000, "1.0k"),
+            (999_949, "999.9k"),
+            (999_950, "1.0M"),
+            (1_230_000, "1.23M"),
+            (1_200_000, "1.2M"),
+        ] {
+            assert_eq!(compact_tokens(Some(value)), expected);
+        }
+        assert_eq!(compact_tokens(None), "-");
+        assert_eq!(format_token_count(Some(999)), "999");
+        assert_eq!(format_token_count(Some(1000)), "1,000");
+        assert_eq!(
+            format_token_count(Some(u64::MAX)),
+            "18,446,744,073,709,551,615"
+        );
+        assert_eq!(format_cost_usd(Some(1.23456)), "$1.2346");
+        assert_eq!(format_cost_usd(None), "-");
+    }
+}

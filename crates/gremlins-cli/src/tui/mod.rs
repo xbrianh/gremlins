@@ -44,6 +44,9 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
 use crate::display;
+use crate::presentation::{compact_tokens, format_cache_pct, usage_field, Usage};
+#[cfg(test)]
+use crate::presentation::{format_cost_usd, format_token_count};
 
 use app::{App, ComposerAction, ConversationStatus, Screen, Target};
 use commands::{dispatch, CommandResult};
@@ -1329,11 +1332,6 @@ fn parse_chat_model(resp: &serde_json::Value) -> Result<Option<String>, String> 
     }
 }
 
-/// Read a canonical token/cache field from a usage object.
-fn usage_field(usage: Option<&serde_json::Value>, field: &str) -> Option<u64> {
-    usage.and_then(|v| v.get(field)).and_then(|v| v.as_u64())
-}
-
 /// Placeholder reasoning title shown as soon as the first reasoning chunk of
 /// a turn arrives, and the fixed label prefix of the live stats title. Shared
 /// by [`stats_title`] and the reasoning band in `screen.rs` so the
@@ -1344,34 +1342,6 @@ pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
 /// `LiveArea::relabel_reasoning_title` (in `screen.rs`) so the active→finished
 /// handoff can never drift between two hard-coded strings.
 pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
-
-/// Format a token count compactly for the live stats title: raw integers
-/// below 1000, one-decimal `k` for thousands, and two-decimal `M` for
-/// millions (with the second decimal trimmed when zero, so 1.00M renders as
-/// 1.0M). Promotion to millions happens at 999_950, when the thousands
-/// display would reach 1000.0k. Missing values render as a dash.
-pub(crate) fn compact_tokens(value: Option<u64>) -> String {
-    match value {
-        None => "-".to_string(),
-        Some(v) if v < 1_000 => v.to_string(),
-        Some(v) if v < 999_950 => {
-            format!("{:.1}k", v as f64 / 1_000.0)
-        }
-        Some(v) => {
-            let s = format!("{:.2}M", v as f64 / 1_000_000.0);
-            // Trim the trailing zero in the hundredths place when it is zero
-            // (e.g. "1.00M" → "1.0M", "1.20M" → "1.2M") but leave "1.23M" alone.
-            if s.ends_with("0M") && s.as_bytes()[s.len() - 4] == b'.' {
-                // "X.X0M" → strip the zero → "X.XM"
-                let mut trimmed = s.into_bytes();
-                trimmed.remove(trimmed.len() - 2); // remove the trailing zero before 'M'
-                String::from_utf8(trimmed).unwrap()
-            } else {
-                s
-            }
-        }
-    }
-}
 
 /// Format one usage object as the compact token/cache portion of the live
 /// stats title: prompt (`↑`), completion (`↓`), and reasoning (`∴`) token
@@ -1389,15 +1359,10 @@ pub(crate) fn usage_title_part(
     total: Option<&serde_json::Value>,
 ) -> String {
     let prompt = usage_field(usage, "prompt_tokens");
-    let cache = match prompt {
-        Some(p) if p > 0 => match usage_field(usage, "cached_input_tokens") {
-            Some(cached) => {
-                format!("cache {:.0}%", (cached as f64 / p as f64) * 100.0)
-            }
-            None => "cache -".to_string(),
-        },
-        Some(_) | None => "cache -".to_string(),
-    };
+    let cache = format!(
+        "cache {}",
+        format_cache_pct(prompt, usage_field(usage, "cached_input_tokens"))
+    );
 
     // Cumulative figures for completion and reasoning; fall back to per-turn.
     let completion =
@@ -2885,37 +2850,6 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 }
 
-pub(crate) fn format_token_count(v: Option<u64>) -> String {
-    match v {
-        Some(n) => {
-            let s = n.to_string();
-            let mut result = String::new();
-            for (i, c) in s.chars().rev().enumerate() {
-                if i > 0 && i % 3 == 0 {
-                    result.push(',');
-                }
-                result.push(c);
-            }
-            result.chars().rev().collect()
-        }
-        None => "-".to_string(),
-    }
-}
-
-pub(crate) fn format_cache_pct(prompt: Option<u64>, cached: Option<u64>) -> String {
-    match (prompt, cached) {
-        (Some(p), Some(c)) if p > 0 => format!("{:.0}%", (c as f64 / p as f64) * 100.0),
-        _ => "-".to_string(),
-    }
-}
-
-pub(crate) fn format_cost_usd(v: Option<f64>) -> String {
-    match v {
-        Some(c) => format!("${c:.4}"),
-        None => "-".to_string(),
-    }
-}
-
 fn format_ls_response(resp: &serde_json::Value) -> Vec<String> {
     const LAUNCH_COL: usize = 5;
     const COL_GAP: usize = 2;
@@ -2944,49 +2878,19 @@ fn format_ls_response(resp: &serde_json::Value) -> Vec<String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
 
     for entry in gremlins {
-        let prompt_tokens = entry.get("prompt_tokens").and_then(|v| v.as_u64());
-        let completion_tokens = entry.get("completion_tokens").and_then(|v| v.as_u64());
-        let reasoning_tokens = entry.get("reasoning_tokens").and_then(|v| v.as_u64());
-        let cached_input_tokens = entry.get("cached_input_tokens").and_then(|v| v.as_u64());
-        let cost_usd = entry.get("cost_usd").and_then(|v| v.as_f64());
-
-        rows.push(vec![
-            entry
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("stage")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("started_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("project")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("launch")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            format_token_count(prompt_tokens),
-            format_token_count(completion_tokens),
-            format_token_count(reasoning_tokens),
-            format_cache_pct(prompt_tokens, cached_input_tokens),
-            format_cost_usd(cost_usd),
-        ]);
+        let usage = Usage::from_json(Some(entry), entry.get("cost_usd").and_then(|v| v.as_f64()));
+        let mut row: Vec<String> = ["id", "status", "stage", "started_at", "project", "launch"]
+            .into_iter()
+            .map(|field| {
+                entry
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        row.extend(usage.summary_cells(usage.prompt_tokens));
+        rows.push(row);
     }
 
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
