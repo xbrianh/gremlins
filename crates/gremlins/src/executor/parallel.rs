@@ -565,7 +565,7 @@ pub(crate) async fn run_parallel(
                     log::warn!(
                         "parallel group {group_name}: join command(s) for child {child_name} exited {}: {}",
                         r.rc,
-                        crate::executor::run::truncate_tail(detail, 500),
+                        crate::core::text::truncate_tail(detail, 500),
                     );
                 }
                 Err(e) => {

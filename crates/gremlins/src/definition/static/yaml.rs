@@ -635,7 +635,7 @@ fn agent_from_json(
         builder = builder.option(k, v);
     }
     builder = builder.option(
-        crate::executor::dsl_done::DSL_STAGE_KEY,
+        crate::stage_spec::constants::DSL_STAGE_KEY,
         serde_json::Value::Bool(true),
     );
     if let Some(c) = model {
@@ -1276,7 +1276,7 @@ model-profiles:
     #[test]
     fn agent_to_json_round_trip() {
         let stage = AgentBuilder::new("plan")
-            .option(crate::executor::dsl_done::DSL_STAGE_KEY, true)
+            .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
             .prompt("write the plan using {input} to {plan}")
             .interpolate(
                 "input",
@@ -1295,7 +1295,7 @@ model-profiles:
     #[test]
     fn agent_to_json_round_trip_minimal() {
         let stage = AgentBuilder::new("min")
-            .option(crate::executor::dsl_done::DSL_STAGE_KEY, true)
+            .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
             .prompt("hi")
             .build()
             .unwrap();
@@ -1307,7 +1307,7 @@ model-profiles:
         // Build with landscape: false, verify the field does NOT appear in
         // serialized JSON, and that a re-parsed stage always gets landscape: true.
         let stage = AgentBuilder::new("plan")
-            .option(crate::executor::dsl_done::DSL_STAGE_KEY, true)
+            .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
             .prompt("hi")
             .landscape(false)
             .build()
@@ -1493,14 +1493,14 @@ model-profiles:
         let stage = ParallelBuilder::new("reviews")
             .stage(
                 AgentBuilder::new("review-a")
-                    .option(crate::executor::dsl_done::DSL_STAGE_KEY, true)
+                    .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
                     .prompt("review")
                     .build()
                     .unwrap(),
             )
             .stage(
                 AgentBuilder::new("review-b")
-                    .option(crate::executor::dsl_done::DSL_STAGE_KEY, true)
+                    .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
                     .prompt("review")
                     .build()
                     .unwrap(),

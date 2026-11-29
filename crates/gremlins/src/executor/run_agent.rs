@@ -470,7 +470,7 @@ pub(crate) async fn run_agent(
     let mut artifact_check = None;
     let is_dsl = agent
         .options
-        .get(crate::executor::dsl_done::DSL_STAGE_KEY)
+        .get(crate::stage_spec::constants::DSL_STAGE_KEY)
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if is_dsl {
@@ -501,7 +501,7 @@ pub(crate) async fn run_agent(
             artifact_check = Some(crate::executor::dsl_done::dsl_artifact_check(
                 crate::executor::dsl_done::ArtifactParams {
                     run_id: gremlin.id.to_string(),
-                    registry,
+                    pending_scopes: registry.pending_scopes(),
                     env: gremlin.env.clone(),
                     checkout_root: artifact_dir.canonicalize()?,
                     scope_outputs,

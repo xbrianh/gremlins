@@ -25,7 +25,9 @@ use crate::executor::str_field;
 use super::lifecycle::reap_client_for;
 use super::lifecycle::LogRelay;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
-use super::pending_scope::{PendingScopeGuard, PendingScopes};
+#[cfg(test)]
+use super::pending_scope::PendingScopeGuard;
+use super::pending_scope::PendingScopes;
 use gremlins_magic_bus::{emit_event, init_bus, subscribe_run};
 use gremlins_magic_bus::{EventKind, ReceiverHalf, Subscriber};
 
@@ -235,11 +237,18 @@ impl RunRegistry {
         self.controller_claims.claim(run_id, stage_run_id)
     }
 
-    /// Open a pending-output scope for one producer invocation of `run_id`.
+    /// Shared pending-output capability, without access to run management.
+    pub(crate) fn pending_scopes(&self) -> PendingScopes {
+        self.pending_scopes.clone()
+    }
+
+    /// Test-only wrapper for opening a scope through the registry.
+    /// Production producers use the narrow `PendingScopes` capability.
     /// `checkout_root` and `outputs` must come from executor-side preparation,
     /// never from a socket request. Destinations are resolved paths beneath
     /// that checkout (not URI-derived paths). Keep the guard with the producer
     /// invocation; dropping it on any exit, including cancellation, revokes it.
+    #[cfg(test)]
     pub(crate) fn open_pending_scope(
         &self,
         run_id: &str,

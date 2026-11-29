@@ -56,7 +56,7 @@ impl fmt::Display for ExecError {
             ExecError::Generic { name, detail } => write!(f, "exec {name}: {detail}"),
             ExecError::NonZeroExit { name, rc, output } => {
                 if let Some(out) = output.as_ref().filter(|s| !s.trim().is_empty()) {
-                    let tail = crate::executor::run::truncate_tail(out, 500);
+                    let tail = crate::core::text::truncate_tail(out, 500);
                     write!(f, "exec {name}: exited {rc}: {tail}")
                 } else {
                     write!(f, "exec {name}: exited {rc}")

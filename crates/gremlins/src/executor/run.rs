@@ -13,6 +13,9 @@ use crate::artifacts::resolve::ResolveError;
 use crate::clients::backend::ClientError;
 use crate::clients::client::{Client, ModelURI};
 use crate::config;
+use crate::core::text::truncate;
+#[cfg(test)]
+use crate::core::text::truncate_tail;
 use crate::definition::ExecutorStage;
 use crate::executor::agent_runner::AgentError;
 use crate::executor::bootstrap::run_definition_bootstrap;
@@ -757,29 +760,6 @@ impl Gremlin {
         }
         accounting_result.map_err(RunError::from)
     }
-}
-
-/// Clamp `text` to at most `max` bytes, cutting on a char boundary
-/// at the **start** of the string.
-pub(crate) fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    text[..text.floor_char_boundary(max)].to_string()
-}
-
-/// Clamp `text` to the **last** at most `max` bytes, cutting on a char
-/// boundary at the start of the retained window.
-///
-/// When a long combined stdout/scrip trace is the fallback for an
-/// empty stderr, the interesting text is at the tail — the failing
-/// command — not at the head ("Preparing worktree…" from cmd 1/7).
-pub(crate) fn truncate_tail(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let start = text.ceil_char_boundary(text.len() - max);
-    text[start..].to_string()
 }
 
 // ---------------------------------------------------------------------------

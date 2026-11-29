@@ -27,8 +27,8 @@ use regex::Regex;
 
 use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, ProcError};
+use crate::core::text::{truncate, truncate_tail};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::run::{truncate, truncate_tail};
 use crate::executor::state::BlobMode;
 use crate::executor::RunError;
 use crate::schemas::bootstrap::substitute_bootstrap_vars;

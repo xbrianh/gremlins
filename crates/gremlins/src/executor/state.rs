@@ -2848,13 +2848,7 @@ fn rand_hex(n_bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Unpredictable hex token from the OS entropy source; fails rather than
-/// falling back to a guessable value.
-pub fn secure_token_hex(n_bytes: usize) -> std::io::Result<String> {
-    let mut buf = vec![0u8; n_bytes];
-    File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
+pub use crate::core::entropy::secure_token_hex;
 
 pub fn token_hex(n_bytes: usize) -> String {
     rand_hex(n_bytes)

@@ -1436,7 +1436,7 @@ impl Gremlin {
                         return Err(RunError::Message(format!(
                             "fork command(s) failed with exit code {}: {}",
                             r.rc,
-                            crate::executor::run::truncate_tail(detail, 500),
+                            crate::core::text::truncate_tail(detail, 500),
                         )));
                     }
                     Err(e) => {
@@ -1606,7 +1606,7 @@ impl Gremlin {
                 log::warn!(
                     "clean: commands exited with {} (continuing teardown): {}",
                     r.rc,
-                    crate::executor::run::truncate_tail(detail, 500),
+                    crate::core::text::truncate_tail(detail, 500),
                 );
             }
             Err(e) => {

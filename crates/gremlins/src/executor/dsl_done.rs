@@ -17,14 +17,9 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
-use crate::executor::supervisor::run_registry::RunRegistry;
+use crate::executor::supervisor::pending_scope::PendingScopes;
 use crate::stage_spec::done_check::{DoneCheck, DoneContext, DoneVerdict};
 
-/// Option key holding the shell command.
-/// Marker option set by the DSL parser: this stage's required outputs are
-/// checked through the real `gremlins artifact --exists` CLI.
-pub(crate) const DSL_STAGE_KEY: &str = "dsl_stage";
-pub(crate) const DONE_CHECK_KEY: &str = "done_check";
 const SCOPE_ENV: &str = "GREMLINS_ARTIFACT_CHECK_SCOPE";
 const MAX_DIAGNOSTIC_BYTES: usize = 4096;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -34,7 +29,7 @@ fix the problem and call Done again.";
 /// Runtime data for the generated `gremlins artifact <id> --exists` predicate.
 pub(crate) struct ArtifactParams {
     pub run_id: String,
-    pub registry: Arc<RunRegistry>,
+    pub pending_scopes: PendingScopes,
     pub env: HashMap<String, String>,
     pub checkout_root: PathBuf,
     /// (uri, resolved destination) of every declared output.
@@ -72,7 +67,7 @@ pub(crate) fn dsl_done_check(params: DslDoneParams) -> DoneCheck {
 }
 
 async fn run_artifact_check(params: &ArtifactParams, ctx: DoneContext) -> DoneVerdict {
-    let guard = match params.registry.open_pending_scope(
+    let guard = match params.pending_scopes.open(
         &params.run_id,
         params.checkout_root.clone(),
         params.scope_outputs.clone(),

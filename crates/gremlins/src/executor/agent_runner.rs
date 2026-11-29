@@ -213,7 +213,7 @@ pub async fn prepare_agent(
 
     let done_check = agent
         .options
-        .get(crate::executor::dsl_done::DONE_CHECK_KEY)
+        .get(crate::stage_spec::constants::DONE_CHECK_KEY)
         .and_then(|v| v.as_str())
         .filter(|c| !c.trim().is_empty())
         .map(|raw| {
@@ -989,7 +989,7 @@ mod tests {
             name: "test".to_string(),
             prompts: vec![],
             options: HashMap::from([(
-                crate::executor::dsl_done::DONE_CHECK_KEY.to_string(),
+                crate::stage_spec::constants::DONE_CHECK_KEY.to_string(),
                 serde_json::json!(command),
             )]),
             interpolation_map: HashMap::new(),
