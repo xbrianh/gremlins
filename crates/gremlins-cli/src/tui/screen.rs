@@ -1210,32 +1210,9 @@ fn truncate_str(s: &str, max_width: usize) -> String {
     }
 }
 
-use crate::presentation::Usage;
-
-fn run_usage_cells(run: &super::app::ActiveRun) -> [String; 7] {
-    // Cache is per-turn; the other token counters are cumulative.
-    Usage {
-        prompt_tokens: run.prompt_tokens,
-        completion_tokens: run.completion_tokens,
-        reasoning_tokens: run.reasoning_tokens,
-        cached_input_tokens: run.last_cached_input_tokens,
-        cache_creation_input_tokens: run.cache_creation_input_tokens,
-        turns: run.turns.map(|n| n as u64),
-        cost_usd: run.cost_usd,
-    }
-    .cells(run.last_prompt_tokens)
-}
-
-fn run_status(run: &super::app::ActiveRun) -> String {
-    let glyph = match run.status.as_str() {
-        "running" => motif::glyph::RUNNING,
-        "done" => motif::glyph::DONE,
-        "failed" => motif::glyph::FAILED,
-        "stopped" => motif::glyph::STOPPED,
-        _ => motif::glyph::DONE,
-    };
-    format!("{glyph} {}", run.status)
-}
+use super::format_cache_pct;
+use super::format_cost_usd;
+use super::format_token_count;
 
 /// Pad `s` with trailing spaces so its terminal display width equals
 /// `target`. When `s` is already wider than `target` it is returned
@@ -1324,11 +1301,27 @@ impl ColumnWidths {
             cost: 4,        // "COST" header
         };
         for (id, run) in runs {
+            let glyph = match run.status.as_str() {
+                "running" => motif::glyph::RUNNING,
+                "done" => motif::glyph::DONE,
+                "failed" => motif::glyph::FAILED,
+                "stopped" => motif::glyph::STOPPED,
+                _ => motif::glyph::DONE,
+            };
             let raw_id = *id;
-            let raw_status = run_status(run);
+            let raw_status = format!("{glyph} {}", run.status);
             let raw_stage = run.stage.as_str();
             let raw_def = run.definition.as_str();
-            let [ti, to, tr, tc, tn, tu, cd] = run_usage_cells(run);
+            let ti = format_token_count(run.prompt_tokens);
+            let to = format_token_count(run.completion_tokens);
+            let tr = format_token_count(run.reasoning_tokens);
+            let tc = format_cache_pct(run.last_prompt_tokens, run.last_cached_input_tokens);
+            let tn = format_token_count(run.cache_creation_input_tokens);
+            let tu = run
+                .turns
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let cd = format_cost_usd(run.cost_usd);
 
             // For text columns we measure display width, not byte length.
             w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
@@ -1663,14 +1656,30 @@ impl RunsView {
             Style::default().fg(DEFAULT_THEME.text)
         };
 
+        let glyph = match run.status.as_str() {
+            "running" => motif::glyph::RUNNING,
+            "done" => motif::glyph::DONE,
+            "failed" => motif::glyph::FAILED,
+            "stopped" => motif::glyph::STOPPED,
+            _ => motif::glyph::DONE,
+        };
+
         let sel = if selected { "▶" } else { " " };
         let id_str = truncate_str(id, w.id);
-        let raw_status = run_status(run);
+        let raw_status = format!("{glyph} {}", run.status);
         let status_str = truncate_str(&raw_status, w.status);
         let stage_str = truncate_str(&run.stage, w.stage);
         let def_str = truncate_str(&run.definition, w.definition);
-        let [tokens_in, tokens_out, reasoning, cache, tokens_new, turns, cost] =
-            run_usage_cells(run);
+        let tokens_in = format_token_count(run.prompt_tokens);
+        let tokens_out = format_token_count(run.completion_tokens);
+        let reasoning = format_token_count(run.reasoning_tokens);
+        let cache = format_cache_pct(run.last_prompt_tokens, run.last_cached_input_tokens);
+        let tokens_new = format_token_count(run.cache_creation_input_tokens);
+        let turns = run
+            .turns
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let cost = format_cost_usd(run.cost_usd);
 
         // Build with display-width padding so Unicode stage/definition
         // names don't misalign subsequent columns.
@@ -4275,42 +4284,6 @@ mod tests {
         live.compose(&app).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(!visible.contains("full-invocation-shared-prefix-0002"));
-    }
-
-    #[test]
-    fn run_usage_cells_preserves_cumulative_counts_and_per_turn_cache() {
-        let mut run = ActiveRun {
-            status: "running".to_string(),
-            stage: String::new(),
-            sub_stage: String::new(),
-            definition: String::new(),
-            project: String::new(),
-            prompt_tokens: Some(10_000),
-            completion_tokens: Some(5_000),
-            reasoning_tokens: Some(500),
-            cached_input_tokens: Some(2_000),
-            cache_creation_input_tokens: Some(100),
-            turns: Some(1_000),
-            cost_usd: Some(0.42),
-            last_prompt_tokens: Some(1_000),
-            last_cached_input_tokens: Some(750),
-        };
-        assert_eq!(
-            run_usage_cells(&run),
-            ["10,000", "5,000", "500", "75%", "100", "1000", "$0.4200"]
-        );
-        run.last_prompt_tokens = None;
-        assert_eq!(run_usage_cells(&run)[3], "-");
-        run.last_prompt_tokens = Some(1_000);
-        run.last_cached_input_tokens = None;
-        assert_eq!(run_usage_cells(&run)[3], "-");
-        run.prompt_tokens = None;
-        run.completion_tokens = None;
-        run.reasoning_tokens = None;
-        run.cache_creation_input_tokens = None;
-        run.turns = None;
-        run.cost_usd = None;
-        assert_eq!(run_usage_cells(&run), ["-"; 7]);
     }
 
     #[test]
