@@ -139,14 +139,6 @@ async fn chat_gremlin_task(
             },
         };
 
-        #[cfg(test)]
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                publish_unstarted_end(&id, prompt.turn.as_deref());
-                break;
-            },
-            _ = session_task.wait_turn_gate(prompt.turn.as_deref(), "start") => {}
-        }
         run_turn(&id, &cancel, &registry, &session_task, prompt).await;
 
         // A permanent cancel that landed while the turn ran ends the task now,
@@ -213,9 +205,6 @@ async fn run_turn(
         return;
     };
 
-    #[cfg(test)]
-    session_task.wait_turn_gate(turn.as_deref(), "setup").await;
-
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
     // Build this turn's active skill set from the operator-requested skills
@@ -258,8 +247,6 @@ async fn run_turn(
             cancel: turn_cancel.clone(),
             done: done_rx.clone(),
             hard: hard.clone(),
-            #[cfg(test)]
-            stage_run_id: None,
         })
         .await;
 
@@ -357,7 +344,6 @@ async fn run_turn(
             cancel: runner.turn_cancel.clone(),
             done: done_rx,
             hard,
-            stage_run_id: Some(invocation.stage_run_id.clone()),
         })
         .await;
     runner
@@ -383,12 +369,6 @@ async fn run_turn(
             .await;
     }
 
-    #[cfg(test)]
-    tokio::select! {
-        _ = persistent.cancelled() => {},
-        _ = runner.turn_cancel.cancelled() => {},
-        _ = session_task.wait_turn_gate(runner.turn.as_deref(), "incorporation") => {}
-    }
     runner.run(stage, gremlin, invocation).await;
 }
 

@@ -1182,13 +1182,7 @@ async fn query_missing(
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
-    let scope = scope
-        .map(|scope| {
-            scope
-                .into_string()
-                .map_err(|_| format!("{ARTIFACT_CHECK_SCOPE_ENV} is not valid UTF-8"))
-        })
-        .transpose()?;
+    let scope = parse_artifact_check_scope(scope)?;
     let response = executor_request(SessionRequest::ArtifactExists {
         id: id.to_owned(),
         uris: uris.to_vec(),
@@ -1202,6 +1196,16 @@ async fn query_missing(
         return Err("daemon reply has wrong type or run id (protocol mismatch?)".into());
     }
     parse_missing(&response, uris)
+}
+
+fn parse_artifact_check_scope(scope: Option<OsString>) -> Result<Option<String>, String> {
+    scope
+        .map(|scope| {
+            scope
+                .into_string()
+                .map_err(|_| format!("{ARTIFACT_CHECK_SCOPE_ENV} is not valid UTF-8"))
+        })
+        .transpose()
 }
 
 /// Validate an `--exists` reply: `missing` must be a strictly ordered
@@ -2746,6 +2750,87 @@ mod tests {
         let send_position = help.find("Send once:").unwrap();
         assert!(selection_position < copy_position);
         assert!(copy_position < send_position);
+    }
+
+    #[test]
+    fn exists_rejects_conflicting_or_missing_arguments() {
+        use clap::error::ErrorKind;
+
+        for (args, kind) in [
+            (
+                vec!["--exists", "artifact://marker", "--list"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["--exists", "artifact://marker", "--put", "x"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["artifact://a", "--exists", "artifact://b"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["--json-path", "foo", "--exists", "artifact://b"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (vec!["--exists"], ErrorKind::InvalidValue),
+        ] {
+            let error = Cli::try_parse_from(
+                ["gremlins", "artifact", "gr-1"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .err()
+            .expect("invalid artifact arguments must fail parsing");
+            assert_eq!(error.kind(), kind, "{args:?}: {error}");
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn exists_parser_preserves_batch_order_and_duplicates() {
+        let cli = Cli::try_parse_from([
+            "gremlins",
+            "artifact",
+            "gr-1",
+            "--exists",
+            "artifact://a",
+            "artifact://b",
+            "artifact://a",
+        ])
+        .unwrap();
+        let Some(Cmds::Artifact {
+            id,
+            artifact,
+            put,
+            list,
+            json_path,
+            exists,
+        }) = cli.command
+        else {
+            panic!("expected artifact command");
+        };
+        assert_eq!(id, "gr-1");
+        assert_eq!(exists, ["artifact://a", "artifact://b", "artifact://a"]);
+        assert!(artifact.is_none() && put.is_none() && json_path.is_none());
+        assert!(!list);
+    }
+
+    #[test]
+    fn artifact_check_scope_validation() {
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_eq!(parse_artifact_check_scope(None).unwrap(), None);
+        for scope in ["", "scope-token"] {
+            assert_eq!(
+                parse_artifact_check_scope(Some(OsString::from(scope))).unwrap(),
+                Some(scope.to_owned())
+            );
+        }
+        assert_eq!(
+            parse_artifact_check_scope(Some(OsString::from_vec(vec![0xff, 0xfe]))),
+            Err("GREMLINS_ARTIFACT_CHECK_SCOPE is not valid UTF-8".to_owned())
+        );
     }
 
     #[test]

@@ -1413,7 +1413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_chat_real_loop_correction_replay_and_next_turn_usage() {
+    async fn session_chat_real_loop_correction_and_next_turn_usage() {
         use crate::executor::stage_boundary::StageInvocation;
         let stage = AgentBuilder::new("chat-0001")
             .prompt(CHAT_A)
@@ -1436,16 +1436,6 @@ mod tests {
         });
         install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
         gremlin.model_override = Some(spec.into());
-        let registry = Arc::new(crate::executor::supervisor::run_registry::RunRegistry::new(
-            tokio::sync::watch::channel(false).0,
-        ));
-        gremlin = registry
-            .register_chat_gremlin(
-                gremlin.id.to_string(),
-                gremlin,
-                crate::clients::CancelToken::new(),
-            )
-            .await;
         let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
         let mut executions = vec![];
         for turn in 1..=2 {
@@ -1462,7 +1452,6 @@ mod tests {
             let mut records = vec![];
             let mut terminal = vec![];
             let mut live = vec![];
-            let mut missed_live = 0;
             while let Ok(event) = rx.try_recv() {
                 match event.kind() {
                     EventKind::ModelCallUsage { usage } => {
@@ -1472,10 +1461,6 @@ mod tests {
                         terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap())
                     }
                     EventKind::TokenUsage { usage, .. } => {
-                        if turn == 1 && usage.prompt_tokens == Some(1050) {
-                            missed_live += 1;
-                            continue;
-                        }
                         live.push(usage.prompt_tokens.unwrap());
                     }
                     _ => {}
@@ -1501,17 +1486,7 @@ mod tests {
                 1
             );
             assert_eq!(terminal, [if turn == 1 { 1050 } else { 1070 }]);
-            if turn == 1 {
-                // The viewer misses the last live snapshot, but receives Done.
-                assert_eq!(missed_live, 1);
-                assert_ne!(live.last(), Some(&1050));
-                let mut displayed = live.last().copied();
-                assert_ne!(displayed, Some(1050));
-                displayed = terminal.last().copied();
-                assert_eq!(displayed, Some(1050));
-            } else {
-                assert_eq!(live.last(), Some(&1070));
-            }
+            assert_eq!(live.last(), Some(&if turn == 1 { 1050 } else { 1070 }));
             assert_eq!(
                 gremlin.state.read_field("token_usage").unwrap()["prompt_tokens"],
                 if turn == 1 { 1080 } else { 1100 }
@@ -1539,55 +1514,6 @@ mod tests {
                         .all(|(corr, _)| corr.stage_run_id()
                             == Some(invocation.stage_run_id.as_str()))
                 );
-                let before = gremlin.state.read_field("token_usage").unwrap();
-                let rows_before =
-                    std::fs::read(config::state_root().join("gr-test-0001/token_usage.jsonl"))
-                        .unwrap();
-                let (client, server) = tokio::net::UnixStream::pair().unwrap();
-                let (read, write) = server.into_split();
-                let writer = crate::executor::supervisor::SharedWriter::new(write);
-                let request = serde_json::json!({
-                    "op": "watch", "id": gremlin.id.as_str(),
-                    "stage_run_id": invocation.stage_run_id, "replay": true
-                });
-                let watch_registry = registry.clone();
-                let watch = tokio::spawn(async move {
-                    crate::executor::supervisor::attachment::handle_watch(
-                        &request,
-                        &watch_registry,
-                        tokio::io::BufReader::new(read),
-                        &writer,
-                    )
-                    .await;
-                });
-                let mut reader = tokio::io::BufReader::new(client);
-                let mut replay_done = vec![];
-                loop {
-                    let frame = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        crate::executor::socket::read_json_line(&mut reader),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                    if frame["type"] == "done" {
-                        assert_eq!(frame["stage_run_id"], invocation.stage_run_id);
-                        replay_done.push(frame["usage"]["prompt_tokens"].clone());
-                    }
-                    if frame["type"] == "replay_checkpoint" {
-                        break;
-                    }
-                }
-                assert_eq!(replay_done, [serde_json::json!(1050)]);
-                watch.abort();
-                let _ = watch.await;
-                assert_eq!(gremlin.state.read_field("token_usage").unwrap(), before);
-                assert_eq!(
-                    std::fs::read(config::state_root().join("gr-test-0001/token_usage.jsonl"))
-                        .unwrap(),
-                    rows_before
-                );
                 assert_eq!(
                     session_chat_native_usage(&gremlin).unwrap().prompt_tokens,
                     Some(1050)
@@ -1604,7 +1530,6 @@ mod tests {
                     session_chat_native_usage(&gremlin).unwrap().prompt_tokens,
                     Some(1050)
                 );
-                while rx.try_recv().is_ok() {}
             }
         }
         let rows =

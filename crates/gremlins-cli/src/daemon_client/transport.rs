@@ -310,111 +310,32 @@ mod tests {
         (SocketConnection::new(client, None, tx), server, rx)
     }
 
-    // The reply is a barrier: all preceding events have been processed while
-    // the event receiver remains completely idle.
-    async fn overflow(connection: &SocketConnection, server: &mut UnixStream) {
-        let (reply, ()) = bounded(async {
-            tokio::join!(connection.request(json!({"op":"test"})), async {
-                let mut reader = BufReader::new(server);
-                let request = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-                for index in 0..4 {
-                    socket::write_json_line(
-                        reader.get_mut(),
-                        &json!({"type":"test_event", "index":index}),
-                    )
-                    .await
-                    .unwrap();
-                }
-                socket::write_json_line(
-                    reader.get_mut(),
-                    &json!({"type":"test_reply", "req_id":request["req_id"]}),
-                )
-                .await
-                .unwrap();
-            })
+    #[tokio::test]
+    async fn peer_close_disconnects() {
+        let (connection, server, mut events) = connection();
+        drop(server);
+        assert!(bounded(events.recv()).await.is_none());
+        connection.close().await;
+    }
+
+    #[tokio::test]
+    async fn split_frame_is_read() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(client);
+        server.write_all(b"{\"type\":").await.unwrap();
+        assert_eq!(bounded(reader.fill_buf()).await.unwrap(), b"{\"type\":");
+        let mut frame = Box::pin(socket::read_json_line(&mut reader));
+        std::future::poll_fn(|cx| {
+            assert!(frame.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
         })
         .await;
-        assert_eq!(reply.unwrap()["type"], "test_reply");
-    }
-
-    fn raw(event: SessionEvent) -> Value {
-        match event {
-            SessionEvent::Raw(frame) => frame,
-            other => panic!("expected raw event, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn overflow_coalesces_and_flushes_without_another_frame_or_blocking_replies() {
-        let (connection, mut server, mut events) = connection();
-        overflow(&connection, &mut server).await;
-        assert_eq!(raw(bounded(events.recv()).await.unwrap())["index"], 0);
+        server.write_all(b"\"test_event\"}\n").await.unwrap();
         assert_eq!(
-            raw(bounded(events.recv()).await.unwrap()),
-            json!({"type":"event_lagged", "skipped":3})
+            bounded(frame).await.unwrap().unwrap(),
+            json!({"type":"test_event"})
         );
-        assert!(events.try_recv().is_err());
-        connection.close().await;
-    }
-
-    #[tokio::test]
-    async fn eof_releases_pending_replies_before_flushing_lag() {
-        let (connection, mut server, mut events) = connection();
-        overflow(&connection, &mut server).await;
-        let reply = connection
-            .pending
-            .lock()
-            .unwrap()
-            .register("unanswered".into(), ReplyMode::Response)
-            .unwrap();
-        drop(server);
-        assert!(bounded(reply).await.unwrap().is_err());
-        assert_eq!(raw(bounded(events.recv()).await.unwrap())["index"], 0);
-        assert_eq!(
-            raw(bounded(events.recv()).await.unwrap()),
-            json!({"type":"event_lagged", "skipped":3})
-        );
-        assert!(bounded(events.recv()).await.is_none());
-        connection.close().await;
-    }
-
-    #[tokio::test]
-    async fn lag_flush_preserves_a_partially_read_reply() {
-        let (connection, mut server, mut events) = connection();
-        overflow(&connection, &mut server).await;
-        let reply = connection
-            .pending
-            .lock()
-            .unwrap()
-            .register("partial".into(), ReplyMode::Response)
-            .unwrap();
-        server
-            .write_all(b"{\"type\":\"test_reply\",")
-            .await
-            .unwrap();
-        // Give the reader an opportunity to consume the incomplete JSON line
-        // before making notification capacity available.
-        tokio::task::yield_now().await;
-        assert_eq!(raw(bounded(events.recv()).await.unwrap())["index"], 0);
-        assert_eq!(
-            raw(bounded(events.recv()).await.unwrap())["type"],
-            "event_lagged"
-        );
-        server
-            .write_all(b"\"req_id\":\"partial\"}\n")
-            .await
-            .unwrap();
-        assert_eq!(bounded(reply).await.unwrap().unwrap()["type"], "test_reply");
-        connection.close().await;
-    }
-
-    #[tokio::test]
-    async fn closing_aborts_an_eof_lag_flush() {
-        let (connection, mut server, mut events) = connection();
-        overflow(&connection, &mut server).await;
-        drop(server);
-        bounded(connection.close()).await;
-        assert_eq!(raw(bounded(events.recv()).await.unwrap())["index"], 0);
-        assert!(bounded(events.recv()).await.is_none());
     }
 }

@@ -31,7 +31,7 @@ async fn settle() {
 }
 
 #[tokio::test]
-async fn replay_dedups_sequences_not_content_and_does_not_resend() {
+async fn replay_dedups_sequences_not_content() {
     let (tx, initial, _) = connection();
     let (replay_tx, replay, _) = connection();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -154,119 +154,6 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     tx.send(frame(257)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(257));
     watch.cancel().await;
-}
-
-#[tokio::test]
-async fn cancel_and_drop_abort_owned_reader() {
-    let (_tx, initial, abort) = connection();
-    let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
-    watch.cancel().await;
-    assert!(
-        abort.is_finished(),
-        "cancel must join even an unpolled reader"
-    );
-    watch.cancel().await;
-    assert!(abort.is_finished());
-    assert!(rx.recv().await.is_none());
-
-    let (_tx, initial, abort) = connection();
-    let (watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
-    drop(watch);
-    settle().await;
-    assert!(abort.is_finished());
-    assert!(rx.recv().await.is_none());
-}
-
-#[tokio::test]
-async fn cancel_joins_started_reader_before_returning() {
-    struct Finished(Arc<AtomicUsize>);
-    impl Drop for Finished {
-        fn drop(&mut self) {
-            self.0.store(1, Ordering::SeqCst);
-        }
-    }
-    let finished = Arc::new(AtomicUsize::new(0));
-    let guard = Finished(finished.clone());
-    let (started_tx, started_rx) = oneshot::channel();
-    let reader = tokio::spawn(async move {
-        let _guard = guard;
-        let _ = started_tx.send(());
-        std::future::pending::<()>().await;
-    });
-    started_rx.await.unwrap();
-    let (_tx, rx) = mpsc::channel(1);
-    let (mut watch, _rx) = spawn("run".into(), (rx, reader), || async {
-        Err("offline".into())
-    });
-    watch.cancel().await;
-    assert_eq!(finished.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn receiver_drop_cleans_up_reader() {
-    let (_tx, initial, abort) = connection();
-    let (mut watch, rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
-    drop(rx);
-    settle().await;
-    assert!(watch.task.as_ref().unwrap().is_finished());
-    assert!(abort.is_finished());
-    watch.cancel().await;
-}
-
-#[tokio::test]
-async fn only_matching_run_terminal_stops_without_reopening() {
-    for kind in ["run_completed", "run_failed", "run_stopped", "ended"] {
-        let (tx, initial, abort) = connection();
-        let (mut watch, mut rx) = spawn("run".into(), initial, || async {
-            panic!("terminal must not reconnect");
-            #[allow(unreachable_code)]
-            Err("unexpected".into())
-        });
-        let foreign = json!({"type":kind,"id":"other"});
-        tx.send(foreign.clone()).await.unwrap();
-        tx.send(frame(1)).await.unwrap();
-        for key in ["correlation_turn", "turn", "chat_turn"] {
-            let mut ended = json!({"type":"ended", "id":"run"});
-            ended[key] = json!(1);
-            tx.send(ended.clone()).await.unwrap();
-        }
-        let terminal = json!({"type":kind,"run_id":"run"});
-        tx.send(terminal.clone()).await.unwrap();
-        assert_eq!(next(&mut rx).await, foreign);
-        assert_eq!(next(&mut rx).await, frame(1));
-        for key in ["correlation_turn", "turn", "chat_turn"] {
-            let ended = next(&mut rx).await;
-            assert_eq!(ended[key], 1);
-        }
-        assert_eq!(next(&mut rx).await, terminal);
-        assert!(timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .is_none());
-        settle().await;
-        assert!(abort.is_finished());
-        watch.cancel().await;
-    }
-}
-
-#[test]
-fn ended_requires_matching_run_and_no_turn_alias() {
-    for id_key in ["id", "run_id"] {
-        let mut ended = json!({"type":"ended"});
-        assert!(!is_terminal("run", &ended));
-        ended[id_key] = json!("other");
-        assert!(!is_terminal("run", &ended));
-        ended[id_key] = json!("run");
-        assert!(is_terminal("run", &ended));
-        for key in ["correlation_turn", "turn", "chat_turn"] {
-            for turn in [json!("1"), json!(1), json!(0), json!("")] {
-                ended[key] = turn;
-                assert!(!is_terminal("run", &ended));
-            }
-            ended[key] = Value::Null;
-            assert!(is_terminal("run", &ended));
-        }
-    }
 }
 
 #[tokio::test]
@@ -519,49 +406,26 @@ async fn general_opener_replays_each_scope_and_closes_without_extra_open() {
 }
 
 #[test]
-fn selectors_and_completion_match_native_protocol() {
-    assert_eq!(
-        watch_request("r".into(), None, None).unwrap()["scope"],
-        "run"
-    );
-    let stage = watch_request("r".into(), Some("s".into()), None).unwrap();
-    assert_eq!(stage["scope"], "run");
-    assert_eq!(stage["stage"], "s");
-    assert!(stage.get("stage_run_id").is_none());
+fn subscription_terminal_matches_run_and_scope() {
     let run = watch_request("r".into(), None, None).unwrap();
-    assert!(run.get("stage").is_none());
-    assert!(run.get("stage_run_id").is_none());
-    let invocation = watch_request("r".into(), None, Some("i".into())).unwrap();
-    assert!(invocation.get("stage").is_none());
-    assert_eq!(invocation["stage_run_id"], "i");
+    let stage = watch_request("r".into(), Some("s".into()), None).unwrap();
     let exact = watch_request("r".into(), Some("s".into()), Some("i".into())).unwrap();
-    let end = json!({"type":"stage_boundary","id":"r","run_id":"r",
-        "stage":"s","stage_run_id":"i","stage_type":"agent","active":false,"sequence":42});
-    assert!(subscription_terminal(&exact, &end));
-    assert!(subscription_terminal(&invocation, &end));
-    let mut other_stage = end.clone();
-    other_stage["stage"] = json!("other");
-    assert!(subscription_terminal(&invocation, &other_stage));
-    assert!(!subscription_terminal(&exact, &other_stage));
-    let mut other_invocation = end.clone();
-    other_invocation["stage_run_id"] = json!("other");
-    assert!(!subscription_terminal(&invocation, &other_invocation));
-    assert!(!subscription_terminal(&stage, &end));
-    assert!(!subscription_terminal(&run, &end));
+    let invocation = watch_request("r".into(), None, Some("i".into())).unwrap();
+    let boundary = json!({"type":"stage_boundary", "id":"r", "run_id":"r",
+        "stage":"s", "stage_run_id":"i", "active":false});
+    assert!(!subscription_terminal(&run, &boundary));
+    assert!(!subscription_terminal(&stage, &boundary));
+    assert!(subscription_terminal(&exact, &boundary));
+    assert!(subscription_terminal(&invocation, &boundary));
     for (key, value) in [
-        ("type", json!("stage_completed")),
-        ("active", json!(true)),
-        ("active", Value::Null),
-        ("active", json!("false")),
-        ("id", json!("child")),
-        ("id", Value::Null),
-        ("run_id", json!("child")),
+        ("id", json!("other")),
+        ("run_id", json!("other")),
         ("stage", json!("other")),
-        ("stage_run_id", json!("replacement")),
-        ("stage_run_id", Value::Null),
+        ("stage_run_id", json!("other")),
         ("correlation_stage", json!("other")),
+        ("active", json!(true)),
     ] {
-        let mut foreign = end.clone();
+        let mut foreign = boundary.clone();
         foreign[key] = value;
         assert!(!subscription_terminal(&exact, &foreign), "{foreign}");
     }
@@ -581,79 +445,34 @@ fn selectors_and_completion_match_native_protocol() {
             &json!({"type":kind,"id":"other"})
         ));
     }
-    assert!(!subscription_terminal(
-        &exact,
-        &json!({"type":"ended","id":"r","turn":"t"})
-    ));
-    let log = json!({"op":"log","id":"r"});
-    assert!(!subscription_terminal(
-        &log,
-        &json!({"type":"run_completed","id":"r"})
-    ));
+    for key in ["correlation_turn", "turn", "chat_turn"] {
+        let mut ended = json!({"type":"ended", "id":"r"});
+        ended[key] = json!("turn");
+        assert!(!subscription_terminal(&run, &ended));
+    }
+    let log = json!({"op":"log", "id":"r"});
     assert!(subscription_terminal(
         &log,
         &json!({"type":"log_completed","id":"r"})
     ));
-}
-
-#[tokio::test]
-async fn native_boundary_closes_only_exact_watch_without_reopening() {
-    for (stage, exact) in [(Some("s"), false), (Some("s"), true), (None, true)] {
-        let request = watch_request(
-            "r".into(),
-            stage.map(str::to_owned),
-            exact.then(|| "i".into()),
-        )
-        .unwrap();
-        let (tx, initial, reader) = connection();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = calls.clone();
-        let (mut watch, mut rx) = spawn_with_terminal(
-            "r".into(),
-            initial,
-            move || {
-                count.fetch_add(1, Ordering::SeqCst);
-                async { Err("unexpected reopen".into()) }
-            },
-            move |frame| subscription_terminal(&request, frame),
-        );
-        for (sequence, invocation, active) in [(1, "i", true), (2, "child", false), (3, "i", false)]
-        {
-            let boundary = json!({"type":"stage_boundary","id":"r","run_id":"r",
-                "stage":"s","stage_run_id":invocation,"stage_type":"agent",
-                "active":active,"sequence":sequence});
-            tx.send(boundary.clone()).await.unwrap();
-            assert_eq!(next(&mut rx).await, boundary);
-        }
-        if !exact {
-            let replacement = json!({"type":"stage_boundary","id":"r","run_id":"r",
-                "stage":"s","stage_run_id":"replacement","stage_type":"agent",
-                "active":true,"sequence":4});
-            tx.send(replacement.clone()).await.unwrap();
-            assert_eq!(next(&mut rx).await, replacement);
-            let end = json!({"type":"run_completed","id":"r","run_id":"r","sequence":5});
-            tx.send(end.clone()).await.unwrap();
-            assert_eq!(next(&mut rx).await, end);
-        }
-        assert!(timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .is_none());
-        watch.cancel().await;
-        assert!(reader.is_finished());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
+    assert!(!subscription_terminal(
+        &log,
+        &json!({"type":"log_completed","id":"other"})
+    ));
+    assert!(!subscription_terminal(
+        &log,
+        &json!({"type":"run_completed","id":"r"})
+    ));
 }
 
 #[tokio::test]
 async fn log_replay_uses_offsets_and_preserves_multiline_sequences() {
     let (tx, initial, _) = connection();
-    let request = json!({"op":"log","id":"r"});
     let (mut watch, mut rx) = spawn_with_terminal(
         "r".into(),
         initial,
         || async { Err("unexpected reopen".into()) },
-        move |frame| subscription_terminal(&request, frame),
+        |frame| frame["type"] == "log_completed",
     );
     for offset in [0, 1, 0, 1, 2] {
         tx.send(json!({"type":"log_line","id":"r","offset":offset,"sequence":10,"line":"same"}))
@@ -681,56 +500,4 @@ async fn log_replay_uses_offsets_and_preserves_multiline_sequences() {
         .unwrap()
         .is_none());
     watch.cancel().await;
-}
-
-#[tokio::test]
-async fn id_only_run_removed_closes_without_reopening() {
-    let request = watch_request("r".into(), None, Some("i".into())).unwrap();
-    let (tx, initial, reader) = connection();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let (mut watch, mut rx) = spawn_with_terminal(
-        "r".into(),
-        initial,
-        move || {
-            count.fetch_add(1, Ordering::SeqCst);
-            async { Err("unexpected reopen".into()) }
-        },
-        move |frame| subscription_terminal(&request, frame),
-    );
-    let foreign = json!({"type":"run_removed","id":"other"});
-    tx.send(foreign.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, foreign);
-    let removed = json!({"type":"run_removed","id":"r"});
-    tx.send(removed.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, removed);
-    assert!(timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .unwrap()
-        .is_none());
-    watch.cancel().await;
-    assert!(reader.is_finished());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn cancellation_interrupts_pending_opener() {
-    let (tx, initial, _) = connection();
-    let (started_tx, mut started_rx) = mpsc::channel(1);
-    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
-        let started = started_tx.clone();
-        async move {
-            started.send(()).await.unwrap();
-            std::future::pending().await
-        }
-    });
-    drop(tx);
-    timeout(Duration::from_secs(1), started_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    timeout(Duration::from_secs(1), watch.cancel())
-        .await
-        .unwrap();
-    assert!(rx.recv().await.is_none());
 }

@@ -13,6 +13,10 @@
 //! that must consult it (`ReinsertGremlin`, `GetChatModel`, teardown) do so via
 //! the registry's async methods.
 
+#[cfg(test)]
+#[path = "session_task_owner_tests.rs"]
+mod owner_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -336,9 +340,6 @@ pub(crate) struct TurnSnapshot {
     pub id: String,
     pub turn: Option<String>,
     pub done: watch::Receiver<bool>,
-    /// The opaque stage-run ID the turn announced at start, if any.
-    #[cfg(test)]
-    pub stage_run_id: Option<String>,
 }
 
 /// Work extracted by `Teardown` and finished by a task spawned from the
@@ -535,15 +536,6 @@ pub(crate) enum SessionTaskMsg {
 #[derive(Clone)]
 pub(crate) struct SessionTaskHandle {
     tx: mpsc::UnboundedSender<SessionTaskMsg>,
-    #[cfg(test)]
-    turn_gates: Arc<tokio::sync::Mutex<HashMap<(String, &'static str), TestTurnGate>>>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Default)]
-pub(crate) struct TestTurnGate {
-    pub(crate) entered: Arc<tokio::sync::Notify>,
-    pub(crate) release: Arc<tokio::sync::Notify>,
 }
 
 impl SessionTaskHandle {
@@ -561,34 +553,7 @@ impl SessionTaskHandle {
     }
 
     fn new(tx: mpsc::UnboundedSender<SessionTaskMsg>) -> Self {
-        Self {
-            tx,
-            #[cfg(test)]
-            turn_gates: Default::default(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn gate_turn(&self, turn: &str, phase: &'static str) -> TestTurnGate {
-        let gate = TestTurnGate::default();
-        self.turn_gates
-            .lock()
-            .await
-            .insert((turn.into(), phase), gate.clone());
-        gate
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_turn_gate(&self, turn: Option<&str>, phase: &'static str) {
-        let gate = self
-            .turn_gates
-            .lock()
-            .await
-            .remove(&(turn.unwrap_or_default().into(), phase));
-        if let Some(gate) = gate {
-            gate.entered.notify_one();
-            gate.release.notified().await;
-        }
+        Self { tx }
     }
 
     /// Move a parked gremlin out of the session. `None` if the session is
@@ -1070,8 +1035,6 @@ async fn run_session_task(
                     id: cur.id.clone(),
                     turn: cur.turn.clone(),
                     done: cur.done.clone(),
-                    #[cfg(test)]
-                    stage_run_id: cur.stage_run_id.clone(),
                 });
                 let _ = respond.send(turn);
             }

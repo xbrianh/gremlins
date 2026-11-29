@@ -207,11 +207,6 @@ impl GitSandbox {
         }
     }
 
-    /// Set an environment variable for the sandbox's lifetime.
-    pub(crate) fn set_env(&mut self, key: &'static str, value: impl AsRef<OsStr>) {
-        self._env.set(key, value);
-    }
-
     /// True when git is unavailable or `init_repo` failed — the test should
     /// return early.
     pub(crate) fn is_skipped(&self) -> bool {
@@ -221,11 +216,6 @@ impl GitSandbox {
     /// The `.gremlins/demo.json5` inside the repo.
     pub(crate) fn definition_path(&self) -> &Path {
         &self.definition_path
-    }
-
-    /// The sandbox root (`GREMLINS_SANDBOX_ROOT`).
-    pub(crate) fn sandbox_path(&self) -> &Path {
-        self.sandbox.path()
     }
 
     /// The git repository root.

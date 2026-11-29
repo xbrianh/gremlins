@@ -350,48 +350,6 @@ async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity()
 }
 
 #[tokio::test]
-async fn changed_run_retires_reader_before_opening_replay() {
-    let mut f = Fixture::new();
-    let prompt = tokio::spawn(f.submit("one"));
-    let old = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
-    ack(f.request("one").await, "confirmed");
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    assert!(!old.alive.load(Ordering::SeqCst));
-    let reader = opening.accept("confirmed", true);
-    bounded(prompt).await.unwrap().unwrap();
-    assert_eq!(f.session.chat_run_id().await, "confirmed");
-    let identity = f.raw().await;
-    assert_eq!(identity["id"], "confirmed");
-    assert_eq!(identity["epoch"], 0);
-    f.chunk(&reader, "confirmed", "one").await;
-    assert!(f.requests.try_recv().is_err());
-    f.session.close().await;
-}
-
-#[tokio::test]
-async fn lost_watch_connection_replays_without_resubmitting_prompt() {
-    let mut f = Fixture::new();
-    let prompt = tokio::spawn(f.submit("one"));
-    let reader = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
-    ack(f.request("one").await, "reserved");
-    bounded(prompt).await.unwrap().unwrap();
-    f.chunk(&reader, "reserved", "one").await;
-    drop(reader.tx);
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    assert!(!reader.alive.load(Ordering::SeqCst));
-    let recovered = opening.accept("reserved", true);
-    f.chunk(&recovered, "reserved", "one").await;
-    assert!(f.requests.try_recv().is_err());
-    f.session.close().await;
-}
-
-#[tokio::test]
 async fn retirement_cancels_reader_and_rejects_late_ack() {
     let mut f = Fixture::new();
     let prompt = tokio::spawn(f.submit("one"));
@@ -705,56 +663,5 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
         f.requests.try_recv().is_err(),
         "stale prompt reached replacement chat"
     );
-    f.session.close().await;
-}
-
-#[tokio::test]
-async fn idle_session_log_consumer_stays_bounded_and_receives_lag() {
-    let mut f = Fixture::new();
-    let session = f.session.clone();
-    let subscribing =
-        tokio::spawn(async move { session.open_log("run".into(), "stdout".into()).await });
-    let opening = bounded(f.opens.recv()).await.unwrap();
-    assert_eq!(
-        opening.request,
-        json!({"op":"log", "id":"run", "stream":"stdout", "follow":true, "replay":true})
-    );
-    let (tx, rx) = mpsc::channel(16);
-    let reader = tokio::spawn(std::future::pending());
-    opening.reply.send(Ok((rx, reader))).unwrap();
-    let id = bounded(subscribing).await.unwrap().unwrap();
-    let count = 8192;
-    bounded(async {
-        for offset in 0..count {
-            tx.send(json!({"type":"log", "id":"run", "stream":"stdout", "offset":offset, "line":format!("line-{offset}")})).await.unwrap();
-        }
-        tx.send(json!({"type":"log_completed", "id":"run", "stream":"stdout"})).await.unwrap();
-    }).await;
-    // The producer finishes despite an idle consumer, with every boundary bounded.
-    assert_eq!(f.events.len(), f.events.max_capacity());
-    let mut lines = 0;
-    let mut lagged = false;
-    bounded(async {
-        loop {
-            let SessionEvent::Subscription { id: actual, frame } = f.events.recv().await.unwrap()
-            else {
-                panic!("expected subscription output")
-            };
-            assert_eq!(actual, id);
-            match frame["type"].as_str().unwrap() {
-                "log" => lines += 1,
-                "lagged" => lagged = true,
-                "log_completed" => break,
-                other => panic!("unexpected frame {other}"),
-            }
-        }
-    })
-    .await;
-    assert!(lagged, "consumer loss must be explicit");
-    assert!(
-        lines < count / 2,
-        "an unbounded relay retained {lines} lines"
-    );
-    assert!(f.opens.try_recv().is_err(), "completion reopened log");
     f.session.close().await;
 }

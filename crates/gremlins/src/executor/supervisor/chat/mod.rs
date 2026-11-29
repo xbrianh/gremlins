@@ -64,9 +64,6 @@ pub(crate) struct CurrentTurn {
     /// finished still proceeds immediately.
     pub(crate) done: watch::Receiver<bool>,
     pub(crate) hard: Arc<AtomicBool>,
-    /// Announcement metadata retained for lifecycle assertions, never input authority.
-    #[cfg(test)]
-    pub(crate) stage_run_id: Option<String>,
 }
 
 pub(crate) fn base_process_env() -> &'static HashMap<String, String> {

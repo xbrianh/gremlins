@@ -5,12 +5,6 @@
 //! dispatches socket requests to the appropriate handlers, which reach the
 //! registry directly instead of through an actor mailbox.
 
-#[cfg(any(test, feature = "artifact-test-support"))]
-mod artifact_test_support;
-#[cfg(any(test, feature = "artifact-test-support"))]
-#[doc(hidden)]
-pub use artifact_test_support::ArtifactTestSupervisor;
-
 pub(crate) mod attachment;
 pub(crate) mod chat;
 pub(crate) mod chat_handle;

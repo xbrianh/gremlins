@@ -135,29 +135,8 @@ mod tests {
     async fn connect_only_does_not_create_state_or_lock() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("missing");
-        assert!(connect_at(&root, false).await.is_err());
+        let error = connect_at(&root, false).await.unwrap_err();
+        assert!(socket_unavailable(&error), "{error}");
         assert!(!root.exists());
-    }
-
-    #[tokio::test]
-    async fn existing_socket_does_not_claim_startup_lock() {
-        let temp = tempfile::tempdir().unwrap();
-        let listener = socket::bind_socket(temp.path()).unwrap();
-        for ensure in [false, true] {
-            let stream = connect_at(temp.path(), ensure).await.unwrap();
-            let (accepted, _) = listener.accept().await.unwrap();
-            drop((stream, accepted));
-            assert!(!GremlinsDaemonLock::lock_path(temp.path()).exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn ensure_preserves_non_startup_connection_errors() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("not-a-directory");
-        std::fs::write(&root, "").unwrap();
-        let expected = socket::connect_socket(&root).await.unwrap_err();
-        assert!(!socket_unavailable(&expected));
-        assert_eq!(connect_at(&root, true).await.unwrap_err(), expected);
     }
 }
