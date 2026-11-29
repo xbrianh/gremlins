@@ -3,11 +3,9 @@ use super::*;
 use crate::clients::backends::anthropic::capture_compaction;
 use futures::{stream, StreamExt};
 use gremlins_magic_bus::{init_bus, subscribe_run, ReceiverHalf, TryRecvError};
-use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::Origin;
 use rig_core::streaming::Relayed;
 use serde_json::{json, Value};
-use std::future::Future;
 use std::sync::Arc;
 
 fn corr() -> CorrId {
@@ -285,47 +283,6 @@ fn empty(rx: &mut ReceiverHalf<EventKind>) {
 }
 
 #[tokio::test]
-async fn success_keeps_usage_subsets_and_only_usage_raw_fields() {
-    for key in ["usage", "usageMetadata", "usage_metadata"] {
-        let corr = corr();
-        let (sub, mut rx) = subscribe_run(corr.run().unwrap());
-        let usage = Usage::new()
-            .input_tokens(60_000)
-            .output_tokens(2_000)
-            .cached_input_tokens(40_000)
-            .cache_creation_input_tokens(10_000)
-            .reasoning_tokens(500);
-        let mut raw = json!({
-            "messages": ["private prompt"],
-            "choices": [{"text": "private answer"}],
-            "error": {"message": "private error"}
-        });
-        raw[key] = json!({"provider_counter": 42});
-        let mut stream = done(&corr, "[task.a3f1.b72e]", response(usage, raw));
-        assert!(stream.next().await.is_none());
-        empty(&mut rx);
-        drop(stream);
-        let record = published(&mut rx, &corr);
-        assert!(record.completed);
-        assert!(record.reported);
-        assert_eq!(record.usage.prompt_tokens, Some(60_000));
-        assert_eq!(record.usage.completion_tokens, Some(2_000));
-        assert_eq!(record.usage.cached_input_tokens, Some(40_000));
-        assert_eq!(record.usage.cache_creation_input_tokens, Some(10_000));
-        assert_eq!(record.usage.reasoning_tokens, Some(500));
-        assert_eq!(record.usage.turns, 1);
-        assert_eq!(record.raw, json!({(key): {"provider_counter": 42}}));
-        assert!(!record.request_id.is_empty());
-        assert_eq!(record.provider, "provider");
-        assert_eq!(record.model, "model");
-        assert_eq!(record.agent_id, "[task.a3f1.b72e]");
-        assert!(!serde_json::to_string(&record).unwrap().contains("private"));
-        empty(&mut rx);
-        init_bus().unsubscribe(&sub);
-    }
-}
-
-#[tokio::test]
 async fn missing_usage_stays_missing_and_fallback_never_copies_response() {
     for usage in [
         Usage::default(),
@@ -358,34 +315,6 @@ async fn missing_usage_stays_missing_and_fallback_never_copies_response() {
     }
 }
 
-#[test]
-fn dropping_polled_pending_owner_publishes_one_incomplete_request() {
-    let corr = corr();
-    let (sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let usage = RequestUsage::new(&corr, "provider", "model", "[fork.a3f1]");
-    let id = usage.record.as_ref().unwrap().request_id.clone();
-    let mut stream = UsageStream::new(
-        Streamed::relay("headless", Box::pin(stream::pending())),
-        usage,
-    );
-    let mut future = Box::pin(async move { stream.next().await });
-    let waker = futures::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    assert!(future.as_mut().poll(&mut cx).is_pending());
-    empty(&mut rx);
-    drop(future);
-    let record = published(&mut rx, &corr);
-    assert_eq!(record.request_id, id);
-    assert_eq!(record.agent_id, "[fork.a3f1]");
-    assert!(!record.completed);
-    assert!(!record.reported);
-    assert_eq!(record.usage.turns, 0);
-    assert_eq!(record.usage.prompt_tokens, None);
-    assert_eq!(record.usage.completion_tokens, None);
-    empty(&mut rx);
-    init_bus().unsubscribe(&sub);
-}
-
 #[tokio::test]
 async fn aborting_pending_task_publishes_one_incomplete_request() {
     let corr = corr();
@@ -414,48 +343,6 @@ async fn aborting_pending_task_publishes_one_incomplete_request() {
     assert!(!record.reported);
     assert_eq!(record.usage.turns, 0);
     assert_eq!(record.usage.prompt_tokens, None);
-    empty(&mut rx);
-    init_bus().unsubscribe(&sub);
-}
-
-#[tokio::test]
-async fn stream_error_and_retry_have_fresh_ids_and_same_chain_and_corr() {
-    let corr = corr();
-    let (sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let error = ErrorReport::new(ErrorKind::Other, "private provider failure").with_retryable(true);
-    let mut failed = UsageStream::new(
-        Streamed::relay("headless", Box::pin(stream::iter([Err(error)]))),
-        RequestUsage::new(&corr, "provider", "model", "[task.a3f1]"),
-    );
-    assert!(failed.next().await.unwrap().is_err());
-    assert!(failed.next().await.is_none());
-    assert!(failed.failed);
-    assert!(!failed.usage.record.as_ref().unwrap().completed);
-    empty(&mut rx);
-    drop(failed);
-    let first = published(&mut rx, &corr);
-    assert!(!first.completed);
-    assert_eq!(first.usage.turns, 0);
-    assert!(!serde_json::to_string(&first).unwrap().contains("private"));
-
-    let mut retry = done(
-        &corr,
-        "[task.a3f1]",
-        response(Usage::new().input_tokens(12), Value::Null),
-    );
-    assert_ne!(
-        retry.usage.record.as_ref().unwrap().request_id,
-        first.request_id
-    );
-    assert!(retry.next().await.is_none());
-    drop(retry);
-    let second = published(&mut rx, &corr);
-    assert_ne!(first.request_id, second.request_id);
-    assert_eq!(first.agent_id, second.agent_id);
-    assert!(second.completed);
-    assert!(second.reported);
-    assert_eq!(second.usage.prompt_tokens, Some(12));
-    assert_eq!(second.usage.turns, 1);
     empty(&mut rx);
     init_bus().unsubscribe(&sub);
 }

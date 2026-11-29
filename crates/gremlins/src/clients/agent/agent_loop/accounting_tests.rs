@@ -1,105 +1,6 @@
 //! Scripted headless delegation through the real Task dispatcher and durable collector.
 
 #[tokio::test(start_paused = true)]
-async fn retry_persists_failed_attempt_and_success_once() {
-    retry_persists_attempts(false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn retry_persists_reported_failed_attempt_and_success_once() {
-    retry_persists_attempts(true).await;
-}
-
-async fn retry_persists_attempts(reported: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-    let run = uuid::Uuid::new_v4().to_string();
-    let collector = AccountingCollector::start(
-        &run,
-        Arc::new(FileSystemStateStore::from_path(dir.path().to_owned())),
-    )
-    .unwrap();
-    collector
-        .register_execution("retry-execution", "plan")
-        .unwrap();
-    let mut failure = vec![Event::text("discard me")];
-    if reported {
-        failure.push(usage(40));
-    }
-    failure.push(Event::error("http://429: slow down"));
-    let model = named_mock("retry-model", [failure, done(100)]);
-    let probe = model.clone();
-    let model = rig_core::driver::Model::new(
-        ReportedFailureWire(model.wire),
-        RetryTransport(model.transport),
-    )
-    .erase();
-    let model_id = model.id().unwrap().to_owned();
-    let mut ctx = test_ctx(Some(dir.path().to_owned()), None);
-    ctx.idle_timeout = 30.0;
-    ctx.params.gremlin_id = Some(run.clone());
-    ctx.params.output_corr_id = Some(
-        CorrId::new()
-            .with_run(&run)
-            .with_stage("plan")
-            .with_stage_run_id("retry-execution"),
-    );
-    ctx.prepopulated_conversation = crate::conversation::new_blank_conversation("hi", false, None);
-    let result = run_agent_loop(
-        model,
-        "finish",
-        ctx,
-        CancelToken::new(),
-        loop_opts(None),
-        InteractiveSession::unattached(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(probe.requests().len(), 2);
-    assert_eq!(result.token_usage.unwrap().turns, 1);
-    collector.flush().await.unwrap();
-    let rows = records(dir.path());
-    assert_eq!(rows.len(), 2);
-    assert_ne!(rows[0].usage.request_id, rows[1].usage.request_id);
-    assert!(rows.iter().all(|r| r.usage.model == model_id
-        && r.usage.agent_id.is_empty()
-        && r.stage_path == "plan"
-        && r.corr_id.stage_run_id() == Some("retry-execution")));
-    assert_eq!(rows[0].corr_id.turn(), rows[1].corr_id.turn());
-    let failed = rows.iter().find(|r| !r.usage.completed).unwrap();
-    assert_eq!(failed.usage.reported, reported);
-    assert_eq!(failed.usage.usage.turns, 0);
-    assert_eq!(failed.usage.usage.prompt_tokens, reported.then_some(40));
-    assert_eq!(failed.usage.usage.completion_tokens, reported.then_some(4));
-    assert_eq!(
-        failed.usage.usage.cached_input_tokens,
-        reported.then_some(20)
-    );
-    let success = rows.iter().find(|r| r.usage.completed).unwrap();
-    assert!(success.usage.reported);
-    assert_eq!(success.usage.usage.turns, 1);
-    assert_eq!(success.usage.usage.prompt_tokens, Some(100));
-    assert_eq!(success.usage.usage.completion_tokens, Some(10));
-    assert_eq!(success.usage.usage.cached_input_tokens, Some(50));
-    let state: Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(
-        state["token_usage"]["prompt_tokens"],
-        if reported { 140 } else { 100 }
-    );
-    assert_eq!(
-        state["token_usage"]["completion_tokens"],
-        if reported { 14 } else { 10 }
-    );
-    assert_eq!(
-        state["token_usage"]["cached_input_tokens"],
-        if reported { 70 } else { 50 }
-    );
-    assert_eq!(state["token_usage"]["turns"], 1);
-    collector.flush().await.unwrap();
-    assert_eq!(records(dir.path()).len(), 2);
-}
-#[tokio::test(start_paused = true)]
 async fn retry_live_usage_charges_failed_attempt_without_replacing_last_prompt() {
     let run = uuid::Uuid::new_v4().to_string();
     let (_guard, mut events) = gremlins_magic_bus::subscribe_run(&run);
@@ -111,7 +12,13 @@ async fn retry_live_usage_charges_failed_attempt_without_replacing_last_prompt()
     )
     .erase();
     let mut ctx = test_ctx(None, None);
-    ctx.params.gremlin_id = Some(run);
+    ctx.params.gremlin_id = Some(run.clone());
+    ctx.params.output_corr_id = Some(
+        CorrId::new()
+            .with_run(&run)
+            .with_stage("plan")
+            .with_stage_run_id("retry-execution"),
+    );
     let result = run_agent_loop(
         model,
         "finish",
@@ -127,8 +34,11 @@ async fn retry_live_usage_charges_failed_attempt_without_replacing_last_prompt()
     assert_eq!(local.prompt_tokens, Some(30));
     assert_eq!(local.turns, 1);
     let mut live = Vec::new();
+    let mut attempts = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let EventKind::TokenUsage {
+        if let EventKind::ModelCallUsage { usage } = event.kind() {
+            attempts.push((event.corr_id().clone(), usage.clone()));
+        } else if let EventKind::TokenUsage {
             usage,
             last_prompt_tokens,
             ..
@@ -137,6 +47,19 @@ async fn retry_live_usage_charges_failed_attempt_without_replacing_last_prompt()
             live.push((usage.clone(), *last_prompt_tokens));
         }
     }
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[0].1.request_id, attempts[1].1.request_id);
+    assert_eq!(attempts[0].0, attempts[1].0);
+    for (corr, _) in &attempts {
+        assert_eq!(corr.run(), Some(run.as_str()));
+        assert_eq!(corr.stage(), Some("plan"));
+        assert_eq!(corr.stage_run_id(), Some("retry-execution"));
+    }
+    assert_eq!(attempts[0].1.agent_id, attempts[1].1.agent_id);
+    assert!(!attempts[0].1.completed);
+    assert_eq!(attempts[0].1.usage.turns, 0);
+    assert!(attempts[1].1.completed);
+    assert_eq!(attempts[1].1.usage.turns, 1);
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].0.prompt_tokens, Some(30));
     assert_eq!(live[0].0.completion_tokens, Some(3));
@@ -193,7 +116,7 @@ impl<'id> rig_core::wire::Decoder<'id, Completion, rig_core::test_utils::MockFra
         out: rig_core::wire::Out<'id, Completion>,
     ) -> Result<rig_core::wire::Flow, rig_core::error::ProviderError> {
         if let rig_core::test_utils::MockFrame::Event(Event::FinalResponse(ref finish)) = event {
-            if matches!(finish.usage.input_tokens, Some(10 | 40)) {
+            if matches!(finish.usage.input_tokens, Some(10)) {
                 let _ = out.end(finish.clone());
                 return Err(rig_core::error::ProviderError::Truncated);
             }

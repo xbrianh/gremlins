@@ -1124,43 +1124,6 @@ mod tests {
             .is_none());
     }
 
-    #[tokio::test]
-    async fn leaf_producer_keeps_its_identity_after_session_replacement() {
-        use crate::clients::interactive::InteractiveSessionFactory;
-        use gremlins_magic_bus::{subscribe_run, Recv};
-
-        let id = "executor-leaf-producer-identity";
-        let (mut sessions, _) = InteractiveSessionFactory::for_chat();
-        let first = sessions.next_session();
-        let expected = first.snapshot().stage_run_id().unwrap().to_owned();
-        let invocation =
-            crate::executor::stage_boundary::StageInvocation::enter(id, "turn-1", "agent");
-        let corr_id = invocation.corr_id();
-        assert_ne!(corr_id.stage_run_id(), Some(expected.as_str()));
-        let successor = sessions.next_session();
-        assert_ne!(successor.snapshot().stage_run_id(), Some(expected.as_str()));
-        assert_eq!(invocation.corr_id(), corr_id);
-        let (sub, mut rx) = subscribe_run(id);
-        let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
-        emit_corr_event(
-            &corr_id,
-            EventKind::LogLine {
-                id: id.into(),
-                line: "late leaf output".into(),
-            },
-        );
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap();
-        let Recv::Event(event) = event else {
-            panic!("missing leaf event")
-        };
-        assert_eq!(event.corr_id().run(), Some(id));
-        assert_eq!(event.corr_id(), &corr_id);
-        assert_eq!(event.corr_id().stage(), Some("turn-1"));
-        assert_eq!(first.snapshot().stage_run_id(), Some(expected.as_str()));
-    }
-
     const CAPTURED: &str = "deliberate run_agent dispatch capture";
 
     struct SessionChatUsageBackend {

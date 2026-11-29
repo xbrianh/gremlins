@@ -1,0 +1,60 @@
+{
+  "launch_sha": "28ca19484e62f0210d1324076b1434409b993f6a",
+  "files": [
+    {
+      "file": "crates/gremlins/src/clients/agent/agent_loop/accounting_tests.rs",
+      "launch_loc": 726,
+      "final_loc": 639,
+      "net_deleted": 87
+    },
+    {
+      "file": "crates/gremlins/src/clients/agent/agent_loop/input_tests.rs",
+      "launch_loc": 705,
+      "final_loc": 539,
+      "net_deleted": 166
+    },
+    {
+      "file": "crates/gremlins/src/clients/interactive/input_tests.rs",
+      "launch_loc": 412,
+      "final_loc": 303,
+      "net_deleted": 109
+    },
+    {
+      "file": "crates/gremlins/src/clients/request_usage_tests.rs",
+      "launch_loc": 695,
+      "final_loc": 582,
+      "net_deleted": 113
+    },
+    {
+      "file": "crates/gremlins/src/executor/accounting.rs",
+      "launch_loc": 1046,
+      "final_loc": 887,
+      "net_deleted": 159
+    },
+    {
+      "file": "crates/gremlins/src/executor/run_agent.rs",
+      "launch_loc": 2716,
+      "final_loc": 2679,
+      "net_deleted": 37
+    },
+    {
+      "file": "crates/gremlins/src/executor/run_agent/bail_tests.rs",
+      "launch_loc": 270,
+      "final_loc": 251,
+      "net_deleted": 19
+    },
+    {
+      "file": "crates/gremlins/src/executor/stage_invocation_tests.rs",
+      "launch_loc": 1247,
+      "final_loc": 1021,
+      "net_deleted": 226
+    },
+    {
+      "file": "crates/gremlins/src/executor/supervisor/input_rules.rs",
+      "launch_loc": 456,
+      "final_loc": 424,
+      "net_deleted": 32
+    }
+  ],
+  "net_deleted": 948
+}

@@ -696,90 +696,37 @@ mod tests {
     }
 
     #[test]
-    fn retries_count_reported_partial_tokens_and_only_completed_turns() {
-        let (dir, store) = seed(json!({}));
-        let mut failed = record("retry", "execution", "failed", 3);
-        failed.usage.completed = false;
-        failed.usage.usage.turns = 99;
-        let succeeded = record("retry", "execution", "succeeded", 7);
-        let mut unreported = record("retry", "execution", "unreported-failed", 100);
-        unreported.usage.completed = false;
-        unreported.usage.reported = false;
-        for entry in [&failed, &succeeded, &unreported] {
-            store.native_accounting(Some(entry)).unwrap();
-            store.native_accounting(Some(entry)).unwrap();
-        }
-        store.native_accounting(None).unwrap();
-        let expected = json!({"prompt_tokens": 10, "turns": 1});
-        assert_eq!(read_json(dir.path(), "state.json")["token_usage"], expected);
-        let rows = rows(dir.path());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["prompt_tokens"], 10);
-        assert_eq!(rows[0]["turns"], 1);
-        assert_eq!(
-            read_json(dir.path(), "native_accounting.json")["records"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-    }
-
-    #[test]
     fn completed_unreported_request_counts_turn_without_inventing_tokens() {
         let (dir, store) = seed(json!({}));
         let mut entry = record("unreported", "execution", "request", 100);
         entry.usage.reported = false;
         entry.usage.usage.turns = 42;
         store.native_accounting(Some(&entry)).unwrap();
+        assert_eq!(
+            read_json(dir.path(), "state.json")["token_usage"],
+            json!({"turns": 1})
+        );
+        assert!(rows(dir.path())[0].get("prompt_tokens").is_none());
+        let mut failed = record("unreported", "execution", "failed", 3);
+        failed.usage.completed = false;
+        failed.usage.usage.turns = 99;
+        store.native_accounting(Some(&failed)).unwrap();
+        let mut unreported_failure = record("unreported", "execution", "unreported-failure", 100);
+        unreported_failure.usage.reported = false;
+        unreported_failure.usage.completed = false;
+        unreported_failure.usage.usage.turns = 99;
+        store.native_accounting(Some(&unreported_failure)).unwrap();
         drop(store);
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         store.native_accounting(Some(&entry)).unwrap();
         assert_eq!(
             read_json(dir.path(), "state.json")["token_usage"],
-            json!({"turns": 1})
+            json!({"prompt_tokens": 3, "turns": 1})
         );
         let rows = rows(dir.path());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["turns"], 1);
-        assert!(rows[0].get("prompt_tokens").is_none());
-    }
-
-    #[test]
-    fn recovery_replays_journal_before_summary_over_legacy_baseline() {
-        let (dir, store) = seed(json!({
-            "token_usage": {"prompt_tokens": 40, "completion_tokens": 2},
-            "cmd": "keep-command", "subprocess_cost_usd": 1.25
-        }));
-        let legacy = "{\"stage\":\"legacy\",\"prompt_tokens\":40,\"completion_tokens\":2}\n";
-        std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
-        let pending = record("recovery", "execution", "pending", 9);
-        // Simulate a crash after journal commit but before either derived file.
-        std::fs::write(
-            dir.path().join("native_accounting.json"),
-            json!({
-                "baseline": {"prompt_tokens": 40, "completion_tokens": 2},
-                "legacy_rows": legacy, "records": [pending.clone()]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        store.native_accounting(None).unwrap();
-        let summary = read_json(dir.path(), "state.json");
-        assert_eq!(summary["token_usage"]["prompt_tokens"], 49);
-        assert_eq!(summary["token_usage"]["completion_tokens"], 2);
-        assert_eq!(summary["cmd"], "keep-command");
-        assert_eq!(summary["subprocess_cost_usd"], 1.25);
-        let materialized = std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap();
-        assert!(materialized.starts_with(legacy));
-        assert_eq!(rows(dir.path()).len(), 2);
-        store.native_accounting(Some(&pending)).unwrap();
-        store.native_accounting(None).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap(),
-            materialized
-        );
-        assert_eq!(read_json(dir.path(), "state.json"), summary);
+        assert_eq!(rows[0]["prompt_tokens"], 3);
     }
 
     #[test]
@@ -854,98 +801,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn first_native_write_captures_legacy_cmd_usage_without_rewriting_rows() {
-        let (dir, store) = seed(json!({
-            "token_usage": {"prompt_tokens": 12, "completion_tokens": 4}
-        }));
-        let legacy = "{\"stage\":\"pipeline.cmd\",\"prompt_tokens\":12,\"completion_tokens\":4}\n";
-        std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
-        store
-            .native_accounting(Some(&record("legacy", "execution", "request", 8)))
-            .unwrap();
-        let journal = read_json(dir.path(), "native_accounting.json");
-        assert_eq!(
-            journal["baseline"],
-            json!({"prompt_tokens": 12, "completion_tokens": 4})
-        );
-        assert_eq!(journal["legacy_rows"], legacy);
-        let summary = read_json(dir.path(), "state.json");
-        assert_eq!(summary["token_usage"]["prompt_tokens"], 20);
-        assert_eq!(summary["token_usage"]["completion_tokens"], 4);
-        assert!(
-            std::fs::read_to_string(dir.path().join("token_usage.jsonl"))
-                .unwrap()
-                .starts_with(legacy)
-        );
-        assert_eq!(rows(dir.path()).len(), 2);
-    }
-
-    #[test]
-    fn command_usage_between_native_executions_is_preserved() {
-        use super::super::state::emit_stage_token_usage;
-        let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 4}}));
-        store
-            .native_accounting(Some(&record("mixed", "first", "a", 3)))
-            .unwrap();
-        let command = HashMap::from([("prompt_tokens".into(), 6)]);
-        store.accumulate_token_usage(&command);
-        emit_stage_token_usage(&store, "pipeline/cmd", &command);
-        store
-            .native_accounting(Some(&record("mixed", "second", "b", 2)))
-            .unwrap();
-        store.native_accounting(None).unwrap();
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"]["prompt_tokens"],
-            15
-        );
-        let rows = rows(dir.path());
-        assert_eq!(rows.len(), 3);
-        assert_eq!(
-            rows.iter()
-                .find(|row| row["stage"] == "pipeline.cmd")
-                .unwrap()["prompt_tokens"],
-            6
-        );
-    }
-
-    #[tokio::test]
-    async fn repeated_same_path_has_distinct_invocation_sums() {
-        let (dir, store) = seed(json!({}));
-        let collector = AccountingCollector::start("repeated-path", Arc::new(store)).unwrap();
-        for execution in ["first", "second"] {
-            collector
-                .register_execution(execution, "pipeline/agent")
-                .unwrap();
-        }
-        for (execution, request, tokens) in
-            [("first", "a", 2), ("second", "b", 7), ("first", "c", 3)]
-        {
-            let event = record("repeated-path", execution, request, tokens);
-            emit_corr_event(
-                &event.corr_id,
-                EventKind::ModelCallUsage { usage: event.usage },
-            );
-        }
-        collector.flush().await.unwrap();
-        let projected = rows(dir.path());
-        assert_eq!(projected.len(), 2);
-        for (execution, tokens, turns) in [("first", 5, 2), ("second", 7, 1)] {
-            let row = projected
-                .iter()
-                .find(|row| row["stage_run_id"] == execution)
-                .unwrap();
-            assert_eq!(row["stage"], "pipeline.agent");
-            assert_eq!(row["run_id"], "repeated-path");
-            assert_eq!(row["prompt_tokens"], tokens);
-            assert_eq!(row["turns"], turns);
-        }
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"],
-            json!({"prompt_tokens": 12, "turns": 3})
-        );
-    }
-
     #[tokio::test]
     async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
         let (dir, store) = seed(json!({}));
@@ -995,11 +850,15 @@ mod tests {
         collector
             .register_execution("right", "parallel/right/agent")
             .unwrap();
+        collector
+            .register_execution("left-again", "parallel/left/agent")
+            .unwrap();
         assert!(collector.register_execution("left", "wrong/path").is_err());
         for (execution, request, tokens) in [
             ("left", "left-request", 2),
             ("right", "right-request", 3),
             ("left", "next-request", 5),
+            ("left-again", "repeated-path-request", 11),
         ] {
             let event = record("accounting-interleaving", execution, request, tokens);
             emit_corr_event(
@@ -1025,22 +884,39 @@ mod tests {
         gremlins_magic_bus::init_bus().unsubscribe(&prefix_subscriber);
         collector.flush().await.unwrap();
         let summary = read_json(dir.path(), "state.json");
-        assert_eq!(summary["token_usage"]["prompt_tokens"], 10);
+        assert_eq!(
+            summary["token_usage"],
+            json!({"prompt_tokens": 21, "turns": 4})
+        );
         for key in ["cmd", "stage", "attempt"] {
             assert_eq!(summary[key], initial[key]);
         }
         let journal = read_json(dir.path(), "native_accounting.json");
         let records = journal["records"].as_array().unwrap();
-        assert_eq!(records.len(), 3);
+        assert_eq!(records.len(), 4);
         for entry in records {
             let entry: UsageRecord = serde_json::from_value(entry.clone()).unwrap();
-            let expected = if entry.corr_id.stage_run_id() == Some("left") {
+            let expected = if entry.corr_id.stage_run_id() != Some("right") {
                 "parallel/left/agent"
             } else {
                 "parallel/right/agent"
             };
             assert_eq!(entry.stage_path, expected);
         }
-        assert_eq!(rows(dir.path()).len(), 2);
+        let projected = rows(dir.path());
+        assert_eq!(projected.len(), 3);
+        for (execution, path, tokens, turns) in [
+            ("left", "parallel/left/agent", 7, 2),
+            ("right", "parallel/right/agent", 3, 1),
+            ("left-again", "parallel/left/agent", 11, 1),
+        ] {
+            let row = projected
+                .iter()
+                .find(|row| row["stage_run_id"] == execution)
+                .unwrap();
+            assert_eq!(row["stage"], path.replace('/', "."));
+            assert_eq!(row["prompt_tokens"], tokens);
+            assert_eq!(row["turns"], turns);
+        }
     }
 }

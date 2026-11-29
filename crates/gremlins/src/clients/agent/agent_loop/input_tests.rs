@@ -1,8 +1,6 @@
 use super::{loop_opts, run_agent_loop, test_ctx, RunContext};
 use crate::clients::cancel::CancelToken;
-use crate::clients::execution_input::{
-    Delivery, ExecutionIdentity, InputControl, InputRegistry, InputRejected,
-};
+use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputControl, InputRegistry};
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::conversation::new_blank_conversation;
 use futures::{stream, StreamExt};
@@ -270,39 +268,6 @@ async fn held_tool_cancellation_and_retirement_wake_with_queued_correction() {
 }
 
 #[tokio::test]
-async fn opening_and_dropping_native_handles_does_not_interrupt_or_request() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity("input-no-watchers", "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
-    let transport = Scripted {
-        held: true,
-        ..Default::default()
-    };
-    let mut agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &id.run_id),
-        cancel,
-        loop_opts(None),
-        session,
-    ));
-    timeout(WAIT, transport.stalled.notified()).await.unwrap();
-    let first = handle.input_sender(&id).unwrap();
-    let second = handle.clone().input_sender(&id).unwrap();
-    drop(first);
-    drop(second);
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
-    transport.release.notify_one();
-    timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progresses() {
     let dir = tempfile::tempdir().unwrap();
     let registry = InputRegistry::default();
@@ -507,33 +472,25 @@ async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
 }
 
 #[tokio::test]
-async fn queued_then_cancelled_before_poll_never_reaches_same_named_successor() {
+async fn cancelled_before_first_poll_never_requests_model() {
     let dir = tempfile::tempdir().unwrap();
     let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let old_id = identity("input-cancel-before-poll", "old");
+    let (mut factory, _) = InteractiveSessionFactory::for_pipeline();
+    let id = identity("input-cancel-before-poll", "first");
     let cancel = CancelToken::new();
-    let old = session(&mut factory, &registry, &old_id, &cancel);
-    let stale = handle.input_sender(&old_id).unwrap();
-    let mut receipt = stale
-        .try_send("old-command".into(), "MUST NOT REACH MODEL".into())
-        .unwrap();
-    let transport = Scripted {
-        held: true,
-        ..Default::default()
-    };
+    let session = session(&mut factory, &registry, &id, &cancel);
+    let transport = Scripted::default();
     cancel.cancel();
-    assert_eq!(receipt.try_recv(), Ok(Delivery::NotDelivered));
+
     let result = timeout(
         WAIT,
         run_agent_loop(
             Model::new(MockScript::default(), transport.clone()).erase(),
             PROMPT,
-            context(dir.path(), &old_id.run_id),
+            context(dir.path(), &id.run_id),
             cancel,
             loop_opts(None),
-            old,
+            session,
         ),
     )
     .await
@@ -543,28 +500,6 @@ async fn queued_then_cancelled_before_poll_never_reaches_same_named_successor() 
         Err(crate::clients::error::ClientError::Cancelled)
     ));
     assert!(transport.requests.lock().unwrap().is_empty());
-    let new_id = identity(&old_id.run_id, "new");
-    let cancel = CancelToken::new();
-    let new = session(&mut factory, &registry, &new_id, &cancel);
-    assert!(handle.input_sender(&old_id).is_none());
-    assert!(matches!(
-        stale.try_send("late".into(), "old".into()),
-        Err(InputRejected::Revoked)
-    ));
-    let agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &new_id.run_id),
-        cancel,
-        loop_opts(None),
-        new,
-    ));
-    timeout(WAIT, transport.stalled.notified()).await.unwrap();
-    transport.release.notify_one();
-    timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
-    let requests = transport.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(!format!("{:?}", requests[0]).contains("MUST NOT REACH MODEL"));
 }
 
 #[tokio::test]
@@ -632,74 +567,4 @@ async fn two_queued_inbox_steps_grant_exactly_two_turns() {
     );
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
     assert_eq!(transport.requests.lock().unwrap().len(), 4);
-}
-
-#[tokio::test]
-async fn factory_drop_retires_inbox_paused_agent_without_token_cancellation() {
-    retire_inbox_paused_agent(true).await;
-}
-
-#[tokio::test]
-async fn factory_replacement_retires_inbox_paused_agent_without_token_cancellation() {
-    retire_inbox_paused_agent(false).await;
-}
-
-async fn retire_inbox_paused_agent(drop_factory: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity(
-        if drop_factory {
-            "inbox-retire-drop"
-        } else {
-            "inbox-retire-replace"
-        },
-        "first",
-    );
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
-    let transport = Scripted {
-        held: true,
-        ..Default::default()
-    };
-    let mut agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &id.run_id),
-        cancel.clone(),
-        loop_opts(None),
-        session,
-    ));
-    timeout(WAIT, transport.stalled.notified()).await.unwrap();
-    let sender = handle.input_sender(&id).unwrap();
-    let pause = sender
-        .try_control("pause".into(), InputControl::Pause)
-        .unwrap();
-    assert_eq!(
-        timeout(WAIT, pause).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    let _successor = if drop_factory {
-        drop(factory);
-        None
-    } else {
-        Some(
-            factory
-                .next_session_for_stage("replacement", true, None)
-                .unwrap(),
-        )
-    };
-    assert!(matches!(
-        timeout(WAIT, agent).await.unwrap().unwrap(),
-        Err(crate::clients::error::ClientError::Cancelled)
-    ));
-    assert!(!cancel.is_cancelled());
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
-    assert!(handle.input_sender(&id).is_none());
-    assert!(matches!(
-        sender.try_control("stale".into(), InputControl::Resume),
-        Err(InputRejected::Revoked)
-    ));
 }

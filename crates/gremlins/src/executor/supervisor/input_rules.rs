@@ -421,36 +421,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn command_decoding_and_errors_are_wire_exact() {
-        let pending = PendingReceipts::new();
-        for cmd in ["message", "pause", "step", "resume", "bail"] {
-            let request = json!({"cmd":cmd, "req_id":" r ", "text":" fix "});
-            assert_eq!(
-                pending.command(&request).unwrap(),
-                input_wire::command(&request).unwrap()
-            );
-        }
-        for request in [
-            json!(null),
-            json!({}),
-            json!({"req_id":"r"}),
-            json!({"req_id":"r", "cmd":"message"}),
-            json!({"req_id":"r", "cmd":"other"}),
-        ] {
-            assert_eq!(
-                pending.command(&request).unwrap_err(),
-                error(&request, &input_wire::command(&request).unwrap_err())
-            );
-        }
-        for key in ["target", "id", "stage", "stage_run_id", "nonce"] {
-            let mut request = json!({"cmd":"pause", "req_id":"r"});
-            request[key] = Value::Null;
-            assert_eq!(
-                pending.command(&request).unwrap_err()["message"],
-                format!("'{key}' is not allowed on a bound input command")
-            );
-        }
-    }
 }

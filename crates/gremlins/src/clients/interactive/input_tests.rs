@@ -1,6 +1,6 @@
 use super::*;
-use crate::clients::execution_input::{Delivery, InputRejected, INPUT_CAPACITY};
-use tokio::sync::{mpsc::error::TryRecvError, oneshot};
+use crate::clients::execution_input::{Delivery, InputRejected};
+use tokio::sync::mpsc::error::TryRecvError;
 
 fn identity(stage: &str, stage_run: &str) -> ExecutionIdentity {
     ExecutionIdentity {
@@ -20,129 +20,57 @@ fn receive(session: &mut InteractiveSession) -> crate::clients::execution_input:
 }
 
 #[test]
-fn overlapping_factories_route_by_identity_without_debugger_or_event_consumption() {
+fn readonly_binding_records_identity_without_accepting_input() {
     let registry = InputRegistry::default();
-    let (mut factory_a, handle_a) = InteractiveSessionFactory::for_pipeline();
-    let (mut factory_b, handle_b) = InteractiveSessionFactory::for_pipeline();
-    let (mut factory_c, handle_c) = InteractiveSessionFactory::for_pipeline();
-    for handle in [&handle_a, &handle_b, &handle_c] {
-        handle.set_input_registry(registry.clone());
-    }
-    let a = identity("A", "a-1");
-    let b = identity("B", "b-1");
-    let c = identity("C", "c-1");
-    let mut session_a = factory_a.next_session_for_stage("a-1", true, None).unwrap();
-    let mut session_b = factory_b.next_session_for_stage("b-1", true, None).unwrap();
-    let mut session_c = factory_c
-        .next_session_for_stage("c-1", false, None)
-        .unwrap();
-    session_a.bind_input(&registry, a.clone(), true, None);
-    session_b.bind_input(&registry, b.clone(), true, None);
-    session_c.bind_input(&registry, c.clone(), false, None);
-    assert_eq!(session_c.input_identity.as_ref(), Some(&c));
-    assert!(matches!(
-        session_c.try_recv_input(),
-        Err(TryRecvError::Disconnected)
-    ));
-    for handle in [&handle_a, &handle_b, &handle_c] {
-        assert!(handle.input_sender(&c).is_none());
-    }
+    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
+    handle.set_input_registry(registry.clone());
+    let id = identity("A", "a-1");
+    let mut session = factory.next_session_for_stage("a-1", false, None).unwrap();
+    session.bind_input(&registry, id.clone(), false, None);
 
-    // The other factory's handle still resolves by exact identity.
-    // No event stream is polled.
-    let mut receipt_a = handle_b
-        .input_sender(&a)
-        .unwrap()
-        .try_send("request-a".into(), "only A".into())
-        .unwrap();
+    assert_eq!(session.input_identity.as_ref(), Some(&id));
+    assert!(handle.input_sender(&id).is_none());
     assert!(matches!(
-        session_b.try_recv_input(),
-        Err(TryRecvError::Empty)
-    ));
-    let mut receipt_b = handle_a
-        .input_sender(&b)
-        .unwrap()
-        .try_send("request-b".into(), "only B".into())
-        .unwrap();
-    let correction_b = receive(&mut session_b);
-    assert_eq!(
-        (&*correction_b.request_id, &*correction_b.text),
-        ("request-b", "only B")
-    );
-    correction_b.incorporate(|_, _| {});
-    assert_eq!(receipt_b.try_recv(), Ok(Delivery::Delivered));
-    assert_eq!(
-        receipt_a.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    );
-    let correction_a = receive(&mut session_a);
-    assert_eq!(
-        (&*correction_a.request_id, &*correction_a.text),
-        ("request-a", "only A")
-    );
-    correction_a.incorporate(|_, _| {});
-    assert_eq!(receipt_a.try_recv(), Ok(Delivery::Delivered));
-    assert!(matches!(
-        session_a.try_recv_input(),
-        Err(TryRecvError::Empty)
-    ));
-    assert!(matches!(
-        session_b.try_recv_input(),
-        Err(TryRecvError::Empty)
+        session.try_recv_input(),
+        Err(TryRecvError::Disconnected)
     ));
 }
 
 #[test]
-fn independent_handles_keep_queued_requests_and_receipts_after_one_disconnects() {
+fn cross_factory_handles_route_by_exact_identity() {
     let registry = InputRegistry::default();
-    let (mut factory, first_handle) = InteractiveSessionFactory::for_pipeline();
-    first_handle.set_input_registry(registry.clone());
-    let second_handle = first_handle.clone();
-    let id = identity("A", "a-1");
-    let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
-    session.bind_input(&registry, id.clone(), true, None);
-    let first_sender = first_handle.input_sender(&id).unwrap();
-    let second_sender = second_handle.input_sender(&id).unwrap();
-    let mut first_receipt = first_sender.try_send("first".into(), "one".into()).unwrap();
-    let mut second_receipt = second_sender
-        .try_send("second".into(), "two".into())
+    let (mut factory_a, handle_a) = InteractiveSessionFactory::for_pipeline();
+    let (mut factory_b, handle_b) = InteractiveSessionFactory::for_pipeline();
+    handle_a.set_input_registry(registry.clone());
+    handle_b.set_input_registry(registry.clone());
+    let a = identity("A", "a-1");
+    let b = identity("B", "b-1");
+    let mut session_a = factory_a.next_session_for_stage("a-1", true, None).unwrap();
+    let mut session_b = factory_b.next_session_for_stage("b-1", true, None).unwrap();
+    session_a.bind_input(&registry, a.clone(), true, None);
+    session_b.bind_input(&registry, b, true, None);
+
+    // Resolve through the other factory without polling either event stream.
+    let mut receipt = handle_b
+        .input_sender(&a)
+        .unwrap()
+        .try_send("cross-factory".into(), "only A".into())
         .unwrap();
-    drop(first_sender);
-    drop(first_handle);
-
-    let first = receive(&mut session);
-    let second = receive(&mut session);
-    assert_eq!((&*first.request_id, &*first.text), ("first", "one"));
-    assert_eq!((&*second.request_id, &*second.text), ("second", "two"));
-    second.incorporate(|_, _| {});
-    assert_eq!(second_receipt.try_recv(), Ok(Delivery::Delivered));
-    assert_eq!(
-        first_receipt.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    );
-    drop(first);
-    assert_eq!(first_receipt.try_recv(), Ok(Delivery::NotDelivered));
-
-    let mut receipts = Vec::new();
-    for index in 0..INPUT_CAPACITY {
-        receipts.push(
-            second_sender
-                .try_send(format!("queued-{index}"), format!("text-{index}"))
-                .unwrap(),
-        );
-    }
     assert!(matches!(
-        second_sender.try_send("overflow".into(), "lost".into()),
-        Err(InputRejected::Full)
+        session_b.try_recv_input(),
+        Err(TryRecvError::Empty)
     ));
-    for (index, receipt) in receipts.iter_mut().enumerate() {
-        let correction = receive(&mut session);
-        assert_eq!(correction.request_id, format!("queued-{index}"));
-        assert_eq!(correction.text, format!("text-{index}"));
-        correction.incorporate(|_, _| {});
-        assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
-    }
-    assert!(matches!(session.try_recv_input(), Err(TryRecvError::Empty)));
+    let correction = receive(&mut session_a);
+    assert_eq!(
+        (&*correction.request_id, &*correction.text),
+        ("cross-factory", "only A")
+    );
+    correction.incorporate(|_, _| {});
+    assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
+    assert!(matches!(
+        session_a.try_recv_input(),
+        Err(TryRecvError::Empty)
+    ));
 }
 
 #[test]

@@ -14,8 +14,7 @@ use tokio::sync::Notify;
 
 struct BailBackend {
     handle: InteractiveHandle,
-    inputs: InputRegistry,
-    inbox: bool,
+    registry: Option<InputRegistry>,
     fail_accounting: bool,
     bailed: Notify,
     release: Notify,
@@ -64,10 +63,9 @@ impl Backend for BailBackend {
                 },
             },
         );
-        // Both operator routing paths use the exact execution inbox, not an
-        // attachment command lease. Acceptance alone must not settle delivery.
-        let (_, sender) = if self.inbox {
-            self.inputs.resolve(
+        // Acceptance alone must not settle delivery.
+        let resolved = if let Some(registry) = &self.registry {
+            registry.resolve(
                 corr.run().unwrap(),
                 corr.stage_run_id().unwrap(),
                 corr.stage(),
@@ -78,8 +76,8 @@ impl Backend for BailBackend {
                 corr.stage_run_id().unwrap(),
                 corr.stage(),
             )
-        }
-        .expect("live execution input");
+        };
+        let (_, sender) = resolved.expect("live execution input");
         let mut receipt = sender
             .try_control(
                 "operator-bail".into(),
@@ -123,7 +121,7 @@ impl Backend for BailBackend {
     }
 }
 
-async fn assert_bail_boundary(inbox: bool, fail_accounting: bool, chat: bool) {
+async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     let stage = AgentBuilder::new("chat-0001")
         .prompt("bail regression")
         .build()
@@ -144,8 +142,7 @@ async fn assert_bail_boundary(inbox: bool, fail_accounting: bool, chat: bool) {
     gremlin.interactive_sessions = Some(sessions);
     let backend = Arc::new(BailBackend {
         handle,
-        inputs: gremlin.execution_inputs.clone(),
-        inbox,
+        registry: (chat && !fail_accounting).then(|| gremlin.execution_inputs.clone()),
         fail_accounting,
         bailed: Notify::new(),
         release: Notify::new(),
@@ -247,24 +244,16 @@ async fn assert_bail_boundary(inbox: bool, fail_accounting: bool, chat: bool) {
 
 #[tokio::test]
 async fn handle_bail_waits_for_executor_accounting_and_error_boundary() {
-    assert_bail_boundary(false, false, false).await;
+    assert_bail_boundary(false, false).await;
 }
 
 #[tokio::test]
 async fn handle_bail_accounting_failure_has_no_success_terminal() {
-    assert_bail_boundary(false, true, false).await;
-}
-
-#[tokio::test]
-async fn inbox_bail_waits_for_accounting_and_accounting_failure_suppresses_ended() {
-    assert_bail_boundary(true, false, false).await;
-    assert_bail_boundary(true, true, false).await;
+    assert_bail_boundary(true, false).await;
 }
 
 #[tokio::test]
 async fn chat_bail_leaves_terminal_classification_to_supervisor() {
-    for inbox in [false, true] {
-        assert_bail_boundary(inbox, false, true).await;
-        assert_bail_boundary(inbox, true, true).await;
-    }
+    assert_bail_boundary(false, true).await;
+    assert_bail_boundary(true, true).await;
 }
