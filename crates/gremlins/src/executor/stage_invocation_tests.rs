@@ -102,6 +102,7 @@ fn fixture(stage: StageSpec) -> (Sandbox, Gremlin, ExecutorStage) {
         runtime_config,
         cancel_token: None,
         interactive_sessions: None,
+        is_daemon_run: false,
         execution_inputs: Default::default(),
         clean_cmds: vec![],
         enclosing_task_models: None,

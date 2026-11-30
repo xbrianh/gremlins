@@ -27,6 +27,9 @@ mod publication_tests;
 mod resume;
 mod revision;
 
+/// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+const FINISHED_MARKER: &str = "finished";
+
 type BackendResolver =
     dyn Fn(&str) -> Option<Result<Box<dyn StateStore + Send + Sync>, StateError>> + Send + Sync;
 
@@ -1895,7 +1898,6 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn write_terminal_state(&self, exit_code: i32) {
-        let _ = File::create(self.root.path().join("finished"));
         let mut fields = Map::new();
         fields.insert(
             "status".into(),
@@ -1904,6 +1906,7 @@ impl StateStore for FileSystemStateStore {
         fields.insert("ended_at".into(), Value::String(now_stamp()));
         fields.insert("exit_code".into(), Value::from(exit_code));
         self.patch(&[], &fields);
+        let _ = File::create(self.root.path().join(FINISHED_MARKER));
     }
 
     // --- artifact methods ---
@@ -3736,6 +3739,24 @@ mod tests {
             let raw = read_state_json(Some(&sf));
             assert_eq!(raw.get("status").unwrap(), "stopped");
             assert_eq!(raw.get("exit_code").unwrap(), 3);
+        });
+    }
+
+    #[test]
+    fn finished_marker_is_last_write() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let d = StateData::open("gr-test").unwrap();
+            d.write_terminal_state(0);
+            let finished = sf.parent().unwrap().join("finished");
+            assert!(
+                std::fs::metadata(&sf).unwrap().modified().unwrap()
+                    <= std::fs::metadata(finished).unwrap().modified().unwrap()
+            );
+            let raw = read_state_json(Some(&sf));
+            assert_eq!(raw["status"], "done");
+            assert_eq!(raw["exit_code"], 0);
+            assert!(raw["ended_at"].is_string());
         });
     }
 

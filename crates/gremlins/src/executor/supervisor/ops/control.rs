@@ -195,7 +195,8 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
     let stopped = registry.stop_run(id).await;
 
     if stopped.is_some() {
-        super::super::lifecycle::terminate_and_reap(id);
+        super::super::lifecycle::reap_client_for(id);
+        emit_event(EventKind::RunStopped { id: id.to_string() });
         return ok_response(serde_json::json!({"id": id, "status": "stopping"}));
     }
 

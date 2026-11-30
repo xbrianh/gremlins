@@ -556,7 +556,6 @@ impl Gremlin {
             fields.insert("total_cost_usd".into(), Value::from(total));
             self.state.patch(&[], &fields);
         }
-        self.state.write_terminal_state(exit_code);
 
         // ── Emit final token usage with accumulated cost ─────
         {
@@ -586,6 +585,9 @@ impl Gremlin {
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
             });
+        }
+        if !self.is_daemon_run {
+            self.state.write_terminal_state(exit_code);
         }
         accounting_result.map_err(RunError::from)
     }
@@ -685,6 +687,7 @@ mod tests {
             runtime_config,
             cancel_token: None,
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: Default::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models: None,

@@ -25,6 +25,8 @@ pub(crate) mod session_task;
 pub(crate) mod state_view;
 
 #[cfg(test)]
+mod finished_marker_tests;
+#[cfg(test)]
 mod test_provider;
 #[cfg(test)]
 mod tests;

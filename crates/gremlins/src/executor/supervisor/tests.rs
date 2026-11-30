@@ -475,7 +475,7 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
     );
     let id = resp["id"].as_str().unwrap().to_string();
     let _ = actor_tx.stop_run(&id).await;
-    super::lifecycle::terminate_and_reap(&id);
+    super::lifecycle::reap_client_for(&id);
 
     // A relative `filepath` value that exists nowhere under `project_root`
     // must fail validation with the existing error; the daemon cwd is not

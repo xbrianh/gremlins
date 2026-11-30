@@ -699,6 +699,7 @@ mod tests {
             runtime_config: crate::executor::gremlin::RuntimeConfig::snapshot(None),
             cancel_token: None,
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: Default::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models: None,

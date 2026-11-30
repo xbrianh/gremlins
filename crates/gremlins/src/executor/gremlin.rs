@@ -308,6 +308,7 @@ pub struct Gremlin {
     pub(crate) cancel_token: Option<Arc<CancelToken>>,
     /// Installed by the supervisor for this run only (never inherited by forks).
     pub(crate) interactive_sessions: Option<InteractiveSessionFactory>,
+    pub(crate) is_daemon_run: bool,
     /// Execution-scoped input endpoints shared with parallel children.
     pub(crate) execution_inputs: InputRegistry,
     /// Clean commands inherited from the pipeline definition. Forked children
@@ -660,6 +661,7 @@ impl Gremlin {
             runtime_config,
             cancel_token: None,
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models: None,
@@ -815,6 +817,7 @@ impl Gremlin {
             runtime_config,
             cancel_token: None,
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models,
@@ -1300,6 +1303,7 @@ impl Gremlin {
             runtime_config: self.runtime_config.clone(),
             cancel_token: self.cancel_token.clone(),
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: self.execution_inputs.clone(),
             clean_cmds: self.clean_cmds.clone(),
             enclosing_task_models: enclosing_task_models.cloned(),
@@ -2698,6 +2702,7 @@ mod tests {
             runtime_config: RuntimeConfig::default(),
             cancel_token: None,
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models: None,

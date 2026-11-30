@@ -1271,10 +1271,56 @@ async fn complete_chat_retirement(job: ChatRetirement, registry: &Arc<RunRegistr
         }
         // Stop first so the registry removes the run-map entry and publishes
         // the terminal state; the reap below must not race a still-live handle.
-        let _ = registry.stop_run(id).await;
-        lifecycle::terminate_and_reap(id);
+        if registry.stop_run(id).await.is_some() {
+            lifecycle::reap_client_for(id);
+            gremlins_magic_bus::emit_event(gremlins_magic_bus::EventKind::RunStopped {
+                id: id.to_string(),
+            });
+        } else {
+            // Absence can mean completion is still closing its writers, not an orphan.
+            lifecycle::reap_client_for(id);
+        }
     }
 
     // Drop parked gremlins only after their run-map entries are gone.
     drop(job.chat_gremlins);
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_run_retirement_preserves_finished_state() {
+        let root = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::chat::create_chat_gremlin(
+            "retirement-finished",
+            &model,
+            "helpful",
+            root.path(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let id = gremlin.id.to_string();
+        let gremlin = registry
+            .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
+            .await;
+        registry.handle_run_finished(id.clone(), 0, false).await;
+        let finished = gremlin.state.state_tree();
+        complete_chat_retirement(
+            ChatRetirement {
+                previous_done: None,
+                chat_ids: vec![id.clone()],
+                chat_gremlins: HashMap::new(),
+                turn_done: None,
+            },
+            &registry,
+        )
+        .await;
+        assert_eq!(gremlin.state.state_tree(), finished);
+        assert!(!registry.contains_run(&id).await);
+    }
 }

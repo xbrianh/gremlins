@@ -23,8 +23,8 @@ use crate::executor::state;
 use crate::executor::str_field;
 
 use super::lifecycle::reap_client_for;
-use super::lifecycle::LogRelay;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
+use super::lifecycle::{LogRelay, LogWriter};
 #[cfg(test)]
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
@@ -48,7 +48,7 @@ pub(crate) struct RunHandle {
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::StateStore + Send + Sync>,
     /// Requests an atomic persisted-log snapshot and its bus watermark.
-    pub log_flush: Option<LogFlushHandle>,
+    pub log_flush: Option<LogWriter>,
     /// Bus subscriber for the run's lossless log-writer subscription.
     /// Held so finish and stop paths can unregister it, preventing the run's
     /// log task, blocking writer, and state store from living until daemon exit.
@@ -117,7 +117,7 @@ pub(crate) struct LogSnapshotRequest {
 pub(crate) type LogFlushHandle = mpsc::UnboundedSender<LogSnapshotRequest>;
 
 /// What `stop_run` hands back when the id was live: the run's state
-/// broadcaster so the caller can finish `terminate_and_reap`.
+/// broadcaster so the caller can finish client cleanup.
 pub(crate) type StoppedRun = watch::Sender<RunState>;
 
 /// Result of `get_run_log_flush_and_subscribe`: flush handle, bus
@@ -348,7 +348,15 @@ impl RunRegistry {
     /// lock while waiting for disk I/O. None means no usable writer checkpoint;
     /// callers may read persisted history but must not invent a bus watermark.
     pub(crate) async fn get_run_log_snapshot(&self, id: &str) -> Option<LogSnapshot> {
-        let flush = self.runs.read().await.get(id)?.log_flush.clone()?;
+        let flush = self
+            .runs
+            .read()
+            .await
+            .get(id)?
+            .log_flush
+            .as_ref()?
+            .flush_handle()
+            .clone();
         LogSnapshot::request(&flush).await
     }
 
@@ -359,7 +367,15 @@ impl RunRegistry {
         id: &str,
         max_lines: usize,
     ) -> Option<LogSnapshot> {
-        let flush = self.runs.read().await.get(id)?.log_flush.clone()?;
+        let flush = self
+            .runs
+            .read()
+            .await
+            .get(id)?
+            .log_flush
+            .as_ref()?
+            .flush_handle()
+            .clone();
         LogSnapshot::request_tail(&flush, max_lines).await
     }
 
@@ -369,7 +385,8 @@ impl RunRegistry {
         id: &str,
     ) -> Option<FlushAndSubscribe> {
         self.runs.read().await.get(id).and_then(|handle| {
-            handle.log_flush.clone().map(|flush| {
+            handle.log_flush.as_ref().map(|writer| {
+                let flush = writer.flush_handle().clone();
                 let (sub, rx) = subscribe_run(id);
                 (flush, sub, rx)
             })
@@ -483,9 +500,12 @@ impl RunRegistry {
                 );
             }
         }
+        release_log_sub(&handle);
+        if let Some(writer) = handle.log_flush.take() {
+            writer.close().await;
+        }
         handle.store.write_terminal_state(1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
-        release_log_sub(&handle);
 
         Some(handle.state_tx.clone())
     }
@@ -493,17 +513,7 @@ impl RunRegistry {
     /// Stop a child run and run the full reap path: terminal state, store write,
     /// and backend resource cleanup. A no-op when the id was not live.
     pub(crate) async fn stop_and_reap(self: &Arc<Self>, id: &str) {
-        let store = self.get_run_store(id).await;
-        if let Some(state_tx) = self.stop_run(id).await {
-            let _ = state_tx.send(RunState {
-                id: id.to_string(),
-                status: "stopped".to_string(),
-                stage: String::new(),
-                started_at: String::new(),
-            });
-            if let Some(store) = store {
-                store.write_terminal_state(1);
-            }
+        if self.stop_run(id).await.is_some() {
             reap_client_for(id);
         }
     }
@@ -634,11 +644,15 @@ impl RunRegistry {
     ) -> Gremlin {
         let common = launch_common(self, &mut gremlin, None);
 
+        let old = self.runs.write().await.remove(&id);
+        if let Some(mut old) = old {
+            release_log_sub(&old);
+            if let Some(writer) = old.log_flush.take() {
+                writer.close().await;
+            }
+        }
         {
             let mut runs = self.runs.write().await;
-            if let Some(old) = runs.remove(&id) {
-                release_log_sub(&old);
-            }
             insert_run_entry_inner(
                 &mut runs,
                 id.clone(),
@@ -670,8 +684,8 @@ impl RunRegistry {
 
     // ── Run completion (self-cleanup, called from spawned run tasks) ────
 
-    /// Handle a completed run: remove the map entry, publish the terminal state,
-    /// emit the event, release the log subscription, and check idle shutdown.
+    /// Drain logs and persist terminal state before removing the run, then
+    /// publish completion and check idle shutdown.
     pub(super) async fn handle_run_finished(
         self: &Arc<Self>,
         id: String,
@@ -679,11 +693,20 @@ impl RunRegistry {
         notify_shutdown: bool,
     ) {
         let mut runs = self.runs.write().await;
-        let Some(handle) = runs.remove(&id) else {
+        let Some(handle) = runs.get_mut(&id) else {
             // A stop won the race; it already published the terminal state.
             return;
         };
 
+        // Keep liveness and terminal persistence behind the same map lock.
+        // Observers must not resume a run while its completion writes are pending.
+        release_log_sub(handle);
+        if let Some(writer) = handle.log_flush.take() {
+            writer.close().await;
+        }
+        handle.store.write_terminal_state(result);
+        let handle = runs.remove(&id).expect("completed run remains registered");
+        drop(runs);
         let _ = handle.state_tx.send(terminal_state(
             &id,
             if result == 0 { "done" } else { "stopped" },
@@ -702,10 +725,7 @@ impl RunRegistry {
             });
         }
 
-        release_log_sub(&handle);
-
         if notify_shutdown {
-            drop(runs);
             self.check_idle();
         }
     }
@@ -743,7 +763,7 @@ impl RunRegistry {
         interactive: InteractiveHandle,
         store: StoreHandle,
         accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-        log_flush: Option<LogFlushHandle>,
+        log_flush: Option<LogWriter>,
         log_sub: Option<Subscriber<EventKind>>,
         initial_state: RunState,
     ) -> watch::Receiver<RunState> {
@@ -772,7 +792,7 @@ struct LaunchCommon {
     interactive: InteractiveHandle,
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    log_flush: Option<LogFlushHandle>,
+    log_flush: Option<LogWriter>,
     log_sub: Option<Subscriber<EventKind>>,
 }
 
@@ -857,7 +877,7 @@ fn insert_run_entry_inner(
     interactive: InteractiveHandle,
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    log_flush: Option<LogFlushHandle>,
+    log_flush: Option<LogWriter>,
     log_sub: Option<Subscriber<EventKind>>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {

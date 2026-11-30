@@ -528,6 +528,7 @@ pub(crate) fn create_chat_gremlin(
         runtime_config,
         cancel_token: None,
         interactive_sessions: None,
+        is_daemon_run: false,
         execution_inputs: Default::default(),
         accounting: Arc::new(std::sync::OnceLock::new()),
         clean_cmds: Vec::new(),

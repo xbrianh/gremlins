@@ -37,6 +37,24 @@ use gremlins_magic_bus::{emit_corr_event, EventKind};
 use indexmap::IndexMap;
 use rig_core::completion::Message;
 
+async fn run_with_prompt_dumper<T>(
+    run: impl std::future::Future<Output = T>,
+    guard: gremlins_magic_bus::connection::BusSubGuard,
+    dumper: impl std::future::Future<Output = ()>,
+) -> T {
+    // No spawned writer: abort drops the dumper, and synchronous per-event
+    // writes cannot outlive this future. Normal completion drains the queue.
+    let (result, ()) = tokio::join!(
+        async move {
+            let result = run.await;
+            drop(guard);
+            result
+        },
+        dumper,
+    );
+    result
+}
+
 /// On-disk path for the agent raw stream, routed through the store's blob seam.
 pub(crate) fn agent_raw_stream_path(gremlin: &Gremlin, name: &str) -> Result<PathBuf, RunError> {
     let store = gremlin.state.store_ref();
@@ -425,14 +443,14 @@ pub(crate) async fn run_agent(
     let stage_usage: std::sync::Arc<
         std::sync::Mutex<Option<crate::clients::protocol::UsageStats>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let (prompt_dumper_guard, prompt_dumper_task) = {
+    let (prompt_dumper_guard, prompt_dumper) = {
         use gremlins_magic_bus::{subscribe_run, Recv};
         let (sub, mut rx) = subscribe_run(gremlin.id.as_str());
         let guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
         let store = gremlin.state.store_handle();
         let prompt_gremlin_id = gremlin.id.to_string();
         let usage_snap = stage_usage.clone();
-        let task = tokio::spawn(async move {
+        let dumper = async move {
             loop {
                 match rx.recv().await {
                     Recv::Event(dispatch) => match dispatch.kind() {
@@ -464,8 +482,8 @@ pub(crate) async fn run_agent(
                     Recv::Closed => break,
                 }
             }
-        });
-        (guard, task)
+        };
+        (guard, dumper)
     };
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
@@ -615,16 +633,20 @@ pub(crate) async fn run_agent(
     );
 
     let result = async {
-        let run_result = client.run(params, interactive).await;
-        let accounting_result = if let Some(collector) = &accounting {
-            collector.flush().await
-        } else {
-            Ok(())
-        };
-        // Close our subscription so the prompt-dump task drains any
-        // already-buffered events and then exits.
-        drop(prompt_dumper_guard);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_dumper_task).await;
+        let (run_result, accounting_result) = run_with_prompt_dumper(
+            async {
+                let run_result = client.run(params, interactive).await;
+                let accounting_result = if let Some(collector) = &accounting {
+                    collector.flush().await
+                } else {
+                    Ok(())
+                };
+                (run_result, accounting_result)
+            },
+            prompt_dumper_guard,
+            prompt_dumper,
+        )
+        .await;
         accounting_result.map_err(|error| stage_failed(&prepared.name, error))?;
 
         // Persist even when the backend failed after reporting partial requests.
@@ -816,6 +838,74 @@ mod tests {
     use crate::schemas::bootstrap::Bootstrap;
     use crate::test_support::Sandbox;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn prompt_dumper_drains_before_run_returns() {
+        use gremlins_magic_bus::{subscribe_run, Recv};
+        let id = "prompt-dumper-drain-regression";
+        let (sub, mut rx) = subscribe_run(id);
+        let guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let mut dumped = Vec::new();
+        let result = run_with_prompt_dumper(
+            async {
+                emit_corr_event(
+                    &gremlins_magic_bus::CorrId::new().with_run(id),
+                    EventKind::PromptRequest {
+                        id: id.into(),
+                        json: "queued prompt".into(),
+                    },
+                );
+                42
+            },
+            guard,
+            async {
+                loop {
+                    match rx.recv().await {
+                        Recv::Event(event) => {
+                            if let EventKind::PromptRequest { json, .. } = event.kind() {
+                                dumped.push(json.clone());
+                            }
+                        }
+                        Recv::Lagged(_) => continue,
+                        Recv::Closed => break,
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(result, 42);
+        assert_eq!(dumped, vec!["queued prompt"]);
+    }
+
+    #[tokio::test]
+    async fn prompt_dumper_is_dropped_before_aborted_run_is_joined() {
+        struct NotifyDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for NotifyDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let (sub, _rx) = gremlins_magic_bus::subscribe_run("prompt-dumper-abort-regression");
+        let guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_with_prompt_dumper(
+            std::future::pending::<()>(),
+            guard,
+            async move {
+                let _writer = NotifyDrop(Some(dropped_tx));
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            },
+        ));
+        started_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // Joining the run must also finish dropping its writer, without yielding
+        // to a detached task before the caller can publish a terminal marker.
+        assert_eq!(dropped_rx.try_recv(), Ok(()));
+    }
 
     #[test]
     fn chat_done_usage_adds_delta_without_mutating_it() {
@@ -1517,6 +1607,7 @@ mod tests {
             runtime_config: RuntimeConfig::snapshot(None),
             cancel_token: None,
             interactive_sessions: None,
+            is_daemon_run: false,
             execution_inputs: Default::default(),
             clean_cmds: vec![],
             enclosing_task_models: None,

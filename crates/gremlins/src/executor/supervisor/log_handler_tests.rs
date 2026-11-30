@@ -130,7 +130,7 @@ async fn lifecycle_snapshot_preserves_identical_events_and_empty_fragments() {
         for line in lines {
             emit_line(&id, line, ts);
         }
-        let cut = snapshot(&flush).await;
+        let cut = snapshot(flush.flush_handle()).await;
         let expected: String = lines.iter().map(|line| stamped(line, ts)).collect();
         assert_eq!(cut.content, expected);
         let mut last_sequence = 0;
@@ -150,7 +150,7 @@ async fn lifecycle_snapshot_preserves_identical_events_and_empty_fragments() {
         );
 
         emit_line(&id, "retry", ts);
-        let next = snapshot(&flush).await;
+        let next = snapshot(flush.flush_handle()).await;
         assert_eq!(next.content, format!("{expected}{}", stamped("retry", ts)));
         assert!(next.through_sequence > cut.through_sequence);
     })

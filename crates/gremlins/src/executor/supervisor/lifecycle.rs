@@ -22,7 +22,7 @@ pub(crate) struct LogRelay {
 }
 
 /// Set up log and interactive channels on a gremlin. Returns the
-/// interactive handle, log flush channel, and the log-writer bus subscriber
+/// interactive handle, owned log writer, and the log-writer bus subscriber
 /// (so the caller can unsubscribe when the run finishes).
 #[allow(clippy::type_complexity)]
 pub(crate) fn setup_gremlin_channels(
@@ -30,7 +30,7 @@ pub(crate) fn setup_gremlin_channels(
     relay: Option<LogRelay>,
 ) -> (
     InteractiveHandle,
-    LogFlushHandle,
+    LogWriter,
     gremlins_magic_bus::Subscriber<EventKind>,
 ) {
     let (sessions, interactive_handle) = if gremlin.state.read_str("kind") == "chat" {
@@ -41,6 +41,7 @@ pub(crate) fn setup_gremlin_channels(
     interactive_handle.set_input_registry(gremlin.execution_inputs.clone());
     sessions.set_run_id(gremlin.id.to_string());
     gremlin.interactive_sessions = Some(sessions);
+    gremlin.is_daemon_run = true;
 
     let store = gremlin.state.store_handle();
     let run_id = gremlin.id.to_string();
@@ -92,9 +93,6 @@ pub(crate) async fn run_gremlin_task(
         );
         exit_code = 1;
     }
-    if exit_code != 0 {
-        gremlin.state.write_terminal_state(exit_code);
-    }
     (exit_code, gremlin)
 }
 
@@ -108,14 +106,31 @@ pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandl
     });
 }
 
+pub(crate) struct LogWriter {
+    flush: LogFlushHandle,
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl LogWriter {
+    pub(crate) fn flush_handle(&self) -> &LogFlushHandle {
+        &self.flush
+    }
+
+    pub(crate) async fn close(self) {
+        let _ = self.stop.send(());
+        self.task.await.expect("log writer panicked");
+    }
+}
+
 /// Spawn a task that reads log events from the bus and appends to the state
-/// blob, returning a channel to request a flush barrier (persist queued events).
+/// blob, returning its owner and snapshot channel. Unsubscribe before closing.
 fn spawn_log_writer(
     mut log_rx: ReceiverHalf<EventKind>,
     store: Arc<dyn state::StateStore + Send + Sync>,
     relay: Option<LogRelay>,
     run_id: String,
-) -> LogFlushHandle {
+) -> LogWriter {
     let (barrier_tx, mut barrier_rx) = tokio::sync::mpsc::unbounded_channel::<LogSnapshotRequest>();
 
     enum WriteCmd {
@@ -123,7 +138,8 @@ fn spawn_log_writer(
         Snapshot(LogSnapshotRequest),
     }
 
-    tokio::spawn(async move {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
         let file: Option<Arc<std::sync::Mutex<Box<dyn state::StateBlob>>>> =
             match store.open("log", state::BlobMode::Append) {
                 Ok(blob) => Some(Arc::new(std::sync::Mutex::new(blob))),
@@ -239,6 +255,7 @@ fn spawn_log_writer(
                         gremlins_magic_bus::Recv::Closed => break,
                     }
                 }
+                _ = &mut stopped => break,
                 // Snapshot reads are ordered with writes, so content and watermark
                 // describe the same cut even as producers keep emitting.
                 Some(ack) = barrier_rx.recv() => {
@@ -250,8 +267,16 @@ fn spawn_log_writer(
                 }
             }
         }
+        drop(write_tx);
+        if let Some(writer) = writer {
+            writer.await.expect("blocking log writer panicked");
+        }
     });
-    barrier_tx
+    LogWriter {
+        flush: barrier_tx,
+        task,
+        stop,
+    }
 }
 
 // ── Terminal reap ──────────────────────────────────────────────────────
@@ -269,10 +294,42 @@ pub(crate) fn reap_client_for(id: &str) {
     }
 }
 
-pub(crate) fn terminate_and_reap(id: &str) {
-    if let Ok(sd) = state::StateData::open(id) {
-        sd.write_terminal_state(1);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use state::StateStore;
+
+    #[tokio::test]
+    async fn log_writer_close_drains_and_joins() {
+        let id = format!("log-close-{}", state::token_hex(8));
+        let store =
+            Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+        let (sub, rx) = init_bus()
+            .subscribe(SubscriberRegistration::lossless(
+                CorrId::new().with_run(&id),
+            ))
+            .unwrap();
+        let writer = spawn_log_writer(rx, store.clone(), None, id.clone());
+        let finished = writer.task.abort_handle();
+        for n in 0..100 {
+            emit_event(EventKind::LogLine {
+                id: id.clone(),
+                line: format!("line {n}"),
+            });
+        }
+        init_bus().unsubscribe(&sub);
+        writer.close().await;
+        assert!(finished.is_finished());
+        use std::io::Read;
+        let mut content = String::new();
+        store
+            .open("log", state::BlobMode::Read)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content.lines().count(), 100);
+        for (n, line) in content.lines().enumerate() {
+            assert!(line.ends_with(&format!(" line {n}")));
+        }
     }
-    reap_client_for(id);
-    emit_event(EventKind::RunStopped { id: id.to_string() });
 }

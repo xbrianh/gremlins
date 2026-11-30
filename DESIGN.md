@@ -352,6 +352,8 @@ checks, and file copy) through a single trait. There is no separate
 "localized" companion trait — the filesystem-scoped operations are part of
 `StateStore` itself.
 
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+
 The store has two consumers with different needs:
 
 - **Agent stages** must be constrained. An agent that can see every artifact

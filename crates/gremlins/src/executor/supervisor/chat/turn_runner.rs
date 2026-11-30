@@ -165,10 +165,7 @@ impl TurnRunner {
         let (gremlin, mut end) = self.classify_task_result(result, saw_done);
         if let Some(error) = accounting_error {
             let message = format!("accounting flush failed: {error}");
-            // Ordinary turn failures remain recoverable; only a failed
-            // accounting flush makes the whole run terminal.
             super::super::lifecycle::record_run_error(&self.id, &store, &message);
-            store.write_terminal_state(1);
             end = TurnEnd::Failed(message);
         }
         let discard = match &end {
@@ -281,7 +278,6 @@ impl TurnRunner {
                     &gremlin.state.store_handle(),
                     &detail,
                 );
-                gremlin.state.write_terminal_state(1);
                 detail
             }
         };
