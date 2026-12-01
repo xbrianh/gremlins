@@ -92,10 +92,6 @@ pub(crate) enum SessionRequest {
         turn: Option<String>,
         mode: String,
     },
-    List,
-    Definition {
-        id: String,
-    },
     Stop {
         id: String,
     },
@@ -104,12 +100,6 @@ pub(crate) enum SessionRequest {
     },
     Compact,
     ClearModel,
-    Status {
-        id: String,
-    },
-    Info {
-        id: String,
-    },
     Remove {
         id: String,
         purge: bool,
@@ -484,8 +474,6 @@ impl DaemonSession {
                 json!({"op":"launch","definition":definition,"args":args,"project_root":project_root,"ephemeral":ephemeral,"model":model}),
             ),
             SessionRequest::ClearModel => (true, json!({"op":"model","clear":true})),
-            SessionRequest::Status { id } => (true, json!({"op":"status","id":id})),
-            SessionRequest::Info { id } => (true, json!({"op":"info","id":id})),
             SessionRequest::Remove { id, purge } => {
                 (true, json!({"op":"rm","id":id,"purge":purge}))
             }
@@ -511,8 +499,6 @@ impl DaemonSession {
             SessionRequest::CancelChat { turn, mode } => {
                 (false, json!({"op":"cancel_chat","turn":turn,"mode":mode}))
             }
-            SessionRequest::List => (true, json!({"op":"ls"})),
-            SessionRequest::Definition { id } => (true, json!({"op":"definition","id":id})),
             SessionRequest::Stop { id } => (true, json!({"op":"stop","id":id})),
             SessionRequest::Resume { id } => (true, json!({"op":"resume","id":id})),
             SessionRequest::Compact => (false, json!({"op":"compact"})),

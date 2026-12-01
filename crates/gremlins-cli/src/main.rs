@@ -1571,11 +1571,6 @@ async fn bundle(definition: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
-    const LAUNCH_COL: usize = 5;
-    const COL_GAP: usize = 2;
-
-    let mut widths = display::compute_display_widths(headers, rows);
-
     // When stdout is a terminal, fit the LAUNCH column within the terminal
     // width so the table never wraps.
     let term_width = if std::io::stdout().is_terminal() {
@@ -1585,39 +1580,7 @@ fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
     } else {
         None
     };
-    display::clamp_launch_column(&mut widths, rows, LAUNCH_COL, COL_GAP, term_width);
-
-    let last = widths.len().saturating_sub(1);
-
-    let header_line = headers
-        .iter()
-        .enumerate()
-        .map(|(index, header)| {
-            if index == last {
-                header.to_string()
-            } else {
-                let width = widths.get(index).copied().unwrap_or(0);
-                display::pad_to_display_width(header, width)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("  ");
-    println!("{header_line}");
-
-    for row in rows {
-        let line = row
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                if index == last {
-                    cell.clone()
-                } else {
-                    let width = widths.get(index).copied().unwrap_or(0);
-                    display::pad_to_display_width(cell, width)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ");
+    for line in display::render_table(headers, rows, term_width, display::FinalColumn::Verbatim) {
         println!("{line}");
     }
 }

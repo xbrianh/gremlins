@@ -1,16 +1,19 @@
-Read persisted queries through typed Gremlin accessors
+Move TUI query reads to typed store accessors
 
-Add typed status views, open-run listings, and authoritative committed-definition
-reads. Share them between daemon handlers and the CLI; status, info, and ls no
-longer connect to or start the daemon. Preserve output layouts and usage cells.
+Read initial listings, resyncs, /ls and /info off the UI thread without daemon
+query requests. Add typed RunUsage and preserve terminal usage repair, watch
+cleanup, table formatting and target-scoped output.
 
-Persisted running runs without a finished marker now report running, not orphan.
-No pid-based liveness checks or new orphan detection are introduced.
+Delete SessionRequest::{List, Status, Info, Definition}, the corresponding
+typed_socket_operation arms, upsert_run_from_ls, parse_resync_runs and
+format_ls_response. The daemon ls, status, info and definition ops still exist;
+CliStatus, watch subscriptions and session chat remain unchanged.
 
-Hide Gremlin.state within the library, migrate cleanup and land to public APIs,
-and expose artifact content for ephemeral Drag runs. Keep socket operations and
-TUI queries intact.
+Reject stale initial snapshots and refresh initial metadata from a current
+listing. Surface blocking store-read panics without pruning runs. Use checked
+turn-count conversions and document preservation of unavailable last-turn data.
+Keep persisted fixture serialization in library test support and test table
+formatting with explicit unconstrained and narrow widths.
 
-Test terminal and running views, strict revision fallback, listing filters,
-CLI output and socket independence, cleanup refusal, and land compatibility.
-Validation: make check, make test, make test-cli, make build.
+Validation: make fmt, cargo check --workspace --all-targets, make clippy.
+Full make check and make test are reserved for the dedicated verify stage.

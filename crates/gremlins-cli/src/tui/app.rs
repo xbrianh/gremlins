@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use gremlins::executor::gremlin::RunListing;
+
 mod conversations;
 
 const PENDING_SESSION_ID: &str = "tui-session-pending";
@@ -340,105 +342,25 @@ impl App {
         &self.project_name
     }
 
-    /// Insert or merge a run entry from an `ls` response.
-    pub fn upsert_run_from_ls(&mut self, entry: &serde_json::Value) {
-        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let id = id.to_string();
-        let existing = self.active_runs.get(&id).cloned();
-
-        let status = entry
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or(existing.as_ref().map(|r| r.status.as_str()).unwrap_or(""))
-            .to_string();
-        let stage = entry
-            .get("stage")
-            .and_then(|v| v.as_str())
-            .unwrap_or(existing.as_ref().map(|r| r.stage.as_str()).unwrap_or(""))
-            .to_string();
-        let definition = entry
-            .get("definition")
-            .and_then(|v| v.as_str())
-            .unwrap_or(
-                existing
-                    .as_ref()
-                    .map(|r| r.definition.as_str())
-                    .unwrap_or(""),
-            )
-            .to_string();
-        let project = entry
-            .get("project")
-            .and_then(|v| v.as_str())
-            .unwrap_or(existing.as_ref().map(|r| r.project.as_str()).unwrap_or(""))
-            .to_string();
-        let project = if project.is_empty() {
-            self.project_name.clone()
-        } else {
-            project.to_string()
-        };
-        let prompt_tokens = entry
-            .get("prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| existing.as_ref().and_then(|r| r.prompt_tokens));
-        let completion_tokens = entry
-            .get("completion_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| existing.as_ref().and_then(|r| r.completion_tokens));
-        let reasoning_tokens = entry
-            .get("reasoning_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| existing.as_ref().and_then(|r| r.reasoning_tokens));
-        let cached_input_tokens = entry
-            .get("cached_input_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| existing.as_ref().and_then(|r| r.cached_input_tokens));
-        let cache_creation_input_tokens = entry
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                existing
-                    .as_ref()
-                    .and_then(|r| r.cache_creation_input_tokens)
-            });
-        let turns = entry
-            .get("turns")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .or_else(|| existing.as_ref().and_then(|r| r.turns));
-        let cost_usd = entry
-            .get("cost_usd")
-            .and_then(|v| v.as_f64())
-            .or_else(|| existing.as_ref().and_then(|r| r.cost_usd));
-        let last_prompt_tokens = entry
-            .get("last_prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| existing.as_ref().and_then(|r| r.last_prompt_tokens));
-        let last_cached_input_tokens = entry
-            .get("last_cached_input_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| existing.as_ref().and_then(|r| r.last_cached_input_tokens));
-
-        self.active_runs.insert(
-            id,
-            ActiveRun {
-                status,
-                stage,
-                sub_stage: String::new(),
-                definition,
-                project,
-                prompt_tokens,
-                completion_tokens,
-                reasoning_tokens,
-                cached_input_tokens,
-                cache_creation_input_tokens,
-                turns,
-                cost_usd,
-                last_prompt_tokens,
-                last_cached_input_tokens,
-            },
-        );
+    /// Insert or merge a typed persisted run listing.
+    pub fn upsert_run_from_listing(&mut self, listing: &RunListing) {
+        let view = &listing.view;
+        let run = self.active_runs.entry(view.id.clone()).or_default();
+        for (target, value) in [
+            (&mut run.status, &view.status),
+            (&mut run.stage, &view.stage),
+            (&mut run.definition, &view.definition),
+        ] {
+            if !value.is_empty() {
+                target.clone_from(value);
+            }
+        }
+        if !view.project_root.as_os_str().is_empty() {
+            run.project = view.project_root.to_string_lossy().into_owned();
+        } else if run.project.is_empty() {
+            run.project.clone_from(&self.project_name);
+        }
+        run.merge_usage(&view.usage);
     }
 
     /// Update state when a run starts. If a placeholder was already inserted
@@ -1209,6 +1131,116 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    fn listing() -> super::RunListing {
+        use gremlins::definition::StaticDefinition;
+        use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.json5");
+        std::fs::write(&path, r#"{ default_model: "cmd/true", stages: [] }"#).unwrap();
+        let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
+        let gremlin = Gremlin::init(
+            "listing-test",
+            &path,
+            &definition,
+            &std::collections::HashMap::new(),
+            None,
+            &GremlinConfig {
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut view = gremlin.status_view();
+        view.id = "listed".into();
+        view.status.clear();
+        view.stage.clear();
+        view.definition.clear();
+        view.project_root.clear();
+        view.usage = Default::default();
+        super::RunListing {
+            view,
+            launch_cmd: String::new(),
+        }
+    }
+
+    #[test]
+    fn typed_listing_merges_usage_and_preserves_missing_fields() {
+        use gremlins::executor::gremlin::RunUsage;
+        let mut app = super::App::new();
+        app.project_name = "fallback".into();
+        let mut listing = listing();
+        listing.view.status = "running".into();
+        listing.view.stage = "work".into();
+        listing.view.definition = "demo".into();
+        listing.view.project_root = "/listed/project".into();
+        listing.view.usage = RunUsage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(50),
+            reasoning_tokens: Some(20),
+            cached_input_tokens: Some(30),
+            cache_creation_input_tokens: Some(10),
+            turns: Some(2),
+            cost_usd: Some(0.5),
+        };
+        app.upsert_run_from_listing(&listing);
+        let run = app.active_runs.get_mut("listed").unwrap();
+        run.sub_stage = "live-substage".into();
+        run.last_prompt_tokens = Some(40);
+        run.last_cached_input_tokens = Some(15);
+        listing.view.status.clear();
+        listing.view.stage.clear();
+        listing.view.definition.clear();
+        listing.view.project_root.clear();
+        listing.view.usage = RunUsage {
+            completion_tokens: Some(0),
+            cost_usd: Some(0.0),
+            ..Default::default()
+        };
+        app.upsert_run_from_listing(&listing);
+        let run = &app.active_runs["listed"];
+        assert_eq!(run.status, "running");
+        assert_eq!(run.stage, "work");
+        assert_eq!(run.definition, "demo");
+        assert_eq!(run.project, "/listed/project");
+        assert_eq!(run.sub_stage, "live-substage");
+        assert_eq!(run.prompt_tokens, Some(100));
+        assert_eq!(run.completion_tokens, Some(0));
+        assert_eq!(run.reasoning_tokens, Some(20));
+        assert_eq!(run.cached_input_tokens, Some(30));
+        assert_eq!(run.cache_creation_input_tokens, Some(10));
+        assert_eq!(run.turns, Some(2));
+        assert_eq!(run.cost_usd, Some(0.0));
+        assert_eq!(run.last_prompt_tokens, Some(40));
+        assert_eq!(run.last_cached_input_tokens, Some(15));
+    }
+
+    #[test]
+    fn typed_listing_defaults_unknown_usage_and_falls_back_to_app_project() {
+        let mut app = super::App::new();
+        app.project_name = "fallback".into();
+        let mut listing = listing();
+        app.upsert_run_from_listing(&listing);
+        let run = &app.active_runs["listed"];
+        assert_eq!(run.project, "fallback");
+        assert_eq!(run.prompt_tokens, None);
+        assert_eq!(run.completion_tokens, None);
+        assert_eq!(run.reasoning_tokens, None);
+        assert_eq!(run.cached_input_tokens, None);
+        assert_eq!(run.cache_creation_input_tokens, None);
+        assert_eq!(run.turns, None);
+        assert_eq!(run.cost_usd, None);
+        listing.view.status = "done".into();
+        listing.view.stage = "finish".into();
+        listing.view.definition = "updated".into();
+        listing.view.project_root = "/new/project".into();
+        app.upsert_run_from_listing(&listing);
+        let run = &app.active_runs["listed"];
+        assert_eq!(run.status, "done");
+        assert_eq!(run.stage, "finish");
+        assert_eq!(run.definition, "updated");
+        assert_eq!(run.project, "/new/project");
+    }
+
     fn boundary(id: &str, active: bool) -> serde_json::Value {
         serde_json::json!({"type":"stage_boundary","run_id":"run","stage":"work",
             "stage_type":"exec","stage_run_id":id,"active":active})

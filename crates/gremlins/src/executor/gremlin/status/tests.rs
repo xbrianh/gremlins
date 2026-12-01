@@ -18,6 +18,82 @@ fn create(id: &str, extra: Value) -> FileSystemStateStore {
 }
 
 #[test]
+fn usage_reads_all_six_counts_and_cost_for_persisted_and_live_status() {
+    let tree = json!({
+        "token_usage": {
+            "prompt_tokens": 101, "completion_tokens": 52, "reasoning_tokens": 23,
+            "cached_input_tokens": 74, "cache_creation_input_tokens": 35, "turns": 6
+        },
+        "total_cost_usd": 1.25
+    });
+    let tree = tree.as_object().unwrap();
+    let expected = RunUsage {
+        prompt_tokens: Some(101),
+        completion_tokens: Some(52),
+        reasoning_tokens: Some(23),
+        cached_input_tokens: Some(74),
+        cache_creation_input_tokens: Some(35),
+        turns: Some(6),
+        cost_usd: Some(1.25),
+    };
+    for view in [
+        GremlinStatus::from_tree("usage", tree, PathBuf::new()),
+        GremlinStatus::live("usage", tree, PathBuf::new(), None),
+    ] {
+        assert_eq!(view.usage, expected);
+    }
+}
+
+#[test]
+fn usage_leaves_missing_reasoning_unknown() {
+    let tree = json!({"token_usage": {"prompt_tokens": 0, "completion_tokens": 12}});
+    let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
+    assert_eq!(
+        view.usage,
+        RunUsage {
+            prompt_tokens: Some(0),
+            completion_tokens: Some(12),
+            ..RunUsage::default()
+        }
+    );
+}
+
+#[test]
+fn usage_rejects_invalid_counts() {
+    for raw in [
+        Value::Null,
+        json!("invalid"),
+        json!([]),
+        json!({
+            "prompt_tokens": -1, "completion_tokens": "12", "reasoning_tokens": 1.5,
+            "cached_input_tokens": null, "cache_creation_input_tokens": true, "turns": {}
+        }),
+    ] {
+        let tree = json!({"token_usage": raw, "total_cost_usd": "1.25"});
+        let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
+        assert_eq!(view.usage, RunUsage::default());
+    }
+    let tree = Map::new();
+    assert_eq!(
+        GremlinStatus::from_tree("usage", &tree, PathBuf::new()).usage,
+        RunUsage::default()
+    );
+}
+
+#[test]
+fn usage_cost_is_independent_of_token_counts() {
+    let tree = json!({"total_cost_usd": 0.0});
+    let view = GremlinStatus::from_tree("usage", tree.as_object().unwrap(), PathBuf::new());
+    assert_eq!(
+        view.usage,
+        RunUsage {
+            cost_usd: Some(0.0),
+            ..RunUsage::default()
+        }
+    );
+}
+
+#[test]
 fn status_view_is_typed_and_preserves_output_keys() {
     let _sandbox = Sandbox::new();
     let store = create(

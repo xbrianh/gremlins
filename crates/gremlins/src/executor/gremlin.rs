@@ -30,7 +30,7 @@ mod definition_read;
 mod status;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::DefinitionReadError;
-pub use status::{list_runs, GremlinStatus, RunListing};
+pub use status::{list_runs, GremlinStatus, RunListing, RunUsage};
 
 use std::collections::HashMap;
 use std::io::Write;

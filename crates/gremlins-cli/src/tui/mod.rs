@@ -3,6 +3,7 @@ pub mod app;
 pub mod buffer;
 mod chat_context;
 mod chat_prefetch;
+mod store_queries;
 use crate::daemon_client::{DaemonSession, SessionRequest};
 pub mod commands;
 pub mod completion;
@@ -50,14 +51,12 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
-use crate::display;
 #[cfg(test)]
 use crate::presentation::{
     compact_tokens, format_cache_pct, format_cost_usd, format_token_count, usage_field,
 };
-use crate::presentation::{
-    stats_title, Usage, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
-};
+use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
+use gremlins::executor::gremlin::RunListing;
 
 use app::{App, ComposerAction, ConversationStatus, Screen, Target};
 use commands::{dispatch, CommandResult};
@@ -122,10 +121,6 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         }),
-        "ls" => Ok(SessionRequest::List),
-        "definition" => Ok(SessionRequest::Definition { id: id()? }),
-        "status" => Ok(SessionRequest::Status { id: id()? }),
-        "info" => Ok(SessionRequest::Info { id: id()? }),
         "rm" => Ok(SessionRequest::Remove {
             id: id()?,
             purge: payload["purge"] == true,
@@ -839,66 +834,72 @@ fn close_watch_follow<B: ratatui::backend::Backend>(
     live_area.clear_watch_stream();
 }
 
-/// Snapshot of a single run's lifecycle + token/cost state returned by the
-/// `ls`-based resync triggered after broadcast lag.
-struct ResyncRun {
-    id: String,
-    status: String,
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
-    turns: Option<usize>,
-    cost_usd: Option<f64>,
-    last_prompt_tokens: Option<u64>,
-    last_cached_input_tokens: Option<u64>,
-}
-
-/// Spawn a one-shot `ls` request that refreshes lifecycle status
-/// *and* token/cost fields on existing runs. When a run becomes
-/// terminal during broadcast lag its last `TokenUsage` may be
-/// permanently skipped; the persisted cost and usage carried here
-/// ensure the /watch columns are never left stale.
-fn fetch_run_statuses(session: &Arc<DaemonSession>, generation: u64) {
-    session.request_async(
-        serde_json::json!({"kind":"status","generation":generation}),
-        SessionRequest::List,
-    );
-}
-
-fn parse_resync_runs(resp: &serde_json::Value) -> Vec<ResyncRun> {
-    let mut runs = Vec::new();
-    if let Some(gremlins) = resp.get("gremlins").and_then(|v| v.as_array()) {
-        for entry in gremlins {
-            if let (Some(id), Some(status)) = (
-                entry.get("id").and_then(|v| v.as_str()),
-                entry.get("status").and_then(|v| v.as_str()),
+#[allow(clippy::too_many_arguments)]
+fn handle_store_result<B: ratatui::backend::Backend>(
+    event: store_queries::ResultEvent,
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
+    store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
+    initial_snapshot_pending: &mut bool,
+    status_generation: u64,
+) {
+    match event {
+        store_queries::ResultEvent::Snapshot { generation, runs } => {
+            if store_queries::prepare_initial_snapshot(
+                app,
+                initial_snapshot_pending,
+                generation,
+                status_generation,
+                &runs,
             ) {
-                runs.push(ResyncRun {
-                    id: id.to_string(),
-                    status: status.to_string(),
-                    prompt_tokens: entry.get("prompt_tokens").and_then(|v| v.as_u64()),
-                    completion_tokens: entry.get("completion_tokens").and_then(|v| v.as_u64()),
-                    reasoning_tokens: entry.get("reasoning_tokens").and_then(|v| v.as_u64()),
-                    cached_input_tokens: entry.get("cached_input_tokens").and_then(|v| v.as_u64()),
-                    cache_creation_input_tokens: entry
-                        .get("cache_creation_input_tokens")
-                        .and_then(|v| v.as_u64()),
-                    turns: entry
-                        .get("turns")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize),
-                    cost_usd: entry.get("cost_usd").and_then(|v| v.as_f64()),
-                    last_prompt_tokens: entry.get("last_prompt_tokens").and_then(|v| v.as_u64()),
-                    last_cached_input_tokens: entry
-                        .get("last_cached_input_tokens")
-                        .and_then(|v| v.as_u64()),
-                });
+                store_queries::fetch_runs(store_tx, status_generation);
+            }
+            apply_store_snapshot(
+                app,
+                live_area,
+                session,
+                watch_follow_handle,
+                generation,
+                status_generation,
+                &runs,
+            );
+        }
+        store_queries::ResultEvent::SnapshotError {
+            generation,
+            message,
+        } => {
+            if generation == status_generation {
+                live_area.push_transcript_line(message);
+            } else if *initial_snapshot_pending {
+                store_queries::fetch_runs(store_tx, status_generation);
             }
         }
+        store_queries::ResultEvent::Output { target, lines } => {
+            live_area.with_target_transcript(&target, |transcript, _| {
+                transcript.push_transcript_block(lines)
+            });
+        }
     }
-    runs
+}
+
+fn apply_store_snapshot<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
+    generation: u64,
+    current: u64,
+    runs: &[RunListing],
+) {
+    let watched = app.watch_following.clone();
+    let removed = store_queries::reconcile_store_snapshot(app, generation, current, runs);
+    if watched.as_ref().is_some_and(|id| removed.contains(id)) {
+        // Removal clears the watch identity; restore it for replay cleanup.
+        app.watch_following = watched;
+        close_watch_follow(app, live_area, session, watch_follow_handle);
+    }
 }
 
 /// Open the pane using a session-owned, identity-scoped watch subscription.
@@ -1513,12 +1514,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     install_session_chat(&mut app, session).await;
 
     // ── Initial state snapshot ────────────────────────────────────
-    client.request_async(serde_json::json!({"kind":"initial"}), SessionRequest::List);
+    let (store_tx, mut store_rx) = mpsc::unbounded_channel();
+    store_queries::fetch_runs(&store_tx, 0);
 
     // Query the daemon for the active chat model before the first prompt so
     // the info bar can show a restored session's model immediately.
     request_chat_model(&client, &app.session_chat_target());
     let mut status_generation: u64 = 0;
+    let mut initial_snapshot_pending = true;
 
     // ── Log follow state ──────────────────────────────────────────
     let mut log_follow: Option<crate::daemon_client::LogFollow> = None;
@@ -1551,6 +1554,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         )?;
 
         tokio::select! {
+            Some(event) = store_rx.recv() => {
+                handle_store_result(event, &mut app, live_area, session,
+                    &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
+                    status_generation);
+            }
             _ = frame_tick.tick(), if log_follow.is_some() => {
                 if let Some(follow) = log_follow.as_mut() {
                     let crate::daemon_client::Tick { lines, end } = follow.tick();
@@ -1711,7 +1719,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     live_area.show_runs();
                                     app.ensure_watch_selection();
                                     status_generation = status_generation.wrapping_add(1);
-                                    fetch_run_statuses(&client, status_generation);
+                                    store_queries::fetch_runs(&store_tx, status_generation);
                                 }
                                 WatchKeyAction::ClosePane => {
                                     close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
@@ -2041,7 +2049,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         // Trigger a fresh ls so the table reflects the daemon's
                                         // current state, including any gremlins rm'd outside the TUI.
                                         status_generation = status_generation.wrapping_add(1);
-                                        fetch_run_statuses(&client, status_generation);
+                                        store_queries::fetch_runs(&store_tx, status_generation);
                                     }
                                     CommandResult::Lines(lines) => {
                                         let mut block = Vec::with_capacity(lines.len() + 1);
@@ -2094,6 +2102,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         }
                                     }
                                     CommandResult::SocketOp { op, payload } => {
+                                        if store_queries::command(&store_tx, app.selected_target.clone(), &op, &payload) {
+                                            continue;
+                                        }
                                         let operation = match typed_socket_operation(&op, &payload) {
                                             Ok(operation) => operation,
                                             Err(error) => {
@@ -2410,11 +2421,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 reconcile_session_chat_follow(&mut app, &mut attachment, &previous_session);
                 app.observe_live_pipeline_frame(&raw);
                 if raw.get("type").and_then(|v| v.as_str()) == Some("event_lagged") {
-                    // Resync lifecycle status from the daemon so terminal
+                    // Resync lifecycle status from the store so terminal
                     // events (RunCompleted / RunFailed / RunStopped) that
                     // were dropped are not permanently stuck at "running".
                     status_generation = status_generation.wrapping_add(1);
-                    fetch_run_statuses(&client, status_generation);
+                    store_queries::fetch_runs(&store_tx, status_generation);
                 } else if raw.get("type").and_then(|v| v.as_str()) == Some("error") {
                     let msg = raw
                         .get("message")
@@ -2474,16 +2485,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
                 crate::daemon_client::SessionEvent::Request { tag, result } => {
                 match tag["kind"].as_str() {
-                Some("initial") => {
-                    match result {
-                        Ok(resp) => {
-                            if let Some(runs) = resp["gremlins"].as_array() {
-                                for entry in runs { app.upsert_run_from_ls(entry); }
-                            }
-                        }
-                        Err(e) => live_area.push_transcript_line(format!("error fetching initial state: {e}")),
-                    }
-                }
                 Some("cancel") => {
                     if let Err(error) = result { log::debug!("cancel_chat failed: {error}"); }
                 }
@@ -2521,57 +2522,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
 
-                Some("status") => {
-                let generation = tag["generation"].as_u64().unwrap_or_default();
-                let Ok(response) = result else { continue; };
-                let runs = parse_resync_runs(&response);
-                // Drop stale responses — a newer fetch already superseded this one,
-                // or a lifecycle event (RunStarted / RunRemoved) invalidated the
-                // snapshot.
-                if generation != status_generation {
-                    continue;
-                }
-                // Prune entries that are no longer in the daemon's ls output
-                // (gremlins rm'd from another terminal, etc.). Always compute
-                // the ID difference — equal row counts do not guarantee
-                // matching IDs. Collect first to avoid borrow conflicts with
-                // the per-run loop below.
-                let live_ids: std::collections::HashSet<&str> =
-                    runs.iter().map(|r| r.id.as_str()).collect();
-                let stale: Vec<String> = app
-                    .active_runs
-                    .keys()
-                    .filter(|id| !live_ids.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                for id in &stale {
-                    if app.watch_following.as_deref() == Some(id.as_str()) {
-                        close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
-                    }
-                    app.on_run_removed(id);
-                }
-                for r in runs {
-                    app.update_run_status(&r.id, &r.status);
-                    // When a run became terminal during broadcast lag its
-                    // last TokenUsage may be permanently skipped. The
-                    // persisted cost and usage carried by the ls response
-                    // repair the /watch columns.
-                    if r.status == "done" || r.status == "failed" || r.status == "stopped" {
-                        app.on_token_usage(
-                            r.id,
-                            r.prompt_tokens,
-                            r.completion_tokens,
-                            r.reasoning_tokens,
-                            r.cached_input_tokens,
-                            r.cache_creation_input_tokens,
-                            r.turns.unwrap_or(0),
-                            r.cost_usd,
-                            r.last_prompt_tokens,
-                            r.last_cached_input_tokens,
-                        );
-                    }
-                }
-            }
 
                 Some("control") => {
                     let Some(target) = decode_target(&tag["target"]) else { continue; };
@@ -2649,10 +2599,6 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 
     match op {
-        "ls" => format_ls_response(resp),
-        "info" => {
-            vec![serde_json::to_string_pretty(resp).unwrap_or_else(|_| format!("{resp:#?}"))]
-        }
         "stop" => {
             let id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -2711,94 +2657,6 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
             vec![serde_json::to_string_pretty(resp).unwrap_or_else(|_| format!("{resp:#?}"))]
         }
     }
-}
-
-fn format_ls_response(resp: &serde_json::Value) -> Vec<String> {
-    const LAUNCH_COL: usize = 5;
-    const COL_GAP: usize = 2;
-    /// The transcript widget reserves a one-cell left margin, so /ls rows
-    /// have one fewer usable column than the full terminal width.
-    const TRANSCRIPT_MARGIN: usize = 1;
-
-    let gremlins = match resp.get("gremlins").and_then(|v| v.as_array()) {
-        Some(g) => g,
-        None => return vec!["(no gremlins)".to_string()],
-    };
-
-    let headers = [
-        "ID",
-        "STATUS",
-        "STAGE",
-        "DATE",
-        "PROJECT",
-        "LAUNCH",
-        "TOKENS IN",
-        "TOKENS OUT",
-        "REASONING",
-        "CACHE",
-        "COST",
-    ];
-    let mut rows: Vec<Vec<String>> = Vec::new();
-
-    for entry in gremlins {
-        let usage = Usage::from_json(Some(entry), entry.get("cost_usd").and_then(|v| v.as_f64()));
-        let mut row: Vec<String> = ["id", "status", "stage", "started_at", "project", "launch"]
-            .into_iter()
-            .map(|field| {
-                entry
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .collect();
-        row.extend(usage.summary_cells(usage.prompt_tokens));
-        rows.push(row);
-    }
-
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
-
-    let mut widths = display::compute_display_widths(&headers, &rows);
-
-    // When stdout is a terminal, fit the LAUNCH column within the terminal
-    // width so the table never wraps. The transcript widget reserves a
-    // one-cell left margin, so subtract it from the raw terminal width.
-    let term_width = if std::io::stdout().is_terminal() {
-        crossterm::terminal::size()
-            .ok()
-            .map(|(cols, _)| (cols as usize).saturating_sub(TRANSCRIPT_MARGIN))
-    } else {
-        None
-    };
-    display::clamp_launch_column(&mut widths, &mut rows, LAUNCH_COL, COL_GAP, term_width);
-
-    let mut lines: Vec<String> = Vec::new();
-
-    let header_line = headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let w = widths.get(i).copied().unwrap_or(0);
-            display::pad_to_display_width(h, w)
-        })
-        .collect::<Vec<_>>()
-        .join("  ");
-    lines.push(header_line);
-
-    for row in &rows {
-        let line = row
-            .iter()
-            .enumerate()
-            .map(|(i, cell)| {
-                let w = widths.get(i).copied().unwrap_or(0);
-                display::pad_to_display_width(cell, w)
-            })
-            .collect::<Vec<_>>()
-            .join("  ");
-        lines.push(line);
-    }
-
-    lines
 }
 
 #[cfg(test)]
@@ -3123,9 +2981,8 @@ mod tests {
 
     use super::{
         build_chat_request, compact_tokens, ctrl_c_should_quit, format_cache_pct, format_cost_usd,
-        format_ls_response, format_socket_response, format_token_count, interrupt_press,
-        screen_app, stats_title, usage_field, watch_key_action, App, InterruptAction, Screen,
-        WatchKeyAction,
+        format_socket_response, format_token_count, interrupt_press, screen_app, stats_title,
+        usage_field, watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -3135,10 +2992,14 @@ mod tests {
         use super::typed_socket_operation;
         use crate::daemon_client::SessionRequest;
         use serde_json::json;
-        assert!(matches!(
-            typed_socket_operation("ls", &json!({})),
-            Ok(SessionRequest::List)
-        ));
+        for op in ["ls", "info", "status"] {
+            assert_eq!(
+                typed_socket_operation(op, &json!({"id":"run"}))
+                    .err()
+                    .unwrap(),
+                format!("/{op} is not supported by the session API")
+            );
+        }
         assert!(matches!(
             typed_socket_operation("model", &json!({})),
             Ok(SessionRequest::Model)
@@ -3163,14 +3024,6 @@ mod tests {
             typed_socket_operation("model", &json!({"clear":true})),
             Ok(SessionRequest::ClearModel)
         ));
-        assert!(
-            matches!(typed_socket_operation("info", &json!({"id":"run"})),
-            Ok(SessionRequest::Info { id }) if id == "run")
-        );
-        assert!(
-            matches!(typed_socket_operation("status", &json!({"id":"run"})),
-            Ok(SessionRequest::Status { id }) if id == "run")
-        );
         assert!(
             matches!(typed_socket_operation("rm", &json!({"id":"run", "purge":true})),
             Ok(SessionRequest::Remove { id, purge: true }) if id == "run")
@@ -3796,100 +3649,6 @@ mod tests {
     #[test]
     fn format_cost_usd_renders_dash_for_none() {
         assert_eq!(format_cost_usd(None), "-");
-    }
-
-    // ── format_ls_response ──
-
-    #[test]
-    fn format_ls_response_shows_token_cost_columns() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-1",
-                "status": "running",
-                "stage": "build",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": "gremlins run",
-                "prompt_tokens": 1_000,
-                "completion_tokens": 500,
-                "reasoning_tokens": 200,
-                "cached_input_tokens": 400,
-                "cost_usd": 0.0123
-            }]
-        });
-        let lines = format_ls_response(&resp);
-        assert!(lines.len() >= 2, "expected at least header + one row");
-        let header = &lines[0];
-        assert!(
-            header.contains("TOKENS IN"),
-            "header missing TOKENS IN: {header}"
-        );
-        assert!(
-            header.contains("TOKENS OUT"),
-            "header missing TOKENS OUT: {header}"
-        );
-        assert!(
-            header.contains("REASONING"),
-            "header missing REASONING: {header}"
-        );
-        assert!(header.contains("CACHE"), "header missing CACHE: {header}");
-        assert!(header.contains("COST"), "header missing COST: {header}");
-        let row = &lines[1];
-        assert!(row.contains("1,000"), "row missing prompt tokens: {row}");
-        assert!(row.contains("500"), "row missing completion tokens: {row}");
-        assert!(row.contains("40%"), "row missing cache pct: {row}");
-        assert!(row.contains("$0.0123"), "row missing cost: {row}");
-    }
-
-    #[test]
-    fn format_ls_response_renders_dashes_for_missing_token_fields() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-2",
-                "status": "done",
-                "stage": "",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": ""
-            }]
-        });
-        let lines = format_ls_response(&resp);
-        assert!(lines.len() >= 2);
-        let row = &lines[1];
-        // All five token/cost columns should render as `-` when absent.
-        // We count five dashes appearing in positions after the LAUNCH column.
-        let dash_count = row.matches('-').count();
-        assert!(
-            dash_count >= 5,
-            "expected at least 5 dashes for absent token/cost fields, got {dash_count}: {row}"
-        );
-    }
-
-    #[test]
-    fn format_ls_response_handles_zero_prompt_tokens() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-3",
-                "status": "running",
-                "stage": "chat",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": "",
-                "prompt_tokens": 0,
-                "completion_tokens": 10,
-                "cached_input_tokens": 0
-            }]
-        });
-        let lines = format_ls_response(&resp);
-        assert!(lines.len() >= 2);
-        let row = &lines[1];
-        // Cache should be `-` when prompt is zero.
-        assert!(
-            row.contains("-"),
-            "cache should be dash when prompt is 0: {row}"
-        );
-        // prompt_tokens of 0 should render as "0"
-        assert!(row.contains('0'), "prompt 0 should render as 0: {row}");
     }
 
     // ── watch_key_action ──

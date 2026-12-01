@@ -512,9 +512,9 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
     for tag in 0..count {
         let (operation, control, expected) = match tag {
             0 => (
-                SessionRequest::Definition { id: "agent".into() },
+                SessionRequest::Snapshot { id: "agent".into() },
                 true,
-                json!({"op":"definition", "id":"agent"}),
+                json!({"op":"snapshot", "id":"agent"}),
             ),
             1 => (
                 SessionRequest::CancelChat {
@@ -531,7 +531,7 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
                 true,
                 json!({"op":"model", "model":"model"}),
             ),
-            3 => (SessionRequest::List, true, json!({"op":"ls"})),
+            3 => (SessionRequest::Config, true, json!({"op":"config"})),
             _ => (SessionRequest::Model, false, json!({"op":"chat_model"})),
         };
         f.session.request_async(json!(tag), operation);

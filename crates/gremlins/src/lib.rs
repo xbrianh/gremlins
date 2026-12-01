@@ -23,3 +23,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(feature = "store-test-support")]
+#[doc(hidden)]
+pub mod store_test_support;

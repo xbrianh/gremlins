@@ -24,6 +24,34 @@ fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
     }
 }
 
+/// Recorded run usage. Missing or invalid values remain unknown, not zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub turns: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl RunUsage {
+    fn from_tree(tree: &Map<String, Value>) -> Self {
+        let tokens = tree.get("token_usage").and_then(Value::as_object);
+        let count = |key| tokens?.get(key)?.as_u64();
+        Self {
+            prompt_tokens: count("prompt_tokens"),
+            completion_tokens: count("completion_tokens"),
+            reasoning_tokens: count("reasoning_tokens"),
+            cached_input_tokens: count("cached_input_tokens"),
+            cache_creation_input_tokens: count("cache_creation_input_tokens"),
+            turns: count("turns"),
+            cost_usd: tree.get("total_cost_usd").and_then(Value::as_f64),
+        }
+    }
+}
+
 /// A read-only snapshot, reporting abandoned running records as orphan.
 #[derive(Debug, Clone)]
 pub struct GremlinStatus {
@@ -39,6 +67,9 @@ pub struct GremlinStatus {
     pub attempt: String,
     pub kind: String,
     pub bail_info: Option<Map<String, Value>>,
+    /// Typed usage from the same snapshot as the raw compatibility fields.
+    pub usage: RunUsage,
+    /// Raw recorded usage, retained for existing JSON/CLI consumers.
     pub token_usage: Option<Value>,
     pub total_cost_usd: Option<f64>,
     recorded: Map<String, Value>,
@@ -66,6 +97,7 @@ impl GremlinStatus {
             attempt: str_field(tree, "attempt"),
             kind: str_field(tree, "kind"),
             bail_info: None,
+            usage: RunUsage::from_tree(tree),
             token_usage: tree.get("token_usage").cloned(),
             total_cost_usd: tree.get("total_cost_usd").and_then(Value::as_f64),
             recorded: ["ended_at", "exit_code", "pid"]

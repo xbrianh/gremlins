@@ -10,6 +10,8 @@ crate-type = ["rlib"]
 [features]
 # Internal endpoint routing for CLI acceptance tests.
 copilot-test-support = []
+# Persisted fixtures for cross-crate store-query tests.
+store-test-support = []
 
 [dependencies]
 libc = "0.2"

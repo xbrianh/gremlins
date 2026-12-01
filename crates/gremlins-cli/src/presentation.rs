@@ -1,4 +1,6 @@
-//! Shared usage parsing and presentation. Depends only on std and serde_json.
+//! Shared usage parsing and presentation.
+
+use gremlins::executor::gremlin::RunUsage;
 
 /// Read a canonical nonnegative integer counter from a usage object.
 pub(crate) fn usage_field(usage: Option<&serde_json::Value>, field: &str) -> Option<u64> {
@@ -15,6 +17,20 @@ pub(crate) struct Usage {
     pub cache_creation_input_tokens: Option<u64>,
     pub turns: Option<u64>,
     pub cost_usd: Option<f64>,
+}
+
+impl From<RunUsage> for Usage {
+    fn from(usage: RunUsage) -> Self {
+        Self {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            turns: usage.turns,
+            cost_usd: usage.cost_usd,
+        }
+    }
 }
 
 impl Usage {
@@ -173,6 +189,32 @@ pub(crate) fn stats_title(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persisted_usage_preserves_all_fields_and_missing_values() {
+        use super::{RunUsage, Usage};
+        assert_eq!(Usage::from(RunUsage::default()), Usage::default());
+        assert_eq!(
+            Usage::from(RunUsage {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(2),
+                reasoning_tokens: Some(3),
+                cached_input_tokens: Some(4),
+                cache_creation_input_tokens: Some(5),
+                turns: Some(6),
+                cost_usd: Some(0.125),
+            }),
+            Usage {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(2),
+                reasoning_tokens: Some(3),
+                cached_input_tokens: Some(4),
+                cache_creation_input_tokens: Some(5),
+                turns: Some(6),
+                cost_usd: Some(0.125),
+            }
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

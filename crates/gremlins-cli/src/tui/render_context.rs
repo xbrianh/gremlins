@@ -63,7 +63,7 @@ impl LiveExecution {
 }
 
 /// Daemon-derived run presentation data shared by the app and runs view.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActiveRun {
     pub status: String,
     pub stage: String,
@@ -82,22 +82,36 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
+    pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
+        self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
+        self.reasoning_tokens = usage.reasoning_tokens.or(self.reasoning_tokens);
+        self.cached_input_tokens = usage.cached_input_tokens.or(self.cached_input_tokens);
+        self.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.turns = usage
+            .turns
+            .and_then(|turns| usize::try_from(turns).ok())
+            .or(self.turns);
+        self.cost_usd = usage.cost_usd.or(self.cost_usd);
+    }
+
+    pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
+        self.prompt_tokens = None;
+        self.completion_tokens = None;
+        self.reasoning_tokens = None;
+        self.cached_input_tokens = None;
+        self.cache_creation_input_tokens = None;
+        self.turns = Some(0);
+        // Intentionally retain cost when the snapshot omits it, as on_token_usage does.
+        self.merge_usage(usage);
+    }
+
     pub fn new(status: impl Into<String>) -> Self {
         Self {
             status: status.into(),
-            stage: String::new(),
-            sub_stage: String::new(),
-            definition: String::new(),
-            project: String::new(),
-            prompt_tokens: None,
-            completion_tokens: None,
-            reasoning_tokens: None,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            turns: None,
-            cost_usd: None,
-            last_prompt_tokens: None,
-            last_cached_input_tokens: None,
+            ..Self::default()
         }
     }
 }
