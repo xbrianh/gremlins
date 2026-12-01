@@ -122,9 +122,10 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
   footer, and other metadata. `exec_runner` does not write `.events` sidecars;
   `blob_io::read_exec_tail` ignores existing ones wholesale. Their process-local
   sequences can collide after restart and are not durable output identities.
-- Session `read_blob` returns raw lines with `through_sequence: null` and
-  `covered_sequences: null`, including empty/missing blobs. Disk tails assert no
-  coverage of live events; replay must use the incomplete-history fallback.
+- Persisted watch tails (`persisted_tail` frames) return raw lines with
+  `through_sequence: null` and `covered_sequences: null`, including empty/missing
+  blobs. Disk tails assert no coverage of live events; replay must use the
+  incomplete-history fallback.
   The bus compatibility read helpers likewise return zero, not a persisted cut.
 - Operational `log` follow reads only through `Gremlin::open_log()` and stops
   through `Gremlin::is_finished()`. Its byte follower has no subscription or

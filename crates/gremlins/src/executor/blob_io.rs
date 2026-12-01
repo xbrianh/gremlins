@@ -1,7 +1,7 @@
 //! Store-blob I/O helpers.
 //!
 //! Tail reads and line-level utilities for reading persisted run blobs.
-//! Used by the `read_blob` session op and (indirectly) by the TUI replay path.
+//! Used by the watch replay path to build `persisted_tail` frames.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;

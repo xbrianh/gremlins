@@ -13,7 +13,7 @@ the coordinating factory that creates a new TUI session.
 |---|---|
 | `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), reserves the session chat run id (`chat_run_id`), and starts the session listener. |
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, `validate_launch_inputs`, `load_definition_snapshot`, and `parallel_runtime_keys`. |
-| `query.rs` | Read-only state inspection ops: `handle_ls`, `handle_status`, `handle_info`, `handle_artifact` (read + write path), `handle_snapshot`. Also `resolve_store_for_id` (resolve a state store from live run map or disk) and `extract_token_cost_fields`. |
+| `query.rs` | Read-only state inspection ops: `handle_ls`, `handle_status`, `handle_info`, `handle_artifact` (read + write path), `handle_snapshot`. Also `extract_token_cost_fields`. Shared live-first store resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
 
 ## Architecture
@@ -48,7 +48,8 @@ parallel runtime keys (`parallel_runtime_keys`), and re-spawns the runner.
 
 All query ops (`handle_ls`, `handle_status`, `handle_info`, `handle_artifact`,
 `handle_snapshot`) use `state_view_for_id` / `resolve_store_for_id` to
-present a unified view across live and persisted gremlins.
+present a unified view across live and persisted gremlins. The store resolver
+is imported directly from `supervisor/store.rs`, not re-exported by ops.
 
 ## Key invariants
 

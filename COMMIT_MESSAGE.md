@@ -1,28 +1,30 @@
-Finalize DaemonSession ownership and repair lifecycle regressions
+Remove the session read_blob op
 
-Keep daemon sockets, pending replies, exact input and subscriptions behind
-DaemonSession. Separate chat turn ownership from delayed acknowledgments;
-reject retired epochs and use typed display-only discontinuity routes.
-Make subscription opens cancellable and completion explicit, preserve aggregate
-child frames and exact invocation termination, and restore unscoped persisted
-tails without inventing sequence coverage. Keep RPC correlation in supervisor,
-not the generic bus writer. Report bounded event loss without blocking replies
-or cancelling partial JSON reads. Preserve input enqueue order and replace only
-failed bindings without retrying accepted commands. Centralize startup policy.
+Delete the read_blob dispatch arm and handle_read_blob handler so requests
+fall through to the existing unknown-session-op response.
 
-Original baseline: 95208628ec40062df02c46e8832eed26bfd4cd94
-Capture HEAD: 16db30daabf18c68076807b981627a1c868df26d (filesystem target includes untracked Rust files).
-Combined physical: 57,472 -> 52,494 (4,978 fewer).
-Production: 27,003 -> 26,980 (delta -23).
-Test-only: 30,469 -> 25,514.
-PASS: combined decrease >=3,000 and production delta <0.
+Delete both obsolete session tests:
+- read_blob_returns_raw_tail_without_coverage_for_existing_and_missing_blobs
+- read_exec_blob_returns_raw_tail_without_coverage_ignoring_sidecars
 
-Retain cfg(test) history wrapper only as an empty-tail adapter into production;
-there is no duplicate replay algorithm or production transport owner.
+No test helpers or imports were removed: the definition tests still use them.
+Keep persisted watch replay and its raw-tail coverage semantics unchanged.
+Update blob I/O and executor documentation to describe persisted_tail frames.
 
-Reproduce after follow-on edits:
-python3 docs/refresh-daemon-session-artifacts.py
+Move live-first store resolution unchanged from ops/query.rs to supervisor/store.rs.
+Persisted readers and query handlers import that canonical resolver directly;
+ops no longer re-exports it. Preserve live-store preference, disk state-file
+checks, and exact wire errors.
 
-Validation here: measurement self-tests and final-tree size audit only.
-No make check/test or Rust suite run claimed. See docs/daemon-session-size.md
-and docs/daemon-session-measurements for scope, hashes and exclusion spans.
+Share one request-correlated reply write for ordinary session operations while
+keeping self-writing chat/cancel_chat and the explicit read_definition branch.
+Add single-response/correlation tests, including read_blob's ordinary unknown-op
+fallback. Leave existing definition, blob-I/O, watch replay, and tail shapes intact.
+
+Dependency review: persisted -> store -> RunRegistry/state replaces the direct
+persisted -> ops -> query edge. The resolver has no query/dispatch imports.
+RunRegistry still reaches lifecycle, Gremlin, and executor code, so this removes
+an avoidable upward edge without claiming a small total transitive footprint or
+introducing a registry abstraction.
+
+Validation: make check, make test, make build.

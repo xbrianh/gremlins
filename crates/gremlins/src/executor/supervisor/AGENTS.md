@@ -25,6 +25,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
 | `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
+| `store.rs` | Canonical live-first `resolve_store_for_id` for persisted readers and query handlers; requires existing disk state and preserves wire errors. |
 | `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
 | `ops/` | Socket op handlers. See `ops/AGENTS.md`. |
@@ -112,7 +113,8 @@ without creating a run. Closed/torn-down sessions reject replacement.
 - Completeness is conservative and bus-global: any eviction or retention omission
   makes it false, even for unrelated run filters. This is an in-memory cut, not
   proof that a disk tail covers live output. Lag-tolerant delivery can still lag.
-- Session `read_blob` preserves raw log/agent/exec lines and metadata, returning
+- Persisted watch tails (`persisted_tail` frames) preserve raw log/agent/exec
+  lines and metadata, returning
   `through_sequence: null` and `covered_sequences: null`. Exec `.events` sidecars
   are neither written nor trusted: process-local sequence values can collide
   across restarts. Empty/missing tails also assert no coverage.

@@ -22,6 +22,7 @@ pub(crate) mod run_registry;
 pub(crate) mod session;
 pub(crate) mod session_task;
 pub(crate) mod state_view;
+mod store;
 
 #[cfg(test)]
 mod finished_marker_tests;

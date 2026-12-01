@@ -10,11 +10,14 @@ use serde_json::{Map, Value};
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{self, FileSystemStateStore};
+use crate::executor::state;
+#[cfg(test)]
+use crate::executor::state::FileSystemStateStore;
 use crate::executor::str_field;
 
 use super::super::run_registry::RunRegistry;
 use super::super::state_view::state_view_for_id;
+use super::super::store::resolve_store_for_id;
 use super::super::{error_response, ok_response, valid_id};
 
 // ---------------------------------------------------------------------------
@@ -449,24 +452,4 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
         "definition_path": definition_path.display().to_string(),
         "bytes": bytes.len(),
     }))
-}
-
-pub(crate) async fn resolve_store_for_id(
-    id: &str,
-    registry: &Arc<RunRegistry>,
-) -> Result<Arc<dyn state::StateStore + Send + Sync>, Value> {
-    if let Some(store) = registry.get_run_store(id).await {
-        return Ok(store);
-    }
-    let state_store = match FileSystemStateStore::open(id) {
-        Ok(store) => store,
-        Err(_) => return Err(error_response(&format!("unknown gremlin {id:?}"))),
-    };
-    let state_dir = state_store.root_dir().to_path_buf();
-    if !state_dir.join("state.json").is_file() {
-        return Err(error_response(&format!("unknown gremlin {id:?}")));
-    }
-    state::StateData::open(id)
-        .map(|sd| sd.store_handle())
-        .map_err(|e| error_response(&format!("gremlin {id}: {e}")))
 }

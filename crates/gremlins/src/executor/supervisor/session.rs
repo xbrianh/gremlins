@@ -290,45 +290,32 @@ pub(crate) async fn handle_session_op(
     session_task: &SessionTaskHandle,
 ) {
     let writer = &writer.for_request(request);
-    match op {
+    let response = match op {
         "chat" => {
             handle_chat(request, writer, registry, session_task).await;
+            return;
         }
-        "chat_model" => {
-            let resp = handle_chat_model(request, session_task).await;
-            let _ = writer.write_json_line(&resp).await;
-        }
+        "chat_model" => handle_chat_model(request, session_task).await,
         "cancel_chat" => {
             handle_cancel_chat(request, writer, session_task).await;
+            return;
         }
-        "compact" => {
-            let resp = handle_compact(request, session_task).await;
-            let _ = writer.write_json_line(&resp).await;
-        }
-        "stop" => {
-            let resp = handle_session_stop(request, registry, session_task).await;
-            let _ = writer.write_json_line(&resp).await;
-        }
-        "read_blob" => {
-            let resp = handle_read_blob(request, registry).await;
-            let _ = writer.write_json_line(&resp).await;
-        }
+        "compact" => handle_compact(request, session_task).await,
+        "stop" => handle_session_stop(request, registry, session_task).await,
+        // Keep the definition read's existing reply path explicit; unlike chat,
+        // it is a single reply, not a self-writing handler.
         "read_definition" => {
             let resp = handle_read_definition(request, registry).await;
             let _ = writer.write_json_line(&resp).await;
+            return;
         }
-        "replace_chat" => {
-            let response = match session_task.replace_chat().await {
-                Ok(id) => ok_response(serde_json::json!({"chat_run_id": id})),
-                Err(error) => error_response(&error),
-            };
-            let _ = writer.write_json_line(&response).await;
-        }
-        _ => {
-            let resp = error_response(&format!("unknown session op: {op:?}"));
-            let _ = writer.write_json_line(&resp).await;
-        }
-    }
+        "replace_chat" => match session_task.replace_chat().await {
+            Ok(id) => ok_response(serde_json::json!({"chat_run_id": id})),
+            Err(error) => error_response(&error),
+        },
+        _ => error_response(&format!("unknown session op: {op:?}")),
+    };
+    let _ = writer.write_json_line(&response).await;
 }
 
 async fn handle_session_aux_owned(
@@ -390,25 +377,6 @@ async fn handle_session_aux_owned(
     }
 }
 
-async fn handle_read_blob(request: &Value, registry: &Arc<RunRegistry>) -> Value {
-    let id = match super::valid_id(request) {
-        Ok(id) => id.to_string(),
-        Err(resp) => return resp,
-    };
-    let blob = request.get("blob").and_then(|v| v.as_str()).unwrap_or("");
-    let tail = request.get("tail").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
-
-    let lines = match super::persisted::read_blob_tail(&id, blob, tail, registry).await {
-        Ok(lines) => lines,
-        Err(response) => return response,
-    };
-    ok_response(serde_json::json!({
-        "lines": lines,
-        "through_sequence": null,
-        "covered_sequences": null,
-    }))
-}
-
 async fn handle_read_definition(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match super::valid_id(request) {
         Ok(id) => id.to_string(),
@@ -434,6 +402,62 @@ pub(crate) fn verify_session_id(request: &Value, expected: &str) -> Result<(), V
             )))
         }
         None => Err(error_response("missing 'session_id' field")),
+    }
+}
+
+#[cfg(test)]
+mod response_boundary_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    async fn single_response(request: Value) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let root = tempfile::tempdir().unwrap();
+            let (shutdown, _rx) = watch::channel(false);
+            let registry = Arc::new(RunRegistry::new(shutdown));
+            let session_task = super::super::session_task::spawn_session_task(
+                root.path().to_path_buf(),
+                "sess-response".into(),
+                Arc::clone(&registry),
+                None,
+            );
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let (_server_read, server_write) = server.into_split();
+            let writer = SharedWriter::new(server_write);
+            handle_session_op(
+                request["op"].as_str().unwrap(),
+                &request,
+                &writer,
+                "sess-response",
+                &registry,
+                &session_task,
+            )
+            .await;
+            drop(writer);
+            let mut reader = BufReader::new(client);
+            let response = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+            assert_eq!(response["req_id"], request["req_id"]);
+            assert!(socket::read_json_line(&mut reader).await.unwrap().is_none());
+            session_task.teardown(true).await;
+            response
+        })
+        .await
+        .expect("session op must produce exactly one response and close")
+    }
+
+    #[tokio::test]
+    async fn read_blob_uses_correlated_unknown_fallback() {
+        let response = single_response(json!({"op": "read_blob", "req_id": "blob-request"})).await;
+        let mut expected = error_response("unknown session op: \"read_blob\"");
+        expected["req_id"] = json!("blob-request");
+        assert_eq!(response, expected);
+    }
+
+    #[tokio::test]
+    async fn ordinary_chat_model_writes_one_correlated_response() {
+        let response = single_response(json!({"op": "chat_model", "req_id": 42})).await;
+        assert_eq!(response["type"], "ok");
     }
 }
 
@@ -527,67 +551,6 @@ mod definition_tests {
 
     async fn read(registry: &Arc<RunRegistry>) -> Value {
         handle_read_definition(&json!({"id": "gr-session-definition"}), registry).await
-    }
-
-    #[tokio::test]
-    async fn read_blob_returns_raw_tail_without_coverage_for_existing_and_missing_blobs() {
-        let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        write_blob(&store, "log", b"first\nlast\n");
-        write_blob(&store, "artifacts/stream-test", b"first\nlast\n");
-        for (blob, expected) in [
-            ("log", json!(["last"])),
-            ("artifacts/stream-test", json!(["last"])),
-            ("artifacts/stream-missing", json!([])),
-        ] {
-            let response = handle_read_blob(
-                &json!({"id": "gr-session-definition", "blob": blob, "tail": 1}),
-                &registry,
-            )
-            .await;
-            assert_eq!(response["lines"], expected);
-            assert!(response["covered_sequences"].is_null());
-            assert!(response["through_sequence"].is_null());
-        }
-    }
-
-    #[tokio::test]
-    async fn read_exec_blob_returns_raw_tail_without_coverage_ignoring_sidecars() {
-        let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        let blob = "command_logs/exec-test.log";
-        write_blob(&store, blob, b"legacy\n");
-        let request = json!({"id": "gr-session-definition", "blob": blob, "tail": 2});
-        let response = handle_read_blob(&request, &registry).await;
-        assert_eq!(response["lines"], json!(["legacy"]));
-        assert_eq!(response["covered_sequences"], Value::Null);
-        assert_eq!(response["through_sequence"], Value::Null);
-
-        let native = format!("{blob}.events");
-        let records = [3, 7, 12]
-            .map(|sequence| json!({"sequence": sequence, "event": {"text": "same"}}).to_string())
-            .join("\n")
-            + "\n";
-        write_blob(&store, &native, records.as_bytes());
-        let response = handle_read_blob(&request, &registry).await;
-        assert_eq!(response["lines"], json!(["legacy"]));
-        assert_eq!(response["through_sequence"], Value::Null);
-        assert_eq!(response["covered_sequences"], Value::Null);
-
-        let response = handle_read_blob(
-            &json!({"id": "gr-session-definition", "blob": blob, "tail": 0}),
-            &registry,
-        )
-        .await;
-        assert_eq!(response["lines"], json!([]));
-        assert_eq!(response["through_sequence"], Value::Null);
-        assert_eq!(response["covered_sequences"], Value::Null);
-
-        write_blob(&store, &native, b"invalid json\n");
-        let response = handle_read_blob(&request, &registry).await;
-        assert_eq!(response["lines"], json!(["legacy"]));
-        assert_eq!(response["covered_sequences"], Value::Null);
-        assert_eq!(response["through_sequence"], Value::Null);
     }
 
     #[tokio::test]

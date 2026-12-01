@@ -9,8 +9,8 @@ use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use crate::executor::{blob_io, state::BlobMode};
 
 use super::error_response;
-use super::ops::resolve_store_for_id;
 use super::run_registry::RunRegistry;
+use super::store::resolve_store_for_id;
 
 pub(super) async fn read_blob_tail(
     id: &str,
