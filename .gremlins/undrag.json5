@@ -154,6 +154,7 @@
     {
       name: "drag-plan",
       type: "agent",
+      model: "copilot/claude-opus-5.5",
       interpolation: {
         inputs: {
           target: 'content("artifact://drag/target.txt")',
