@@ -52,13 +52,7 @@ pub(crate) enum SessionEvent {
 }
 pub(crate) enum SessionRequest {
     Version,
-    #[allow(dead_code)] // Retained for socket protocol compatibility.
-    CliList,
     CliStatus {
-        id: String,
-    },
-    #[allow(dead_code)] // Retained for socket protocol compatibility.
-    CliInfo {
         id: String,
     },
     CliRemove {
@@ -442,19 +436,10 @@ impl DaemonSession {
         }
         let (control, request) = match operation {
             // CLI probes distinguish daemon error replies from connection failures.
-            SessionRequest::CliList => {
-                return self.transport.request(true, json!({"op":"ls"})).await
-            }
             SessionRequest::CliStatus { id } => {
                 return self
                     .transport
                     .request(true, json!({"op":"status","id":id}))
-                    .await
-            }
-            SessionRequest::CliInfo { id } => {
-                return self
-                    .transport
-                    .request(true, json!({"op":"info","id":id}))
                     .await
             }
             SessionRequest::CliRemove { id, purge } => {

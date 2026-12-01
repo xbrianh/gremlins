@@ -83,6 +83,36 @@ mod query_tests {
         assert_eq!(resolved.status, "done");
     }
 
+    #[tokio::test]
+    async fn status_reports_dead_persisted_process_as_orphan_unless_tracked() {
+        let _sandbox = Sandbox::new();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let id = "gr-dead-view";
+        let initial = json!({"id": id, "status": "running", "pid": pid});
+        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let request = json!({"id": id});
+        let response = handle_status(&request, &registry).await;
+        assert_eq!(response["status"], "orphan");
+        let _gremlin = registry
+            .register_chat_gremlin(
+                id.to_owned(),
+                Gremlin::from(id).unwrap(),
+                crate::clients::cancel::CancelToken::new(),
+            )
+            .await;
+        let response = handle_status(&request, &registry).await;
+        assert_eq!(response["status"], "running");
+        assert_eq!(state::StateStore::state_tree(&store)["status"], "running");
+        registry.handle_run_finished(id.to_owned(), 0, false).await;
+    }
+
     #[test]
     fn status_view_preserves_all_listing_usage_fields() {
         let tree = serde_json::json!({

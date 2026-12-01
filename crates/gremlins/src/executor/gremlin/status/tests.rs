@@ -24,6 +24,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
         "gr-status",
         json!({"definition_path": "/gone/pipeline.json5", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}, "total_cost_usd": 1.25}),
     );
+    std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
     let gremlin = Gremlin::from("gr-status").unwrap();
     assert!(gremlin.definition.is_stub());
     let view = gremlin.status_view();
@@ -70,6 +71,89 @@ fn status_view_is_typed_and_preserves_output_keys() {
     let terminal = gremlin.status_view();
     assert_eq!(terminal.status, "done");
     assert_eq!(terminal.exit_code(), Some(7));
+}
+
+#[test]
+fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
+    let _sandbox = Sandbox::new();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    for (index, (extra, finished, expected)) in [
+        (json!({"pid": dead_pid}), false, "orphan"),
+        (
+            json!({"pid": std::process::id(), "started_at": state::now_stamp()}),
+            false,
+            "running",
+        ),
+        (
+            json!({"pid": std::process::id(), "started_at": "1970-01-01T00:00:00Z"}),
+            false,
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                "orphan"
+            } else {
+                "running"
+            },
+        ),
+        (json!({"pid": null}), false, "running"),
+        (json!({}), false, "running"),
+        (json!({"pid": dead_pid, "status": "done"}), true, "done"),
+        (json!({"pid": dead_pid}), true, "running"),
+        (
+            json!({"pid": dead_pid, "status": "stopped"}),
+            false,
+            "stopped",
+        ),
+        (
+            json!({"pid": std::process::id(), "started_at": "invalid"}),
+            false,
+            "running",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("gr-process-{index}");
+        let store = create(&id, extra);
+        if finished {
+            std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
+        }
+        let before = store.state_tree();
+        assert_eq!(
+            Gremlin::from(&id).unwrap().status_view().status,
+            expected,
+            "{id}"
+        );
+        let listing = list_runs()
+            .into_iter()
+            .find(|run| run.view.id == id)
+            .unwrap();
+        assert_eq!(listing.view.status, expected, "{id}");
+        assert_eq!(store.state_tree(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
+    let _sandbox = Sandbox::new();
+    let store = create(
+        "gr-marker-error",
+        json!({"pid": std::process::id(), "started_at": "1970-01-01T00:00:00Z"}),
+    );
+    let marker = store.root_dir().join(state::FINISHED_MARKER);
+    std::os::unix::fs::symlink(state::FINISHED_MARKER, &marker).unwrap();
+    assert!(marker.try_exists().is_err());
+    assert_eq!(
+        Gremlin::from("gr-marker-error")
+            .unwrap()
+            .status_view()
+            .status,
+        "running"
+    );
 }
 
 #[test]

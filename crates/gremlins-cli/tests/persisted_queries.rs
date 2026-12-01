@@ -183,6 +183,40 @@ fn finished_status_and_info_preserve_keys_and_exit_code_without_socket() {
 }
 
 #[test]
+fn persisted_crashed_status_info_and_listing_without_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let dir = fixture(
+        root.path(),
+        "gr-crashed-fixture",
+        json!({"status": "running", "pid": pid, "exit_code": null}),
+    );
+    let before = fs::read(dir.join("state.json")).unwrap();
+    let probe = SocketProbe::bind(&root.path().join("state/executor.sock"));
+    let status = success(cli(root.path(), &["gr-crashed-fixture"]));
+    assert!(status.contains("status:        orphan"), "{status}");
+    assert_eq!(fields(&status)["status"], "orphan");
+    let info: Value =
+        serde_json::from_str(&success(cli(root.path(), &["info", "gr-crashed-fixture"]))).unwrap();
+    assert_eq!(info["status"], "orphan");
+    assert_eq!(info["pid"], pid);
+    let listing = success(cli(root.path(), &["ls"]));
+    let row = listing
+        .lines()
+        .find(|line| line.contains("gr-crashed-fixture"))
+        .unwrap();
+    assert!(row.split_whitespace().any(|cell| cell == "orphan"), "{row}");
+    assert_eq!(
+        probe.finish(),
+        0,
+        "persisted queries contacted the executor"
+    );
+    assert_eq!(fs::read(dir.join("state.json")).unwrap(), before);
+}
+
+#[test]
 fn persisted_running_remains_running_without_socket() {
     let root = tempfile::tempdir().unwrap();
     fixture(

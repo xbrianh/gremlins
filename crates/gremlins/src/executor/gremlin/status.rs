@@ -5,7 +5,26 @@ use serde_json::{Map, Value};
 
 use crate::executor::{state, str_field};
 
-/// A read-only snapshot preserving persisted status without inferring liveness.
+mod process;
+
+fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
+    let status = str_field(tree, "status");
+    let started_at = str_field(tree, "started_at");
+    let pid = tree.get("pid").and_then(Value::as_u64);
+    if status == "running"
+        && matches!(
+            state_dir.join(state::FINISHED_MARKER).try_exists(),
+            Ok(false)
+        )
+        && pid.is_some_and(|pid| process::is_gone(pid, &started_at))
+    {
+        "orphan".into()
+    } else {
+        status
+    }
+}
+
+/// A read-only snapshot, reporting abandoned running records as orphan.
 #[derive(Debug, Clone)]
 pub struct GremlinStatus {
     pub id: String,
@@ -36,7 +55,7 @@ impl GremlinStatus {
             .unwrap_or_else(|| str_field(tree, "kind"));
         Self {
             id: id.to_owned(),
-            status: str_field(tree, "status"),
+            status: persisted_status(tree, &state_dir),
             stage: str_field(tree, "stage"),
             definition,
             project_root: str_field(tree, "project_root").into(),
