@@ -41,7 +41,7 @@
       "drag-model": {
         type: "string",
         optional: true,
-        default: "openrouter/deepseek/deepseek-v4-pro",
+        default: "chatgpt/gpt-6-luna",
       },
       "estimates-per-survey": {
         type: "string",
