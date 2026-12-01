@@ -3,20 +3,35 @@ use gremlins::executor::{gremlin::Gremlin, state::StateError};
 use gremlins::GremlinBlobReader;
 use std::io;
 
-/// Owns one attempt's log reader. The UI consumes only the returned lines.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    Finished(Option<i32>),
+    Error(String),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Tick {
+    pub lines: Vec<String>,
+    pub end: Option<End>,
+}
+
+/// Owns one attempt's log reader. Consumers render lines and terminal status.
 pub struct LogFollow {
     gremlin: Gremlin,
     follower: Option<LineFollower<GremlinBlobReader>>,
     ended: bool,
+    tail: Option<usize>,
 }
 
 impl LogFollow {
-    pub fn start(id: &str) -> Result<(Self, Vec<String>), String> {
-        let gremlin = Gremlin::from(id).map_err(|error| error.to_string())?;
+    pub fn start(id: &str, tail: Option<usize>) -> Result<(Self, Vec<String>), String> {
+        let gremlin = Gremlin::from(id)
+            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
             gremlin,
             follower: None,
             ended: false,
+            tail,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -25,8 +40,8 @@ impl LogFollow {
     fn open(&mut self) -> Result<Vec<String>, String> {
         match self.gremlin.open_log() {
             Ok(blob) => {
-                let (follower, lines) =
-                    LineFollower::tail(blob, 200).map_err(|error| error.to_string())?;
+                let (follower, lines) = LineFollower::tail(blob, self.tail.unwrap_or(usize::MAX))
+                    .map_err(|error| error.to_string())?;
                 self.follower = Some(follower);
                 Ok(lines)
             }
@@ -35,13 +50,13 @@ impl LogFollow {
         }
     }
 
-    pub(crate) fn is_ended(&self) -> bool {
-        self.ended
+    pub fn id(&self) -> &str {
+        self.gremlin.id.as_str()
     }
 
-    pub fn tick(&mut self) -> Vec<String> {
+    pub fn tick(&mut self) -> Tick {
         if self.ended {
-            return Vec::new();
+            return Tick::default();
         }
         let done = self.gremlin.is_finished();
         let result = if let Some(follower) = &mut self.follower {
@@ -55,22 +70,23 @@ impl LogFollow {
         } else {
             self.open()
         };
-        let mut lines = match result {
+        let lines = match result {
             Ok(lines) => lines,
             Err(error) => {
                 self.ended = true;
-                return vec![format!("error: {error}")];
+                return Tick {
+                    lines: Vec::new(),
+                    end: Some(End::Error(error)),
+                };
             }
         };
-        if done {
+        let end = if done {
             self.ended = true;
-            let code = match self.gremlin.exit_code() {
-                Some(code) => code.to_string(),
-                None => "unknown".into(),
-            };
-            lines.push(format!("[run finished (exit {code})]"));
-        }
-        lines
+            Some(End::Finished(self.gremlin.exit_code()))
+        } else {
+            None
+        };
+        Tick { lines, end }
     }
 }
 
@@ -79,24 +95,42 @@ mod tests {
     use super::*;
     use std::{fs, io::Write, process::Command};
 
-    #[test]
-    fn follows_live_and_finished_runs_without_daemon() {
+    // The library's env/sandbox helpers are cfg(test)-private, so isolate its
+    // process-global state-root cache in a child test process.
+    fn in_sandbox(name: &str, test: impl FnOnce()) {
         const CHILD: &str = "GREMLINS_LOG_FOLLOW_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let sandbox = tempfile::tempdir().unwrap();
+            let completed = sandbox.path().join("completed");
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "daemon_client::log_follow::tests::follows_live_and_finished_runs_without_daemon", "--nocapture"])
-                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    &format!("daemon_client::log_follow::tests::{name}"),
+                    "--nocapture",
+                ])
+                .env(CHILD, &completed)
                 .env("GREMLINS_SANDBOX_ROOT", sandbox.path())
-                .output().unwrap();
+                .output()
+                .unwrap();
             assert!(
-                output.status.success(),
+                output.status.success() && completed.is_file(),
                 "{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
+        test();
+        fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
+    }
+
+    #[test]
+    fn follows_live_and_finished_runs_without_daemon() {
+        in_sandbox("follows_live_and_finished_runs_without_daemon", follows_run);
+    }
+
+    fn follows_run() {
+        assert!(LogFollow::start("gr-missing", None).is_err());
         let root = gremlins::config::state_root();
         let dir = root.join("gr-follow-test-0001");
         fs::create_dir_all(&dir).unwrap();
@@ -105,11 +139,12 @@ mod tests {
             r#"{"id":"gr-follow-test","exit_code":null}"#,
         )
         .unwrap();
-        let (mut follow, initial) = LogFollow::start("gr-follow-test").unwrap();
+        let (mut follow, initial) = LogFollow::start("gr-follow-test", None).unwrap();
         assert!(initial.is_empty());
-        assert!(!follow.is_ended());
-        assert!(
-            follow.tick().is_empty(),
+        assert_eq!(follow.id(), "gr-follow-test");
+        assert_eq!(
+            follow.tick(),
+            Tick::default(),
             "missing log retries without errors"
         );
         let path = dir.join("log");
@@ -119,38 +154,53 @@ mod tests {
             .open(&path)
             .unwrap();
         writeln!(writer, "one\ntwo").unwrap();
-        assert_eq!(follow.tick(), ["one", "two"]);
-        assert!(follow.tick().is_empty());
-        writer.write_all(b"last fragment").unwrap();
-        assert!(follow.tick().is_empty());
-        writer.write_all(b" done\n").unwrap();
+        assert_eq!(
+            follow.tick(),
+            Tick {
+                lines: vec!["one".into(), "two".into()],
+                end: None
+            }
+        );
+        assert_eq!(follow.tick(), Tick::default());
+        writeln!(writer, "last").unwrap();
         drop(writer);
         let run = Gremlin::from("gr-follow-test").unwrap();
         run.state.write_terminal_state(7);
         assert_eq!(
             follow.tick(),
-            ["last fragment done", "[run finished (exit 7)]"]
+            Tick {
+                lines: vec!["last".into()],
+                end: Some(End::Finished(Some(7)))
+            }
         );
-        assert!(follow.is_ended());
-        assert!(follow.tick().is_empty(), "completed follow must stop");
-        let (mut finished, initial) = LogFollow::start("gr-follow-test").unwrap();
+        assert_eq!(follow.tick(), Tick::default(), "completed follow must stop");
+        let (mut finished, initial) = LogFollow::start("gr-follow-test", None).unwrap();
         assert_eq!(
             format!("{}\n", initial.join("\n")).as_bytes(),
             fs::read(path).unwrap()
         );
-        assert_eq!(finished.tick(), ["[run finished (exit 7)]"]);
-        assert!(finished.is_ended());
-        assert!(finished.tick().is_empty());
+        assert_eq!(
+            finished.tick(),
+            Tick {
+                lines: vec![],
+                end: Some(End::Finished(Some(7)))
+            }
+        );
+        assert_eq!(finished.tick(), Tick::default());
+    }
 
-        let error_dir = root.join("gr-follow-error-0001");
-        fs::create_dir_all(&error_dir).unwrap();
-        fs::write(error_dir.join("state.json"), r#"{"id":"gr-follow-error"}"#).unwrap();
-        let (mut failed, _) = LogFollow::start("gr-follow-error").unwrap();
-        fs::create_dir(error_dir.join("log")).unwrap();
-        let errors = failed.tick();
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].starts_with("error: "));
-        assert!(failed.is_ended());
-        assert!(failed.tick().is_empty());
+    #[test]
+    fn read_error_ends_follow_once() {
+        in_sandbox("read_error_ends_follow_once", || {
+            let error_dir = gremlins::config::state_root().join("gr-follow-error-0001");
+            fs::create_dir_all(&error_dir).unwrap();
+            fs::write(error_dir.join("state.json"), r#"{"id":"gr-follow-error"}"#).unwrap();
+            let (mut failed, _) = LogFollow::start("gr-follow-error", Some(200)).unwrap();
+            fs::create_dir(error_dir.join("log")).unwrap();
+            let errors = failed.tick();
+            assert!(errors.lines.is_empty());
+            assert!(matches!(errors.end, Some(End::Error(_))));
+            assert_eq!(failed.tick(), Tick::default());
+        });
     }
 }

@@ -69,8 +69,8 @@ The daemon client owns bounded replay/live streams, sequence deduplication, reco
 
 `/log <id>` starts `daemon_client::LogFollow`, owned locally by the event loop.
 It opens the run once with `Gremlin::from(id)` and uses its typed `open_log`,
-`is_finished`, and `exit_code` accessors, with a generic `LineFollower` for tailing
-and appended lines. The TUI only renders returned lines: it never opens a log
+`is_finished`, and `exit_code` accessors for tailing and appended lines.
+The TUI only renders returned lines and ending status: it never opens a log
 subscription, store, blob, or file handle. The 200 ms redraw tick drives follow;
 completion comes only from the run's finished marker through `is_finished`, not
 lifecycle events. A new command or leaving the view drops the owner and closes

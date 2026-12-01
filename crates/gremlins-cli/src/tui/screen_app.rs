@@ -10,10 +10,12 @@ use super::screen::LiveArea;
 
 impl<B: Backend> LiveArea<B> {
     /// Compose and paint the active screen, committing overflow only for chat.
-    pub fn compose(&mut self, app: &App) -> io::Result<()> {
+    pub fn compose(&mut self, app: &App, following_log: Option<&str>) -> io::Result<()> {
         self.bind_target(&app.selected_target);
         let gremlin_count = app.gremlin_count_str();
-        self.compose_context(&render_context(app, &gremlin_count))
+        let mut ctx = render_context(app, &gremlin_count);
+        ctx.following_log = following_log;
+        self.compose_context(&ctx)
     }
 
     /// Park the current composer and widgets before restoring the destination.
@@ -87,7 +89,7 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
     RenderContext {
         input: app.input.text(),
         cursor: app.input_cursor,
-        following_log: app.following_log.as_deref(),
+        following_log: None,
         gremlin_count,
         has_running_runs: app.active_runs.values().any(|run| run.status == "running"),
         project_name: app.project_name_str(),
@@ -123,8 +125,12 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
     }
 }
 
-pub(super) fn compose<B: Backend>(live_area: &mut LiveArea<B>, app: &App) -> io::Result<()> {
-    live_area.compose(app)
+pub(super) fn compose<B: Backend>(
+    live_area: &mut LiveArea<B>,
+    app: &App,
+    following_log: Option<&str>,
+) -> io::Result<()> {
+    live_area.compose(app, following_log)
 }
 
 pub(super) fn select_conversation<B: Backend>(

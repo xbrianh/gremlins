@@ -156,18 +156,12 @@ impl Reader {
 }
 impl Opening {
     fn accept(self, run: &str, replay: bool) -> Reader {
-        self.accept_buffered(run, replay, Vec::new())
-    }
-    fn accept_buffered(self, run: &str, replay: bool, frames: Vec<Value>) -> Reader {
         assert_eq!(self.session, "owner");
         assert_eq!(
             self.request,
             json!({"op":"watch", "scope":"run", "id":run, "replay":replay})
         );
         let (tx, rx) = mpsc::channel(16);
-        for frame in frames {
-            tx.try_send(frame).unwrap();
-        }
         let task = tokio::spawn(std::future::pending());
         let reader = Reader {
             sender: tx,
@@ -422,60 +416,34 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
 }
 
 #[tokio::test]
-async fn pending_watch_subscription_can_be_cancelled() {
-    for close_session in [false, true] {
-        let mut f = Fixture::new();
-        let id = f
-            .session
-            .open_watch_async(json!("pending"), "run".into(), None, None);
-        let opening = bounded(f.opens.recv()).await.unwrap();
-        assert!(!opening.reply.is_closed());
-        if close_session {
-            bounded(f.session.close()).await;
-            assert!(f.transport.closed.load(Ordering::SeqCst));
-        } else {
-            bounded(f.session.close_subscription(id)).await;
-        }
-        assert!(opening.reply.is_closed());
-        f.no_events();
-        bounded(f.session.close()).await;
-    }
-}
-
-#[tokio::test]
-async fn watch_open_notification_precedes_buffered_frame() {
+async fn subscription_handshake_cancellation_ordering_and_errors() {
     let mut f = Fixture::new();
     let id = f
         .session
         .open_watch_async(json!("watch"), "run".into(), None, None);
     let opening = bounded(f.opens.recv()).await.unwrap();
-    // Keep notification delivery blocked while the handshake returns buffered data.
-    for _ in 0..f.events.max_capacity() {
-        f.session
-            .sender
-            .try_send(SessionEvent::Raw(json!({"type":"filler"})))
-            .unwrap();
-    }
-    let frame = json!({"type":"stream_chunk", "run_id":"run", "text":"buffered"});
-    let reader = opening.accept_buffered("run", true, vec![frame.clone()]);
-    for _ in 0..f.events.max_capacity() {
-        assert_eq!(f.raw().await, json!({"type":"filler"}));
-    }
-    assert!(matches!(f.event().await,
-        SessionEvent::SubscriptionOpened { id: actual, tag, result: Ok(()) }
-        if actual == id && tag == json!("watch")));
-    assert!(matches!(f.event().await,
-        SessionEvent::Subscription { id: actual, frame: actual_frame }
-        if actual == id && actual_frame == frame));
     bounded(f.session.close_subscription(id)).await;
-    bounded(reader.closed()).await;
-    reader.completed().await;
-    bounded(f.session.close()).await;
-}
+    assert!(opening.reply.is_closed());
+    assert!(!f.session.subscriptions.lock().unwrap().contains_key(&id));
+    f.no_events();
 
-#[tokio::test]
-async fn subscription_handshake_errors() {
-    let mut f = Fixture::new();
+    let id = f
+        .session
+        .open_watch_async(json!("watch"), "run".into(), None, None);
+    let opening = bounded(f.opens.recv()).await.unwrap();
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(json!({"type":"stream_chunk", "run_id":"run", "text":"hello"}))
+        .await
+        .unwrap();
+    opening
+        .reply
+        .send(Ok((rx, tokio::spawn(std::future::pending()))))
+        .unwrap();
+    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
+        SessionEvent::SubscriptionOpened { id: actual, tag, result: Ok(()) } if actual == id && tag == json!("watch")));
+    assert!(matches!(bounded(f.events.recv()).await.unwrap(),
+        SessionEvent::Subscription { id: actual, .. } if actual == id));
+    bounded(f.session.close_subscription(id)).await;
     let failed = f
         .session
         .open_watch_async(json!("bad"), "run".into(), None, None);

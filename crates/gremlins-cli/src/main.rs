@@ -1289,40 +1289,22 @@ async fn log_gremlin(id: &str) -> Result<(), String> {
 
     let follow = std::io::stdout().is_terminal();
 
-    let gremlin = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let mut follower = None;
+    let (mut follower, initial) = daemon_client::LogFollow::start(id, None)?;
+    for line in initial {
+        println!("{line}");
+    }
+    if !follow {
+        return Ok(());
+    }
     loop {
-        // Checking first makes this read the final drain once the run ends.
-        let done = gremlin.is_finished();
-        if follower.is_none() {
-            match gremlin.open_log() {
-                Ok(blob) => follower = Some(daemon_client::LineFollower::new(blob)),
-                Err(gremlins::executor::state::StateError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound && follow => {}
-                Err(error) => return Err(error.to_string()),
-            }
+        let tick = follower.tick();
+        for line in tick.lines {
+            println!("{line}");
         }
-        if let Some(follower) = &mut follower {
-            match follower.read_new().map_err(|error| error.to_string())? {
-                daemon_client::ReadNew::Lines(lines) => {
-                    for line in lines {
-                        println!("{line}");
-                    }
-                }
-                daemon_client::ReadNew::Truncated if follow => {
-                    println!("[log truncated; restarting]");
-                }
-                daemon_client::ReadNew::Truncated => {
-                    return Err("log truncated while reading".into())
-                }
-            }
-        }
-        if !follow {
-            return Ok(());
-        }
-        if done {
-            std::process::exit(gremlin.exit_code().unwrap_or(1));
+        match tick.end {
+            Some(daemon_client::End::Finished(code)) => std::process::exit(code.unwrap_or(1)),
+            Some(daemon_client::End::Error(error)) => return Err(error),
+            None => {}
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }

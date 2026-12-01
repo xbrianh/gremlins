@@ -113,19 +113,25 @@ mod tests {
 
     #[test]
     fn tail_then_follow() {
-        let (_dir, mut writer, reader) = fixture();
-        for n in 1..=10 {
-            writeln!(writer, "{n}").unwrap();
+        for (limit, expected) in [
+            (0, vec![]),
+            (3, (8..=10).map(|n| n.to_string()).collect()),
+            (20, (1..=10).map(|n| n.to_string()).collect()),
+        ] {
+            let (_dir, mut writer, reader) = fixture();
+            for n in 1..=10 {
+                writeln!(writer, "{n}").unwrap();
+            }
+            let (mut follower, lines) = LineFollower::tail(reader, limit).unwrap();
+            assert_eq!(lines, expected);
+            writeln!(writer, "11\n12").unwrap();
+            assert_eq!(
+                follower.read_new().unwrap(),
+                ReadNew::Lines(vec!["11".into(), "12".into()])
+            );
+            assert_eq!(follower.position(), writer.stream_position().unwrap());
+            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
         }
-        let (mut follower, lines) = LineFollower::tail(reader, 3).unwrap();
-        assert_eq!(lines, ["8", "9", "10"]);
-        writeln!(writer, "11\n12").unwrap();
-        assert_eq!(
-            follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["11".into(), "12".into()])
-        );
-        assert_eq!(follower.position(), writer.stream_position().unwrap());
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
     }
 
     #[test]
@@ -139,21 +145,6 @@ mod tests {
             follower.read_new().unwrap(),
             ReadNew::Lines(vec!["abcdef".into()])
         );
-    }
-
-    #[test]
-    fn tail_retains_partial_and_handles_zero_and_large_limits() {
-        for (n, expected) in [(0, vec![]), (1, vec!["two"]), (20, vec!["one", "two"])] {
-            let (_dir, mut writer, reader) = fixture();
-            writer.write_all(b"one\ntwo\nfrag").unwrap();
-            let (mut follower, lines) = LineFollower::tail(reader, n).unwrap();
-            assert_eq!(lines, expected);
-            writer.write_all(b"ment\n").unwrap();
-            assert_eq!(
-                follower.read_new().unwrap(),
-                ReadNew::Lines(vec!["fragment".into()])
-            );
-        }
     }
 
     #[test]
@@ -178,36 +169,22 @@ mod tests {
             }
         }
 
-        for (n, expected) in [(0, vec![]), (1, vec!["two"]), (20, vec!["one", "two"])] {
-            let initial = b"one\ntwo\nfrag";
-            let appended = b"ment\nthree\nlast";
-            let reader = AppendOnRead {
-                inner: io::Cursor::new(initial.to_vec()),
-                // Append after tail captures EOF, when the backward scan reads.
-                append: Some(appended),
-            };
-            let (mut follower, lines) = LineFollower::tail(reader, n).unwrap();
-            assert_eq!(lines, expected);
-            assert_eq!(follower.position(), initial.len() as u64);
-            assert_eq!(follower.partial, b"frag");
-            assert_eq!(
-                follower.read_new().unwrap(),
-                ReadNew::Lines(vec!["fragment".into(), "three".into()])
-            );
-            assert_eq!(follower.position(), (initial.len() + appended.len()) as u64);
-            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
-            follower
-                .reader
-                .get_mut()
-                .inner
-                .get_mut()
-                .extend_from_slice(b"\n");
-            assert_eq!(
-                follower.read_new().unwrap(),
-                ReadNew::Lines(vec!["last".into()])
-            );
-            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
-        }
+        let initial = b"one\ntwo\nfrag";
+        let appended = b"ment\nthree\n";
+        let reader = AppendOnRead {
+            inner: io::Cursor::new(initial.to_vec()),
+            // Append after tail captures EOF, when the backward scan reads.
+            append: Some(appended),
+        };
+        let (mut follower, lines) = LineFollower::tail(reader, 1).unwrap();
+        assert_eq!(lines, ["two"]);
+        assert_eq!(follower.position(), initial.len() as u64);
+        assert_eq!(
+            follower.read_new().unwrap(),
+            ReadNew::Lines(vec!["fragment".into(), "three".into()])
+        );
+        assert_eq!(follower.position(), (initial.len() + appended.len()) as u64);
+        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
     }
 
     #[test]

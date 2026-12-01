@@ -1221,7 +1221,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
 
     // Force an immediate frame so the pinned prompt appears without waiting
     // for the first daemon event.
-    screen_app::compose(live_area, app)?;
+    screen_app::compose(live_area, app, None)?;
 
     app.active_request = true;
     let target = app.session_chat_target();
@@ -1544,15 +1544,21 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
-        screen_app::compose(live_area, &app)?;
+        screen_app::compose(
+            live_area,
+            &app,
+            log_follow.as_ref().map(crate::daemon_client::LogFollow::id),
+        )?;
 
         tokio::select! {
             _ = frame_tick.tick(), if log_follow.is_some() => {
                 if let Some(follow) = log_follow.as_mut() {
-                    for line in follow.tick() {
+                    let crate::daemon_client::Tick { lines, end } = follow.tick();
+                    for line in lines {
                         live_area.push_transcript_line(line);
                     }
-                    if follow.is_ended() {
+                    if let Some(end) = end {
+                        live_area.push_transcript_line(format_log_end(end));
                         log_follow = None;
                     }
                 }
@@ -1641,8 +1647,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if ctrl_c_should_quit(&mut pending_quit, now) {
                                 break;
                             }
-                            if app.following_log.take().is_some() {
-                                log_follow = None;
+                            if log_follow.take().is_some() {
                                 continue;
                             }
                             // First press (or an expired previous press): reset
@@ -1697,7 +1702,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
                             log_follow = None;
-                            app.following_log = None;
                             // Ctrl+W enters/exits the watch (Runs) screen.
                             match watch_key_action(&app) {
                                 WatchKeyAction::NoOp => continue,
@@ -1821,8 +1825,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
 
-                            if app.following_log.take().is_some() {
-                                log_follow = None;
+                            if log_follow.take().is_some() {
                                 continue;
                             }
 
@@ -1987,7 +1990,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             // Runs screen: Enter opens the selected gremlin.
                             if app.screen == Screen::Runs {
                                 log_follow = None;
-                                app.following_log = None;
                                 watch_enter(&mut app, live_area, &client, &mut attachment, &mut watch_follow_handle).await;
                                 continue;
                             }
@@ -2029,7 +2031,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
                             // Stop log following on any new command.
                             log_follow = None;
-                            app.following_log = None;
 
                             if let Some(result) = command {
                                 match result {
@@ -2081,9 +2082,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         live_area.push_transcript_block(lines);
                                     }
                                     CommandResult::FollowLog { id } => {
-                                        match crate::daemon_client::LogFollow::start(&id) {
+                                        match crate::daemon_client::LogFollow::start(&id, Some(200)) {
                                             Ok((follow, lines)) => {
-                                                app.following_log = Some(id);
                                                 log_follow = Some(follow);
                                                 frame_tick.reset();
                                                 for line in lines {
@@ -2468,9 +2468,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
                         continue;
                     }
-
-            }
-
+                }
                 crate::daemon_client::SessionEvent::Chat((event, turn, execution)) => {
                     apply_routed_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution)?;
                 }
@@ -2630,6 +2628,16 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 // ---------------------------------------------------------------------------
 // Response formatting (mirrors the CLI output for each op)
 // ---------------------------------------------------------------------------
+
+fn format_log_end(end: crate::daemon_client::End) -> String {
+    match end {
+        crate::daemon_client::End::Finished(code) => {
+            let code = code.map_or_else(|| "unknown".into(), |code| code.to_string());
+            format!("[run finished (exit {code})]")
+        }
+        crate::daemon_client::End::Error(error) => format!("error: {error}"),
+    }
+}
 
 fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
@@ -2961,7 +2969,7 @@ mod attachment_tests {
     }
 
     fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
-        screen_app::compose(live, app).unwrap();
+        screen_app::compose(live, app, None).unwrap();
         let buffer = live.backend().buffer();
         buffer
             .content

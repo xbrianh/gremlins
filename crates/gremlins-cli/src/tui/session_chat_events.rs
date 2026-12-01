@@ -312,7 +312,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
             });
             finish_session_chat_request(app, live_area);
-            screen_app::compose(live_area, app)?;
+            screen_app::compose(live_area, app, None)?;
         }
         gremlins_magic_bus::EventKind::Ended { reason, .. } => {
             // Transcript absence is not owner absence: a submitted turn can end
@@ -336,7 +336,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             } else {
                 interrupt.ended_turn = None;
             }
-            screen_app::compose(live_area, app)?;
+            screen_app::compose(live_area, app, None)?;
         }
         gremlins_magic_bus::EventKind::Error { message: msg, .. } => {
             // submission can fail before execution creates a transcript turn.
@@ -352,7 +352,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.clear_tool_output();
                 transcript.push_transcript_line(full);
             });
-            screen_app::compose(live_area, app)?;
+            screen_app::compose(live_area, app, None)?;
         }
         gremlins_magic_bus::EventKind::SystemWarning { message: msg, .. } => {
             if !live_area.target_has_current_turn(&session_chat) {

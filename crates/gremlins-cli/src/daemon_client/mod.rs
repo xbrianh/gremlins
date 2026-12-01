@@ -1,7 +1,7 @@
 mod line_follower;
 mod log_follow;
 pub use line_follower::{LineFollower, ReadNew};
-pub use log_follow::LogFollow;
+pub use log_follow::{End, LogFollow, Tick};
 pub(crate) mod chat;
 mod native_input;
 mod pending;

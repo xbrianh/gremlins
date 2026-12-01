@@ -20,7 +20,7 @@ fn live_area(app: &App) -> LiveArea<TestBackend> {
 }
 
 fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
-    screen_app::compose(live, app).unwrap();
+    screen_app::compose(live, app, None).unwrap();
     let buffer = live.backend().buffer();
     let area = buffer.area;
     (area.y..area.bottom())

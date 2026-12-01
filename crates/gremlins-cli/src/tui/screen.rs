@@ -2146,14 +2146,14 @@ mod tests {
         let mut app = App::new();
         app.migrate_chat_run_id("reserved-chat".into());
         let mut live = new_live(160, 20);
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: chat · reserved-chat"));
         for id in ["headless-a", "headless-b"] {
             let mut run = ActiveRun::new("running");
             run.definition = "same-definition".into();
             app.active_runs.insert(id.into(), run);
             select_conversation(&mut live, &mut app, Target::Run { run_id: id.into() });
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             assert!(bottom_row(&live).starts_with(&format!("Gremlin: same-definition · {id}")));
         }
         for id in ["invocation-a", "invocation-b"] {
@@ -2166,7 +2166,7 @@ mod tests {
                     stage_run_id: id.into(),
                 },
             );
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             assert!(bottom_row(&live)
                 .starts_with(&format!("Gremlin: chat · reserved-chat / agent · {id}")));
         }
@@ -2181,7 +2181,7 @@ mod tests {
         );
         app.active_runs.clear();
         app.watch_follow_error = Some("failed follow".into());
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: headless-b / exact-b"));
     }
 
@@ -2194,7 +2194,7 @@ mod tests {
         let mut run = ActiveRun::new("running");
         run.definition = "pipeline".into();
         app.active_runs.insert("run-b".into(), run);
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         for commit in [false, true] {
             app.show_runs();
             live.show_runs();
@@ -2203,7 +2203,7 @@ mod tests {
             for _ in 0..100 {
                 live.push_watch_line("B_ONLY_PREVIEW".into());
             }
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-a"));
             assert!(dump_buffer(live.backend().buffer()).contains("B_ONLY_PREVIEW"));
             assert!(!bottom_row(&live).contains("B_ONLY_PREVIEW"));
@@ -2214,7 +2214,7 @@ mod tests {
             }
             app.exit_screen();
             live.exit_screen_view();
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             let expected = if commit {
                 "Gremlin: pipeline · run-b"
             } else {
@@ -2225,10 +2225,10 @@ mod tests {
         }
         app.show_runs();
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: pipeline · run-b"));
         app.migrate_chat_run_id("chat-new".into());
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: pipeline · run-b"));
         select_conversation(
             &mut live,
@@ -2237,14 +2237,14 @@ mod tests {
                 run_id: "chat-new".into(),
             },
         );
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-new"));
         app.migrate_chat_run_id("chat-newer".into());
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-newer"));
         app.exit_screen();
         live.exit_screen_view();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-newer"));
         assert!(backend_scrollback(live.backend()).is_empty());
     }
@@ -2347,7 +2347,7 @@ mod tests {
                 );
                 assert_eq!(app.input.text(), "visible draft");
                 assert_eq!(app.input_cursor, 4);
-                compose(&mut live, &app).unwrap();
+                compose(&mut live, &app, None).unwrap();
                 let rendered = dump_buffer(live.backend().buffer());
                 assert_eq!(
                     rendered.matches("correction delivered").count(),
@@ -2360,7 +2360,7 @@ mod tests {
                     assert!(!rendered.contains("unique operator message"), "{rendered}");
                     bus_output(&mut live);
                 }
-                compose(&mut live, &app).unwrap();
+                compose(&mut live, &app, None).unwrap();
                 let rendered = dump_buffer(live.backend().buffer());
                 for text in [
                     "correction delivered",
@@ -2371,7 +2371,7 @@ mod tests {
                 }
                 let target = app.session_chat_target();
                 select_conversation(&mut live, &mut app, target);
-                compose(&mut live, &app).unwrap();
+                compose(&mut live, &app, None).unwrap();
                 assert!(!dump_buffer(live.backend().buffer()).contains("correction delivered"));
             }
         }
@@ -2422,7 +2422,7 @@ mod tests {
             if !bus_first {
                 bus_output(&mut live);
             }
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             let visible = dump_buffer(live.backend().buffer());
             assert!(!visible.contains("correction delivered"));
             assert!(!visible.contains("unique operator message"));
@@ -2430,11 +2430,11 @@ mod tests {
 
             let target = app.session_chat_target();
             select_conversation(&mut live, &mut app, target);
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             assert!(!dump_buffer(live.backend().buffer()).contains("correction delivered"));
             select_conversation(&mut live, &mut app, origin);
             assert_eq!(app.input.text(), "new originating draft");
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             let rendered = dump_buffer(live.backend().buffer());
             for text in [
                 "correction delivered",
@@ -2487,7 +2487,7 @@ mod tests {
         // Prune background aggregates even while the watch screen is visible.
         app.show_runs();
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let states = &live.invocation_states[&selector];
         assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR + 2);
         assert!(states.iter().any(|(target, _)| *target == invocation(0)));
@@ -2503,7 +2503,7 @@ mod tests {
         live.with_invocation_transcript(&selector, &invocation(1), |transcript, _| {
             transcript.finish_turn();
         });
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let states = &live.invocation_states[&selector];
         assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR);
         assert_eq!(states[0].0, invocation(5));
@@ -2549,7 +2549,7 @@ mod tests {
             app.cancel_search();
             assert_eq!(app.input.text(), "session_chat correction");
             assert_eq!(app.input_cursor, 4);
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             let visible = dump_buffer(live.backend().buffer());
             let confirmation = if success {
                 "correction delivered: session_chat correction"
@@ -2602,14 +2602,14 @@ mod tests {
             show_receipt(&mut live, &app, receipt.unwrap());
             assert_eq!(app.input.text(), "stage draft");
             assert!(!app.active_request);
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             assert!(!dump_buffer(live.backend().buffer()).contains("session_chat correction"));
             let target = app.session_chat_target();
             select_conversation(&mut live, &mut app, target);
             assert!(app.active_request);
             assert_eq!(app.input.text(), "session_chat correction");
             assert!(app.finish_delivery(id, Ok(())).is_none()); // duplicate receipt is inert
-            compose(&mut live, &app).unwrap();
+            compose(&mut live, &app, None).unwrap();
             let visible = dump_buffer(live.backend().buffer());
             if success {
                 assert_eq!(
@@ -2652,7 +2652,7 @@ mod tests {
         live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
             transcript.push_transcript_block(vec!["session_chat background update".into()]);
         });
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(visible.contains("stage response"));
         assert!(!visible.contains("session_chat response"));
@@ -2660,14 +2660,14 @@ mod tests {
 
         let target = app.session_chat_target();
         select_conversation(&mut live, &mut app, target);
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(visible.contains("session_chat response"));
         assert!(visible.contains("session_chat background update"));
         assert!(!visible.contains("stage response"));
 
         select_conversation(&mut live, &mut app, stage);
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(visible.contains("stage response"));
         assert!(!visible.contains("session_chat background update"));
@@ -2814,7 +2814,7 @@ mod tests {
             );
         }
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let scrollback = live.scrollback().join("\n");
         assert!(
@@ -2885,7 +2885,7 @@ mod tests {
             .join("\n");
         live_area.replace_response(&body);
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // In-progress overflow now commits to terminal scrollback.
         assert!(
@@ -2929,7 +2929,7 @@ mod tests {
         // Fresh prompt: the tail the user just submitted.
         live_area.submit_prompt("brand new prompt".to_string());
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         let combined = format!("{}\n\n{}", live_area.scrollback().join("\n"), visible);
@@ -2967,7 +2967,7 @@ mod tests {
         live_area.push_transcript_line("abcdefghijklmnopqrstuvwxyz".to_string());
         live_area.push_transcript_line("ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string());
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The wrapped tail of the newest line must be visible.
@@ -3003,7 +3003,7 @@ mod tests {
         live_area.push_tool("Done");
         live_area.replace_response("Greeted the user; no task was requested yet.");
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // In a 24-row terminal, this content should not overflow.
         assert!(live_area.scrollback().is_empty());
@@ -3036,19 +3036,19 @@ mod tests {
         live_area.submit_prompt("hi".to_string());
         live_area.push_reasoning_text("thinking...");
         live_area.flush_reasoning();
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         live_area.push_reasoning_text("The user just said hi.");
         live_area.flush_reasoning();
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         live_area.push_reasoning_text("I should respond briefly.");
         live_area.flush_reasoning();
         live_area.push_tool("Done");
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         live_area.replace_response("Greeted the user; no task was requested yet.");
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3076,7 +3076,7 @@ mod tests {
         live_area.push_tool_output_chunk("t1", "Bash(command=\"run\")", "running a tool\n");
         live_area.replace_response("answer");
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
@@ -3119,7 +3119,7 @@ mod tests {
         live_area.flush_reasoning();
         live_area.replace_response("answer");
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
@@ -3159,7 +3159,7 @@ mod tests {
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3193,7 +3193,7 @@ mod tests {
 
         live_area.relabel_reasoning_title();
         live_area.finish_turn();
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3224,7 +3224,7 @@ mod tests {
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
             visible.contains("◈ clanking"),
@@ -3241,7 +3241,7 @@ mod tests {
         );
 
         live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
             visible.contains("◈ clanking · turn 1 · ↑100"),
@@ -3267,7 +3267,7 @@ mod tests {
         live_area.push_reasoning_text("first turn thinking\n");
         live_area.flush_reasoning();
         live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
             visible.contains("clanking · turn 1 · ↑100"),
@@ -3280,7 +3280,7 @@ mod tests {
         // `TurnComplete` overwrites them.
         live_area.push_reasoning_text("second turn thinking\n");
         live_area.flush_reasoning();
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
             visible.contains("clanking · turn 1 · ↑100"),
@@ -3312,7 +3312,7 @@ mod tests {
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let prompt = lines.iter().position(|l| l.contains("▍» hi"));
@@ -3353,7 +3353,7 @@ mod tests {
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let header = lines.iter().position(|l| l.contains("◈ clanking · turn 1"));
@@ -3388,7 +3388,7 @@ mod tests {
         live_area.flush_reasoning();
         live_area.clear_transcript();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3412,7 +3412,7 @@ mod tests {
         live_area.replace_response("partial answer");
         live_area.clear_current_turn();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3444,7 +3444,7 @@ mod tests {
         }
         live_area.replace_response("answer");
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let scrollback = live_area.scrollback().join("\n");
         assert!(
@@ -3482,7 +3482,7 @@ mod tests {
             live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
         }
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The reasoning band carries the live header, so with 4
@@ -3521,7 +3521,7 @@ mod tests {
         live_area.submit_prompt("hi".to_string());
         live_area.replace_response("a response");
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // With zero content rows, nothing can scroll into the terminal.
         assert!(live_area.scrollback().is_empty());
@@ -3556,7 +3556,7 @@ mod tests {
 
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3577,7 +3577,7 @@ mod tests {
 
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3620,7 +3620,7 @@ mod tests {
 
         app.screen = Screen::Runs;
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3635,7 +3635,7 @@ mod tests {
         // Esc returns to chat.
         assert!(app.exit_screen());
         live.exit_screen_view();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(
             visible.contains("a response"),
@@ -3682,7 +3682,7 @@ mod tests {
         live.push_watch_line("log one".to_string());
         live.push_watch_line("log two".to_string());
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3705,7 +3705,7 @@ mod tests {
         // Esc returns to chat.
         assert!(app.exit_screen());
         live.exit_screen_view();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(
             visible.contains("chat seed line"),
@@ -3749,7 +3749,7 @@ mod tests {
         live.show_runs();
         live.push_watch_line("final terminal line".to_string());
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3798,7 +3798,7 @@ mod tests {
         }
         live.push_watch_line("NEWEST_TAIL_END".to_string());
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3853,7 +3853,7 @@ mod tests {
             stream_texts(live.runs_view_mut().unwrap()),
             vec!["before", "after"]
         );
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let rendered = dump_buffer(live.backend().buffer());
         assert!(
             rendered.contains("stream discontinuity: skipped 7 events"),
@@ -3882,7 +3882,7 @@ mod tests {
         ] {
             live.push_watch_line(serde_json::to_string(&event).unwrap());
         }
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let rendered = dump_buffer(live.backend().buffer());
         assert!(rendered.contains("◆ Bash partial output"), "{rendered}");
         assert!(rendered.contains("◆ Bash final output"), "{rendered}");
@@ -3914,7 +3914,7 @@ mod tests {
             serde_json::json!({"type":"stream_chunk","text":"last visible"}).to_string(),
         );
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3962,7 +3962,7 @@ mod tests {
         live.push_watch_line(serde_json::json!({"type":"stream_chunk","text":" "}).to_string());
         live.push_watch_line(serde_json::json!({"type":"stream_chunk","text":"world"}).to_string());
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         // The filter suppresses blank-only entries. Coalescing merges
@@ -3997,7 +3997,7 @@ mod tests {
             live.push_watch_line("   ".to_string());
         }
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -4014,7 +4014,7 @@ mod tests {
 
         app.screen = Screen::Runs;
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -4032,7 +4032,7 @@ mod tests {
         app.show_runs();
         live.show_runs();
         app.watch_selection = Some(id.into());
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(visible.contains(id), "{visible}");
         assert!(visible.contains("session chat"), "{visible}");
@@ -4040,7 +4040,7 @@ mod tests {
         assert!(!visible.contains("no gremlins"), "{visible}");
 
         app.active_runs.insert(id.into(), ActiveRun::new("running"));
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert_eq!(visible.matches(id).count(), 1, "{visible}");
         assert!(visible.contains("1 running · 1 total"), "{visible}");
@@ -4093,7 +4093,7 @@ mod tests {
         );
         app.screen = Screen::Runs;
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         let mut last = 0;
         for key in app.watch_ids() {
@@ -4115,7 +4115,7 @@ mod tests {
         app.watch_selection = Some("inv-b".into());
         let mut live = new_live(160, 6);
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(
             visible.contains("▶   ↳ build [agent] full-invocation-shared-prefix-0002"),
@@ -4124,7 +4124,7 @@ mod tests {
 
         app.live_executions.remove("inv-b");
         app.ensure_watch_selection();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(!visible.contains("full-invocation-shared-prefix-0002"));
     }
@@ -4198,7 +4198,7 @@ mod tests {
 
         app.screen = Screen::Runs;
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -4231,7 +4231,7 @@ Buffer:
         app.screen = Screen::Runs;
         live.show_runs();
 
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -4252,7 +4252,7 @@ Buffer:
 
         app.screen = Screen::Runs;
         live.show_runs();
-        compose(&mut live, &app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         assert!(
             live.scrollback().is_empty(),
@@ -4311,7 +4311,7 @@ Buffer:
             live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
         }
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         for i in 3..8 {
@@ -4351,7 +4351,7 @@ Buffer:
             .join("\n");
         live_area.replace_response(&body);
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The response must be present (it wins the contested space). The
@@ -4401,7 +4401,7 @@ Buffer:
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // Tool lines persist as transcript content and are visible or in
         // scrollback, between the prompt and the response.
@@ -4432,7 +4432,7 @@ Buffer:
         live_area.submit_prompt("hi".to_string());
         live_area.replace_response("answer");
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The transcript content sits directly above the input/info bars with
@@ -4483,7 +4483,7 @@ Buffer:
         live_area.finish_turn();
         live_area.push_transcript_line("42 tokens".to_string());
 
-        compose(&mut live_area, &app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // The tail (including the summary) must be present in the rendered
         // frame or the scrollback log, not dropped.

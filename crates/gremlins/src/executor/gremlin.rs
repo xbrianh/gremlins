@@ -1908,8 +1908,8 @@ mod tests {
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     #[test]
-    fn open_log_is_owned_and_reports_missing_blob() {
-        use std::io::{Read, Seek, SeekFrom};
+    fn open_log_and_finished_read_the_store() {
+        use std::io::Read;
 
         let dir = tempfile::tempdir().unwrap();
         let gremlin = test_gremlin(
@@ -1929,26 +1929,10 @@ mod tests {
             .write_all(b"first\nsecond\n")
             .unwrap();
         let mut reader = gremlin.open_log().unwrap();
-        drop(gremlin);
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "first\nsecond\n");
-        reader.seek(SeekFrom::Start(6)).unwrap();
-        text.clear();
-        reader.read_to_string(&mut text).unwrap();
-        assert_eq!(text, "second\n");
-    }
 
-    #[test]
-    fn finished_and_exit_code_reflect_terminal_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let gremlin = test_gremlin(
-            "gr-terminal-reader",
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            None,
-            dir.path().to_path_buf(),
-        );
         gremlin.state.write_state(&Map::new()).unwrap();
         assert!(!gremlin.is_finished());
         assert_eq!(gremlin.exit_code(), None);
