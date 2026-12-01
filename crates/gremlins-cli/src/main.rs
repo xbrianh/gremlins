@@ -150,7 +150,7 @@ enum Cmds {
         )]
         exists: Vec<String>,
     },
-    /// Follow a gremlin's log file with `less +F`.
+    /// Print a run's log; in a terminal, follow until the run ends.
     Log {
         /// Gremlin id whose log to follow.
         id: String,
@@ -1279,10 +1279,7 @@ async fn artifact_cmd(
     Ok(())
 }
 
-/// Stream a gremlin's log over the executor socket.
-///
-/// When stdout is a terminal, `follow:true` keeps the stream open (like `tail -f`).
-/// When stdout is a pipe, `follow:false` dumps existing lines and exits.
+/// Read the run log directly; terminal output follows until the run ends.
 async fn log_gremlin(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
@@ -1292,46 +1289,43 @@ async fn log_gremlin(id: &str) -> Result<(), String> {
 
     let follow = std::io::stdout().is_terminal();
 
-    let mut stream = match spawn::connect().await {
-        Ok(s) => s,
-        Err(_) => {
-            return Err("no executor running — start one with `gremlins launch ...`".to_string())
-        }
-    };
-
-    let mut events = stream.take_events();
-    let subscription = stream.open_log(id.to_owned(), "log".into()).await?;
-    let result = async {
-        while let Some(event) = events.recv().await {
-            let line = match event {
-                daemon_client::SessionEvent::Subscription { id, frame } if id == subscription => {
-                    frame
-                }
-                daemon_client::SessionEvent::SubscriptionCompleted { id } if id == subscription => {
-                    break
-                }
-                _ => continue,
-            };
-            if !follow && line["type"] == "replay_checkpoint" {
-                break;
-            }
-            if line.get("type").and_then(|v| v.as_str()) == Some("error") {
-                let msg = line
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown error");
-                return Err(msg.to_string());
-            }
-            if let Some(text) = line.get("line").and_then(|v| v.as_str()) {
-                println!("{text}");
+    let gremlin = Gremlin::from(id)
+        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+    let mut follower = None;
+    loop {
+        // Checking first makes this read the final drain once the run ends.
+        let done = gremlin.is_finished();
+        if follower.is_none() {
+            match gremlin.open_log() {
+                Ok(blob) => follower = Some(daemon_client::LineFollower::new(blob)),
+                Err(gremlins::executor::state::StateError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound && follow => {}
+                Err(error) => return Err(error.to_string()),
             }
         }
-
-        Ok(())
+        if let Some(follower) = &mut follower {
+            match follower.read_new().map_err(|error| error.to_string())? {
+                daemon_client::ReadNew::Lines(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                daemon_client::ReadNew::Truncated if follow => {
+                    println!("[log truncated; restarting]");
+                }
+                daemon_client::ReadNew::Truncated => {
+                    return Err("log truncated while reading".into())
+                }
+            }
+        }
+        if !follow {
+            return Ok(());
+        }
+        if done {
+            std::process::exit(gremlin.exit_code().unwrap_or(1));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    .await;
-    stream.close().await;
-    result
 }
 
 /// Input-only session bound to one exact stage invocation.

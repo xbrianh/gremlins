@@ -1130,7 +1130,6 @@ pub(crate) fn classify_stream_value(value: &serde_json::Value) -> Option<String>
                 Some("stdout".to_string())
             }
         }
-        Some("log_line") => Some("log".to_string()),
         Some("lagged") => Some("lagged".to_string()),
         _ => None,
     }
@@ -1297,13 +1296,6 @@ impl RunsView {
                     let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     let k = kind.as_deref().unwrap_or("stdout");
                     self.emit_text_lines(k, text, false);
-                    self.trim_stream_lines();
-                    return;
-                }
-                Some("log") => {
-                    self.stream_tail_kind = None;
-                    self.stream_tail_open = false;
-                    self.stream_lines.push_back(line);
                     self.trim_stream_lines();
                     return;
                 }
@@ -1482,9 +1474,8 @@ impl RunsView {
         if !summary.is_empty() && summary != fallback {
             self.stream_tail_kind = None;
             self.stream_tail_open = false;
-            self.stream_lines.push_back(
-                serde_json::json!({ "type": "log_line", "id": "", "line": format!("── summary: {summary}") }).to_string(),
-            );
+            self.stream_lines
+                .push_back(format!("── summary: {summary}"));
         }
 
         self.stream_tail_kind = None;
@@ -1876,13 +1867,6 @@ impl RunsView {
                         }
                         Some("text") => {
                             let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            Line::from(Span::styled(
-                                text.to_string(),
-                                Style::default().fg(DEFAULT_THEME.text),
-                            ))
-                        }
-                        Some("log") => {
-                            let text = obj.get("line").and_then(|v| v.as_str()).unwrap_or("");
                             Line::from(Span::styled(
                                 text.to_string(),
                                 Style::default().fg(DEFAULT_THEME.text),
@@ -3922,9 +3906,7 @@ mod tests {
             serde_json::json!({"type":"stream_chunk","text":"\t\t\n"}).to_string(),
         );
         // Blank operational log entry.
-        live.push_watch_line(
-            serde_json::json!({"type":"log_line","id":"g1","line":"  "}).to_string(),
-        );
+        live.push_watch_line("  ".to_string());
         // A done event — must still be visible.
         live.push_watch_line(serde_json::json!({"type":"done","text":"","summary":""}).to_string());
         // Second message.
@@ -4012,9 +3994,7 @@ mod tests {
         // the filter, the combined row count exceeds body_rows and the
         // anchor scrolls out of the rendered tail.
         for _ in 0..12 {
-            live.push_watch_line(
-                serde_json::json!({"type":"log_line","id":"g1","line":"   "}).to_string(),
-            );
+            live.push_watch_line("   ".to_string());
         }
 
         compose(&mut live, &app).unwrap();
@@ -4773,6 +4753,21 @@ Buffer:
     }
 
     #[test]
+    fn plain_line_interrupts_streamed_text() {
+        let mut view = RunsView::new();
+        view.push_stream_line(
+            serde_json::json!({"type":"stream_chunk","text":"before"}).to_string(),
+        );
+        view.push_stream_line("plain diagnostic".to_string());
+        view.push_stream_line(
+            serde_json::json!({"type":"stream_chunk","text":"after\n"}).to_string(),
+        );
+        assert_eq!(view.stream_lines.len(), 3);
+        assert_eq!(view.stream_lines[1], "plain diagnostic");
+        assert_eq!(stream_texts(&view), vec!["before", "after"]);
+    }
+
+    #[test]
     fn push_stream_line_non_json_passthrough() {
         let mut v = RunsView::new();
         v.push_stream_line("not json at all".to_string());
@@ -4781,23 +4776,10 @@ Buffer:
     }
 
     #[test]
-    fn push_stream_line_log_resets_tail_state() {
-        let mut v = RunsView::new();
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"hello"}).to_string());
-        assert!(v.stream_tail_open);
-
-        v.push_stream_line(
-            serde_json::json!({"type":"log_line","line":"system message"}).to_string(),
-        );
-        assert!(!v.stream_tail_open);
-        assert!(v.stream_tail_kind.is_none());
-    }
-
-    #[test]
     fn push_stream_line_clear_stream_resets_all_state() {
         let mut v = RunsView::new();
         v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"hello"}).to_string());
-        v.push_stream_line(serde_json::json!({"type":"log_line","line":"msg"}).to_string());
+        v.push_stream_line("msg".to_string());
         assert!(!v.stream_lines.is_empty());
         assert!(!v.streamed_agent_text.is_empty());
 
@@ -4847,15 +4829,6 @@ Buffer:
             "text": "err",
         });
         assert_eq!(classify_stream_value(&v).as_deref(), Some("stderr"));
-    }
-
-    #[test]
-    fn classify_event_kind_log_line() {
-        let v = serde_json::json!({
-            "type": "log_line",
-            "line": "some log",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("log"));
     }
 
     #[test]

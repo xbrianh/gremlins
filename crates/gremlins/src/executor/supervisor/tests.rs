@@ -1156,3 +1156,58 @@ async fn artifact_exists_handler_validates_the_entire_request() {
         assert!(result.get("missing").is_none());
     }
 }
+
+#[tokio::test]
+async fn session_socket_forwards_lifecycle_but_not_log_lines() {
+    use crate::executor::socket;
+    use gremlins_magic_bus::{emit_event, EventKind};
+    use tokio::io::BufReader;
+
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
+    let (read, mut write) = client.into_split();
+    let mut read = BufReader::new(read);
+    // A non-version request opens the event gate after its response.
+    socket::write_json_line(&mut write, &serde_json::json!({"op":"unknown"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        socket::read_json_line(&mut read).await.unwrap().unwrap()["type"],
+        "error"
+    );
+
+    let id = format!(
+        "gr-session-log-filter-{}",
+        crate::executor::state::token_hex(8)
+    );
+    emit_event(EventKind::LogLine {
+        id: id.clone(),
+        line: "not a socket frame".into(),
+    });
+    emit_event(EventKind::StageTransition {
+        id: id.clone(),
+        stage: "work".into(),
+        sub_stage: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
+            if frame["id"] != id {
+                continue;
+            }
+            assert_ne!(frame["type"], "log_line");
+            if frame["type"] == "stage_transition" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("lifecycle event must be forwarded");
+    // The lifecycle event is an ordering barrier: the earlier log event
+    // would already have been received if the forwarder had sent it.
+    drop(write);
+    drop(read);
+    connection.await.unwrap();
+}

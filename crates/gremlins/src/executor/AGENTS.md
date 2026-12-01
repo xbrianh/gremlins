@@ -52,6 +52,14 @@ and environment resolution are deferred to `Gremlin::init_runtime`,
 which `Gremlin::run` calls first. A caller that only wants to read
 metadata or `clean` never pays for the runtime.
 
+Clients inspect a persisted run through typed accessors on
+`Gremlin::from(id)`, not a store handle or private blob names. Operational log
+readers use `open_log()`, `is_finished()` and `exit_code()`. The owned generic
+`GremlinBlobReader` exposes only `Read + Seek`; there are no per-blob reader
+methods on `StateData` or `StateStore`. Keep run semantics on `Gremlin` and
+storage operations generic. Completion follows the finished-marker guarantee
+below, not bus events or inferred status.
+
 ### Stage dispatch
 
 `run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,
@@ -118,9 +126,11 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
   `covered_sequences: null`, including empty/missing blobs. Disk tails assert no
   coverage of live events; replay must use the incomplete-history fallback.
   The bus compatibility read helpers likewise return zero, not a persisted cut.
-- Ordinary full operational `log` follow still uses the log writer's serialized
-  persistence snapshot/cut to suppress already-persisted live lines. Bounded log
-  tails do not assert that coverage. Do not conflate this with raw blob replay.
+- Operational `log` follow reads only through `Gremlin::open_log()` and stops
+  through `Gremlin::is_finished()`. Its byte follower has no subscription or
+  sequence cut. The run-owned `LogWriter` remains a bus subscriber; session
+  sockets explicitly exclude `LogLine` without changing bus classification.
+  Explicit watch attachments and their bounded replay remain separate.
 - Exact execution-scoped persisted agent history/live merging is deferred.
   Correlation metadata and in-memory replay do not establish that guarantee.
 

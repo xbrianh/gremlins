@@ -15,12 +15,8 @@ impl Drop for ReaderGuard {
 }
 
 pub(crate) async fn open(session: String, request: Value) -> Result<stream::Opened, String> {
-    if !matches!(request["op"].as_str(), Some("watch" | "log")) {
-        return Err("passive stream requires watch or log".into());
-    }
-    // Logs have no acknowledgment: history/checkpoint is the first frame.
-    if request["op"] == "log" {
-        return transport::open_stream(session, request).await;
+    if request["op"] != "watch" {
+        return Err("passive stream requires watch".into());
     }
     let (mut frames, reader) = transport::open_stream(session, request.clone()).await?;
     let mut guard = ReaderGuard(Some(reader));

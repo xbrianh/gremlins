@@ -46,7 +46,7 @@ run()
 - `submit_chat_request(Value)` for an enriched session-chat prompt; the session assigns turn identity and captures its epoch. `clear()` retires and replaces session chat.
 - The TUI collects message prefetch and repository context off the event loop under one five-second budget, and submits project root, operator environment, and the full active skills array (including empty). Collection failures omit enrichment, not the prompt.
 - `input(execution, command)` for exact execution commands and corrections. Binding is lazy and session-owned.
-- `open_watch()` / `open_log()` return subscription IDs. Close them with `close_subscription()`.
+- `open_watch()` returns a subscription ID. Close them with `close_subscription()`.
 - `chat_run_id()` / `session_id()` expose authoritative session identity.
 - `close()` releases owned transports; closing is idempotent.
 
@@ -59,11 +59,25 @@ run()
 | `Bus(EventKind)` | Update run/stage lifecycle and pipeline state. |
 | `Chat(ChatEvent)` | Apply session-chat display events to their owning turn and target, even when another conversation is selected. |
 | `Raw(Value)` | Handle raw protocol notifications, including authoritative session-chat identity acknowledgments. |
-| `Subscription { id, frame }` | Route passive watch/log output only to the currently owning subscription. Reject stale IDs. |
+| `Subscription { id, frame }` | Route passive watch output only to the currently owning subscription. Reject stale IDs. |
 
 There are no separate daemon bus, raw, chat, watch, or delivery receivers in the UI. Local operation-result channels may carry completed requests, model queries, status refreshes, resets, and command receipts; these are not daemon notification streams. Command receipts remain distinct from bus output.
 
 The daemon client owns bounded replay/live streams, sequence deduplication, reconnect, and visible discontinuity warnings. The TUI does not merge disk history with native replay or open fallback readers. Subscription IDs let selection changes reject already-buffered frames without coupling output to input ownership.
+
+### Store-backed log follow
+
+`/log <id>` starts `daemon_client::LogFollow`, owned locally by the event loop.
+It opens the run once with `Gremlin::from(id)` and uses its typed `open_log`,
+`is_finished`, and `exit_code` accessors, with a generic `LineFollower` for tailing
+and appended lines. The TUI only renders returned lines: it never opens a log
+subscription, store, blob, or file handle. The 200 ms redraw tick drives follow;
+completion comes only from the run's finished marker through `is_finished`, not
+lifecycle events. A new command or leaving the view drops the owner and closes
+the reader. Completion or a read error also drops the owner and disables its
+timer without dismissing the selected transcript. Missed ticks are skipped,
+and starting a follow resets the timer. Following stays on the opened attempt;
+reissuing `/log` selects the latest attempt after a resume.
 
 ## Conversation and Input Rules
 

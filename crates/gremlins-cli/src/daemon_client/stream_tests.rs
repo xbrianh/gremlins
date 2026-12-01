@@ -273,16 +273,16 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
             let opened = replay.take();
             async move { opened.ok_or_else(|| "unexpected reopen".into()) }
         },
-        move |frame| frame["type"] == "finished" && frame["scope"] == scope,
+        move |frame| frame["type"] == "complete" && frame["scope"] == scope,
     );
     tx.send(frame(1)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
     replay_tx.send(frame(1)).await.unwrap();
     replay_tx.send(frame(2)).await.unwrap();
-    let foreign = json!({"type":"finished", "scope":"other"});
+    let foreign = json!({"type":"complete", "scope":"other"});
     replay_tx.send(foreign.clone()).await.unwrap();
-    let terminal = json!({"type":"finished", "scope":scope});
+    let terminal = json!({"type":"complete", "scope":scope});
     replay_tx.send(terminal.clone()).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(2));
     assert_eq!(next(&mut rx).await, foreign);
@@ -342,54 +342,4 @@ fn subscription_terminal_matches_run_and_scope() {
         ended[key] = json!("turn");
         assert!(!subscription_terminal(&run, &ended));
     }
-    let log = json!({"op":"log", "id":"r"});
-    assert!(subscription_terminal(
-        &log,
-        &json!({"type":"log_completed","id":"r"})
-    ));
-    assert!(!subscription_terminal(
-        &log,
-        &json!({"type":"log_completed","id":"other"})
-    ));
-    assert!(!subscription_terminal(
-        &log,
-        &json!({"type":"run_completed","id":"r"})
-    ));
-}
-
-#[tokio::test]
-async fn log_replay_uses_offsets_and_preserves_multiline_sequences() {
-    let (tx, initial, _) = connection();
-    let (mut watch, mut rx) = spawn_with_terminal(
-        "r".into(),
-        initial,
-        || async { Err("unexpected reopen".into()) },
-        |frame| frame["type"] == "log_completed",
-    );
-    for offset in [0, 1, 0, 1, 2] {
-        tx.send(json!({"type":"log_line","id":"r","offset":offset,"sequence":10,"line":"same"}))
-            .await
-            .unwrap();
-    }
-    // Legacy log frames without offsets fall back to sequence deduplication.
-    for sequence in [11, 11, 12] {
-        tx.send(json!({"type":"log_line","id":"r","sequence":sequence,"line":"legacy"}))
-            .await
-            .unwrap();
-    }
-    tx.send(json!({"type":"log_completed","id":"r"}))
-        .await
-        .unwrap();
-    for offset in 0..3 {
-        assert_eq!(next(&mut rx).await["offset"], offset);
-    }
-    for sequence in [11, 12] {
-        assert_eq!(next(&mut rx).await["sequence"], sequence);
-    }
-    assert_eq!(next(&mut rx).await["type"], "log_completed");
-    assert!(timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .unwrap()
-        .is_none());
-    watch.cancel().await;
 }

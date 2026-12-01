@@ -1113,6 +1113,30 @@ Run-scoped events are tagged with the run id so per-gremlin subscribers
 see only their own events. Non-run-scoped events (global log lines,
 lifecycle signals) use the empty `CorrId` and reach everyone.
 
+### Store-backed operational logs
+
+Producers emit `LogLine` events on the bus. The run owns a `LogWriter` bus
+subscriber that appends stamped, newline-terminated lines to an ordinary blob,
+identified internally by crate-private `RUN_LOG_BLOB`. `LogRelay` still adds
+child prefixes, and the debug subscriber remains an independent consumer.
+The store has no log-specific API.
+
+Clients construct one `Gremlin::from(id)` per follow and use its typed
+`open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
+store handle or name blobs. `open_log()` returns an owned, generic
+`GremlinBlobReader` exposing only `Read + Seek`. The CLI and
+`daemon_client::LogFollow` share a byte-only `LineFollower` for tailing and
+incremental reads. The TUI only renders the lines returned by `LogFollow`.
+Missing logs are retried on the next tick; there is no socket fallback or
+live log subscription. Session sockets do not forward `LogLine` events.
+
+Completion relies on the finished-marker guarantee in the state-store section:
+check `is_finished()`, perform the final read, and report `exit_code()`.
+Following stays on the opened attempt; opening another follow selects the
+latest attempt. The daemon's old explicit log op remains until its later
+removal; it is not used by these clients. Explicit watch attachments are a
+separate display path and are unchanged here.
+
 ### 9.5 How it is wired
 
 `concrete.rs` provides the bridge between the generic `Bus<P>` and the
@@ -1164,8 +1188,9 @@ is deferred, and incomplete fallback is not an exact merge.
 Exec fallback reads raw logs with preamble/footer metadata preserved; legacy
 `.events` sidecars are ignored and no new sidecars are written, avoiding sequence
 identity collisions across daemon epochs. Bounded blob/run-log tails assert no
-sequence coverage. Ordinary full log follow still uses its persisted log-line
-cut, a separate contract not applied to watch tails. Bus journal insertion and
+sequence coverage. Operational log follow instead reads the run's ordinary log
+blob through `Gremlin::open_log()`; it has no bus replay or sequence cut.
+Bus journal insertion and
 snapshot/subscription registration are atomic under its mutex, but persistence
 callbacks and disk reads run outside it; no disk I/O is performed under that lock.
 

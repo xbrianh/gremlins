@@ -12,6 +12,8 @@ pub enum CommandResult {
         op: String,
         payload: serde_json::Value,
     },
+    /// Follow a run log directly from its persisted state.
+    FollowLog { id: String },
     /// Enter the full-screen gremlins watch table.
     ShowRuns,
     /// Activate a skill by name. The TUI event loop adds it to the in-memory
@@ -190,10 +192,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                     "usage: /log <id>".to_string(),
                 ]));
             }
-            Some(CommandResult::SocketOp {
-                op: "log".to_string(),
-                payload: serde_json::json!({"op": "log", "id": id, "follow": true}),
-            })
+            Some(CommandResult::FollowLog { id: id.to_owned() })
         }
         "watch" => {
             if args.is_empty() {
@@ -283,7 +282,7 @@ fn help_text() -> Vec<String> {
         "  /artifact <id> <uri> [--json-path <path>] — show artifact content".to_string(),
         "  /stop <id>       — stop a gremlin".to_string(),
         "  /resume <id>     — resume a gremlin".to_string(),
-        "  /log <id>        — show gremlin log".to_string(),
+        "  /log <id>        — tail and follow until the run ends".to_string(),
         "  /watch           — show runs; ↑/↓ move, Enter selects chat, Ctrl+W/Ctrl+O toggles log"
             .to_string(),
         "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
@@ -340,6 +339,14 @@ mod tests {
 
     /// Drift check with the chat system prompt's TUI self-knowledge section.
     /// `/help` and the agent prompt must enumerate the same command names.
+    #[test]
+    fn log_starts_local_follow() {
+        assert!(matches!(
+            dispatch("/log run-123"),
+            Some(CommandResult::FollowLog { id }) if id == "run-123"
+        ));
+    }
+
     #[test]
     fn help_text_lists_all_tui_slash_commands() {
         let commands: Vec<String> = help_text()

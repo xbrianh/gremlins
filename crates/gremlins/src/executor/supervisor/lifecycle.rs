@@ -141,7 +141,7 @@ fn spawn_log_writer(
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let file: Option<Arc<std::sync::Mutex<Box<dyn state::StateBlob>>>> =
-            match store.open("log", state::BlobMode::Append) {
+            match store.open(state::RUN_LOG_BLOB, state::BlobMode::Append) {
                 Ok(blob) => Some(Arc::new(std::sync::Mutex::new(blob))),
                 Err(e) => {
                     log::error!("log writer: failed to open log blob: {e}");
@@ -172,7 +172,9 @@ fn spawn_log_writer(
                         }
                         WriteCmd::Snapshot(request) => {
                             use std::io::Read;
-                            let Ok(mut blob) = store.open("log", state::BlobMode::Read) else {
+                            let Ok(mut blob) =
+                                store.open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+                            else {
                                 continue;
                             };
                             let content = match request.max_lines {
@@ -323,7 +325,7 @@ mod tests {
         use std::io::Read;
         let mut content = String::new();
         store
-            .open("log", state::BlobMode::Read)
+            .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
             .unwrap()
             .read_to_string(&mut content)
             .unwrap();

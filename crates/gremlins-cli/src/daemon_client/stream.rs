@@ -120,7 +120,6 @@ where
     let task = tokio::spawn(async move {
         let mut state = State::Connected(initial);
         let mut cursor = None;
-        let mut log_offset = None;
         let mut gap = None;
         let mut pending_history_gap = None;
         let mut last_history_gap = None;
@@ -156,13 +155,8 @@ where
                             continue;
                         }
                         let terminal = terminal(&frame);
-                        let offset = (frame["type"] == "log_line")
-                            .then(|| frame["offset"].as_u64()).flatten();
-                        // Offsets identify individual log lines sharing one event sequence.
-                        // Legacy lines without offsets still use sequence deduplication.
-                        let sequence = if offset.is_some() { None } else { frame["sequence"].as_u64() };
-                        if offset.zip(log_offset).is_some_and(|(next, last)| next <= last)
-                            || sequence.zip(cursor).is_some_and(|(seq, last)| seq <= last) {
+                        let sequence = frame["sequence"].as_u64();
+                        if sequence.zip(cursor).is_some_and(|(seq, last)| seq <= last) {
                             continue;
                         }
                         {
@@ -183,9 +177,6 @@ where
                                 Ok(()) => {
                                     if let Some(sequence) = sequence {
                                         cursor = Some(sequence);
-                                    }
-                                    if let Some(offset) = offset {
-                                        log_offset = Some(offset);
                                     }
                                 }
                                 Err(mpsc::error::TrySendError::Full(frame)) => {
@@ -277,9 +268,6 @@ pub(crate) fn subscription_terminal(request: &Value, frame: &Value) -> bool {
     };
     if frame["run_id"].as_str().or_else(|| frame["id"].as_str()) != Some(run) {
         return false;
-    }
-    if request["op"] == "log" {
-        return frame["type"] == "log_completed";
     }
     if is_terminal(run, frame) {
         return true;

@@ -1521,7 +1521,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     let mut status_generation: u64 = 0;
 
     // ── Log follow state ──────────────────────────────────────────
-    let mut log_follow_handle: Option<u64> = None;
+    let mut log_follow: Option<crate::daemon_client::LogFollow> = None;
+    let mut frame_tick = tokio::time::interval(Duration::from_millis(200));
+    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated follow for the inline watch stream pane.
     let mut watch_follow_handle: Option<u64> = None;
     // A navigation shortcut must not replace the very draft being parked.
@@ -1545,6 +1547,16 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         screen_app::compose(live_area, &app)?;
 
         tokio::select! {
+            _ = frame_tick.tick(), if log_follow.is_some() => {
+                if let Some(follow) = log_follow.as_mut() {
+                    for line in follow.tick() {
+                        live_area.push_transcript_line(line);
+                    }
+                    if follow.is_ended() {
+                        log_follow = None;
+                    }
+                }
+            }
             // ── Crossterm events ──────────────────────────────
             Some(ev) = ct_rx.recv() => {
                 match ev {
@@ -1629,6 +1641,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if ctrl_c_should_quit(&mut pending_quit, now) {
                                 break;
                             }
+                            if app.following_log.take().is_some() {
+                                log_follow = None;
+                                continue;
+                            }
                             // First press (or an expired previous press): reset
                             // exactly like Esc. The one-second quit window is
                             // already armed by `ctrl_c_should_quit`.
@@ -1680,6 +1696,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         KeyCode::Char('w')
                             if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
+                            log_follow = None;
+                            app.following_log = None;
                             // Ctrl+W enters/exits the watch (Runs) screen.
                             match watch_key_action(&app) {
                                 WatchKeyAction::NoOp => continue,
@@ -1800,6 +1818,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     app.input.text(),
                                     app.width,
                                 );
+                                continue;
+                            }
+
+                            if app.following_log.take().is_some() {
+                                log_follow = None;
                                 continue;
                             }
 
@@ -1963,6 +1986,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
                             // Runs screen: Enter opens the selected gremlin.
                             if app.screen == Screen::Runs {
+                                log_follow = None;
+                                app.following_log = None;
                                 watch_enter(&mut app, live_area, &client, &mut attachment, &mut watch_follow_handle).await;
                                 continue;
                             }
@@ -2003,10 +2028,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             }
 
                             // Stop log following on any new command.
-                            if let Some(handle) = log_follow_handle.take() {
-                                session.close_subscription(handle).await;
-                                app.following_log = None;
-                            }
+                            log_follow = None;
+                            app.following_log = None;
 
                             if let Some(result) = command {
                                 match result {
@@ -2057,31 +2080,29 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         lines.extend(index.lines().map(String::from));
                                         live_area.push_transcript_block(lines);
                                     }
-                                    CommandResult::SocketOp { op, payload } => {
-                                        if op == "log" {
-                                            if let Some(id) = payload
-                                                .get("id")
-                                                .and_then(|v| v.as_str())
-                                                .map(String::from)
-                                            {
-                                                app.following_log = Some(id.clone());
-                                                log_follow_handle = Some(session.open_log_async(
-                                                    serde_json::json!({"kind":"log"}), id,
-                                                    payload.get("stream").and_then(|v| v.as_str()).unwrap_or("log").to_owned(),
-                                                ));
-                                            }
-                                        } else {
-                                            // Request-response op.
-                                            let operation = match typed_socket_operation(&op, &payload) {
-                                                Ok(operation) => operation,
-                                                Err(error) => {
-                                                    live_area.push_transcript_line(format!("error: {error}"));
-                                                    continue;
+                                    CommandResult::FollowLog { id } => {
+                                        match crate::daemon_client::LogFollow::start(&id) {
+                                            Ok((follow, lines)) => {
+                                                app.following_log = Some(id);
+                                                log_follow = Some(follow);
+                                                frame_tick.reset();
+                                                for line in lines {
+                                                    live_area.push_transcript_line(line);
                                                 }
-                                            };
-                                            client.request_async(serde_json::json!({"kind":"socket","op":op,
-                                                "target":encode_target(&app.selected_target)}), operation);
+                                            }
+                                            Err(error) => live_area.push_transcript_line(format!("error: {error}")),
                                         }
+                                    }
+                                    CommandResult::SocketOp { op, payload } => {
+                                        let operation = match typed_socket_operation(&op, &payload) {
+                                            Ok(operation) => operation,
+                                            Err(error) => {
+                                                live_area.push_transcript_line(format!("error: {error}"));
+                                                continue;
+                                            }
+                                        };
+                                        client.request_async(serde_json::json!({"kind":"socket","op":op,
+                                            "target":encode_target(&app.selected_target)}), operation);
                                     }
                                 }
                             } else {
@@ -2354,11 +2375,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         log::info!("[{id}] stage → {stage}, sub_stage={:?}", sub_stage);
                         app.on_stage_transition(id, stage, sub_stage);
                     }
-                    gremlins_magic_bus::EventKind::LogLine { id, line } => {
-                        if app.following_log.as_deref() == Some(&id) {
-                            live_area.push_transcript_line(line.clone());
-                        }
-                    }
                     gremlins_magic_bus::EventKind::Bail { id, reason } => {
                         log::info!("[{id}] bail: {reason}");
                     }
@@ -2410,10 +2426,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
 
                 crate::daemon_client::SessionEvent::SubscriptionCompleted { id } => {
-                    if log_follow_handle == Some(id) {
-                        log_follow_handle = None;
-                        app.following_log = None;
-                    }
                     session.close_subscription(id).await;
                 }
                 crate::daemon_client::SessionEvent::SubscriptionOpened { id, tag, result } => {
@@ -2432,11 +2444,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         }
                     } else if watch_follow_handle == Some(id) {
                         apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
-                    } else if log_follow_handle == Some(id) && raw["type"] == "transport_error" {
-                        app.following_log = None;
-                        log_follow_handle = None;
-                        live_area.push_transcript_line(format!("error: {}", raw["reason"].as_str().unwrap_or("log disconnected")));
-                    } else if log_follow_handle != Some(id) {
+                    } else {
                         let session = Arc::clone(session);
                         tokio::spawn(async move { session.close_subscription(id).await; });
                     }
@@ -2460,32 +2468,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
                         continue;
                     }
-                    if Some(id) != log_follow_handle {
-                        continue;
-                    }
-                match raw.get("type").and_then(|v| v.as_str()) {
-                    Some("log_line") => {
-                        if let Some(line) = raw.get("line").and_then(|v| v.as_str()) {
-                            if app.following_log.is_some() {
-                                live_area.push_transcript_line(line.to_string());
-                            }
-                        }
-                    }
-                    Some("error") => {
-                        let msg = raw
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown error");
-                        let full = format!("error: {msg}");
-                        if app.following_log.is_some() {
-                            live_area.push_transcript_line(full.clone());
-                            app.following_log = None;
-                            log_follow_handle = None;
-                            session.close_subscription(id).await;
-                        }
-                    }
-                    _ => {}
-                }
+
             }
 
                 crate::daemon_client::SessionEvent::Chat((event, turn, execution)) => {
@@ -2633,11 +2616,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
     // The daemon owns the conversation; nothing to commit on exit.
     app.active_request = false;
-
-    // Close any lingering log subscription on exit.
-    if let Some(handle) = log_follow_handle.take() {
-        session.close_subscription(handle).await;
-    }
 
     // Close any lingering watch subscription on exit.
     if let Some(handle) = watch_follow_handle.take() {

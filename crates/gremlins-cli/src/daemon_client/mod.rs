@@ -1,3 +1,7 @@
+mod line_follower;
+mod log_follow;
+pub use line_follower::{LineFollower, ReadNew};
+pub use log_follow::LogFollow;
 pub(crate) mod chat;
 mod native_input;
 mod pending;
@@ -598,10 +602,6 @@ impl DaemonSession {
         self.subscribe(stream::watch_request(id, stage, stage_run_id)?)
             .await
     }
-    pub(crate) async fn open_log(&self, id: String, stream: String) -> Result<u64, String> {
-        self.subscribe(json!({"op":"log","id":id,"stream":stream,"follow":true,"replay":true}))
-            .await
-    }
     pub(crate) fn open_watch_async(
         &self,
         tag: Value,
@@ -611,13 +611,6 @@ impl DaemonSession {
     ) -> u64 {
         self.start_subscription(Some(tag), stream::watch_request(id, stage, stage_run_id))
             .0
-    }
-    pub(crate) fn open_log_async(&self, tag: Value, id: String, stream: String) -> u64 {
-        self.start_subscription(
-            Some(tag),
-            Ok(json!({"op":"log","id":id,"stream":stream,"follow":true,"replay":true})),
-        )
-        .0
     }
     async fn subscribe(&self, request: Value) -> Result<u64, String> {
         let (id, ready) = self.start_subscription(None, Ok(request));

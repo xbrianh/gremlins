@@ -8,6 +8,7 @@ pub(crate) mod conversation;
 pub mod core;
 pub mod definition;
 pub mod executor;
+pub use executor::state::GremlinBlobReader;
 pub use gremlins_landscape as landscape;
 pub use gremlins_magic_bus as magic_bus;
 pub mod model_uri;

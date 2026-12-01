@@ -213,7 +213,11 @@ async fn handle_connection(
                     // (chat, debug). Forwarding them through the global
                     // control socket duplicates chat output and lets
                     // unrelated runs' stream events leak into other sessions.
-                    if kind.is_stream_event() {
+                    // Log content is read from the run's store via
+                    // Gremlin::open_log(), not the session socket.
+                    if kind.is_stream_event()
+                        || matches!(kind, gremlins_magic_bus::EventKind::LogLine { .. })
+                    {
                         continue;
                     }
                     let value = serde_json::to_value(kind).unwrap_or(serde_json::Value::Null);

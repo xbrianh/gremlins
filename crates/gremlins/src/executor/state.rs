@@ -28,7 +28,8 @@ mod resume;
 mod revision;
 
 /// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
-const FINISHED_MARKER: &str = "finished";
+pub(crate) const FINISHED_MARKER: &str = "finished";
+pub(crate) const RUN_LOG_BLOB: &str = "log";
 
 type BackendResolver =
     dyn Fn(&str) -> Option<Result<Box<dyn StateStore + Send + Sync>, StateError>> + Send + Sync;
@@ -85,6 +86,23 @@ pub enum Collision {
 /// A general handle for named state-directory files.
 pub trait StateBlob: std::io::Read + std::io::Write + std::io::Seek + Send {}
 impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> StateBlob for T {}
+
+/// An owned, read-only handle to a generic state blob.
+///
+/// Dropping the reader closes the underlying handle.
+pub struct GremlinBlobReader(pub(crate) Box<dyn StateBlob>);
+
+impl std::io::Read for GremlinBlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Seek for GremlinBlobReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
 
 /// How to open a named blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2170,12 +2188,12 @@ impl StateStore for FileSystemStateStore {
 
         // Carry the log forward so that `gremlins log` and `gremlins debug`
         // see the full history across `--stage` resumes.
-        if self.exists("log") {
-            let mut src = self.open("log", BlobMode::Read)?;
+        if self.exists(RUN_LOG_BLOB) {
+            let mut src = self.open(RUN_LOG_BLOB, BlobMode::Read)?;
             let mut bytes = Vec::new();
             use std::io::Read;
             src.read_to_end(&mut bytes)?;
-            let mut dst = child_store.open("log", BlobMode::Write)?;
+            let mut dst = child_store.open(RUN_LOG_BLOB, BlobMode::Write)?;
             use std::io::Write;
             dst.write_all(&bytes)?;
         }

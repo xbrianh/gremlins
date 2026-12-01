@@ -45,7 +45,10 @@ use crate::core::{discovery, env_file};
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
-use crate::executor::state::{self, BlobMode, StateData, StateStore};
+use crate::executor::state::{
+    self, BlobMode, GremlinBlobReader, StateData, StateError, StateStore, FINISHED_MARKER,
+    RUN_LOG_BLOB,
+};
 use crate::executor::str_field;
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -340,6 +343,30 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    /// Open the run log (append-only, newline-terminated lines) for reading.
+    /// Returns `NotFound` if the run has not logged yet.
+    pub fn open_log(&self) -> Result<GremlinBlobReader, StateError> {
+        self.state
+            .store_handle()
+            .open(RUN_LOG_BLOB, BlobMode::Read)
+            .map(GremlinBlobReader)
+    }
+
+    /// True once the finished marker exists. By the finished-marker guarantee,
+    /// the log is complete and `exit_code()` is set when this returns true.
+    /// Performs an uncached stat on every call.
+    pub fn is_finished(&self) -> bool {
+        self.state.store_handle().exists(FINISHED_MARKER)
+    }
+
+    /// The run's recorded exit code, if any (the same field status/info read).
+    pub fn exit_code(&self) -> Option<i32> {
+        self.state
+            .read_field("exit_code")
+            .and_then(|value| value.as_i64())
+            .and_then(|code| i32::try_from(code).ok())
+    }
+
     /// Adapt a live executor to the model resolution inputs.
     pub(crate) fn resolve_client(
         &self,
@@ -675,7 +702,7 @@ impl Gremlin {
         // 5. Create an empty log file.
         gremlin
             .state
-            .open_blob("log", state::BlobMode::Write)
+            .open_blob(RUN_LOG_BLOB, state::BlobMode::Write)
             .map_err(|e| RunError::Message(format!("failed to create log: {e}")))?;
 
         Ok(gremlin)
@@ -1275,7 +1302,7 @@ impl Gremlin {
                 .map_err(RunError::Message)?;
         }
         child_state
-            .open_blob("log", state::BlobMode::Write)
+            .open_blob(RUN_LOG_BLOB, state::BlobMode::Write)
             .map_err(|e| RunError::Message(format!("failed to create child log: {e}")))?;
 
         log::debug!(
@@ -1879,6 +1906,58 @@ mod tests {
 
     use crate::executor::state::FileSystemStateStore;
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
+
+    #[test]
+    fn open_log_is_owned_and_reports_missing_blob() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gremlin = test_gremlin(
+            "gr-log-reader",
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            None,
+            dir.path().to_path_buf(),
+        );
+        assert!(matches!(gremlin.open_log(), Err(StateError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound));
+        gremlin
+            .state
+            .store_handle()
+            .open(RUN_LOG_BLOB, BlobMode::Write)
+            .unwrap()
+            .write_all(b"first\nsecond\n")
+            .unwrap();
+        let mut reader = gremlin.open_log().unwrap();
+        drop(gremlin);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "first\nsecond\n");
+        reader.seek(SeekFrom::Start(6)).unwrap();
+        text.clear();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "second\n");
+    }
+
+    #[test]
+    fn finished_and_exit_code_reflect_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let gremlin = test_gremlin(
+            "gr-terminal-reader",
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            None,
+            dir.path().to_path_buf(),
+        );
+        gremlin.state.write_state(&Map::new()).unwrap();
+        assert!(!gremlin.is_finished());
+        assert_eq!(gremlin.exit_code(), None);
+        gremlin.state.write_terminal_state(17);
+        assert!(gremlin.is_finished());
+        assert_eq!(gremlin.exit_code(), Some(17));
+        gremlin.state.store_handle().clear_finished().unwrap();
+        assert!(!gremlin.is_finished(), "finished checks must not be cached");
+    }
 
     #[tokio::test]
     async fn aborting_prepared_chat_turn_ends_only_that_execution() {
