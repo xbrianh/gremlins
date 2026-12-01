@@ -50,16 +50,6 @@ pub fn init_bus() -> &'static Bus<EventKind> {
     })
 }
 
-/// Read replay data without holding the global bus mutex.
-///
-/// The compatibility watermark is always zero: no persisted replay cut is
-/// asserted. In particular, callers wrapping it in `Some` must not treat it as
-/// coverage of any positive live sequence. The closure may re-enter the bus;
-/// persistence and publication are not synchronized.
-pub fn with_run_replay_cut<T>(read: impl FnOnce() -> T) -> (T, u64) {
-    init_bus().with_sequence_snapshot(read)
-}
-
 /// Subscribe to all events on the bus with lag-tolerant delivery (replaces
 /// the old broadcast-channel subscribe for the connection forwarder).
 pub fn subscribe_all() -> (Subscriber<EventKind>, ReceiverHalf<EventKind>) {
@@ -77,7 +67,7 @@ pub fn subscribe_run(id: &str) -> (Subscriber<EventKind>, ReceiverHalf<EventKind
 
 /// Atomically snapshot run history (including descendants) and subscribe live.
 /// History is bounded and omits `PromptRequest`; see [`HistorySnapshot`] for
-/// conservative completeness and global sequence watermarks.
+/// conservative completeness and global sequence boundaries.
 /// A zero capacity panics, as with `subscribe_run_lag_tolerant`.
 pub fn subscribe_run_with_history(
     id: &str,

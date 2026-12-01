@@ -157,14 +157,6 @@ Bounded and lag-tolerant channels require a non-zero capacity
   in the bus (zero if none). After **any** global eviction, per-run eviction, or
   retention omission, `complete` is permanently, conservatively false, even for
   unrelated filters with no matching lost records.
-- `emit_with_persistence(event, persist)` publishes and assigns the envelope first,
-  then invokes `persist` **outside** the state mutex. Subscribers may observe the
-  event before persistence; concurrent callbacks can finish out of sequence order,
-  and a callback panic does not undo publication. This is not an atomic disk cut.
-- `with_sequence_snapshot(read)` and concrete `with_run_replay_cut(read)` run the
-  read outside the bus mutex and return a compatibility watermark of **zero**.
-  They assert no persisted coverage and must not suppress positive live sequences.
-  Callbacks may re-enter the bus or wait for emissions.
 - Sequences are process-local, not durable identities across daemon restarts.
   Exact persisted stage-run-scoped agent history/live merging is deferred; the
   atomic in-memory history/live cut does not establish that guarantee.
@@ -198,8 +190,8 @@ Bounded and lag-tolerant channels require a non-zero capacity
 
 - **No I/O or awaits under the state mutex.** Journal insertion, history snapshot
   cloning, subscription registration, routing, and nonblocking enqueue are atomic
-  under that lock. Persistence/read callbacks and capacity waits happen outside;
-  disk persistence is not atomic with publication.
+  under that lock. Retention and invocation metadata callbacks run before locking;
+  capacity waits happen after unlocking. The journal is in-memory only.
 - **Poison panics are intentional.** `.expect("bus state poisoned")` prevents
   silently continuing after a panic during journal/routing updates.
 - **Segment matching is exact.** Never replace `matches_prefix` with

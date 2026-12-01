@@ -6,13 +6,13 @@
 //! subscriber's [`DeliveryPolicy`].
 //!
 //! Journal insertion, routing, and history registration share one mutex.
-//! No lock is held while running read, persistence, or retention callbacks,
-//! or while awaiting bounded channel capacity.
+//! Retention and invocation metadata callbacks run before locking; bounded
+//! channel capacity waits happen after unlocking.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
 use futures::future::join_all;
@@ -248,17 +248,6 @@ impl<P: Clone + Send + 'static> Bus<P> {
         self
     }
 
-    /// Run a synchronous read without holding the bus mutex.
-    ///
-    /// Returns zero as a conservative compatibility watermark: no persisted
-    /// replay cut is asserted, even if events were emitted before the read.
-    /// The read may re-enter the bus or wait for emissions. Persistence and
-    /// publication are not synchronized; callers must not suppress positive
-    /// live sequences on the basis of this watermark.
-    pub fn with_sequence_snapshot<T>(&self, read: impl FnOnce() -> T) -> (T, u64) {
-        (read(), 0)
-    }
-
     /// Register a subscriber and receive its receiver half.
     pub fn subscribe(
         &self,
@@ -302,7 +291,7 @@ impl<P: Clone + Send + 'static> Bus<P> {
     /// History retains bounded original envelopes in emission order, without
     /// disk persistence. Non-run events are live only. History is returned
     /// separately, not replayed through the mailbox. See [`HistorySnapshot`]
-    /// for conservative completeness and sequence watermark semantics.
+    /// for conservative completeness and sequence boundary semantics.
     #[allow(clippy::type_complexity)] // Keep the history tuple parallel to subscribe's API.
     pub fn subscribe_with_history(
         &self,
@@ -316,7 +305,7 @@ impl<P: Clone + Send + 'static> Bus<P> {
     /// History remains separate from the single live mailbox, in emission order.
     /// The predicate runs under the state mutex for history and live routing;
     /// it must be cheap, nonblocking, and must not re-enter the bus.
-    /// Completeness and watermarks retain their bus-global semantics.
+    /// Completeness and sequence boundaries retain their bus-global semantics.
     #[allow(clippy::type_complexity)]
     pub fn subscribe_with_history_filtered(
         &self,
@@ -368,37 +357,23 @@ impl<P: Clone + Send + 'static> Bus<P> {
 
     /// Fan out synchronously. Never blocks; backpressured subscribers drop
     /// events when full. This is the path for log-shaped records.
-    pub fn emit(&self, event: DispatchEvent<P>) {
-        self.emit_recorded(event);
-    }
-
-    /// Compatibility helper: publish, then pass the assigned envelope to `persist`.
-    ///
-    /// The callback runs without the bus mutex and may re-enter the bus. There
-    /// is no atomic persistence/publication guarantee: subscribers may observe
-    /// the event before persistence, and concurrent callbacks may finish out of
-    /// sequence order. A callback panic does not undo publication.
-    pub fn emit_with_persistence(
-        &self,
-        event: DispatchEvent<P>,
-        persist: impl FnOnce(&DispatchEvent<P>),
-    ) {
-        let event = self.emit_recorded(event);
-        persist(&event);
-    }
-
-    fn emit_recorded(&self, mut event: DispatchEvent<P>) -> DispatchEvent<P> {
-        let retain = event.corr_id().run().is_some() && (self.retain)(event.kind());
-        let boundary = self.invocation_metadata.as_ref().and_then(|f| f(&event));
-        let mut state = self.state.lock().expect("bus state poisoned");
-        state.classify(&mut event, boundary, retain);
-        state.record(&mut event, retain);
+    pub fn emit(&self, mut event: DispatchEvent<P>) {
+        let state = self.lock_and_stamp(&mut event);
         for subscription in &state.subscribers {
             if subscription.matches(&event) {
                 subscription.mailbox.try_send(event.clone());
             }
         }
-        event
+    }
+
+    fn lock_and_stamp(&self, event: &mut DispatchEvent<P>) -> MutexGuard<'_, BusState<P>> {
+        // Callbacks may re-enter the bus, so evaluate them before locking.
+        let retain = event.corr_id().run().is_some() && (self.retain)(event.kind());
+        let boundary = self.invocation_metadata.as_ref().and_then(|f| f(event));
+        let mut state = self.state.lock().expect("bus state poisoned");
+        state.classify(event, boundary, retain);
+        state.record(event, retain);
+        state
     }
 
     /// Fan out asynchronously, awaiting capacity on backpressured subscribers.
@@ -411,12 +386,8 @@ impl<P: Clone + Send + 'static> Bus<P> {
     /// Cancellation can drop pending bounded deliveries (not journal entries).
     /// Direct `Subscriber::send` calls bypass this bus ordering contract.
     pub async fn emit_async(&self, mut event: DispatchEvent<P>) {
-        let retain = event.corr_id().run().is_some() && (self.retain)(event.kind());
-        let boundary = self.invocation_metadata.as_ref().and_then(|f| f(&event));
         let pending = {
-            let mut state = self.state.lock().expect("bus state poisoned");
-            state.classify(&mut event, boundary, retain);
-            state.record(&mut event, retain);
+            let state = self.lock_and_stamp(&mut event);
             let mut pending = Vec::new();
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);
@@ -533,12 +504,25 @@ mod tests {
         for (per_run, global, retain) in [(0, 10, true), (10, 0, true), (0, 0, true), (3, 5, false)]
         {
             let bus = classification_bus(per_run, global, retain);
+            let (_, mut rx) = bus
+                .subscribe(SubscriberRegistration::lossless(CorrId::new()))
+                .unwrap();
             for n in 0..100 {
                 let id = invocation(&format!("run-{n}"), "entry");
-                let entry = bus.emit_recorded(DispatchEvent::new(id.clone(), Payload(1)));
-                assert_eq!(entry.stage_type(), Some("shell"));
-                let log = bus.emit_recorded(DispatchEvent::new(id, Payload(0)));
-                assert_eq!(log.stage_type(), None);
+                bus.emit(DispatchEvent::new(id.clone(), Payload(1)));
+                assert_eq!(
+                    rx.try_recv()
+                        .expect("subscriber should receive the emitted event")
+                        .stage_type(),
+                    Some("shell")
+                );
+                bus.emit(DispatchEvent::new(id, Payload(0)));
+                assert_eq!(
+                    rx.try_recv()
+                        .expect("subscriber should receive the emitted event")
+                        .stage_type(),
+                    None
+                );
                 assert_cache_bounds(&bus, 0);
             }
             assert!(bus.state.lock().unwrap().stage_type_runs.is_empty());
@@ -568,87 +552,40 @@ mod tests {
                 .values()
                 .all(|event| event.kind().0 != 1));
             bus.emit(DispatchEvent::new(c.clone(), Payload(1)));
+            let (_, mut rx) = bus
+                .subscribe(SubscriberRegistration::lossless(CorrId::new()))
+                .unwrap();
+            bus.emit(DispatchEvent::new(a.clone(), Payload(0)));
             assert_eq!(
-                bus.emit_recorded(DispatchEvent::new(a.clone(), Payload(0)))
+                rx.try_recv()
+                    .expect("subscriber should receive the emitted event")
                     .stage_type(),
                 Some("shell")
             );
+            bus.emit(DispatchEvent::new(b, Payload(0)));
             assert_eq!(
-                bus.emit_recorded(DispatchEvent::new(b, Payload(0)))
+                rx.try_recv()
+                    .expect("subscriber should receive the emitted event")
                     .stage_type(),
                 None
             );
             assert_cache_bounds(&bus, 2);
+            bus.emit(DispatchEvent::new(a.clone(), Payload(2)));
             assert_eq!(
-                bus.emit_recorded(DispatchEvent::new(a.clone(), Payload(2)))
+                rx.try_recv()
+                    .expect("subscriber should receive the emitted event")
                     .stage_type(),
                 Some("shell")
             );
+            bus.emit(DispatchEvent::new(a, Payload(0)));
             assert_eq!(
-                bus.emit_recorded(DispatchEvent::new(a, Payload(0)))
+                rx.try_recv()
+                    .expect("subscriber should receive the emitted event")
                     .stage_type(),
                 None
             );
             assert_cache_bounds(&bus, 1);
         }
-    }
-
-    #[test]
-    fn persistence_callback_can_reenter_after_publication() {
-        let bus = Bus::new();
-        let id = CorrId::new().with_run("persist");
-        let (_, mut rx) = bus
-            .subscribe(SubscriberRegistration::lossless(id.clone()))
-            .unwrap();
-        let mut persisted = Vec::new();
-        for number in 1..=3 {
-            bus.emit_with_persistence(DispatchEvent::new(id.clone(), Payload(number)), |event| {
-                persisted.push(event.sequence());
-                assert_eq!(event.sequence(), number);
-                assert!(bus.state.try_lock().is_ok());
-                let history = snapshot(&bus, Some("persist"));
-                assert_eq!(history.through_sequence, number);
-                assert_eq!(rx.try_recv().unwrap().sequence(), number);
-                // Reentrant publication must not wait on the callback's lock.
-                bus.emit(DispatchEvent::new(CorrId::new(), Payload(99)));
-                assert_eq!(bus.with_sequence_snapshot(|| "read").1, 0);
-            });
-            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        }
-        let (covered, publication) = bus.with_sequence_snapshot(|| persisted.clone());
-        assert_eq!(covered, vec![1, 2, 3]);
-        assert_eq!(publication, 0);
-        bus.emit(DispatchEvent::new(id, Payload(4)));
-        assert_eq!(rx.try_recv().unwrap().sequence(), 4);
-        assert_eq!(covered.last(), Some(&3));
-    }
-
-    #[test]
-    fn sequence_snapshot_allows_reentrant_and_concurrent_emission() {
-        let bus = Bus::new();
-        let id = CorrId::new().with_run("cut");
-        bus.emit(DispatchEvent::new(id.clone(), Payload(1)));
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-
-        std::thread::scope(|scope| {
-            let (value, sequence) = bus.with_sequence_snapshot(|| {
-                scope.spawn(|| {
-                    bus.emit(DispatchEvent::new(id, Payload(2)));
-                    done_tx.send(()).unwrap();
-                });
-                assert!(bus.state.try_lock().is_ok());
-                record(&bus, "cut", 3);
-                let history = snapshot(&bus, Some("cut"));
-                assert!(history.through_sequence >= 2);
-                done_rx
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .expect("read must not block concurrent publication");
-                "disk tail"
-            });
-            assert_eq!((value, sequence), ("disk tail", 0));
-        });
-        assert_eq!(snapshot(&bus, Some("cut")).through_sequence, 3);
-        assert_eq!(bus.with_sequence_snapshot(|| ()).1, 0);
     }
 
     #[tokio::test]
