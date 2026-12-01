@@ -20,7 +20,6 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `rpc.rs` | `ReplyWriter`: request-local reply correlation over the bus crate's domain-neutral `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
 | `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, `reap_client_for`, and `LogRelay`. |
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
-| `log_handler.rs` | Streaming log handler (`handle_log`) and `LogSource` enum. |
 | `attachment.rs` | Passive `handle_watch`: filtered run/stage/invocation bus display, lifecycle, and replay. No control ownership or pause-on-entry. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
@@ -81,7 +80,6 @@ that terminal publication and cleanup.
 | `model` | `handle_model` | `ops/model.rs` |
 | `chat_model` | `handle_chat_model` | `ops/model.rs` |
 | `compact` | `handle_compact` | `ops/model.rs` |
-| `log` | `handle_log` | `log_handler.rs` |
 | `watch` | `handle_watch` | `attachment.rs` (connection handoff) |
 | `input` | `handle_input` | `input.rs` (connection handoff) |
 | `attach` | Rejected as retired on global and session sockets | `mod.rs`, `session.rs` |
@@ -118,13 +116,6 @@ without creating a run. Closed/torn-down sessions reject replacement.
   `through_sequence: null` and `covered_sequences: null`. Exec `.events` sidecars
   are neither written nor trusted: process-local sequence values can collide
   across restarts. Empty/missing tails also assert no coverage.
-- `log` with `"replay": true` sends persisted `log_line` history followed by a
-  `replay_checkpoint` with `scope: "log"`, next-line `offset`, `complete`, and
-  `through_sequence` before following live output. A missing persistence cut
-  yields `complete: false` and `through_sequence: null`; clients need not read disk.
-- Ordinary full operational `log` follow retains its separate log-writer
-  persistence cut: the serialized writer snapshots persisted content and its
-  sequence for history/live suppression. Bounded tails use zero coverage.
 - Bus journal insertion, snapshotting, and subscription registration are atomic
   under the bus mutex; persistence/read callbacks run outside it. No disk I/O
   under that lock, and no atomic publication/persistence guarantee. Compatibility

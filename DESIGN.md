@@ -1133,8 +1133,7 @@ live log subscription. Session sockets do not forward `LogLine` events.
 Completion relies on the finished-marker guarantee in the state-store section:
 check `is_finished()`, perform the final read, and report `exit_code()`.
 Following stays on the opened attempt; opening another follow selects the
-latest attempt. The daemon's old explicit log op remains until its later
-removal; it is not used by these clients. Explicit watch attachments are a
+latest attempt. The daemon has no log op. Explicit watch attachments are a
 separate display path and are unchanged here.
 
 ### 9.5 How it is wired

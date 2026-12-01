@@ -28,8 +28,8 @@ use super::lifecycle::{LogRelay, LogWriter};
 #[cfg(test)]
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
-use gremlins_magic_bus::{emit_event, init_bus, subscribe_run};
-use gremlins_magic_bus::{EventKind, ReceiverHalf, Subscriber};
+use gremlins_magic_bus::{emit_event, init_bus};
+use gremlins_magic_bus::{EventKind, Subscriber};
 
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
@@ -68,27 +68,12 @@ pub(crate) struct RunState {
 /// The state store handle a live run exposes to the query ops.
 pub(crate) type StoreHandle = Arc<dyn state::StateStore + Send + Sync>;
 
-/// Content and bus watermark captured together by the blocking log writer.
-/// For full snapshots, the watermark covers only fully persisted operational
-/// LogLine events for this run. Tail snapshots use zero: partial history cannot
-/// cover earlier events, even when the final event was fully persisted.
+/// Persisted content captured by the blocking log writer.
 pub(crate) struct LogSnapshot {
     pub content: String,
-    pub through_sequence: u64,
 }
 
 impl LogSnapshot {
-    pub(crate) async fn request(flush: &LogFlushHandle) -> Option<Self> {
-        let (tx, rx) = oneshot::channel();
-        flush
-            .send(LogSnapshotRequest {
-                max_lines: None,
-                ack: tx,
-            })
-            .ok()?;
-        rx.await.ok()
-    }
-
     async fn request_tail(flush: &LogFlushHandle, max_lines: usize) -> Option<Self> {
         let (tx, rx) = oneshot::channel();
         flush
@@ -119,14 +104,6 @@ pub(crate) type LogFlushHandle = mpsc::UnboundedSender<LogSnapshotRequest>;
 /// What `stop_run` hands back when the id was live: the run's state
 /// broadcaster so the caller can finish client cleanup.
 pub(crate) type StoppedRun = watch::Sender<RunState>;
-
-/// Result of `get_run_log_flush_and_subscribe`: flush handle, bus
-/// subscriber, and receiver for log follow.
-pub(crate) type FlushAndSubscribe = (
-    LogFlushHandle,
-    Subscriber<EventKind>,
-    ReceiverHalf<EventKind>,
-);
 
 // ── LaunchResult ──────────────────────────────────────────────────────
 
@@ -344,22 +321,6 @@ impl RunRegistry {
         })
     }
 
-    /// Capture completed operational-log writes, without holding the registry
-    /// lock while waiting for disk I/O. None means no usable writer checkpoint;
-    /// callers may read persisted history but must not invent a bus watermark.
-    pub(crate) async fn get_run_log_snapshot(&self, id: &str) -> Option<LogSnapshot> {
-        let flush = self
-            .runs
-            .read()
-            .await
-            .get(id)?
-            .log_flush
-            .as_ref()?
-            .flush_handle()
-            .clone();
-        LogSnapshot::request(&flush).await
-    }
-
     /// Read only the requested tail at the writer's committed cut. Tail snapshots
     /// carry no full-history coverage and must not suppress live bus events.
     pub(crate) async fn get_run_log_tail_snapshot(
@@ -377,20 +338,6 @@ impl RunRegistry {
             .flush_handle()
             .clone();
         LogSnapshot::request_tail(&flush, max_lines).await
-    }
-
-    /// Combined liveness check + bus subscribe under one lock guard.
-    pub(crate) async fn get_run_log_flush_and_subscribe(
-        &self,
-        id: &str,
-    ) -> Option<FlushAndSubscribe> {
-        self.runs.read().await.get(id).and_then(|handle| {
-            handle.log_flush.as_ref().map(|writer| {
-                let flush = writer.flush_handle().clone();
-                let (sub, rx) = subscribe_run(id);
-                (flush, sub, rx)
-            })
-        })
     }
 
     /// Swap a run's cancel token. Returns `true` if the id was live.

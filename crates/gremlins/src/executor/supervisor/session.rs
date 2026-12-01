@@ -17,7 +17,6 @@ use crate::executor::socket;
 use gremlins_magic_bus::connection::ConnectionGuard;
 
 use super::chat::{handle_cancel_chat, handle_chat};
-use super::log_handler::handle_log;
 use super::ops::{handle_chat_model, handle_compact, handle_session_stop};
 use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
@@ -43,7 +42,7 @@ pub(crate) fn validate_session_id(id: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Accept loop for one session socket.
-/// First connection = session main; subsequent = aux (log, debug).
+/// First connection = session main; subsequent = aux (watch, input).
 pub(crate) async fn run_session_listener(
     listener: UnixListener,
     session_id: String,
@@ -371,9 +370,6 @@ async fn handle_session_aux_owned(
 
     let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
-        "log" => {
-            handle_log(&request, &registry, reader, &writer).await;
-        }
         "attach" => {
             let _ = writer
                 .write_json_line(&error_response(
@@ -438,6 +434,47 @@ pub(crate) fn verify_session_id(request: &Value, expected: &str) -> Result<(), V
             )))
         }
         None => Err(error_response("missing 'session_id' field")),
+    }
+}
+
+#[cfg(test)]
+mod aux_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn log_is_an_unknown_session_op() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (shutdown, _rx) = watch::channel(false);
+            let registry = Arc::new(RunRegistry::new(shutdown));
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let (read, write) = server.into_split();
+            let connection = tokio::spawn(handle_session_aux_owned(
+                read,
+                write,
+                "sess-log".into(),
+                registry,
+                None,
+            ));
+            let (read, mut write) = client.into_split();
+            let mut read = BufReader::new(read);
+            socket::write_json_line(
+                &mut write,
+                &serde_json::json!({
+                    "op": "log", "id": "gr-log", "session_id": "sess-log"
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                socket::read_json_line(&mut read).await.unwrap().unwrap(),
+                error_response("unknown session op: \"log\"")
+            );
+            // Aux requests close after their single response, without log frames.
+            assert!(socket::read_json_line(&mut read).await.unwrap().is_none());
+            connection.await.unwrap();
+        })
+        .await
+        .expect("log rejection must not start a follow stream");
     }
 }
 

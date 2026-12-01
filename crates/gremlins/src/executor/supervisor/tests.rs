@@ -976,54 +976,6 @@ async fn handle_compact_id_in_ids_but_not_gremlins_errors() {
 // Registry invariant tests (replacing actor-guaranteed serialization)
 // ---------------------------------------------------------------------------
 
-/// `get_run_log_flush_and_subscribe` is atomic under one read guard:
-/// racing it against `stop_run` never produces a TOCTOU split where
-/// `stop_run` saw the run but the subscribe didn't (or vice versa under
-/// the same lock ordering).
-#[tokio::test]
-async fn registry_flush_subscribe_atomic_against_stop() {
-    let (registry, _shutdown) = spawn_test_actor().await;
-    let sandbox = Sandbox::new();
-    let project_root = sandbox.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-
-    let gremlin = create_chat_gremlin(
-        "flush-atomic",
-        &model("cmd/echo"),
-        "helpful",
-        &project_root,
-        &HashMap::new(),
-    )
-    .unwrap();
-    let id = gremlin.id.to_string();
-
-    registry
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
-        .await;
-
-    // Run many concurrent races.
-    for _ in 0..50 {
-        let (sub_result, stop_result) =
-            tokio::join!(registry.get_run_log_flush_and_subscribe(&id), async {
-                tokio::task::yield_now().await;
-                registry.stop_run(&id).await
-            },);
-        // Either the subscribe saw the run (Some) or stop removed it first
-        // (None). Both must not disagree about liveness.
-        match (&sub_result, &stop_result) {
-            (Some(_), Some(_)) => {} // Both saw the run: ok
-            (None, None) => {}       // Neither saw it: ok (stop won first)
-            (None, Some(_)) => {
-                panic!("TOCTOU: stop_run saw the run but flush_subscribe did not");
-            }
-            (Some(_), None) => {
-                // Subscribe saw it, stop didn't — benign: subscribe held the
-                // read lock first and stop's write lock waited.
-            }
-        }
-    }
-}
-
 /// Idle shutdown fires even when the runs lock is write-contended at the
 /// instant `connection_down` fires. The fallback task retries the read.
 #[tokio::test]
@@ -1155,6 +1107,57 @@ async fn artifact_exists_handler_validates_the_entire_request() {
         assert_eq!(result["type"], "error", "{invalid}: {result}");
         assert!(result.get("missing").is_none());
     }
+}
+
+#[tokio::test]
+async fn global_socket_rejects_log_and_keeps_connection_open() {
+    use crate::executor::socket;
+    use tokio::io::BufReader;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (registry, _shutdown) = spawn_test_actor().await;
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
+        let (read, mut write) = client.into_split();
+        let mut read = BufReader::new(read);
+        socket::write_json_line(&mut write, &serde_json::json!({"op":"log", "id":"gr-log"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            socket::read_json_line(&mut read).await.unwrap().unwrap(),
+            super::error_response("unknown op: \"log\"")
+        );
+        let barrier_id = format!("gr-log-barrier-{}", crate::executor::state::token_hex(8));
+        gremlins_magic_bus::emit_event(gremlins_magic_bus::EventKind::LogLine {
+            id: barrier_id.clone(),
+            line: "must not stream".into(),
+        });
+        gremlins_magic_bus::emit_event(gremlins_magic_bus::EventKind::StageTransition {
+            id: barrier_id.clone(),
+            stage: "work".into(),
+            sub_stage: None,
+        });
+        socket::write_json_line(&mut write, &serde_json::json!({"op":"version"}))
+            .await
+            .unwrap();
+        let version_reply = super::ok_response(serde_json::json!({"version": crate::VERSION}));
+        let mut saw_version = false;
+        let mut saw_barrier = false;
+        while !saw_version || !saw_barrier {
+            let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
+            assert_ne!(frame["type"], "log_line", "log lines must not stream");
+            saw_version |= frame == version_reply;
+            saw_barrier |= frame["type"] == "stage_transition" && frame["id"] == barrier_id;
+        }
+        // The lifecycle frame proves the forwarder processed the preceding log
+        // event while the connection was open, regardless of reply ordering.
+        drop(write);
+        drop(read);
+        connection.await.unwrap();
+    })
+    .await
+    .expect("log rejection must keep the request loop running");
 }
 
 #[tokio::test]

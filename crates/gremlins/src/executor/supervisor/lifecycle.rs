@@ -134,7 +134,7 @@ fn spawn_log_writer(
     let (barrier_tx, mut barrier_rx) = tokio::sync::mpsc::unbounded_channel::<LogSnapshotRequest>();
 
     enum WriteCmd {
-        Event(String, u64),
+        Event(String),
         Snapshot(LogSnapshotRequest),
     }
 
@@ -155,10 +155,9 @@ fn spawn_log_writer(
         let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<WriteCmd>();
         let writer = file.map(|file| {
             tokio::task::spawn_blocking(move || {
-                let mut through_sequence = 0;
                 while let Some(cmd) = write_rx.blocking_recv() {
                     match cmd {
-                        WriteCmd::Event(stamped, sequence) => {
+                        WriteCmd::Event(stamped) => {
                             let mut guard = match file.lock() {
                                 Ok(guard) => guard,
                                 Err(_) => return,
@@ -168,7 +167,6 @@ fn spawn_log_writer(
                             {
                                 return;
                             }
-                            through_sequence = sequence;
                         }
                         WriteCmd::Snapshot(request) => {
                             use std::io::Read;
@@ -195,15 +193,7 @@ fn spawn_log_writer(
                                 }
                             };
                             if let Ok(content) = content {
-                                let _ = request.ack.send(LogSnapshot {
-                                    content,
-                                    // Partial history cannot cover earlier bus events.
-                                    through_sequence: if request.max_lines.is_some() {
-                                        0
-                                    } else {
-                                        through_sequence
-                                    },
-                                });
+                                let _ = request.ack.send(LogSnapshot { content });
                             }
                         }
                     }
@@ -247,7 +237,7 @@ fn spawn_log_writer(
                                 }
                             }
                             if writer.is_some() {
-                                let _ = write_tx.send(WriteCmd::Event(stamped, dispatch.sequence()));
+                                let _ = write_tx.send(WriteCmd::Event(stamped));
                             }
                         }
                         gremlins_magic_bus::Recv::Lagged(_) => {

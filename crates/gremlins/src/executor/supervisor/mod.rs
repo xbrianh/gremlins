@@ -13,7 +13,6 @@ pub(crate) mod input;
 mod input_rules;
 mod input_wire;
 pub(crate) mod lifecycle;
-pub(crate) mod log_handler;
 pub(crate) mod ops;
 pub(crate) mod pending_scope;
 mod persisted;
@@ -59,7 +58,6 @@ pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::Sessio
 // Items consumed by mod.rs itself.
 pub(crate) use self::chat::base_process_env;
 pub(crate) use self::lifecycle::LogRelay;
-pub(crate) use self::log_handler::handle_log;
 pub(crate) use self::ops::{
     handle_artifact, handle_create_session, handle_definition, handle_info, handle_launch,
     handle_ls, handle_model, handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
@@ -239,13 +237,13 @@ async fn handle_connection(
         }
     });
 
-    let log_request = loop {
+    loop {
         let request = match socket::read_json_line(&mut reader).await {
             Ok(Some(v)) => v,
-            Ok(None) => break None,
+            Ok(None) => break,
             Err(e) => {
                 log::warn!("supervisor: read error: {e}");
-                break None;
+                break;
             }
         };
 
@@ -263,12 +261,7 @@ async fn handle_connection(
                     "attach is retired; use watch or exact execution input",
                 ))
                 .await;
-            break None;
-        }
-
-        if op == "log" {
-            // The run-scoped log handler takes over after global forwarding stops.
-            break Some((request, reader));
+            break;
         }
 
         if op == "watch" || op == "input" {
@@ -277,8 +270,7 @@ async fn handle_connection(
             // request already opened the event gate, unrelated
             // runs' broadcasts can interleave with the per-run
             // attachment protocol.  Unsubscribe, drop the gate,
-            // and await the forwarder's completion — same
-            // teardown as the log handoff below.
+            // and await the forwarder's completion.
             drop(events_enabled_tx);
             event_handle.abort();
             init_bus().unsubscribe(&event_sub);
@@ -316,20 +308,13 @@ async fn handle_connection(
         if op != "version" {
             let _ = events_enabled_tx.send(true);
         }
-    };
-
-    // On log handoff, finish the current frame but never start a queued one.
-    // On disconnect there is no next writer, so don't wait for a blocked write.
-    drop(events_enabled_tx);
-    if log_request.is_none() {
-        event_handle.abort();
     }
+
+    // On disconnect, don't wait for a blocked write.
+    drop(events_enabled_tx);
+    event_handle.abort();
     init_bus().unsubscribe(&event_sub);
     let _ = event_handle.await;
-
-    if let Some((request, reader)) = log_request {
-        handle_log(&request, &registry, reader, &writer.for_request(&request)).await;
-    }
 
     // After this connection drops the `ConnectionGuard` will fire a
     // `connection_down`, which triggers idle-shutdown inside the registry.
