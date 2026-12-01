@@ -43,8 +43,7 @@ pub(crate) struct RunHandle {
     pub state_tx: watch::Sender<RunState>,
     /// Interactive handle (supervisor → agent loop).
     pub interactive: InteractiveHandle,
-    /// State store handle — stored so handle_status / handle_info / handle_ls
-    /// can read state directly for live gremlins whose state may be in a
+    /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::StateStore + Send + Sync>,
     /// Requests an atomic persisted-log snapshot and its bus watermark.
@@ -350,19 +349,6 @@ impl RunRegistry {
             }
             None => false,
         }
-    }
-
-    /// List live run ids and their stores atomically.
-    pub(crate) async fn list_run_stores_with_ids(
-        &self,
-    ) -> (Vec<String>, Vec<(String, StoreHandle)>) {
-        let runs = self.runs.read().await;
-        let ids: Vec<String> = runs.keys().cloned().collect();
-        let stores: Vec<(String, StoreHandle)> = runs
-            .iter()
-            .map(|(id, handle)| (id.clone(), handle.store.clone()))
-            .collect();
-        (ids, stores)
     }
 
     // ── Id locks ────────────────────────────────────────────────────────

@@ -8,7 +8,7 @@ use gremlins::executor::gremlin::{list_runs, Gremlin, RunListing};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{app::App, render_context::Target};
+use super::{app::App, commands::StoreQuery, render_context::Target};
 use crate::{display, presentation::Usage};
 
 #[derive(Debug)]
@@ -115,15 +115,9 @@ fn store_read<T>(context: &str, read: impl FnOnce() -> T + UnwindSafe) -> Result
     })
 }
 
-/// Returns false for operations that are not local store queries.
-pub(super) fn command(
-    sender: &mpsc::UnboundedSender<ResultEvent>,
-    target: Target,
-    op: &str,
-    payload: &Value,
-) -> bool {
-    match op {
-        "ls" => {
+pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, query: StoreQuery) {
+    match query {
+        StoreQuery::List => {
             let sender = sender.clone();
             tokio::task::spawn_blocking(move || {
                 let lines = store_read("/ls", || format_listings(&list_runs()))
@@ -131,13 +125,8 @@ pub(super) fn command(
                 let _ = sender.send(ResultEvent::Output { target, lines });
             });
         }
-        "info" => {
+        StoreQuery::Info { id } => {
             let sender = sender.clone();
-            let id = payload
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
             tokio::task::spawn_blocking(move || {
                 let lines = store_read("/info", || match Gremlin::from(&id) {
                     Ok(gremlin) => {
@@ -151,9 +140,7 @@ pub(super) fn command(
                 let _ = sender.send(ResultEvent::Output { target, lines });
             });
         }
-        _ => return false,
     }
-    true
 }
 
 /// Typed counterpart of the transcript's legacy JSON /ls formatter.
@@ -868,7 +855,7 @@ mod tests {
         let target = Target::Run {
             run_id: "receipt-owner".into(),
         };
-        assert!(command(&sender, target.clone(), "ls", &Value::Null));
+        run(&sender, target.clone(), StoreQuery::List);
         let ResultEvent::Output {
             target: actual,
             lines,
@@ -900,12 +887,11 @@ mod tests {
                 format!("error: gremlin gr-missing: {missing_error}"),
             ),
         ] {
-            assert!(command(
+            run(
                 &sender,
                 target.clone(),
-                "info",
-                &serde_json::json!({"id": id})
-            ));
+                StoreQuery::Info { id: id.to_owned() },
+            );
             let ResultEvent::Output {
                 target: actual,
                 lines,

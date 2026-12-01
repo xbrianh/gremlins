@@ -3,7 +3,7 @@
 The supervisor is the single-instance daemon that owns the global run map,
 the socket accept loop, and all op dispatch. It runs as `gremlins serve` and
 is spawned by the CLI for every command that needs a daemon (`launch`, `stop`,
-`resume`, `ls`, etc.).
+`resume`, etc.).
 
 The module was split from a monolithic `supervisor.rs` during the
 `break-executor` refactor. `mod.rs` remains the hub: it holds the accept loop,
@@ -73,9 +73,7 @@ that terminal publication and cleanup.
 | `stop` | `handle_stop` | `ops/control.rs` |
 | `resume` | `handle_resume` | `ops/control.rs` |
 | `rm` | `handle_rm` | `ops/control.rs` |
-| `ls` | `handle_ls` | `ops/query.rs` |
 | `status` | `handle_status` | `ops/query.rs` |
-| `info` | `handle_info` | `ops/query.rs` |
 | `artifact` | `handle_artifact` | `ops/query.rs` |
 | `snapshot` | `handle_snapshot` | `ops/query.rs` |
 | `model` | `handle_model` | `ops/model.rs` |
@@ -109,7 +107,7 @@ without creating a run. Closed/torn-down sessions reject replacement.
   and before retained bus events. These raw log/agent/exec tails may overlap
   retained/live output; `through_sequence` and `covered_sequences` are null.
   Exact `stage_run_id` selectors never receive unscoped persisted tails.
-  Shared blob and committed-definition readers live in `persisted.rs`.
+  Shared persisted replay readers live in `persisted.rs`.
 - Completeness is conservative and bus-global: any eviction or retention omission
   makes it false, even for unrelated run filters. This is an in-memory cut, not
   proof that a disk tail covers live output. Lag-tolerant delivery can still lag.

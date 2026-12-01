@@ -1,3 +1,9 @@
+#[derive(Debug)]
+pub enum StoreQuery {
+    List,
+    Info { id: String },
+}
+
 /// Result of executing a slash command.
 #[derive(Debug)]
 pub enum CommandResult {
@@ -12,6 +18,8 @@ pub enum CommandResult {
         op: String,
         payload: serde_json::Value,
     },
+    /// Query local persisted state (handled by the event loop).
+    StoreQuery(StoreQuery),
     /// Follow a run log directly from its persisted state.
     FollowLog { id: String },
     /// Enter the full-screen gremlins watch table.
@@ -47,10 +55,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "new" => Some(CommandResult::RestartChat),
         "quit" => Some(CommandResult::Quit),
         "help" => Some(CommandResult::Lines(help_text())),
-        "ls" => Some(CommandResult::SocketOp {
-            op: "ls".to_string(),
-            payload: serde_json::json!({"op": "ls"}),
-        }),
+        "ls" => Some(CommandResult::StoreQuery(StoreQuery::List)),
         "launch" => {
             let definition = args.first().copied().unwrap_or("");
             if definition.is_empty() {
@@ -86,10 +91,9 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                     "usage: /info <id>".to_string(),
                 ]));
             }
-            Some(CommandResult::SocketOp {
-                op: "info".to_string(),
-                payload: serde_json::json!({"op": "info", "id": id}),
-            })
+            Some(CommandResult::StoreQuery(StoreQuery::Info {
+                id: id.to_string(),
+            }))
         }
         "artifact" => {
             let id = args.first().copied().unwrap_or("");
@@ -345,6 +349,32 @@ mod tests {
             dispatch("/log run-123"),
             Some(CommandResult::FollowLog { id }) if id == "run-123"
         ));
+    }
+
+    #[test]
+    fn ls_builds_local_store_query() {
+        assert!(matches!(
+            dispatch("/ls"),
+            Some(CommandResult::StoreQuery(StoreQuery::List))
+        ));
+    }
+
+    #[test]
+    fn info_with_id_builds_local_store_query() {
+        assert!(matches!(
+            dispatch("/info gr-x"),
+            Some(CommandResult::StoreQuery(StoreQuery::Info { id })) if id == "gr-x"
+        ));
+    }
+
+    #[test]
+    fn info_without_id_prints_usage() {
+        match dispatch("/info") {
+            Some(CommandResult::Lines(lines)) => {
+                assert_eq!(lines, vec!["> /info", "usage: /info <id>"]);
+            }
+            other => panic!("expected usage lines, got {other:?}"),
+        }
     }
 
     #[test]

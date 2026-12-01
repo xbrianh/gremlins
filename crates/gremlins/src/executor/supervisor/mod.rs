@@ -59,9 +59,8 @@ pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::Sessio
 pub(crate) use self::chat::base_process_env;
 pub(crate) use self::lifecycle::LogRelay;
 pub(crate) use self::ops::{
-    handle_artifact, handle_create_session, handle_definition, handle_info, handle_launch,
-    handle_ls, handle_model, handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
-    stop_session_chat_gremlin,
+    handle_artifact, handle_create_session, handle_launch, handle_model, handle_resume, handle_rm,
+    handle_snapshot, handle_status, handle_stop, stop_session_chat_gremlin,
 };
 pub(crate) use self::run_registry::LaunchResult;
 #[allow(unused_imports)]
@@ -343,11 +342,8 @@ pub(crate) async fn dispatch_op(
             handle_stop(request, registry).await
         }
         "resume" => handle_resume(request, registry).await,
-        "ls" => handle_ls(request, registry).await,
         "rm" => handle_rm(request, registry).await,
         "status" => handle_status(request, registry).await,
-        "info" => handle_info(request, registry).await,
-        "definition" => handle_definition(request, registry).await,
         "artifact" => handle_artifact(request, registry).await,
         "snapshot" => handle_snapshot(request, registry).await,
         "model" => handle_model(request).await,

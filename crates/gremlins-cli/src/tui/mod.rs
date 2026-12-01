@@ -2101,10 +2101,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                             Err(error) => live_area.push_transcript_line(format!("error: {error}")),
                                         }
                                     }
+                                    CommandResult::StoreQuery(query) => {
+                                        store_queries::run(&store_tx, app.selected_target.clone(), query);
+                                        continue;
+                                    }
                                     CommandResult::SocketOp { op, payload } => {
-                                        if store_queries::command(&store_tx, app.selected_target.clone(), &op, &payload) {
-                                            continue;
-                                        }
                                         let operation = match typed_socket_operation(&op, &payload) {
                                             Ok(operation) => operation,
                                             Err(error) => {
