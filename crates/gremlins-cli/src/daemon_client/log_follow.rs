@@ -136,7 +136,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("state.json"),
-            r#"{"id":"gr-follow-test","exit_code":null}"#,
+            r#"{"id":"gr-follow-test","exit_code":null,"definition_path":"definition.json"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("definition.json"),
+            r#"{"default_model":"cmd/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
         )
         .unwrap();
         let (mut follow, initial) = LogFollow::start("gr-follow-test", None).unwrap();
@@ -164,13 +169,20 @@ mod tests {
         assert_eq!(follow.tick(), Tick::default());
         writeln!(writer, "last").unwrap();
         drop(writer);
-        let run = Gremlin::from("gr-follow-test").unwrap();
-        run.state.write_terminal_state(7);
+        let mut gremlin = Gremlin::from("gr-follow-test").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(gremlin.run(None));
+        assert!(result.is_err());
+        assert!(gremlin.is_finished(), "run did not finish: {result:?}");
+        // Exec failures finish the run with code 1 and may append diagnostics.
+        let log = fs::read_to_string(&path).unwrap();
+        let remaining = log.strip_prefix("one\ntwo\n").unwrap();
+        assert!(remaining.starts_with("last\n"));
         assert_eq!(
             follow.tick(),
             Tick {
-                lines: vec!["last".into()],
-                end: Some(End::Finished(Some(7)))
+                lines: remaining.lines().map(str::to_owned).collect(),
+                end: Some(End::Finished(Some(1)))
             }
         );
         assert_eq!(follow.tick(), Tick::default(), "completed follow must stop");
@@ -183,7 +195,7 @@ mod tests {
             finished.tick(),
             Tick {
                 lines: vec![],
-                end: Some(End::Finished(Some(7)))
+                end: Some(End::Finished(Some(1)))
             }
         );
         assert_eq!(finished.tick(), Tick::default());

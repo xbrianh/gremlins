@@ -3,30 +3,122 @@
 //! `put` write path), which are query-like in that they inspect terminal
 //! gremlins rather than driving lifecycle transitions.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{self, definition_bytes_from_store, Gremlin, GremlinStatus};
 use crate::executor::state;
-#[cfg(test)]
 use crate::executor::state::FileSystemStateStore;
 use crate::executor::str_field;
 
 use super::super::run_registry::RunRegistry;
-use super::super::state_view::state_view_for_id;
 use super::super::store::resolve_store_for_id;
 use super::super::{error_response, ok_response, valid_id};
+
+async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<GremlinStatus, Value> {
+    if let Some(store) = registry.get_run_store(id).await {
+        let tree = store.state_tree();
+        if tree.is_empty() {
+            return Err(error_response(&format!("gremlin {id}: state is empty")));
+        }
+        return Ok(GremlinStatus::live(
+            id,
+            &tree,
+            live_state_dir(&store, id),
+            store.stage_error(),
+        ));
+    }
+    let gremlin = Gremlin::from(id).map_err(|e| error_response(&format!("gremlin {id}: {e}")))?;
+    Ok(gremlin.status_view())
+}
+
+fn live_state_dir(store: &Arc<dyn state::StateStore + Send + Sync>, id: &str) -> PathBuf {
+    store
+        .as_any()
+        .and_then(|a| a.downcast_ref::<FileSystemStateStore>())
+        .map(|fs| fs.root_dir().to_path_buf())
+        .unwrap_or_else(|| config::state_root().join(format!("{id}-0001")))
+}
 
 // ---------------------------------------------------------------------------
 // ls
 // ---------------------------------------------------------------------------
 
-fn extract_token_cost_fields(tree: &Map<String, Value>) -> serde_json::Map<String, Value> {
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::test_support::Sandbox;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn registry_view_keeps_running_even_when_persisted_status_is_terminal() {
+        let _sandbox = Sandbox::new();
+        let id = "gr-live-view";
+        let initial = json!({"id": id, "status": "succeeded", "exit_code": 0});
+        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        let state_dir = store.root_dir().to_path_buf();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let _gremlin = registry
+            .register_chat_gremlin(
+                id.to_owned(),
+                Gremlin::from(id).unwrap(),
+                crate::clients::cancel::CancelToken::new(),
+            )
+            .await;
+        let view = state_view_for_id(id, &registry).await.unwrap();
+        assert_eq!(view.status, "running");
+        assert_eq!(view.exit_code(), Some(0));
+        assert_eq!(view.common_json()["exit_code"], 0);
+        assert_eq!(view.state_dir, state_dir);
+        let persisted = Gremlin::from(id).unwrap().status_view();
+        assert_eq!(persisted.status, "succeeded");
+        assert_eq!(persisted.exit_code(), Some(0));
+        registry.handle_run_finished(id.to_owned(), 0, false).await;
+        let resolved = state_view_for_id(id, &registry).await.unwrap();
+        assert_eq!(resolved.status, "done");
+    }
+
+    #[test]
+    fn status_view_preserves_all_listing_usage_fields() {
+        let tree = serde_json::json!({
+            "token_usage": {
+                "prompt_tokens": 123, "completion_tokens": 45, "reasoning_tokens": 6,
+                "cached_input_tokens": 7, "cache_creation_input_tokens": 8, "turns": 9
+            },
+            "total_cost_usd": 1.25
+        });
+        let tree = tree.as_object().unwrap();
+        let view = gremlin::GremlinStatus::from_tree("gr-usage", tree, Default::default());
+        let expected = json!({
+            "prompt_tokens": 123,
+            "completion_tokens": 45,
+            "reasoning_tokens": 6,
+            "cached_input_tokens": 7,
+            "cache_creation_input_tokens": 8,
+            "turns": 9,
+            "cost_usd": 1.25
+        });
+        assert_eq!(
+            Value::Object(extract_token_cost_fields(
+                view.token_usage.as_ref(),
+                view.total_cost_usd,
+            )),
+            expected
+        );
+    }
+}
+
+fn extract_token_cost_fields(
+    token_usage: Option<&Value>,
+    total_cost_usd: Option<f64>,
+) -> serde_json::Map<String, Value> {
     let mut fields = serde_json::Map::new();
-    if let Some(tu) = tree.get("token_usage").and_then(|v| v.as_object()) {
+    if let Some(tu) = token_usage.and_then(Value::as_object) {
         if let Some(v) = tu.get("prompt_tokens").and_then(|v| v.as_u64()) {
             fields.insert("prompt_tokens".into(), v.into());
         }
@@ -49,7 +141,7 @@ fn extract_token_cost_fields(tree: &Map<String, Value>) -> serde_json::Map<Strin
             fields.insert("turns".into(), v.into());
         }
     }
-    if let Some(v) = tree.get("total_cost_usd").and_then(|v| v.as_f64()) {
+    if let Some(v) = total_cost_usd {
         fields.insert("cost_usd".into(), v.into());
     }
     fields
@@ -83,55 +175,33 @@ pub(crate) async fn handle_ls(_request: &Value, registry: &Arc<RunRegistry>) -> 
                 "launch": launch,
             });
             if let Some(obj) = row.as_object_mut() {
-                obj.extend(extract_token_cost_fields(&tree));
+                obj.extend(extract_token_cost_fields(
+                    tree.get("token_usage"),
+                    tree.get("total_cost_usd").and_then(Value::as_f64),
+                ));
             }
             rows.push(row);
         }
     }
 
-    for (id, state_json_path) in state::list_state_dirs() {
-        if live_ids.contains(&id) {
+    for listing in gremlin::list_runs() {
+        let view = listing.view;
+        if live_ids.contains(&view.id) {
             continue;
         }
-        if state_json_path.with_file_name("closed").exists() {
-            continue;
-        }
-        let raw = state::read_state_json(Some(&state_json_path));
-        if raw.is_empty() {
-            continue;
-        }
-        let status = raw
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let stage = str_field(&raw, "stage");
-        let started_at = str_field(&raw, "started_at");
-        let project = str_field(&raw, "project_root");
-        let launch = raw
-            .get("metadata")
-            .and_then(|v| v.get("cli"))
-            .and_then(|v| v.get("launch_cmd"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let display_status = if status == "running" {
-            "orphan".to_string()
-        } else {
-            status
-        };
-
         let mut row = serde_json::json!({
-            "id": id,
-            "status": display_status,
-            "stage": stage,
-            "started_at": started_at,
-            "project": project,
-            "launch": launch,
+            "id": view.id,
+            "status": view.status,
+            "stage": view.stage,
+            "started_at": view.started_at,
+            "project": view.project_root.to_string_lossy(),
+            "launch": listing.launch_cmd,
         });
         if let Some(obj) = row.as_object_mut() {
-            obj.extend(extract_token_cost_fields(&raw));
+            obj.extend(extract_token_cost_fields(
+                view.token_usage.as_ref(),
+                view.total_cost_usd,
+            ));
         }
         rows.push(row);
     }
@@ -165,8 +235,6 @@ pub(crate) async fn handle_status(request: &Value, registry: &Arc<RunRegistry>) 
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn handle_definition(request: &Value, registry: &Arc<RunRegistry>) -> Value {
-    use std::io::Read;
-
     let id = match valid_id(request) {
         Ok(id) => id,
         Err(response) => return response,
@@ -176,26 +244,13 @@ pub(crate) async fn handle_definition(request: &Value, registry: &Arc<RunRegistr
         Ok(store) => store,
         Err(response) => return response,
     };
-    let bytes = match store
-        .read_field("definition_revision")
-        .and_then(|value| value.as_str().map(str::to_owned))
-    {
-        Some(revision) => store.read_definition_revision(&revision),
-        None => store
-            .open("definition.json", state::BlobMode::Read)
-            .map_err(|error| error.to_string())
-            .and_then(|mut reader| {
-                let mut bytes = Vec::new();
-                reader
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                Ok(bytes)
-            }),
-    };
-    let bytes = match bytes {
+    let bytes = match definition_bytes_from_store(store.as_ref()) {
         Ok(bytes) => bytes,
         Err(error) => {
-            return error_response(&format!("gremlin {id}: cannot read definition: {error}"))
+            return error_response(&format!(
+                "gremlin {id}: cannot read definition: {}",
+                error.query_message()
+            ))
         }
     };
     match serde_json::from_slice::<Value>(&bytes) {
@@ -213,13 +268,7 @@ pub(crate) async fn handle_info(request: &Value, registry: &Arc<RunRegistry>) ->
         Ok(view) => view,
         Err(resp) => return resp,
     };
-    let mut map = view.common_json();
-    map.insert(
-        "log_file".to_string(),
-        Value::String(view.state_dir.join("log").to_string_lossy().to_string()),
-    );
-    map.insert("bail_info".to_string(), view.bail_info.clone());
-    ok_response(Value::Object(map))
+    ok_response(Value::Object(view.info_json()))
 }
 
 // ---------------------------------------------------------------------------

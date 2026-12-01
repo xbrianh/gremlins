@@ -52,10 +52,12 @@ pub(crate) enum SessionEvent {
 }
 pub(crate) enum SessionRequest {
     Version,
+    #[allow(dead_code)] // Retained for socket protocol compatibility.
     CliList,
     CliStatus {
         id: String,
     },
+    #[allow(dead_code)] // Retained for socket protocol compatibility.
     CliInfo {
         id: String,
     },

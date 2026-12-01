@@ -6,7 +6,7 @@ use gremlins_magic_bus::CorrId;
 use serde_json::{json, Value};
 
 use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
-use crate::executor::{blob_io, state::BlobMode};
+use crate::executor::{blob_io, gremlin::definition_bytes_from_store};
 
 use super::error_response;
 use super::run_registry::RunRegistry;
@@ -47,27 +47,8 @@ pub(super) async fn read_definition(
     let store = resolve_store_for_id(id, registry).await?;
     // A committed revision is authoritative; only legacy runs use the alias.
     tokio::task::spawn_blocking(move || -> Result<StaticDefinition, String> {
-        use std::io::Read;
-        let snapshot = store.state_tree();
-        let bytes = match snapshot.get("definition_revision") {
-            Some(revision) => {
-                let revision = revision
-                    .as_str()
-                    .ok_or_else(|| "invalid definition_revision: expected a string".to_string())?;
-                store
-                    .read_definition_revision(revision)
-                    .map_err(|e| format!("failed to read definition revision: {e}"))?
-            }
-            None => {
-                let mut blob = store
-                    .open("definition.json", BlobMode::Read)
-                    .map_err(|e| format!("failed to open definition: {e}"))?;
-                let mut bytes = Vec::new();
-                blob.read_to_end(&mut bytes)
-                    .map_err(|e| format!("failed to read definition: {e}"))?;
-                bytes
-            }
-        };
+        let bytes =
+            definition_bytes_from_store(store.as_ref()).map_err(|error| error.to_string())?;
         StaticDefinition::from_expanded_bytes(&bytes, None, None)
             .map_err(|e| format!("failed to parse definition: {e}"))
     })
@@ -164,7 +145,7 @@ fn stage_tails<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::{FileSystemStateStore, StateStore};
+    use crate::executor::state::{BlobMode, FileSystemStateStore, StateStore};
     use crate::test_support::Sandbox;
     use std::io::Write;
 
@@ -191,6 +172,30 @@ mod tests {
             .unwrap()
             .write_all(text.as_bytes())
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_definition_errors_do_not_fall_back_to_alias() {
+        let _sandbox = Sandbox::new();
+        let (store, registry) = fixture();
+        for revision in [Value::Null, json!(123), json!("missing")] {
+            store.patch(
+                &[],
+                json!({"definition_revision": revision})
+                    .as_object()
+                    .unwrap(),
+            );
+            let error = match read_definition("gr-persisted-tail", &registry).await {
+                Ok(_) => panic!("invalid committed revision used the legacy alias"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("invalid definition_revision")
+                    || message.contains("failed to read definition revision"),
+                "{message}"
+            );
+        }
     }
 
     #[tokio::test]

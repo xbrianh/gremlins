@@ -20,11 +20,6 @@ pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {
         .to_string()
 }
 
-/// Read a field or return `Value::Null` when it is absent or not a string.
-pub(crate) fn null_field(tree: &Map<String, Value>, key: &str) -> Value {
-    tree.get(key).cloned().unwrap_or(Value::Null)
-}
-
 /// Why a gremlin run failed.
 ///
 /// The variants are deliberately coarse: the run loop (M2/M3) reports a

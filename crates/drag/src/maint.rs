@@ -599,7 +599,6 @@ async fn run_maint_agent(
     }
 
     let content = gremlin
-        .state
         .content("artifact://maintainability", None)
         .await
         .map_err(|e| CompAgentError::Fatal(format!("artifact read: {e}")))?;

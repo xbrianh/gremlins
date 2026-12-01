@@ -438,7 +438,6 @@ async fn run_comp_agent(
     }
 
     let content = gremlin
-        .state
         .content("artifact://comprehensibility", None)
         .await
         .map_err(|e| CompAgentError::Fatal(format!("artifact read: {e}")))?;

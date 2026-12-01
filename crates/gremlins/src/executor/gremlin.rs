@@ -26,6 +26,12 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
+mod definition_read;
+mod status;
+pub(crate) use definition_read::definition_bytes_from_store;
+pub use definition_read::DefinitionReadError;
+pub use status::{list_runs, GremlinStatus, RunListing};
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -296,7 +302,7 @@ pub struct Gremlin {
     pub definition: Box<dyn GremlinDefinition>,
     pub workdir: Option<WorkDir>,
     pub project_root: PathBuf,
-    pub state: StateData,
+    pub(crate) state: StateData,
     pub env: HashMap<String, String>,
     pub client: Client,
     pub loop_iter: String,
@@ -343,6 +349,53 @@ pub struct Gremlin {
 }
 
 impl Gremlin {
+    /// Read metadata without loading the definition or initializing the runtime.
+    pub fn status_view(&self) -> GremlinStatus {
+        let mut view = GremlinStatus::from_tree(
+            self.id.as_str(),
+            &self.state.state_tree(),
+            self.state.state_dir(),
+        );
+        view.project_root = self.project_root.clone();
+        view.workdir = self
+            .workdir
+            .as_ref()
+            .map(|w| w.path().to_path_buf())
+            .unwrap_or_default();
+        view.bail_info = self.state.stage_error();
+        view
+    }
+
+    /// Read the committed definition. Only runs without a revision use the legacy alias.
+    pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
+        definition_bytes_from_store(self.state.store_ref())
+    }
+
+    /// Read artifact content, optionally selecting a JSON path.
+    pub async fn content(
+        &self,
+        uri_str: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        self.state.content(uri_str, json_path).await
+    }
+
+    /// Resolve a land exec block against this run's artifacts without initializing
+    /// its runtime or exposing its backing state store.
+    pub async fn prepare_land_exec(
+        &self,
+        exec: &crate::definition::Exec,
+    ) -> Result<super::exec_runner::ExecPrepared, super::exec_runner::ExecError> {
+        super::exec_runner::prepare_exec(
+            exec,
+            self.state.store_ref(),
+            self.state.store_ref(),
+            "",
+            &HashMap::new(),
+        )
+        .await
+    }
+
     /// Open the run log (append-only, newline-terminated lines) for reading.
     /// Returns `NotFound` if the run has not logged yet.
     pub fn open_log(&self) -> Result<GremlinBlobReader, StateError> {

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,11 +15,10 @@ use gremlins::clients::github_auth;
 use gremlins::core::discovery;
 use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
-use gremlins::executor::exec_runner::prepare_exec;
-use gremlins::executor::gremlin::{system_env, validate_gremlin_id, Gremlin};
+use gremlins::executor::gremlin::{
+    list_runs, system_env, validate_gremlin_id, DefinitionReadError, Gremlin, GremlinStatus,
+};
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
-use gremlins::executor::state::FileSystemStateStore;
-use gremlins::executor::state::{self, BlobMode, StateData, StateStore};
 use gremlins::executor::supervisor;
 use gremlins::schemas::bootstrap;
 use serde_json::Value;
@@ -557,40 +555,13 @@ async fn ls(here: bool) -> Result<(), String> {
         .map(|path| path.canonicalize().unwrap_or(path))
         .unwrap_or_else(|_| PathBuf::from("."));
 
-    // Try the executor first — but only connect, don't become one.
-    let response = match spawn::connect().await {
-        Ok(session) => {
-            let response = session.execute(SessionRequest::CliList).await;
-            session.close().await;
-            match response {
-                Ok(r) => r,
-                Err(_) => return ls_direct(here, &cwd),
-            }
-        }
-        Err(_) => return ls_direct(here, &cwd),
-    };
-
-    check_error(&response)?;
-
-    let gremlins = response
-        .get("gremlins")
-        .and_then(|v| v.as_array())
-        .ok_or("invalid ls response")?;
-
     let headers = LIST_HEADERS;
     let mut rows: Vec<Vec<String>> = Vec::new();
 
-    for entry in gremlins {
-        let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let stage = entry.get("stage").and_then(|v| v.as_str()).unwrap_or("");
-        let started_at = entry
-            .get("started_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let project = entry.get("project").and_then(|v| v.as_str()).unwrap_or("");
-        let launch = entry.get("launch").and_then(|v| v.as_str()).unwrap_or("");
-
+    for listing in list_runs() {
+        let view = listing.view;
+        let project = view.project_root.to_string_lossy();
+        let project = project.as_ref();
         if here {
             if project.is_empty() {
                 continue;
@@ -608,84 +579,14 @@ async fn ls(here: bool) -> Result<(), String> {
             .and_then(|n| n.to_str())
             .unwrap_or(project);
 
-        let usage = presentation::Usage::from_json(
-            Some(entry),
-            entry.get("cost_usd").and_then(Value::as_f64),
-        );
+        let usage = presentation::Usage::from_json(view.token_usage.as_ref(), view.total_cost_usd);
         let mut row = vec![
-            id.to_string(),
-            status.to_string(),
-            stage.to_string(),
-            started_at.to_string(),
+            view.id,
+            view.status,
+            view.stage,
+            view.started_at,
             project_display.to_string(),
-            launch.to_string(),
-        ];
-        row.extend(usage.cells(usage.prompt_tokens));
-        rows.push(row);
-    }
-
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
-    print_table(&headers, &mut rows);
-    Ok(())
-}
-
-/// Fallback: scan state directories directly (no executor running).
-fn ls_direct(here: bool, cwd: &Path) -> Result<(), String> {
-    let headers = LIST_HEADERS;
-    let mut rows: Vec<Vec<String>> = Vec::new();
-
-    for (id, state_json_path) in state::list_state_dirs() {
-        let Some(state_dir) = state_json_path.parent() else {
-            continue;
-        };
-        if state_dir.join("closed").is_file() {
-            continue;
-        }
-
-        let Some(state_map) = read_state_object(&state_json_path) else {
-            continue;
-        };
-
-        let project = state_map
-            .get("project_root")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if here {
-            if project.is_empty() {
-                continue;
-            }
-            let Ok(project_path) = PathBuf::from(project).canonicalize() else {
-                continue;
-            };
-            if project_path != *cwd {
-                continue;
-            }
-        }
-
-        let project_display = Path::new(project)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(project);
-
-        let launch = state_map
-            .get("metadata")
-            .and_then(|v| v.get("cli"))
-            .and_then(|v| v.get("launch_cmd"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let usage = presentation::Usage::from_json(
-            state_map.get("token_usage"),
-            state_map.get("total_cost_usd").and_then(Value::as_f64),
-        );
-        let mut row = vec![
-            id,
-            direct_status_display(&state_map, "status"),
-            map_field_display(&state_map, "stage"),
-            map_field_display(&state_map, "started_at"),
-            project_display.to_string(),
-            launch,
+            listing.launch_cmd,
         ];
         row.extend(usage.cells(usage.prompt_tokens));
         rows.push(row);
@@ -783,147 +684,25 @@ async fn status(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    // Try executor first — but only connect, don't become one.
-    let response = match spawn::connect().await {
-        Ok(session) => {
-            let response = session
-                .execute(SessionRequest::CliStatus { id: id.to_owned() })
-                .await;
-            session.close().await;
-            match response {
-                Ok(r) => r,
-                Err(_) => return status_direct(id),
-            }
-        }
-        Err(_) => return status_direct(id),
-    };
-
-    check_error(&response)?;
-
-    println!(
-        "id:            {}",
-        response.get("id").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    println!(
-        "status:        {}",
-        response
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "stage:         {}",
-        response.get("stage").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    println!(
-        "definition:    {}",
-        response
-            .get("definition")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "project_root:  {}",
-        response
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "workdir:       {}",
-        response
-            .get("workdir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "state_dir:     {}",
-        response
-            .get("state_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "artifact_dir:  {}",
-        response
-            .get("artifact_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "started_at:    {}",
-        response
-            .get("started_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!("ended_at:      {}", value_display(response.get("ended_at")));
-    println!(
-        "exit_code:     {}",
-        value_display(response.get("exit_code"))
-    );
-    println!("pid:           {}", value_display(response.get("pid")));
-    println!(
-        "model:        {}",
-        response.get("model").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    println!(
-        "attempt:       {}",
-        response
-            .get("attempt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "kind:          {}",
-        response.get("kind").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    Ok(())
-}
-
-/// Fallback: read status directly from state.json.
-fn status_direct(id: &str) -> Result<(), String> {
     let gremlin = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = gremlin.state.state_dir();
+    let view = gremlin.status_view();
 
-    println!("id:            {}", gremlin.id);
-    println!(
-        "status:        {}",
-        direct_status_display_value(gremlin.state.read_field("status").as_ref())
-    );
-    println!("stage:         {}", field_display(&gremlin.state, "stage"));
-    println!("definition:    {}", definition_display_name(&gremlin.state));
-    println!("project_root:  {}", gremlin.project_root.display());
-    println!(
-        "workdir:       {}",
-        gremlin
-            .workdir
-            .as_ref()
-            .map(|w| w.path().display().to_string())
-            .unwrap_or_default()
-    );
-    println!("state_dir:     {}", state_dir.display());
-    println!("artifact_dir:  {}", state_dir.join("artifacts").display());
-    println!(
-        "started_at:    {}",
-        field_display(&gremlin.state, "started_at")
-    );
-    println!(
-        "ended_at:      {}",
-        field_display(&gremlin.state, "ended_at")
-    );
-    println!(
-        "exit_code:     {}",
-        field_display(&gremlin.state, "exit_code")
-    );
-    println!("pid:           {}", field_display(&gremlin.state, "pid"));
-    println!("model:        {}", field_display(&gremlin.state, "model"));
-    println!(
-        "attempt:       {}",
-        field_display(&gremlin.state, "attempt")
-    );
-    println!("kind:          {}", field_display(&gremlin.state, "kind"));
+    println!("id:            {}", view.id);
+    println!("status:        {}", view.status);
+    println!("stage:         {}", view.stage);
+    println!("definition:    {}", view.definition);
+    println!("project_root:  {}", view.project_root.display());
+    println!("workdir:       {}", view.workdir.display());
+    println!("state_dir:     {}", view.state_dir.display());
+    println!("artifact_dir:  {}", view.artifact_dir().display());
+    println!("started_at:    {}", view.started_at);
+    println!("ended_at:      {}", view.ended_at_display());
+    println!("exit_code:     {}", view.exit_code_display());
+    println!("pid:           {}", view.pid_display());
+    println!("model:        {}", view.model);
+    println!("attempt:       {}", view.attempt);
+    println!("kind:          {}", view.kind);
     Ok(())
 }
 
@@ -938,71 +717,13 @@ async fn info(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    // Try executor first — but only connect, don't become one.
-    let response = match spawn::connect().await {
-        Ok(session) => {
-            let response = session
-                .execute(SessionRequest::CliInfo { id: id.to_owned() })
-                .await;
-            session.close().await;
-            match response {
-                Ok(r) => r,
-                Err(_) => return info_direct(id),
-            }
-        }
-        Err(_) => return info_direct(id),
-    };
-
-    check_error(&response)?;
+    let gremlin = Gremlin::from(id)
+        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
+    let response = gremlin.status_view().info_json();
 
     println!(
         "{}",
         serde_json::to_string_pretty(&response).map_err(|e| format!("failed to serialize: {e}"))?
-    );
-    Ok(())
-}
-
-fn info_direct(id: &str) -> Result<(), String> {
-    let gremlin = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
-    let state_dir = gremlin.state.state_dir();
-
-    let workdir = gremlin
-        .workdir
-        .as_ref()
-        .map(|w| w.path().display().to_string())
-        .unwrap_or_default();
-
-    let payload = serde_json::json!({
-        "id": gremlin.id.as_str(),
-        "status": direct_status_display_value(Some(&gremlin.state.read_field("status").unwrap_or(Value::Null))),
-        "stage": gremlin.state.read_str("stage"),
-        "definition": definition_display_name(&gremlin.state),
-        "project_root": gremlin.project_root.display().to_string(),
-        "workdir": workdir,
-        "state_dir": state_dir.display().to_string(),
-        "artifact_dir": state_dir.join("artifacts").display().to_string(),
-        "log_file": state_dir.join("log").display().to_string(),
-        "started_at": gremlin.state.read_str("started_at"),
-        "ended_at": gremlin.state.read_field("ended_at").unwrap_or(Value::Null),
-        "exit_code": gremlin.state.read_field("exit_code").unwrap_or(Value::Null),
-        "pid": gremlin.state.read_field("pid").unwrap_or(Value::Null),
-        "model": gremlin.state.read_str("model"),
-        "attempt": gremlin.state.read_str("attempt"),
-        "kind": gremlin.state.read_str("kind"),
-        "token_usage": gremlin.state.read_field("token_usage").unwrap_or(Value::Null),
-        "total_cost_usd": gremlin.state.read_field("total_cost_usd").unwrap_or(Value::Null),
-        "bail_info": gremlin
-            .state
-            .stage_error()
-            .map(Value::Object)
-            .unwrap_or(Value::Null),
-    });
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("failed to serialize gremlin state: {e}"))?
     );
     Ok(())
 }
@@ -1467,12 +1188,9 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let state_store = FileSystemStateStore::open(id)
+    let handle = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = state_store.root_dir().to_path_buf();
-    // `state_file` is guaranteed to exist: `FileSystemStateStore::open` only
-    // returns a store when `latest_attempt_dir` found a directory with
-    // `state.json` inside.
+    let state_dir = handle.status_view().state_dir;
     let state_file = state_dir.join("state.json");
 
     // Try the daemon first so it broadcasts RunRemoved.
@@ -1520,14 +1238,12 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
     // Direct fallback: daemon is unreachable.
     // Check status from state.json — if it still says "running", the daemon
     // crashed mid-run. Refuse removal to avoid surprise data loss.
-    let mut gremlin = Gremlin::from(id).map_err(|e| {
-        if !state_dir.is_dir() || !state_file.is_file() {
-            return format!("gremlin {id} is already removed");
-        }
-        format!("gremlin {id}: {e}")
-    })?;
+    if !state_dir.is_dir() || !state_file.is_file() {
+        return Err(format!("gremlin {id} is already removed"));
+    }
+    let mut gremlin = handle;
 
-    if gremlin.state.read_str("status") == "running" {
+    if gremlin.status_view().status == "running" {
         return Err(format!(
             "gremlin {id} shows running in state — daemon may have crashed; use `gremlins stop {id}` first if the daemon is still running"
         ));
@@ -1546,7 +1262,7 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
 async fn rm_all(purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    let entries = state::list_state_dirs();
+    let entries = list_runs();
     if entries.is_empty() {
         return Ok(());
     }
@@ -1555,9 +1271,9 @@ async fn rm_all(purge: bool) -> Result<(), String> {
     let mut skipped = 0usize;
     let mut executor_reachable: Option<bool> = None;
 
-    for (id, state_json_path) in &entries {
-        let (outcome, next_reachable) =
-            rm_all_entry(id, state_json_path, executor_reachable, purge).await;
+    for entry in &entries {
+        let id = &entry.view.id;
+        let (outcome, next_reachable) = rm_all_entry(&entry.view, executor_reachable, purge).await;
         executor_reachable = next_reachable;
         match outcome {
             RmAllEntry::Removed => removed += 1,
@@ -1589,29 +1305,12 @@ enum RmAllEntry {
 /// remove it. Returns the outcome and the (possibly updated) executor
 /// reachability flag so the caller can thread it across iterations.
 async fn rm_all_entry(
-    id: &str,
-    state_json_path: &Path,
+    view: &GremlinStatus,
     mut executor_reachable: Option<bool>,
     purge: bool,
 ) -> (RmAllEntry, Option<bool>) {
-    let Some(state_dir) = state_json_path.parent() else {
-        return (RmAllEntry::Ignored, executor_reachable);
-    };
-
-    // Skip entries that have already been `clean --keep`'d.
-    if state_dir.join("closed").is_file() {
-        return (RmAllEntry::Ignored, executor_reachable);
-    }
-
-    // Read status from state.json.
-    let state_map = read_state_object(state_json_path);
-    let status = state_map
-        .as_ref()
-        .and_then(|m| m.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-
-    match status {
+    let id = view.id.as_str();
+    match view.status.as_str() {
         "done" | "stopped" => {
             // Terminal — safe to remove.
         }
@@ -1687,24 +1386,18 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let state_store = FileSystemStateStore::open(id)
+    let handle = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = state_store.root_dir().to_path_buf();
+    let state_dir = handle.status_view().state_dir;
     let state_file = state_dir.join("state.json");
 
-    let gremlin = match Gremlin::from(id) {
-        Ok(g) => g,
-        Err(e) => {
-            if !state_dir.is_dir() || !state_file.is_file() {
-                println!("gremlin {id} is already cleaned");
-                return Ok(());
-            }
-            return Err(format!("gremlin {id}: {e}"));
-        }
-    };
+    if !state_dir.is_dir() || !state_file.is_file() {
+        println!("gremlin {id} is already cleaned");
+        return Ok(());
+    }
+    let mut gremlin = handle;
 
-    let status = gremlin.state.read_str("status");
-    if status == "running" {
+    if gremlin.status_view().status == "running" {
         match is_live_in_executor(id).await {
             Ok(true) => {
                 return Err(format!(
@@ -1719,7 +1412,6 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
     // Load clean_cmds from the run's hermetic definition snapshot — no
     // bootstrap.env sourcing, no client build, no stage traversal. Clean
     // commands must run even when the full runtime init would fail.
-    let mut gremlin = gremlin;
     if let Err(e) = gremlin.attach_clean_cmds() {
         log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
     }
@@ -1734,26 +1426,32 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn read_land_definition(
-    store: &dyn StateStore,
+    gremlin: &Gremlin,
+    default_model: Option<&str>,
+) -> Result<StaticDefinition, String> {
+    read_land_definition_bytes(gremlin.definition_bytes(), &gremlin.id, default_model)
+}
+
+fn read_land_definition_bytes(
+    definition_result: Result<Vec<u8>, DefinitionReadError>,
     id: &str,
     default_model: Option<&str>,
 ) -> Result<StaticDefinition, String> {
-    // The committed revision is authoritative; the alias may be stale or absent.
-    let bytes = match store.state_tree().get("definition_revision") {
-        Some(Value::String(revision)) => store
-            .read_definition_revision(revision)
-            .map_err(|e| format!("gremlin {id}: failed to read definition revision: {e}"))?,
-        Some(_) => return Err(format!("gremlin {id}: invalid definition_revision")),
-        None => {
-            let mut blob = store
-                .open("definition.json", BlobMode::Read)
-                .map_err(|e| format!("gremlin {id}: definition snapshot not found: {e}"))?;
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut blob, &mut bytes)
-                .map_err(|e| format!("gremlin {id}: failed to read definition snapshot: {e}"))?;
-            bytes
-        }
-    };
+    let bytes = definition_result.map_err(|error| {
+        let error = match error {
+            DefinitionReadError::InvalidRevision => "invalid definition_revision".to_owned(),
+            DefinitionReadError::Revision(detail) => {
+                format!("failed to read definition revision: {detail}")
+            }
+            DefinitionReadError::Open(detail) => {
+                format!("definition snapshot not found: {detail}")
+            }
+            DefinitionReadError::Read(detail) => {
+                format!("failed to read definition snapshot: {detail}")
+            }
+        };
+        format!("gremlin {id}: {error}")
+    })?;
     StaticDefinition::from_expanded_bytes(&bytes, None, default_model)
         .map_err(|e| format!("gremlin {id}: failed to load definition: {e}"))
 }
@@ -1765,15 +1463,16 @@ async fn land(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let store = FileSystemStateStore::open(id)
+    let gremlin = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = store.root_dir().to_path_buf();
+    let view = gremlin.status_view();
+    let state_dir = &view.state_dir;
 
     let default_model = config::global_config()
         .ok()
         .and_then(|c| c.default_model().map(String::from));
 
-    let definition = read_land_definition(&store, id, default_model.as_deref())?;
+    let definition = read_land_definition(&gremlin, default_model.as_deref())?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -1787,9 +1486,7 @@ async fn land(id: &str) -> Result<(), String> {
         }
     };
 
-    let raw = store.state_tree();
-
-    if raw.get("status").and_then(Value::as_str) == Some("running") {
+    if view.status == "running" {
         match is_live_in_executor(id).await {
             Ok(true) => {
                 return Err(format!(
@@ -1801,21 +1498,11 @@ async fn land(id: &str) -> Result<(), String> {
         }
     }
 
-    let project_root = {
-        let from_state = raw
-            .get("project_root")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if from_state.is_empty() {
-            config::project_root()
-        } else {
-            PathBuf::from(from_state)
-        }
-    };
-    let workdir = raw.get("workdir").and_then(Value::as_str).unwrap_or("");
-    let worktree = (!workdir.is_empty()).then(|| PathBuf::from(workdir));
+    let project_root = &view.project_root;
+    let worktree = (!view.workdir.as_os_str().is_empty()).then_some(view.workdir.as_path());
 
-    let prepared = prepare_exec(&exec, &store, &store, "", &HashMap::new())
+    let prepared = gremlin
+        .prepare_land_exec(&exec)
         .await
         .map_err(|e| format!("gremlin {id}: {e}"))?;
 
@@ -1828,12 +1515,7 @@ async fn land(id: &str) -> Result<(), String> {
         std::env::current_dir().map_err(|e| format!("failed to get current directory: {e}"))?;
 
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.extend(system_env(
-        id,
-        &project_root,
-        worktree.as_deref(),
-        &state_dir,
-    ));
+    env.extend(system_env(id, project_root, worktree, state_dir));
     for (k, v) in &prepared.substitution_env {
         env.insert(k.clone(), v.clone());
     }
@@ -1883,58 +1565,6 @@ async fn bundle(definition: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// In the direct/fallback paths the executor isn't running, so any gremlin
-/// whose state.json says "running" is definitively orphaned.
-fn direct_status_display(state: &serde_json::Map<String, Value>, field: &str) -> String {
-    direct_status_display_value(state.get(field))
-}
-
-fn direct_status_display_value(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(s)) if s == "running" => "orphan".to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(v) => v.to_string(),
-    }
-}
-
-fn field_display(state: &StateData, field: &str) -> String {
-    value_display(state.read_field(field).as_ref())
-}
-
-fn map_field_display(state: &serde_json::Map<String, Value>, field: &str) -> String {
-    value_display(state.get(field))
-}
-
-fn value_display(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(value)) => value.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(value) => value.to_string(),
-    }
-}
-
-fn read_state_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    match value {
-        Value::Object(map) if !map.is_empty() => Some(map),
-        _ => None,
-    }
-}
-
-fn definition_display_name(state: &StateData) -> String {
-    let recorded = field_display(state, "definition_path");
-    if let Some(stem) = Path::new(&recorded)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-    {
-        return stem.to_string();
-    }
-    field_display(state, "kind")
-}
 
 // ---------------------------------------------------------------------------
 // print_table
@@ -2779,6 +2409,7 @@ mod tests {
     }
 
     use super::*;
+    use gremlins::executor::gremlin::GremlinConfig;
     use gremlins::schemas::bootstrap::{InputSource, InputSources};
     use std::fs;
 
@@ -2795,101 +2426,118 @@ mod tests {
         serde_json::to_vec(&definition).unwrap()
     }
 
-    #[test]
-    fn land_definition_uses_committed_revision_with_stale_or_missing_alias() {
-        for stale_alias in [true, false] {
-            let tmp = tempfile::tempdir().unwrap();
+    struct LandSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        root: tempfile::TempDir,
+        previous_root: Option<std::ffi::OsString>,
+    }
+
+    impl LandSandbox {
+        fn new() -> Self {
+            let lock = tui::test_support::CONFIG_ENV_LOCK.lock().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(root.path().join("config")).unwrap();
             fs::write(
-                tmp.path().join("state.json"),
-                r#"{"definition_revision":"rev-1"}"#,
+                root.path().join("config/settings.yaml"),
+                "default-model: openai/gpt-4\n",
             )
             .unwrap();
-            fs::create_dir(tmp.path().join("definition-revisions")).unwrap();
-            fs::write(
-                tmp.path().join("definition-revisions/rev-1.json"),
-                land_definition_fixture(true),
-            )
-            .unwrap();
-            if stale_alias {
-                fs::write(
-                    tmp.path().join("definition.json"),
-                    land_definition_fixture(false),
-                )
-                .unwrap();
+            let previous_root = std::env::var_os("GREMLINS_SANDBOX_ROOT");
+            std::env::set_var("GREMLINS_SANDBOX_ROOT", root.path());
+            gremlins::config::clear_global();
+            Self {
+                _lock: lock,
+                root,
+                previous_root,
             }
-            let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-            let definition = read_land_definition(&store, "test", None).unwrap();
-            assert!(definition.land().is_some());
+        }
+
+        fn gremlin(&self, with_land: bool) -> Gremlin {
+            let definition = StaticDefinition::from_expanded_bytes(
+                &land_definition_fixture(with_land),
+                None,
+                None,
+            )
+            .unwrap();
+            Gremlin::init(
+                "land-test",
+                &self.root.path().join("land-test.yaml"),
+                &definition,
+                &HashMap::new(),
+                None,
+                &GremlinConfig {
+                    ephemeral: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for LandSandbox {
+        fn drop(&mut self) {
+            match &self.previous_root {
+                Some(root) => std::env::set_var("GREMLINS_SANDBOX_ROOT", root),
+                None => std::env::remove_var("GREMLINS_SANDBOX_ROOT"),
+            }
+            gremlins::config::clear_global();
         }
     }
 
     #[test]
-    fn land_definition_legacy_alias_without_revision() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("state.json"), "{}").unwrap();
-        fs::write(
-            tmp.path().join("definition.json"),
-            land_definition_fixture(true),
-        )
-        .unwrap();
-        let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-        assert!(read_land_definition(&store, "test", None)
+    fn land_definition_reads_initialized_gremlin_snapshot() {
+        let sandbox = LandSandbox::new();
+        let gremlin = sandbox.gremlin(true);
+        let bytes = gremlin.definition_bytes().unwrap();
+        assert!(StaticDefinition::from_expanded_bytes(&bytes, None, None)
+            .unwrap()
+            .land()
+            .is_some());
+        assert!(read_land_definition(&gremlin, None)
             .unwrap()
             .land()
             .is_some());
     }
 
     #[test]
-    fn land_definition_missing_or_malformed_revision_never_falls_back() {
-        for revision in [
-            serde_json::json!("missing"),
-            serde_json::json!(""),
-            serde_json::json!("../definition"),
-            Value::Null,
-            serde_json::json!(42),
-            serde_json::json!({}),
-            serde_json::json!([]),
+    fn land_definition_preserves_typed_read_errors() {
+        for (error, expected) in [
+            (
+                DefinitionReadError::InvalidRevision,
+                "invalid definition_revision",
+            ),
+            (
+                DefinitionReadError::Revision("revision detail".into()),
+                "failed to read definition revision: revision detail",
+            ),
+            (
+                DefinitionReadError::Open("open detail".into()),
+                "definition snapshot not found: open detail",
+            ),
+            (
+                DefinitionReadError::Read("read detail".into()),
+                "failed to read definition snapshot: read detail",
+            ),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
-            fs::write(
-                tmp.path().join("state.json"),
-                serde_json::to_vec(&serde_json::json!({"definition_revision": revision})).unwrap(),
-            )
-            .unwrap();
-            fs::write(
-                tmp.path().join("definition.json"),
-                land_definition_fixture(true),
-            )
-            .unwrap();
-            let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-            assert!(
-                read_land_definition(&store, "test", None).is_err(),
-                "{revision}"
-            );
+            let error = match read_land_definition_bytes(Err(error), "land-test", None) {
+                Err(error) => error,
+                Ok(_) => panic!("expected a definition read error"),
+            };
+            assert_eq!(error, format!("gremlin land-test: {expected}"));
         }
     }
 
     #[test]
-    fn land_definition_malformed_revision_contents_never_fall_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp.path().join("state.json"),
-            r#"{"definition_revision":"rev-1"}"#,
-        )
-        .unwrap();
-        fs::create_dir(tmp.path().join("definition-revisions")).unwrap();
-        fs::write(
-            tmp.path().join("definition-revisions/rev-1.json"),
-            "not a definition",
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("definition.json"),
-            land_definition_fixture(true),
-        )
-        .unwrap();
-        let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-        assert!(read_land_definition(&store, "test", None).is_err());
+    fn land_exec_prepares_through_gremlin_handle() {
+        let sandbox = LandSandbox::new();
+        let gremlin = sandbox.gremlin(true);
+        let definition = read_land_definition(&gremlin, None).unwrap();
+        let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
+            panic!("expected land exec");
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prepared = runtime.block_on(gremlin.prepare_land_exec(&stage)).unwrap();
+        assert_eq!(prepared.cmds, ["echo committed"]);
     }
 
     #[test]
@@ -3208,22 +2856,6 @@ mod tests {
         assert!(id.is_none());
         assert!(all);
         assert!(!purge);
-    }
-
-    // --- rm_all_entry closed marker skip ---
-
-    #[tokio::test]
-    async fn rm_all_entry_skips_closed_marker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state_dir = tmp.path().join("gr-test-0001");
-        fs::create_dir_all(&state_dir).unwrap();
-        let state_json = state_dir.join("state.json");
-        fs::write(&state_json, r#"{"id":"gr-test-0001","status":"done"}"#).unwrap();
-        // Touch the closed marker.
-        fs::write(state_dir.join("closed"), "").unwrap();
-
-        let (outcome, _) = rm_all_entry("gr-test-0001", &state_json, None, false).await;
-        assert!(matches!(outcome, RmAllEntry::Ignored));
     }
 
     // --- copilot login parsing ---
