@@ -40,6 +40,9 @@ impl StageInvocation {
             .with_run(run_id)
             .with_stage(name)
             .with_stage_run_id(&stage_run_id);
+        if !stage_type.is_empty() {
+            corr_id = corr_id.with_stage_type(stage_type);
+        }
         if let Some(turn) = turn.filter(|t| !t.is_empty()) {
             corr_id = corr_id.with_turn_token(turn);
         }
@@ -83,5 +86,50 @@ impl StageInvocation {
 impl Drop for StageInvocation {
     fn drop(&mut self) {
         self.publish(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invocation_corr_id_carries_stage_type() {
+        let run = format!("stage-type-{}", super::super::state::token_hex(16));
+        let (_subscription, mut events) = gremlins_magic_bus::subscribe_run(&run);
+        let invocation = StageInvocation::enter(&run, "worker", "exec");
+        assert_eq!(invocation.corr_id().stage_type(), Some("exec"));
+        assert_eq!(invocation.corr_id().with_turn(1).stage_type(), Some("exec"));
+        let gremlins_magic_bus::Recv::Event(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("timed out waiting for opening boundary")
+        else {
+            panic!("missing opening boundary");
+        };
+        assert_eq!(event.corr_id().stage_type(), Some("exec"));
+        assert!(matches!(
+            event.kind(),
+            EventKind::StageBoundary { active: true, .. }
+        ));
+        drop(invocation);
+        let gremlins_magic_bus::Recv::Event(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("timed out waiting for closing boundary")
+        else {
+            panic!("missing closing boundary");
+        };
+        assert_eq!(event.corr_id().stage_type(), Some("exec"));
+        assert!(matches!(
+            event.kind(),
+            EventKind::StageBoundary { active: false, .. }
+        ));
+    }
+
+    #[test]
+    fn empty_stage_type_is_omitted() {
+        let invocation = StageInvocation::enter("untyped-invocation", "worker", "");
+        assert_eq!(invocation.corr_id().stage_type(), None);
     }
 }

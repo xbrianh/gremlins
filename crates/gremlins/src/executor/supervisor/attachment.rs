@@ -177,10 +177,19 @@ fn watch_effect(
     }
 }
 
+/// Apply the watch filter to both the display frame and lifecycle effect.
+fn watch_dispatch(
+    dispatch: &DispatchEvent<EventKind>,
+    filter: &gremlins_magic_bus::CorrId,
+) -> (Option<Value>, WatchEffect) {
+    let frame = watch_frame(dispatch, filter);
+    let effect = watch_effect(dispatch, filter);
+    (frame, effect)
+}
+
 async fn write_history(
     writer: &SharedWriter,
     filter: &gremlins_magic_bus::CorrId,
-    metadata: &WatchMetadata,
     history: HistorySnapshot<EventKind>,
     tails: Vec<Value>,
 ) -> Result<bool, String> {
@@ -204,8 +213,8 @@ async fn write_history(
     let mut run_terminal = false;
     let mut invocation_terminal = false;
     for dispatch in history.events {
-        let frame = metadata.frame(&dispatch, filter);
-        match watch_effect(&dispatch, filter) {
+        let (frame, effect) = watch_dispatch(&dispatch, filter);
+        match effect {
             WatchEffect::None => {}
             WatchEffect::RunStarted => run_terminal = false,
             WatchEffect::RunEnded => run_terminal = true,
@@ -230,14 +239,13 @@ async fn write_history(
 async fn forward_watch(
     writer: &SharedWriter,
     filter: &gremlins_magic_bus::CorrId,
-    metadata: &WatchMetadata,
     event: Recv<EventKind>,
 ) -> Result<bool, String> {
     match event {
         Recv::Event(dispatch) => {
-            let frame = metadata.frame(&dispatch, filter);
+            let (frame, effect) = watch_dispatch(&dispatch, filter);
             let terminal = matches!(
-                watch_effect(&dispatch, filter),
+                effect,
                 WatchEffect::RunEnded | WatchEffect::InvocationClosed
             );
             if let Some(frame) = frame {
@@ -305,73 +313,6 @@ fn watch_filter(request: &Value) -> Result<(gremlins_magic_bus::CorrId, bool), S
     Ok((filter, replay))
 }
 
-#[derive(Default)]
-struct WatchMetadata {
-    stage_types: std::sync::Mutex<std::collections::HashMap<(String, String, String), String>>,
-}
-
-impl WatchMetadata {
-    fn record_boundary(
-        &self,
-        dispatch: &DispatchEvent<EventKind>,
-        filter: &gremlins_magic_bus::CorrId,
-    ) {
-        let EventKind::StageBoundary {
-            id,
-            stage,
-            stage_run_id,
-            stage_type,
-            ..
-        } = dispatch.kind()
-        else {
-            return;
-        };
-        let corr = dispatch.corr_id();
-        if corr.matches_prefix(filter)
-            && corr.run() == Some(id.as_str())
-            && corr.stage() == Some(stage.as_str())
-            && corr.stage_run_id() == Some(stage_run_id.as_str())
-        {
-            self.stage_types
-                .lock()
-                .expect("watch metadata poisoned")
-                .insert(
-                    (id.clone(), stage.clone(), stage_run_id.clone()),
-                    stage_type.clone(),
-                );
-        }
-    }
-
-    fn frame(
-        &self,
-        dispatch: &DispatchEvent<EventKind>,
-        filter: &gremlins_magic_bus::CorrId,
-    ) -> Option<Value> {
-        let mut frame = watch_frame(dispatch, filter)?;
-        self.record_boundary(dispatch, filter);
-        let corr = dispatch.corr_id();
-        if let (Some(run), Some(stage), Some(invocation)) =
-            (corr.run(), corr.stage(), corr.stage_run_id())
-        {
-            let key = (run.to_owned(), stage.to_owned(), invocation.to_owned());
-            let mut types = self.stage_types.lock().expect("watch metadata poisoned");
-            if let Some(stage_type) = dispatch
-                .stage_type()
-                .or_else(|| types.get(&key).map(String::as_str))
-            {
-                frame["stage_type"] = serde_json::json!(stage_type);
-            }
-            if matches!(
-                dispatch.kind(),
-                EventKind::StageBoundary { active: false, .. }
-            ) {
-                types.remove(&key);
-            }
-        }
-        Some(frame)
-    }
-}
-
 fn watch_frame(
     dispatch: &DispatchEvent<EventKind>,
     filter: &gremlins_magic_bus::CorrId,
@@ -407,10 +348,19 @@ fn watch_frame(
     if let Some(stage_run_id) = corr.stage_run_id() {
         frame["stage_run_id"] = serde_json::json!(stage_run_id);
     }
+    apply_watch_stage_type_fallback(&mut frame, corr);
     if let Some(turn) = corr.turn_token() {
         frame["correlation_turn"] = serde_json::json!(turn);
     }
     Some(frame)
+}
+
+fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &gremlins_magic_bus::CorrId) {
+    if frame.get("stage_type").is_none() {
+        if let Some(stage_type) = corr.stage_type() {
+            frame["stage_type"] = serde_json::json!(stage_type);
+        }
+    }
 }
 
 fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &gremlins_magic_bus::CorrId) -> bool {
@@ -421,27 +371,12 @@ fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &gremlins_magic_bu
         )
 }
 
-async fn write_watch_history_with_tails(
-    writer: &SharedWriter,
-    filter: &gremlins_magic_bus::CorrId,
-    history: HistorySnapshot<EventKind>,
-    metadata: &WatchMetadata,
-    tails: Vec<Value>,
-) -> Result<bool, String> {
-    // A retained closing boundary remains authoritative when entry was evicted.
-    // Collect before writing so earlier retained chunks carry the same identity.
-    for dispatch in &history.events {
-        metadata.record_boundary(dispatch, filter);
-    }
-    write_history(writer, filter, metadata, history, tails).await
-}
-
 /// Observe native history/live events without acquiring an input lease.
 /// Shared entry point for control and verified auxiliary socket dispatch.
 pub(crate) async fn handle_watch(
     request: &Value,
     registry: &Arc<RunRegistry>,
-    mut reader: BufReader<OwnedReadHalf>,
+    reader: BufReader<OwnedReadHalf>,
     writer: &SharedWriter,
 ) {
     if let Some(error) = retired_target_error(request) {
@@ -472,7 +407,7 @@ pub(crate) async fn handle_watch(
     // consume its lag-tolerant capacity.
     let selection = filter.clone();
     let accepts = move |event: &DispatchEvent<EventKind>| watch_accepts(event, &selection);
-    let (sub, mut rx, history) = if replay {
+    let (sub, rx, history) = if replay {
         let (sub, rx, history) = bus
             .subscribe_with_history_filtered(registration, accepts)
             .expect("valid watch subscription");
@@ -484,6 +419,33 @@ pub(crate) async fn handle_watch(
         (sub, rx, None)
     };
     let _guard = BusSubGuard::new(sub);
+    let context = WatchContext {
+        writer,
+        registry,
+        filter: &filter,
+    };
+    stream_watch(reader, context, rx, history, replay).await;
+}
+
+struct WatchContext<'a> {
+    writer: &'a SharedWriter,
+    registry: &'a Arc<RunRegistry>,
+    filter: &'a gremlins_magic_bus::CorrId,
+}
+
+async fn stream_watch(
+    mut reader: BufReader<OwnedReadHalf>,
+    context: WatchContext<'_>,
+    mut rx: gremlins_magic_bus::ReceiverHalf<EventKind>,
+    history: Option<HistorySnapshot<EventKind>>,
+    replay: bool,
+) {
+    let WatchContext {
+        writer,
+        registry,
+        filter,
+    } = context;
+    let id = filter.run().expect("validated watch id");
     if writer
         .write_json_line(&serde_json::json!({
             "type": "watched", "id": id, "scope": "run", "replay": replay,
@@ -494,16 +456,15 @@ pub(crate) async fn handle_watch(
     {
         return;
     }
-    let metadata = WatchMetadata::default();
     if let Some(history) = history {
         // Registration and the history cut precede all persistence I/O. Live
         // events remain queued with their original bus sequences during reads.
         let tails = if history.complete {
             Vec::new()
         } else {
-            super::persisted::watch_tails(&filter, registry).await
+            super::persisted::watch_tails(filter, registry).await
         };
-        match write_watch_history_with_tails(writer, &filter, history, &metadata, tails).await {
+        match write_history(writer, filter, history, tails).await {
             Ok(false) => {}
             Ok(true) | Err(_) => return,
         }
@@ -521,7 +482,7 @@ pub(crate) async fn handle_watch(
             }
             event = rx.recv() => {
                 if !matches!(
-                    forward_watch(writer, &filter, &metadata, event).await,
+                    forward_watch(writer, filter, event).await,
                     Ok(false)
                 ) {
                     break;
@@ -567,531 +528,5 @@ fn event_run_id_matches(kind: &EventKind, target: &str) -> bool {
 }
 
 #[cfg(test)]
-mod routing_tests {
-    use super::*;
-
-    #[test]
-    fn watch_rejects_invalid_selectors_without_broadening() {
-        for invalid in [
-            serde_json::json!(null),
-            serde_json::json!(""),
-            serde_json::json!(7),
-            serde_json::json!({}),
-        ] {
-            for key in ["id", "stage", "stage_run_id", "scope"] {
-                let mut request = serde_json::json!({"id": "watch-test"});
-                request[key] = invalid.clone();
-                assert!(watch_filter(&request).is_err(), "{request}");
-            }
-        }
-        assert!(
-            watch_filter(&serde_json::json!({"id": "watch-test", "scope": "conversation"}))
-                .is_err()
-        );
-        assert!(watch_filter(&serde_json::json!({"id": "watch-test", "target": {}})).is_err());
-        assert!(
-            retired_target_error(&serde_json::json!({"target": {"execution_id": "old"}})).is_some()
-        );
-    }
-
-    #[tokio::test]
-    async fn watch_running_invocation_type_survives_evicted_entry_and_turn_started() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        for stage_type in [
-            Some("agent"),
-            Some("exec"),
-            Some("sequence"),
-            Some("parallel"),
-            Some("unknown"),
-            None,
-        ] {
-            let bus = Bus::with_history_limits(1, 1)
-                .with_invocation_metadata(EventKind::invocation_metadata);
-            let filter = CorrId::new().with_run("running-watch");
-            let corr = filter
-                .clone()
-                .with_stage("worker")
-                .with_stage_run_id("one")
-                .with_turn_token("caller-turn");
-            let boundary = |active| {
-                DispatchEvent::new(
-                    corr.clone(),
-                    EventKind::StageBoundary {
-                        id: "running-watch".into(),
-                        stage: "worker".into(),
-                        stage_run_id: "one".into(),
-                        stage_type: stage_type.unwrap_or("unknown").into(),
-                        active,
-                    },
-                )
-            };
-            if stage_type.is_some() {
-                bus.emit(boundary(true));
-            }
-            bus.emit(DispatchEvent::new(
-                corr.clone(),
-                EventKind::TurnStarted {
-                    stage_run_id: "one".into(),
-                },
-            ));
-            bus.emit(DispatchEvent::new(
-                corr.clone(),
-                EventKind::StreamChunk {
-                    text: "retained".into(),
-                },
-            ));
-            let (_, mut rx, history) = bus
-                .subscribe_with_history(SubscriberRegistration::lag_tolerant(filter.clone(), 256))
-                .unwrap();
-            assert!(!history.complete);
-            assert_eq!(history.events.len(), 1);
-            assert!(matches!(
-                history.events[0].kind(),
-                EventKind::StreamChunk { .. }
-            ));
-            let cut = history.through_sequence;
-            let metadata = WatchMetadata::default();
-            for dispatch in &history.events {
-                metadata.record_boundary(dispatch, &filter);
-            }
-            let retained = metadata.frame(&history.events[0], &filter).unwrap();
-            assert_eq!(retained["type"], "stream_chunk");
-            assert_eq!(retained["sequence"], cut);
-            assert_eq!(
-                retained.get("stage_type").and_then(Value::as_str),
-                stage_type
-            );
-            bus.emit_async(DispatchEvent::new(
-                corr.clone(),
-                EventKind::StreamChunk {
-                    text: "live".into(),
-                },
-            ))
-            .await;
-            let Recv::Event(event) = rx.recv().await else {
-                panic!("missing chunk")
-            };
-            let live = metadata.frame(&event, &filter).unwrap();
-            assert_eq!(live["sequence"], cut + 1);
-            assert_eq!(live.get("stage_type").and_then(Value::as_str), stage_type);
-            assert_eq!(live["stage_run_id"], "one");
-            assert_eq!(live["correlation_turn"], "caller-turn");
-            // Other stages, invocations, and descendant runs cannot inherit this type.
-            for unrelated in [
-                corr.clone().with_stage("other"),
-                corr.clone().with_stage_run_id("two"),
-                corr.clone().with_run("running-watch:child"),
-            ] {
-                bus.emit(DispatchEvent::new(
-                    unrelated,
-                    EventKind::StreamChunk {
-                        text: "unknown".into(),
-                    },
-                ));
-                let gremlins_magic_bus::Recv::Event(event) = rx.recv().await else {
-                    panic!("missing chunk")
-                };
-                assert!(metadata
-                    .frame(&event, &filter)
-                    .unwrap()
-                    .get("stage_type")
-                    .is_none());
-            }
-            if stage_type.is_some() {
-                bus.emit(boundary(false));
-                let _ = rx.recv().await;
-                bus.emit(DispatchEvent::new(
-                    corr.clone(),
-                    EventKind::StreamChunk {
-                        text: "after close".into(),
-                    },
-                ));
-                let gremlins_magic_bus::Recv::Event(event) = rx.recv().await else {
-                    panic!("missing chunk")
-                };
-                assert!(event.stage_type().is_none());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn watch_truncated_replay_uses_closing_boundary_without_guessing_agents() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        for stage_type in ["agent", "exec", "sequence", "parallel", "unknown"] {
-            let bus = Bus::with_history_limits(2, 2);
-            let filter = CorrId::new().with_run("truncated-watch");
-            let corr = filter
-                .clone()
-                .with_stage("worker")
-                .with_stage_run_id("one")
-                .with_turn_token("caller-turn");
-            let boundary = |active| {
-                DispatchEvent::new(
-                    corr.clone(),
-                    EventKind::StageBoundary {
-                        id: "truncated-watch".into(),
-                        stage: "worker".into(),
-                        stage_run_id: "one".into(),
-                        stage_type: stage_type.into(),
-                        active,
-                    },
-                )
-            };
-            bus.emit(boundary(true));
-            bus.emit(DispatchEvent::new(
-                corr.clone(),
-                EventKind::StreamChunk {
-                    text: "retained".into(),
-                },
-            ));
-            bus.emit(boundary(false));
-            let (_, _, history) = bus
-                .subscribe_with_history(SubscriberRegistration::lag_tolerant(filter.clone(), 256))
-                .unwrap();
-            assert!(!history.complete);
-            assert_eq!(history.events.len(), 2);
-            let metadata = WatchMetadata::default();
-            for dispatch in &history.events {
-                metadata.record_boundary(dispatch, &filter);
-            }
-            let chunk = metadata.frame(&history.events[0], &filter).unwrap();
-            assert_eq!(chunk["type"], "stream_chunk");
-            assert_eq!(chunk["sequence"], 2);
-            assert_eq!(chunk["stage_type"], stage_type);
-            assert_eq!(chunk["stage_run_id"], "one");
-            assert_eq!(chunk["correlation_turn"], "caller-turn");
-            assert_eq!(
-                metadata.frame(&history.events[1], &filter).unwrap()["active"],
-                false
-            );
-            // Retrospective closing evidence must not classify later live frames.
-            let after_close = metadata
-                .frame(
-                    &DispatchEvent::new(
-                        corr.clone(),
-                        EventKind::StreamChunk {
-                            text: "after close".into(),
-                        },
-                    ),
-                    &filter,
-                )
-                .unwrap();
-            assert!(after_close.get("stage_type").is_none());
-            for unrelated in [
-                filter.clone().with_stage("worker").with_stage_run_id("two"),
-                CorrId::new()
-                    .with_run("truncated-watch:child")
-                    .with_stage("worker")
-                    .with_stage_run_id("one"),
-            ] {
-                let frame = metadata
-                    .frame(
-                        &DispatchEvent::new(
-                            unrelated,
-                            EventKind::StreamChunk {
-                                text: "unknown".into(),
-                            },
-                        ),
-                        &filter,
-                    )
-                    .unwrap();
-                assert!(frame.get("stage_type").is_none());
-            }
-        }
-        {
-            let corr = gremlins_magic_bus::CorrId::new()
-                .with_run("unknown-watch")
-                .with_stage("worker")
-                .with_stage_run_id("one")
-                .with_turn_token("turn");
-            let chunk = DispatchEvent::new(
-                corr.clone(),
-                EventKind::StreamChunk {
-                    text: "retained".into(),
-                },
-            );
-            let frame = WatchMetadata::default().frame(&chunk, &corr).unwrap();
-            assert_eq!(frame["type"], "stream_chunk");
-            assert!(frame.get("stage_type").is_none());
-            assert_eq!(frame["stage_run_id"], "one");
-            assert_eq!(frame["correlation_turn"], "turn");
-
-            let tool = DispatchEvent::new(
-                corr.clone(),
-                EventKind::ToolResult {
-                    id: "tool-42".into(),
-                    name: "Bash".into(),
-                    call: "pwd".into(),
-                    output: "/work".into(),
-                },
-            );
-            let frame = watch_frame(&tool, &corr).unwrap();
-            assert_eq!(frame["id"], "tool-42");
-            assert_eq!(frame["run_id"], "unknown-watch");
-        }
-    }
-
-    #[test]
-    fn watch_stamped_closing_boundary_clears_fallback_metadata() {
-        use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
-        let filter = CorrId::new().with_run("closed-watch");
-        let corr = filter.clone().with_stage("worker").with_stage_run_id("one");
-        let bus =
-            Bus::with_history_limits(4, 4).with_invocation_metadata(EventKind::invocation_metadata);
-        for active in [true, false] {
-            bus.emit(DispatchEvent::new(
-                corr.clone(),
-                EventKind::StageBoundary {
-                    id: "closed-watch".into(),
-                    stage: "worker".into(),
-                    stage_run_id: "one".into(),
-                    stage_type: "exec".into(),
-                    active,
-                },
-            ));
-        }
-        let (_, _, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lossless(filter.clone()))
-            .unwrap();
-        let metadata = WatchMetadata::default();
-        for dispatch in &history.events {
-            // Exercise the replay prepass as well as envelope-stamped boundaries.
-            metadata.record_boundary(dispatch, &filter);
-        }
-        for dispatch in &history.events {
-            assert_eq!(dispatch.stage_type(), Some("exec"));
-            assert_eq!(
-                metadata.frame(dispatch, &filter).unwrap()["stage_type"],
-                "exec"
-            );
-        }
-        let frame = metadata
-            .frame(
-                &DispatchEvent::new(
-                    corr,
-                    EventKind::StreamChunk {
-                        text: "late".into(),
-                    },
-                ),
-                &filter,
-            )
-            .unwrap();
-        assert!(frame.get("stage_type").is_none());
-        assert!(metadata.stage_types.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn watch_boundary_metadata_requires_consistent_identity() {
-        use gremlins_magic_bus::CorrId;
-        let filter = CorrId::new().with_run("metadata-watch");
-        let corr = filter.clone().with_stage("worker").with_stage_run_id("one");
-        for (run, stage, invocation) in [
-            ("other", "worker", "one"),
-            ("metadata-watch", "container", "one"),
-            ("metadata-watch", "worker", "other"),
-        ] {
-            let metadata = WatchMetadata::default();
-            let bus = gremlins_magic_bus::Bus::with_history_limits(1, 1)
-                .with_invocation_metadata(EventKind::invocation_metadata);
-            let boundary = DispatchEvent::new(
-                corr.clone(),
-                EventKind::StageBoundary {
-                    id: run.into(),
-                    stage: stage.into(),
-                    stage_run_id: invocation.into(),
-                    stage_type: "agent".into(),
-                    active: true,
-                },
-            );
-            metadata.record_boundary(&boundary, &filter);
-            bus.emit(boundary);
-            bus.emit(DispatchEvent::new(
-                corr.clone(),
-                EventKind::StreamChunk {
-                    text: "chunk".into(),
-                },
-            ));
-            let (_, _, history) =
-                bus.subscribe_with_history(
-                    gremlins_magic_bus::SubscriberRegistration::lag_tolerant(filter.clone(), 16),
-                )
-                .unwrap();
-            assert!(history.events[0].stage_type().is_none());
-            let frame = metadata
-                .frame(
-                    &DispatchEvent::new(
-                        corr.clone(),
-                        EventKind::StreamChunk {
-                            text: "unclassified".into(),
-                        },
-                    ),
-                    &filter,
-                )
-                .unwrap();
-            assert!(frame.get("stage_type").is_none());
-        }
-    }
-
-    #[test]
-    fn watch_terminal_identity_and_restart_rules() {
-        use gremlins_magic_bus::CorrId;
-        let stage = CorrId::new().with_run("parent").with_stage("build");
-        let exact = stage.clone().with_stage_run_id("chosen");
-        for (
-            run,
-            payload_run,
-            corr_stage,
-            payload_stage,
-            invocation,
-            payload_invocation,
-            expected,
-        ) in [
-            (
-                "parent",
-                "parent",
-                "build",
-                "build",
-                "chosen",
-                "chosen",
-                WatchEffect::InvocationClosed,
-            ),
-            (
-                "parent:child",
-                "parent:child",
-                "build",
-                "build",
-                "chosen",
-                "chosen",
-                WatchEffect::InvocationClosed,
-            ),
-            (
-                "parent:childish",
-                "parent:childish",
-                "build",
-                "build",
-                "other",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "foreign",
-                "foreign",
-                "build",
-                "build",
-                "chosen",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "parent",
-                "other",
-                "build",
-                "build",
-                "chosen",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "parent:child",
-                "parent",
-                "build",
-                "build",
-                "chosen",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "parent",
-                "parent",
-                "other",
-                "build",
-                "chosen",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "parent",
-                "parent",
-                "build",
-                "other",
-                "chosen",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "parent",
-                "parent",
-                "build",
-                "build",
-                "other",
-                "chosen",
-                WatchEffect::None,
-            ),
-            (
-                "parent",
-                "parent",
-                "build",
-                "build",
-                "chosen",
-                "other",
-                WatchEffect::None,
-            ),
-        ] {
-            let dispatch = DispatchEvent::new(
-                CorrId::new()
-                    .with_run(run)
-                    .with_stage(corr_stage)
-                    .with_stage_run_id(invocation),
-                EventKind::StageBoundary {
-                    id: payload_run.into(),
-                    stage: payload_stage.into(),
-                    stage_run_id: payload_invocation.into(),
-                    stage_type: "agent".into(),
-                    active: false,
-                },
-            );
-            assert_eq!(watch_effect(&dispatch, &exact), expected);
-            assert_eq!(watch_effect(&dispatch, &stage), WatchEffect::None);
-        }
-        for (corr_run, payload_run, matches) in [
-            ("parent", "parent", true),
-            ("foreign", "parent", false),
-            ("parent", "foreign", false),
-            ("parent:child", "parent:child", false),
-            ("parent:child", "parent", false),
-            ("parent", "parent:child", false),
-        ] {
-            for kind in [
-                EventKind::RunStarted {
-                    id: payload_run.into(),
-                    definition: "test".into(),
-                    stage: "build".into(),
-                },
-                EventKind::RunStopped {
-                    id: payload_run.into(),
-                },
-                EventKind::RunCompleted {
-                    id: payload_run.into(),
-                    exit_code: 0,
-                },
-                EventKind::RunFailed {
-                    id: payload_run.into(),
-                    exit_code: 1,
-                    error: None,
-                },
-            ] {
-                let expected = if !matches {
-                    WatchEffect::None
-                } else if matches!(&kind, EventKind::RunStarted { .. }) {
-                    WatchEffect::RunStarted
-                } else {
-                    WatchEffect::RunEnded
-                };
-                let dispatch = DispatchEvent::new(CorrId::new().with_run(corr_run), kind);
-                for filter in [&exact, &stage] {
-                    assert_eq!(watch_effect(&dispatch, filter), expected);
-                }
-            }
-        }
-    }
-}
+#[path = "attachment_tests.rs"]
+mod routing_tests;

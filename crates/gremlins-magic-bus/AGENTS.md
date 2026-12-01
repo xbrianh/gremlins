@@ -107,12 +107,16 @@ run -> stage -> turn -> tool -> attempt
   legacy events without a stage-run id. A set filter requires an exact value.
   This field is routing metadata only; the bus does not attribute events at
   registration or dequeue time.
-- The tagged string form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>`,
-  in that fixed order. Legacy forms without `x` are unchanged,
+- Stage-type metadata semantics are canonical in
+  [`corr_id.rs`, “Stage type”](src/corr_id.rs). Keep that documentation authoritative
+  rather than duplicating the contract here or in other bus modules.
+- The tagged string form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`,
+  in that fixed order, with stage type last. Legacy forms without `y` are unchanged,
   with missing segments omitted. String values may contain `:` and `\`, escaped
   as `\:` and `\\` on render, so `to_string().parse::<CorrId>()` always
   round-trips. String segments must be non-empty.
-- `with_run`/`with_stage`/`with_tool`/`with_stage_run_id` panic on empty values; `try_parse` rejects
+- String builders (`with_run`, `with_stage`, `with_tool`, `with_stage_run_id`,
+  `with_turn_token`, `with_stage_type`) panic on empty values; `try_parse` rejects
   them with `ParseCorrIdError::EmptyValue`.
 
 ### Delivery policies
@@ -178,10 +182,9 @@ Bounded and lag-tolerant channels require a non-zero capacity
 ## Display and input boundary
 
 - The bus carries display and lifecycle events, not execution input or controller
-  ownership. `StageBoundary` identifies an invocation and its active lifetime;
-  envelopes/watch frames retain descriptive `stage_type` metadata.
-- `stage_type: "agent"` is not a writable capability or a liveness guarantee.
-  Bus events do not advertise writable/debugger-ready attachment capabilities.
+  ownership. `StageBoundary` identifies an invocation and its active lifetime.
+  For stage-type semantics, see the canonical “Stage type” section in
+  [`corr_id.rs`](src/corr_id.rs).
 - Passive `watch` consumes this output. Exact input is resolved separately by
   `gremlins::executor::supervisor::input`, which claims the live execution inbox;
   neither bus subscription nor replay authorizes input.
@@ -190,7 +193,7 @@ Bounded and lag-tolerant channels require a non-zero capacity
 
 - **No I/O or awaits under the state mutex.** Journal insertion, history snapshot
   cloning, subscription registration, routing, and nonblocking enqueue are atomic
-  under that lock. Retention and invocation metadata callbacks run before locking;
+  under that lock. The retention callback runs before locking;
   capacity waits happen after unlocking. The journal is in-memory only.
 - **Poison panics are intentional.** `.expect("bus state poisoned")` prevents
   silently continuing after a panic during journal/routing updates.
@@ -252,6 +255,6 @@ Global wiring lives in `concrete.rs`; the daemon uses it from
 |---|---|
 | Add a new delivery semantics | `policy.rs` + `subscriber.rs::SubscriberMailbox` |
 | Change how events are matched | `corr_id.rs::matches_prefix` |
-| Add a field to a correlation id | `corr_id.rs` (FIELD_TAGS, struct, builder, parser, Display) |
+| Add a field to a correlation id | `corr_id.rs` (struct, builders/accessors, FIELD_SEGMENTS tag/accessor table, parser) |
 | Add an event variant | `event_kind.rs::EventKind` |
 | Change global bus wiring | `concrete.rs::init_bus`, `subscribe_all`, `emit_event` |
