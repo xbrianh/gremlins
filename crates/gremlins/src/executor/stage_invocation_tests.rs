@@ -154,14 +154,58 @@ fn assert_active_boundaries(
     assert_eq!(active_invocations(store), expected);
 }
 
-fn assert_pair(events: &[DispatchEvent<EventKind>], run: &str, name: &str, kind: &str) {
+fn position(events: &[DispatchEvent<EventKind>], event: &DispatchEvent<EventKind>) -> usize {
+    // EventKind has no PartialEq; compare its complete serialized payload instead.
+    let payload = serde_json::to_value(event.kind()).expect("serialize event payload");
+    let mut matches = events.iter().enumerate().filter(|(_, candidate)| {
+        candidate.corr_id() == event.corr_id()
+            && candidate.ts().monotonic() == event.ts().monotonic()
+            && candidate.ts().wall() == event.ts().wall()
+            && serde_json::to_value(candidate.kind()).expect("serialize candidate payload")
+                == payload
+    });
+    let (index, _) = matches
+        .next()
+        .expect("event must be in the collected lossless subscription");
+    assert!(
+        matches.next().is_none(),
+        "event identity must be unambiguous"
+    );
+    index
+}
+
+#[test]
+fn position_distinguishes_payloads_with_identical_envelopes() {
+    let first = DispatchEvent::new(
+        CorrId::new().with_run("same-envelope"),
+        EventKind::RunStopped { id: "first".into() },
+    );
+    let second = DispatchEvent::with_timestamp(
+        first.corr_id().clone(),
+        EventKind::RunStopped {
+            id: "second".into(),
+        },
+        first.ts(),
+    );
+    let events = [second.clone(), first.clone()];
+    assert_eq!(position(&events, &first), 1);
+    assert_eq!(position(&events, &second), 0);
+}
+
+fn assert_pair(
+    events: &[DispatchEvent<EventKind>],
+    run: &str,
+    name: &str,
+    kind: &str,
+    all: &[DispatchEvent<EventKind>],
+) {
     assert_eq!(
         events.len(),
         2,
         "expected exactly one boundary pair: {events:?}"
     );
     assert_eq!(events[0].corr_id(), events[1].corr_id());
-    assert!(events[0].sequence() < events[1].sequence());
+    assert!(position(all, &events[0]) < position(all, &events[1]));
     for (event, expected_active) in events.iter().zip([true, false]) {
         let EventKind::StageBoundary {
             id,
@@ -191,8 +235,9 @@ fn assert_nested_pairs(events: &[DispatchEvent<EventKind>], run: &str, leaf: &st
         run,
         "outer",
         "sequence",
+        events,
     );
-    assert_pair(&events[1..3], run, leaf, kind);
+    assert_pair(&events[1..3], run, leaf, kind, events);
 }
 
 fn chat_fixture(
@@ -227,8 +272,8 @@ fn assert_exec_envelopes(events: &[DispatchEvent<EventKind>], pair: &[DispatchEv
         )
     }) {
         assert_eq!(event.corr_id(), pair[0].corr_id());
-        assert!(pair[0].sequence() < event.sequence());
-        assert!(event.sequence() < pair[1].sequence());
+        assert!(position(events, &pair[0]) < position(events, event));
+        assert!(position(events, event) < position(events, &pair[1]));
         match event.kind() {
             EventKind::ExecOutput {
                 is_stderr, text, ..
@@ -261,7 +306,7 @@ async fn exec_streams_and_logs_share_boundaries_on_success_and_failure() {
         assert_no_active_invocations(gremlin.state.store_ref());
         let events = bus.drain();
         let pair: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
-        assert_pair(&pair, gremlin.id.as_str(), "streams", "exec");
+        assert_pair(&pair, gremlin.id.as_str(), "streams", "exec", &events);
         assert_exec_envelopes(&events, &pair);
     }
 }
@@ -294,6 +339,7 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
         gremlin.id.as_str(),
         "repeat",
         "sequence",
+        &all,
     );
     let leaf_events = leaf.drain();
     let leaves: Vec<_> = leaf_events
@@ -302,8 +348,20 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
         .cloned()
         .collect();
     assert_eq!(leaves.len(), 4);
-    assert_pair(&leaves[..2], gremlin.id.as_str(), "leaf", "exec");
-    assert_pair(&leaves[2..], gremlin.id.as_str(), "leaf", "exec");
+    assert_pair(
+        &leaves[..2],
+        gremlin.id.as_str(),
+        "leaf",
+        "exec",
+        &leaf_events,
+    );
+    assert_pair(
+        &leaves[2..],
+        gremlin.id.as_str(),
+        "leaf",
+        "exec",
+        &leaf_events,
+    );
     for pair in leaves.chunks(2) {
         let selected: Vec<_> = leaf_events
             .iter()
@@ -338,7 +396,7 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
         .filter(|e| is_boundary(e))
         .cloned()
         .collect();
-    assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec");
+    assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec", &selected);
     assert_exec_envelopes(&selected, &pair);
 }
 
@@ -384,10 +442,10 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
         .filter(|e| is_boundary(e))
         .cloned()
         .collect();
-    assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec");
+    assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec", &events);
     assert_eq!(transition.corr_id(), pair[0].corr_id());
-    assert!(pair[0].sequence() < transition.sequence());
-    assert!(transition.sequence() < pair[1].sequence());
+    assert!(position(&events, &pair[0]) < position(&events, transition));
+    assert!(position(&events, transition) < position(&events, &pair[1]));
     assert_eq!(
         selected
             .iter()
@@ -407,7 +465,11 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
         .filter(|event| matches!(event.kind(), EventKind::StageTransition { .. }))
         .collect();
     assert_eq!(invocation_transitions.len(), 1);
-    assert_eq!(invocation_transitions[0].sequence(), transition.sequence());
+    assert_eq!(invocation_transitions[0].corr_id(), transition.corr_id());
+    assert_eq!(
+        position(&events, invocation_transitions[0]),
+        position(&events, transition)
+    );
     let mut exact = Subscription::new(transition.corr_id().clone());
     run_stage(&node, &mut gremlin).await.unwrap();
     assert_no_active_invocations(gremlin.state.store_ref());
@@ -430,7 +492,8 @@ async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
     let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
     run_stage(&node, &mut gremlin).await.unwrap();
     assert_no_active_invocations(gremlin.state.store_ref());
-    assert_pair(&bus.boundaries(), gremlin.id.as_str(), "skip", "sequence");
+    let events = bus.boundaries();
+    assert_pair(&events, gremlin.id.as_str(), "skip", "sequence", &events);
 }
 
 #[tokio::test]
@@ -467,18 +530,48 @@ async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
         gremlin.id.as_str(),
         "outer",
         "sequence",
+        &events,
     );
-    assert_pair(&events[1..3], gremlin.id.as_str(), "guarded", "sequence");
-    assert_pair(&events[3..5], gremlin.id.as_str(), "sibling", "exec");
-    assert!(events
-        .windows(2)
-        .all(|pair| pair[0].sequence() < pair[1].sequence()));
-    assert!(skipped.boundaries().is_empty());
     assert_pair(
-        &sibling.boundaries(),
+        &events[1..3],
+        gremlin.id.as_str(),
+        "guarded",
+        "sequence",
+        &events,
+    );
+    assert_pair(
+        &events[3..5],
         gremlin.id.as_str(),
         "sibling",
         "exec",
+        &events,
+    );
+    let boundary_order: Vec<_> = events
+        .iter()
+        .map(|event| match event.kind() {
+            EventKind::StageBoundary { stage, active, .. } => (stage.as_str(), *active),
+            _ => panic!("expected stage boundary"),
+        })
+        .collect();
+    assert_eq!(
+        boundary_order,
+        [
+            ("outer", true),
+            ("guarded", true),
+            ("guarded", false),
+            ("sibling", true),
+            ("sibling", false),
+            ("outer", false),
+        ]
+    );
+    assert!(skipped.boundaries().is_empty());
+    let sibling_events = sibling.boundaries();
+    assert_pair(
+        &sibling_events,
+        gremlin.id.as_str(),
+        "sibling",
+        "exec",
+        &sibling_events,
     );
 }
 
@@ -628,8 +721,8 @@ async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
         boundaries[1].corr_id(),
         "pipeline session must use stage run identity"
     );
-    assert!(boundaries[1].sequence() < marker.sequence());
-    assert!(marker.sequence() < boundaries[2].sequence());
+    assert!(position(&events, &boundaries[1]) < position(&events, marker));
+    assert!(position(&events, marker) < position(&events, &boundaries[2]));
 }
 
 #[tokio::test]
@@ -958,7 +1051,7 @@ async fn chat_input_and_output_use_invocation_identity() {
             assert_no_active_invocations(store.as_ref());
             events.extend(bus.drain());
             let pair: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
-            assert_pair(&pair, &id, "chat-0001", "agent");
+            assert_pair(&pair, &id, "chat-0001", "agent", &events);
             assert!(invocation_ids.insert(pair[0].corr_id().stage_run_id().unwrap().to_owned()));
             assert_eq!(marker.corr_id(), pair[0].corr_id());
             let chunks: Vec<_> = events.iter().filter(|event| {
@@ -966,10 +1059,10 @@ async fn chat_input_and_output_use_invocation_identity() {
             }).collect();
             assert_eq!(chunks.len(), 1);
             assert_eq!(chunks[0].corr_id(), pair[0].corr_id());
-            assert!(pair[0].sequence() < chunks[0].sequence());
-            assert!(chunks[0].sequence() < pair[1].sequence());
-            assert!(pair[0].sequence() < marker.sequence());
-            assert!(marker.sequence() < pair[1].sequence());
+            assert!(position(&events, &pair[0]) < position(&events, chunks[0]));
+            assert!(position(&events, chunks[0]) < position(&events, &pair[1]));
+            assert!(position(&events, &pair[0]) < position(&events, &marker));
+            assert!(position(&events, &marker) < position(&events, &pair[1]));
             assert!(execution_end.is_ended());
             assert!(sender.is_closed());
             for receipt in receipts {
@@ -1025,7 +1118,7 @@ async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
     assert_no_active_invocations(gremlin.state.store_ref());
     let events = bus.drain();
     let pair: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
-    assert_pair(&pair, &id, "chat-0001", "agent");
+    assert_pair(&pair, &id, "chat-0001", "agent", &events);
     let invocation_id = pair[0].corr_id().stage_run_id().unwrap();
     assert_ne!(invocation_id, prepared_id);
     assert!(!events.iter().any(|event| matches!(event.kind(),
@@ -1154,7 +1247,7 @@ async fn parallel_children_have_own_run_identities_visible_to_parent_subscriptio
         .filter(|e| e.corr_id().run() == Some(id.as_str()))
         .cloned()
         .collect();
-    assert_pair(&parent, &id, "fanout", "parallel");
+    assert_pair(&parent, &id, "fanout", "parallel", &all);
     let mut child_runs = HashSet::new();
     for name in ["left", "right"] {
         let child: Vec<_> = events
@@ -1169,11 +1262,11 @@ async fn parallel_children_have_own_run_identities_visible_to_parent_subscriptio
             .iter()
             .find(|event| event.corr_id().run() == Some(run))
             .unwrap();
-        assert!(child[1].sequence() < terminal.sequence());
+        assert!(position(&all, &child[1]) < position(&all, terminal));
         assert!(CorrId::new()
             .with_run(run)
             .matches_prefix(&CorrId::new().with_run(&id)));
-        assert_pair(&child, run, name, "exec");
+        assert_pair(&child, run, name, "exec", &all);
         let output: Vec<_> = all
             .iter()
             .filter(|e| e.corr_id() == child[0].corr_id())
@@ -1195,14 +1288,14 @@ async fn parallel_children_have_own_run_identities_visible_to_parent_subscriptio
             assert_eq!(lines.len(), 1, "missing or duplicated {expected}: {all:?}");
             let line = lines[0];
             assert_eq!(line.corr_id(), child[0].corr_id());
-            assert!(child[0].sequence() < line.sequence());
-            assert!(line.sequence() < child[1].sequence());
+            assert!(position(&all, &child[0]) < position(&all, line));
+            assert!(position(&all, line) < position(&all, &child[1]));
             assert!(matches!(
                 line.kind(),
                 EventKind::ExecOutput { is_stderr: actual, .. } if *actual == is_stderr
             ));
         }
-        assert!(parent[0].sequence() < child[0].sequence());
-        assert!(child[1].sequence() < parent[1].sequence());
+        assert!(position(&all, &parent[0]) < position(&all, &child[0]));
+        assert!(position(&all, &child[1]) < position(&all, &parent[1]));
     }
 }

@@ -30,7 +30,7 @@ async fn publish(bus: &Bus<Payload>, event: DispatchEvent<Payload>, asynchronous
 }
 
 #[tokio::test]
-async fn filtered_history_and_live_keep_selected_events_and_lifecycle_in_sequence() {
+async fn filtered_live_only_keeps_selected_events_and_lifecycle_in_order() {
     for asynchronous in [false, true] {
         let bus = Bus::new();
         let batch = || {
@@ -46,42 +46,39 @@ async fn filtered_history_and_live_keep_selected_events_and_lifecycle_in_sequenc
         for event in batch() {
             publish(&bus, event, asynchronous).await;
         }
-        let (_sub, mut rx, history) = bus
-            .subscribe_with_history_filtered(
+        let (_sub, mut rx) = bus
+            .subscribe_filtered(
                 SubscriberRegistration::lossless(CorrId::new().with_run("run")),
                 selected,
             )
             .unwrap();
-        assert!(history.complete);
-        assert_eq!(history.through_sequence, 6);
-        assert_eq!(history.evicted_through_sequence, 0);
-        assert_eq!(
-            history
-                .events
-                .iter()
-                .map(|e| (e.sequence(), e.kind().clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (1, Payload::Started),
-                (3, Payload::Chunk),
-                (6, Payload::Done)
-            ]
-        );
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        for event in batch() {
-            publish(&bus, event, asynchronous).await;
+        let (_, mut all) = bus
+            .subscribe(SubscriberRegistration::lossless(CorrId::new()))
+            .unwrap();
+        let emitted = batch();
+        for event in &emitted {
+            publish(&bus, event.clone(), asynchronous).await;
         }
-        for (sequence, payload) in [
-            (7, Payload::Started),
-            (9, Payload::Chunk),
-            (12, Payload::Done),
-        ] {
-            let Recv::Event(event) = rx.recv().await else {
-                panic!("expected event")
-            };
-            assert_eq!(event.sequence(), sequence);
-            assert_eq!(event.kind(), &payload);
+        // Observe rejected events too, so selected positions prove interleaving.
+        let received: Vec<_> = emitted
+            .iter()
+            .map(|expected| {
+                let actual = all.try_recv().expect("expected unfiltered event");
+                assert_eq!(actual.corr_id(), expected.corr_id());
+                assert_eq!(actual.kind(), expected.kind());
+                actual
+            })
+            .collect();
+        for index in [0, 2, 5] {
+            let actual = rx.try_recv().expect("expected selected event");
+            let expected = &received[index];
+            assert_eq!(actual.corr_id(), expected.corr_id());
+            assert_eq!(actual.kind(), expected.kind());
+            assert_eq!(actual.ts().monotonic(), expected.ts().monotonic());
+            assert_eq!(actual.ts().wall(), expected.ts().wall());
         }
+        assert!(matches!(all.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 }
@@ -113,16 +110,11 @@ async fn filtered_sibling_flood_does_not_lag_one_ordered_mailbox() {
         )
         .await;
         publish(&bus, event("run", None, Payload::Done), asynchronous).await;
-        for (sequence, payload) in [
-            (1, Payload::Started),
-            (2002, Payload::Chunk),
-            (2003, Payload::Done),
-        ] {
+        for expected in [Payload::Started, Payload::Chunk, Payload::Done] {
             let Recv::Event(event) = rx.recv().await else {
                 panic!("flood caused lag or closure")
             };
-            assert_eq!(event.sequence(), sequence);
-            assert_eq!(event.kind(), &payload);
+            assert_eq!(event.kind(), &expected);
         }
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         bus.unsubscribe(&sub);

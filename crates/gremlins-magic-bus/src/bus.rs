@@ -5,15 +5,13 @@
 //! [`CorrId`] prefix matching, using the delivery primitive implied by each
 //! subscriber's [`DeliveryPolicy`].
 //!
-//! Journal insertion, routing, and history registration share one mutex.
-//! The retention callback runs before locking; bounded channel capacity waits
-//! happen after unlocking. See the canonical [stage-type documentation](crate::corr_id#stage-type)
+//! Registration, routing, and nonblocking delivery share one mutex.
+//! Bounded channel capacity waits happen after unlocking. See the canonical [stage-type documentation](crate::corr_id#stage-type)
 //! for correlation metadata semantics.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 use futures::future::join_all;
@@ -23,25 +21,10 @@ use crate::{
     CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberError, SubscriberRegistration,
 };
 
-/// An atomic history/live cut. Events retain their original envelopes and order.
-///
-/// `complete` is conservatively false after any eviction or retention omission
-/// anywhere in this bus, even when it did not match the subscription filter.
-#[derive(Clone, Debug)]
-pub struct HistorySnapshot<P> {
-    pub events: Vec<DispatchEvent<P>>,
-    pub complete: bool,
-    /// Bus-global sequence of the last run-scoped event at this cut (zero initially).
-    pub through_sequence: u64,
-    /// Highest sequence evicted or omitted anywhere in the bus (zero if none).
-    pub evicted_through_sequence: u64,
-}
-
 /// A fan-out registry keyed by correlation-id prefixes.
 pub struct Bus<P> {
     state: Mutex<BusState<P>>,
     next_id: AtomicU64,
-    retain: Box<dyn Fn(&P) -> bool + Send + Sync>,
 }
 
 type EventPredicate<P> = Box<dyn Fn(&DispatchEvent<P>) -> bool + Send + Sync>;
@@ -61,61 +44,6 @@ impl<P> Subscription<P> {
 
 struct BusState<P> {
     subscribers: Vec<Subscription<P>>,
-    journal: BTreeMap<u64, DispatchEvent<P>>,
-    runs: HashMap<String, VecDeque<u64>>,
-    per_run_limit: usize,
-    global_limit: usize,
-    sequence: u64,
-    evicted_through_sequence: u64,
-}
-
-impl<P: Clone> BusState<P> {
-    fn record(&mut self, event: &mut DispatchEvent<P>, retain: bool) {
-        event.set_sequence(0);
-        if event.corr_id().run().is_none() {
-            return;
-        }
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .expect("bus sequence exhausted");
-        let sequence = self.sequence;
-        event.set_sequence(sequence);
-        let run = event.corr_id().run().expect("run-scoped event");
-        if self.per_run_limit == 0 || self.global_limit == 0 || !retain {
-            self.evicted_through_sequence = sequence;
-            return;
-        }
-        if let Some(oldest) = self
-            .runs
-            .get(run)
-            .filter(|entries| entries.len() >= self.per_run_limit)
-            .and_then(|entries| entries.front())
-            .copied()
-        {
-            self.remove(oldest);
-        }
-        if self.journal.len() >= self.global_limit {
-            let oldest = *self.journal.first_key_value().expect("nonempty journal").0;
-            self.remove(oldest);
-        }
-        self.journal.insert(sequence, event.clone());
-        self.runs
-            .entry(run.to_owned())
-            .or_default()
-            .push_back(sequence);
-    }
-
-    fn remove(&mut self, sequence: u64) {
-        let event = self.journal.remove(&sequence).expect("retained event");
-        let run = event.corr_id().run().expect("run-scoped journal");
-        let entries = self.runs.get_mut(run).expect("retained run");
-        assert_eq!(entries.pop_front(), Some(sequence));
-        if entries.is_empty() {
-            self.runs.remove(run);
-        }
-        self.evicted_through_sequence = self.evicted_through_sequence.max(sequence);
-    }
 }
 
 impl<P: Clone + Send + 'static> Default for Bus<P> {
@@ -125,36 +53,13 @@ impl<P: Clone + Send + 'static> Default for Bus<P> {
 }
 
 impl<P: Clone + Send + 'static> Bus<P> {
-    /// Retain up to 16,384 events per exact run and 65,536 globally.
+    /// Construct a live-only fan-out registry. Late subscribers receive no replay.
     pub fn new() -> Self {
-        Self::with_history_limits(16_384, 65_536)
-    }
-
-    /// Construct with custom record bounds (including zero), useful for tests.
-    pub fn with_history_limits(per_run_limit: usize, global_limit: usize) -> Self {
-        Self::with_history_limits_and_retention(per_run_limit, global_limit, |_| true)
-    }
-
-    /// Customize history retention without changing live delivery. Rejected
-    /// payloads are never cloned into the journal and make history incomplete.
-    /// The predicate runs before acquiring the state mutex and may re-enter the bus.
-    pub fn with_history_limits_and_retention(
-        per_run_limit: usize,
-        global_limit: usize,
-        retain: impl Fn(&P) -> bool + Send + Sync + 'static,
-    ) -> Self {
         Self {
             state: Mutex::new(BusState {
                 subscribers: Vec::new(),
-                journal: BTreeMap::new(),
-                runs: HashMap::new(),
-                per_run_limit,
-                global_limit,
-                sequence: 0,
-                evicted_through_sequence: 0,
             }),
             next_id: AtomicU64::new(1),
-            retain: Box::new(retain),
         }
     }
 
@@ -168,7 +73,7 @@ impl<P: Clone + Send + 'static> Bus<P> {
 
     /// Register one mailbox for events matching both the prefix and predicate.
     ///
-    /// The predicate runs under the bus state mutex, after journal sequencing.
+    /// The predicate runs under the bus state mutex during live routing.
     /// It must be cheap, nonblocking, and must not re-enter the bus. Direct
     /// `Subscriber::send` calls bypass this filter.
     pub fn subscribe_filtered(
@@ -196,61 +101,6 @@ impl<P: Clone + Send + 'static> Bus<P> {
         Ok((subscriber, receiver))
     }
 
-    /// Atomically snapshot matching run-scoped history and register live delivery.
-    ///
-    /// History retains bounded original envelopes in emission order, without
-    /// disk persistence. Non-run events are live only. History is returned
-    /// separately, not replayed through the mailbox. See [`HistorySnapshot`]
-    /// for conservative completeness and sequence boundary semantics.
-    #[allow(clippy::type_complexity)] // Keep the history tuple parallel to subscribe's API.
-    pub fn subscribe_with_history(
-        &self,
-        registration: SubscriberRegistration,
-    ) -> Result<(Subscriber<P>, ReceiverHalf<P>, HistorySnapshot<P>), SubscriberError> {
-        self.subscribe_with_history_filtered(registration, |_| true)
-    }
-
-    /// Atomically snapshot and subscribe using the same prefix AND predicate.
-    ///
-    /// History remains separate from the single live mailbox, in emission order.
-    /// The predicate runs under the state mutex for history and live routing;
-    /// it must be cheap, nonblocking, and must not re-enter the bus.
-    /// Completeness and sequence boundaries retain their bus-global semantics.
-    #[allow(clippy::type_complexity)]
-    pub fn subscribe_with_history_filtered(
-        &self,
-        registration: SubscriberRegistration,
-        predicate: impl Fn(&DispatchEvent<P>) -> bool + Send + Sync + 'static,
-    ) -> Result<(Subscriber<P>, ReceiverHalf<P>, HistorySnapshot<P>), SubscriberError> {
-        let prefix = registration.prefix().clone();
-        let (mailbox, receiver) = SubscriberMailbox::for_policy(registration.policy())?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let subscriber = Subscriber::new(id, prefix.clone(), mailbox.clone());
-        let mut state = self.state.lock().expect("bus state poisoned");
-        let history = state
-            .journal
-            .values()
-            .filter(|event| event.corr_id().matches_prefix(&prefix) && predicate(event))
-            .cloned()
-            .collect();
-        state.subscribers.push(Subscription {
-            id,
-            prefix,
-            mailbox,
-            predicate: Box::new(predicate),
-        });
-        Ok((
-            subscriber,
-            receiver,
-            HistorySnapshot {
-                events: history,
-                complete: state.evicted_through_sequence == 0,
-                through_sequence: state.sequence,
-                evicted_through_sequence: state.evicted_through_sequence,
-            },
-        ))
-    }
-
     /// Remove a subscriber by its handle. Idempotent (no-op if already gone).
     ///
     /// After unsubscription the subscriber's receiver will eventually observe
@@ -267,8 +117,8 @@ impl<P: Clone + Send + 'static> Bus<P> {
 
     /// Fan out synchronously. Never blocks; backpressured subscribers drop
     /// events when full. This is the path for log-shaped records.
-    pub fn emit(&self, mut event: DispatchEvent<P>) {
-        let state = self.lock_and_record(&mut event);
+    pub fn emit(&self, event: DispatchEvent<P>) {
+        let state = self.state.lock().expect("bus state poisoned");
         for subscription in &state.subscribers {
             if subscription.matches(&event) {
                 subscription.mailbox.try_send(event.clone());
@@ -276,26 +126,18 @@ impl<P: Clone + Send + 'static> Bus<P> {
         }
     }
 
-    fn lock_and_record(&self, event: &mut DispatchEvent<P>) -> MutexGuard<'_, BusState<P>> {
-        // The retention callback may re-enter the bus, so evaluate it before locking.
-        let retain = event.corr_id().run().is_some() && (self.retain)(event.kind());
-        let mut state = self.state.lock().expect("bus state poisoned");
-        state.record(event, retain);
-        state
-    }
-
     /// Fan out asynchronously, awaiting capacity on backpressured subscribers.
     ///
-    /// Nonbackpressured delivery happens under the journal mutex. Bounded
+    /// Nonbackpressured delivery happens under the state mutex. Bounded
     /// capacity reservations are first polled under that same mutex to enter
-    /// Tokio's FIFO waiter queue in journal order, then awaited concurrently.
+    /// Tokio's FIFO waiter queue in emission order, then awaited concurrently.
     /// FIFO reservations prevent capacity-wait overtaking, but concurrently
     /// resumed tasks can send out of order when multiple permits are available.
-    /// Cancellation can drop pending bounded deliveries (not journal entries).
+    /// Cancellation can drop pending bounded deliveries.
     /// Direct `Subscriber::send` calls bypass this bus ordering contract.
-    pub async fn emit_async(&self, mut event: DispatchEvent<P>) {
+    pub async fn emit_async(&self, event: DispatchEvent<P>) {
         let pending = {
-            let state = self.lock_and_record(&mut event);
+            let state = self.state.lock().expect("bus state poisoned");
             let mut pending = Vec::new();
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);
@@ -347,7 +189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn producer_stage_type_survives_history_and_live_prefix_routing() {
+    async fn producer_stage_type_survives_live_prefix_routing() {
         let bus = Bus::new();
         let base = CorrId::new()
             .with_run("parent:child")
@@ -360,72 +202,34 @@ mod tests {
             DispatchEvent::new(base.clone().with_stage_type("other"), Payload(0)),
             DispatchEvent::new(base, Payload(0)),
         ];
-        for event in &events {
-            bus.emit(event.clone());
-        }
         let prefix = CorrId::new().with_run("parent").with_stage("build");
-        let (_, mut all, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lossless(prefix.clone()))
+        let (_, mut all) = bus
+            .subscribe(SubscriberRegistration::lossless(prefix.clone()))
             .unwrap();
-        let (_, mut shell, shell_history) = bus
-            .subscribe_with_history(SubscriberRegistration::lossless(
+        let (_, mut shell) = bus
+            .subscribe(SubscriberRegistration::lossless(
                 prefix.with_stage_type("shell"),
             ))
             .unwrap();
-        assert!(history.complete);
-        assert_eq!(history.events.len(), events.len());
-        for (actual, expected) in history.events.iter().zip(&events) {
-            assert_same(actual, expected);
+        for asynchronous in [false, true] {
+            for event in &events {
+                if asynchronous {
+                    bus.emit_async(event.clone()).await;
+                } else {
+                    bus.emit(event.clone());
+                }
+            }
+            for expected in &events {
+                assert_same(&all.try_recv().unwrap(), expected);
+            }
+            assert_same(&shell.try_recv().unwrap(), &events[0]);
+            assert!(matches!(all.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(shell.try_recv(), Err(TryRecvError::Empty)));
         }
-        assert_eq!(shell_history.events.len(), 1);
-        assert_same(&shell_history.events[0], &events[0]);
-        for event in &events {
-            bus.emit_async(event.clone()).await;
-        }
-        for expected in &events {
-            assert_same(&all.try_recv().unwrap(), expected);
-        }
-        assert_same(&shell.try_recv().unwrap(), &events[0]);
-        assert!(matches!(all.try_recv(), Err(TryRecvError::Empty)));
-        assert!(matches!(shell.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[tokio::test]
-    async fn retention_callback_can_reenter_sync_and_async_emission() {
-        use std::sync::{Arc, OnceLock, Weak};
-
-        let slot = Arc::new(OnceLock::<Weak<Bus<Payload>>>::new());
-        let callback_slot = slot.clone();
-        let bus = Arc::new(Bus::with_history_limits_and_retention(8, 8, move |_| {
-            let bus = callback_slot.get().unwrap().upgrade().unwrap();
-            assert!(bus.state.try_lock().is_ok());
-            let _ = snapshot(&bus, Some("retention"));
-            // Non-run emissions do not invoke the retention predicate.
-            bus.emit(DispatchEvent::new(CorrId::new(), Payload(99)));
-            true
-        }));
-        slot.set(Arc::downgrade(&bus)).unwrap();
-        let (_, mut rx) = bus
-            .subscribe(SubscriberRegistration::lossless(CorrId::new()))
-            .unwrap();
-        record(&bus, "retention", 1);
-        bus.emit_async(DispatchEvent::new(
-            CorrId::new().with_run("retention"),
-            Payload(2),
-        ))
-        .await;
-        for (value, sequence) in [(99, 0), (1, 1), (99, 0), (2, 2)] {
-            let event = rx.try_recv().unwrap();
-            assert_eq!(event.kind().0, value);
-            assert_eq!(event.sequence(), sequence);
-        }
-        let history = snapshot(&bus, Some("retention"));
-        assert!(history.complete);
-        assert_eq!(history.events.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn snapshot_and_future_preserve_envelopes_and_filter_scope() {
+    async fn late_subscription_no_replay_preserves_envelopes_and_filter_scope() {
         for lag_tolerant in [false, true] {
             let bus = Bus::new();
             let base = CorrId::new()
@@ -460,38 +264,32 @@ mod tests {
             } else {
                 SubscriberRegistration::lossless(base)
             };
-            let (_, mut rx, history) = bus.subscribe_with_history(registration.clone()).unwrap();
-            assert!(history.complete);
-            assert_eq!(history.through_sequence, 5);
-            assert_eq!(history.events.len(), 2);
-            for (actual, expected) in history.events.iter().zip(&events) {
-                assert_same(actual, expected);
-            }
+            let (_, mut rx) = bus.subscribe(registration.clone()).unwrap();
             assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-            for event in &events {
-                bus.emit_async(event.clone()).await;
+            for asynchronous in [false, true] {
+                for event in &events {
+                    if asynchronous {
+                        bus.emit_async(event.clone()).await;
+                    } else {
+                        bus.emit(event.clone());
+                    }
+                }
+                // Only the first two match: parent and parent:child share the exact
+                // build/exec stage identity. parentish is not a run descendant;
+                // test and exec:child differ from the exact stage/stage-run filters,
+                // and the unscoped event has no matching run.
+                for expected in &events[..2] {
+                    assert_same(&rx.try_recv().unwrap(), expected);
+                }
+                assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             }
-            let mut combined = history.events;
-            for expected in &events[..2] {
-                let actual = rx.try_recv().unwrap();
-                assert_same(&actual, expected);
-                combined.push(actual);
-            }
-            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-            let (_, _, snapshot) = bus.subscribe_with_history(registration).unwrap();
-            assert_eq!(snapshot.events.len(), combined.len());
-            for (actual, expected) in snapshot.events.iter().zip(&combined) {
-                assert_same(actual, expected);
-            }
-            let (_, _, all) = bus
-                .subscribe_with_history(SubscriberRegistration::lossless(CorrId::new()))
-                .unwrap();
-            assert_eq!(all.events.len(), 10, "non-run events are not journaled");
+            let (_, mut late) = bus.subscribe(registration).unwrap();
+            assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
         }
     }
 
     #[tokio::test]
-    async fn pending_bounded_send_does_not_delay_live_or_duplicate_snapshot() {
+    async fn pending_bounded_send_does_not_delay_live_or_replay_to_late_subscribers() {
         for lag_tolerant in [false, true] {
             let bus = Bus::new();
             let id = CorrId::new().with_run("X");
@@ -503,197 +301,41 @@ mod tests {
             } else {
                 SubscriberRegistration::lossless(id.clone())
             };
-            let (_, mut live, _) = bus.subscribe_with_history(registration.clone()).unwrap();
+            let (_, mut live) = bus.subscribe(registration.clone()).unwrap();
             let events: Vec<_> = (0..4)
                 .map(|i| DispatchEvent::new(id.clone(), Payload(i)))
                 .collect();
             bus.emit(events[0].clone());
             let mut pending = Box::pin(bus.emit_async(events[1].clone()));
             assert!(matches!(futures::poll!(&mut pending), Poll::Pending));
-            let (_, mut future, history) =
-                bus.subscribe_with_history(registration.clone()).unwrap();
-            assert_eq!(history.through_sequence, 2);
-            assert_eq!(history.events.len(), 2);
-            assert_eq!(history.events[1].sequence(), 2);
-            let mut history = history.events;
+            // Nonbounded delivery finishes on the first poll, before capacity is freed.
+            for expected in &events[..2] {
+                assert_same(&live.try_recv().unwrap(), expected);
+            }
+            assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
+            let (_, mut future) = bus.subscribe(registration.clone()).unwrap();
+            assert!(matches!(future.try_recv(), Err(TryRecvError::Empty)));
             bus.emit(events[2].clone());
             let mut later = Box::pin(bus.emit_async(events[3].clone()));
             assert!(matches!(futures::poll!(&mut later), Poll::Pending));
-            for expected in &events {
-                assert_same(&live.try_recv().unwrap(), expected);
-            }
             for expected in &events[2..] {
-                let actual = future.try_recv().unwrap();
-                assert_same(&actual, expected);
-                history.push(actual);
+                assert_same(&live.try_recv().unwrap(), expected);
+                assert_same(&future.try_recv().unwrap(), expected);
             }
+            assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(future.try_recv(), Err(TryRecvError::Empty)));
             assert_same(&bounded.try_recv().unwrap(), &events[0]);
             pending.await;
             let delivered = bounded.try_recv().unwrap();
             assert_same(&delivered, &events[1]);
-            assert_eq!(delivered.sequence(), 2);
             later.await;
             assert_same(&bounded.try_recv().unwrap(), &events[3]);
-            let (_, _, snapshot) = bus.subscribe_with_history(registration).unwrap();
-            assert_eq!(snapshot.events.len(), history.len());
-            for (actual, expected) in snapshot.events.iter().zip(&history) {
-                assert_same(actual, expected);
-            }
-        }
-    }
-
-    fn snapshot(bus: &Bus<Payload>, run: Option<&str>) -> HistorySnapshot<Payload> {
-        let prefix = run.map_or_else(CorrId::new, |run| CorrId::new().with_run(run));
-        let (sub, _, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lossless(prefix))
-            .unwrap();
-        bus.unsubscribe(&sub);
-        history
-    }
-
-    fn record(bus: &Bus<Payload>, run: &str, value: u64) {
-        bus.emit(DispatchEvent::new(
-            CorrId::new().with_run(run),
-            Payload(value),
-        ));
-    }
-
-    #[test]
-    fn per_run_eviction_is_exact_and_preserves_global_order() {
-        let bus = Bus::with_history_limits(2, 10);
-        record(&bus, "parent", 1);
-        record(&bus, "parent:child", 2);
-        record(&bus, "parent", 3);
-        record(&bus, "parent", 4);
-        let history = snapshot(&bus, Some("parent"));
-        assert_eq!(
-            history
-                .events
-                .iter()
-                .map(|e| e.kind().0)
-                .collect::<Vec<_>>(),
-            [2, 3, 4]
-        );
-        assert!(!history.complete);
-        assert_eq!(history.through_sequence, 4);
-        assert_eq!(history.evicted_through_sequence, 1);
-        assert_eq!(bus.state.lock().unwrap().runs.len(), 2);
-        assert!(!snapshot(&bus, Some("unrelated")).complete);
-    }
-
-    #[test]
-    fn global_eviction_drops_oldest_and_bounds_metadata_across_many_runs() {
-        let bus = Bus::with_history_limits(2, 3);
-        for i in 0..1000 {
-            record(&bus, &format!("run-{i}"), i);
-            let state = bus.state.lock().unwrap();
-            assert!(state.journal.len() <= 3);
-            assert!(state.runs.len() <= 3);
-            assert_eq!(
-                state.runs.values().map(VecDeque::len).sum::<usize>(),
-                state.journal.len()
-            );
-        }
-        let history = snapshot(&bus, None);
-        assert_eq!(
-            history
-                .events
-                .iter()
-                .map(|e| e.kind().0)
-                .collect::<Vec<_>>(),
-            [997, 998, 999]
-        );
-        assert!(!history.complete);
-        assert_eq!(history.through_sequence, 1000);
-        assert_eq!(history.evicted_through_sequence, 997);
-        assert!(snapshot(&bus, Some("run-0")).events.is_empty());
-    }
-
-    #[tokio::test]
-    async fn omissions_and_zero_limits_keep_no_run_metadata_but_deliver_live() {
-        for bus in [
-            Bus::with_history_limits(0, 3),
-            Bus::with_history_limits(3, 0),
-            Bus::with_history_limits_and_retention(3, 3, |_| false),
-        ] {
-            let (_, mut rx) = bus
-                .subscribe(SubscriberRegistration::lossless(CorrId::new()))
-                .unwrap();
-            for i in 0..100 {
-                bus.emit_async(DispatchEvent::new(
-                    CorrId::new().with_run(format!("run-{i}")),
-                    Payload(i),
-                ))
-                .await;
-                let live = rx.try_recv().unwrap();
-                assert_eq!(live.kind().0, i);
-                assert_eq!(live.sequence(), i + 1);
-            }
-            bus.emit(DispatchEvent::new(CorrId::new(), Payload(101)));
-            assert_eq!(rx.try_recv().unwrap().sequence(), 0);
-            bus.emit_async(DispatchEvent::new(CorrId::new(), Payload(102)))
-                .await;
-            assert_eq!(rx.try_recv().unwrap().sequence(), 0);
-            let history = snapshot(&bus, None);
-            assert!(history.events.is_empty());
-            assert!(!history.complete);
-            assert_eq!(history.through_sequence, 100);
-            assert_eq!(history.evicted_through_sequence, 100);
-            assert!(bus.state.lock().unwrap().runs.is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn emission_sequences_match_live_history_and_survive_cloning() {
-        let bus = Bus::new();
-        let (_, mut lossless) = bus
-            .subscribe(SubscriberRegistration::lossless(CorrId::new()))
-            .unwrap();
-        let (_, mut broadcast) = bus
-            .subscribe(SubscriberRegistration::lag_tolerant(CorrId::new(), 8))
-            .unwrap();
-        let (_, mut bounded) = bus
-            .subscribe(SubscriberRegistration::backpressured(CorrId::new(), 8))
-            .unwrap();
-        let original = DispatchEvent::new(CorrId::new().with_run("X"), Payload(1));
-        bus.emit(original.clone());
-        bus.emit_async(original.clone()).await;
-        let (_, mut rx, history) = bus
-            .subscribe_with_history(SubscriberRegistration::lossless(CorrId::new()))
-            .unwrap();
-        assert_eq!(history.events.len(), 2);
-        assert_eq!(history.through_sequence, 2);
-        for (index, retained) in history.events.iter().enumerate() {
-            assert_eq!(retained.sequence(), index as u64 + 1);
-            assert_same(retained, &original);
-        }
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        let stamped = history.events[0].clone();
-        assert_eq!(stamped.sequence(), 1);
-        bus.emit_async(stamped.clone()).await;
-        assert_eq!(stamped.sequence(), 1);
-        assert_eq!(original.sequence(), 0);
-        let live = rx.try_recv().unwrap();
-        assert_eq!(live.sequence(), 3);
-        assert_same(&live, &original);
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        let later = snapshot(&bus, None);
-        assert_eq!(later.events.len(), 3);
-        assert_eq!(later.through_sequence, 3);
-        for (index, retained) in later.events.iter().enumerate() {
-            let sequence = index as u64 + 1;
-            assert_eq!(retained.sequence(), sequence);
-            assert_eq!(retained.clone().sequence(), sequence);
-            assert_same(retained, &original);
-            for delivered in [
-                lossless.try_recv().unwrap(),
-                broadcast.try_recv().unwrap(),
-                bounded.try_recv().unwrap(),
-            ] {
-                assert_eq!(delivered.sequence(), sequence);
-                assert_same(&delivered, retained);
-            }
+            // The synchronous send while full was dropped; pending sends kept FIFO order.
+            assert!(matches!(bounded.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(future.try_recv(), Err(TryRecvError::Empty)));
+            let (_, mut late) = bus.subscribe(registration).unwrap();
+            assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
         }
     }
 

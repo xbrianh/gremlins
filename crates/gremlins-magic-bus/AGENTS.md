@@ -1,6 +1,7 @@
 # gremlins-magic-bus — agent orientation
 
-`gremlins-magic-bus` is a domain-agnostic fan-out event registry. It routes
+`gremlins-magic-bus` is a domain-agnostic, stateless live fan-out event registry.
+It routes
 `DispatchEvent<P>` values to subscribers based on segment-aware `CorrId` prefix
 matching, using the delivery primitive implied by each subscriber's
 `DeliveryPolicy`.
@@ -67,7 +68,7 @@ is emitted at its origin and the chat layer subscribes independently.
 | File | Contents |
 |---|---|
 | `lib.rs` | Module declarations and the crate's public re-exports |
-| `bus.rs` | `Bus<P>` — in-memory run journal, atomic `subscribe_with_history`, fan-out registry |
+| `bus.rs` | `Bus<P>` — live fan-out registry, subscription filtering, and serialized routing |
 | `concrete.rs` | The global `Bus<EventKind>`: `init_bus`, `subscribe_all`, `subscribe_run`, `subscribe_run_lag_tolerant`, `subscribe_run_backpressured`, `emit_event`, `emit_run_event_async` |
 | `connection.rs` | `SharedWriter`, `BusSubGuard`, `ConnectionGuard` |
 | `corr_id.rs` | `CorrId` — segment-aware correlation id, prefix matching, tagged string form + parser |
@@ -79,11 +80,12 @@ is emitted at its origin and the chat layer subscribes independently.
 | `subscriber.rs` | `Subscriber<P>` handle and `SubscriberMailbox<P>` — producer side + channel construction |
 
 Public surface (re-exported from `lib.rs`): `Bus`, `CorrId`, `ParseCorrIdError`,
-`DispatchEvent`, `HistorySnapshot`, `Timestamp`, `EventKind`, `DeliveryPolicy`,
+`DispatchEvent`, `Timestamp`, `EventKind`, `DeliveryPolicy`,
 `SubscriberRegistration`, `ReceiverHalf`, `Recv`, `TryRecvError`, `Subscriber`,
 `SubscriberError`, `BusSubGuard`, `ConnectionGuard`,
-`SharedWriter`, `UsageStats`, `TurnStats`, `add_opt`, the concrete emitter
-functions. Unix-domain socket and daemon-lock helpers live in
+`SharedWriter`, `UsageStats`, `TurnStats`, `add_opt`, the concrete emitters
+`emit_event`, `emit_corr_event`, `emit_corr_event_async`, and `emit_run_event_async`.
+Unix-domain socket and daemon-lock helpers live in
 `gremlins::executor::socket`, not this crate.
 
 ## Key concepts
@@ -134,50 +136,26 @@ Bounded and lag-tolerant channels require a non-zero capacity
 
 ### Emit vs emit_async
 
-- Both emission paths serialize journal insertion and nonbackpressured mailbox
-  enqueue under one state mutex. The in-memory journal has no disk persistence.
-  `Bus::new()` defaults to **16,384 events per exact run** and **65,536 globally**.
-  Oldest records are evicted to enforce both limits; only runs with retained
-  records are tracked. Descendant runs have separate per-run budgets.
-- `Bus::with_history_limits(per_run, global)` customizes these record limits
-  (including zero). `Bus::with_history_limits_and_retention(per_run, global,
-  predicate)` also accepts `predicate: Fn(&P) -> bool + Send + Sync + 'static`.
-  The predicate runs before taking the state mutex; keep it cheap and nonblocking.
-  Rejected payloads are omitted from history without changing live delivery.
-  The concrete global bus excludes `EventKind::PromptRequest` from history but
-  still delivers it live. This generic journal is not consumer-specific aggregation.
-- `subscribe_with_history(registration)` takes that mutex to snapshot matching
-  run history and register live delivery atomically. It returns
-  `(sub, rx, HistorySnapshot<P>)`; history is separate from the live mailbox.
-  Matching uses the same full prefix (including descendant runs, stage,
-  stage-run id, etc.) as live routing. The snapshot is an atomic history/live
-  cut, with original envelopes in emission order.
-- `HistorySnapshot` has `events: Vec<DispatchEvent<P>>`, `complete: bool`,
-  `through_sequence: u64`, and `evicted_through_sequence: u64`.
-  The bus-global sequence advances for every run-scoped event, including omitted
-  events; non-run events are live-only and do not advance it. `through_sequence`
-  is the latest sequence at the cut (initially zero).
-  `evicted_through_sequence` is the maximum sequence evicted or omitted anywhere
-  in the bus (zero if none). After **any** global eviction, per-run eviction, or
-  retention omission, `complete` is permanently, conservatively false, even for
-  unrelated filters with no matching lost records.
-- Sequences are process-local, not durable identities across daemon restarts.
-  Exact persisted stage-run-scoped agent history/live merging is deferred; the
-  atomic in-memory history/live cut does not establish that guarantee.
-- `subscribe_run_with_history(id, capacity)` exposes this with lag-tolerant live
-  delivery. Overflow still reports lag. Bounded history introduces no new
-  backpressure and does not change live delivery policies.
+- The bus routes events only to current subscribers. Late subscribers receive
+  only subsequent emissions; consumer-owned folded state is separate from the bus.
+- Both emission paths serialize routing and nonbackpressured mailbox enqueue
+  under one state mutex. `emit` uses nonblocking sends and drops bounded delivery
+  when capacity is unavailable.
 - `emit_async` delivers lossless/broadcast mailboxes under the mutex, first-polls
   bounded capacity reservations there, then awaits pending reservations concurrently
   outside the mutex. Slow bounded consumers cannot delay other policies.
-- Reservations enter Tokio's FIFO capacity queue in journal order. Bounded
-  delivery is not an exact journal-order contract: with multiple available permits,
+- Reservations enter Tokio's FIFO capacity queue in emission order. Bounded
+  delivery is not an exact emission-order contract: with multiple available permits,
   task scheduling can reorder the eventual sends. Cancellation drops pending bounded
-  delivery, sync emits drop when capacity is unavailable, and direct subscriber
-  sends bypass the bus. Lossless/broadcast bus delivery has exact journal order
+  delivery, and direct subscriber sends bypass the bus ordering contract.
+  Lossless/broadcast bus delivery follows emission order under the mutex
   (broadcast may report skipped entries on overflow).
-- Concrete emitters initialize the global bus, retaining early run events. If first
-  initialization occurs outside Tokio, the optional log-forwarding task is skipped.
+- `subscribe_filtered(registration, predicate)` routes events matching both the
+  correlation prefix and predicate. The predicate runs under the state mutex;
+  it must be cheap, nonblocking, and must not re-enter the bus. Direct subscriber
+  sends bypass this filter.
+- Concrete emitters initialize the global bus. If first initialization occurs
+  outside Tokio, the optional log-forwarding task is skipped.
 
 ## Display and input boundary
 
@@ -187,16 +165,15 @@ Bounded and lag-tolerant channels require a non-zero capacity
   [`corr_id.rs`](src/corr_id.rs).
 - Passive `watch` consumes this output. Exact input is resolved separately by
   `gremlins::executor::supervisor::input`, which claims the live execution inbox;
-  neither bus subscription nor replay authorizes input.
+  bus subscription does not authorize input.
 
 ## Invariants
 
-- **No I/O or awaits under the state mutex.** Journal insertion, history snapshot
-  cloning, subscription registration, routing, and nonblocking enqueue are atomic
-  under that lock. The retention callback runs before locking;
-  capacity waits happen after unlocking. The journal is in-memory only.
+- **No I/O or awaits under the state mutex.** Subscription registration, routing,
+  filtering, nonblocking enqueue, and the first poll of bounded capacity
+  reservations happen under that lock. Capacity waits happen after unlocking.
 - **Poison panics are intentional.** `.expect("bus state poisoned")` prevents
-  silently continuing after a panic during journal/routing updates.
+  silently continuing after a panic during subscription or routing updates.
 - **Segment matching is exact.** Never replace `matches_prefix` with
   `str::starts_with` — that reintroduces the `r:ab` matching `r:abc` bug the
   segment parser exists to prevent.

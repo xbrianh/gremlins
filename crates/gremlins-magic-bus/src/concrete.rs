@@ -3,9 +3,7 @@
 use std::sync::OnceLock;
 
 use crate::event_kind::EventKind;
-use crate::{
-    Bus, CorrId, DispatchEvent, HistorySnapshot, ReceiverHalf, Subscriber, SubscriberRegistration,
-};
+use crate::{Bus, CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegistration};
 
 // ---------------------------------------------------------------------------
 // Global event bus
@@ -15,9 +13,7 @@ static BUS: OnceLock<Bus<EventKind>> = OnceLock::new();
 
 pub fn init_bus() -> &'static Bus<EventKind> {
     BUS.get_or_init(|| {
-        let bus = Bus::with_history_limits_and_retention(16_384, 65_536, |kind| {
-            !matches!(kind, EventKind::PromptRequest { .. })
-        });
+        let bus = Bus::new();
         // One-time registration: log every LogLine event via the log crate so
         // call sites only need `emit_event(EventKind::LogLine { … })` — the bus
         // subscriber handles the `log::info!()` side automatically.
@@ -62,26 +58,6 @@ pub fn subscribe_run(id: &str) -> (Subscriber<EventKind>, ReceiverHalf<EventKind
     init_bus()
         .subscribe(SubscriberRegistration::lossless(CorrId::new().with_run(id)))
         .expect("lossless subscription cannot fail")
-}
-
-/// Atomically snapshot run history (including descendants) and subscribe live.
-/// History is bounded and omits `PromptRequest`; see [`HistorySnapshot`] for
-/// conservative completeness and global sequence boundaries.
-/// A zero capacity panics, as with `subscribe_run_lag_tolerant`.
-pub fn subscribe_run_with_history(
-    id: &str,
-    capacity: usize,
-) -> (
-    Subscriber<EventKind>,
-    ReceiverHalf<EventKind>,
-    HistorySnapshot<EventKind>,
-) {
-    init_bus()
-        .subscribe_with_history(SubscriberRegistration::lag_tolerant(
-            CorrId::new().with_run(id),
-            capacity,
-        ))
-        .expect("lag-tolerant subscription cannot fail")
 }
 
 /// Subscribe to a single gremlin's run-scoped stream events with lag-tolerant
