@@ -31,6 +31,28 @@ mod revision;
 pub(crate) const FINISHED_MARKER: &str = "finished";
 pub(crate) const RUN_LOG_BLOB: &str = "log";
 
+pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
+
+/// Apply an entry update in place; removals never create or repair a map.
+fn patch_map(data: &mut Map<String, Value>, key: &str, entry_id: &str, value: Option<Value>) {
+    match value {
+        Some(value) => {
+            let field = data.entry(key).or_insert_with(|| Value::Object(Map::new()));
+            if !field.is_object() {
+                *field = Value::Object(Map::new());
+            }
+            if let Some(entries) = field.as_object_mut() {
+                entries.insert(entry_id.into(), value);
+            }
+        }
+        None => {
+            if let Some(entries) = data.get_mut(key).and_then(Value::as_object_mut) {
+                entries.remove(entry_id);
+            }
+        }
+    }
+}
+
 type BackendResolver =
     dyn Fn(&str) -> Option<Result<Box<dyn StateStore + Send + Sync>, StateError>> + Send + Sync;
 
@@ -600,6 +622,18 @@ pub trait StateStore: Send + Sync + Debug {
 
     fn patch(&self, delete: &[String], fields: &Map<String, Value>);
 
+    /// Atomically update one map entry, preserving sibling entries and empty objects.
+    /// Inserts replace missing or malformed maps; removals leave them untouched.
+    /// Backends must serialize the entire update with other state mutations.
+    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
+
+    /// Record a child attempt without replacing sibling attempts.
+    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
+        if !attempt.is_empty() {
+            self.patch_map_entry("parallel_attempts", child_key, Some(Value::from(attempt)));
+        }
+    }
+
     /// Write a bail record with first-writer-wins semantics.
     fn record_stage_error(&self, class: &str, detail: &str);
 
@@ -667,8 +701,6 @@ pub trait StateStore: Send + Sync + Debug {
     fn write_terminal_state(&self, exit_code: i32);
 
     fn add_subprocess_cost(&self, amount: f64);
-
-    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str);
 
     // --- artifact registry ---
 
@@ -1797,6 +1829,16 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
+    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
+        let sf = self.state_file();
+        if !sf.exists() {
+            return;
+        }
+        let _ = locked_update(&sf, |data| {
+            patch_map(data, key, entry_id, value);
+        });
+    }
+
     fn record_stage_error(&self, class: &str, detail: &str) {
         let sf = self.state_file();
         if !sf.exists() || class.is_empty() {
@@ -1898,23 +1940,6 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
-    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
-        let sf = self.state_file();
-        if !sf.exists() || attempt.is_empty() {
-            return;
-        }
-        let child_key = child_key.to_string();
-        let attempt = attempt.to_string();
-        let _ = locked_update(&sf, move |data| {
-            let mut pa = data
-                .get("parallel_attempts")
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            pa.insert(child_key, Value::String(attempt));
-            data.insert("parallel_attempts".into(), Value::Object(pa));
-        });
-    }
-
     fn write_terminal_state(&self, exit_code: i32) {
         let mut fields = Map::new();
         fields.insert(
@@ -1923,7 +1948,7 @@ impl StateStore for FileSystemStateStore {
         );
         fields.insert("ended_at".into(), Value::String(now_stamp()));
         fields.insert("exit_code".into(), Value::from(exit_code));
-        self.patch(&[], &fields);
+        self.patch(&[ACTIVE_INVOCATIONS.into()], &fields);
         let _ = File::create(self.root.path().join(FINISHED_MARKER));
     }
 
@@ -2218,12 +2243,15 @@ impl StateStore for FileSystemStateStore {
         }
         // Import a legacy snapshot against parent provenance before merging any
         // child attempt/model fields. Only the unpublished child is mutated.
-        child_store.write_state(expected)?;
+        let mut parent_snapshot = expected.clone();
+        parent_snapshot.remove(ACTIVE_INVOCATIONS);
+        child_store.write_state(&parent_snapshot)?;
         if !expected.contains_key("definition_revision") && child_store.exists("definition.json") {
             child_store.publish_resume(&Map::new(), None)?;
         }
         let inherited = child_store.state_tree();
         let mut child_state = rewind_state.clone();
+        child_state.remove(ACTIVE_INVOCATIONS);
         for field in ["definition_revision", "definition_history"] {
             if let Some(value) = inherited.get(field) {
                 child_state.insert(field.into(), value.clone());
@@ -2484,6 +2512,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn stage_error(&self) -> Option<Map<String, Value>>);
     delegate!(inner, fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String>);
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
+    delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
@@ -2492,7 +2521,6 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn native_accounting(&self, record: Option<&super::accounting::UsageRecord>) -> Result<(), StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
     delegate!(inner, fn add_subprocess_cost(&self, amount: f64));
-    delegate!(inner, fn patch_parallel_attempt(&self, child_key: &str, attempt: &str));
 
     // --- artifact methods: check key, then delegate ---
 
@@ -3371,6 +3399,9 @@ mod tests {
     use super::*;
     use crate::test_support::with_sandbox;
 
+    // Intentionally generic backend key.
+    const TEST_MAP: &str = "test_map";
+
     fn seed(sandbox: &crate::test_support::Sandbox, gremlin_id: &str) -> PathBuf {
         let state_dir = sandbox
             .path()
@@ -3742,18 +3773,153 @@ mod tests {
     }
 
     #[test]
+    fn map_entries_without_state_are_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        store.patch_map_entry(TEST_MAP, "id", Some(Value::from(1)));
+        store.patch_map_entry(TEST_MAP, "id", None);
+        assert!(!store.state_file().exists());
+    }
+
+    #[test]
+    fn map_entries_concurrent_updates() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
+            store.patch_map_entry(
+                TEST_MAP,
+                "parent",
+                Some(serde_json::json!({"stage": "pipeline", "stage_type": "sequence"})),
+            );
+            std::thread::scope(|scope| {
+                for i in 0..24 {
+                    let store = &store;
+                    scope.spawn(move || {
+                        store.patch_map_entry(
+                            TEST_MAP,
+                            &format!("child-{i}"),
+                            Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                        )
+                    });
+                }
+            });
+            assert_eq!(
+                store
+                    .read_field(TEST_MAP)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                25
+            );
+            std::thread::scope(|scope| {
+                for i in 0..24 {
+                    let store = &store;
+                    scope.spawn(move || {
+                        if i % 2 == 0 {
+                            store.patch_map_entry(TEST_MAP, &format!("child-{i}"), None);
+                        } else {
+                            store.patch_map_entry(
+                                TEST_MAP,
+                                &format!("nested-{i}"),
+                                Some(serde_json::json!({"stage": "test", "stage_type": "exec"})),
+                            );
+                        }
+                    });
+                }
+            });
+            let active = store.read_field(TEST_MAP).unwrap();
+            assert_eq!(active.as_object().unwrap().len(), 25);
+            for i in 0..24 {
+                assert_eq!(active.get(format!("child-{i}")).is_some(), i % 2 != 0);
+                assert_eq!(active.get(format!("nested-{i}")).is_some(), i % 2 != 0);
+            }
+            assert_eq!(
+                active["parent"],
+                serde_json::json!({"stage": "pipeline", "stage_type": "sequence"})
+            );
+            assert_eq!(store.read_str("stage"), "implement");
+            store.patch(&[TEST_MAP.into()], &Map::new());
+            assert!(store.read_field(TEST_MAP).is_none());
+        });
+    }
+
+    #[test]
+    fn map_entries_repair_malformed_maps() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
+            for malformed in [
+                Value::Null,
+                Value::Bool(true),
+                serde_json::json!([]),
+                Value::from("bad"),
+            ] {
+                store.patch(&[], &Map::from_iter([(TEST_MAP.into(), malformed.clone())]));
+                store.patch_map_entry(
+                    TEST_MAP,
+                    "id",
+                    Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                );
+                assert_eq!(
+                    store.read_field(TEST_MAP).unwrap(),
+                    serde_json::json!({
+                        "id": {"stage": "build", "stage_type": "agent"}
+                    })
+                );
+                store.patch(&[], &Map::from_iter([(TEST_MAP.into(), malformed.clone())]));
+                store.patch_map_entry(TEST_MAP, "missing", None);
+                assert_eq!(read_state_json(Some(&sf)).get(TEST_MAP), Some(&malformed));
+            }
+        });
+    }
+
+    #[test]
+    fn removing_missing_map_entry_preserves_map() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
+            store.patch_map_entry(TEST_MAP, "missing", None);
+            assert!(store.read_field(TEST_MAP).is_none());
+
+            store.patch_map_entry(
+                TEST_MAP,
+                "id",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
+            let active = store.read_field(TEST_MAP);
+            store.patch_map_entry(TEST_MAP, "missing", None);
+            assert_eq!(store.read_field(TEST_MAP), active);
+            store.patch_map_entry(TEST_MAP, "id", None);
+            assert_eq!(store.read_field(TEST_MAP), Some(serde_json::json!({})));
+        });
+    }
+
+    #[test]
     fn terminal_state_touches_finished_and_patches() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
             let d = StateData::open("gr-test").unwrap();
+            d.store_ref().patch_map_entry(
+                ACTIVE_INVOCATIONS,
+                "running",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
             d.write_terminal_state(0);
+            assert!(d.read_field(ACTIVE_INVOCATIONS).is_none());
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("finished").exists());
             let raw = read_state_json(Some(&sf));
             assert_eq!(raw.get("status").unwrap(), "done");
             assert_eq!(raw.get("exit_code").unwrap(), 0);
 
+            d.store_ref().patch_map_entry(
+                ACTIVE_INVOCATIONS,
+                "running",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
             d.write_terminal_state(3);
+            assert!(d.read_field(ACTIVE_INVOCATIONS).is_none());
             let raw = read_state_json(Some(&sf));
             assert_eq!(raw.get("status").unwrap(), "stopped");
             assert_eq!(raw.get("exit_code").unwrap(), 3);
@@ -4423,6 +4589,14 @@ mod tests {
                 initial.insert("status".into(), Value::String("stopped".into()));
                 let store = FileSystemStateStore::create("gr-fork", &initial, false).unwrap();
 
+                store.patch_map_entry(
+                    ACTIVE_INVOCATIONS,
+                    "parent",
+                    Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                );
+                let ordinary = store.fork("gr-child").await.unwrap();
+                assert!(ordinary.read_field(ACTIVE_INVOCATIONS).is_none());
+
                 let uri_a = Uri::new("artifact".into(), "a".into());
                 let uri_b = Uri::new("artifact".into(), "b".into());
                 store.write_into_registry(&uri_a, "A").await.unwrap();
@@ -4432,6 +4606,10 @@ mod tests {
                 rewind.insert("id".into(), Value::String("gr-fork".into()));
                 rewind.insert("stage".into(), Value::String("review".into()));
                 rewind.insert("status".into(), Value::Null);
+                rewind.insert(
+                    ACTIVE_INVOCATIONS.into(),
+                    store.read_field(ACTIVE_INVOCATIONS).unwrap(),
+                );
 
                 let forked = store
                     .fork_to_stage(&["artifact://a".to_string()], &rewind)
@@ -4447,6 +4625,8 @@ mod tests {
                 assert_eq!(fs.read_str("stage"), "review");
                 assert!(fs.read_field("status").is_none());
                 assert!(fs.read_field("parallel_attempts").is_none());
+                assert!(fs.read_field(ACTIVE_INVOCATIONS).is_none());
+                assert!(store.read_field(ACTIVE_INVOCATIONS).is_some());
                 assert_eq!(fs.keys().await, vec!["artifact://a".to_string()]);
                 assert_eq!(fs.content("artifact://a", None).await.unwrap(), "A");
                 assert!(!fs.is_registered("artifact://b").await);
@@ -4753,10 +4933,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_default_checkout_unsupported() {
+    async fn test_stub_store_operations() {
         // Use a minimal struct that only implements StateStore to
         // verify the default checkout stub.
-        struct StubStore;
+        #[derive(Default)]
+        struct StubStore(std::sync::Mutex<Map<String, Value>>);
         impl Debug for StubStore {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("StubStore")
@@ -4785,8 +4966,8 @@ mod tests {
             fn read_str(&self, _field: &str) -> String {
                 unimplemented!()
             }
-            fn read_field(&self, _field: &str) -> Option<Value> {
-                unimplemented!()
+            fn read_field(&self, field: &str) -> Option<Value> {
+                self.0.lock().unwrap().get(field).cloned()
             }
             fn get_field(&self, _field: &str) -> Option<Value> {
                 unimplemented!()
@@ -4799,8 +4980,15 @@ mod tests {
                         .clone(),
                 )
             }
-            fn patch(&self, _delete: &[String], _fields: &Map<String, Value>) {
-                unimplemented!()
+            fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
+                let mut data = self.0.lock().unwrap();
+                for key in delete {
+                    data.remove(key);
+                }
+                data.extend(fields.clone());
+            }
+            fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
+                patch_map(&mut self.0.lock().unwrap(), key, entry_id, value);
             }
             fn record_stage_error(&self, _class: &str, _detail: &str) {
                 unimplemented!()
@@ -4812,9 +5000,6 @@ mod tests {
                 unimplemented!()
             }
             fn add_subprocess_cost(&self, _amount: f64) {
-                unimplemented!()
-            }
-            fn patch_parallel_attempt(&self, _child_key: &str, _attempt: &str) {
                 unimplemented!()
             }
             async fn data_uri(&self, _key: &str) -> Result<String, MissingArtifact> {
@@ -4861,7 +5046,30 @@ mod tests {
             }
         }
 
-        let store = StubStore;
+        let store = StubStore::default();
+        store.patch_map_entry("map", "missing", None);
+        assert!(store.read_field("map").is_none());
+        for malformed in [
+            Value::Null,
+            Value::Bool(true),
+            serde_json::json!([]),
+            Value::from("bad"),
+        ] {
+            store.patch(&[], &Map::from_iter([("map".into(), malformed.clone())]));
+            store.patch_map_entry("map", "missing", None);
+            assert_eq!(store.read_field("map"), Some(malformed));
+            store.patch_map_entry("map", "a", Some(Value::from(1)));
+            store.patch_map_entry("map", "b", Some(Value::Null));
+            store.patch_map_entry("map", "a", Some(Value::from(2)));
+            assert_eq!(
+                store.read_field("map"),
+                Some(serde_json::json!({"a": 2, "b": null}))
+            );
+            store.patch_map_entry("map", "missing", None);
+            store.patch_map_entry("map", "a", None);
+            store.patch_map_entry("map", "b", None);
+            assert_eq!(store.read_field("map"), Some(serde_json::json!({})));
+        }
         assert_eq!(
             store.stage_error_for_attempt("current").unwrap().unwrap()["detail"],
             "structured bail"
@@ -4876,7 +5084,8 @@ mod tests {
             .contains("unsupported"));
         assert!(store.initialize_definition(b"snapshot").is_err());
         assert!(store.clear_finished().is_err());
-        let opened = StateData::open_with("virtual-only", |_| Ok(Box::new(StubStore))).unwrap();
+        let opened =
+            StateData::open_with("virtual-only", |_| Ok(Box::new(StubStore::default()))).unwrap();
         assert_eq!(opened.gremlin_id.as_deref(), Some("virtual-only"));
         assert!(opened.store_handle().as_any().is_none());
         let result = store.checkout_registry(&["key".to_string()]).await;

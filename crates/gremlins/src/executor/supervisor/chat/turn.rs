@@ -30,7 +30,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
 
 use super::super::rpc::ReplyWriter as SharedWriter;
@@ -40,6 +40,7 @@ use crate::definition::ChatDefinition;
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
+use crate::executor::state::ACTIVE_INVOCATIONS;
 use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
 
 use super::super::chat_handle::ChatGremlinHandle;
@@ -62,6 +63,11 @@ pub(crate) async fn spawn_chat_gremlin(
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
+    gremlin
+        .state
+        .store_ref()
+        .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
+
     let id = gremlin.id.to_string();
     let cancel = CancelToken::new();
     let finished = Arc::new(AtomicBool::new(false));
@@ -333,8 +339,13 @@ async fn run_turn(
             .await;
         return;
     }
-    let invocation =
-        StageInvocation::enter_turn(id, stage.name(), stage.stage_type(), runner.turn.as_deref());
+    let invocation = StageInvocation::new(
+        id,
+        stage.name(),
+        stage.stage_type(),
+        runner.turn.as_deref(),
+        gremlin.state.store_handle(),
+    );
     runner.bind_corr(invocation.corr_id());
     #[cfg(test)]
     session_task
@@ -456,4 +467,70 @@ pub(crate) async fn handle_cancel_chat(
     let _ = writer
         .write_json_line(&ok_response(serde_json::json!({})))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_clears_stale_active_invocations_without_a_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::create_chat_gremlin(
+            "chat-stale-invocations",
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let store = gremlin.state.store_handle();
+        store.patch_map_entry(
+            ACTIVE_INVOCATIONS,
+            "stale-execution",
+            Some(serde_json::json!({
+                "stage": "chat-0001",
+                "stage_type": "agent",
+            })),
+        );
+        assert_eq!(
+            store.read_field(ACTIVE_INVOCATIONS),
+            Some(serde_json::json!({
+                "stale-execution": {
+                    "stage": "chat-0001",
+                    "stage_type": "agent",
+                }
+            }))
+        );
+
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let session = crate::executor::supervisor::session_task::spawn_session_task(
+            tmp.path().to_path_buf(),
+            "sess-stale-invocations".into(),
+            registry.clone(),
+            None,
+        );
+        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+            .await
+            .unwrap();
+
+        assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
+        assert!(registry.contains_run(&handle.id).await);
+        assert!(session.get_current_turn().await.is_none());
+        let mut parked = session.take_gremlin(&handle.id).await.unwrap();
+        assert_eq!(
+            parked
+                .definition
+                .as_any_mut()
+                .unwrap()
+                .downcast_mut::<ChatDefinition>()
+                .unwrap()
+                .turn_count(),
+            0
+        );
+        assert!(session.reinsert_gremlin(&handle.id, parked).await);
+        session.teardown(true).await;
+    }
 }

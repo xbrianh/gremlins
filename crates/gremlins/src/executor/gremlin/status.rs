@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::executor::{state, str_field};
+use crate::executor::{
+    state::{self, ACTIVE_INVOCATIONS},
+    str_field,
+};
 
 mod process;
 
@@ -22,6 +25,48 @@ fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
     } else {
         status
     }
+}
+
+/// A recorded stage invocation in a running gremlin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveInvocation {
+    pub stage_run_id: String,
+    pub stage: String,
+    pub stage_type: String,
+}
+
+pub(super) fn active_invocations(
+    tree: &Map<String, Value>,
+    state_dir: &Path,
+) -> Vec<ActiveInvocation> {
+    // Reuse status semantics, including the marker's suppression of orphan detection.
+    // Terminal writes atomically set status and remove active_invocations before
+    // writing the marker, so a separate marker filter is unnecessary.
+    if persisted_status(tree, state_dir) != "running" {
+        return Vec::new();
+    }
+    let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut invocations: Vec<_> = entries
+        .iter()
+        .filter_map(|(id, entry)| parse_entry(id, entry))
+        .collect();
+    invocations.sort_unstable_by(|a, b| a.stage_run_id.cmp(&b.stage_run_id));
+    invocations
+}
+
+fn parse_entry(id: &str, entry: &Value) -> Option<ActiveInvocation> {
+    let stage = entry.get("stage")?.as_str()?;
+    let stage_type = entry.get("stage_type")?.as_str()?;
+    if id.is_empty() || stage.is_empty() || stage_type.is_empty() {
+        return None;
+    }
+    Some(ActiveInvocation {
+        stage_run_id: id.to_owned(),
+        stage: stage.to_owned(),
+        stage_type: stage_type.to_owned(),
+    })
 }
 
 /// Recorded run usage. Missing or invalid values remain unknown, not zero.

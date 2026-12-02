@@ -4,6 +4,7 @@ pub mod buffer;
 mod chat_context;
 mod chat_prefetch;
 mod store_queries;
+mod watch_seed;
 use crate::daemon_client::{DaemonSession, SessionRequest};
 pub mod commands;
 pub mod completion;
@@ -834,6 +835,24 @@ fn close_watch_follow<B: ratatui::backend::Backend>(
     live_area.clear_watch_stream();
 }
 
+// Ownership and selector lifetime belong to the coordinator, not persisted seeding.
+fn watch_seed_owners(
+    attachment: &Attachment,
+    watch_follow_handle: Option<u64>,
+    watch_follow_selector: &mut Option<(u64, Target)>,
+) -> impl Iterator<Item = (u64, Target)> {
+    if watch_follow_selector
+        .as_ref()
+        .is_some_and(|(id, _)| watch_follow_handle != Some(*id))
+    {
+        *watch_follow_selector = None;
+    }
+    let attached = attachment.subscription.zip(attachment.target.clone());
+    [attached, watch_follow_selector.clone()]
+        .into_iter()
+        .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_store_result<B: ratatui::backend::Backend>(
     event: store_queries::ResultEvent,
@@ -844,6 +863,7 @@ fn handle_store_result<B: ratatui::backend::Backend>(
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
     initial_snapshot_pending: &mut bool,
     status_generation: u64,
+    watch_seeds: &mut watch_seed::WatchSeeds,
 ) {
     match event {
         store_queries::ResultEvent::Snapshot { generation, runs } => {
@@ -875,6 +895,13 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             } else if *initial_snapshot_pending {
                 store_queries::fetch_runs(store_tx, status_generation);
             }
+        }
+        store_queries::ResultEvent::ActiveInvocations {
+            id,
+            selector,
+            executions,
+        } => {
+            watch_seeds.apply(app, id, &selector, executions);
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
@@ -909,6 +936,7 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     session: &Arc<DaemonSession>,
     id: String,
     watch_follow_handle: &mut Option<u64>,
+    watch_follow_selector: &mut Option<(u64, Target)>,
 ) {
     let execution = app.live_executions.get(&id).cloned();
     let Some(id) = app.watch_run_id(&id).map(str::to_owned) else {
@@ -922,12 +950,18 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     }
     let stage = execution.as_ref().map(|e| e.stage.clone());
     let stage_run_id = execution.as_ref().map(|e| e.stage_run_id.clone());
-    *watch_follow_handle = Some(session.open_watch_async(
+    let selector = execution
+        .as_ref()
+        .map(|execution| execution.target())
+        .unwrap_or_else(|| Target::Run { run_id: id.clone() });
+    let subscription = session.open_watch_async(
         serde_json::json!({"kind":"inline"}),
         id,
         stage,
         stage_run_id,
-    ));
+    );
+    *watch_follow_handle = Some(subscription);
+    *watch_follow_selector = Some((subscription, selector));
 }
 
 fn apply_watch_frame<B: ratatui::backend::Backend>(
@@ -1529,8 +1563,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated follow for the inline watch stream pane.
     let mut watch_follow_handle: Option<u64> = None;
+    let mut watch_follow_selector: Option<(u64, Target)> = None;
     // A navigation shortcut must not replace the very draft being parked.
     let mut attachment = Attachment::default();
+    let mut watch_seeds = watch_seed::WatchSeeds::default();
 
     // ── Startup banner ────────────────────────────────────────────
     for line in motif::banner() {
@@ -1544,6 +1580,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
     // ── Event loop ────────────────────────────────────────────────
     loop {
+        watch_seeds.reconcile(watch_seed_owners(
+            &attachment,
+            watch_follow_handle,
+            &mut watch_follow_selector,
+        ));
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
@@ -1557,7 +1598,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             Some(event) = store_rx.recv() => {
                 handle_store_result(event, &mut app, live_area, session,
                     &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
-                    status_generation);
+                    status_generation, &mut watch_seeds);
             }
             _ = frame_tick.tick(), if log_follow.is_some() => {
                 if let Some(follow) = log_follow.as_mut() {
@@ -1703,6 +1744,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     &client,
                                     selected,
                                     &mut watch_follow_handle,
+                                    &mut watch_follow_selector,
                                 ).await;
                             }
                         }
@@ -1731,6 +1773,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         &client,
                                         selected,
                                         &mut watch_follow_handle,
+                                        &mut watch_follow_selector,
                                     ).await;
                                 }
                                 WatchKeyAction::ExitToChat => {
@@ -2334,6 +2377,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 crate::daemon_client::SessionEvent::Bus(event) => {
                 if matches!(&event, gremlins_magic_bus::EventKind::StageBoundary { .. }) {
                     if let Ok(value) = serde_json::to_value(&event) {
+                        watch_seeds.on_frame(None, &value);
                         app.observe_live_pipeline_frame(&value);
                     }
                 }
@@ -2420,6 +2464,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 let previous_session = app.session_chat_target();
                 apply_session_chat_identity(&mut app, live_area, &raw);
                 reconcile_session_chat_follow(&mut app, &mut attachment, &previous_session);
+                watch_seeds.on_frame(None, &raw);
                 app.observe_live_pipeline_frame(&raw);
                 if raw.get("type").and_then(|v| v.as_str()) == Some("event_lagged") {
                     // Resync lifecycle status from the store so terminal
@@ -2438,10 +2483,16 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
 
                 crate::daemon_client::SessionEvent::SubscriptionCompleted { id } => {
+                    watch_seeds.closed(id);
                     session.close_subscription(id).await;
                 }
                 crate::daemon_client::SessionEvent::SubscriptionOpened { id, tag, result } => {
                     let _ = tag;
+                    if result.is_ok() {
+                        watch_seeds.opened(id, &store_tx);
+                    } else {
+                        watch_seeds.closed(id);
+                    }
                     let raw = match result {
                         Ok(()) => serde_json::json!({"type":"watched", "replay":true}),
                         Err(reason) => serde_json::json!({"type":"transport_error", "reason":reason}),
@@ -2462,6 +2513,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     }
                 }
                 crate::daemon_client::SessionEvent::Subscription { id, frame: mut raw } => {
+                    if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
+                        watch_seeds.on_frame(Some(id), &raw);
+                    }
                     if attachment.subscription == Some(id) {
                         raw["_passive_watch"] = serde_json::json!(true);
                         let Some(target) = attachment.target.clone() else {
@@ -2987,6 +3041,43 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn watch_seed_owners_tracks_live_owners_and_clears_stale_selector() {
+        use super::{watch_seed_owners, Attachment, Target};
+
+        let run = |id: &str| Target::Run { run_id: id.into() };
+        let mut attachment = Attachment {
+            subscription: Some(1),
+            target: Some(run("A")),
+            ..Default::default()
+        };
+        let mut selector = Some((2, run("B")));
+        let owners = watch_seed_owners(&attachment, Some(2), &mut selector).collect::<Vec<_>>();
+        assert_eq!(owners, vec![(1, run("A")), (2, run("B"))]);
+        assert_eq!(selector, Some((2, run("B"))));
+
+        let owners = watch_seed_owners(&attachment, Some(3), &mut selector).collect::<Vec<_>>();
+        assert_eq!(owners, vec![(1, run("A"))]);
+        assert!(selector.is_none());
+
+        selector = Some((2, run("B")));
+        let owners = watch_seed_owners(&attachment, None, &mut selector).collect::<Vec<_>>();
+        assert_eq!(owners, vec![(1, run("A"))]);
+        assert!(selector.is_none());
+
+        attachment.subscription = None;
+        assert_eq!(
+            watch_seed_owners(&attachment, None, &mut selector).count(),
+            0
+        );
+        attachment.subscription = Some(1);
+        attachment.target = None;
+        assert_eq!(
+            watch_seed_owners(&attachment, None, &mut selector).count(),
+            0
+        );
+    }
 
     #[test]
     fn slash_socket_operations_use_typed_requests() {

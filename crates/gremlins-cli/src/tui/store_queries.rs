@@ -21,6 +21,11 @@ pub(super) enum ResultEvent {
         generation: u64,
         message: String,
     },
+    ActiveInvocations {
+        id: u64,
+        selector: Target,
+        executions: Vec<super::render_context::LiveExecution>,
+    },
     Output {
         target: Target,
         lines: Vec<String>,
@@ -104,7 +109,10 @@ pub(super) fn reconcile_store_snapshot(
 }
 
 /// Keep blocking-task panics visible without treating a failed read as an empty store.
-fn store_read<T>(context: &str, read: impl FnOnce() -> T + UnwindSafe) -> Result<T, String> {
+pub(super) fn store_read<T>(
+    context: &str,
+    read: impl FnOnce() -> T + UnwindSafe,
+) -> Result<T, String> {
     catch_unwind(read).map_err(|panic| {
         let detail = panic
             .downcast_ref::<String>()

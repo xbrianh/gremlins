@@ -27,7 +27,7 @@ use crate::executor::parallel::run_parallel;
 
 use crate::executor::stage_boundary::{stage_key, StageInvocation};
 use crate::executor::state;
-use crate::executor::state::StateStore;
+use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
 use gremlins_magic_bus::EventKind;
 use gremlins_magic_bus::{emit_corr_event, emit_event};
@@ -75,7 +75,13 @@ async fn run_stage_scoped(
 ) -> Result<(), RunError> {
     // Every dispatched stage gets boundaries, including stages omitted from display state.
     let invocation = invocation.unwrap_or_else(|| {
-        StageInvocation::enter(gremlin.id.as_str(), stage.name(), stage.stage_type())
+        StageInvocation::new(
+            gremlin.id.as_str(),
+            stage.name(),
+            stage.stage_type(),
+            None,
+            gremlin.state.store_handle(),
+        )
     });
     let _ = gremlin.state.read_str("attempt");
     let tm = gremlin.enclosing_task_models.clone();
@@ -414,6 +420,9 @@ impl Gremlin {
     /// Drive every stage to the end, returning the exit code.
     /// `resume_from` names a stage to resume from (None = fresh start).
     pub async fn run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
+        self.state
+            .store_ref()
+            .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
         // Replay an interrupted native projection even when this run only uses
         // command/exec stages and never starts a native accounting collector.
         self.state.store_handle().native_accounting(None)?;
@@ -698,6 +707,42 @@ mod tests {
             accounting: Default::default(),
         };
         (sandbox, gremlin)
+    }
+
+    #[tokio::test]
+    async fn run_clears_stale_active_invocations_before_accounting_failure() {
+        let (_sandbox, mut gremlin) = test_gremlin(vec![], "cmd/true");
+        gremlin.state.store_ref().patch_map_entry(
+            ACTIVE_INVOCATIONS,
+            "stale-execution",
+            Some(serde_json::json!({
+                "stage": "interrupted-stage",
+                "stage_type": "exec",
+            })),
+        );
+        assert_eq!(
+            gremlin.state.read_field(ACTIVE_INVOCATIONS).unwrap(),
+            serde_json::json!({
+                "stale-execution": {
+                    "stage": "interrupted-stage",
+                    "stage_type": "exec",
+                }
+            })
+        );
+        std::fs::write(
+            gremlin.state.state_dir().join("native_accounting.json"),
+            b"invalid journal",
+        )
+        .unwrap();
+
+        assert!(gremlin.run(None).await.is_err());
+
+        let raw: Value = serde_json::from_slice(
+            &std::fs::read(gremlin.state.state_dir().join("state.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
+        assert!(!gremlin.state.state_dir().join("finished").exists());
     }
 
     #[tokio::test]

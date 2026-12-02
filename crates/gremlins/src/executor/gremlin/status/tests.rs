@@ -18,6 +18,123 @@ fn create(id: &str, extra: Value) -> FileSystemStateStore {
 }
 
 #[test]
+fn active_invocations_missing_or_malformed_map_is_empty() {
+    let _sandbox = Sandbox::new();
+    for (index, extra) in [
+        json!({}),
+        json!({"active_invocations": null}),
+        json!({"active_invocations": []}),
+        json!({"active_invocations": "bad"}),
+        json!({"active_invocations": 42}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("gr-active-legacy-{index}");
+        create(&id, extra);
+        assert!(Gremlin::from(&id).unwrap().active_invocations().is_empty());
+    }
+}
+
+#[test]
+fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening() {
+    let _sandbox = Sandbox::new();
+    let store = create(
+        "gr-active-sort",
+        json!({
+            "definition_path": "/missing/pipeline.json5",
+            "active_invocations": {
+                "a": {"stage": "zebra", "stage_type": "exec"},
+                "z": {"stage": "alpha", "stage_type": "agent"},
+                "b": {"stage": "middle", "stage_type": "exec"},
+                "": {"stage": "empty-key", "stage_type": "exec"},
+                "empty-name": {"stage": "", "stage_type": "exec"},
+                "empty-type": {"stage": "x", "stage_type": ""},
+                "missing-name": {"stage_type": "exec"},
+                "missing-type": {"stage": "x"},
+                "wrong-name": {"stage": 1, "stage_type": "exec"},
+                "wrong-type": {"stage": "x", "stage_type": false},
+                "wrong-key": {"stage_name": "legacy", "stage_type": "exec"},
+                "null": null, "array": [], "string": "bad"
+            }
+        }),
+    );
+    let before = store.state_tree();
+    let expected = [
+        ("a", "zebra", "exec"),
+        ("b", "middle", "exec"),
+        ("z", "alpha", "agent"),
+    ]
+    .into_iter()
+    .map(
+        |(id, name, kind)| crate::executor::gremlin::ActiveInvocation {
+            stage_run_id: id.into(),
+            stage: name.into(),
+            stage_type: kind.into(),
+        },
+    )
+    .collect::<Vec<_>>();
+    for _ in 0..2 {
+        let gremlin = Gremlin::from("gr-active-sort").unwrap();
+        assert!(gremlin.definition.is_stub());
+        assert_eq!(gremlin.active_invocations(), expected);
+        let view = gremlin.status_view();
+        assert!(!view.info_json().contains_key("active_invocations"));
+        assert!(!view.common_json().contains_key("active_invocations"));
+        assert!(gremlin.definition.is_stub());
+        assert_eq!(store.state_tree(), before);
+    }
+    let gremlin = Gremlin::from("gr-active-sort").unwrap();
+    store.patch(&[], json!({"active_invocations": {}}).as_object().unwrap());
+    assert!(gremlin.active_invocations().is_empty());
+}
+
+#[test]
+fn active_invocations_filter_terminal_and_orphan_status() {
+    let _sandbox = Sandbox::new();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    for (index, (status, pid, finished, visible)) in [
+        ("running", Value::Null, false, true),
+        ("running", json!(dead_pid), false, false),
+        // A marker suppresses orphan detection; retain the recorded running status.
+        ("running", json!(dead_pid), true, true),
+        ("done", Value::Null, true, false),
+        ("failed", Value::Null, false, false),
+        ("stopped", Value::Null, false, false),
+        ("orphan", Value::Null, false, false),
+        ("", Value::Null, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("gr-active-status-{index}");
+        let store = create(
+            &id,
+            json!({
+                "status": status, "pid": pid,
+                "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
+            }),
+        );
+        if finished {
+            std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
+        }
+        let before = store.state_tree();
+        let gremlin = Gremlin::from(&id).unwrap();
+        assert_eq!(
+            gremlin.active_invocations().len(),
+            usize::from(visible),
+            "{id}"
+        );
+        assert_eq!(store.state_tree(), before);
+    }
+}
+
+#[test]
 fn usage_reads_all_six_counts_and_cost_for_persisted_and_live_status() {
     let tree = json!({
         "token_usage": {

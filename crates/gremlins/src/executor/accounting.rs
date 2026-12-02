@@ -334,11 +334,11 @@ mod tests {
             fn get_field(&self, field: &str) -> Option<Value>;
             fn stage_error(&self) -> Option<serde_json::Map<String, Value>>;
             fn patch(&self, delete: &[String], fields: &serde_json::Map<String, Value>);
+            fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
             fn record_stage_error(&self, class: &str, detail: &str);
             fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
             fn write_terminal_state(&self, exit_code: i32);
             fn add_subprocess_cost(&self, amount: f64);
-            fn patch_parallel_attempt(&self, child_key: &str, attempt: &str);
             fn as_any(&self) -> Option<&dyn std::any::Any>;
         }
 

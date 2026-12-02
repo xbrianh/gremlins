@@ -1,6 +1,10 @@
 //! Invocation-scoped stage boundaries produced by the executor.
 
+use std::sync::Arc;
+
 use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
+
+use super::state::{StateStore, ACTIVE_INVOCATIONS};
 
 /// Stage identity: `{scope}/{name}` or just `name` at top level.
 pub(crate) fn stage_key(scope: &str, name: &str) -> String {
@@ -22,18 +26,31 @@ pub(crate) struct StageInvocation {
     run_id: String,
     name: String,
     stage_type: String,
+    state: Option<Arc<dyn StateStore>>,
 }
 
 impl StageInvocation {
+    #[cfg(test)]
     pub(crate) fn enter(run_id: &str, name: &str, stage_type: &str) -> Self {
-        Self::enter_turn(run_id, name, stage_type, None)
+        Self::new_inner(run_id, name, stage_type, None, None)
     }
 
-    pub(crate) fn enter_turn(
+    pub(crate) fn new(
         run_id: &str,
         name: &str,
         stage_type: &str,
         turn: Option<&str>,
+        store: Arc<dyn StateStore>,
+    ) -> Self {
+        Self::new_inner(run_id, name, stage_type, turn, Some(store))
+    }
+
+    fn new_inner(
+        run_id: &str,
+        name: &str,
+        stage_type: &str,
+        turn: Option<&str>,
+        state: Option<Arc<dyn StateStore>>,
     ) -> Self {
         let stage_run_id = super::state::token_hex(16);
         let mut corr_id = CorrId::new()
@@ -52,7 +69,15 @@ impl StageInvocation {
             run_id: run_id.to_owned(),
             name: name.to_owned(),
             stage_type: stage_type.to_owned(),
+            state,
         };
+        if let Some(state) = &invocation.state {
+            state.patch_map_entry(
+                ACTIVE_INVOCATIONS,
+                &invocation.stage_run_id,
+                Some(serde_json::json!({"stage": name, "stage_type": stage_type})),
+            );
+        }
         invocation.publish(true);
         invocation
     }
@@ -85,6 +110,12 @@ impl StageInvocation {
 
 impl Drop for StageInvocation {
     fn drop(&mut self) {
+        // Intentionally blocking: cancellation/abort must persist removal before
+        // publishing the closing boundary. Drop cannot await; spawning cleanup
+        // would race terminal writes and violate run-owned writer ordering.
+        if let Some(state) = &self.state {
+            state.patch_map_entry(ACTIVE_INVOCATIONS, &self.stage_run_id, None);
+        }
         self.publish(false);
     }
 }
@@ -125,6 +156,126 @@ mod tests {
             event.kind(),
             EventKind::StageBoundary { active: false, .. }
         ));
+    }
+
+    #[test]
+    fn persistent_guards_coexist_and_drop_independently_across_threads() {
+        use super::super::state::{FileSystemStateStore, StateStore};
+        use std::sync::{mpsc, Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), r#"{"stage":"pipeline"}"#).unwrap();
+        let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let run = format!("concurrent-{}", super::super::state::token_hex(16));
+        let barrier = Arc::new(Barrier::new(8));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let mut releases = Vec::new();
+            for index in 0..8 {
+                let (release_tx, release_rx) = mpsc::channel();
+                releases.push(release_tx);
+                let (store, barrier, run) = (store.clone(), barrier.clone(), run.clone());
+                let (entered_tx, dropped_tx) = (entered_tx.clone(), dropped_tx.clone());
+                scope.spawn(move || {
+                    barrier.wait();
+                    let guard = StageInvocation::new(&run, "pipeline/worker", "exec", None, store);
+                    entered_tx
+                        .send((index, guard.stage_run_id.clone()))
+                        .unwrap();
+                    let _ = release_rx.recv();
+                    drop(guard);
+                    let _ = dropped_tx.send(index);
+                });
+            }
+            let mut ids = vec![String::new(); 8];
+            for _ in 0..8 {
+                let (index, id) = entered_rx.recv().unwrap();
+                ids[index] = id;
+            }
+            let mut expected = serde_json::Map::new();
+            for id in &ids {
+                assert!(
+                    expected
+                        .insert(
+                            id.clone(),
+                            serde_json::json!({"stage": "pipeline/worker", "stage_type": "exec"}),
+                        )
+                        .is_none(),
+                    "each guard needs a unique identity"
+                );
+            }
+            assert_eq!(
+                store.read_field(ACTIVE_INVOCATIONS),
+                Some(expected.clone().into())
+            );
+            for (index, release) in releases.into_iter().enumerate() {
+                release.send(()).unwrap();
+                assert_eq!(dropped_rx.recv().unwrap(), index);
+                expected.remove(&ids[index]);
+                assert_eq!(
+                    store.read_field(ACTIVE_INVOCATIONS),
+                    Some(expected.clone().into())
+                );
+                assert_eq!(store.read_str("stage"), "pipeline");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_still_emits_matching_active_and_inactive_boundaries() {
+        use super::super::state::{acquire_lock, FileSystemStateStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let initial = r#"{"stage":"pipeline"}"#;
+        std::fs::write(&state_file, initial).unwrap();
+        // A directory at the lock-file path rejects writes even when running as root.
+        std::fs::create_dir(dir.path().join("state.json.lock")).unwrap();
+        assert!(acquire_lock(&state_file).is_err());
+        let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        let run = format!("failed-persistence-{}", super::super::state::token_hex(16));
+        let (_subscription, mut events) = gremlins_magic_bus::subscribe_run(&run);
+        let guard =
+            StageInvocation::new(&run, "pipeline/worker", "agent", Some("turn-token"), store);
+        let identity = guard.input_identity();
+        drop(guard);
+
+        for expected_active in [true, false] {
+            let gremlins_magic_bus::Recv::Event(event) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .expect("timed out waiting for boundary after persistence failure")
+            else {
+                panic!("missing boundary after persistence failure");
+            };
+            let EventKind::StageBoundary {
+                id,
+                stage,
+                stage_run_id,
+                stage_type,
+                active,
+            } = event.kind()
+            else {
+                panic!("expected stage boundary");
+            };
+            assert_eq!(id, &identity.run_id);
+            assert_eq!(stage, &identity.stage_name);
+            assert_eq!(stage_run_id, &identity.stage_run_id);
+            assert_eq!(stage_type, "agent");
+            assert_eq!(*active, expected_active);
+            assert_eq!(event.corr_id().run(), Some(identity.run_id.as_str()));
+            assert_eq!(event.corr_id().stage(), Some(identity.stage_name.as_str()));
+            assert_eq!(
+                event.corr_id().stage_run_id(),
+                Some(identity.stage_run_id.as_str())
+            );
+            assert_eq!(event.corr_id().stage_type(), Some("agent"));
+            assert_eq!(event.corr_id().turn_token(), Some("turn-token"));
+        }
+        assert_eq!(std::fs::read_to_string(state_file).unwrap(), initial);
     }
 
     #[test]
