@@ -22,7 +22,7 @@ pub(super) enum ResultEvent {
         message: String,
     },
     ActiveInvocations {
-        id: u64,
+        request: super::watch_seed::Request,
         selector: Target,
         executions: Vec<super::render_context::LiveExecution>,
     },

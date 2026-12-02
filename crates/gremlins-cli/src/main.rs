@@ -21,7 +21,7 @@ use gremlins::executor::gremlin::{
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
 use gremlins::schemas::bootstrap;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 mod daemon_client;
 use daemon_client::SessionRequest;
@@ -167,7 +167,7 @@ enum Cmds {
     },
     /// Observe native run events as JSONL without input or a TUI.
     #[command(
-        after_long_help = "Workflow: gremlins watch PARENT_RUN_ID --snapshot\nInspect stage_boundary frames using their source run_id + stage_run_id.\nChoose an agent start (stage_type: \"agent\", active: true) whose invocation\nis not known to have ended; do not choose an exec boundary or an ended agent.\nIn a hierarchical run, SOURCE_RUN_ID may differ from the inspected PARENT_RUN_ID.\nCopy the discovered source run_id unchanged into both exact input and watch:\nSend once: printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID\nWatch the response: gremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID\nWatch does not determine input support, including for unknown-type invocations.\nEven an apparently active agent may reject exact input. Report any exact-target\nrejection; never retarget automatically.\nGaps mean history is incomplete, even when a snapshot exits successfully.\nSnapshot stops only at replay_checkpoint (not a replayed terminal event).\nLive mode follows until server EOF; --stage spans invocations until run end."
+        after_long_help = "Workflow: gremlins info SOURCE_RUN_ID\nInspect active_invocations for stage_run_id, stage, and stage_type.\nChoose an entry with stage_type: \"agent\"; exec invocations are read-only.\nUse the inspected run ID unchanged as SOURCE_RUN_ID in both exact input and watch:\nFirst attach exact watch in a separate terminal/process:\ngremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID\nWait for its watched acknowledgment before sending input.\nThen send once: printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID\nWatch does not determine input support, including for unknown-type invocations.\nEven an apparently active agent may reject exact input. Report any exact-target\nrejection; never retarget automatically.\nInfo lists only that run's own invocations, not child-run invocations.\nWatch is live-only and does not replay earlier output.\nIt shows nothing that happened before it attached; use gremlins log SOURCE_RUN_ID for history.\nNotices include lagged, reconnecting, and reconnected.\nLive mode follows until server EOF; --stage spans invocations until run end."
     )]
     Watch {
         /// Known source run ID.
@@ -179,9 +179,6 @@ enum Cmds {
         /// Filter by exact stage invocation ID.
         #[arg(long, value_name = "ID")]
         stage_run_id: Option<String>,
-        /// Print retained replay through its checkpoint, then exit.
-        #[arg(long)]
-        snapshot: bool,
     },
     /// Remove a gremlin's filesystem assets.
     Clean {
@@ -365,8 +362,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             id,
             stage,
             stage_run_id,
-            snapshot,
-        }) => watch::run(&id, stage.as_deref(), stage_run_id.as_deref(), snapshot).await,
+        }) => watch::run(&id, stage.as_deref(), stage_run_id.as_deref()).await,
         Some(Cmds::Clean { id, keep }) => clean(&id, keep).await,
         Some(Cmds::Rm { id, all, purge }) => {
             if all {
@@ -719,13 +715,34 @@ async fn info(id: &str) -> Result<(), String> {
 
     let gremlin = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
-    let response = gremlin.status_view().info_json();
+    let response = info_response(&gremlin);
 
     println!(
         "{}",
         serde_json::to_string_pretty(&response).map_err(|e| format!("failed to serialize: {e}"))?
     );
     Ok(())
+}
+
+fn info_response(gremlin: &Gremlin) -> serde_json::Map<String, Value> {
+    let mut response = gremlin.status_view().info_json();
+    response.insert(
+        "active_invocations".into(),
+        Value::Array(
+            gremlin
+                .active_invocations()
+                .into_iter()
+                .map(|invocation| {
+                    json!({
+                        "stage_run_id": invocation.stage_run_id,
+                        "stage": invocation.stage,
+                        "stage_type": invocation.stage_type,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -2229,6 +2246,42 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
+        use gremlins::executor::state::{FileSystemStateStore, StateStore};
+
+        let _sandbox = LandSandbox::new();
+        let store = FileSystemStateStore::create(
+            "gr-info-active",
+            json!({
+                "id": "gr-info-active", "status": "running", "kind": "test",
+                "active_invocations": {
+                    "z-exec": {"stage": "build", "stage_type": "exec"},
+                    "a-agent": {"stage": "implement", "stage_type": "agent"}
+                }
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+        let gremlin = Gremlin::from("gr-info-active").unwrap();
+        assert_eq!(
+            info_response(&gremlin)["active_invocations"],
+            json!([
+                {"stage_run_id": "a-agent", "stage": "implement", "stage_type": "agent"},
+                {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
+            ])
+        );
+        assert!(!gremlin
+            .status_view()
+            .info_json()
+            .contains_key("active_invocations"));
+        store.patch(&[], json!({"status": "done"}).as_object().unwrap());
+        assert_eq!(info_response(&gremlin)["active_invocations"], json!([]));
+        assert!(store.read_field("active_invocations").unwrap().is_object());
+    }
+
     fn watch_help() -> String {
         match Cli::try_parse_from(["gremlins", "watch", "--help"]) {
             Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => error.to_string(),
@@ -2242,20 +2295,32 @@ mod tests {
         let help = watch_help();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for text in [
-            "gremlins watch PARENT_RUN_ID --snapshot",
-            "SOURCE_RUN_ID may differ from the inspected PARENT_RUN_ID",
-            "Copy the discovered source run_id unchanged into both exact input and watch",
+            "gremlins info SOURCE_RUN_ID",
+            "Inspect active_invocations for stage_run_id, stage, and stage_type",
+            "Use the inspected run ID unchanged as SOURCE_RUN_ID in both exact input and watch",
             "printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID",
+            "First attach exact watch in a separate terminal/process:",
             "gremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID",
+            "Wait for its watched acknowledgment before sending input.",
+            "Then send once:",
             "Watch does not determine input support, including for unknown-type invocations",
             "Even an apparently active agent may reject exact input",
             "Report any exact-target rejection; never retarget automatically",
-            "Gaps mean history is incomplete",
-            "Snapshot stops only at replay_checkpoint",
+            "Watch is live-only and does not replay earlier output.",
             "Live mode follows until server EOF; --stage spans invocations until run end",
         ] {
             assert!(help.contains(text), "missing {text:?} in {help}");
         }
+        for obsolete in [
+            "--snapshot",
+            "replay_checkpoint",
+            "history_gap",
+            "stage_boundary",
+            "retained replay",
+        ] {
+            assert!(!help.contains(obsolete), "obsolete {obsolete:?}");
+        }
+        assert!(Cli::try_parse_from(["gremlins", "watch", "run", "--snapshot"]).is_err());
         assert!(!help.contains("unknown-type invocations are not writable"));
         assert!(!help.contains("debug PARENT_RUN_ID"));
         assert!(!help.contains("watch PARENT_RUN_ID --stage-run-id"));
@@ -2265,12 +2330,21 @@ mod tests {
     fn watch_help_selects_an_agent_start_not_known_to_have_ended_before_sending() {
         let help = watch_help();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        let selection = "Choose an agent start (stage_type: \"agent\", active: true) whose invocation is not known to have ended; do not choose an exec boundary or an ended agent.";
+        let selection =
+            "Choose an entry with stage_type: \"agent\"; exec invocations are read-only.";
         let selection_position = help.find(selection).expect("agent selection guidance");
-        let copy_position = help.find("Copy the discovered source run_id").unwrap();
-        let send_position = help.find("Send once:").unwrap();
+        let copy_position = help.find("Use the inspected run ID unchanged").unwrap();
+        let watch_position = help
+            .find("gremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID")
+            .unwrap();
+        let ready_position = help
+            .find("Wait for its watched acknowledgment before sending input.")
+            .unwrap();
+        let send_position = help.find("Then send once:").unwrap();
         assert!(selection_position < copy_position);
-        assert!(copy_position < send_position);
+        assert!(copy_position < watch_position);
+        assert!(watch_position < ready_position);
+        assert!(ready_position < send_position);
     }
 
     #[test]

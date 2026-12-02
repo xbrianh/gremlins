@@ -29,7 +29,7 @@ Gremlins is a framework for running AI-powered pipelines defined in YAML files u
 - `gremlins info <id>` — show run details
 - `gremlins stop <id>` — stop a run
 - `gremlins resume <id>` — resume a paused/bailed run
-- `gremlins watch <run> [--stage NAME] [--stage-run-id ID] [--snapshot]` — read-only JSONL observation (see workflow below)
+- `gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation (see workflow below)
 - `gremlins debug <run-id> <stage-run-id>` — send input to an exact agent execution (see workflow below)
 - `gremlins rm <id>` — remove a completed run
 
@@ -144,47 +144,53 @@ Use Bash, not TUI slash commands, to inspect a run and discover invocation IDs:
 
 ```sh
 gremlins info RUN
-gremlins watch RUN --snapshot
 ```
 
 `watch` emits JSONL. It is live and read-only, opens no TUI, acquires no input
 lease, and accepts no input commands. `--stage NAME` filters by stage name and
 `--stage-run-id ID` by exact invocation; these filters can be combined.
-Without `--snapshot`, it follows live output. `--snapshot` reads retained replay
-and exits at `replay_checkpoint`, even when the run stays live.
+`watch` follows live output only; it shows nothing that happened before it attached.
+Use `gremlins log RUN` for history.
 
 Actual frames include `watched`, `run_started`, `stage_boundary`,
 `stage_transition`, `stream_chunk`, `reasoning_chunk`, `tool_output_chunk`,
 `tool_result`, `exec_output`, and `run_completed`, `run_failed`, `run_stopped`.
 Display/lifecycle frames describe output and identity, not input readiness or
-a writable capability. Event frames carry `sequence` and `run_id`, with `stage_run_id`
+a writable capability. Event frames carry `run_id`, with `stage_run_id`
 and stage metadata when available. A `stage_boundary` has `stage`, `stage_type`,
-and `active`. `history_gap` with reason `history_incomplete` and
-`replay_checkpoint` with `complete: false` mean incomplete retained history,
-not an empty run or stage. Inspect `through_sequence` and
-`evicted_through_sequence`; live lag emits `lagged` with `skipped`. Never claim
-that retained replay is necessarily the full transcript.
+and `active`. Live lag emits `lagged` with `skipped`.
+Transport notices `reconnecting` and `reconnected` describe lost connections;
+live events during an outage were not shown.
 
-Choose a `stage_boundary` with `active: true`, `stage_type: "agent"`, and an
-invocation not known to have ended (for example, no later `active: false`
-boundary for it). Use that frame's exact `run_id` as `SOURCE` and `stage_run_id`
-as `INVOCATION`. Do not substitute the requested parent run, a stage name, a
+Discover targets from `gremlins info RUN`, not watch output. Its
+`active_invocations` entries contain `stage_run_id`, `stage`, and `stage_type`.
+`info` lists only that run's own invocations, not child-run invocations.
+Choose an entry with `stage_type: "agent"`. Use `RUN` as `SOURCE`
+and that entry's `stage_run_id` as `INVOCATION`.
+Do not substitute the requested parent run, a stage name, a
 run prefix, or an inferred current stage. Do not guess IDs. Stage type is only
 a hint: it does not guarantee a writable backend or continued liveness.
+If `active_invocations` has no suitable target, report that limitation; do not
+infer a target from watch output or guess an invocation.
+
+First attach exact watch in a separate terminal/process:
+
+```sh
+gremlins watch SOURCE --stage-run-id INVOCATION
+```
+
+Wait for its `watched` acknowledgment before sending input.
+Then send the message once from another terminal/process:
 
 ```sh
 printf '%s\n' 'message' | gremlins debug SOURCE INVOCATION
-gremlins watch SOURCE --stage-run-id INVOCATION
-# Optional bounded read:
-gremlins watch SOURCE --stage-run-id INVOCATION --snapshot
 ```
 
 Debug is input-only: it does not stream output, create an output subscription,
 or discover targets. Read output separately with `watch`. If debug rejects an
 unsupported backend or ended invocation, report the exact rejection. Never
 retry against a replacement invocation or launch a replacement execution to
-deliver the message. If replay lacks a suitable target, report that limitation
-rather than treating missing history as proof that no execution exists.
+deliver the message.
 
 Each plain text line sends a message; it does not implicitly resume execution.
 CLI debug stdin accepts `/pause` to pause, `/step` to advance one step, and

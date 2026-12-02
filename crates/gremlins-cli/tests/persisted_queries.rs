@@ -152,6 +152,7 @@ fn finished_status_and_info_preserve_keys_and_exit_code_without_socket() {
         "total_cost_usd",
         "log_file",
         "bail_info",
+        "active_invocations",
     ];
     assert_eq!(info.as_object().unwrap().len(), expected.len());
     for key in expected {
@@ -162,6 +163,7 @@ fn finished_status_and_info_preserve_keys_and_exit_code_without_socket() {
         0,
         "persisted queries contacted the executor"
     );
+    assert_eq!(info["active_invocations"], json!([]));
     assert_eq!(info["exit_code"], json!(7));
     assert_eq!(info["pid"], json!(123));
     assert_eq!(status.len(), 15);

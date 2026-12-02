@@ -24,6 +24,23 @@ async fn next(rx: &mut mpsc::Receiver<Value>) -> Value {
         .unwrap()
 }
 
+async fn notices(rx: &mut mpsc::Receiver<Value>, id: &str) {
+    assert_eq!(
+        next(rx).await,
+        json!({
+            "type":"reconnecting", "id":id,
+            "message":"watch transport disconnected; retrying: reader closed before recovery"
+        })
+    );
+    assert_eq!(
+        next(rx).await,
+        json!({
+            "type":"reconnected", "id":id,
+            "message":"watch reconnected; live events during the outage were not shown"
+        })
+    );
+}
+
 async fn settle() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
@@ -31,7 +48,48 @@ async fn settle() {
 }
 
 #[tokio::test]
-async fn replay_dedups_sequences_not_content() {
+async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut outbox = Outbox::new(tx, "run".into());
+    outbox.push_notice("reconnected", "ready");
+    outbox.enqueue_or_hold(frame(1), false).unwrap();
+    outbox.enqueue_or_hold(frame(2), false).unwrap();
+    let terminal = json!({"type":"ended", "id":"run"});
+    outbox.enqueue_or_hold(terminal.clone(), true).unwrap();
+
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        outbox.pop_for_send(),
+        Some(json!({"type":"reconnected", "id":"run", "message":"ready"}))
+    );
+    assert_eq!(
+        outbox.pop_for_send(),
+        Some(json!({"type":"lagged", "id":"run",
+            "message":"watch output overflow: frames were dropped"}))
+    );
+    assert_eq!(outbox.pop_for_send(), Some(terminal));
+    assert!(outbox.is_empty());
+    assert_eq!(outbox.pop_for_send(), None);
+}
+
+#[tokio::test]
+async fn outbox_lag_dedup_resets_when_notice_is_sent() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut outbox = Outbox::new(tx, "run".into());
+    outbox.enqueue_or_hold(frame(1), false).unwrap();
+    assert_eq!(rx.try_recv().unwrap(), frame(1));
+    outbox.enqueue_or_hold(frame(2), false).unwrap();
+    outbox.enqueue_or_hold(frame(3), false).unwrap();
+    outbox.enqueue_or_hold(frame(4), false).unwrap();
+    assert_eq!(outbox.pop_for_send().unwrap()["type"], "lagged");
+    assert!(outbox.is_empty());
+    outbox.enqueue_or_hold(frame(5), false).unwrap();
+    assert_eq!(outbox.pop_for_send().unwrap()["type"], "lagged");
+    assert!(outbox.is_empty());
+}
+
+#[tokio::test]
+async fn reconnect_forwards_repeated_decreasing_and_unsequenced_frames() {
     let (tx, initial, _) = connection();
     let (replay_tx, replay, _) = connection();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -54,9 +112,10 @@ async fn replay_dedups_sequences_not_content() {
     let unsequenced = json!({"type":"log", "text":"same"});
     replay_tx.send(unsequenced.clone()).await.unwrap();
     replay_tx.send(unsequenced.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, frame(3));
-    // The first successful retry must not insert a transport warning.
-    assert_eq!(next(&mut rx).await, frame(100));
+    notices(&mut rx, "run").await;
+    for seq in [1, 2, 3, 3, 100] {
+        assert_eq!(next(&mut rx).await, frame(seq));
+    }
     assert_eq!(next(&mut rx).await, unsequenced);
     assert_eq!(next(&mut rx).await, unsequenced);
     settle().await;
@@ -66,7 +125,7 @@ async fn replay_dedups_sequences_not_content() {
 }
 
 #[tokio::test]
-async fn daemon_history_gap_survives_overflow_and_is_reported_once_across_replay() {
+async fn repeated_history_gap_frames_pass_through_across_reconnect() {
     let (tx, initial, _) = connection();
     let (replay_tx, replay, _) = connection();
     let mut replay = Some(replay);
@@ -74,31 +133,21 @@ async fn daemon_history_gap_survives_overflow_and_is_reported_once_across_replay
         let opened = replay.take();
         async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
     });
-    for seq in 1..=CAPACITY as u64 {
-        tx.send(frame(seq)).await.unwrap();
-    }
     let gap = json!({"type":"history_gap", "id":"run",
         "reason":"history_incomplete", "through_sequence":1000,
         "evicted_through_sequence":5});
     tx.send(gap.clone()).await.unwrap();
     tx.send(gap.clone()).await.unwrap();
-    settle().await;
-    assert_eq!(tx.capacity(), 1024);
-    for seq in 1..=CAPACITY as u64 {
-        assert_eq!(next(&mut rx).await, frame(seq));
-    }
+    assert_eq!(next(&mut rx).await, gap);
     assert_eq!(next(&mut rx).await, gap);
     drop(tx);
     replay_tx.send(gap.clone()).await.unwrap();
-    replay_tx.send(frame(CAPACITY as u64)).await.unwrap();
-    // The gap's through_sequence must not advance the delivery cursor.
-    replay_tx.send(frame(CAPACITY as u64 + 1)).await.unwrap();
-    assert_eq!(next(&mut rx).await, frame(CAPACITY as u64 + 1));
-    // A different retained-history cut is a new gap, not a duplicate.
-    let mut new_gap = gap;
-    new_gap["evicted_through_sequence"] = json!(8);
-    replay_tx.send(new_gap.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, new_gap);
+    replay_tx.send(gap.clone()).await.unwrap();
+    replay_tx.send(frame(1)).await.unwrap();
+    notices(&mut rx, "run").await;
+    assert_eq!(next(&mut rx).await, gap);
+    assert_eq!(next(&mut rx).await, gap);
+    assert_eq!(next(&mut rx).await, frame(1));
     settle().await;
     assert!(rx.try_recv().is_err());
     watch.cancel().await;
@@ -127,96 +176,199 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     assert!(gap["message"].as_str().unwrap().contains("overflow"));
     settle().await;
     assert!(rx.try_recv().is_err());
-    // Dropped frames did not advance the cursor.
+    // Later frames remain deliverable even with a lower sequence.
     tx.send(frame(257)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(257));
     watch.cancel().await;
 }
 
 #[tokio::test]
-async fn first_recovery_closing_without_activity_warns_once() {
-    for history in [
-        vec![],
-        vec![frame(1), json!({"type":"replay_checkpoint", "id":"run"})],
-    ] {
-        let (tx, initial, _) = connection();
-        let (replay_tx, replay, _) = connection();
-        let (again_tx, again, _) = connection();
-        let (live_tx, live, _) = connection();
-        let mut connections = std::collections::VecDeque::from([replay, again, live]);
-        let (mut watch, mut rx) = spawn("run".into(), initial, move || {
-            let opened = connections.pop_front();
-            async move { opened.ok_or_else(|| "offline".into()) }
-        });
-        tx.send(frame(1)).await.unwrap();
-        assert_eq!(next(&mut rx).await, frame(1));
-        drop(tx);
-        for value in &history {
-            replay_tx.send(value.clone()).await.unwrap();
-        }
-        drop(replay_tx);
-        // A second successful handshake without activity is the same outage.
-        again_tx.send(frame(1)).await.unwrap();
-        drop(again_tx);
-        for value in &history {
-            if value["type"] == "replay_checkpoint" {
-                assert_eq!(next(&mut rx).await, *value);
-            }
-        }
-        let warning = next(&mut rx).await;
-        assert_eq!(warning["type"], "history_gap");
-        assert!(warning["message"]
-            .as_str()
-            .unwrap()
-            .contains("reader closed"));
-        live_tx.send(frame(2)).await.unwrap();
-        assert_eq!(next(&mut rx).await, frame(2));
-        drop(live_tx);
-        // Fresh activity makes a subsequent outage eligible for a warning.
-        assert_eq!(next(&mut rx).await["type"], "history_gap");
-        watch.cancel().await;
+async fn empty_reopens_do_not_repeat_outage_warning_before_fresh_frames() {
+    let (tx, initial, _) = connection();
+    let (empty_tx, empty, _) = connection();
+    let (again_tx, again, _) = connection();
+    let (live_tx, live, _) = connection();
+    let (fresh_tx, fresh, _) = connection();
+    drop(empty_tx);
+    drop(again_tx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut connections = std::collections::VecDeque::from([empty, again, live, fresh]);
+    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        let opened = connections.pop_front();
+        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
+    });
+    tx.send(frame(1)).await.unwrap();
+    assert_eq!(next(&mut rx).await, frame(1));
+    drop(tx);
+    live_tx.send(frame(2)).await.unwrap();
+    notices(&mut rx, "run").await;
+    for _ in 0..2 {
+        assert_eq!(
+            next(&mut rx).await,
+            json!({
+                "type":"reconnected", "id":"run",
+                "message":"watch reconnected; live events during the outage were not shown"
+            })
+        );
     }
+    assert_eq!(next(&mut rx).await, frame(2));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    settle().await;
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(live_tx);
+    fresh_tx.send(frame(3)).await.unwrap();
+    notices(&mut rx, "run").await;
+    assert_eq!(next(&mut rx).await, frame(3));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    watch.cancel().await;
 }
 
 #[tokio::test]
-async fn failures_and_replay_only_reconnect_warn_once_until_fresh_activity() {
+async fn failed_opener_then_success_reports_one_outage_before_reconnected() {
     let (tx, initial, _) = connection();
-    let (replay_tx, replay, _) = connection();
-    let (last_tx, last, _) = connection();
+    let (live_tx, live, _) = connection();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let mut replay = Some(replay);
-    let mut last = Some(last);
+    let mut live = Some(live);
     let (mut watch, mut rx) = spawn("run".into(), initial, move || {
         let n = count.fetch_add(1, Ordering::SeqCst);
-        let result = match n {
-            2 => Ok(replay.take().unwrap()),
-            4 => Ok(last.take().unwrap()),
-            _ => Err("fake offline".into()),
+        let result = if n == 0 {
+            Err("fake offline".into())
+        } else {
+            live.take().ok_or_else(|| "unexpected reconnect".into())
         };
         async move { result }
     });
     tx.send(frame(1)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
-    let warning = next(&mut rx).await;
-    assert_eq!(warning["type"], "history_gap");
-    assert!(warning["message"]
-        .as_str()
-        .unwrap()
-        .contains("fake offline"));
-    replay_tx.send(frame(1)).await.unwrap();
-    let checkpoint = json!({"type":"replay_checkpoint", "id":"run"});
-    replay_tx.send(checkpoint.clone()).await.unwrap();
-    drop(replay_tx);
-    assert_eq!(next(&mut rx).await, checkpoint);
-    last_tx.send(frame(2)).await.unwrap();
-    // Neither duplicate history nor a checkpoint resets the outage warning.
+    live_tx.send(frame(2)).await.unwrap();
+    assert_eq!(next(&mut rx).await["type"], "reconnecting");
+    assert_eq!(next(&mut rx).await["type"], "reconnected");
     assert_eq!(next(&mut rx).await, frame(2));
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
-    drop(last_tx);
-    // Fresh activity restores warning eligibility for a subsequent outage.
-    assert_eq!(next(&mut rx).await["type"], "history_gap");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    settle().await;
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn initial_connection_has_no_reconnected_notice() {
+    let (tx, initial, _) = connection();
+    let (mut watch, mut rx) = spawn("run".into(), initial, || async {
+        panic!("initial connection must not reopen")
+    });
+    settle().await;
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    tx.send(frame(1)).await.unwrap();
+    assert_eq!(next(&mut rx).await, frame(1));
+    settle().await;
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn reopening_preserves_notice_order_after_queued_output() {
+    let (tx, initial, _) = connection();
+    let (live_tx, live, _) = connection();
+    let mut live = Some(live);
+    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
+        let opened = live.take();
+        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
+    });
+    for seq in 0..=CAPACITY as u64 {
+        tx.send(frame(seq)).await.unwrap();
+    }
+    settle().await;
+    drop(tx);
+    settle().await;
+    let terminal = json!({"type":"ended", "id":"run"});
+    live_tx.send(terminal.clone()).await.unwrap();
+    for seq in 0..CAPACITY as u64 {
+        assert_eq!(next(&mut rx).await, frame(seq));
+    }
+    assert_eq!(next(&mut rx).await["type"], "lagged");
+    notices(&mut rx, "run").await;
+    assert_eq!(next(&mut rx).await, terminal);
+    assert!(timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .is_none());
+    watch.cancel().await;
+}
+
+#[tokio::test]
+async fn blocked_receiver_pauses_flapping_reopens_and_remains_cancellable() {
+    let (tx, initial, _) = connection();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (mut watch, _rx) = spawn("run".into(), initial, move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        let (sender, opened, _) = connection();
+        drop(sender);
+        async move { Ok(opened) }
+    });
+    for seq in 0..CAPACITY as u64 {
+        tx.send(frame(seq)).await.unwrap();
+    }
+    settle().await;
+    drop(tx);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    timeout(Duration::from_secs(1), watch.cancel())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn losses_after_reopen_have_a_new_lag_notice() {
+    let (tx, initial, _) = connection();
+    let (live_tx, live, _) = connection();
+    let mut live = Some(live);
+    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
+        let opened = live.take();
+        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
+    });
+    for seq in 0..=CAPACITY as u64 {
+        tx.send(frame(seq)).await.unwrap();
+    }
+    settle().await;
+    drop(tx);
+    for seq in 0..CAPACITY as u64 {
+        assert_eq!(next(&mut rx).await, frame(seq));
+    }
+    assert_eq!(next(&mut rx).await["type"], "lagged");
+    notices(&mut rx, "run").await;
+    // A new overflow must be reported after the reconnect, independently
+    // of the pre-outage loss notice.
+    for seq in 0..=CAPACITY as u64 {
+        live_tx.send(frame(seq)).await.unwrap();
+    }
+    settle().await;
+    let mut delivered = 0;
+    loop {
+        let value = next(&mut rx).await;
+        if value["type"] == "lagged" {
+            break;
+        }
+        assert_eq!(value, frame(delivered));
+        delivered += 1;
+    }
+    assert!(delivered <= CAPACITY as u64);
     watch.cancel().await;
 }
 
@@ -231,15 +383,13 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     });
     tx.send(frame(1)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
-    tx.send(json!({"type":"run_completed", "id":"run", "sequence":1}))
-        .await
-        .unwrap();
     tx.send(frame(2)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(2));
     for seq in 3..=CAPACITY as u64 + 2 {
         tx.send(frame(seq)).await.unwrap();
     }
-    let terminal = json!({"type":"ended", "id":"run", "sequence":CAPACITY as u64 + 3});
+    // Even a terminal with an old sequence must be retained.
+    let terminal = json!({"type":"ended", "id":"run", "sequence":1});
     tx.send(terminal.clone()).await.unwrap();
     settle().await;
     for seq in 3..=CAPACITY as u64 + 2 {
@@ -284,6 +434,8 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
     replay_tx.send(foreign.clone()).await.unwrap();
     let terminal = json!({"type":"complete", "scope":scope});
     replay_tx.send(terminal.clone()).await.unwrap();
+    notices(&mut rx, "custom").await;
+    assert_eq!(next(&mut rx).await, frame(1));
     assert_eq!(next(&mut rx).await, frame(2));
     assert_eq!(next(&mut rx).await, foreign);
     assert_eq!(next(&mut rx).await, terminal);
@@ -295,6 +447,32 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
     assert!(initial_abort.is_finished());
     assert!(replay_abort.is_finished());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn watch_request_preserves_selectors_without_requesting_replay() {
+    for (stage, invocation) in [
+        (None, None),
+        (Some("stage"), None),
+        (None, Some("invocation")),
+        (Some("stage"), Some("invocation")),
+    ] {
+        let request = watch_request(
+            "run".into(),
+            stage.map(str::to_owned),
+            invocation.map(str::to_owned),
+        )
+        .unwrap();
+        let mut expected = json!({"op":"watch", "scope":"run", "id":"run"});
+        if let Some(stage) = stage {
+            expected["stage"] = json!(stage);
+        }
+        if let Some(invocation) = invocation {
+            expected["stage_run_id"] = json!(invocation);
+        }
+        // Exact equality also excludes replay flags and sequence cursors.
+        assert_eq!(request, expected);
+    }
 }
 
 #[test]

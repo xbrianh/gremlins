@@ -1,5 +1,5 @@
-//! Replayable watch transport. The opener owns connection setup and replay requests.
-use std::{future::Future, pin::Pin, time::Duration};
+//! Passive watch transport. The opener owns connection setup.
+use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::{
@@ -76,10 +76,67 @@ impl State {
     }
 }
 
-/// Start with an already successful subscription. Every subsequent opener call
-/// must return a fresh subscription including its replay. Only successfully
-/// enqueued sequence numbers advance the replay cursor; unsequenced frames are
-/// never content-deduplicated, except repeated daemon history-gap notices.
+fn notice(kind: &str, run: &str, message: &str) -> Value {
+    json!({"type":kind, "id":run, "message":message})
+}
+
+struct Outbox {
+    held: VecDeque<Value>,
+    gap_pending: bool,
+    tx: mpsc::Sender<Value>,
+    run: String,
+}
+
+impl Outbox {
+    fn new(tx: mpsc::Sender<Value>, run: String) -> Self {
+        Self {
+            held: VecDeque::new(),
+            gap_pending: false,
+            tx,
+            run,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    fn push_notice(&mut self, kind: &str, message: &str) {
+        self.held.push_back(notice(kind, &self.run, message));
+    }
+
+    fn enqueue_or_hold(&mut self, frame: Value, terminal: bool) -> Result<(), ()> {
+        // Frames cannot overtake held notices, lag, or terminal.
+        let frame = if self.is_empty() {
+            match self.tx.try_send(frame) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+                Err(mpsc::error::TrySendError::Full(frame)) => frame,
+            }
+        } else {
+            frame
+        };
+        if !self.gap_pending {
+            self.push_notice("lagged", "watch output overflow: frames were dropped");
+            self.gap_pending = true;
+        }
+        if terminal {
+            self.held.push_back(frame);
+        }
+        Ok(())
+    }
+
+    fn pop_for_send(&mut self) -> Option<Value> {
+        let frame = self.held.pop_front()?;
+        if frame["type"] == "lagged" {
+            self.gap_pending = false;
+        }
+        Some(frame)
+    }
+}
+
+/// Start with an already successful subscription and reconnect passively.
+/// Frames are forwarded without sequence or content deduplication.
 /// No execution/input requests are made here.
 pub(crate) fn spawn<F, Fut>(
     run: String,
@@ -96,10 +153,8 @@ where
     })
 }
 
-/// General replay stream for run, stage, log, or chat subscriptions. The opener
-/// captures the subscription selector and performs only passive replay setup.
-/// The terminal predicate must enforce that selector's identity. Using a
-/// predicate keeps wire-specific terminal semantics outside the replay engine.
+/// General passive stream for run, stage, log, or chat subscriptions.
+/// The terminal predicate must enforce the subscription selector's identity.
 pub(crate) fn spawn_with_terminal<F, Fut, T>(
     identity: String,
     initial: Opened,
@@ -111,7 +166,6 @@ where
     Fut: Future<Output = Result<Opened, String>> + Send + 'static,
     T: Fn(&Value) -> bool + Send + 'static,
 {
-    let run = identity;
     let (tx, rx) = mpsc::channel(CAPACITY);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     // Install ownership before spawning so even immediate cancellation aborts
@@ -119,100 +173,60 @@ where
     let initial = Connection(initial);
     let task = tokio::spawn(async move {
         let mut state = State::Connected(initial);
-        let mut cursor = None;
-        let mut gap = None;
-        let mut pending_history_gap = None;
-        let mut last_history_gap = None;
-        let mut pending_terminal = None;
+        let mut outbox = Outbox::new(tx.clone(), identity);
+        let mut draining_reopen = false;
         let mut failures = 0u32;
-        let mut warned = false;
         let mut recovering = false;
         loop {
-            if matches!(state, State::Done)
-                && gap.is_none()
-                && pending_history_gap.is_none()
-                && pending_terminal.is_none()
-            {
+            if matches!(state, State::Done) && outbox.is_empty() {
                 break;
+            }
+            if outbox.is_empty() {
+                draining_reopen = false;
             }
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => break,
                 _ = tx.closed() => break,
-                permit = tx.reserve(), if gap.is_some() || pending_history_gap.is_some() || pending_terminal.is_some() => {
+                permit = tx.reserve(), if !outbox.is_empty() => {
                     let Ok(permit) = permit else { break };
-                    permit.send(gap.take().or_else(|| pending_history_gap.take()).or_else(|| pending_terminal.take()).unwrap());
+                    permit.send(outbox.pop_for_send().unwrap());
                 }
-                event = state.next() => match event {
+                event = state.next(), if !draining_reopen => match event {
                     Event::Frame(Some(frame)) => {
-                        // Sequences are daemon-global: filtered watches legitimately skip
-                        // numbers. Only the daemon can identify missing retained history.
-                        if frame["type"] == "history_gap" {
-                            if last_history_gap.as_ref() != Some(&frame) {
-                                last_history_gap = Some(frame.clone());
-                                pending_history_gap = Some(frame);
-                            }
-                            continue;
-                        }
                         let terminal = terminal(&frame);
-                        let sequence = frame["sequence"].as_u64();
-                        if sequence.zip(cursor).is_some_and(|(seq, last)| seq <= last) {
-                            continue;
-                        }
-                        {
-                            // Replay checkpoints and duplicate history do not prove recovery.
-                            if frame["type"] != "replay_checkpoint" {
-                                failures = 0;
-                                warned = false;
-                                recovering = false;
-                            }
-                            // Never let new output overtake a pending gap. Keep only
-                            // the gap and (if encountered) one terminal outside the queue.
-                            let sent = if gap.is_some() || pending_history_gap.is_some() {
-                                Err(mpsc::error::TrySendError::Full(frame))
-                            } else {
-                                tx.try_send(frame)
-                            };
-                            match sent {
-                                Ok(()) => {
-                                    if let Some(sequence) = sequence {
-                                        cursor = Some(sequence);
-                                    }
-                                }
-                                Err(mpsc::error::TrySendError::Full(frame)) => {
-                                    if terminal {
-                                        pending_terminal = Some(frame);
-                                    }
-                                    gap.get_or_insert_with(|| json!({
-                                        "type":"lagged", "id":run,
-                                        "message":"watch output overflow: frames were dropped"
-                                    }));
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            }
+                        failures = 0;
+                        recovering = false;
+                        if outbox.enqueue_or_hold(frame, terminal).is_err() {
+                            break;
                         }
                         if terminal {
                             state.close().await;
                         }
                     }
                     Event::Opened(Ok(opened)) => {
+                        // Drain the old loss notice and reconnect notices before reading
+                        // again. This bounds control buffering and separates outage gaps.
+                        draining_reopen = true;
+                        outbox.push_notice(
+                            "reconnected",
+                            "watch reconnected; live events during the outage were not shown",
+                        );
                         state = State::Connected(Connection(opened));
                     }
                     event => {
-                        let error = match event {
-                            Event::Opened(Err(error)) => Some(error),
-                            _ if recovering => Some("reader closed before recovery".into()),
-                            _ => None,
-                        };
-                        if let Some(error) = error {
+                        if matches!(event, Event::Opened(Err(_))) || recovering {
                             failures = failures.saturating_add(1);
-                            if !warned {
-                                warned = true;
-                                gap.get_or_insert_with(|| json!({
-                                    "type":"history_gap", "id":run,
-                                    "message":format!("watch transport disconnected; retrying: {error}")
-                                }));
-                            }
+                        }
+                        if !recovering {
+                            let error: String = match event {
+                                Event::Opened(Err(error)) => error,
+                                _ => "reader closed before recovery".into(),
+                            };
+                            outbox.push_notice(
+                                "reconnecting",
+                                &format!("watch transport disconnected; retrying: {error}"),
+                            );
                         }
                         recovering = true;
                         state.close().await;
@@ -252,7 +266,7 @@ pub(crate) fn watch_request(
     if id.is_empty() || stage.as_deref() == Some("") || stage_run_id.as_deref() == Some("") {
         return Err("watch selectors must not be empty".into());
     }
-    let mut request = json!({"op":"watch", "scope":"run", "id":id, "replay":true});
+    let mut request = json!({"op":"watch", "scope":"run", "id":id});
     if let Some(stage) = stage {
         request["stage"] = json!(stage);
     }

@@ -1108,7 +1108,7 @@ fn pad_to_display_width(s: &str, target: usize) -> String {
     out
 }
 
-/// Classify native replay/live events and transport discontinuity frames.
+/// Classify native stream events and transport notices.
 pub(crate) fn classify_stream_value(value: &serde_json::Value) -> Option<String> {
     match value.get("type").and_then(|v| v.as_str()) {
         Some("stream_chunk") => Some("text".to_string()),
@@ -1130,7 +1130,7 @@ pub(crate) fn classify_stream_value(value: &serde_json::Value) -> Option<String>
                 Some("stdout".to_string())
             }
         }
-        Some("lagged") => Some("lagged".to_string()),
+        Some(kind @ ("lagged" | "reconnecting" | "reconnected")) => Some(kind.to_string()),
         _ => None,
     }
 }
@@ -1302,6 +1302,8 @@ impl RunsView {
                 Some("tool_output")
                 | Some("tool_result")
                 | Some("lagged")
+                | Some("reconnecting")
+                | Some("reconnected")
                 | Some("turn_complete")
                 | Some("stage_boundary") => {
                     self.stream_tail_kind = None;
@@ -1851,7 +1853,7 @@ impl RunsView {
             .stream_lines
             .iter()
             .map(|line| {
-                // Parse native replay/live JSON.
+                // Parse native stream JSON.
                 if let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) {
                     // Normalize: use the shared helper to get a canonical kind.
                     let kind = classify_stream_value(&obj);
@@ -1876,6 +1878,17 @@ impl RunsView {
                             let skipped = obj.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
                             Line::from(Span::styled(
                                 format!("[stream discontinuity: skipped {skipped} events]"),
+                                Style::default()
+                                    .fg(DEFAULT_THEME.subtle)
+                                    .add_modifier(Modifier::DIM),
+                            ))
+                        }
+                        Some("reconnecting") | Some("reconnected") => {
+                            let label = kind.as_deref().unwrap();
+                            let message = obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                            let text = format!("[{label}: {message}]");
+                            Line::from(Span::styled(
+                                text,
                                 Style::default()
                                     .fg(DEFAULT_THEME.subtle)
                                     .add_modifier(Modifier::DIM),
@@ -3838,6 +3851,46 @@ mod tests {
         app.watch_selection = Some("g1".to_string());
         app.watch_following = Some("g1".to_string());
         (live, app)
+    }
+
+    #[test]
+    fn watch_pane_notices_are_visible_and_break_text_coalescing() {
+        for (kind, message, label) in [
+            (
+                "reconnecting",
+                "retrying attachment",
+                "reconnecting: retrying attachment",
+            ),
+            (
+                "reconnected",
+                "attachment restored",
+                "reconnected: attachment restored",
+            ),
+        ] {
+            let notice = serde_json::json!({"type": kind, "skipped": 7, "message": message});
+            assert_eq!(classify_stream_value(&notice).as_deref(), Some(kind));
+            for text_kind in ["stream_chunk", "reasoning_chunk"] {
+                let (mut live, app) = setup_watch_test(90, 16);
+                live.show_runs();
+                live.push_watch_line(
+                    serde_json::json!({"type": text_kind, "text": "before"}).to_string(),
+                );
+                live.push_watch_line(notice.to_string());
+                live.push_watch_line(
+                    serde_json::json!({"type": text_kind, "text": "after"}).to_string(),
+                );
+                let view = live.runs_view_mut().unwrap();
+                assert_eq!(view.stream_lines.len(), 3, "{kind}: {text_kind}");
+                compose(&mut live, &app, None).unwrap();
+                let rendered = dump_buffer(live.backend().buffer());
+                assert!(rendered.contains(label), "{kind}: {rendered}");
+                assert!(!rendered.contains("\"type\""), "{kind}: {rendered}");
+                let before = rendered.find("before").unwrap();
+                let notice = rendered.find(label).unwrap();
+                let after = rendered.find("after").unwrap();
+                assert!(before < notice && notice < after, "{kind}: {rendered}");
+            }
+        }
     }
 
     #[test]

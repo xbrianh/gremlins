@@ -20,7 +20,7 @@ Terminal UI for the `gremlins` CLI. Uses **ratatui** and **crossterm** on the ma
 | `input_buffer.rs` | Composer text and substitutions; not a daemon transport. |
 | `chat_context.rs`, `chat_prefetch.rs` | Context assembly and bounded background context collection. |
 | `identity_migration_tests.rs` | Pure state/render tests for identity migration, turn isolation, and parked conversation state. |
-| `../daemon_client/` | `DaemonSession`: owns all daemon sockets, subscriptions, reconnect/replay, and exact-input bindings. |
+| `../daemon_client/` | `DaemonSession`: owns all daemon sockets, subscriptions, live-only reconnect, and exact-input bindings. |
 
 ## Architecture
 
@@ -63,7 +63,7 @@ run()
 
 There are no separate daemon bus, raw, chat, watch, or delivery receivers in the UI. Local operation-result channels may carry completed requests, model queries, status refreshes, resets, and command receipts; these are not daemon notification streams. Command receipts remain distinct from bus output.
 
-The daemon client owns bounded replay/live streams, sequence deduplication, reconnect, and visible discontinuity warnings. The TUI does not merge disk history with native replay or open fallback readers. Subscription IDs let selection changes reject already-buffered frames without coupling output to input ownership.
+Watch streams are live-only. The daemon client owns reconnect and visible lagged, reconnecting, and reconnected notices. The TUI applies lifecycle boundaries immediately, without sequence cuts or replay state, and never opens fallback output readers. Subscription IDs reject stale frames without coupling output to input ownership. `watch_seed.rs` discovers persisted active invocations on opening and reconnect; request generations reject stale reads, and boundaries received during a read win over its snapshot.
 
 ### Store-backed log follow
 
@@ -83,7 +83,7 @@ reissuing `/log` selects the latest attempt after a resume.
 
 - **Selection is passive.** Watch → Up/Down → Enter selects a conversation. Highlighting rows and toggling an inline pane do not change the selected conversation or send commands.
 - **Targets are identities.** `Target::Run` aggregates a run's invocations; `Target::Invocation` selects one exact `stage_run_id`. Exact viewers reject siblings and never follow a replacement merely because the stage name matches.
-- **Session chat remains background-owned.** Its replay/live subscription is independent of the selected-target watch. Returning through Watch Enter reuses session chat rather than opening duplicate output readers.
+- **Session chat remains background-owned.** Its live subscription is independent of the selected-target watch. Returning through Watch Enter reuses session chat rather than opening duplicate output readers.
 - **Output is not input capability.** Tagged agent events may identify an execution and enable the composer as a UI hint. `DaemonSession::input()` still validates the exact execution; stale executions, unsupported backends, and competing controllers can reject binding.
 - **No correction fallback.** Selected-agent text corrects its exact execution, never an untargeted session-chat prompt or a replacement execution. Exec stages are read-only.
 - **Receipts belong to submissions.** Track their originating target/execution. A late receipt must not clear another execution's draft or a newer draft on the same target. Rejections recover text in the originating transcript and require explicit retry.
@@ -135,7 +135,7 @@ Reset is allowed only on the session-chat aggregate, not an invocation of that r
 
 ## Tests
 
-Keep pure state and rendering coverage close to the implementation, including `identity_migration_tests.rs`. Transport ordering, reconnect/replay, cancellation, and exact-input behavior belong in `daemon_client` tests. TUI end-to-end coverage should exercise the single `SessionEvent` integration rather than recreate the retired client and separate receiver architecture.
+Keep pure state and rendering coverage close to the implementation, including `identity_migration_tests.rs`. Transport ordering, live-only reconnect, cancellation, and exact-input behavior belong in `daemon_client` tests. Persisted seed reconnect races and notice rendering belong in TUI tests. TUI end-to-end coverage should exercise the single `SessionEvent` integration rather than recreate the retired client and separate receiver architecture.
 
 ## Dependencies
 

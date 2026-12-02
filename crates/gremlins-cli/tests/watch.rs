@@ -6,6 +6,16 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+#[test]
+fn help_has_no_snapshot_flag() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gremlins"))
+        .args(["watch", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("--snapshot"));
+}
+
 #[tokio::test]
 async fn malformed_filters_fail_before_connecting() {
     let root = tempfile::tempdir().unwrap();
@@ -18,7 +28,7 @@ async fn malformed_filters_fail_before_connecting() {
         let output = timeout(
             Duration::from_secs(10),
             Command::new(env!("CARGO_BIN_EXE_gremlins"))
-                .args(["watch", "parent", flag, value, "--snapshot"])
+                .args(["watch", "parent", flag, value])
                 .env_clear()
                 .env("HOME", root.path())
                 .env("GREMLINS_SANDBOX_ROOT", root.path())

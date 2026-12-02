@@ -30,7 +30,7 @@ struct State {
     confirmation_order: u64,
     display: Option<Display>,
     closed: bool,
-    replay_required: bool,
+    retry_pending: bool,
 }
 struct Display {
     epoch: u64,
@@ -74,7 +74,7 @@ impl ChatWatch {
                 confirmation_order: 0,
                 display: None,
                 closed: false,
-                replay_required: false,
+                retry_pending: false,
             }),
             acquisition: Mutex::new(()),
             lifecycle: watch::channel((0, false)).0,
@@ -102,7 +102,7 @@ impl ChatWatch {
             state.epoch = epoch;
             state.run = run;
             state.confirmation_order = 0;
-            state.replay_required = false;
+            state.retry_pending = false;
             self.lifecycle.send_modify(|state| {
                 state.0 += 1;
                 state.1 = false;
@@ -144,9 +144,9 @@ impl ChatWatch {
                 // Identity can change while acquisition waits for confirmation.
                 let state = self.state.lock().await;
                 let run = state.run.clone();
-                let replay = state.replay_required;
+                let is_retry = state.retry_pending;
                 drop(state);
-                self.prepare(epoch, session, &run, replay, false).await
+                self.prepare(epoch, session, &run, is_retry, false).await
             } => result,
         }
     }
@@ -214,7 +214,7 @@ impl ChatWatch {
         epoch: u64,
         session: &str,
         run: &str,
-        replay: bool,
+        is_retry: bool,
         confirmation: bool,
     ) -> Result<(), String> {
         self.check_identity(session).await?;
@@ -239,13 +239,13 @@ impl ChatWatch {
             .transport
             .open_subscription(
                 session.to_owned(),
-                json!({"op":"watch", "scope":"run", "id":run, "replay":replay}),
+                json!({"op":"watch", "scope":"run", "id":run}),
             )
             .await
         {
             Ok(initial) => initial,
-            Err(error) if !replay => {
-                self.state.lock().await.replay_required = true;
+            Err(error) if !is_retry => {
+                self.state.lock().await.retry_pending = true;
                 return Err(error);
             }
             Err(_) => {
@@ -276,10 +276,7 @@ impl ChatWatch {
                         return Err("session_chat watch retired".into());
                     }
                     transport
-                        .open_subscription(
-                            session,
-                            json!({"op":"watch", "scope":"run", "id":run, "replay":true}),
-                        )
+                        .open_subscription(session, json!({"op":"watch", "scope":"run", "id":run}))
                         .await
                 }
             });
@@ -295,7 +292,7 @@ impl ChatWatch {
                 }
             }
         });
-        state.replay_required = false;
+        state.retry_pending = false;
         state.display = Some(Display {
             epoch,
             run,
@@ -309,7 +306,7 @@ fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
     let turn = ["correlation_turn", "turn", "chat_turn"]
         .into_iter()
         .find_map(|key| frame[key].as_str().map(str::to_owned));
-    let gap = matches!(frame["type"].as_str(), Some("lagged" | "history_gap"));
+    let gap = matches!(frame["type"].as_str(), Some("lagged" | "reconnected"));
     if !gap && frame["type"] == "system_warning" && turn.is_none() {
         return None;
     }
@@ -344,4 +341,115 @@ fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
     event
         .filter(|event| gap || event.is_chat_event())
         .map(|event| (event, if gap { None } else { turn }, route))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::transport::{BoxFuture, ReplyEnvelope, TransportState};
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Default)]
+    struct FakeTransport {
+        requests: StdMutex<Vec<(String, Value)>>,
+        frames: StdMutex<Option<mpsc::Sender<Value>>>,
+    }
+
+    impl SessionTransport for FakeTransport {
+        fn state(&self) -> BoxFuture<'_, TransportState> {
+            Box::pin(async {
+                TransportState {
+                    session_id: "session".into(),
+                    retired: false,
+                }
+            })
+        }
+        fn send(&self, _: Value, _: u64) -> BoxFuture<'_, Result<ReplyEnvelope, String>> {
+            unimplemented!()
+        }
+        fn request(&self, _: bool, _: Value) -> BoxFuture<'_, Result<Value, String>> {
+            unimplemented!()
+        }
+        fn open_subscription(
+            &self,
+            session: String,
+            request: Value,
+        ) -> BoxFuture<'_, Result<Opened, String>> {
+            Box::pin(async move {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push((session, request));
+                if requests.len() <= 2 {
+                    return Err("first open failed".into());
+                }
+                let (tx, rx) = mpsc::channel(16);
+                *self.frames.lock().unwrap() = Some(tx);
+                Ok((rx, tokio::spawn(std::future::pending())))
+            })
+        }
+        fn enqueue_input(
+            self: Arc<Self>,
+            _: Execution,
+            _: Value,
+        ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<Value, String>>, String>> {
+            unimplemented!()
+        }
+        fn release_input(&self, _: Execution) -> BoxFuture<'_, ()> {
+            unimplemented!()
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[test]
+    fn discontinuities_forward_without_execution_identity() {
+        assert!(forward_frame(json!({"type":"history_gap"}), "run").is_none());
+        for kind in ["lagged", "reconnected"] {
+            let (event, turn, route) = forward_frame(json!({"type":kind}), "run").unwrap();
+            assert!(
+                matches!(event, EventKind::SystemWarning { turn: None, message } if message == DISCONTINUITY_NOTICE)
+            );
+            assert!(turn.is_none());
+            assert!(matches!(route, Some(ChatRoute::Discontinuity { run_id }) if run_id == "run"));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_and_reconnect_are_live_only_and_report_discontinuity() {
+        let transport = Arc::new(FakeTransport::default());
+        let (events, mut rx) = mpsc::channel(16);
+        let watch = ChatWatch::new(transport.clone(), "run".into(), events);
+        assert!(watch.ensure(0, "session").await.is_err());
+        watch.ensure(0, "session").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while transport.requests.lock().unwrap().len() < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
+            Some(ChatRoute::Discontinuity { run_id }))) if run_id == "run")
+        );
+        transport.frames.lock().unwrap().take();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event,
+            SessionEvent::Chat((_, None, Some(ChatRoute::Discontinuity { .. })))
+        ));
+        assert_eq!(transport.requests.lock().unwrap().len(), 4);
+        for (_, request) in transport.requests.lock().unwrap().iter() {
+            assert!(request.get("replay").is_none());
+        }
+        watch.close().await;
+    }
 }

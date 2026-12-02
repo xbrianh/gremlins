@@ -86,13 +86,14 @@ mod tests {
         let normalized = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         for required in [
             "printf '%s\\n' 'message' | gremlins debug SOURCE INVOCATION",
-            "Use that frame's exact `run_id` as `SOURCE` and `stage_run_id` as `INVOCATION`",
             "Do not substitute the requested parent run, a stage name, a run prefix, or an inferred current stage",
             "Do not guess IDs",
             "Debug is input-only: it does not stream output, create an output subscription, or discover targets",
             "Read output separately with `watch`",
+            "First attach exact watch in a separate terminal/process:",
             "gremlins watch SOURCE --stage-run-id INVOCATION",
-            "gremlins watch SOURCE --stage-run-id INVOCATION --snapshot",
+            "Wait for its `watched` acknowledgment before sending input.",
+            "Then send the message once from another terminal/process:",
             "If debug rejects an unsupported backend or ended invocation, report the exact rejection",
             "Never retry against a replacement invocation or launch a replacement execution to deliver the message",
             "Each plain text line sends a message; it does not implicitly resume execution",
@@ -109,6 +110,21 @@ mod tests {
                 "chat prompt must document the debug contract: {required}"
             );
         }
+        let watch_position = normalized
+            .find("gremlins watch SOURCE --stage-run-id INVOCATION")
+            .unwrap();
+        let ready_position = normalized
+            .find("Wait for its `watched` acknowledgment before sending input.")
+            .unwrap();
+        let send_position = normalized
+            .find("Then send the message once from another terminal/process:")
+            .unwrap();
+        let debug_position = normalized
+            .find("printf '%s\\n' 'message' | gremlins debug SOURCE INVOCATION")
+            .unwrap();
+        assert!(watch_position < ready_position);
+        assert!(ready_position < send_position);
+        assert!(send_position < debug_position);
         for obsolete in [
             "gremlins debug <id>",
             "| `/debug <id>` | `gremlins debug <id>` |",
@@ -125,30 +141,51 @@ mod tests {
         let prompt = chat_system_prompt();
         let normalized = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         for required in [
-            "gremlins watch <run> [--stage NAME] [--stage-run-id ID] [--snapshot]",
+            "gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation",
             "Use Bash, not TUI slash commands, to inspect a run and discover invocation IDs",
             "gremlins info RUN",
-            "gremlins watch RUN --snapshot",
             "`watch` emits JSONL",
             "It is live and read-only, opens no TUI, acquires no input lease, and accepts no input commands",
             "`--stage NAME` filters by stage name and `--stage-run-id ID` by exact invocation; these filters can be combined",
-            "Without `--snapshot`, it follows live output",
-            "`--snapshot` reads retained replay and exits at `replay_checkpoint`, even when the run stays live",
+            "`watch` follows live output only; it shows nothing that happened before it attached",
             "Actual frames include `watched`, `run_started`, `stage_boundary`, `stage_transition`, `stream_chunk`, `reasoning_chunk`, `tool_output_chunk`, `tool_result`, `exec_output`, and `run_completed`, `run_failed`, `run_stopped`",
             "Display/lifecycle frames describe output and identity, not input readiness or a writable capability",
-            "Event frames carry `sequence` and `run_id`, with `stage_run_id` and stage metadata when available",
+            "Event frames carry `run_id`, with `stage_run_id` and stage metadata when available",
             "A `stage_boundary` has `stage`, `stage_type`, and `active`",
-            "`history_gap` with reason `history_incomplete` and `replay_checkpoint` with `complete: false` mean incomplete retained history, not an empty run or stage",
-            "Inspect `through_sequence` and `evicted_through_sequence`; live lag emits `lagged` with `skipped`",
-            "Never claim that retained replay is necessarily the full transcript",
-            "Choose a `stage_boundary` with `active: true`, `stage_type: \"agent\"`, and an invocation not known to have ended",
-            "no later `active: false` boundary for it",
+            "Live lag emits `lagged` with `skipped`",
+            "Discover targets from `gremlins info RUN`, not watch output",
+            "`active_invocations` entries contain `stage_run_id`, `stage`, and `stage_type`",
+            "Choose an entry with `stage_type: \"agent\"`",
+            "Use `RUN` as `SOURCE` and that entry's `stage_run_id` as `INVOCATION`",
+            "`info` lists only that run's own invocations, not child-run invocations",
+            "Use `gremlins log RUN` for history",
+            "Transport notices `reconnecting` and `reconnected` describe lost connections",
             "Stage type is only a hint: it does not guarantee a writable backend or continued liveness",
-            "If replay lacks a suitable target, report that limitation rather than treating missing history as proof that no execution exists",
+            "If `active_invocations` has no suitable target, report that limitation; do not infer a target from watch output or guess an invocation",
         ] {
             assert!(
                 normalized.contains(required),
                 "chat prompt must document watch observation and target discovery: {required}"
+            );
+        }
+        for obsolete in [
+            "--snapshot",
+            "Event frames carry `sequence`",
+            "replay_checkpoint",
+            "replay",
+            "history_gap",
+            "history_incomplete",
+            "checkpoint",
+            "through_sequence",
+            "evicted_through_sequence",
+            "Optional bounded read",
+            "Choose a `stage_boundary`",
+            "Use that frame's exact `run_id`",
+            "no later `active: false` boundary",
+        ] {
+            assert!(
+                !normalized.contains(obsolete),
+                "chat prompt must not advertise obsolete watch/target discovery behavior: {obsolete}"
             );
         }
     }

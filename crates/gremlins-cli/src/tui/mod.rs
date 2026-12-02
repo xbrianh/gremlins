@@ -193,40 +193,7 @@ struct Attachment {
     subscription: Option<u64>,
     target: Option<Target>,
     execution: Option<crate::daemon_client::Execution>,
-    observed_sequences: HashMap<Target, SequenceRanges>,
     session: Option<Arc<DaemonSession>>,
-}
-
-/// Sorted, disjoint inclusive ranges; retained across selection changes.
-#[derive(Default)]
-struct SequenceRanges(Vec<(u64, u64)>);
-
-impl SequenceRanges {
-    fn insert(&mut self, sequence: u64) -> bool {
-        let index = self.0.partition_point(|&(_, end)| end < sequence);
-        if self
-            .0
-            .get(index)
-            .is_some_and(|&(start, _)| start <= sequence)
-        {
-            return false;
-        }
-        let joins_left = index > 0 && self.0[index - 1].1.checked_add(1) == Some(sequence);
-        let joins_right = self
-            .0
-            .get(index)
-            .is_some_and(|&(start, _)| sequence.checked_add(1) == Some(start));
-        match (joins_left, joins_right) {
-            (true, true) => {
-                let (_, end) = self.0.remove(index);
-                self.0[index - 1].1 = end;
-            }
-            (true, false) => self.0[index - 1].1 = sequence,
-            (false, true) => self.0[index].0 = sequence,
-            (false, false) => self.0.insert(index, (sequence, sequence)),
-        }
-        true
-    }
 }
 
 impl Attachment {
@@ -250,7 +217,6 @@ impl Attachment {
 
     fn invalidate(&mut self, app: &mut App) {
         self.release_input();
-        app.abandon_pipeline_replay();
         if let (Some(session), Some(id)) = (self.session.clone(), self.subscription.take()) {
             tokio::spawn(async move {
                 session.close_subscription(id).await;
@@ -609,7 +575,7 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
     {
         return;
     }
-    app.observe_pipeline_frame(value);
+    app.observe_lifecycle_frame(value);
     if matches!(frame.target, Target::Invocation { .. })
         && attachment.execution.is_none()
         && app.conversation_status(&frame.target) != ConversationStatus::Ended
@@ -618,12 +584,10 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
     {
         pin_exact_execution(app, &frame.target, attachment);
     }
-    if matches!(kind, "transport_error" | "error") {
-        app.abandon_pipeline_replay();
-    }
-    if matches!(kind, "history_gap" | "lagged" | "transport_error" | "error")
-        || (kind == "replay_checkpoint" && value["complete"] != true)
-    {
+    if matches!(
+        kind,
+        "lagged" | "reconnecting" | "reconnected" | "transport_error" | "error"
+    ) {
         live.with_target_transcript(&frame.target, |live, _| {
             live.push_transcript_line(format!(
                 "watch {kind}: {}",
@@ -645,16 +609,6 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
         }
     }
     for target in targets {
-        if let Some(sequence) = value["sequence"].as_u64() {
-            if !attachment
-                .observed_sequences
-                .entry(target.clone())
-                .or_default()
-                .insert(sequence)
-            {
-                continue;
-            }
-        }
         let terminal = matches!(kind, "done" | "ended")
             || (kind == "stage_boundary" && value["active"] == false);
         if terminal {
@@ -826,9 +780,6 @@ fn close_watch_follow<B: ratatui::backend::Backend>(
     session: &Arc<DaemonSession>,
     watch_follow_handle: &mut Option<u64>,
 ) {
-    if app.watch_following.is_some() {
-        app.abandon_inline_pipeline_replay();
-    }
     abort_watch_follow(session, watch_follow_handle);
     app.watch_following = None;
     app.watch_follow_error = None;
@@ -897,11 +848,11 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             }
         }
         store_queries::ResultEvent::ActiveInvocations {
-            id,
+            request,
             selector,
             executions,
         } => {
-            watch_seeds.apply(app, id, &selector, executions);
+            watch_seeds.apply(app, request, &selector, executions);
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
@@ -923,7 +874,7 @@ fn apply_store_snapshot<B: ratatui::backend::Backend>(
     let watched = app.watch_following.clone();
     let removed = store_queries::reconcile_store_snapshot(app, generation, current, runs);
     if watched.as_ref().is_some_and(|id| removed.contains(id)) {
-        // Removal clears the watch identity; restore it for replay cleanup.
+        // Removal clears the watch identity; restore it for subscription cleanup.
         app.watch_following = watched;
         close_watch_follow(app, live_area, session, watch_follow_handle);
     }
@@ -990,7 +941,6 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
         view.watch_pending = false;
     } else if matches!(kind, "transport_error" | "error") {
         view.watch_pending = false;
-        app.abandon_inline_pipeline_replay();
         let reason = frame["message"]
             .as_str()
             .or_else(|| frame["reason"].as_str())
@@ -1001,7 +951,7 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     } else if view.watch_pending {
         return;
     }
-    app.observe_inline_pipeline_frame(frame);
+    app.observe_lifecycle_frame(frame);
     live_area.push_watch_line(frame.to_string());
 }
 
@@ -2378,7 +2328,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 if matches!(&event, gremlins_magic_bus::EventKind::StageBoundary { .. }) {
                     if let Ok(value) = serde_json::to_value(&event) {
                         watch_seeds.on_frame(None, &value);
-                        app.observe_live_pipeline_frame(&value);
+                        app.observe_lifecycle_frame(&value);
                     }
                 }
                 match event {
@@ -2465,7 +2415,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 apply_session_chat_identity(&mut app, live_area, &raw);
                 reconcile_session_chat_follow(&mut app, &mut attachment, &previous_session);
                 watch_seeds.on_frame(None, &raw);
-                app.observe_live_pipeline_frame(&raw);
+                app.observe_lifecycle_frame(&raw);
                 if raw.get("type").and_then(|v| v.as_str()) == Some("event_lagged") {
                     // Resync lifecycle status from the store so terminal
                     // events (RunCompleted / RunFailed / RunStopped) that
@@ -2494,7 +2444,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         watch_seeds.closed(id);
                     }
                     let raw = match result {
-                        Ok(()) => serde_json::json!({"type":"watched", "replay":true}),
+                        Ok(()) => serde_json::json!({"type":"watched"}),
                         Err(reason) => serde_json::json!({"type":"transport_error", "reason":reason}),
                     };
                     if attachment.subscription == Some(id) {
@@ -2514,6 +2464,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
                 crate::daemon_client::SessionEvent::Subscription { id, frame: mut raw } => {
                     if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
+                        if raw["type"] == "reconnected" {
+                            watch_seeds.reconnected(id, &store_tx);
+                        }
                         watch_seeds.on_frame(Some(id), &raw);
                     }
                     if attachment.subscription == Some(id) {
@@ -2915,27 +2868,7 @@ mod attachment_tests {
     }
 
     #[test]
-    fn sequence_ranges_compact_merge_preserve_gaps_and_never_wrap() {
-        let mut seen = SequenceRanges::default();
-        for sequence in 0..10_000 {
-            assert!(seen.insert(sequence));
-        }
-        assert_eq!(seen.0, vec![(0, 9_999)]);
-        assert!(!seen.insert(5_000));
-        assert!(seen.insert(10_001));
-        assert_eq!(seen.0, vec![(0, 9_999), (10_001, 10_001)]);
-        assert!(seen.insert(10_000));
-        assert_eq!(seen.0, vec![(0, 10_001)]);
-        for sequence in [u64::MAX, u64::MAX - 2, u64::MAX - 1] {
-            assert!(seen.insert(sequence));
-        }
-        assert_eq!(seen.0, vec![(0, 10_001), (u64::MAX - 2, u64::MAX)]);
-        assert!(!seen.insert(u64::MAX));
-        assert!(!seen.insert(0));
-    }
-
-    #[test]
-    fn passive_sequences_are_per_target_and_siblings_are_rejected() {
+    fn passive_sequences_are_ignored_and_siblings_are_rejected() {
         let (mut app, mut live, mut attachment, selector) = passive_fixture();
         let event = serde_json::json!({
             "type":"exec_output", "run_id":"run", "stage":"review",
@@ -2947,42 +2880,62 @@ mod attachment_tests {
         screen_app::select_conversation(&mut live, &mut app, identity.clone());
         attachment.target = Some(identity.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
-        assert_count(&mut live, &app, "routed-token", 1);
+        assert_count(&mut live, &app, "routed-token", 2);
+        let mut out_of_order = event.clone();
+        out_of_order["sequence"] = serde_json::json!(3);
+        passive_frame(&mut app, &mut live, &mut attachment, out_of_order);
+        assert_count(&mut live, &app, "routed-token", 3);
         let mut sibling = event.clone();
         sibling["stage_run_id"] = serde_json::json!("sibling");
         sibling["sequence"] = serde_json::json!(8);
         passive_frame(&mut app, &mut live, &mut attachment, sibling);
-        assert_count(&mut live, &app, "routed-token", 1);
+        assert_count(&mut live, &app, "routed-token", 3);
         attachment.invalidate(&mut app);
         attachment.target = Some(selector.clone());
         screen_app::select_conversation(&mut live, &mut app, selector.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event);
-        assert_count(&mut live, &app, "routed-token", 1);
-        for target in [selector, identity] {
-            assert_eq!(attachment.observed_sequences[&target].0, vec![(7, 7)]);
+        assert_count(&mut live, &app, "routed-token", 2);
+        screen_app::select_conversation(&mut live, &mut app, identity);
+        assert_count(&mut live, &app, "routed-token", 4);
+    }
+
+    #[test]
+    fn passive_reconnect_notices_render_in_transcript() {
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
+        screen_app::select_conversation(&mut live, &mut app, target);
+
+        for (kind, message) in [
+            ("reconnecting", "retrying connection"),
+            ("reconnected", "connection restored"),
+        ] {
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                serde_json::json!({"type":kind, "message":message}),
+            );
+            assert_count(&mut live, &app, &format!("watch {kind}: {message}"), 1);
         }
     }
 
     #[test]
-    fn passive_replay_rebuilds_lifecycle_even_for_seen_sequences() {
+    fn passive_boundaries_update_lifecycle_immediately_even_for_seen_sequences() {
         let (mut app, mut live, mut attachment, target) = passive_fixture();
         let boundary = serde_json::json!({
             "type":"stage_boundary", "run_id":"run", "stage":"review",
             "stage_run_id":"execution", "stage_type":"exec", "active":true, "sequence":1
         });
         for _ in 0..2 {
-            for event in [
-                serde_json::json!({"type":"watched", "id":"run", "stage":"review", "replay":true}),
-                boundary.clone(),
-                serde_json::json!({"type":"replay_checkpoint", "id":"run", "complete":true}),
-            ] {
-                passive_frame(&mut app, &mut live, &mut attachment, event);
-            }
+            passive_frame(&mut app, &mut live, &mut attachment, boundary.clone());
             assert_eq!(app.live_executions.len(), 1);
+            let mut ended = boundary.clone();
+            ended["active"] = serde_json::json!(false);
+            passive_frame(&mut app, &mut live, &mut attachment, ended);
+            assert!(app.live_executions.is_empty());
             attachment.invalidate(&mut app);
             attachment.target = Some(target.clone());
         }
-        assert_count(&mut live, &app, "stage review: started", 1);
+        assert_count(&mut live, &app, "stage review: started", 2);
     }
 
     #[test]

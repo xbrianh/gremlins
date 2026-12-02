@@ -155,12 +155,9 @@ impl Reader {
     }
 }
 impl Opening {
-    fn accept(self, run: &str, replay: bool) -> Reader {
+    fn accept(self, run: &str) -> Reader {
         assert_eq!(self.session, "owner");
-        assert_eq!(
-            self.request,
-            json!({"op":"watch", "scope":"run", "id":run, "replay":replay})
-        );
+        assert_eq!(self.request, json!({"op":"watch", "scope":"run", "id":run}));
         let (tx, rx) = mpsc::channel(16);
         let task = tokio::spawn(std::future::pending());
         let reader = Reader {
@@ -281,13 +278,10 @@ fn ack(reply: oneshot::Sender<Result<ReplyEnvelope, String>>, run: &str) {
 async fn prompts_reuse_watch_and_deliver_output_before_ack() {
     let mut f = Fixture::new();
     let first = tokio::spawn(f.submit("one"));
-    let reader = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
+    let reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
     let reply = f.request("one").await;
     f.chunk(&reader, "reserved", "one").await;
-    for kind in ["lagged", "history_gap"] {
+    for kind in ["lagged", "reconnected"] {
         reader
             .send(json!({"type":kind, "run_id":"other", "turn":"stale"}))
             .await
@@ -340,10 +334,7 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
 async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity() {
     let mut f = Fixture::new();
     let prompt = tokio::spawn(f.submit("one"));
-    let old = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
+    let old = bounded(f.opens.recv()).await.unwrap().accept("reserved");
     let reply = f.request("one").await;
     for _ in 0..f.events.max_capacity() {
         f.session
@@ -365,10 +356,7 @@ async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity()
             break;
         }
     }
-    let fresh = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("confirmed", true);
+    let fresh = bounded(f.opens.recv()).await.unwrap().accept("confirmed");
     bounded(prompt).await.unwrap().unwrap();
     f.chunk(&fresh, "confirmed", "one").await;
     f.no_events();
@@ -406,7 +394,7 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
     assert!(f.opens.try_recv().is_err());
     f.no_events();
     let fresh = tokio::spawn(f.submit("fresh"));
-    let reader = bounded(f.opens.recv()).await.unwrap().accept("next", false);
+    let reader = bounded(f.opens.recv()).await.unwrap().accept("next");
     ack(f.request("fresh").await, "next");
     bounded(fresh).await.unwrap().unwrap();
     // The failed replacement and successful retry each retire an epoch.
@@ -567,10 +555,7 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
     let (release, held) = oneshot::channel();
     *f.transport.before_write.lock().unwrap() = Some(held);
     let prompt = tokio::spawn(f.submit("held-write"));
-    let reader = bounded(f.opens.recv())
-        .await
-        .unwrap()
-        .accept("reserved", false);
+    let reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
     bounded(f.transport.write_entered.notified()).await;
     let session = f.session.clone();
     let clearing = tokio::spawn(async move { session.clear().await });
