@@ -403,7 +403,6 @@ mod tests {
 
     #[test]
     fn discontinuities_forward_without_execution_identity() {
-        assert!(forward_frame(json!({"type":"history_gap"}), "run").is_none());
         for kind in ["lagged", "reconnected"] {
             let (event, turn, route) = forward_frame(json!({"type":kind}), "run").unwrap();
             assert!(
@@ -447,9 +446,6 @@ mod tests {
             SessionEvent::Chat((_, None, Some(ChatRoute::Discontinuity { .. })))
         ));
         assert_eq!(transport.requests.lock().unwrap().len(), 4);
-        for (_, request) in transport.requests.lock().unwrap().iter() {
-            assert!(request.get("replay").is_none());
-        }
         watch.close().await;
     }
 }

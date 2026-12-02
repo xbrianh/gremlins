@@ -64,7 +64,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn exact_watch_acknowledgments_without_replay() {
+    fn exact_watch_acknowledgments() {
         let request = json!({"op":"watch", "scope":"run", "id":"run", "stage_run_id":"invocation"});
         let ack = json!({"type":"watched", "scope":"run", "id":"run", "stage":null, "stage_run_id":"invocation"});
         assert!(validate_ack(&request, &ack).is_ok());
@@ -77,30 +77,6 @@ mod tests {
             let mut wrong = ack.clone();
             wrong[key] = value;
             assert!(validate_ack(&request, &wrong).is_err());
-        }
-    }
-
-    #[test]
-    fn legacy_replay_fields_are_ignored() {
-        let base_request = json!({"op":"watch", "scope":"run", "id":"run"});
-        let base_ack = json!({"type":"watched", "scope":"run", "id":"run"});
-        for request_replay in [None, Some(json!(true)), Some(json!(false))] {
-            for ack_replay in [
-                None,
-                Some(json!(true)),
-                Some(json!(false)),
-                Some(json!("legacy")),
-            ] {
-                let mut request = base_request.clone();
-                let mut ack = base_ack.clone();
-                if let Some(value) = request_replay.clone() {
-                    request["replay"] = value;
-                }
-                if let Some(value) = ack_replay {
-                    ack["replay"] = value;
-                }
-                assert!(validate_ack(&request, &ack).is_ok());
-            }
         }
     }
 }

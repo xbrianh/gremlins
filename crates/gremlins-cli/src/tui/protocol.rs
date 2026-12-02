@@ -47,7 +47,7 @@ mod tests {
     #[test]
     fn native_bus_identity_needs_no_debugger_metadata() {
         let frame = json!({"type":"stream_chunk", "run_id":"session_chat", "stage":"chat",
-            "stage_run_id":"invocation", "sequence":12, "text":"hello"});
+            "stage_run_id":"invocation", "text":"hello"});
         let execution = Execution::from_bus_frame(&frame).unwrap();
         assert_eq!(execution.run_id, "session_chat");
         assert_eq!(execution.stage_run_id, "invocation");

@@ -13,8 +13,8 @@ fn connection() -> (mpsc::Sender<Value>, Opened, tokio::task::AbortHandle) {
     (tx, (rx, task), abort)
 }
 
-fn frame(sequence: u64) -> Value {
-    json!({"type":"log", "id":"run", "sequence":sequence, "text":"same"})
+fn frame(text: u64) -> Value {
+    json!({"type":"log", "id":"run", "text":text.to_string()})
 }
 
 async fn next(rx: &mut mpsc::Receiver<Value>) -> Value {
@@ -89,15 +89,15 @@ async fn outbox_lag_dedup_resets_when_notice_is_sent() {
 }
 
 #[tokio::test]
-async fn reconnect_forwards_repeated_decreasing_and_unsequenced_frames() {
+async fn repeated_frames_across_reconnect_without_dedup() {
     let (tx, initial, _) = connection();
-    let (replay_tx, replay, _) = connection();
+    let (reconnect_tx, reopened, _) = connection();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let mut replay = Some(replay);
+    let mut reopened = Some(reopened);
     let (mut watch, mut rx) = spawn("run".into(), initial, move || {
         count.fetch_add(1, Ordering::SeqCst);
-        let opened = replay.take();
+        let opened = reopened.take();
         async move { opened.ok_or_else(|| "unexpected extra reconnect".into()) }
     });
     tx.send(frame(1)).await.unwrap();
@@ -105,19 +105,18 @@ async fn reconnect_forwards_repeated_decreasing_and_unsequenced_frames() {
     assert_eq!(next(&mut rx).await, frame(1));
     assert_eq!(next(&mut rx).await, frame(2));
     drop(tx);
-    // Filtered watches may skip daemon-global sequence numbers without a gap.
-    for seq in [1, 2, 3, 3, 100] {
-        replay_tx.send(frame(seq)).await.unwrap();
+    for value in [1, 2, 3, 3, 100] {
+        reconnect_tx.send(frame(value)).await.unwrap();
     }
-    let unsequenced = json!({"type":"log", "text":"same"});
-    replay_tx.send(unsequenced.clone()).await.unwrap();
-    replay_tx.send(unsequenced.clone()).await.unwrap();
+    let idless_log = json!({"type":"log", "text":"same"});
+    reconnect_tx.send(idless_log.clone()).await.unwrap();
+    reconnect_tx.send(idless_log.clone()).await.unwrap();
     notices(&mut rx, "run").await;
-    for seq in [1, 2, 3, 3, 100] {
-        assert_eq!(next(&mut rx).await, frame(seq));
+    for value in [1, 2, 3, 3, 100] {
+        assert_eq!(next(&mut rx).await, frame(value));
     }
-    assert_eq!(next(&mut rx).await, unsequenced);
-    assert_eq!(next(&mut rx).await, unsequenced);
+    assert_eq!(next(&mut rx).await, idless_log);
+    assert_eq!(next(&mut rx).await, idless_log);
     settle().await;
     assert!(rx.try_recv().is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -125,58 +124,28 @@ async fn reconnect_forwards_repeated_decreasing_and_unsequenced_frames() {
 }
 
 #[tokio::test]
-async fn repeated_history_gap_frames_pass_through_across_reconnect() {
-    let (tx, initial, _) = connection();
-    let (replay_tx, replay, _) = connection();
-    let mut replay = Some(replay);
-    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
-        let opened = replay.take();
-        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
-    });
-    let gap = json!({"type":"history_gap", "id":"run",
-        "reason":"history_incomplete", "through_sequence":1000,
-        "evicted_through_sequence":5});
-    tx.send(gap.clone()).await.unwrap();
-    tx.send(gap.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, gap);
-    assert_eq!(next(&mut rx).await, gap);
-    drop(tx);
-    replay_tx.send(gap.clone()).await.unwrap();
-    replay_tx.send(gap.clone()).await.unwrap();
-    replay_tx.send(frame(1)).await.unwrap();
-    notices(&mut rx, "run").await;
-    assert_eq!(next(&mut rx).await, gap);
-    assert_eq!(next(&mut rx).await, gap);
-    assert_eq!(next(&mut rx).await, frame(1));
-    settle().await;
-    assert!(rx.try_recv().is_err());
-    watch.cancel().await;
-}
-
-#[tokio::test]
 async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     let (tx, initial, _) = connection();
     let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
-    for seq in 1..=CAPACITY as u64 + 1 {
-        tx.send(frame(seq)).await.unwrap();
+    for value in 1..=CAPACITY as u64 + 1 {
+        tx.send(frame(value)).await.unwrap();
     }
     settle().await;
     // Keep lag pending across a second burst; input must not accumulate.
-    for seq in 1000..2000 {
-        tx.send(frame(seq)).await.unwrap();
+    for value in 1000..2000 {
+        tx.send(frame(value)).await.unwrap();
     }
     settle().await;
     // All input was consumed despite a completely full outgoing queue.
     assert_eq!(tx.capacity(), 1024);
-    for seq in 1..=256 {
-        assert_eq!(next(&mut rx).await, frame(seq));
+    for value in 1..=256 {
+        assert_eq!(next(&mut rx).await, frame(value));
     }
     let gap = next(&mut rx).await;
     assert_eq!(gap["type"], "lagged");
     assert!(gap["message"].as_str().unwrap().contains("overflow"));
     settle().await;
     assert!(rx.try_recv().is_err());
-    // Later frames remain deliverable even with a lower sequence.
     tx.send(frame(257)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(257));
     watch.cancel().await;
@@ -290,16 +259,16 @@ async fn reopening_preserves_notice_order_after_queued_output() {
         let opened = live.take();
         async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
     });
-    for seq in 0..=CAPACITY as u64 {
-        tx.send(frame(seq)).await.unwrap();
+    for value in 0..=CAPACITY as u64 {
+        tx.send(frame(value)).await.unwrap();
     }
     settle().await;
     drop(tx);
     settle().await;
     let terminal = json!({"type":"ended", "id":"run"});
     live_tx.send(terminal.clone()).await.unwrap();
-    for seq in 0..CAPACITY as u64 {
-        assert_eq!(next(&mut rx).await, frame(seq));
+    for value in 0..CAPACITY as u64 {
+        assert_eq!(next(&mut rx).await, frame(value));
     }
     assert_eq!(next(&mut rx).await["type"], "lagged");
     notices(&mut rx, "run").await;
@@ -322,8 +291,8 @@ async fn blocked_receiver_pauses_flapping_reopens_and_remains_cancellable() {
         drop(sender);
         async move { Ok(opened) }
     });
-    for seq in 0..CAPACITY as u64 {
-        tx.send(frame(seq)).await.unwrap();
+    for value in 0..CAPACITY as u64 {
+        tx.send(frame(value)).await.unwrap();
     }
     settle().await;
     drop(tx);
@@ -343,20 +312,20 @@ async fn losses_after_reopen_have_a_new_lag_notice() {
         let opened = live.take();
         async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
     });
-    for seq in 0..=CAPACITY as u64 {
-        tx.send(frame(seq)).await.unwrap();
+    for value in 0..=CAPACITY as u64 {
+        tx.send(frame(value)).await.unwrap();
     }
     settle().await;
     drop(tx);
-    for seq in 0..CAPACITY as u64 {
-        assert_eq!(next(&mut rx).await, frame(seq));
+    for value in 0..CAPACITY as u64 {
+        assert_eq!(next(&mut rx).await, frame(value));
     }
     assert_eq!(next(&mut rx).await["type"], "lagged");
     notices(&mut rx, "run").await;
     // A new overflow must be reported after the reconnect, independently
     // of the pre-outage loss notice.
-    for seq in 0..=CAPACITY as u64 {
-        live_tx.send(frame(seq)).await.unwrap();
+    for value in 0..=CAPACITY as u64 {
+        live_tx.send(frame(value)).await.unwrap();
     }
     settle().await;
     let mut delivered = 0;
@@ -385,15 +354,14 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     assert_eq!(next(&mut rx).await, frame(1));
     tx.send(frame(2)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(2));
-    for seq in 3..=CAPACITY as u64 + 2 {
-        tx.send(frame(seq)).await.unwrap();
+    for value in 3..=CAPACITY as u64 + 2 {
+        tx.send(frame(value)).await.unwrap();
     }
-    // Even a terminal with an old sequence must be retained.
-    let terminal = json!({"type":"ended", "id":"run", "sequence":1});
+    let terminal = json!({"type":"ended", "id":"run"});
     tx.send(terminal.clone()).await.unwrap();
     settle().await;
-    for seq in 3..=CAPACITY as u64 + 2 {
-        assert_eq!(next(&mut rx).await, frame(seq));
+    for value in 3..=CAPACITY as u64 + 2 {
+        assert_eq!(next(&mut rx).await, frame(value));
     }
     assert_eq!(next(&mut rx).await["type"], "lagged");
     assert_eq!(next(&mut rx).await, terminal);
@@ -411,16 +379,16 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
 async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open() {
     let scope = "custom";
     let (tx, initial, initial_abort) = connection();
-    let (replay_tx, replay, replay_abort) = connection();
+    let (reconnect_tx, reopened, reconnect_abort) = connection();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let mut replay = Some(replay);
+    let mut reopened = Some(reopened);
     let (mut watch, mut rx) = spawn_with_terminal(
         scope.into(),
         initial,
         move || {
             count.fetch_add(1, Ordering::SeqCst);
-            let opened = replay.take();
+            let opened = reopened.take();
             async move { opened.ok_or_else(|| "unexpected reopen".into()) }
         },
         move |frame| frame["type"] == "complete" && frame["scope"] == scope,
@@ -428,12 +396,12 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
     tx.send(frame(1)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
-    replay_tx.send(frame(1)).await.unwrap();
-    replay_tx.send(frame(2)).await.unwrap();
+    reconnect_tx.send(frame(1)).await.unwrap();
+    reconnect_tx.send(frame(2)).await.unwrap();
     let foreign = json!({"type":"complete", "scope":"other"});
-    replay_tx.send(foreign.clone()).await.unwrap();
+    reconnect_tx.send(foreign.clone()).await.unwrap();
     let terminal = json!({"type":"complete", "scope":scope});
-    replay_tx.send(terminal.clone()).await.unwrap();
+    reconnect_tx.send(terminal.clone()).await.unwrap();
     notices(&mut rx, "custom").await;
     assert_eq!(next(&mut rx).await, frame(1));
     assert_eq!(next(&mut rx).await, frame(2));
@@ -445,12 +413,12 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
         .is_none());
     watch.cancel().await;
     assert!(initial_abort.is_finished());
-    assert!(replay_abort.is_finished());
+    assert!(reconnect_abort.is_finished());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn watch_request_preserves_selectors_without_requesting_replay() {
+fn watch_request_preserves_selectors() {
     for (stage, invocation) in [
         (None, None),
         (Some("stage"), None),
@@ -470,7 +438,6 @@ fn watch_request_preserves_selectors_without_requesting_replay() {
         if let Some(invocation) = invocation {
             expected["stage_run_id"] = json!(invocation);
         }
-        // Exact equality also excludes replay flags and sequence cursors.
         assert_eq!(request, expected);
     }
 }

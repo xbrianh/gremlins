@@ -2311,13 +2311,7 @@ mod tests {
         ] {
             assert!(help.contains(text), "missing {text:?} in {help}");
         }
-        for obsolete in [
-            "--snapshot",
-            "replay_checkpoint",
-            "history_gap",
-            "stage_boundary",
-            "retained replay",
-        ] {
+        for obsolete in ["--snapshot", "stage_boundary"] {
             assert!(!help.contains(obsolete), "obsolete {obsolete:?}");
         }
         assert!(Cli::try_parse_from(["gremlins", "watch", "run", "--snapshot"]).is_err());

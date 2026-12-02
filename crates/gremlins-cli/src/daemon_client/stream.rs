@@ -136,7 +136,7 @@ impl Outbox {
 }
 
 /// Start with an already successful subscription and reconnect passively.
-/// Frames are forwarded without sequence or content deduplication.
+/// Live frames are forwarded without content deduplication.
 /// No execution/input requests are made here.
 pub(crate) fn spawn<F, Fut>(
     run: String,

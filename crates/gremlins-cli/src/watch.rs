@@ -196,7 +196,7 @@ mod tests {
     fn jsonl_preserves_unknown_fields_and_errors() {
         let mut output = Vec::new();
         let frames = [
-            json!({"type":"replay_checkpoint", "complete":false, "extra":{"x":1}}),
+            json!({"type":"future_frame", "extra":{"x":1}}),
             json!({"type":"error", "message":"watch failed", "extra":true}),
         ];
         for frame in &frames {

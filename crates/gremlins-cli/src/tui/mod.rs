@@ -852,7 +852,9 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             selector,
             executions,
         } => {
-            watch_seeds.apply(app, request, &selector, executions);
+            if watch_seeds.apply(&mut app.live_executions, request, &selector, executions) {
+                app.ensure_watch_selection();
+            }
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
@@ -2671,7 +2673,7 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
 mod attachment_tests {
     use super::*;
 
-    // State/retry, transport replay, and widget layout are covered by their owners.
+    // State/retry, transport reconnects, and widget layout are covered by their owners.
     type TestArea = LiveArea<ratatui::backend::TestBackend>;
 
     fn passive_fixture() -> (App, TestArea, Attachment, Target) {
@@ -2696,7 +2698,7 @@ mod attachment_tests {
             stage: "review".into(),
             stage_run_id: "b".into(),
         };
-        for (sequence, (invocation, kind, text)) in [
+        for (index, (invocation, kind, text)) in [
             ("a", "stream_chunk", "alpha"),
             ("b", "stream_chunk", "beta"),
             ("a", "done", "alpha"),
@@ -2712,10 +2714,10 @@ mod attachment_tests {
                 &mut attachment,
                 serde_json::json!({
                     "type":kind, "text":text, "run_id":"run", "stage":"review",
-                    "stage_run_id":invocation, "sequence":sequence + 1
+                    "stage_run_id":invocation
                 }),
             );
-            if matches!(sequence, 1 | 2 | 4) {
+            if matches!(index, 1 | 2 | 4) {
                 for expected in ["alpha", "beta"] {
                     assert_count(&mut live, &app, expected, 1);
                 }
@@ -2868,11 +2870,11 @@ mod attachment_tests {
     }
 
     #[test]
-    fn passive_sequences_are_ignored_and_siblings_are_rejected() {
+    fn passive_siblings_are_rejected_and_selector_routing_is_preserved() {
         let (mut app, mut live, mut attachment, selector) = passive_fixture();
         let event = serde_json::json!({
             "type":"exec_output", "run_id":"run", "stage":"review",
-            "stage_run_id":"execution", "text":"routed-token ", "sequence":7
+            "stage_run_id":"execution", "text":"routed-token "
         });
         let identity = watch_frame_target(&event).unwrap();
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
@@ -2881,13 +2883,10 @@ mod attachment_tests {
         attachment.target = Some(identity.clone());
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
         assert_count(&mut live, &app, "routed-token", 2);
-        let mut out_of_order = event.clone();
-        out_of_order["sequence"] = serde_json::json!(3);
-        passive_frame(&mut app, &mut live, &mut attachment, out_of_order);
+        passive_frame(&mut app, &mut live, &mut attachment, event.clone());
         assert_count(&mut live, &app, "routed-token", 3);
         let mut sibling = event.clone();
         sibling["stage_run_id"] = serde_json::json!("sibling");
-        sibling["sequence"] = serde_json::json!(8);
         passive_frame(&mut app, &mut live, &mut attachment, sibling);
         assert_count(&mut live, &app, "routed-token", 3);
         attachment.invalidate(&mut app);
@@ -2919,11 +2918,11 @@ mod attachment_tests {
     }
 
     #[test]
-    fn passive_boundaries_update_lifecycle_immediately_even_for_seen_sequences() {
+    fn passive_boundaries_update_lifecycle_immediately() {
         let (mut app, mut live, mut attachment, target) = passive_fixture();
         let boundary = serde_json::json!({
             "type":"stage_boundary", "run_id":"run", "stage":"review",
-            "stage_run_id":"execution", "stage_type":"exec", "active":true, "sequence":1
+            "stage_run_id":"execution", "stage_type":"exec", "active":true
         });
         for _ in 0..2 {
             passive_frame(&mut app, &mut live, &mut attachment, boundary.clone());

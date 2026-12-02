@@ -3,9 +3,12 @@ use std::collections::HashMap;
 use gremlins::executor::gremlin::RunListing;
 
 mod conversations;
+pub(super) mod lifecycle;
 
 const PENDING_SESSION_ID: &str = "tui-session-pending";
-pub use super::render_context::{ActiveRun, ConversationStatus, LiveExecution, Target};
+#[cfg(test)]
+pub use super::render_context::LiveExecution;
+pub use super::render_context::{ActiveRun, ConversationStatus, Target};
 #[cfg(test)]
 use crate::daemon_client::Execution;
 pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
@@ -29,7 +32,7 @@ pub struct App {
     parked_inputs: HashMap<Target, (InputBuffer, usize)>,
     /// Live gremlin state: id → run details.
     pub active_runs: HashMap<String, ActiveRun>,
-    pub live_executions: HashMap<String, LiveExecution>,
+    pub live_executions: lifecycle::LiveExecutions,
     /// Cached project name for the info bar.
     pub project_name: String,
     /// Display-only cache of the active chat gremlin's model, populated by
@@ -73,17 +76,6 @@ pub struct App {
     /// Active reverse history search state (Ctrl+R). When `Some`, the
     /// input bar renders the search prompt instead of the normal chevron.
     pub history_search: Option<HistorySearch>,
-}
-
-impl From<super::protocol::Invocation> for LiveExecution {
-    fn from(invocation: super::protocol::Invocation) -> Self {
-        Self {
-            run_id: invocation.run_id,
-            stage: invocation.stage,
-            stage_type: invocation.stage_type,
-            stage_run_id: invocation.stage_run_id,
-        }
-    }
 }
 
 /// Interactive reverse history search state (Ctrl+R).
@@ -482,25 +474,11 @@ impl App {
         self.ensure_watch_selection();
     }
 
-    /// Apply valid lifecycle boundaries immediately, regardless of replay metadata.
+    /// Apply valid live lifecycle boundaries immediately.
     pub fn observe_lifecycle_frame(&mut self, frame: &serde_json::Value) {
-        if frame["type"] != "stage_boundary" {
-            return;
+        if lifecycle::apply_boundary(&mut self.live_executions, frame) {
+            self.ensure_watch_selection();
         }
-        let Some(execution) = super::protocol::invocation_from_frame(frame) else {
-            return;
-        };
-        let Some(active) = frame["active"].as_bool() else {
-            return;
-        };
-        let execution = LiveExecution::from(execution);
-        let key = execution.key();
-        if active {
-            self.live_executions.insert(key, execution);
-        } else {
-            self.live_executions.remove(&key);
-        }
-        self.ensure_watch_selection();
     }
 
     /// Stable-sorted ids of every tracked gremlin, running first.
@@ -1064,44 +1042,12 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_boundaries_ignore_sequence_and_allow_restart_after_end() {
+    fn lifecycle_boundaries_allow_restart_after_end() {
         let mut app = App::new();
-        for (active, sequence) in [
-            (true, Some(10)),
-            (false, Some(10)), // Equal sequence still ends the invocation.
-            (true, Some(9)),   // A decreasing sequence can restart it.
-            (false, Some(8)),
-            (true, None), // Unsequenced boundaries work after sequenced ones.
-            (false, None),
-            (true, Some(0)),
-        ] {
-            let mut frame = boundary("turn", active);
-            if let Some(sequence) = sequence {
-                frame["sequence"] = serde_json::json!(sequence);
-            }
-            app.observe_lifecycle_frame(&frame);
+        for active in [true, false, true, false] {
+            app.observe_lifecycle_frame(&boundary("turn", active));
             assert_eq!(app.live_executions.len(), usize::from(active));
         }
-    }
-
-    #[test]
-    fn replay_boundaries_apply_immediately() {
-        let mut app = App::new();
-        app.observe_lifecycle_frame(
-            &serde_json::json!({"type":"watched", "replay":true, "id":"run"}),
-        );
-        let mut frame = boundary("turn", true);
-        frame["replay"] = true.into();
-        frame["sequence"] = 10.into();
-        app.observe_lifecycle_frame(&frame);
-        assert_eq!(app.live_executions.len(), 1);
-        frame["active"] = false.into();
-        frame["sequence"] = 1.into();
-        app.observe_lifecycle_frame(&frame);
-        assert!(app.live_executions.is_empty());
-        frame["active"] = true.into();
-        app.observe_lifecycle_frame(&frame);
-        assert_eq!(app.live_executions.len(), 1);
     }
 
     #[test]
@@ -1111,23 +1057,18 @@ mod tests {
         let rows = app.watch_ids();
         let execution = app.live_executions.values().next().unwrap().clone();
         for kind in ["lagged", "reconnecting", "reconnected"] {
-            for complete in [false, true] {
-                // Even boundary-shaped metadata cannot add or remove an invocation.
-                for active in [false, true] {
-                    let mut frame = boundary("turn", active);
-                    frame["type"] = kind.into();
-                    frame["replay"] = true.into();
-                    frame["complete"] = complete.into();
-                    frame["id"] = "run".into();
-                    frame["through_sequence"] = 100.into();
-                    app.observe_lifecycle_frame(&frame);
-                    assert_eq!(app.watch_ids(), rows);
-                    assert_eq!(app.live_executions.len(), 1);
-                    assert_eq!(
-                        app.live_executions[&execution.key()].target(),
-                        execution.target()
-                    );
-                }
+            // Even boundary-shaped metadata cannot add or remove an invocation.
+            for active in [false, true] {
+                let mut frame = boundary("turn", active);
+                frame["type"] = kind.into();
+                frame["id"] = "run".into();
+                app.observe_lifecycle_frame(&frame);
+                assert_eq!(app.watch_ids(), rows);
+                assert_eq!(app.live_executions.len(), 1);
+                assert_eq!(
+                    app.live_executions[&execution.key()].target(),
+                    execution.target()
+                );
             }
         }
     }
