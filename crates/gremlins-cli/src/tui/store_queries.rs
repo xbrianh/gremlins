@@ -382,70 +382,48 @@ mod tests {
     }
 
     #[test]
-    fn store_snapshot_repairs_terminal_usage_preserving_last_turn() {
+    fn terminal_snapshot_usage_cases() {
         for status in ["done", "failed", "stopped"] {
-            let runs = listing_fixture(&serde_json::json!({"gremlins":[{
-                "id":"run", "status":status, "prompt_tokens":1000,
-                "completion_tokens":0, "reasoning_tokens":7,
-                "cached_input_tokens":400, "cache_creation_input_tokens":20,
-                "turns":3, "cost_usd":0.125
-            }]}));
-            let mut app = App::new();
-            app.upsert_run_from_listing(&runs[0]);
-            let run = app.active_runs.get_mut("run").unwrap();
-            run.last_prompt_tokens = Some(80);
-            run.last_cached_input_tokens = Some(30);
-            run.prompt_tokens = Some(1);
-            super::reconcile_store_snapshot(&mut app, 2, 2, &runs);
-            let run = &app.active_runs["run"];
-            assert_eq!(run.status, status);
-            assert_eq!(run.prompt_tokens, Some(1000));
-            assert_eq!(run.completion_tokens, Some(0));
-            assert_eq!(run.reasoning_tokens, Some(7));
-            assert_eq!(run.cached_input_tokens, Some(400));
-            assert_eq!(run.cache_creation_input_tokens, Some(20));
-            assert_eq!(run.turns, Some(3));
-            assert_eq!(run.cost_usd, Some(0.125));
-            assert_eq!(run.last_prompt_tokens, Some(80));
-            assert_eq!(run.last_cached_input_tokens, Some(30));
-        }
-    }
-
-    #[test]
-    fn terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn() {
-        for status in ["done", "failed", "stopped"] {
-            for cost in [None, Some(0.0), Some(0.25)] {
-                let runs = listing_fixture(&serde_json::json!({"gremlins":[{
-                    "id":"run", "status":status, "cost_usd":cost
-                }]}));
+            for (case, missing, cost) in [
+                ("store_snapshot_repairs_terminal_usage_preserving_last_turn", false, Some(0.125)),
+                ("terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn/no_cost", true, None),
+                ("terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn/zero_cost", true, Some(0.0)),
+                ("terminal_resync_clears_missing_counters_and_merges_cost_preserving_last_turn/paid", true, Some(0.25)),
+            ] {
+                let runs = listing_fixture(&if missing {
+                    serde_json::json!({"gremlins":[{"id":"run", "status":status, "cost_usd":cost}]})
+                } else {
+                    serde_json::json!({"gremlins":[{
+                        "id":"run", "status":status, "prompt_tokens":1000,
+                        "completion_tokens":0, "reasoning_tokens":7,
+                        "cached_input_tokens":400, "cache_creation_input_tokens":20,
+                        "turns":3, "cost_usd":0.125
+                    }]})
+                });
                 let mut app = App::new();
-                app.on_run_started("run".into(), "pipeline".into(), "work".into());
-                app.on_token_usage(
-                    "run".into(),
-                    Some(1000),
-                    Some(200),
-                    Some(50),
-                    Some(400),
-                    Some(20),
-                    3,
-                    Some(0.125),
-                    Some(80),
-                    Some(30),
-                );
-
-                assert!(super::reconcile_store_snapshot(&mut app, 1, 1, &runs).is_empty());
-
+                if missing {
+                    app.on_run_started("run".into(), "pipeline".into(), "work".into());
+                    app.on_token_usage("run".into(), Some(1000), Some(200), Some(50),
+                        Some(400), Some(20), 3, Some(0.125), Some(80), Some(30));
+                    assert!(super::reconcile_store_snapshot(&mut app, 1, 1, &runs).is_empty(), "{case}/{status}");
+                } else {
+                    app.upsert_run_from_listing(&runs[0]);
+                    let run = app.active_runs.get_mut("run").unwrap();
+                    run.last_prompt_tokens = Some(80);
+                    run.last_cached_input_tokens = Some(30);
+                    run.prompt_tokens = Some(1);
+                    super::reconcile_store_snapshot(&mut app, 2, 2, &runs);
+                }
                 let run = &app.active_runs["run"];
-                assert_eq!(run.status, status);
-                assert_eq!(run.prompt_tokens, None);
-                assert_eq!(run.completion_tokens, None);
-                assert_eq!(run.reasoning_tokens, None);
-                assert_eq!(run.cached_input_tokens, None);
-                assert_eq!(run.cache_creation_input_tokens, None);
-                assert_eq!(run.turns, Some(0));
-                assert_eq!(run.cost_usd, cost.or(Some(0.125)));
-                assert_eq!(run.last_prompt_tokens, Some(80));
-                assert_eq!(run.last_cached_input_tokens, Some(30));
+                assert_eq!(run.status, status, "{case}/{status}");
+                assert_eq!((run.prompt_tokens, run.completion_tokens, run.reasoning_tokens,
+                    run.cached_input_tokens, run.cache_creation_input_tokens, run.turns),
+                    if missing { (None, None, None, None, None, Some(0)) }
+                    else { (Some(1000), Some(0), Some(7), Some(400), Some(20), Some(3)) },
+                    "{case}/{status}");
+                assert_eq!(run.cost_usd, cost.or(Some(0.125)), "{case}/{status}");
+                assert_eq!(run.last_prompt_tokens, Some(80), "{case}/{status}");
+                assert_eq!(run.last_cached_input_tokens, Some(30), "{case}/{status}");
             }
         }
     }
@@ -532,95 +510,61 @@ mod tests {
     // ── typed listing formatting ──
 
     #[test]
-    fn format_listings_shows_token_cost_columns() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-1",
-                "status": "running",
-                "stage": "build",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": "gremlins run",
-                "prompt_tokens": 1_000,
-                "completion_tokens": 500,
-                "reasoning_tokens": 200,
-                "cached_input_tokens": 400,
-                "cost_usd": 0.0123
-            }]
-        });
-        let lines = super::format_listings(&listing_fixture(&resp));
-        assert!(lines.len() >= 2, "expected at least header + one row");
-        let header = &lines[0];
-        assert!(
-            header.contains("TOKENS IN"),
-            "header missing TOKENS IN: {header}"
-        );
-        assert!(
-            header.contains("TOKENS OUT"),
-            "header missing TOKENS OUT: {header}"
-        );
-        assert!(
-            header.contains("REASONING"),
-            "header missing REASONING: {header}"
-        );
-        assert!(header.contains("CACHE"), "header missing CACHE: {header}");
-        assert!(header.contains("COST"), "header missing COST: {header}");
-        let row = &lines[1];
-        assert!(row.contains("1,000"), "row missing prompt tokens: {row}");
-        assert!(row.contains("500"), "row missing completion tokens: {row}");
-        assert!(row.contains("40%"), "row missing cache pct: {row}");
-        assert!(row.contains("$0.0123"), "row missing cost: {row}");
-    }
-
-    #[test]
-    fn format_listings_renders_dashes_for_missing_token_fields() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-2",
-                "status": "done",
-                "stage": "",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": ""
-            }]
-        });
-        let lines = super::format_listings(&listing_fixture(&resp));
-        assert!(lines.len() >= 2);
-        let row = &lines[1];
-        // All five token/cost columns should render as `-` when absent.
-        // We count five dashes appearing in positions after the LAUNCH column.
-        let dash_count = row.matches('-').count();
-        assert!(
-            dash_count >= 5,
-            "expected at least 5 dashes for absent token/cost fields, got {dash_count}: {row}"
-        );
-    }
-
-    #[test]
-    fn format_listings_handles_zero_prompt_tokens() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-3",
-                "status": "running",
-                "stage": "chat",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": "",
-                "prompt_tokens": 0,
-                "completion_tokens": 10,
-                "cached_input_tokens": 0
-            }]
-        });
-        let lines = super::format_listings(&listing_fixture(&resp));
-        assert!(lines.len() >= 2);
-        let row = &lines[1];
-        // Cache should be `-` when prompt is zero.
-        assert!(
-            row.contains("-"),
-            "cache should be dash when prompt is 0: {row}"
-        );
-        // prompt_tokens of 0 should render as "0"
-        assert!(row.contains('0'), "prompt 0 should render as 0: {row}");
+    fn format_listings_usage_cases() {
+        let cases = [
+            (
+                "format_listings_shows_token_cost_columns",
+                serde_json::json!({"id":"gr-1", "status":"running", "stage":"build",
+                    "launch":"gremlins run", "prompt_tokens":1000, "completion_tokens":500,
+                    "reasoning_tokens":200, "cached_input_tokens":400, "cost_usd":0.0123}),
+                vec!["TOKENS IN", "TOKENS OUT", "REASONING", "CACHE", "COST"],
+                vec!["1,000", "500", "40%", "$0.0123"],
+                false,
+            ),
+            (
+                "format_listings_renders_dashes_for_missing_token_fields",
+                serde_json::json!({"id":"gr-2", "status":"done", "stage":"", "launch":""}),
+                vec![],
+                vec![],
+                true,
+            ),
+            (
+                "format_listings_handles_zero_prompt_tokens",
+                serde_json::json!({"id":"gr-3", "status":"running", "stage":"chat", "launch":"",
+                    "prompt_tokens":0, "completion_tokens":10, "cached_input_tokens":0}),
+                vec![],
+                vec!["-", "0"],
+                false,
+            ),
+        ];
+        for (case, mut entry, headers, cells, missing) in cases {
+            entry["started_at"] = "2025-01-01T00:00:00Z".into();
+            entry["project"] = "/p".into();
+            let lines =
+                super::format_listings(&listing_fixture(&serde_json::json!({"gremlins":[entry]})));
+            assert!(
+                lines.len() >= 2,
+                "{case}: expected at least header + one row"
+            );
+            for header in headers {
+                assert!(
+                    lines[0].contains(header),
+                    "{case}: missing {header}: {}",
+                    lines[0]
+                );
+            }
+            let row = &lines[1];
+            for cell in cells {
+                assert!(row.contains(cell), "{case}: missing {cell}: {row}");
+            }
+            if missing {
+                let dash_count = row.matches('-').count();
+                assert!(
+                    dash_count >= 5,
+                    "{case}: expected at least 5 dashes, got {dash_count}: {row}"
+                );
+            }
+        }
     }
 
     #[test]

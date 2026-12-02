@@ -189,8 +189,7 @@ fn records(dir: &std::path::Path) -> Vec<UsageRecord> {
         .collect()
 }
 
-#[tokio::test]
-async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
+fn accounting_run() -> (tempfile::TempDir, String, Arc<AccountingCollector>) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("state.json"), "{}").unwrap();
     let run = uuid::Uuid::new_v4().to_string();
@@ -199,6 +198,24 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
         Arc::new(FileSystemStateStore::from_path(dir.path().to_owned())),
     )
     .unwrap();
+    (dir, run, collector)
+}
+
+fn read_json(dir: &std::path::Path, name: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+}
+
+fn usage_rows(dir: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("token_usage.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
+    let (dir, run, collector) = accounting_run();
     collector.register_execution("execution", "plan").unwrap();
     let (_events_guard, mut events) = crate::events::subscribe_run(&run);
     let parent = named_mock(
@@ -336,24 +353,16 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
     assert!(records
         .iter()
         .all(|r| r.usage.completed && r.usage.reported && r.stage_path == "plan"));
-    let state: Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["token_usage"]["prompt_tokens"], 110_060);
-    assert_eq!(state["token_usage"]["completion_tokens"], 11_006);
-    assert_eq!(state["token_usage"]["cached_input_tokens"], 65_030);
-    assert_eq!(state["token_usage"]["turns"], 5);
-    let summaries: Vec<Value> = std::fs::read_to_string(dir.path().join("token_usage.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let state = read_json(dir.path(), "state.json");
+    let summaries = usage_rows(dir.path());
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0]["stage_run_id"], "execution");
     for totals in [&state["token_usage"], &summaries[0]] {
-        assert_eq!(totals["prompt_tokens"], 110_060);
-        assert_eq!(totals["completion_tokens"], 11_006);
-        assert_eq!(totals["cached_input_tokens"], 65_030);
-        assert_eq!(totals["turns"], 5);
+        assert_totals(
+            "headless_parallel_and_nested_tasks_persist_each_request_once",
+            totals,
+            [110_060, 11_006, 65_030, 5],
+        );
     }
     let mut live = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -455,16 +464,22 @@ impl rig_core::driver::Transport<rig_core::test_utils::MockScript> for HoldParen
 }
 
 #[tokio::test]
-async fn cancellation_preserves_child_usage_before_parent_returns() {
-    cancellation_preserves_usage(false).await;
+async fn cancellation_usage_cases() {
+    for (case, task_outstanding) in [
+        (
+            "cancellation_preserves_child_usage_before_parent_returns",
+            false,
+        ),
+        (
+            "cancellation_while_task_is_outstanding_preserves_child_usage",
+            true,
+        ),
+    ] {
+        cancellation_preserves_usage(case, task_outstanding).await;
+    }
 }
 
-#[tokio::test]
-async fn cancellation_while_task_is_outstanding_preserves_child_usage() {
-    cancellation_preserves_usage(true).await;
-}
-
-async fn wait_for_projection(dir: &std::path::Path, count: usize, turns: u64) {
+async fn wait_for_projection(case: &str, dir: &std::path::Path, count: usize, turns: u64) {
     // WAL appends precede projections; observe both without a flush barrier.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -494,37 +509,41 @@ async fn wait_for_projection(dir: &std::path::Path, count: usize, turns: u64) {
         }
     })
     .await
-    .expect("live accounting must persist while the model/Task is blocked");
+    .unwrap_or_else(|error| {
+        panic!("{case}: live accounting must persist while the model/Task is blocked: {error:?}")
+    });
 }
 
-fn assert_live_totals(dir: &std::path::Path) {
-    let state: Value =
-        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
-    let rows: Vec<Value> = std::fs::read_to_string(dir.join("token_usage.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["stage"], "plan");
-    assert_eq!(rows[0]["stage_run_id"], "cancel-execution");
-    for totals in [&state["token_usage"], &rows[0]] {
-        assert_eq!(totals["prompt_tokens"], 50_030);
-        assert_eq!(totals["completion_tokens"], 5_003);
-        assert_eq!(totals["cached_input_tokens"], 25_015);
-        assert_eq!(totals["turns"], 2);
+fn assert_totals(case: &str, totals: &Value, expected: [u64; 4]) {
+    for (field, expected) in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_input_tokens",
+        "turns",
+    ]
+    .into_iter()
+    .zip(expected)
+    {
+        assert_eq!(totals[field], expected, "{case}: {field}");
     }
 }
 
-async fn cancellation_preserves_usage(task_outstanding: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-    let run = uuid::Uuid::new_v4().to_string();
-    let collector = AccountingCollector::start(
-        &run,
-        Arc::new(FileSystemStateStore::from_path(dir.path().to_owned())),
-    )
-    .unwrap();
+fn assert_live_totals(case: &str, dir: &std::path::Path) {
+    let state = read_json(dir, "state.json");
+    let rows = usage_rows(dir);
+    assert_eq!(rows.len(), 1, "{case}: usage row count");
+    assert_eq!(rows[0]["stage"], "plan", "{case}: stage");
+    assert_eq!(
+        rows[0]["stage_run_id"], "cancel-execution",
+        "{case}: stage run"
+    );
+    for totals in [&state["token_usage"], &rows[0]] {
+        assert_totals(case, totals, [50_030, 5_003, 25_015, 2]);
+    }
+}
+
+async fn cancellation_preserves_usage(case: &str, task_outstanding: bool) {
+    let (dir, run, collector) = accounting_run();
     collector
         .register_execution("cancel-execution", "plan")
         .unwrap();
@@ -560,8 +579,8 @@ async fn cancellation_preserves_usage(task_outstanding: bool) {
         named_mock("cancel-child", [done(30)]).erase()
     };
     let child_model = child.id().unwrap().to_owned();
-    assert_eq!(child_model, "cancel-child");
-    assert_ne!(model.id().unwrap(), child_model);
+    assert_eq!(child_model, "cancel-child", "{case}: child model");
+    assert_ne!(model.id().unwrap(), child_model, "{case}: distinct models");
     let mut ctx = test_ctx(Some(dir.path().to_owned()), None);
     ctx.idle_timeout = 30.0;
     ctx.params.gremlin_id = Some(run.clone());
@@ -588,62 +607,84 @@ async fn cancellation_preserves_usage(task_outstanding: bool) {
     tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
         .await
         .unwrap();
-    wait_for_projection(dir.path(), 2, 2).await;
-    assert_live_totals(dir.path());
-    assert!(!handle.is_finished());
+    wait_for_projection(case, dir.path(), 2, 2).await;
+    assert_live_totals(case, dir.path());
+    assert!(!handle.is_finished(), "{case}: model must remain blocked");
     // In the outstanding case the parent has not resumed from Task dispatch.
     assert_eq!(
         parent_calls.load(std::sync::atomic::Ordering::SeqCst),
-        if task_outstanding { 1 } else { 2 }
+        if task_outstanding { 1 } else { 2 },
+        "{case}: parent call count"
     );
-    assert!(records(dir.path())
-        .iter()
-        .any(|r| !r.usage.agent_id.is_empty() && r.usage.usage.prompt_tokens == Some(30)));
+    assert!(
+        records(dir.path())
+            .iter()
+            .any(|r| !r.usage.agent_id.is_empty() && r.usage.usage.prompt_tokens == Some(30)),
+        "{case}: child usage must be persisted"
+    );
     cancel.cancel();
-    assert_live_totals(dir.path());
+    assert_live_totals(case, dir.path());
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
             .unwrap()
             .unwrap()
-            .is_err()
+            .is_err(),
+        "{case}: cancelled loop must return an error"
     );
-    wait_for_projection(dir.path(), 3, 2).await;
-    assert_live_totals(dir.path());
+    wait_for_projection(case, dir.path(), 3, 2).await;
+    assert_live_totals(case, dir.path());
     let records = records(dir.path());
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 3, "{case}: persisted request count");
     assert_eq!(
         records
             .iter()
             .map(|r| &r.usage.request_id)
             .collect::<HashSet<_>>()
             .len(),
-        3
+        3,
+        "{case}: unique request count"
     );
-    assert_eq!(records.iter().filter(|r| !r.usage.completed).count(), 1);
+    assert_eq!(
+        records.iter().filter(|r| !r.usage.completed).count(),
+        1,
+        "{case}: incomplete request count"
+    );
     let incomplete = records.iter().find(|r| !r.usage.completed).unwrap();
-    assert_eq!(!incomplete.usage.agent_id.is_empty(), task_outstanding);
-    assert!(!incomplete.usage.reported);
+    assert_eq!(
+        !incomplete.usage.agent_id.is_empty(),
+        task_outstanding,
+        "{case}: incomplete request belongs to the blocked agent"
+    );
+    assert!(
+        !incomplete.usage.reported,
+        "{case}: incomplete usage is unreported"
+    );
     let child = records
         .iter()
         .find(|r| r.usage.usage.prompt_tokens == Some(30))
         .unwrap();
-    assert_eq!(child.usage.model, child_model);
-    assert_eq!(child.usage.usage.cached_input_tokens, Some(15));
-    assert!(records
-        .iter()
-        .all(|r| r.stage_path == "plan" && r.corr_id.stage_run_id() == Some("cancel-execution")));
-    let state: Value =
-        serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(state["token_usage"]["prompt_tokens"], 50_030);
-    assert_eq!(state["token_usage"]["cached_input_tokens"], 25_015);
-    assert_eq!(state["token_usage"]["completion_tokens"], 5_003);
-    assert_eq!(state["token_usage"]["turns"], 2);
+    assert_eq!(
+        child.usage.model, child_model,
+        "{case}: persisted child model"
+    );
+    assert_eq!(
+        child.usage.usage.cached_input_tokens,
+        Some(15),
+        "{case}: child cached tokens"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| r.stage_path == "plan" && r.corr_id.stage_run_id() == Some("cancel-execution")),
+        "{case}: persisted execution correlation"
+    );
     assert_eq!(
         records
             .iter()
             .filter_map(|r| r.usage.usage.prompt_tokens)
             .sum::<u64>(),
-        50_030
+        50_030,
+        "{case}: persisted prompt tokens"
     );
 }

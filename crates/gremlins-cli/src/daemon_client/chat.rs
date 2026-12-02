@@ -345,61 +345,9 @@ fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::transport::{BoxFuture, ReplyEnvelope, TransportState};
+    use super::super::test_transport::{bounded, FakeTransport};
     use super::*;
-    use std::sync::Mutex as StdMutex;
-
-    #[derive(Default)]
-    struct FakeTransport {
-        requests: StdMutex<Vec<(String, Value)>>,
-        frames: StdMutex<Option<mpsc::Sender<Value>>>,
-    }
-
-    impl SessionTransport for FakeTransport {
-        fn state(&self) -> BoxFuture<'_, TransportState> {
-            Box::pin(async {
-                TransportState {
-                    session_id: "session".into(),
-                    retired: false,
-                }
-            })
-        }
-        fn send(&self, _: Value, _: u64) -> BoxFuture<'_, Result<ReplyEnvelope, String>> {
-            unimplemented!()
-        }
-        fn request(&self, _: bool, _: Value) -> BoxFuture<'_, Result<Value, String>> {
-            unimplemented!()
-        }
-        fn open_subscription(
-            &self,
-            session: String,
-            request: Value,
-        ) -> BoxFuture<'_, Result<Opened, String>> {
-            Box::pin(async move {
-                let mut requests = self.requests.lock().unwrap();
-                requests.push((session, request));
-                if requests.len() <= 2 {
-                    return Err("first open failed".into());
-                }
-                let (tx, rx) = mpsc::channel(16);
-                *self.frames.lock().unwrap() = Some(tx);
-                Ok((rx, tokio::spawn(std::future::pending())))
-            })
-        }
-        fn enqueue_input(
-            self: Arc<Self>,
-            _: Execution,
-            _: Value,
-        ) -> BoxFuture<'static, Result<BoxFuture<'static, Result<Value, String>>, String>> {
-            unimplemented!()
-        }
-        fn release_input(&self, _: Execution) -> BoxFuture<'_, ()> {
-            unimplemented!()
-        }
-        fn close(&self) -> BoxFuture<'_, ()> {
-            Box::pin(async {})
-        }
-    }
+    use std::sync::{atomic::AtomicBool, Mutex as StdMutex};
 
     #[test]
     fn discontinuities_forward_without_execution_identity() {
@@ -415,19 +363,50 @@ mod tests {
 
     #[tokio::test]
     async fn retry_and_reconnect_are_live_only_and_report_discontinuity() {
-        let transport = Arc::new(FakeTransport::default());
+        let (request_tx, _) = mpsc::unbounded_channel();
+        let (opens, mut openings) = mpsc::unbounded_channel();
+        let (operations, _) = mpsc::unbounded_channel();
+        let transport = Arc::new(FakeTransport {
+            session_id: "session",
+            requests: request_tx,
+            opens,
+            operations,
+            closed: AtomicBool::new(false),
+            before_write: StdMutex::new(None),
+            write_entered: tokio::sync::Notify::new(),
+        });
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let frames = Arc::new(StdMutex::new(None));
+        let recorded = requests.clone();
+        let sender = frames.clone();
+        let script = tokio::spawn(async move {
+            while let Some(opening) = openings.recv().await {
+                let failed = {
+                    let mut requests = recorded.lock().unwrap();
+                    requests.push((opening.session, opening.request));
+                    requests.len() <= 2
+                };
+                let result = if failed {
+                    Err("first open failed".into())
+                } else {
+                    let (tx, rx) = mpsc::channel(16);
+                    *sender.lock().unwrap() = Some(tx);
+                    Ok((rx, tokio::spawn(std::future::pending())))
+                };
+                opening.reply.send(result).unwrap();
+            }
+        });
         let (events, mut rx) = mpsc::channel(16);
         let watch = ChatWatch::new(transport.clone(), "run".into(), events);
         assert!(watch.ensure(0, "session").await.is_err());
         watch.ensure(0, "session").await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while transport.requests.lock().unwrap().len() < 3 {
+        bounded(async {
+            while requests.lock().unwrap().len() < 3 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
-        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+        .await;
+        assert_eq!(requests.lock().unwrap().len(), 3);
         let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await
             .unwrap()
@@ -436,7 +415,7 @@ mod tests {
             matches!(event, SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
             Some(ChatRoute::Discontinuity { run_id }))) if run_id == "run")
         );
-        transport.frames.lock().unwrap().take();
+        frames.lock().unwrap().take();
         let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await
             .unwrap()
@@ -445,7 +424,8 @@ mod tests {
             event,
             SessionEvent::Chat((_, None, Some(ChatRoute::Discontinuity { .. })))
         ));
-        assert_eq!(transport.requests.lock().unwrap().len(), 4);
+        assert_eq!(requests.lock().unwrap().len(), 4);
         watch.close().await;
+        script.abort();
     }
 }

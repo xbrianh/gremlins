@@ -1,7 +1,7 @@
 //! Headless tests; included as a child of `request_usage` by the parent module.
 use super::*;
 use crate::clients::backends::anthropic::capture_compaction;
-use crate::events::{init_bus, subscribe_run, ReceiverHalf, TryRecvError};
+use crate::events::{subscribe_run, ReceiverHalf, TryRecvError};
 use futures::{stream, StreamExt};
 use rig_core::message::Origin;
 use rig_core::streaming::Relayed;
@@ -38,13 +38,21 @@ fn done(corr: &CorrId, chain: &str, response: CompletionResponse) -> UsageStream
 }
 
 fn published(rx: &mut ReceiverHalf<EventKind>, corr: &CorrId) -> ModelCallUsage {
+    published_for_case("usage publication", rx, corr)
+}
+
+fn published_for_case(
+    case: &str,
+    rx: &mut ReceiverHalf<EventKind>,
+    corr: &CorrId,
+) -> ModelCallUsage {
     let event = rx
         .try_recv()
-        .expect("usage published synchronously on drop");
-    assert_eq!(event.corr_id(), corr);
+        .unwrap_or_else(|error| panic!("{case}: usage published synchronously on drop: {error:?}"));
+    assert_eq!(event.corr_id(), corr, "{case}: usage correlation");
     match event.into_kind() {
         EventKind::ModelCallUsage { usage } => usage,
-        other => panic!("unexpected event: {other:?}"),
+        other => panic!("{case}: unexpected event: {other:?}"),
     }
 }
 
@@ -59,38 +67,6 @@ fn compaction_cancelled_before_response_keeps_request_kind() {
     assert_eq!(record.request_kind, "compaction");
     assert!(!record.completed);
     assert!(!record.reported);
-}
-
-#[tokio::test]
-async fn compaction_iterations_are_charged_without_summary_prose() {
-    init_bus();
-    let corr = corr();
-    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let raw = json!({
-        "content": [{"type": "compaction", "content": null, "signature": "secret"}],
-        "usage": {"input_tokens": 0, "output_tokens": 0, "iterations": [
-            {"type": "message", "input_tokens": 99999, "output_tokens": 99999},
-            {"type": "compaction", "input_tokens": 100, "output_tokens": 20,
-             "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10},
-            {"type": "compaction", "input_tokens": 50, "output_tokens": 5}
-        ]}
-    });
-    let mut owner = RequestUsage::new(&corr, "anthropic", "selected-model", "parent/child");
-    owner.mark_compaction();
-    capture_compaction(&mut owner, &raw, true);
-    drop(owner);
-    let record = published(&mut rx, &corr);
-    assert!(record.completed && record.reported);
-    assert_eq!(record.agent_id, "parent/child");
-    assert_eq!(record.model, "selected-model");
-    assert_eq!(record.request_kind, "compaction");
-    assert_eq!(record.usage.turns, 0);
-    assert_eq!(record.usage.prompt_tokens, Some(200));
-    assert_eq!(record.usage.completion_tokens, Some(25));
-    assert_eq!(record.usage.cached_input_tokens, Some(40));
-    assert_eq!(record.usage.cache_creation_input_tokens, Some(10));
-    assert_eq!(record.raw, json!({"usage": raw["usage"]}));
-    empty(&mut rx);
 }
 
 #[tokio::test]
@@ -159,74 +135,105 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     }
 }
 
-#[tokio::test]
-async fn compaction_missing_counters_do_not_use_zero_top_level_totals() {
-    init_bus();
-    let corr = corr();
-    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let mut owner = RequestUsage::new(&corr, "anthropic", "model", "");
-    owner.mark_compaction();
-    capture_compaction(
-        &mut owner,
-        &json!({"usage": {"input_tokens": 0, "output_tokens": 0}}),
-        true,
-    );
-    drop(owner);
-    let record = published(&mut rx, &corr);
-    assert!(record.completed);
-    assert!(!record.reported);
-    assert_eq!(record.usage.turns, 0);
-    assert_eq!(record.usage.prompt_tokens, None);
-    assert_eq!(record.usage.completion_tokens, None);
-    empty(&mut rx);
-}
-
 #[test]
-fn compaction_error_json_retains_charges_without_completed_turn() {
-    let corr = corr();
-    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let raw = json!({
-        "type": "error", "error": {"message": "private HTTP failure"},
-        "usage": {"iterations": [{"type": "compaction", "input_tokens": 100,
-            "output_tokens": 20, "cache_read_input_tokens": 40}]}
-    });
-    let mut owner = RequestUsage::new(&corr, "anthropic", "model", "");
-    owner.mark_compaction();
-    capture_compaction(&mut owner, &raw, true);
-    drop(owner);
-    let record = published(&mut rx, &corr);
-    assert!(!record.completed);
-    assert!(record.reported);
-    assert_eq!(record.usage.turns, 0);
-    assert_eq!(record.usage.prompt_tokens, Some(140));
-    assert_eq!(record.usage.completion_tokens, Some(20));
-    assert_eq!(record.usage.cached_input_tokens, Some(40));
-    assert_eq!(record.raw, json!({"usage": raw["usage"]}));
-    assert!(!serde_json::to_string(&record).unwrap().contains("private"));
-    empty(&mut rx);
-}
-
-#[test]
-fn compaction_error_without_usage_does_not_invent_charges_or_turns() {
-    let corr = corr();
-    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let mut owner = RequestUsage::new(&corr, "anthropic", "model", "");
-    owner.mark_compaction();
-    capture_compaction(
-        &mut owner,
-        &json!({"error": {"message": "private failure"}}),
-        true,
-    );
-    drop(owner);
-    let record = published(&mut rx, &corr);
-    assert!(!record.completed);
-    assert!(!record.reported);
-    assert_eq!(
-        serde_json::to_value(record.usage).unwrap(),
-        json!({"turns": 0})
-    );
-    assert_eq!(record.raw, serde_json::to_value(Usage::default()).unwrap());
-    empty(&mut rx);
+fn compaction_capture_cases() {
+    for (name, raw, completed, reported, prompt, completion, cached, creation) in [
+        (
+            "compaction_iterations_are_charged_without_summary_prose",
+            json!({
+                "content": [{"type": "compaction", "content": null, "signature": "secret"}],
+                "usage": {"input_tokens": 0, "output_tokens": 0, "iterations": [
+                    {"type": "message", "input_tokens": 99999, "output_tokens": 99999},
+                    {"type": "compaction", "input_tokens": 100, "output_tokens": 20,
+                     "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10},
+                    {"type": "compaction", "input_tokens": 50, "output_tokens": 5}
+                ]}
+            }),
+            true,
+            true,
+            Some(200),
+            Some(25),
+            Some(40),
+            Some(10),
+        ),
+        (
+            "compaction_missing_counters_do_not_use_zero_top_level_totals",
+            json!({"usage": {"input_tokens": 0, "output_tokens": 0}}),
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "compaction_error_json_retains_charges_without_completed_turn",
+            json!({"type": "error", "error": {"message": "private HTTP failure"},
+                "usage": {"iterations": [{"type": "compaction", "input_tokens": 100,
+                    "output_tokens": 20, "cache_read_input_tokens": 40}]}}),
+            false,
+            true,
+            Some(140),
+            Some(20),
+            Some(40),
+            None,
+        ),
+        (
+            "compaction_error_without_usage_does_not_invent_charges_or_turns",
+            json!({"error": {"message": "private failure"}}),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ] {
+        let corr = corr();
+        let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
+        let (model, chain) = if name == "compaction_iterations_are_charged_without_summary_prose" {
+            ("selected-model", "parent/child")
+        } else {
+            ("model", "")
+        };
+        let mut owner = RequestUsage::new(&corr, "anthropic", model, chain);
+        owner.mark_compaction();
+        capture_compaction(&mut owner, &raw, true);
+        drop(owner);
+        let record = published(&mut rx, &corr);
+        assert_eq!(record.completed, completed, "{name}");
+        assert_eq!(record.reported, reported, "{name}");
+        assert_eq!(record.agent_id, chain, "{name}");
+        assert_eq!(record.model, model, "{name}");
+        assert_eq!(record.request_kind, "compaction", "{name}");
+        assert_eq!(record.usage.turns, 0, "{name}");
+        assert_eq!(record.usage.prompt_tokens, prompt, "{name}");
+        assert_eq!(record.usage.completion_tokens, completion, "{name}");
+        assert_eq!(record.usage.cached_input_tokens, cached, "{name}");
+        assert_eq!(record.usage.cache_creation_input_tokens, creation, "{name}");
+        if reported {
+            assert_eq!(record.raw, json!({"usage": raw["usage"]}), "{name}");
+        }
+        if name == "compaction_error_without_usage_does_not_invent_charges_or_turns" {
+            assert_eq!(
+                serde_json::to_value(&record.usage).unwrap(),
+                json!({"turns": 0}),
+                "{name}"
+            );
+            assert_eq!(
+                record.raw,
+                serde_json::to_value(Usage::default()).unwrap(),
+                "{name}"
+            );
+        }
+        if name == "compaction_error_json_retains_charges_without_completed_turn" {
+            assert!(
+                !serde_json::to_string(&record).unwrap().contains("private"),
+                "{name}"
+            );
+        }
+        empty(&mut rx);
+    }
 }
 
 #[tokio::test]
@@ -279,7 +286,15 @@ async fn stream_preserves_all_usage_metadata_keys_together() {
 }
 
 fn empty(rx: &mut ReceiverHalf<EventKind>) {
-    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    empty_for_case("usage subscription", rx);
+}
+
+fn empty_for_case(case: &str, rx: &mut ReceiverHalf<EventKind>) {
+    let result = rx.try_recv();
+    assert!(
+        matches!(result, Err(TryRecvError::Empty)),
+        "{case}: expected empty subscription, actual {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -393,190 +408,230 @@ where
 }
 
 async fn assert_wire_usage(
+    case: &str,
     corr: &CorrId,
     response: CompletionResponse,
     expected_raw: Value,
     expected: Value,
 ) -> ModelCallUsage {
-    assert_eq!(
-        response.usage.input_tokens,
-        expected["prompt_tokens"].as_u64()
-    );
-    assert_eq!(
-        response.usage.output_tokens,
-        expected["completion_tokens"].as_u64()
-    );
-    assert_eq!(
-        response.usage.cached_input_tokens,
-        expected["cached_input_tokens"].as_u64()
-    );
-    assert_eq!(
-        response.usage.cache_creation_input_tokens,
-        expected["cache_creation_input_tokens"].as_u64()
-    );
-    assert_eq!(
-        response.usage.reasoning_tokens,
-        expected["reasoning_tokens"].as_u64()
-    );
+    for (name, actual) in [
+        ("prompt_tokens", response.usage.input_tokens),
+        ("completion_tokens", response.usage.output_tokens),
+        ("cached_input_tokens", response.usage.cached_input_tokens),
+        (
+            "cache_creation_input_tokens",
+            response.usage.cache_creation_input_tokens,
+        ),
+        ("reasoning_tokens", response.usage.reasoning_tokens),
+    ] {
+        assert_eq!(
+            actual,
+            expected[name].as_u64(),
+            "{case}: wire usage field {name}"
+        );
+    }
     // Verify the wire actually preserved the provider counters before capture.
     for (key, value) in expected_raw.as_object().unwrap() {
-        assert_eq!(&response.raw[key], value, "wire raw field {key}");
+        assert_eq!(&response.raw[key], value, "{case}: wire raw field {key}");
     }
     let (sub, mut rx) = subscribe_run(corr.run().unwrap());
     let mut stream = done(corr, "[task.fixture]", response);
-    assert!(stream.next().await.is_none());
+    assert!(stream.next().await.is_none(), "{case}: stream exhausted");
     drop(stream);
-    let record = published(&mut rx, corr);
-    assert_eq!(record.raw, expected_raw);
-    assert_eq!(serde_json::to_value(&record.usage).unwrap(), expected);
-    assert!(record.reported);
-    assert!(record.completed);
-    assert!(!record.raw.to_string().contains("private"));
-    empty(&mut rx);
+    let record = published_for_case(case, &mut rx, corr);
+    assert_eq!(record.raw, expected_raw, "{case}: captured raw usage");
+    assert_eq!(
+        serde_json::to_value(&record.usage).unwrap(),
+        expected,
+        "{case}: captured usage"
+    );
+    assert!(record.reported, "{case}: usage reported");
+    assert!(record.completed, "{case}: request completed");
+    assert!(
+        !record.raw.to_string().contains("private"),
+        "{case}: private content in raw usage: {:?}",
+        record.raw
+    );
+    empty_for_case(case, &mut rx);
     drop(sub);
     record
 }
 
-fn assert_successive_requests(records: &[ModelCallUsage]) {
-    assert_eq!(records.len(), 2);
-    assert_ne!(records[0].request_id, records[1].request_id);
-    assert_eq!(records[0].agent_id, records[1].agent_id);
-    assert_eq!(records[0].usage.prompt_tokens, Some(50_000));
-    assert_eq!(records[1].usage.prompt_tokens, Some(60_000));
-    assert_eq!(records[1].usage.cached_input_tokens, Some(40_000));
+fn assert_successive_requests(case: &str, records: &[ModelCallUsage]) {
+    assert_eq!(records.len(), 2, "{case}: request count");
+    assert_ne!(
+        records[0].request_id, records[1].request_id,
+        "{case}: distinct requests"
+    );
+    assert_eq!(
+        records[0].agent_id, records[1].agent_id,
+        "{case}: same agent"
+    );
+    assert_eq!(
+        records[0].usage.prompt_tokens,
+        Some(50_000),
+        "{case}: first prompt"
+    );
+    assert_eq!(
+        records[1].usage.prompt_tokens,
+        Some(60_000),
+        "{case}: second prompt"
+    );
+    assert_eq!(
+        records[1].usage.cached_input_tokens,
+        Some(40_000),
+        "{case}: second cached input"
+    );
     assert_eq!(
         records
             .iter()
             .map(|r| r.usage.prompt_tokens.unwrap())
             .sum::<u64>(),
-        110_000
+        110_000,
+        "{case}: total prompt tokens"
     );
-    assert_eq!(records.iter().map(|r| r.usage.turns).sum::<usize>(), 2);
+    assert_eq!(
+        records.iter().map(|r| r.usage.turns).sum::<usize>(),
+        2,
+        "{case}: total turns"
+    );
 }
 
-#[tokio::test]
-async fn anthropic_stream_wire_keeps_disjoint_cache_and_reasoning_metadata() {
-    let corr = corr();
-    let mut records = Vec::new();
-    for (input, cached) in [(50_000, 0), (60_000, 40_000)] {
-        let start = json!({"input_tokens": input - cached - 10_000, "output_tokens": 0,
+type WireFixture = fn(u64, u64, bool) -> (CompletionResponse, Value, Value);
+
+fn anthropic_fixture(
+    input: u64,
+    cached: u64,
+    _copilot: bool,
+) -> (CompletionResponse, Value, Value) {
+    let start = json!({"input_tokens": input - cached - 10_000, "output_tokens": 0,
         "cache_read_input_tokens": cached, "cache_creation_input_tokens": 10_000,
         "cache_creation": {"ephemeral_5m_input_tokens": 7_000, "ephemeral_1h_input_tokens": 3_000}});
-        let end =
-            json!({"output_tokens": 2_000, "output_tokens_details": {"thinking_tokens": 500}});
-        let response = decode_usage_fixture(
-            &rig_core::providers::anthropic::AnthropicConfig::new("unused")
-                .completion("claude-sonnet-4-6"),
-            vec![
-                json!({"type": "message_start", "message": {"id": "msg_fixture", "type": "message",
+    let end = json!({"output_tokens": 2_000, "output_tokens_details": {"thinking_tokens": 500}});
+    let response = decode_usage_fixture(
+        &rig_core::providers::anthropic::AnthropicConfig::new("unused")
+            .completion("claude-sonnet-4-6"),
+        vec![
+            json!({"type": "message_start", "message": {"id": "msg_fixture", "type": "message",
                 "role": "assistant", "model": "claude-sonnet-4-6", "content": [], "usage": start}}),
-                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "private answer"}}),
-                json!({"type": "content_block_stop", "index": 0}),
-                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": end}),
-                json!({"type": "message_stop"}),
-            ],
-        );
-        let mut usage = start;
-        usage
-            .as_object_mut()
-            .unwrap()
-            .extend(end.as_object().unwrap().clone());
-        records.push(assert_wire_usage(
-        &corr,
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "private answer"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": end}),
+            json!({"type": "message_stop"}),
+        ],
+    );
+    let mut usage = start;
+    usage
+        .as_object_mut()
+        .unwrap()
+        .extend(end.as_object().unwrap().clone());
+    (
         response,
         json!({"usage": usage}),
-        json!({
-            "prompt_tokens": input, "completion_tokens": 2_000, "cached_input_tokens": cached,
-            "cache_creation_input_tokens": 10_000, "reasoning_tokens": 500, "turns": 1
-        }),
+        json!({"prompt_tokens": input, "completion_tokens": 2_000, "cached_input_tokens": cached, "cache_creation_input_tokens": 10_000, "reasoning_tokens": 500, "turns": 1}),
     )
-    .await);
-    }
-    assert_successive_requests(&records);
 }
 
-#[tokio::test]
-async fn chat_stream_wire_keeps_inclusive_usage_and_copilot_billing() {
+fn chat_fixture(input: u64, cached: u64, copilot: bool) -> (CompletionResponse, Value, Value) {
     use rig_core::providers::openai::wire::{OpenAIConfig, OPENAI};
-    for dialect in [&OPENAI, &rig_core::providers::copilot::DIALECT] {
-        let corr = corr();
-        let mut records = Vec::new();
-        for (input, cached) in [(50_000, 0), (60_000, 40_000)] {
-            let usage = json!({"prompt_tokens": input, "completion_tokens": 1_000, "total_tokens": input + 1_000,
+    let dialect = if copilot {
+        &rig_core::providers::copilot::DIALECT
+    } else {
+        &OPENAI
+    };
+    let usage = json!({"prompt_tokens": input, "completion_tokens": 1_000, "total_tokens": input + 1_000,
             "prompt_tokens_details": {"cached_tokens": cached},
             "completion_tokens_details": {"reasoning_tokens": 500}});
-            let billing = json!({"total_nano_aiu": 42, "token_details": [{"token_type": "cache_read", "token_count": cached}]});
-            let mut terminal = json!({"id": "chat_fixture", "object": "chat.completion.chunk", "created": 0,
+    let billing = json!({"total_nano_aiu": 42, "token_details": [{"token_type": "cache_read", "token_count": cached}]});
+    let mut terminal = json!({"id": "chat_fixture", "object": "chat.completion.chunk", "created": 0,
             "model": "gpt-4o", "choices": [], "usage": usage});
-            let mut raw = json!({"usage": usage});
-            if dialect == &rig_core::providers::copilot::DIALECT {
-                terminal["copilot_usage"] = billing.clone();
-                raw["copilot_usage"] = billing;
-            }
-            let response = decode_usage_fixture(
-                &OpenAIConfig::with_key(dialect, "unused").chat("gpt-4o"),
-                vec![
-                    json!({"id": "chat_fixture", "object": "chat.completion.chunk", "created": 0,
-                "model": "gpt-4o", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "private answer"}, "finish_reason": null}]}),
-                    json!({"id": "chat_fixture", "object": "chat.completion.chunk", "created": 0,
-                "model": "gpt-4o", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
-                    terminal,
-                ],
-            );
-            records.push(
-                assert_wire_usage(
-                    &corr,
-                    response,
-                    raw,
-                    json!({"prompt_tokens": input, "completion_tokens": 1_000,
-            "cached_input_tokens": cached, "reasoning_tokens": 500, "turns": 1}),
-                )
-                .await,
-            );
-        }
-        assert_successive_requests(&records);
+    let mut raw = json!({"usage": usage});
+    if copilot {
+        terminal["copilot_usage"] = billing.clone();
+        raw["copilot_usage"] = billing;
     }
+    let response = decode_usage_fixture(
+        &OpenAIConfig::with_key(dialect, "unused").chat("gpt-4o"),
+        vec![
+            json!({"id": "chat_fixture", "object": "chat.completion.chunk", "created": 0,
+                "model": "gpt-4o", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "private answer"}, "finish_reason": null}]}),
+            json!({"id": "chat_fixture", "object": "chat.completion.chunk", "created": 0,
+                "model": "gpt-4o", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            terminal,
+        ],
+    );
+    (
+        response,
+        raw,
+        json!({"prompt_tokens": input, "completion_tokens": 1_000, "cached_input_tokens": cached, "reasoning_tokens": 500, "turns": 1}),
+    )
 }
 
-#[tokio::test]
-async fn responses_stream_wire_keeps_usage_and_sibling_copilot_billing() {
+fn responses_fixture(input: u64, cached: u64, copilot: bool) -> (CompletionResponse, Value, Value) {
     use rig_core::providers::openai::{OpenAIConfig, Route};
-    for copilot in [false, true] {
-        let config = if copilot {
-            OpenAIConfig::with_key(&rig_core::providers::copilot::DIALECT, "unused")
-        } else {
-            OpenAIConfig::new("unused")
-        }
-        .with_route(Route::Responses)
-        .client();
-        let corr = corr();
-        let mut records = Vec::new();
-        for (input, cached) in [(50_000, 0), (60_000, 40_000)] {
-            let usage = json!({"input_tokens": input, "output_tokens": 1_000, "total_tokens": input + 1_000,
+    let config = if copilot {
+        OpenAIConfig::with_key(&rig_core::providers::copilot::DIALECT, "unused")
+    } else {
+        OpenAIConfig::new("unused")
+    }
+    .with_route(Route::Responses)
+    .client();
+    let usage = json!({"input_tokens": input, "output_tokens": 1_000, "total_tokens": input + 1_000,
             "input_tokens_details": {"cached_tokens": cached},
             "output_tokens_details": {"reasoning_tokens": 500}});
-            let mut terminal = json!({"type": "response.completed", "response": {
+    let mut terminal = json!({"type": "response.completed", "response": {
             "id": "resp_fixture", "object": "response", "status": "completed", "model": "gpt-4o",
             "output": [{"id": "msg_fixture", "type": "message", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "private answer", "annotations": []}]}], "usage": usage}});
-            let mut raw = json!({"usage": usage});
-            if copilot {
-                let billing = json!({"total_nano_aiu": 123});
-                terminal["copilot_usage"] = billing.clone();
-                raw["copilot_usage"] = billing;
-            }
-            let response = decode_usage_fixture(&config.completion("gpt-4o").wire, vec![terminal]);
-            records.push(
-                assert_wire_usage(
-                    &corr,
-                    response,
-                    raw,
-                    json!({"prompt_tokens": input, "completion_tokens": 1_000,
-            "cached_input_tokens": cached, "reasoning_tokens": 500, "turns": 1}),
-                )
-                .await,
-            );
+    let mut raw = json!({"usage": usage});
+    if copilot {
+        let billing = json!({"total_nano_aiu": 123});
+        terminal["copilot_usage"] = billing.clone();
+        raw["copilot_usage"] = billing;
+    }
+    let response = decode_usage_fixture(&config.completion("gpt-4o").wire, vec![terminal]);
+    (
+        response,
+        raw,
+        json!({"prompt_tokens": input, "completion_tokens": 1_000, "cached_input_tokens": cached, "reasoning_tokens": 500, "turns": 1}),
+    )
+}
+
+#[tokio::test]
+async fn stream_wire_usage_cases() {
+    for (name, fixture, copilot) in [
+        (
+            "anthropic_stream_wire_keeps_disjoint_cache_and_reasoning_metadata",
+            anthropic_fixture as WireFixture,
+            false,
+        ),
+        (
+            "chat_stream_wire_keeps_inclusive_usage_and_copilot_billing/openai",
+            chat_fixture as WireFixture,
+            false,
+        ),
+        (
+            "chat_stream_wire_keeps_inclusive_usage_and_copilot_billing/copilot",
+            chat_fixture as WireFixture,
+            true,
+        ),
+        (
+            "responses_stream_wire_keeps_usage_and_sibling_copilot_billing/openai",
+            responses_fixture as WireFixture,
+            false,
+        ),
+        (
+            "responses_stream_wire_keeps_usage_and_sibling_copilot_billing/copilot",
+            responses_fixture as WireFixture,
+            true,
+        ),
+    ] {
+        let corr = corr();
+        let mut records = Vec::new();
+        for (input, cached) in [(50_000, 0), (60_000, 40_000)] {
+            let (response, raw, expected) = fixture(input, cached, copilot);
+            records.push(assert_wire_usage(name, &corr, response, raw, expected).await);
         }
-        assert_successive_requests(&records);
+        assert_successive_requests(name, &records);
     }
 }

@@ -28,7 +28,7 @@ pub mod theme;
 pub mod widgets;
 
 #[cfg(test)]
-mod identity_migration_tests;
+mod identity_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {

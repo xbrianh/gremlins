@@ -2078,99 +2078,57 @@ mod tests {
     // --- id validation ---
 
     #[test]
-    fn gremlin_id_accepts_safe_ids() {
-        for id in ["abc", "a-b_c9", "A1"] {
-            let validated = validate_gremlin_id(id).unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert_eq!(validated.as_str(), id);
-        }
-    }
-
-    #[test]
-    fn gremlin_id_rejects_traversal_and_junk() {
-        for id in ["", "..", "a..b", "a/b", "a b", "a.b"] {
-            let error = validate_gremlin_id(id).expect_err(id);
-            assert!(
-                error.contains(&format!("{id:?}")),
-                "message should name the id: {error}"
-            );
-        }
-
-        let id = validate_gremlin_id("a-b_c9").unwrap();
-        assert_eq!(&*id, "a-b_c9");
-        assert_eq!(id.to_string(), "a-b_c9");
-        assert_eq!(id.as_str(), "a-b_c9");
-        assert_eq!(id.into_string(), "a-b_c9");
-    }
-
-    #[test]
-    fn gremlin_id_accepts_hierarchical_ids() {
-        // Colon-separated components.
-        for id in ["parent:child", "a:b:c", "plan:build", "x:x:x:x"] {
-            let validated = validate_gremlin_id(id).unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert_eq!(validated.as_str(), id);
-        }
-    }
-
-    #[test]
-    fn gremlin_id_rejects_colon_at_boundaries_or_doubled() {
-        for id in [":bad", "bad:", "a::b", ":", "a:b::c"] {
-            let error = validate_gremlin_id(id).expect_err(id);
-            assert!(
-                error.contains(&format!("{id:?}")),
-                "message should name the id: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn gremlin_id_rejects_colon_with_dotdot() {
-        // `..` in any component is rejected.
-        for id in ["a:..:b", "..:a", "a:.."] {
-            let error = validate_gremlin_id(id).expect_err(id);
-            assert!(
-                error.contains(&format!("{id:?}")),
-                "message should name the id: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn gremlin_id_rejects_empty_component() {
-        for id in [":a", "a::b", "a:"] {
-            let error = validate_gremlin_id(id).expect_err(id);
-            assert!(
-                error.contains(&format!("{id:?}")),
-                "message should name the id: {error}"
-            );
+    fn gremlin_id_cases() {
+        let cases: [(&str, &[&str], bool); 6] = [
+            ("accepts_safe_ids", &["abc", "a-b_c9", "A1"], true),
+            (
+                "rejects_traversal_and_junk",
+                &["", "..", "a..b", "a/b", "a b", "a.b"],
+                false,
+            ),
+            (
+                "accepts_hierarchical_ids",
+                &["parent:child", "a:b:c", "plan:build", "x:x:x:x"],
+                true,
+            ),
+            (
+                "rejects_colon_at_boundaries_or_doubled",
+                &[":bad", "bad:", "a::b", ":", "a:b::c"],
+                false,
+            ),
+            (
+                "rejects_colon_with_dotdot",
+                &["a:..:b", "..:a", "a:.."],
+                false,
+            ),
+            ("rejects_empty_component", &[":a", "a::b", "a:"], false),
+        ];
+        for (name, ids, accepted) in cases {
+            for &id in ids {
+                if accepted {
+                    let validated =
+                        validate_gremlin_id(id).unwrap_or_else(|e| panic!("{name}: {id:?}: {e}"));
+                    assert_eq!(validated.as_str(), id, "{name}: {id:?}");
+                } else {
+                    let error = validate_gremlin_id(id).expect_err(&format!("{name}: {id:?}"));
+                    assert!(
+                        error.contains(&format!("{id:?}")),
+                        "{name}: message should name the id {id:?}: {error}"
+                    );
+                }
+            }
+            if name == "rejects_traversal_and_junk" {
+                let id = validate_gremlin_id("a-b_c9").unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(&*id, "a-b_c9", "{name}: deref");
+                assert_eq!(id.to_string(), "a-b_c9", "{name}: display");
+                assert_eq!(id.as_str(), "a-b_c9", "{name}: as_str");
+                assert_eq!(id.into_string(), "a-b_c9", "{name}: into_string");
+            }
         }
     }
 
     // --- environment resolution ---
 
-    #[test]
-    fn resolve_env_injects_system_vars() {
-        let _guard = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().join("project");
-        let state_dir = dir.path().join("state");
-
-        let base_env: HashMap<String, String> = std::env::vars().collect();
-        let env = resolve_env(
-            None,
-            "gr-test",
-            &project_root,
-            None,
-            &state_dir,
-            &base_env,
-            &HashMap::new(),
-        )
-        .unwrap();
-
-        assert_eq!(env["GREMLINS_GREMLIN_ID"], "gr-test");
-        assert_eq!(env["GREMLINS_PROJECT_ROOT"], project_root.to_string_lossy());
-        assert_eq!(env["GREMLIN_WORKDIR"], "");
-        assert_eq!(env["GREMLINS_STATE_DIR"], state_dir.to_string_lossy());
-    }
     /// The absolute path of `env`, so a bootstrap script that replaces `PATH`
     /// can still reach the binary `source_env_string` uses to read the
     /// environment back.
@@ -2201,119 +2159,116 @@ mod tests {
     }
 
     #[test]
-    fn resolve_env_sources_and_keeps_system_vars() {
+    fn resolve_env_cases() {
         let _guard = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().join("project");
-        std::fs::create_dir_all(&project_root).unwrap();
-
-        // The script replaces `PATH`, so it pins `env`'s location first: the
-        // loader reads the resulting environment back with `env -0`.
-        let script = format!(
+        // Pin `env` before the script replaces PATH; the loader uses `env -0`.
+        let sourced_script = format!(
             "export GREMLINS_TEST_SOURCED=yes\nexport PATH=/custom\nhash -p {} env\n",
             env_binary(),
         );
-        let state_dir = dir.path().join("state");
-        let base_env: HashMap<String, String> = std::env::vars().collect();
-        let env = resolve_env(
-            Some(&script),
-            "gr-test",
-            &project_root,
-            None,
-            &state_dir,
-            &base_env,
-            &HashMap::new(),
-        )
-        .unwrap();
+        let cases = [
+            ("injects_system_vars", None, false, false, false),
+            (
+                "sources_and_keeps_system_vars",
+                Some(sourced_script.as_str()),
+                true,
+                false,
+                false,
+            ),
+            (
+                "lets_the_script_read_system_vars",
+                Some(
+                    "export VIRTUAL_ENV=\"${GREMLIN_WORKDIR}/.venv\"\n\
+                       export GREMLIN_WORKDIR=/hijacked\n",
+                ),
+                true,
+                true,
+                false,
+            ),
+            (
+                "reports_bootstrap_failure",
+                Some("exit 3"),
+                false,
+                false,
+                true,
+            ),
+            ("injects_source_vars", None, false, false, false),
+        ];
 
-        assert_eq!(env["GREMLINS_TEST_SOURCED"], "yes");
-        // The sourced map replaces the base, so the script's PATH is what wins.
-        assert_eq!(env["PATH"], "/custom");
-        assert_eq!(env["GREMLINS_GREMLIN_ID"], "gr-test");
-        assert_eq!(env["GREMLINS_PROJECT_ROOT"], project_root.to_string_lossy());
-        assert_eq!(env["GREMLIN_WORKDIR"], "");
-        assert_eq!(env["GREMLINS_STATE_DIR"], state_dir.to_string_lossy());
-    }
-
-    #[test]
-    fn resolve_env_lets_the_script_read_system_vars() {
-        let _guard = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().join("project");
-        let workdir = dir.path().join("wd");
-        std::fs::create_dir_all(&project_root).unwrap();
-
-        // The script derives VIRTUAL_ENV from the workspace path — the shape the
-        // bundled definitions use — then tries to redirect a system variable.
-        let script = "export VIRTUAL_ENV=\"${GREMLIN_WORKDIR}/.venv\"\n\
-                       export GREMLIN_WORKDIR=/hijacked\n";
-        let state_dir = dir.path().join("state");
-        let base_env: HashMap<String, String> = std::env::vars().collect();
-        let env = resolve_env(
-            Some(script),
-            "gr-test",
-            &project_root,
-            Some(&workdir),
-            &state_dir,
-            &base_env,
-            &HashMap::new(),
-        )
-        .unwrap();
-
-        assert_eq!(env["VIRTUAL_ENV"], format!("{}/.venv", workdir.display()));
-        // The script can read the system variables but cannot override them.
-        assert_eq!(env["GREMLIN_WORKDIR"], workdir.to_string_lossy());
-    }
-
-    #[test]
-    fn resolve_env_reports_bootstrap_failure() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let state_dir = dir.path().join("state");
-        let base_env: HashMap<String, String> = std::env::vars().collect();
-        let error = resolve_env(
-            Some("exit 3"),
-            "gr-test",
-            dir.path(),
-            None,
-            &state_dir,
-            &base_env,
-            &HashMap::new(),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, RunError::BootstrapFailed { .. }),
-            "unexpected {error:?}"
-        );
-    }
-
-    #[test]
-    fn resolve_env_injects_source_vars() {
-        let _guard = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().join("project");
-        let state_dir = dir.path().join("state");
-
-        let base_env: HashMap<String, String> = std::env::vars().collect();
-        let stage_inputs: HashMap<String, String> = HashMap::from([
-            ("target".to_string(), "src/main.rs".to_string()),
-            ("drag-model".to_string(), "openai/gpt-4o".to_string()),
-            ("estimates-per-survey".to_string(), "5".to_string()),
-        ]);
-        let env = resolve_env(
-            None,
-            "gr-test",
-            &project_root,
-            None,
-            &state_dir,
-            &base_env,
-            &stage_inputs,
-        )
-        .unwrap();
-
-        assert_eq!(env["GREMLINS_SOURCE_TARGET"], "src/main.rs");
-        assert_eq!(env["GREMLINS_SOURCE_DRAG_MODEL"], "openai/gpt-4o");
-        assert_eq!(env["GREMLINS_SOURCE_ESTIMATES_PER_SURVEY"], "5");
+        for (name, script, create_project, has_workdir, fails) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let project_root = if fails {
+                dir.path().to_path_buf()
+            } else {
+                dir.path().join("project")
+            };
+            if create_project {
+                std::fs::create_dir_all(&project_root).unwrap();
+            }
+            let workdir = dir.path().join("wd");
+            let state_dir = dir.path().join("state");
+            let base_env: HashMap<String, String> = std::env::vars().collect();
+            let stage_inputs = if name == "injects_source_vars" {
+                HashMap::from([
+                    ("target".to_string(), "src/main.rs".to_string()),
+                    ("drag-model".to_string(), "openai/gpt-4o".to_string()),
+                    ("estimates-per-survey".to_string(), "5".to_string()),
+                ])
+            } else {
+                HashMap::new()
+            };
+            let result = resolve_env(
+                script,
+                "gr-test",
+                &project_root,
+                has_workdir.then_some(workdir.as_path()),
+                &state_dir,
+                &base_env,
+                &stage_inputs,
+            );
+            if fails {
+                assert!(
+                    matches!(result, Err(RunError::BootstrapFailed { .. })),
+                    "{name}: unexpected {result:?}"
+                );
+                continue;
+            }
+            let env = result.unwrap_or_else(|error| panic!("{name}: unexpected {error:?}"));
+            match name {
+                "injects_system_vars" | "sources_and_keeps_system_vars" => {
+                    assert_eq!(env["GREMLINS_GREMLIN_ID"], "gr-test", "{name}");
+                    assert_eq!(
+                        env["GREMLINS_PROJECT_ROOT"],
+                        project_root.to_string_lossy(),
+                        "{name}"
+                    );
+                    assert_eq!(env["GREMLIN_WORKDIR"], "", "{name}");
+                    assert_eq!(
+                        env["GREMLINS_STATE_DIR"],
+                        state_dir.to_string_lossy(),
+                        "{name}"
+                    );
+                    if name == "sources_and_keeps_system_vars" {
+                        assert_eq!(env["GREMLINS_TEST_SOURCED"], "yes", "{name}");
+                        assert_eq!(env["PATH"], "/custom", "{name}");
+                    }
+                }
+                "lets_the_script_read_system_vars" => {
+                    assert_eq!(
+                        env["VIRTUAL_ENV"],
+                        format!("{}/.venv", workdir.display()),
+                        "{name}"
+                    );
+                    assert_eq!(env["GREMLIN_WORKDIR"], workdir.to_string_lossy(), "{name}");
+                }
+                "injects_source_vars" => {
+                    assert_eq!(env["GREMLINS_SOURCE_TARGET"], "src/main.rs", "{name}");
+                    assert_eq!(env["GREMLINS_SOURCE_DRAG_MODEL"], "openai/gpt-4o", "{name}");
+                    assert_eq!(env["GREMLINS_SOURCE_ESTIMATES_PER_SURVEY"], "5", "{name}");
+                }
+                _ => unreachable!("{name}"),
+            }
+        }
     }
 
     // --- framework substitutions ---
@@ -2329,6 +2284,20 @@ mod tests {
 
     // --- lifecycle ---
 
+    fn init_persistent_gremlin(fx: &GitSandbox) -> Gremlin {
+        let definition =
+            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
+        Gremlin::init(
+            "gr-test",
+            fx.definition_path(),
+            &definition,
+            &HashMap::new(),
+            None,
+            &GremlinConfig::default(),
+        )
+        .unwrap()
+    }
+
     fn read_state(path: &Path) -> Value {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"))
@@ -2342,17 +2311,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let mut gremlin = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let mut gremlin = init_persistent_gremlin(&fx);
 
         let workdir = gremlin
             .workdir
@@ -2402,17 +2361,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let mut launched = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let mut launched = init_persistent_gremlin(&fx);
         let id = launched.id.to_string();
         let mut opened = Gremlin::from(&id).unwrap();
 
@@ -2442,17 +2391,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let created = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let created = init_persistent_gremlin(&fx);
         let id = created.id.to_string();
         let workdir = created
             .workdir
@@ -2480,17 +2419,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let created = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let created = init_persistent_gremlin(&fx);
         let id = created.id.to_string();
         let workdir = created
             .workdir
@@ -2526,17 +2455,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let launched = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let launched = init_persistent_gremlin(&fx);
         let id = launched.id.to_string();
         let revision = launched.state.read_field("definition_revision").unwrap();
         // The compatibility blob and source are not authoritative after commit.
@@ -2625,17 +2544,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let parent = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let parent = init_persistent_gremlin(&fx);
 
         let parent_note = Uri::parse("artifact://note.txt").unwrap();
         parent
@@ -2718,17 +2627,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let parent = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let parent = init_persistent_gremlin(&fx);
 
         // Mirrors the reference implementation: an empty argument falls
         // back to whatever the parent state carries (usually the parent's
@@ -3166,195 +3065,134 @@ mod tests {
     // `#[tokio::test]` drives a current-thread runtime, so no other task can be
     // scheduled on this thread while the lock is held.
     #[allow(clippy::await_holding_lock)]
-    async fn attach_clean_cmds_loads_snapshot_without_default_model() {
-        let mut env = EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
+    async fn attach_clean_cmds_snapshot_cases() {
+        let cases = [
+            (
+                "loads_snapshot_without_default_model",
+                "gr-attach-clean",
+                None,
+            ),
+            (
+                "missing_snapshot_reports_error_and_clean_continues",
+                "gr-attach-missing",
+                Some("definition snapshot not found"),
+            ),
+            (
+                "malformed_snapshot_reports_error_and_clean_continues",
+                "gr-attach-malformed",
+                Some("failed to parse definition JSON"),
+            ),
+        ];
 
-        let id = "gr-attach-clean";
-        let state_dir = sandbox.path().join("state").join(format!("{id}-0001"));
-        let artifact_dir = state_dir.join("artifacts");
-        let workdir = sandbox.path().join("workspace");
-        let project_root = sandbox.path().join("project");
+        for (name, id, expected_error) in cases {
+            let mut env = EnvGuard::lock();
+            let sandbox = tempfile::tempdir().unwrap();
+            env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
 
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
-        std::fs::create_dir_all(&project_root).unwrap();
+            let state_dir = sandbox.path().join("state").join(format!("{id}-0001"));
+            let artifact_dir = state_dir.join("artifacts");
+            let workdir = sandbox.path().join("workspace");
+            let project_root = sandbox.path().join("project");
 
-        // The source definition no longer exists at the recorded path; only the
-        // hermetic snapshot in the state directory is available.
-        let source_definition = project_root.join("since-deleted.json5");
-        let marker = sandbox.path().join("clean-ran");
-        let bootstrap_ran = sandbox.path().join("bootstrap-ran");
+            std::fs::create_dir_all(&artifact_dir).unwrap();
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::create_dir_all(&workdir).unwrap();
+            std::fs::create_dir_all(&project_root).unwrap();
 
-        // Deliberately no `default_model`: attach_clean_cmds only needs the
-        // clean commands, so expanded parsing must not require settings.yaml or
-        // a profile-bearing model spec.
-        let definition_json = format!(
-            r#"{{"__gremlins_expanded__": true, "stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
-            marker_path = marker.display(),
-            bootstrap_path = bootstrap_ran.display(),
-        );
-        std::fs::write(state_dir.join("definition.json"), &definition_json).unwrap();
+            // Only the hermetic snapshot is available, not the recorded source.
+            let source_definition = project_root.join("since-deleted.json5");
+            let marker = sandbox.path().join("clean-ran");
+            let bootstrap_ran = sandbox.path().join("bootstrap-ran");
 
-        std::fs::write(
-            state_dir.join("state.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "id": id,
-                "kind": "demo",
-                "project_root": project_root.to_string_lossy(),
-                "definition_path": source_definition.to_string_lossy(),
-                "workdir": workdir.to_string_lossy(),
-                "status": "finished",
-                "pid": null,
-                "exit_code": 0,
-                "model": "",
-                "attempt": "0001",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+            // Clean-only parsing must not require a default model or settings.
+            let definition_json = format!(
+                r#"{{"__gremlins_expanded__": true, "stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
+                marker_path = marker.display(),
+                bootstrap_path = bootstrap_ran.display(),
+            );
+            match expected_error {
+                None => {
+                    std::fs::write(state_dir.join("definition.json"), &definition_json).unwrap()
+                }
+                Some("definition snapshot not found") => {}
+                Some(_) => std::fs::write(state_dir.join("definition.json"), b"\xff\xfe").unwrap(),
+            }
 
-        let mut gremlin = Gremlin::from(id).unwrap();
-        assert!(gremlin.definition.is_stub());
-        assert!(!source_definition.exists());
+            std::fs::write(
+                state_dir.join("state.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "kind": "demo",
+                    "project_root": project_root.to_string_lossy(),
+                    "definition_path": if expected_error.is_none() {
+                        source_definition.to_string_lossy().into_owned()
+                    } else {
+                        String::new()
+                    },
+                    "workdir": workdir.to_string_lossy(),
+                    "status": "finished",
+                    "pid": null,
+                    "exit_code": 0,
+                    "model": "",
+                    "attempt": "0001",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
 
-        gremlin.attach_clean_cmds().unwrap();
-        assert_eq!(gremlin.definition.clean_cmds().len(), 1);
-        assert_eq!(
-            gremlin.definition.path(),
-            source_definition.as_path(),
-            "clean-only definition should keep the recorded source path as its display path"
-        );
+            let mut gremlin = Gremlin::from(id).unwrap();
+            assert!(
+                gremlin.definition.is_stub(),
+                "{name}: initial definition should be a stub"
+            );
+            assert!(
+                !source_definition.exists(),
+                "{name}: source definition should be absent"
+            );
 
-        gremlin.clean(true).await;
+            if let Some(expected_error) = expected_error {
+                let error = gremlin.attach_clean_cmds().expect_err(name);
+                assert!(
+                    error.to_string().contains(expected_error),
+                    "{name}: error should name {expected_error}: {error}"
+                );
+                assert!(
+                    gremlin.definition.is_stub(),
+                    "{name}: failed attach should keep the stub"
+                );
+            } else {
+                gremlin.attach_clean_cmds().expect(name);
+                assert_eq!(gremlin.definition.clean_cmds().len(), 1, "{name}");
+                assert_eq!(
+                    gremlin.definition.path(),
+                    source_definition.as_path(),
+                    "{name}: clean-only definition should keep the recorded source path as its display path"
+                );
+            }
 
-        assert!(
-            marker.exists(),
-            "clean_cmds from the snapshot should have run before teardown"
-        );
-        assert!(
-            !bootstrap_ran.exists(),
-            "attach_clean_cmds must not source bootstrap.env"
-        );
-        assert!(
-            !state_dir.exists(),
-            "state dir should be gone after clean(true)"
-        );
-        assert!(
-            !workdir.exists(),
-            "workspace should be gone after clean(true)"
-        );
+            gremlin.clean(true).await;
+
+            if expected_error.is_none() {
+                assert!(
+                    marker.exists(),
+                    "{name}: clean_cmds from the snapshot should have run before teardown"
+                );
+            }
+            assert!(
+                !bootstrap_ran.exists(),
+                "{name}: attach_clean_cmds must not source bootstrap.env"
+            );
+            assert!(
+                !state_dir.exists(),
+                "{name}: state dir should be gone after clean(true); teardown must continue without clean commands"
+            );
+            assert!(
+                !workdir.exists(),
+                "{name}: workspace should be gone after clean(true), even without clean commands"
+            );
+        }
     }
 
-    #[tokio::test]
-    // The env guard is held across awaits; safe on the current-thread runtime.
-    #[allow(clippy::await_holding_lock)]
-    async fn attach_clean_cmds_missing_snapshot_reports_error_and_clean_continues() {
-        let mut env = EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
-
-        let id = "gr-attach-missing";
-        let state_dir = sandbox.path().join("state").join(format!("{id}-0001"));
-        let workdir = sandbox.path().join("workspace");
-        let project_root = sandbox.path().join("project");
-
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
-        std::fs::create_dir_all(&project_root).unwrap();
-
-        std::fs::write(
-            state_dir.join("state.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "id": id,
-                "kind": "demo",
-                "project_root": project_root.to_string_lossy(),
-                "definition_path": "",
-                "workdir": workdir.to_string_lossy(),
-                "status": "finished",
-                "pid": null,
-                "exit_code": 0,
-                "model": "",
-                "attempt": "0001",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let mut gremlin = Gremlin::from(id).unwrap();
-        let error = gremlin.attach_clean_cmds().unwrap_err();
-        assert!(
-            error.to_string().contains("definition snapshot not found"),
-            "error should name the missing snapshot: {error}"
-        );
-        assert!(gremlin.definition.is_stub());
-
-        gremlin.clean(true).await;
-
-        assert!(
-            !state_dir.exists(),
-            "teardown must continue without clean commands"
-        );
-        assert!(!workdir.exists(), "workspace should still be removed");
-    }
-
-    #[tokio::test]
-    // The env guard is held across awaits; safe on the current-thread runtime.
-    #[allow(clippy::await_holding_lock)]
-    async fn attach_clean_cmds_malformed_snapshot_reports_error_and_clean_continues() {
-        let mut env = EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
-
-        let id = "gr-attach-malformed";
-        let state_dir = sandbox.path().join("state").join(format!("{id}-0001"));
-        let workdir = sandbox.path().join("workspace");
-        let project_root = sandbox.path().join("project");
-
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
-        std::fs::create_dir_all(&project_root).unwrap();
-
-        std::fs::write(state_dir.join("definition.json"), b"\xff\xfe").unwrap();
-
-        std::fs::write(
-            state_dir.join("state.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "id": id,
-                "kind": "demo",
-                "project_root": project_root.to_string_lossy(),
-                "definition_path": "",
-                "workdir": workdir.to_string_lossy(),
-                "status": "finished",
-                "pid": null,
-                "exit_code": 0,
-                "model": "",
-                "attempt": "0001",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let mut gremlin = Gremlin::from(id).unwrap();
-        let error = gremlin.attach_clean_cmds().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("failed to parse definition JSON"),
-            "error should name the parse failure: {error}"
-        );
-        assert!(gremlin.definition.is_stub());
-
-        gremlin.clean(true).await;
-
-        assert!(
-            !state_dir.exists(),
-            "teardown must continue without clean commands"
-        );
-        assert!(!workdir.exists(), "workspace should still be removed");
-    }
     #[tokio::test]
     async fn clean_skips_cmds_for_stub_definition() {
         let sandbox = tempfile::tempdir().unwrap();
@@ -3381,6 +3219,23 @@ mod tests {
 
         assert!(!state_dir.exists(), "state dir should be gone");
     }
+    fn init_ephemeral_gremlin(fx: &GitSandbox) -> Gremlin {
+        let definition =
+            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
+        Gremlin::init(
+            "gr-test",
+            fx.definition_path(),
+            &definition,
+            &HashMap::new(),
+            None,
+            &GremlinConfig {
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn ephemeral_init_uses_temp_dirs() {
         let fx = GitSandbox::new();
@@ -3389,21 +3244,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let cfg = GremlinConfig {
-            ephemeral: true,
-            ..Default::default()
-        };
-        let gremlin = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &cfg,
-        )
-        .unwrap();
+        let gremlin = init_ephemeral_gremlin(&fx);
 
         // State and workspace are temp-backed.
         assert!(gremlin.state.exists("state.json"), "state dir exists");
@@ -3573,21 +3414,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let cfg = GremlinConfig {
-            ephemeral: true,
-            ..Default::default()
-        };
-        let parent = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &cfg,
-        )
-        .unwrap();
+        let parent = init_ephemeral_gremlin(&fx);
 
         let child_def =
             StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
@@ -3634,21 +3461,7 @@ mod tests {
             return;
         }
 
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let cfg = GremlinConfig {
-            ephemeral: true,
-            ..Default::default()
-        };
-        let gremlin = Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &cfg,
-        )
-        .unwrap();
+        let gremlin = init_ephemeral_gremlin(&fx);
 
         // clean() on an ephemeral gremlin is harmless — TempDir destructor
         // handles actual cleanup.

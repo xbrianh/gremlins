@@ -241,6 +241,18 @@ mod tests {
         }
     }
 
+    fn boundary_frame(
+        run_id: &str,
+        stage_run_id: &str,
+        stage_type: &str,
+        active: bool,
+    ) -> serde_json::Value {
+        json!({
+            "type": "stage_boundary", "run_id": run_id, "stage": "work",
+            "stage_type": stage_type, "stage_run_id": stage_run_id, "active": active
+        })
+    }
+
     // Pure apply tests model an already-issued read without spawning store I/O.
     fn requested(seeds: &mut WatchSeeds, id: u64, selector: Target) -> Request {
         seeds.reconcile([(id, selector)]);
@@ -279,10 +291,7 @@ mod tests {
     fn on_frame_rejects_unknown_subscription_but_tracks_live_bus_frames() {
         let mut seeds = WatchSeeds::default();
         requested(&mut seeds, 1, run("A"));
-        let frame = json!({
-            "type": "stage_boundary", "run_id": "A", "stage": "work",
-            "stage_type": "agent", "stage_run_id": "one", "active": false
-        });
+        let frame = boundary_frame("A", "one", "agent", false);
         seeds.on_frame(Some(99), &frame);
         assert!(seeds.seeds[&1].seen.is_empty());
         seeds.on_frame(Some(1), &frame);
@@ -362,68 +371,62 @@ mod tests {
     }
 
     #[test]
-    fn live_subscription_boundary_suppresses_snapshot() {
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        let request = requested(&mut seeds, 1, run("A"));
-        seeds.on_frame(
-            Some(1),
-            &json!({
-                "type": "stage_boundary", "run_id": "A", "stage": "work",
-                "stage_type": "agent", "stage_run_id": "one", "active": false
-            }),
-        );
-        seeds.apply(&mut app, request, &run("A"), vec![execution("A", "one")]);
-        assert!(app.is_empty());
-        assert!(seeds.seeds[&1].seen.is_empty());
-    }
-
-    #[test]
-    fn inactive_boundary_since_opening_wins_over_stale_snapshot() {
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        seeds.reconcile([(1, run("A"))]);
-        let stale = execution("A", "old");
-        seeds.on_frame(
-            None,
-            &json!({
-                "type": "stage_boundary", "run_id": "A", "stage": "work",
-                "stage_type": "agent", "stage_run_id": "old", "active": false
-            }),
-        );
-        // Reconciliation while opening must retain observations, even before Opened.
-        seeds.reconcile([(1, run("A"))]);
-        assert!(seeds.seeds[&1].seen.contains(&stale.key()));
-        let request = requested(&mut seeds, 1, run("A"));
-        let fresh = execution("A", "new");
-        seeds.apply(
-            &mut app,
-            request,
-            &run("A"),
-            vec![stale.clone(), fresh.clone()],
-        );
-        assert!(!app.contains_key(&stale.key()));
-        assert_eq!(app.get(&fresh.key()), Some(&fresh));
-    }
-
-    #[test]
-    fn active_boundary_since_opening_wins_over_snapshot() {
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        let request = requested(&mut seeds, 1, run("A"));
-        let current = execution("A", "one");
-        seeds.on_frame(
-            None,
-            &json!({
-                "type": "stage_boundary", "run_id": "A", "stage": "work",
-                "stage_type": "agent", "stage_run_id": "one", "active": true
-            }),
-        );
-        app.insert(current.key(), current.clone());
-        let mut snapshot = current.clone();
-        snapshot.stage_type = "exec".into();
-        seeds.apply(&mut app, request, &run("A"), vec![snapshot]);
-        assert_eq!(app.get(&current.key()), Some(&current));
+    fn boundary_snapshot_precedence_cases() {
+        for (case, subscription, active, opening) in [
+            (
+                "live_subscription_boundary_suppresses_snapshot",
+                Some(1),
+                false,
+                false,
+            ),
+            (
+                "inactive_boundary_since_opening_wins_over_stale_snapshot",
+                None,
+                false,
+                true,
+            ),
+            (
+                "active_boundary_since_opening_wins_over_snapshot",
+                None,
+                true,
+                false,
+            ),
+        ] {
+            let mut app = LiveExecutions::new();
+            let mut seeds = WatchSeeds::default();
+            seeds.reconcile([(1, run("A"))]);
+            let current = execution("A", if opening { "old" } else { "one" });
+            let request = (!opening).then(|| requested(&mut seeds, 1, run("A")));
+            seeds.on_frame(
+                subscription,
+                &boundary_frame("A", &current.stage_run_id, "agent", active),
+            );
+            if opening {
+                seeds.reconcile([(1, run("A"))]);
+                assert!(seeds.seeds[&1].seen.contains(&current.key()), "{case}");
+            }
+            let request = request.unwrap_or_else(|| requested(&mut seeds, 1, run("A")));
+            let mut snapshot = current.clone();
+            if active {
+                app.insert(current.key(), current.clone());
+                snapshot.stage_type = "exec".into();
+            }
+            let fresh = execution("A", "new");
+            let mut snapshots = vec![snapshot];
+            if opening {
+                snapshots.push(fresh.clone());
+            }
+            seeds.apply(&mut app, request, &run("A"), snapshots);
+            if active {
+                assert_eq!(app.get(&current.key()), Some(&current), "{case}");
+            } else if opening {
+                assert!(!app.contains_key(&current.key()), "{case}");
+                assert_eq!(app.get(&fresh.key()), Some(&fresh), "{case}");
+            } else {
+                assert!(app.is_empty(), "{case}");
+                assert!(seeds.seeds[&1].seen.is_empty(), "{case}");
+            }
+        }
     }
 
     #[test]
@@ -500,6 +503,20 @@ mod tests {
         assert_eq!(app.get(&added.key()), Some(&added));
     }
 
+    fn opened_run() -> (
+        LiveExecutions,
+        WatchSeeds,
+        mpsc::UnboundedSender<store_queries::ResultEvent>,
+        mpsc::UnboundedReceiver<store_queries::ResultEvent>,
+    ) {
+        let app = LiveExecutions::new();
+        let mut seeds = WatchSeeds::default();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        seeds.reconcile([(1, run("A"))]);
+        seeds.opened(1, &sender);
+        (app, seeds, sender, receiver)
+    }
+
     // Receive the real blocking read, then let each test choose application order.
     struct ReadResult {
         request: Request,
@@ -542,19 +559,25 @@ mod tests {
         }
     }
 
+    fn assert_stale_read_ignored(seeds: &WatchSeeds, app: &LiveExecutions, generation: u64) {
+        assert!(app.is_empty());
+        assert!(!seeds.seeds[&1].finished);
+        assert_eq!(seeds.seeds[&1].generation, generation);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn reconnect_reads_invocation_started_during_outage_and_boundaries_win() {
         let sandbox = Sandbox::new();
-        for boundary in [None, Some(false), Some(true)] {
+        for (case, boundary) in [
+            ("snapshot", None),
+            ("inactive_boundary", Some(false)),
+            ("active_boundary", Some(true)),
+        ] {
             sandbox.persist("A", "before-outage");
-            let mut app = LiveExecutions::new();
-            let mut seeds = WatchSeeds::default();
-            let (sender, mut receiver) = mpsc::unbounded_channel();
-            seeds.reconcile([(1, run("A"))]);
-            seeds.opened(1, &sender);
+            let (mut app, mut seeds, sender, mut receiver) = opened_run();
             let initial = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
             let before = execution("A", "before-outage");
-            assert_eq!(initial.executions, vec![before.clone()]);
+            assert_eq!(initial.executions, vec![before.clone()], "{case}");
             let initial_generation = initial.request.generation;
             initial.apply(&mut seeds, &mut app);
             assert_eq!(app.get(&before.key()), Some(&before));
@@ -565,7 +588,7 @@ mod tests {
             seeds.reconnected(1, &sender);
             let current = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
             let snapshot = execution("A", "during-outage");
-            assert_eq!(current.executions, vec![snapshot.clone()]);
+            assert_eq!(current.executions, vec![snapshot.clone()], "{case}");
             assert!(current.request.generation > initial_generation);
             assert!(!app.contains_key(&snapshot.key()));
 
@@ -574,11 +597,7 @@ mod tests {
             if let Some(active) = boundary {
                 seeds.on_frame(
                     Some(1),
-                    &json!({
-                        "type": "stage_boundary", "run_id": "A", "stage": "work",
-                        "stage_type": "live-authoritative", "stage_run_id": "during-outage",
-                        "active": active
-                    }),
+                    &boundary_frame("A", "during-outage", "live-authoritative", active),
                 );
                 if active {
                     app.insert(live.key(), live.clone());
@@ -590,7 +609,7 @@ mod tests {
                 Some(true) => Some(&live),
                 Some(false) => None,
             };
-            assert_eq!(app.get(&snapshot.key()), expected);
+            assert_eq!(app.get(&snapshot.key()), expected, "{case}");
             assert_eq!(app.get(&before.key()), Some(&before));
             assert!(seeds.seeds[&1].finished);
         }
@@ -601,64 +620,51 @@ mod tests {
         let sandbox = Sandbox::new();
         sandbox.persist("A", "one");
         // Exercise both an unfinished and a completed old discovery window.
-        for completed in [false, true] {
-            for active in [false, true] {
-                let mut app = LiveExecutions::new();
-                let mut seeds = WatchSeeds::default();
-                let (sender, mut receiver) = mpsc::unbounded_channel();
-                seeds.reconcile([(1, run("A"))]);
-                seeds.opened(1, &sender);
-                let old = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
-                assert_eq!(old.executions, vec![execution("A", "one")]);
-                let old_generation = old.request.generation;
-                if completed {
-                    seeds.apply(&mut app, old.request, &run("A"), vec![]);
-                }
-                seeds.on_frame(
-                    None,
-                    &json!({
-                        "type": "stage_boundary", "run_id": "A", "stage": "work",
-                        "stage_type": "agent", "stage_run_id": "before", "active": false
-                    }),
-                );
-                seeds.reconnected(1, &sender);
-                assert!(seeds.seeds[&1].requested);
-                assert!(!seeds.seeds[&1].finished);
-                assert!(seeds.seeds[&1].seen.is_empty());
-                let current_generation = seeds.seeds[&1].generation;
-                assert!(current_generation > old_generation);
-                let current = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
-                old.apply(&mut seeds, &mut app);
-                assert!(app.is_empty());
-                assert!(!seeds.seeds[&1].finished);
-                assert_eq!(seeds.seeds[&1].generation, current_generation);
-
-                let mut live = execution("A", "one");
-                live.stage_type = "live-authoritative".into();
-                if active {
-                    app.insert(live.key(), live.clone());
-                }
-                seeds.on_frame(
-                    Some(1),
-                    &json!({
-                        "type": "stage_boundary", "run_id": "A", "stage": "work",
-                        "stage_type": "live-authoritative", "stage_run_id": "one",
-                        "active": active
-                    }),
-                );
-                assert!(seeds.seeds[&1].seen.contains(&live.key()));
-                current.apply(&mut seeds, &mut app);
-                assert_eq!(app.get(&live.key()), active.then_some(&live));
-                assert!(seeds.seeds[&1].finished);
-                assert!(seeds.seeds[&1].seen.is_empty());
-                drop(sender);
-                assert!(
-                    tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
+        for (case, completed, active) in [
+            ("unfinished_inactive_boundary", false, false),
+            ("unfinished_active_boundary", false, true),
+            ("completed_inactive_boundary", true, false),
+            ("completed_active_boundary", true, true),
+        ] {
+            let (mut app, mut seeds, sender, mut receiver) = opened_run();
+            let old = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            assert_eq!(old.executions, vec![execution("A", "one")], "{case}");
+            let old_generation = old.request.generation;
+            if completed {
+                seeds.apply(&mut app, old.request, &run("A"), vec![]);
             }
+            seeds.on_frame(None, &boundary_frame("A", "before", "agent", false));
+            seeds.reconnected(1, &sender);
+            assert!(seeds.seeds[&1].requested);
+            assert!(!seeds.seeds[&1].finished);
+            assert!(seeds.seeds[&1].seen.is_empty());
+            let current_generation = seeds.seeds[&1].generation;
+            assert!(current_generation > old_generation);
+            let current = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            old.apply(&mut seeds, &mut app);
+            assert_stale_read_ignored(&seeds, &app, current_generation);
+
+            let mut live = execution("A", "one");
+            live.stage_type = "live-authoritative".into();
+            if active {
+                app.insert(live.key(), live.clone());
+            }
+            seeds.on_frame(
+                Some(1),
+                &boundary_frame("A", "one", "live-authoritative", active),
+            );
+            assert!(seeds.seeds[&1].seen.contains(&live.key()));
+            current.apply(&mut seeds, &mut app);
+            assert_eq!(app.get(&live.key()), active.then_some(&live), "{case}");
+            assert!(seeds.seeds[&1].finished);
+            assert!(seeds.seeds[&1].seen.is_empty());
+            drop(sender);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -666,11 +672,7 @@ mod tests {
     async fn repeated_reconnect_invalidates_every_pending_read() {
         let sandbox = Sandbox::new();
         sandbox.persist("A", "one");
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        seeds.reconcile([(1, run("A"))]);
-        seeds.opened(1, &sender);
+        let (mut app, mut seeds, sender, mut receiver) = opened_run();
         let mut pending = vec![ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await];
         for _ in 0..3 {
             let previous = seeds.seeds[&1].generation;
@@ -683,9 +685,7 @@ mod tests {
         // Deliberately apply out of issue order, before the newest read.
         for stale in pending.into_iter().rev() {
             stale.apply(&mut seeds, &mut app);
-            assert!(app.is_empty());
-            assert!(!seeds.seeds[&1].finished);
-            assert_eq!(seeds.seeds[&1].generation, generation);
+            assert_stale_read_ignored(&seeds, &app, generation);
         }
         current.apply(&mut seeds, &mut app);
         let expected = execution("A", "one");
@@ -698,12 +698,8 @@ mod tests {
         let sandbox = Sandbox::new();
         sandbox.persist("A", "one");
         sandbox.persist("B", "two");
-        for replace in [false, true] {
-            let mut app = LiveExecutions::new();
-            let mut seeds = WatchSeeds::default();
-            let (sender, mut receiver) = mpsc::unbounded_channel();
-            seeds.reconcile([(1, run("A"))]);
-            seeds.opened(1, &sender);
+        for (case, replace) in [("reused_owner", false), ("a_b_a_replacement", true)] {
+            let (mut app, mut seeds, sender, mut receiver) = opened_run();
             let old_a = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
             let mut stale = vec![old_a];
             if replace {
@@ -723,14 +719,12 @@ mod tests {
             }
             for old in stale {
                 old.apply(&mut seeds, &mut app);
-                assert!(app.is_empty());
-                assert!(!seeds.seeds[&1].finished);
-                assert_eq!(seeds.seeds[&1].generation, current.request.generation);
+                assert_stale_read_ignored(&seeds, &app, current.request.generation);
             }
             current.apply(&mut seeds, &mut app);
             let expected = execution("A", "one");
-            assert_eq!(app.len(), 1);
-            assert_eq!(app.get(&expected.key()), Some(&expected));
+            assert_eq!(app.len(), 1, "{case}");
+            assert_eq!(app.get(&expected.key()), Some(&expected), "{case}");
             assert!(seeds.seeds[&1].finished);
         }
     }

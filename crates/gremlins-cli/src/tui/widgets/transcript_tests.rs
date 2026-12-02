@@ -1,6 +1,30 @@
 use super::*;
 use crate::tui::widgets::test_support::*;
 
+// Shared prompt/answer/title setup formerly repeated by the reasoning commit,
+// exactly-once, short-display, and FIFO-isolation tests.
+fn reasoning_turn(body: &[String]) -> (TranscriptWidget, StreamingWidget) {
+    let mut transcript = TranscriptWidget::new();
+    transcript.submit_prompt("hi".to_string());
+    transcript.push_response("answer");
+    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
+    reasoning.set_title("turn 1 stats");
+    for chunk in body {
+        reasoning.push_text(chunk);
+    }
+    reasoning.flush();
+    (transcript, reasoning)
+}
+
+fn transcript_rows(transcript: &TranscriptWidget) -> Vec<String> {
+    transcript
+        .scrollable
+        .visible_lines()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
 #[test]
 fn exec_output_records_render_literal_rows_including_empty_records() {
     let mut transcript = TranscriptWidget::new();
@@ -69,146 +93,163 @@ fn exec_output_rendering_mode_resets_between_turns() {
 }
 
 #[test]
-fn reconcile_response_fills_dropped_suffix_without_touching_prior_turns() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_response("first turn\n");
-    transcript.push_response("second tur");
-
-    transcript.reconcile_response("second turn complete");
-
-    assert_eq!(
-        transcript.response_accumulator(),
-        "first turn\nsecond turn complete"
-    );
-}
-
-#[test]
-fn reconcile_response_keeps_complete_streamed_text() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_response("first turn\nsecond turn complete");
-
-    transcript.reconcile_response("second turn complete");
-
-    assert_eq!(
-        transcript.response_accumulator(),
-        "first turn\nsecond turn complete"
-    );
-}
-
-#[test]
-fn reconcile_response_appends_when_buffer_is_empty() {
-    let mut transcript = TranscriptWidget::new();
-
-    transcript.reconcile_response("complete turn");
-
-    assert_eq!(transcript.response_accumulator(), "complete turn");
-}
-
-#[test]
-fn reconcile_response_ignores_empty_authoritative_text() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_response("streamed");
-
-    transcript.reconcile_response("");
-
-    assert_eq!(transcript.response_accumulator(), "streamed");
-}
-
-#[test]
-fn submit_prompt_pins_turn_and_renders_markdown() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("**bold** prompt".to_string());
-    assert!(transcript.has_current_turn());
-    let lines = transcript.scrollable.visible_lines();
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].to_string(), "▍» bold prompt");
-}
-
-#[test]
-fn submit_prompt_preserves_hard_line_breaks() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("one\ntwo".to_string());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    assert_eq!(text, vec!["▍» one", "   two"]);
-}
-
-#[test]
-fn submit_prompt_preserves_blank_lines() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("one\n\ntwo".to_string());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    assert_eq!(text, vec!["▍» one", "   ", "   two"]);
-}
-
-#[test]
-fn submit_prompt_leading_newline_starts_on_first_rendered_line() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("\none".to_string());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    assert_eq!(text, vec!["▍» one"]);
-}
-
-#[test]
-fn submit_prompt_renders_fenced_code_block_as_one_bordered_block() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("```\nlet x = 1;\n```".to_string());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-
-    let fence_width = 11; // content width of " let x = 1;"
-    let top = motif::groove_rule(fence_width, ("◤", "◥")).to_string();
-    let bottom = motif::groove_rule_with_fill(fence_width, ("◣", "◢"), "▁").to_string();
-    assert_eq!(
-        text,
-        vec![
-            format!("▍» {top}"),
-            "    let x = 1;".to_string(),
-            format!("   {bottom}"),
-        ]
-    );
-}
-
-#[test]
-fn submit_prompt_empty_or_whitespace_only_shows_marker() {
-    for prompt in ["", "   "] {
+fn reconcile_response_cases() {
+    for (name, chunks, authoritative, expected) in [
+        (
+            "fills_dropped_suffix_without_touching_prior_turns",
+            vec!["first turn\n", "second tur"],
+            "second turn complete",
+            "first turn\nsecond turn complete",
+        ),
+        (
+            "keeps_complete_streamed_text",
+            vec!["first turn\nsecond turn complete"],
+            "second turn complete",
+            "first turn\nsecond turn complete",
+        ),
+        (
+            "appends_when_buffer_is_empty",
+            vec![],
+            "complete turn",
+            "complete turn",
+        ),
+        (
+            "ignores_empty_authoritative_text",
+            vec!["streamed"],
+            "",
+            "streamed",
+        ),
+        (
+            "handles_multibyte_char_boundaries",
+            vec!["héllo wörld"],
+            "wörld done",
+            "héllo wörld done",
+        ),
+    ] {
         let mut transcript = TranscriptWidget::new();
-        transcript.submit_prompt(prompt.to_string());
-        let lines = transcript.scrollable.visible_lines();
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), "▍» ");
+        for chunk in chunks {
+            transcript.push_response(chunk);
+        }
+        transcript.reconcile_response(authoritative);
+        assert_eq!(transcript.response_accumulator(), expected, "{name}");
     }
 }
 
 #[test]
-fn clear_current_turn_truncates_to_turn_start() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_transcript_line("prior".to_string());
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("response");
-    transcript.clear_current_turn();
-    assert!(!transcript.has_current_turn());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    assert_eq!(text, vec!["prior"]);
+fn submit_prompt_cases() {
+    let top = motif::groove_rule(11, ("◤", "◥")).to_string();
+    let bottom = motif::groove_rule_with_fill(11, ("◣", "◢"), "▁").to_string();
+    for (name, prompt, expected, pinned, single) in [
+        (
+            "pins_turn_and_renders_markdown",
+            "**bold** prompt",
+            vec!["▍» bold prompt".to_string()],
+            true,
+            true,
+        ),
+        (
+            "preserves_hard_line_breaks",
+            "one\ntwo",
+            vec!["▍» one".into(), "   two".into()],
+            false,
+            false,
+        ),
+        (
+            "preserves_blank_lines",
+            "one\n\ntwo",
+            vec!["▍» one".into(), "   ".into(), "   two".into()],
+            false,
+            false,
+        ),
+        (
+            "leading_newline_starts_on_first_rendered_line",
+            "\none",
+            vec!["▍» one".into()],
+            false,
+            false,
+        ),
+        (
+            "renders_fenced_code_block_as_one_bordered_block",
+            "```\nlet x = 1;\n```",
+            vec![
+                format!("▍» {top}"),
+                "    let x = 1;".into(),
+                format!("   {bottom}"),
+            ],
+            false,
+            false,
+        ),
+        ("empty_shows_marker", "", vec!["▍» ".into()], false, true),
+        (
+            "whitespace_only_shows_marker",
+            "   ",
+            vec!["▍» ".into()],
+            false,
+            true,
+        ),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt(prompt.to_string());
+        if pinned {
+            assert!(transcript.has_current_turn(), "{name}");
+        }
+        let text = transcript_rows(&transcript);
+        if single {
+            assert_eq!(text.len(), 1, "{name}");
+            assert_eq!(text[0], expected[0], "{name}");
+        }
+        assert_eq!(text, expected, "{name}");
+    }
 }
 
 #[test]
-fn clear_current_turn_removes_rule_separator() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_transcript_line("prior".to_string());
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("response");
-    transcript.clear_current_turn();
-    assert!(!transcript.has_current_turn());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    assert_eq!(text, vec!["prior"]);
-    assert!(!text
-        .iter()
-        .any(|l| l.chars().all(|c| c == '─') && !l.is_empty()));
+fn clear_current_turn_cases() {
+    for (name, check_separator, overflow) in [
+        ("truncates_to_turn_start", false, false),
+        ("removes_rule_separator", true, false),
+        (
+            "still_truncates_to_recorded_start_after_overflow",
+            false,
+            true,
+        ),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        if overflow {
+            transcript.submit_prompt("first".to_string());
+            transcript.push_response("first response");
+            transcript.finish_turn();
+            transcript.push_transcript_line("completed system note".to_string());
+            transcript.submit_prompt("current".to_string());
+            transcript.push_response("current response");
+            LiveAreaWidget::finalize(&mut transcript, 80);
+            let drained = transcript.take_overflow(5, 80, &input_ctx("", 0));
+            assert!(!drained.is_empty(), "{name}");
+        } else {
+            transcript.push_transcript_line("prior".to_string());
+            transcript.submit_prompt("hi".to_string());
+            transcript.push_response("response");
+        }
+        transcript.clear_current_turn();
+        assert!(!transcript.has_current_turn(), "{name}");
+        let text = transcript_rows(&transcript);
+        if overflow {
+            assert!(!text.contains(&"▍» current".to_string()), "{name}");
+            assert!(
+                text.contains(&"completed system note".to_string()),
+                "{name}: completed content before turn start must survive: {text:?}"
+            );
+        } else {
+            assert_eq!(text, vec!["prior"], "{name}");
+        }
+        if check_separator {
+            assert!(
+                !text
+                    .iter()
+                    .any(|l| l.chars().all(|c| c == '─') && !l.is_empty()),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -242,237 +283,176 @@ fn finish_turn_keeps_tool_lines_in_transcript_between_prompt_and_response() {
 }
 
 #[test]
-fn tool_line_inserted_above_streaming_response_survives_rebuild() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("streamed");
-    // Finalize renders the response into the FIFO.
-    LiveAreaWidget::finalize(&mut transcript, 80);
-
-    // A tool call arriving after the response was rendered is inserted
-    // above the response region and must survive a later rebuild.
-    transcript.push_tool_line("grep");
-    transcript.reconcile_response("streamed complete");
-    transcript.finish_turn();
-
-    let transcript_text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert!(
-        transcript_text.contains(&"◆ grep".to_string()),
-        "{transcript_text:?}"
-    );
-    assert!(
-        transcript_text
-            .iter()
-            .any(|l| l.contains("streamed complete")),
-        "{transcript_text:?}"
-    );
-    // Ordering: prompt, tool line, response.
-    assert_eq!(transcript_text[0], "▍» hi");
-    assert_eq!(transcript_text[1], "◆ grep");
+fn tool_line_cases() {
+    for (name, overflow, clamp) in [
+        (
+            "inserted_above_streaming_response_survives_rebuild",
+            false,
+            false,
+        ),
+        (
+            "never_inserts_before_pinned_prompt_after_overflow",
+            true,
+            false,
+        ),
+        (
+            "stays_below_prompt_when_response_marker_clamps_to_turn_start",
+            false,
+            true,
+        ),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        if overflow {
+            transcript.push_transcript_line("prior".to_string());
+        }
+        transcript.submit_prompt("hi".to_string());
+        let mut drained = Vec::new();
+        if clamp {
+            transcript.turn_start = Some(0);
+            transcript.response_start = Some(0);
+        } else {
+            transcript.push_response(if overflow { "resp" } else { "streamed" });
+            LiveAreaWidget::finalize(&mut transcript, 80);
+        }
+        if overflow {
+            drained = transcript
+                .take_overflow(1, 80, &input_ctx("", 0))
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                drained.contains(&"▍» hi".to_string()),
+                "{name}: {drained:?}"
+            );
+        }
+        transcript.push_tool_line("grep");
+        if !overflow && !clamp {
+            transcript.reconcile_response("streamed complete");
+            transcript.finish_turn();
+        }
+        let text = transcript_rows(&transcript);
+        if clamp {
+            assert_eq!(
+                text,
+                vec!["▍» hi", "◆ grep"],
+                "{name}: tool must not precede FIFO prompt"
+            );
+        } else if overflow {
+            drained.extend(text);
+            let prompt = drained.iter().position(|l| l == "▍» hi").unwrap();
+            let tool = drained.iter().position(|l| l == "◆ grep").unwrap();
+            let response = drained.iter().position(|l| l == "resp").unwrap();
+            assert!(tool > prompt, "{name}: tool precedes prompt: {drained:?}");
+            assert!(
+                tool < response,
+                "{name}: tool must precede streaming response: {drained:?}"
+            );
+        } else {
+            assert!(text.contains(&"◆ grep".to_string()), "{name}: {text:?}");
+            assert!(
+                text.iter().any(|l| l.contains("streamed complete")),
+                "{name}: {text:?}"
+            );
+            assert_eq!(text[0], "▍» hi", "{name}");
+            assert_eq!(text[1], "◆ grep", "{name}");
+        }
+    }
 }
 
 #[test]
-fn tool_line_never_inserts_before_pinned_prompt_after_overflow() {
-    let mut transcript = TranscriptWidget::new();
-    // Completed history above the in-progress turn.
-    transcript.push_transcript_line("prior".to_string());
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("resp");
-    LiveAreaWidget::finalize(&mut transcript, 80);
-
-    // A one-row viewport forces the history and the pinned prompt into
-    // terminal scrollback; both markers clamp to the FIFO head.
-    let overflow: Vec<String> = transcript
-        .take_overflow(1, 80, &input_ctx("", 0))
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert!(overflow.contains(&"▍» hi".to_string()), "{overflow:?}");
-
-    // A tool call arriving after the overflow must land after the
-    // prompt in terminal scrollback order and before the response line
-    // left in the FIFO.
-    transcript.push_tool_line("grep");
-
-    let mut order = overflow;
-    order.extend(
-        transcript
-            .scrollable
-            .visible_lines()
-            .iter()
-            .map(|l| l.to_string()),
-    );
-    let prompt = order.iter().position(|l| l == "▍» hi").unwrap();
-    let tool = order.iter().position(|l| l == "◆ grep").unwrap();
-    let response = order.iter().position(|l| l == "resp").unwrap();
-    assert!(
-        tool > prompt,
-        "tool line landed before the prompt: {order:?}"
-    );
-    assert!(
-        tool < response,
-        "tool line must sit above the streaming response: {order:?}"
-    );
-}
-
-#[test]
-fn tool_line_stays_below_prompt_when_response_marker_clamps_to_turn_start() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-
-    // Simulate the degenerate post-overflow marker state while the
-    // prompt is still the FIFO head. The prompt end is tracked
-    // separately, so a tool line must be inserted after the prompt even
-    // when both the turn and response markers point at index 0.
-    transcript.turn_start = Some(0);
-    transcript.response_start = Some(0);
-
-    transcript.push_tool_line("grep");
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text,
-        vec!["▍» hi".to_string(), "◆ grep".to_string()],
-        "tool line must not be inserted before a prompt still in the FIFO"
-    );
-}
-
-#[test]
-fn transcript_line_inserted_before_pinned_turn() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("resp");
-    transcript.push_transcript_line("system note".to_string());
-    let lines = transcript.scrollable.visible_lines();
-    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    // "system note" appears above the pinned turn.
-    assert_eq!(text[0], "system note");
-    assert!(text.contains(&"▍» hi".to_string()));
-}
-
-#[test]
-fn transcript_block_no_active_turn_is_contiguous() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_transcript_block(vec![
-        "line one".to_string(),
-        "line two".to_string(),
-        "line three".to_string(),
-    ]);
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    // No blank lines between the block's lines.
-    assert_eq!(text, vec!["line one", "line two", "line three"]);
-}
-
-#[test]
-fn transcript_block_no_active_turn_pads_once_before_block() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_transcript_line("prior".to_string());
-    transcript.push_transcript_block(vec!["line one".to_string(), "line two".to_string()]);
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    // Two blank lines before the block (completed-history padding), then
-    // the block lines contiguously.
-    assert_eq!(text, vec!["prior", "", "", "line one", "line two"]);
-}
-
-#[test]
-fn transcript_block_inserted_before_pinned_turn() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("resp");
-    transcript.push_transcript_block(vec!["block one".to_string(), "block two".to_string()]);
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    // The block lines appear above the pinned turn, contiguously. The
-    // turn starts at index 0 (no prior content), so no blank separator
-    // is inserted (mirroring `push_styled_line`). The response is still
-    // in the accumulator (not yet rebuilt into the FIFO).
-    assert_eq!(text, vec!["block one", "block two", "▍» hi"]);
-}
-
-#[test]
-fn transcript_block_inserted_before_pinned_turn_with_prior_content() {
-    // Prior content means `submit_prompt` pushes a separator rule, so the
-    // turn is pinned at index > 0 and the `t > 0` blank-separator branch
-    // runs. The block lines stay contiguous above the pinned turn, with
-    // exactly one blank separator between the block and the prompt.
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_transcript_line("prior".to_string());
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("resp");
-    transcript.push_transcript_block(vec!["block one".to_string(), "block two".to_string()]);
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text,
-        vec![
-            "prior",
-            "────────────────────────────────────────",
-            "block one",
-            "block two",
-            "",
-            "▍» hi"
-        ]
-    );
-}
-
-#[test]
-fn transcript_block_single_line_matches_single_line_insertion() {
-    // A one-line block inserted during a turn must produce the same FIFO
-    // layout as `push_styled_line`, including when prior content pins the
-    // turn at index > 0 (exercising the blank-separator branch).
-    let mut block = TranscriptWidget::new();
-    block.push_transcript_line("prior".to_string());
-    block.submit_prompt("hi".to_string());
-    block.push_response("resp");
-    block.push_transcript_block(vec!["system note".to_string()]);
-
-    let mut single = TranscriptWidget::new();
-    single.push_transcript_line("prior".to_string());
-    single.submit_prompt("hi".to_string());
-    single.push_response("resp");
-    single.push_transcript_line("system note".to_string());
-
-    let block_text: Vec<String> = block
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    let single_text: Vec<String> = single
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(block_text, single_text);
+fn transcript_insertion_cases() {
+    for (name, prior, active, single, compare_single, block, expected) in [
+        (
+            "line_inserted_before_pinned_turn",
+            false,
+            true,
+            true,
+            false,
+            vec!["system note"],
+            vec!["system note", "▍» hi"],
+        ),
+        (
+            "block_no_active_turn_is_contiguous",
+            false,
+            false,
+            false,
+            false,
+            vec!["line one", "line two", "line three"],
+            vec!["line one", "line two", "line three"],
+        ),
+        (
+            "block_no_active_turn_pads_once_before_block",
+            true,
+            false,
+            false,
+            false,
+            vec!["line one", "line two"],
+            vec!["prior", "", "", "line one", "line two"],
+        ),
+        (
+            "block_inserted_before_pinned_turn",
+            false,
+            true,
+            false,
+            false,
+            vec!["block one", "block two"],
+            vec!["block one", "block two", "▍» hi"],
+        ),
+        (
+            "block_inserted_before_pinned_turn_with_prior_content",
+            true,
+            true,
+            false,
+            false,
+            vec!["block one", "block two"],
+            vec![
+                "prior",
+                "────────────────────────────────────────",
+                "block one",
+                "block two",
+                "",
+                "▍» hi",
+            ],
+        ),
+        (
+            "block_single_line_matches_single_line_insertion",
+            true,
+            true,
+            false,
+            true,
+            vec!["system note"],
+            vec![],
+        ),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        if prior {
+            transcript.push_transcript_line("prior".to_string());
+        }
+        if active {
+            transcript.submit_prompt("hi".to_string());
+            transcript.push_response("resp");
+        }
+        if single {
+            transcript.push_transcript_line(block[0].to_string());
+        } else {
+            transcript.push_transcript_block(block.iter().map(|s| s.to_string()).collect());
+        }
+        let text = transcript_rows(&transcript);
+        if single {
+            assert_eq!(text[0], "system note", "{name}");
+            assert!(text.contains(&"▍» hi".to_string()), "{name}");
+        }
+        if compare_single {
+            let mut single = TranscriptWidget::new();
+            single.push_transcript_line("prior".to_string());
+            single.submit_prompt("hi".to_string());
+            single.push_response("resp");
+            single.push_transcript_line("system note".to_string());
+            assert_eq!(text, transcript_rows(&single), "{name}");
+        } else {
+            assert_eq!(text, expected, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -537,43 +517,6 @@ fn take_overflow_drains_wrapped_head_lines_unconditionally() {
         ]
     );
     assert_eq!(text, vec!["resp"]);
-}
-
-#[test]
-fn clear_current_turn_still_truncates_to_recorded_start_after_overflow() {
-    let mut transcript = TranscriptWidget::new();
-
-    // A completed turn remains in the FIFO before the current one.
-    transcript.submit_prompt("first".to_string());
-    transcript.push_response("first response");
-    transcript.finish_turn();
-
-    transcript.push_transcript_line("completed system note".to_string());
-
-    // The current turn starts after that completed content.
-    transcript.submit_prompt("current".to_string());
-    transcript.push_response("current response");
-    LiveAreaWidget::finalize(&mut transcript, 80);
-
-    // Drain the head far enough that the turn start index shifts but the
-    // pre-turn completed content stays in the FIFO.
-    let overflow = transcript.take_overflow(5, 80, &input_ctx("", 0));
-    assert!(!overflow.is_empty());
-
-    transcript.clear_current_turn();
-
-    assert!(!transcript.has_current_turn());
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert!(!text.contains(&"▍» current".to_string()));
-    assert!(
-        text.contains(&"completed system note".to_string()),
-        "completed content before the turn start must survive: {text:?}"
-    );
 }
 
 #[test]
@@ -671,69 +614,58 @@ fn finalize_rebuilds_dirty_response_before_measuring() {
 }
 
 #[test]
-fn reconcile_response_handles_multibyte_char_boundaries() {
-    let mut transcript = TranscriptWidget::new();
-    // Stream a partial response ending mid-multibyte, then reconcile with
-    // authoritative text that shares a multibyte suffix.
-    transcript.push_response("héllo wörld");
-    transcript.reconcile_response("wörld done");
-    assert_eq!(transcript.response_accumulator(), "héllo wörld done");
-}
-
-#[test]
-fn reconcile_response_after_tool_preserves_unstreamed_response() {
-    assert_reconciled_response_after_tool("");
-}
-
-#[test]
-fn reconcile_response_after_tool_preserves_complete_stream() {
-    assert_reconciled_response_after_tool("Do X first, then Y.");
-}
-
-#[test]
-fn reconcile_response_after_tool_completes_partial_stream() {
-    assert_reconciled_response_after_tool("Do X fi");
-}
-
-fn assert_reconciled_response_after_tool(streamed: &str) {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("prompt".to_string());
-    let before = "Let me read the three docs.";
-    let after = "Do X first, then Y.";
-    transcript.push_response(before);
-    transcript.reconcile_response(before);
-    transcript.push_tool_output_chunk("id1", "Bash", "out");
-    transcript.commit_tool_result("id1", "Bash");
-    if !streamed.is_empty() {
-        transcript.push_response(streamed);
+fn reconcile_response_after_tool_cases() {
+    for (name, before, streamed, after, commit) in [
+        (
+            "preserves_unstreamed_response",
+            "Let me read the three docs.",
+            "",
+            "Do X first, then Y.",
+            true,
+        ),
+        (
+            "preserves_complete_stream",
+            "Let me read the three docs.",
+            "Do X first, then Y.",
+            "Do X first, then Y.",
+            true,
+        ),
+        (
+            "completes_partial_stream",
+            "Let me read the three docs.",
+            "Do X fi",
+            "Do X first, then Y.",
+            true,
+        ),
+        ("preserves_multibyte_stream", "ab", "é", "é done", false),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("prompt".to_string());
+        transcript.push_response(before);
+        if commit {
+            transcript.reconcile_response(before);
+        }
+        transcript.push_tool_output_chunk("id1", "Bash", "out");
+        if commit {
+            transcript.commit_tool_result("id1", "Bash");
+        }
+        if !streamed.is_empty() {
+            transcript.push_response(streamed);
+        }
+        transcript.reconcile_response(after);
+        assert_eq!(transcript.response_accumulator(), after, "{name}");
+        if commit {
+            transcript.finish_turn();
+            let text = transcript_rows(&transcript).join("\n");
+            assert_eq!(text.matches(before).count(), 1, "{name}: {text}");
+            assert_eq!(text.matches(after).count(), 1, "{name}: {text}");
+            let tool = text
+                .find("◆ Bash")
+                .unwrap_or_else(|| panic!("{name}: missing tool: {text}"));
+            assert!(text.find(before).unwrap() < tool, "{name}: {text}");
+            assert!(tool < text.find(after).unwrap(), "{name}: {text}");
+        }
     }
-    transcript.reconcile_response(after);
-    assert_eq!(transcript.response_accumulator(), after);
-    transcript.finish_turn();
-
-    let text = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(text.matches(before).count(), 1, "{text}");
-    assert_eq!(text.matches(after).count(), 1, "{text}");
-    let tool = text.find("◆ Bash").expect("tool line must be present");
-    assert!(text.find(before).unwrap() < tool, "{text}");
-    assert!(tool < text.find(after).unwrap(), "{text}");
-}
-
-#[test]
-fn reconcile_response_after_tool_preserves_multibyte_stream() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("prompt".to_string());
-    transcript.push_response("ab");
-    transcript.push_tool_output_chunk("id1", "Bash", "out");
-    transcript.push_response("é");
-    transcript.reconcile_response("é done");
-    assert_eq!(transcript.response_accumulator(), "é done");
 }
 
 #[test]
@@ -767,6 +699,8 @@ fn committed_empty_tool_stream_keeps_call_title() {
     assert_eq!(rows[0].trim_end(), "◆ grep foo", "{rows:?}");
 }
 
+// Kept separate from reasoning_commit_cases: this exercises live height,
+// buffer rendering, and title_line exposure before committing an empty body.
 #[test]
 fn empty_reasoning_stats_title_renders_live_and_exposes_title() {
     let ctx = input_ctx("", 0);
@@ -875,67 +809,62 @@ fn transcript_render_orders_fifo_then_live_tools() {
 // ── embedded live tool slot ─────────────────────────────────
 
 #[test]
-fn tool_slot_buffers_completed_lines_and_trailing_partial() {
-    let mut live = StreamingWidget::tool(5);
-    live.push_text("first\nsecond");
-    let lines: Vec<String> = live
-        .rendered_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(lines, vec!["first".to_string(), "second".to_string()]);
-}
-
-#[test]
-fn tool_slot_trims_head_to_visible_height() {
-    let mut live = StreamingWidget::tool(5);
-    for i in 0..8 {
-        live.push_text(&format!("line {i}\n"));
+fn tool_slot_cases() {
+    for (name, chunks, trim, clear, expected) in [
+        (
+            "buffers_completed_lines_and_trailing_partial",
+            vec!["first\nsecond".to_string()],
+            None,
+            false,
+            vec!["first", "second"],
+        ),
+        (
+            "trims_head_to_visible_height",
+            (0..8).map(|i| format!("line {i}\n")).collect(),
+            Some(3),
+            false,
+            vec!["line 5", "line 6", "line 7"],
+        ),
+        (
+            "clear_resets_tail",
+            vec!["one\ntwo\nthree\n".to_string()],
+            Some(1),
+            true,
+            vec!["fresh"],
+        ),
+        (
+            "strips_ansi_escape_sequences",
+            vec!["\u{1b}[31mred\u{1b}[0m normal\n".to_string()],
+            None,
+            false,
+            vec!["red normal"],
+        ),
+    ] {
+        let mut live = StreamingWidget::tool(5);
+        for chunk in chunks {
+            live.push_text(&chunk);
+        }
+        if let Some(rows) = trim {
+            if !clear {
+                assert_eq!(live.desired_rows(80), 8, "{name}");
+            }
+            live.trim_to(rows, 80);
+            assert_eq!(live.desired_rows(80), rows, "{name}");
+        }
+        if clear {
+            live.clear();
+            assert!(live.is_empty(), "{name}");
+            assert_eq!(live.desired_rows(80), 0, "{name}");
+            live.push_text("fresh\n");
+            assert_eq!(live.desired_rows(80), 1, "{name}");
+        }
+        let lines: Vec<String> = live
+            .rendered_lines()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines, expected, "{name}");
     }
-    assert_eq!(live.desired_rows(80), 8);
-
-    live.trim_to(3, 80);
-    assert_eq!(live.desired_rows(80), 3);
-    let lines: Vec<String> = live
-        .rendered_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        lines,
-        vec![
-            "line 5".to_string(),
-            "line 6".to_string(),
-            "line 7".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn tool_slot_clear_resets_tail() {
-    let mut live = StreamingWidget::tool(5);
-    live.push_text("one\ntwo\nthree\n");
-    live.trim_to(1, 80);
-    assert_eq!(live.desired_rows(80), 1);
-
-    live.clear();
-    assert!(live.is_empty());
-    assert_eq!(live.desired_rows(80), 0);
-
-    live.push_text("fresh\n");
-    assert_eq!(live.desired_rows(80), 1);
-}
-
-#[test]
-fn tool_slot_strips_ansi_escape_sequences() {
-    let mut live = StreamingWidget::tool(5);
-    live.push_text("\u{1b}[31mred\u{1b}[0m normal\n");
-    let lines: Vec<String> = live
-        .rendered_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(lines, vec!["red normal".to_string()]);
 }
 
 #[test]
@@ -943,7 +872,10 @@ fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() 
     let output = "zero\none\ntwo\nthree\nfour\nfive\nsix";
     // Missing live state and replacement of a trimmed, incorrect partial are
     // distinct boundaries; complete/stale histories use the same replacement path.
-    for history in [None, Some("zero\ntw stale")] {
+    for (name, history) in [
+        ("missing", None),
+        ("trimmed_incorrect_partial", Some("zero\ntw stale")),
+    ] {
         let mut transcript = TranscriptWidget::new();
         transcript.push_response("before");
         if let Some(history) = history {
@@ -959,12 +891,7 @@ fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() 
         transcript.reconcile_tool_calls(&["Bash(run)".into()]);
         transcript.push_response("after");
         transcript.finish_turn();
-        let lines: Vec<String> = transcript
-            .scrollable
-            .visible_lines()
-            .iter()
-            .map(|line| line.to_string())
-            .collect();
+        let lines: Vec<String> = transcript_rows(&transcript);
         assert_eq!(
             lines,
             vec![
@@ -977,7 +904,7 @@ fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() 
                 "    six",
                 "after"
             ],
-            "history: {history:?}"
+            "{name}: history: {history:?}"
         );
     }
 }
@@ -988,12 +915,7 @@ fn empty_authoritative_tool_result_preserves_chunk_history() {
     transcript.push_tool_output_chunk("c1", "Bash(run)", "retained partial");
     transcript.reconcile_tool_result("c1", "Bash(run)", "");
     transcript.reconcile_tool_result("c2", "Read(file)", "");
-    let lines: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
+    let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(
         lines,
         vec!["◆ Bash(run)", "    retained partial", "◆ Read(file)"]
@@ -1014,12 +936,7 @@ fn authoritative_task_result_preserves_progress_title_not_progress_body() {
     );
     let title = transcript.tools["t1"].title().unwrap().to_string();
     transcript.reconcile_tool_result("t1", "Task(find)", "final answer");
-    let lines: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
+    let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(lines, vec![format!("◆ {title}"), "    final answer".into()]);
 }
 
@@ -1034,24 +951,11 @@ fn autonomous_tool_commit_preserves_response_order_and_later_turn_boundary() {
     assert!(transcript.tools.is_empty());
     transcript.finish_turn();
 
-    let lines: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
+    let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(lines, vec!["before", "◆ Bash(run)", "    output", "after"]);
     transcript.submit_prompt("later correction".into());
     transcript.clear_current_turn();
-    assert_eq!(
-        transcript
-            .scrollable
-            .visible_lines()
-            .iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>(),
-        lines
-    );
+    assert_eq!(transcript_rows(&transcript), lines);
 }
 
 #[test]
@@ -1061,12 +965,7 @@ fn autonomous_pending_tools_reconcile_without_prompt() {
     transcript.reconcile_tool_calls(&["Bash(run)".into(), "Read(file)".into()]);
     assert!(!transcript.has_current_turn());
     transcript.finish_turn();
-    let lines: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|line| line.to_string())
-        .collect();
+    let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(
         lines,
         vec!["◆ Bash(run)", "    retained output", "◆ Read(file)"]
@@ -1075,47 +974,64 @@ fn autonomous_pending_tools_reconcile_without_prompt() {
 }
 
 #[test]
-fn committed_stream_tool_uses_title_plus_five_row_tail_exactly_once() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let calls = vec!["Bash(command=\"run\")".to_string()];
-    transcript.reconcile_tool_calls(&calls);
-    for i in 0..8 {
-        transcript.push_tool_output_chunk("c1", "Bash(command=\"run\")", &format!("line {i}\n"));
+fn stream_commit_tail_cases() {
+    for (name, short_display, completions) in [
+        ("title_plus_five_row_tail_exactly_once", false, 2),
+        ("retained_five_row_tail_after_short_display", true, 1),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("hi".to_string());
+        transcript.push_response("answer");
+        transcript.reconcile_tool_calls(&["Bash(command=\"run\")".to_string()]);
+        for i in 0..8 {
+            transcript.push_tool_output_chunk(
+                "c1",
+                "Bash(command=\"run\")",
+                &format!("line {i}\n"),
+            );
+        }
+        if short_display {
+            let stream = transcript.tools.get_mut("c1").unwrap();
+            let area = Rect::new(0, 0, 40, 3);
+            let mut buf = Buffer::empty(area);
+            LiveAreaWidget::render(stream, area, &mut buf, &input_ctx("", 0));
+        }
+        for _ in 0..completions {
+            transcript.commit_tool_result("c1", "Bash(command=\"run\")");
+        }
+        transcript.finish_turn();
+        let text = transcript_rows(&transcript);
+        assert_eq!(
+            text.iter()
+                .filter(|l| *l == "◆ Bash(command=\"run\")")
+                .count(),
+            1,
+            "{name}: exactly one title: {text:?}"
+        );
+        let title = text
+            .iter()
+            .position(|l| l == "◆ Bash(command=\"run\")")
+            .unwrap();
+        let answer = text.iter().position(|l| l == "answer").unwrap();
+        assert_eq!(text[0], "▍» hi", "{name}");
+        assert!(
+            answer < title,
+            "{name}: sealed response precedes tool: {text:?}"
+        );
+        assert_eq!(text[title + 1], "    line 3", "{name}");
+        assert!(text.contains(&"    line 7".to_string()), "{name}: {text:?}");
+        assert!(text.contains(&"    line 3".to_string()), "{name}: {text:?}");
+        assert!(
+            !text.contains(&"    line 0".to_string()),
+            "{name}: {text:?}"
+        );
+        if short_display {
+            assert!(
+                !text.contains(&"    line 2".to_string()),
+                "{name}: {text:?}"
+            );
+        }
     }
-
-    // A repeated completion for the same call must be ignored.
-    transcript.commit_tool_result("c1", "Bash(command=\"run\")");
-    transcript.commit_tool_result("c1", "Bash(command=\"run\")");
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text.iter()
-            .filter(|l| *l == "◆ Bash(command=\"run\")")
-            .count(),
-        1,
-        "streaming tool must commit exactly one title row: {text:?}"
-    );
-    let title = text
-        .iter()
-        .position(|l| l == "◆ Bash(command=\"run\")")
-        .unwrap();
-    let answer = text.iter().position(|l| l == "answer").unwrap();
-    assert_eq!(text[0], "▍» hi");
-    assert!(
-        answer < title,
-        "response text sealed before tool chunk appears before tool block: {text:?}"
-    );
-    assert_eq!(text[title + 1], "    line 3");
-    assert!(text.contains(&"    line 7".to_string()), "{text:?}");
-    assert!(!text.contains(&"    line 0".to_string()), "{text:?}");
 }
 
 #[test]
@@ -1231,106 +1147,90 @@ fn later_turn_complete_merges_pending_calls() {
 }
 
 #[test]
-fn reasoning_title_commits_after_response() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    reasoning.push_text("thinking\n");
-    reasoning.flush();
-    transcript.finish_turn();
-    transcript.commit_reasoning_title(reasoning);
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text,
-        vec![
-            "▍» hi".to_string(),
-            "answer".to_string(),
-            "◈ turn 1 stats".to_string(),
-        ]
-    );
-    assert!(
-        !text.iter().any(|l| l.contains("thinking")),
-        "reasoning body must be cleared, not committed: {text:?}"
-    );
-}
-
-#[test]
-fn reasoning_title_commits_after_response_exactly_once() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    for i in 0..8 {
-        reasoning.push_text(&format!("thinking {i}\n"));
+fn reasoning_commit_cases() {
+    for (name, bodies, short_display, commit, inspect_live) in [
+        (
+            "title_commits_after_response",
+            vec![
+                vec!["thinking\n".to_string()],
+                (0..8).map(|i| format!("thinking {i}\n")).collect(),
+            ],
+            false,
+            true,
+            false,
+        ),
+        (
+            "commit_is_title_only_after_short_display",
+            vec![(0..8).map(|i| format!("thinking {i}\n")).collect()],
+            true,
+            true,
+            false,
+        ),
+        (
+            "empty_reasoning_commits_no_title",
+            vec![vec![]],
+            false,
+            false,
+            false,
+        ),
+        (
+            "body_stays_out_of_fifo_after_commit",
+            vec![vec!["thinking\n".to_string()]],
+            false,
+            true,
+            true,
+        ),
+    ] {
+        for body in bodies {
+            let (mut transcript, mut reasoning) = reasoning_turn(&body);
+            if short_display {
+                let area = Rect::new(0, 0, 40, 3);
+                let mut buf = Buffer::empty(area);
+                LiveAreaWidget::render(&mut reasoning, area, &mut buf, &input_ctx("", 0));
+            }
+            if inspect_live {
+                LiveAreaWidget::finalize(&mut transcript, 80);
+                let text = transcript_rows(&transcript);
+                assert!(
+                    !text.iter().any(|l| l.contains("thinking")),
+                    "{name}: {text:?}"
+                );
+                assert!(
+                    !text.iter().any(|l| l.contains("turn 1 stats")),
+                    "{name}: {text:?}"
+                );
+                let live: Vec<String> = reasoning
+                    .rendered_lines()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                assert_eq!(live, vec!["thinking"], "{name}");
+            }
+            transcript.finish_turn();
+            if commit {
+                transcript.commit_reasoning_title(reasoning);
+            }
+            let text = transcript_rows(&transcript);
+            if !commit {
+                assert_eq!(text, vec!["▍» hi", "answer"], "{name}");
+                assert!(
+                    !text.iter().any(|l| l.contains(glyph::REASONING)),
+                    "{name}: empty reasoning must not commit a header: {text:?}"
+                );
+                continue;
+            }
+            assert_eq!(text, vec!["▍» hi", "answer", "◈ turn 1 stats"], "{name}");
+            assert_eq!(
+                text.iter().filter(|l| *l == "◈ turn 1 stats").count(),
+                1,
+                "{name}: exactly one header: {text:?}"
+            );
+        }
     }
-    reasoning.flush();
-    transcript.finish_turn();
-    transcript.commit_reasoning_title(reasoning);
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text.iter().filter(|l| *l == "◈ turn 1 stats").count(),
-        1,
-        "reasoning must commit exactly one glyph-prefixed header row: {text:?}"
-    );
-    let title = text.iter().position(|l| l == "◈ turn 1 stats").unwrap();
-    let answer = text.iter().position(|l| l == "answer").unwrap();
-    assert_eq!(text[0], "▍» hi");
-    assert!(
-        answer < title,
-        "reasoning title must be the final line of the turn: {text:?}"
-    );
-    assert_eq!(title, text.len() - 1, "title must be last: {text:?}");
-    assert!(
-        text[title].contains(glyph::REASONING),
-        "reasoning header must carry the reasoning glyph: {text:?}"
-    );
-    assert!(
-        !text[title].contains('◆'),
-        "reasoning header must use the reasoning glyph, not the tool diamond: {text:?}"
-    );
-    assert!(
-        !text.iter().any(|l| l.contains("thinking")),
-        "reasoning body must not enter the FIFO: {text:?}"
-    );
 }
 
-#[test]
-fn empty_reasoning_commits_no_title() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(text, vec!["▍» hi".to_string(), "answer".to_string()]);
-    assert!(
-        !text.iter().any(|l| l.contains(glyph::REASONING)),
-        "empty reasoning must not commit a header: {text:?}"
-    );
-}
-
+// Kept separate: the tool event arrives before the answer, unlike the
+// prompt/answer setup used by reasoning_commit_cases.
 #[test]
 fn finish_turn_orders_prompt_tools_response_reasoning_title() {
     let mut transcript = TranscriptWidget::new();
@@ -1358,98 +1258,6 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
             "answer".to_string(),
             "◈ turn 1 stats".to_string(),
         ]
-    );
-}
-
-#[test]
-fn reasoning_commit_is_title_only_after_short_display() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    for i in 0..8 {
-        reasoning.push_text(&format!("thinking {i}\n"));
-    }
-    reasoning.flush();
-
-    // Simulate a contested frame where the band is transiently painted
-    // into a two-row body viewport; the live display may trim the body
-    // but the finish commit must discard it entirely.
-    let ctx = input_ctx("", 0);
-    {
-        let area = Rect::new(0, 0, 40, 3);
-        let mut buf = Buffer::empty(area);
-        LiveAreaWidget::render(&mut reasoning, area, &mut buf, &ctx);
-    }
-
-    transcript.finish_turn();
-    transcript.commit_reasoning_title(reasoning);
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        text,
-        vec![
-            "▍» hi".to_string(),
-            "answer".to_string(),
-            "◈ turn 1 stats".to_string(),
-        ]
-    );
-    assert!(
-        !text.iter().any(|l| l.contains("thinking")),
-        "reasoning body must be discarded regardless of the live display: {text:?}"
-    );
-}
-
-#[test]
-fn reasoning_body_stays_out_of_fifo_after_commit() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
-    reasoning.set_title("turn 1 stats");
-    reasoning.push_text("thinking\n");
-    reasoning.flush();
-    LiveAreaWidget::finalize(&mut transcript, 80);
-
-    // Live reasoning lives in the top-level band, not the FIFO.
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert!(!text.iter().any(|l| l.contains("thinking")), "{text:?}");
-    assert!(!text.iter().any(|l| l.contains("turn 1 stats")), "{text:?}");
-
-    let live: Vec<String> = reasoning
-        .rendered_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(live, vec!["thinking".to_string()]);
-
-    transcript.finish_turn();
-    transcript.commit_reasoning_title(reasoning);
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert!(
-        text.iter().any(|l| l.contains("◈ turn 1 stats")),
-        "reasoning title must commit as the final FIFO line: {text:?}"
-    );
-    assert!(
-        !text.iter().any(|l| l.contains("thinking")),
-        "reasoning body must never enter the FIFO: {text:?}"
     );
 }
 
@@ -1563,42 +1371,6 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
         overflow_texts.is_empty(),
         "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
     );
-}
-
-#[test]
-fn stream_commit_uses_retained_five_row_tail_after_short_display() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("answer");
-    let calls = vec!["Bash(command=\"run\")".to_string()];
-    transcript.reconcile_tool_calls(&calls);
-    for i in 0..8 {
-        transcript.push_tool_output_chunk("c1", "Bash(command=\"run\")", &format!("line {i}\n"));
-    }
-
-    // Simulate a contested frame where the stream is transiently painted
-    // into a title row plus a two-row body band.
-    let ctx = input_ctx("", 0);
-    {
-        let stream = transcript.tools.get_mut("c1").unwrap();
-        let area = Rect::new(0, 0, 40, 3);
-        let mut buf = Buffer::empty(area);
-        LiveAreaWidget::render(stream, area, &mut buf, &ctx);
-    }
-
-    transcript.commit_tool_result("c1", "Bash(command=\"run\")");
-    transcript.finish_turn();
-
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert!(text.contains(&"    line 7".to_string()), "{text:?}");
-    assert!(text.contains(&"    line 3".to_string()), "{text:?}");
-    assert!(!text.contains(&"    line 2".to_string()), "{text:?}");
-    assert!(!text.contains(&"    line 0".to_string()), "{text:?}");
 }
 
 #[test]

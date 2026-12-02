@@ -1029,6 +1029,41 @@ mod tests {
 
     const CAPTURED: &str = "deliberate run_agent dispatch capture";
 
+    fn usage_rows(reader: &mut impl std::io::Read) -> Vec<serde_json::Value> {
+        let mut rows = String::new();
+        reader.read_to_string(&mut rows).unwrap();
+        rows.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn patch_state(gremlin: &Gremlin, fields: serde_json::Value) {
+        gremlin.state.patch(&[], fields.as_object().unwrap());
+    }
+
+    fn state_prompt_tokens(gremlin: &Gremlin, field: &str) -> serde_json::Value {
+        gremlin.state.read_field(field).unwrap()["prompt_tokens"].clone()
+    }
+
+    async fn modeled_chat_node(turn: usize, spec: &str) -> ExecutorStage {
+        let mut node = chat_node(turn, CHAT_A).await;
+        let ExecutorStage::Agent { model, .. } = &mut node else {
+            unreachable!()
+        };
+        *model = Some(ModelURI::parse(spec).unwrap());
+        node
+    }
+
+    fn terminal_prompt_tokens(rx: &mut crate::events::ReceiverHalf<EventKind>) -> Vec<u64> {
+        let mut terminal = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let EventKind::Done { usage, .. } = event.kind() {
+                terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap());
+            }
+        }
+        terminal
+    }
+
     struct SessionChatUsageBackend {
         baselines: Mutex<Vec<u64>>,
     }
@@ -1282,13 +1317,11 @@ mod tests {
     async fn session_chat_real_loop_correction_and_next_turn_usage() {
         use crate::executor::stage_boundary::StageInvocation;
         let (_sandbox, mut gremlin) = chat_gremlin();
-        gremlin.state.patch(
-            &[],
+        patch_state(
+            &gremlin,
             serde_json::json!({
                 "kind": "chat", "token_usage": {"prompt_tokens": 900}
-            })
-            .as_object()
-            .unwrap(),
+            }),
         );
         let spec = "anthropic/session_chat-real-loop-usage";
         let backend = Arc::new(NativeLoopBackend {
@@ -1301,11 +1334,7 @@ mod tests {
         let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         let mut executions = vec![];
         for turn in 1..=2 {
-            let mut node = chat_node(turn, CHAT_A).await;
-            let ExecutorStage::Agent { model, .. } = &mut node else {
-                unreachable!()
-            };
-            *model = Some(ModelURI::parse(spec).unwrap());
+            let node = modeled_chat_node(turn, spec).await;
             let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
             run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
                 .await
@@ -1351,14 +1380,11 @@ mod tests {
             assert_eq!(terminal, [if turn == 1 { 1050 } else { 1070 }]);
             assert_eq!(live.last(), Some(&if turn == 1 { 1050 } else { 1070 }));
             assert_eq!(
-                gremlin.state.read_field("token_usage").unwrap()["prompt_tokens"],
+                state_prompt_tokens(&gremlin, "token_usage"),
                 if turn == 1 { 1080 } else { 1100 }
             );
             assert_eq!(
-                gremlin
-                    .state
-                    .read_field("session_chat_outer_usage")
-                    .unwrap()["prompt_tokens"],
+                state_prompt_tokens(&gremlin, "session_chat_outer_usage"),
                 if turn == 1 { 1050 } else { 1070 }
             );
             if turn == 1 {
@@ -1382,11 +1408,9 @@ mod tests {
                     Some(1050)
                 );
                 // Reopen with the cached fallback deliberately absent.
-                gremlin.state.patch(
-                    &[],
-                    serde_json::json!({"session_chat_outer_usage": null})
-                        .as_object()
-                        .unwrap(),
+                patch_state(
+                    &gremlin,
+                    serde_json::json!({"session_chat_outer_usage": null}),
                 );
                 gremlin.state = StateData::open("gr-test").unwrap();
                 assert_eq!(
@@ -1423,10 +1447,7 @@ mod tests {
         for (is_chat, missing_output) in [(false, false), (false, true), (true, true)] {
             let (_sandbox, mut gremlin) = chat_gremlin();
             if is_chat {
-                gremlin.state.patch(
-                    &[],
-                    serde_json::json!({"kind": "chat"}).as_object().unwrap(),
-                );
+                patch_state(&gremlin, serde_json::json!({"kind": "chat"}));
             }
             let spec = "anthropic/native-done-barrier";
             install_test_backend(
@@ -1451,10 +1472,7 @@ mod tests {
             let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
             let result = run_agent(&node, &mut gremlin, &invocation, "", "", None, None).await;
             assert_eq!(result.is_err(), missing_output);
-            assert_eq!(
-                gremlin.state.read_field("token_usage").unwrap()["prompt_tokens"],
-                180
-            );
+            assert_eq!(state_prompt_tokens(&gremlin, "token_usage"), 180);
             let mut done = 0;
             while let Ok(event) = rx.try_recv() {
                 if let EventKind::Done { usage, .. } = event.kind() {
@@ -1471,10 +1489,7 @@ mod tests {
     async fn session_chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         use crate::executor::stage_boundary::StageInvocation;
         let (_sandbox, mut gremlin) = chat_gremlin();
-        gremlin.state.patch(
-            &[],
-            serde_json::json!({"kind": "chat"}).as_object().unwrap(),
-        );
+        patch_state(&gremlin, serde_json::json!({"kind": "chat"}));
         let spec = "anthropic/session_chat-failed-usage";
         install_test_backend(
             &ModelURI::parse(spec).unwrap().to_string(),
@@ -1483,41 +1498,26 @@ mod tests {
             })),
         );
         gremlin.model_override = Some(spec.into());
-        let mut node = chat_node(1, CHAT_A).await;
-        let ExecutorStage::Agent { model, .. } = &mut node else {
-            unreachable!()
-        };
-        *model = Some(ModelURI::parse(spec).unwrap());
+        let node = modeled_chat_node(1, spec).await;
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
         let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         let error = run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains(CAPTURED), "{error}");
-        assert_eq!(
-            gremlin
-                .state
-                .read_field("session_chat_outer_usage")
-                .unwrap()["prompt_tokens"],
-            6
-        );
+        assert_eq!(state_prompt_tokens(&gremlin, "session_chat_outer_usage"), 6);
         assert_eq!(
             session_chat_native_usage(&gremlin).unwrap().prompt_tokens,
             Some(6)
         );
-        assert_eq!(
-            gremlin.state.read_field("token_usage").unwrap()["prompt_tokens"],
-            106
-        );
+        assert_eq!(state_prompt_tokens(&gremlin, "token_usage"), 106);
         while let Ok(event) = rx.try_recv() {
             assert!(!matches!(event.kind(), EventKind::Done { .. }));
         }
         // Reopening must recover the failed attempt without trusting the cache.
-        gremlin.state.patch(
-            &[],
-            serde_json::json!({"session_chat_outer_usage": {"prompt_tokens": 999}})
-                .as_object()
-                .unwrap(),
+        patch_state(
+            &gremlin,
+            serde_json::json!({"session_chat_outer_usage": {"prompt_tokens": 999}}),
         );
         gremlin.state = StateData::open("gr-test").unwrap();
         let retry = Arc::new(SessionChatUsageBackend {
@@ -1530,16 +1530,10 @@ mod tests {
             .unwrap();
         assert_eq!(*retry.baselines.lock().unwrap(), [6]);
         assert_eq!(
-            gremlin
-                .state
-                .read_field("session_chat_outer_usage")
-                .unwrap()["prompt_tokens"],
+            state_prompt_tokens(&gremlin, "session_chat_outer_usage"),
             12
         );
-        assert_eq!(
-            gremlin.state.read_field("token_usage").unwrap()["prompt_tokens"],
-            212
-        );
+        assert_eq!(state_prompt_tokens(&gremlin, "token_usage"), 212);
         let mut done = vec![];
         while let Ok(event) = rx.try_recv() {
             if let EventKind::Done { usage, .. } = event.kind() {
@@ -1776,20 +1770,39 @@ mod tests {
         }
     }
 
+    // run_agent reads session_chat_native_usage before either backend starts, so
+    // these legacy sources must yield the same baseline for native and cmd turns.
+    // Existing-journal import blocking and home_* migration with a journal stay
+    // separate below: they require ledger setup rather than equivalent seed state.
+    // session_chat_starting_usage prefers a saved starting balance, otherwise
+    // outer usage then token_usage only before a journal exists. Native totals
+    // exclude compaction/task usage; token_usage includes both, so the real-loop,
+    // native-failure, and compaction tests intentionally use different totals.
     #[tokio::test]
     async fn session_chat_legacy_native_cmd_native_preserves_separate_balances() {
-        for legacy_field in ["session_chat_outer_usage", "token_usage"] {
+        for (name, legacy_field) in [
+            (
+                "outer_balance_precedes_run_total",
+                "session_chat_outer_usage",
+            ),
+            ("run_total_fallback", "token_usage"),
+            ("renamed_home_outer_balance", "home_outer_usage"),
+            ("persisted_starting_balance", "session_chat_starting_usage"),
+            ("renamed_home_starting_balance", "home_starting_usage"),
+        ] {
             let (_sandbox, mut gremlin) = chat_gremlin();
             let mut fields =
                 serde_json::json!({"kind": "chat", "token_usage": {"prompt_tokens": 900}});
             fields[legacy_field] = serde_json::json!({"prompt_tokens": 40});
             gremlin.state.patch(&[], fields.as_object().unwrap());
-            let spec = format!("anthropic/session_chat-transition-{legacy_field}");
-            assert_native_cmd_native_usage(&mut gremlin, &spec, [40, 57], 11, [46, 57, 63]).await;
+            let spec = format!("anthropic/session_chat-transition-{name}");
+            assert_native_cmd_native_usage(name, &mut gremlin, &spec, [40, 57], 11, [46, 57, 63])
+                .await;
         }
     }
 
     async fn assert_native_cmd_native_usage(
+        name: &str,
         gremlin: &mut Gremlin,
         spec: &str,
         baselines: [u64; 2],
@@ -1811,7 +1824,7 @@ mod tests {
             let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
             run_agent(&node, gremlin, &invocation, "", "", None, None)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("{name}: turn {turn}: {error}"));
             if turn == 2 {
                 persist_chat_conversation_turn(
                     gremlin.state.store_ref(),
@@ -1822,29 +1835,28 @@ mod tests {
                 .unwrap();
             }
         }
-        assert_eq!(*backend.baselines.lock().unwrap(), baselines);
         assert_eq!(
-            gremlin
-                .state
-                .read_field("session_chat_starting_usage")
-                .unwrap()["prompt_tokens"],
-            40
+            *backend.baselines.lock().unwrap(),
+            baselines,
+            "{name}: native baselines"
         );
         assert_eq!(
-            gremlin.state.read_field("session_chat_cmd_usage").unwrap()["prompt_tokens"],
-            cmd_tokens
+            state_prompt_tokens(gremlin, "session_chat_starting_usage"),
+            40,
+            "{name}: starting balance"
+        );
+        assert_eq!(
+            state_prompt_tokens(gremlin, "session_chat_cmd_usage"),
+            cmd_tokens,
+            "{name}: command balance"
         );
         assert_eq!(
             session_chat_native_usage(gremlin).unwrap().prompt_tokens,
-            Some(terminal_totals[2])
+            Some(terminal_totals[2]),
+            "{name}: corrected total"
         );
-        let mut terminal = vec![];
-        while let Ok(event) = rx.try_recv() {
-            if let EventKind::Done { usage, .. } = event.kind() {
-                terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap());
-            }
-        }
-        assert_eq!(terminal, terminal_totals);
+        let terminal = terminal_prompt_tokens(&mut rx);
+        assert_eq!(terminal, terminal_totals, "{name}: terminal totals");
     }
 
     #[test]
@@ -1883,17 +1895,15 @@ mod tests {
     async fn session_chat_migrates_home_balances_with_existing_native_journal() {
         use crate::executor::accounting::UsageRecord;
         let (_sandbox, mut gremlin) = chat_gremlin();
-        gremlin.state.patch(
-            &[],
+        patch_state(
+            &gremlin,
             serde_json::json!({
                 "kind": "chat",
                 "token_usage": {"prompt_tokens": 900},
                 "home_starting_usage": {"prompt_tokens": 40},
                 "home_cmd_usage": {"prompt_tokens": 11},
                 "home_outer_usage": {"prompt_tokens": 57}
-            })
-            .as_object()
-            .unwrap(),
+            }),
         );
         let record = UsageRecord {
             corr_id: CorrId::new()
@@ -1942,6 +1952,7 @@ mod tests {
             Some(57)
         );
         assert_native_cmd_native_usage(
+            "home_balances_with_existing_native_journal",
             &mut gremlin,
             "anthropic/session_chat-home-migration",
             [57, 74],
@@ -1956,11 +1967,9 @@ mod tests {
         use crate::executor::accounting::UsageRecord;
         use crate::executor::stage_boundary::StageInvocation;
         let (_sandbox, mut gremlin) = chat_gremlin();
-        gremlin.state.patch(
-            &[],
-            serde_json::json!({"kind": "chat", "session_chat_outer_usage": {"prompt_tokens": 900}})
-                .as_object()
-                .unwrap(),
+        patch_state(
+            &gremlin,
+            serde_json::json!({"kind": "chat", "session_chat_outer_usage": {"prompt_tokens": 900}}),
         );
         let corr = CorrId::new()
             .with_run(gremlin.id.as_str())
@@ -1989,39 +1998,24 @@ mod tests {
             }),
         );
         gremlin.model_override = Some(spec.into());
-        let mut node = chat_node(1, CHAT_A).await;
-        let ExecutorStage::Agent { model, .. } = &mut node else {
-            unreachable!()
-        };
-        *model = Some(ModelURI::parse(spec).unwrap());
+        let node = modeled_chat_node(1, spec).await;
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
         let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
             .await
             .unwrap();
-        let mut terminal = vec![];
-        while let Ok(event) = rx.try_recv() {
-            if let EventKind::Done { usage, .. } = event.kind() {
-                terminal.push(usage.as_ref().unwrap().prompt_tokens.unwrap());
-            }
-        }
+        let terminal = terminal_prompt_tokens(&mut rx);
         assert_eq!(terminal, [6]);
-        assert_eq!(
-            gremlin.state.read_field("token_usage").unwrap()["prompt_tokens"],
-            606
-        );
+        assert_eq!(state_prompt_tokens(&gremlin, "token_usage"), 606);
     }
 
-    #[tokio::test]
-    async fn cmd_completed_usage_records_one_stage_row_and_one_run_increment() {
+    async fn assert_completed_cmd_usage(case: &str) {
         use crate::executor::stage_boundary::StageInvocation;
         let (_sandbox, mut gremlin) = chat_gremlin();
         let prior = serde_json::json!({"turns": 4, "prompt_tokens": 100, "completion_tokens": 20});
-        gremlin.state.patch(
-            &[],
-            serde_json::json!({"kind": "chat", "token_usage": prior, "session_chat_outer_usage": prior})
-                .as_object()
-                .unwrap(),
+        patch_state(
+            &gremlin,
+            serde_json::json!({"kind": "chat", "token_usage": prior, "session_chat_outer_usage": prior}),
         );
         let spec = "cmd/completed-usage-test";
         install_test_backend(spec, Arc::new(CmdUsageBackend));
@@ -2034,34 +2028,38 @@ mod tests {
             .await
             .unwrap();
         let expected = serde_json::json!({"turns": 6, "prompt_tokens": 111, "completion_tokens": 27, "cached_input_tokens": 0, "reasoning_tokens": 3});
-        assert_eq!(gremlin.state.read_field("token_usage").unwrap(), expected);
+        assert_eq!(
+            gremlin.state.read_field("token_usage").unwrap(),
+            expected,
+            "case {case}"
+        );
         let mut rows_blob = gremlin
             .state
             .store_ref()
             .open("token_usage.jsonl", state::BlobMode::Read)
             .unwrap();
-        let mut rows = String::new();
-        std::io::Read::read_to_string(&mut rows_blob, &mut rows).unwrap();
-        let rows: Vec<serde_json::Value> = rows
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = usage_rows(&mut rows_blob);
         assert_eq!(
             rows,
             [
                 serde_json::json!({"stage": "nested.chat-0001", "turns": 2, "prompt_tokens": 11, "completion_tokens": 7, "cached_input_tokens": 0, "reasoning_tokens": 3})
-            ]
+            ],
+            "case {case}"
         );
         let mut done = 0;
         while let Ok(event) = rx.try_recv() {
             if let EventKind::Done { usage, text, .. } = event.kind() {
-                assert_eq!(event.corr_id(), &invocation.corr_id());
-                assert_eq!(text, "cmd usage reply");
-                assert_eq!(serde_json::to_value(usage).unwrap(), expected);
+                assert_eq!(event.corr_id(), &invocation.corr_id(), "case {case}");
+                assert_eq!(text, "cmd usage reply", "case {case}");
+                assert_eq!(
+                    serde_json::to_value(usage).unwrap(),
+                    expected,
+                    "case {case}"
+                );
                 done += 1;
             }
         }
-        assert_eq!(done, 1);
+        assert_eq!(done, 1, "case {case}");
     }
 
     struct FailedCmdUsageBackend {
@@ -2114,7 +2112,7 @@ mod tests {
         }
     }
 
-    async fn assert_failed_cmd_usage(snapshots: bool, cancelled: bool) {
+    async fn assert_failed_cmd_usage(case: &str, snapshots: bool, cancelled: bool) {
         use crate::executor::stage_boundary::StageInvocation;
         let (_sandbox, mut gremlin) = chat_gremlin();
         let prior_run = serde_json::json!({
@@ -2127,14 +2125,12 @@ mod tests {
             "turns": 8, "prompt_tokens": 200, "completion_tokens": 40,
             "cached_input_tokens": 12
         });
-        gremlin.state.patch(
-            &[],
+        patch_state(
+            &gremlin,
             serde_json::json!({
                 "kind": "chat", "token_usage": prior_run,
                 "session_chat_cmd_usage": prior_cmd, "session_chat_outer_usage": prior_outer
-            })
-            .as_object()
-            .unwrap(),
+            }),
         );
         let spec = format!("cmd/failed-usage-{snapshots}-{cancelled}");
         install_test_backend(
@@ -2153,13 +2149,13 @@ mod tests {
             .await
             .unwrap_err();
         if cancelled {
-            assert!(matches!(error, RunError::Cancelled), "{error}");
+            assert!(matches!(error, RunError::Cancelled), "case {case}: {error}");
         } else {
             assert!(
                 error
                     .to_string()
                     .contains("command failed after partial usage"),
-                "{error}"
+                "case {case}: {error}"
             );
         }
         assert_eq!(
@@ -2167,7 +2163,8 @@ mod tests {
                 .state
                 .read_field("session_chat_outer_usage")
                 .unwrap(),
-            prior_outer
+            prior_outer,
+            "case {case}"
         );
         let expected_run = if snapshots {
             serde_json::json!({
@@ -2187,11 +2184,13 @@ mod tests {
         };
         assert_eq!(
             gremlin.state.read_field("token_usage").unwrap(),
-            expected_run
+            expected_run,
+            "case {case}"
         );
         assert_eq!(
             gremlin.state.read_field("session_chat_cmd_usage").unwrap(),
-            expected_cmd
+            expected_cmd,
+            "case {case}"
         );
         let rows_blob = gremlin
             .state
@@ -2199,64 +2198,82 @@ mod tests {
             .open("token_usage.jsonl", state::BlobMode::Read);
         if snapshots {
             let mut rows_blob = rows_blob.unwrap();
-            let mut rows = String::new();
-            std::io::Read::read_to_string(&mut rows_blob, &mut rows).unwrap();
-            let rows: Vec<serde_json::Value> = rows
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let rows = usage_rows(&mut rows_blob);
             assert_eq!(
                 rows,
                 [serde_json::json!({
                     "stage": "nested.chat-0001", "turns": 2,
                     "prompt_tokens": 11, "completion_tokens": 7,
                     "cached_input_tokens": 0, "reasoning_tokens": 3
-                })]
+                })],
+                "case {case}"
             );
         } else {
             match rows_blob {
                 Err(state::StateError::Io(error)) => assert_eq!(
                     error.kind(),
                     std::io::ErrorKind::NotFound,
-                    "unexpected error opening usage ledger: {error}"
+                    "case {case}: unexpected error opening usage ledger: {error}"
                 ),
-                Err(error) => panic!("unexpected error opening usage ledger: {error}"),
-                Ok(_) => panic!("no snapshot must not create a usage ledger"),
+                Err(error) => panic!("case {case}: unexpected error opening usage ledger: {error}"),
+                Ok(_) => panic!("case {case}: no snapshot must not create a usage ledger"),
             }
         }
         let mut seen_snapshots = 0;
         loop {
             match rx.try_recv() {
                 Ok(event) => match event.kind() {
-                    EventKind::Done { .. } => panic!("failed command emitted Done"),
+                    EventKind::Done { .. } => panic!("case {case}: failed command emitted Done"),
                     EventKind::TokenUsage { .. } => seen_snapshots += 1,
                     _ => {}
                 },
                 Err(TryRecvError::Empty) => break,
-                Err(error) => panic!("event subscription failed: {error}"),
+                Err(error) => panic!("case {case}: event subscription failed: {error}"),
             }
         }
-        assert_eq!(seen_snapshots, if snapshots { 2 } else { 0 });
+        assert_eq!(seen_snapshots, if snapshots { 2 } else { 0 }, "case {case}");
     }
 
+    // Success without usage is covered separately by
+    // cmd_chat_success_emits_one_done_with_output_and_invocation: run an actual command,
+    // verify no model usage/ledger/command balance, preserve the outer balance, then
+    // check the single Done's output, usage, and invocation correlation.
     #[tokio::test]
-    async fn cmd_failure_accumulates_only_last_usage_snapshot_once() {
-        assert_failed_cmd_usage(true, false).await;
-    }
-
-    #[tokio::test]
-    async fn cmd_failure_without_usage_preserves_balances_and_has_no_row() {
-        assert_failed_cmd_usage(false, false).await;
-    }
-
-    #[tokio::test]
-    async fn cmd_cancellation_accumulates_only_last_usage_snapshot_once() {
-        assert_failed_cmd_usage(true, true).await;
-    }
-
-    #[tokio::test]
-    async fn cmd_cancellation_without_usage_preserves_balances_and_has_no_row() {
-        assert_failed_cmd_usage(false, true).await;
+    async fn cmd_usage_outcome_cases() {
+        let cases = [
+            (
+                "cmd_completed_usage_records_one_stage_row_and_one_run_increment",
+                true,
+                None,
+            ),
+            (
+                "cmd_failure_accumulates_only_last_usage_snapshot_once",
+                true,
+                Some(false),
+            ),
+            (
+                "cmd_failure_without_usage_preserves_balances_and_has_no_row",
+                false,
+                Some(false),
+            ),
+            (
+                "cmd_cancellation_accumulates_only_last_usage_snapshot_once",
+                true,
+                Some(true),
+            ),
+            (
+                "cmd_cancellation_without_usage_preserves_balances_and_has_no_row",
+                false,
+                Some(true),
+            ),
+        ];
+        for (name, snapshots, cancelled) in cases {
+            if let Some(cancelled) = cancelled {
+                assert_failed_cmd_usage(name, snapshots, cancelled).await;
+            } else {
+                assert_completed_cmd_usage(name).await;
+            }
+        }
     }
 
     async fn assert_cmd_done_events(spec: &str, is_chat: bool, succeeds: bool) {
@@ -2304,13 +2321,32 @@ mod tests {
             gremlin.state.read_field("token_usage").is_none(),
             "plain commands must not invent model usage"
         );
+        assert!(
+            gremlin.state.read_field("session_chat_cmd_usage").is_none(),
+            "plain commands must not create a command usage balance"
+        );
+        match gremlin
+            .state
+            .store_ref()
+            .open("token_usage.jsonl", state::BlobMode::Read)
+        {
+            Err(state::StateError::Io(error)) => assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "unexpected error opening usage ledger: {error}"
+            ),
+            Err(error) => panic!("unexpected error opening usage ledger: {error}"),
+            Ok(_) => panic!("plain commands must not create a usage ledger"),
+        }
         if is_chat {
             assert_eq!(
                 gremlin
                     .state
                     .read_field("session_chat_outer_usage")
-                    .unwrap()["prompt_tokens"],
-                17
+                    .unwrap(),
+                serde_json::json!({
+                    "turns": 3, "prompt_tokens": 17, "completion_tokens": 0
+                })
             );
         }
         let mut done = Vec::new();
@@ -2499,7 +2535,12 @@ mod tests {
         assert_cancelled_chat_recovery(true).await;
     }
 
-    async fn capture_dispatch(name: &str, replacement: bool, expected: &str) -> RunParams {
+    async fn capture_dispatch(
+        case: &str,
+        name: &str,
+        replacement: bool,
+        expected: &str,
+    ) -> RunParams {
         let stage = AgentBuilder::new(name)
             .prompt("hi")
             .option("model", "old-prepared-model")
@@ -2531,23 +2572,23 @@ mod tests {
         );
         let error = run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
             .await
-            .expect_err("capture backend deliberately fails");
-        assert!(error.to_string().contains(CAPTURED), "{error}");
+            .expect_err(&format!("case {case}: capture backend deliberately fails"));
+        assert!(error.to_string().contains(CAPTURED), "case {case}: {error}");
         let params = backend
             .0
             .lock()
             .unwrap()
             .take()
-            .expect("backend was invoked");
-        assert_eq!(params.model.as_deref(), Some(expected));
+            .unwrap_or_else(|| panic!("case {case}: backend was invoked"));
+        assert_eq!(params.model.as_deref(), Some(expected), "case {case}");
         params
     }
 
-    async fn assert_replacement_dispatch(name: &str, expected: &str) {
-        let params = capture_dispatch(name, true, expected).await;
-        let selector = params
-            .task_models
-            .expect("replacement installs a selector even without task overrides");
+    async fn assert_replacement_dispatch(case: &str, name: &str, expected: &str) {
+        let params = capture_dispatch(case, name, true, expected).await;
+        let selector = params.task_models.unwrap_or_else(|| {
+            panic!("case {case}: replacement installs a selector even without task overrides")
+        });
         let parent = TaskModel {
             model: rig_core::test_utils::MockCompletionModel::from_turns([]).erase(),
             backend: None,
@@ -2561,27 +2602,50 @@ mod tests {
             .model_for(TaskKind::Implement, &parent)
             .await
             .unwrap_err();
-        assert!(error.contains(&format!("cmd/{expected}")), "{error}");
+        assert!(
+            error.contains(&format!("cmd/{expected}")),
+            "case {case}: {error}"
+        );
     }
 
     #[tokio::test]
-    async fn replacement_default_overrides_prepared_model_at_dispatch() {
-        assert_replacement_dispatch("writer", "run-agent-new-default").await;
-    }
-
-    #[tokio::test]
-    async fn replacement_exact_overrides_prepared_model_at_dispatch() {
-        assert_replacement_dispatch("review-exact", "run-agent-new-exact").await;
-    }
-
-    #[tokio::test]
-    async fn replacement_prefix_overrides_prepared_model_at_dispatch() {
-        assert_replacement_dispatch("review-leaf", "run-agent-new-prefix").await;
-    }
-
-    #[tokio::test]
-    async fn no_replacement_preserves_prepared_model_at_dispatch() {
-        let params = capture_dispatch("writer", false, "old-prepared-model").await;
-        assert!(params.task_models.is_none());
+    async fn replacement_dispatch_cases() {
+        let cases = [
+            (
+                "replacement_default_overrides_prepared_model_at_dispatch",
+                "writer",
+                true,
+                "run-agent-new-default",
+            ),
+            (
+                "replacement_exact_overrides_prepared_model_at_dispatch",
+                "review-exact",
+                true,
+                "run-agent-new-exact",
+            ),
+            (
+                "replacement_prefix_overrides_prepared_model_at_dispatch",
+                "review-leaf",
+                true,
+                "run-agent-new-prefix",
+            ),
+            (
+                "no_replacement_preserves_prepared_model_at_dispatch",
+                "writer",
+                false,
+                "old-prepared-model",
+            ),
+        ];
+        for (name, stage, replacement, expected) in cases {
+            if replacement {
+                assert_replacement_dispatch(name, stage, expected).await;
+            } else {
+                let params = capture_dispatch(name, stage, false, expected).await;
+                assert!(
+                    params.task_models.is_none(),
+                    "case {name}: unexpected task models"
+                );
+            }
+        }
     }
 }

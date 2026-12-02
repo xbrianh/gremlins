@@ -9,17 +9,28 @@ use gremlins::events::EventKind;
 use ratatui::backend::TestBackend;
 use serde_json::json;
 
-fn run(id: &str) -> Target {
+fn identity_draft(app: &mut App, text: &str, cursor: usize) {
+    app.replace_input(text);
+    app.input_cursor = cursor;
+}
+
+fn identity_running_turn(app: &mut App, target: &Target, turn: &str) {
+    app.conversations.begin_session_chat_turn(turn.into());
+    app.set_conversation_status(target.clone(), ConversationStatus::Running);
+    app.active_request = true;
+}
+
+fn identity_target(id: &str) -> Target {
     Target::Run { run_id: id.into() }
 }
 
-fn live_area(app: &App) -> LiveArea<TestBackend> {
+fn identity_live_area(app: &App) -> LiveArea<TestBackend> {
     let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
     screen_app::sync_app_state(&mut live, app);
     live
 }
 
-fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
+fn identity_rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
     screen_app::compose(live, app, None).unwrap();
     let buffer = live.backend().buffer();
     let area = buffer.area;
@@ -33,19 +44,36 @@ fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
         .join("\n")
 }
 
+fn identity_event(
+    app: &mut App,
+    live: &mut LiveArea<TestBackend>,
+    event: EventKind,
+    turn: Option<&str>,
+) {
+    apply_session_chat_event(
+        app,
+        live,
+        &mut SessionChatInterrupt::default(),
+        event,
+        turn.map(str::to_owned),
+        None,
+    )
+    .unwrap();
+}
+
 #[test]
 fn reserved_identity_and_acknowledgments_preserve_turn_ownership() {
     for completed in [false, true] {
         let mut app = App::new();
         let id = app.chat_run_id.as_deref().expect("preinstall identity");
         assert!(!id.is_empty());
-        let original = run(id);
+        let original = identity_target(id);
         assert_eq!(app.selected_target, original);
         assert_eq!(app.session_chat_target(), original);
         assert_eq!(app.conversations.session_chat_target(), &original);
         assert!(app.is_session_chat(&original));
         assert_eq!(app.conversation_status(&original), ConversationStatus::Idle);
-        let mut live = live_area(&app);
+        let mut live = identity_live_area(&app);
         app.conversations.begin_session_chat_turn("latest".into());
         if completed {
             app.conversations.retire_session_chat_turn();
@@ -59,7 +87,7 @@ fn reserved_identity_and_acknowledgments_preserve_turn_ownership() {
             assert_eq!(
                 app.session_chat_target(),
                 if turn == "latest" {
-                    run("replacement")
+                    identity_target("replacement")
                 } else {
                     original.clone()
                 }
@@ -76,13 +104,13 @@ fn reserved_identity_and_acknowledgments_preserve_turn_ownership() {
 #[test]
 fn aggregate_inline_watch_routes_child_frames_by_subscription() {
     let mut app = App::new();
-    let mut live = live_area(&app);
+    let mut live = identity_live_area(&app);
     app.watch_following = Some("pipeline-root".into());
     live.show_runs();
     let frame = json!({"type":"transport_error", "run_id":"child-run", "reason":"child failure"});
-    super::apply_watch_frame(&mut app, &mut live, &frame, 8, &Some(9));
+    crate::tui::apply_watch_frame(&mut app, &mut live, &frame, 8, &Some(9));
     assert!(app.watch_follow_error.is_none());
-    super::apply_watch_frame(&mut app, &mut live, &frame, 9, &Some(9));
+    crate::tui::apply_watch_frame(&mut app, &mut live, &frame, 9, &Some(9));
     assert_eq!(app.watch_follow_error.as_deref(), Some("child failure"));
 }
 
@@ -90,12 +118,10 @@ fn aggregate_inline_watch_routes_child_frames_by_subscription() {
 fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() {
     let mut app = App::new();
     let target = app.session_chat_target();
-    let mut live = live_area(&app);
+    let mut live = identity_live_area(&app);
     app.conversations.begin_session_chat_turn("earlier".into());
     app.conversations.retire_session_chat_turn();
-    app.conversations.begin_session_chat_turn("current".into());
-    app.set_conversation_status(target.clone(), ConversationStatus::Running);
-    app.active_request = true;
+    identity_running_turn(&mut app, &target, "current");
     live.submit_prompt("current prompt".into());
     live.push_response("current response");
     for event in [
@@ -109,15 +135,7 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
             turn: None,
         },
     ] {
-        apply_session_chat_event(
-            &mut app,
-            &mut live,
-            &mut SessionChatInterrupt::default(),
-            event,
-            Some("earlier".into()),
-            None,
-        )
-        .unwrap();
+        identity_event(&mut app, &mut live, event, Some("earlier"));
         assert_eq!(app.conversations.session_chat_turn(), Some("current"));
         assert!(app.active_request);
         assert_eq!(
@@ -125,37 +143,31 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
             ConversationStatus::Running
         );
         assert!(live.target_has_current_turn(&target));
-        let text = rendered(&app, &mut live);
+        let text = identity_rendered(&app, &mut live);
         assert!(text.contains("current prompt") && text.contains("current response"));
         for rejected in ["stale completion", "stale summary", "failed stale"] {
             assert!(!text.contains(rejected));
         }
     }
-    apply_session_chat_event(
+    identity_event(
         &mut app,
         &mut live,
-        &mut SessionChatInterrupt::default(),
         EventKind::Error {
             message: "failed current".into(),
             turn: None,
         },
-        Some("current".into()),
-        None,
-    )
-    .unwrap();
+        Some("current"),
+    );
     assert!(app.conversations.session_chat_turn().is_none());
-    assert!(rendered(&app, &mut live).contains("failed current"));
-    apply_session_chat_event(
+    assert!(identity_rendered(&app, &mut live).contains("failed current"));
+    identity_event(
         &mut app,
         &mut live,
-        &mut SessionChatInterrupt::default(),
         EventKind::TurnStarted {
             stage_run_id: "stage".into(),
         },
-        Some("current".into()),
-        None,
-    )
-    .unwrap();
+        Some("current"),
+    );
     assert!(app.conversations.session_chat_turn().is_none());
 }
 
@@ -166,19 +178,16 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
         app.set_chat_run_id("retired".into());
         app.set_chat_run_id("current".into());
         app.select_composer(app.session_chat_target());
-        let mut live = live_area(&app);
+        let mut live = identity_live_area(&app);
         let target = app.session_chat_target();
         if active {
-            app.conversations.begin_session_chat_turn("current".into());
-            app.set_conversation_status(target.clone(), ConversationStatus::Running);
-            app.active_request = true;
+            identity_running_turn(&mut app, &target, "current");
             live.submit_prompt("current prompt".into());
             live.push_response("current response");
         }
         let status = app.conversation_status(&target);
-        screen_app::select_conversation(&mut live, &mut app, run("other"));
-        app.replace_input("other draft");
-        app.input_cursor = 2;
+        screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
+        identity_draft(&mut app, "other draft", 2);
         for id in if routed {
             vec!["retired", "current"]
         } else {
@@ -189,7 +198,7 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
                 turn: None,
             };
             if routed {
-                super::apply_routed_chat_event(
+                crate::tui::apply_routed_chat_event(
                     &mut app,
                     &mut live,
                     &mut SessionChatInterrupt::default(),
@@ -199,29 +208,21 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
                 )
                 .unwrap();
             } else {
-                apply_session_chat_event(
-                    &mut app,
-                    &mut live,
-                    &mut SessionChatInterrupt::default(),
-                    event,
-                    None,
-                    None,
-                )
-                .unwrap();
+                identity_event(&mut app, &mut live, event, None);
             }
-            assert_eq!(app.selected_target, run("other"));
+            assert_eq!(app.selected_target, identity_target("other"));
             assert_eq!(app.input.text(), "other draft");
             assert_eq!(app.input_cursor, 2);
             if routed && id == "retired" {
                 screen_app::select_conversation(&mut live, &mut app, target.clone());
-                assert!(!rendered(&app, &mut live)
+                assert!(!identity_rendered(&app, &mut live)
                     .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
-                screen_app::select_conversation(&mut live, &mut app, run("other"));
-                assert_eq!(app.selected_target, run("other"));
+                screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
+                assert_eq!(app.selected_target, identity_target("other"));
                 assert_eq!(app.input.text(), "other draft");
                 assert_eq!(app.input_cursor, 2);
             }
-            assert!(!rendered(&app, &mut live)
+            assert!(!identity_rendered(&app, &mut live)
                 .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
             assert_eq!(
                 app.conversations.session_chat_turn(),
@@ -230,12 +231,11 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
             assert_eq!(app.conversation_status(&target), status);
             assert_eq!(live.target_has_current_turn(&target), active);
         }
-        screen_app::select_conversation(&mut live, &mut app, run("retired"));
-        assert!(
-            !rendered(&app, &mut live).contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE)
-        );
+        screen_app::select_conversation(&mut live, &mut app, identity_target("retired"));
+        assert!(!identity_rendered(&app, &mut live)
+            .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
         screen_app::select_conversation(&mut live, &mut app, target);
-        let text = rendered(&app, &mut live);
+        let text = identity_rendered(&app, &mut live);
         assert!(text.contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
         if active {
             assert!(app.active_request);
@@ -247,19 +247,19 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
 #[test]
 fn reset_preserves_background_attachment() {
     let mut app = App::new();
-    let mut live = live_area(&app);
-    let mut attachment = super::Attachment {
-        target: Some(run("background")),
+    let mut live = identity_live_area(&app);
+    let mut attachment = crate::tui::Attachment {
+        target: Some(identity_target("background")),
         subscription: Some(42),
         ..Default::default()
     };
-    assert!(super::initiate_session_reset(
+    assert!(crate::tui::initiate_session_reset(
         &mut app,
         &mut live,
         &mut attachment
     ));
     assert_eq!(attachment.subscription, Some(42));
-    assert_eq!(attachment.target, Some(run("background")));
+    assert_eq!(attachment.target, Some(identity_target("background")));
     assert_eq!(attachment.generation, 0);
 }
 
@@ -268,27 +268,22 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
     for selected in ["source", "destination", "other"] {
         let mut app = App::new();
         let source = app.session_chat_target();
-        let destination = run("replacement");
-        let mut live = live_area(&app);
-        app.conversations.begin_session_chat_turn("turn".into());
-        app.set_conversation_status(source.clone(), ConversationStatus::Running);
-        app.active_request = true;
+        let destination = identity_target("replacement");
+        let mut live = identity_live_area(&app);
+        identity_running_turn(&mut app, &source, "turn");
         app.chat_model = Some("source-model".into());
-        app.replace_input("source draft");
-        app.input_cursor = 3;
+        identity_draft(&mut app, "source draft", 3);
         live.push_transcript_line("source transcript".into());
         screen_app::select_conversation(&mut live, &mut app, destination.clone());
         app.chat_model = Some("destination-model".into());
-        app.replace_input("destination draft");
-        app.input_cursor = 5;
+        identity_draft(&mut app, "destination draft", 5);
         live.push_transcript_line("destination transcript".into());
         assert!(!app.active_request);
         match selected {
             "source" => screen_app::select_conversation(&mut live, &mut app, source.clone()),
             "other" => {
-                screen_app::select_conversation(&mut live, &mut app, run("other"));
-                app.replace_input("other draft");
-                app.input_cursor = 2;
+                screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
+                identity_draft(&mut app, "other draft", 2);
             }
             _ => {}
         }
@@ -321,7 +316,7 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
         assert_eq!(
             app.selected_target,
             if selected == "other" {
-                run("other")
+                identity_target("other")
             } else {
                 destination.clone()
             }
@@ -341,16 +336,16 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
             assert_eq!(app.input_cursor, 5);
             assert!(app.active_request);
             assert_eq!(app.chat_model.as_deref(), Some("source-model"));
-            let text = rendered(&app, &mut live);
+            let text = identity_rendered(&app, &mut live);
             assert!(text.contains("source transcript"));
             assert!(!text.contains("destination transcript"));
-            screen_app::select_conversation(&mut live, &mut app, run("other"));
+            screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
             screen_app::select_conversation(&mut live, &mut app, destination.clone());
         }
         screen_app::select_conversation(&mut live, &mut app, source);
         assert!(app.input.is_empty());
         assert_eq!(app.input_cursor, 0);
-        assert!(!rendered(&app, &mut live).contains("source transcript"));
+        assert!(!identity_rendered(&app, &mut live).contains("source transcript"));
     }
 }
 
@@ -358,13 +353,12 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
 fn parked_chat_model_reply_is_restored_on_conversation_selection() {
     let mut app = App::new();
     let session = app.session_chat_target();
-    let other = run("other");
-    let mut live = live_area(&app);
+    let other = identity_target("other");
+    let mut live = identity_live_area(&app);
     app.chat_model = Some("old-model".into());
     screen_app::select_conversation(&mut live, &mut app, other.clone());
     app.chat_model = Some("other-model".into());
-    app.replace_input("other draft");
-    app.input_cursor = 4;
+    identity_draft(&mut app, "other draft", 4);
     live.set_target_chat_model(&session, Some("queried-model".into()));
     assert_eq!(app.selected_target, other);
     assert_eq!(app.chat_model.as_deref(), Some("other-model"));

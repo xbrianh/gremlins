@@ -3402,6 +3402,15 @@ mod tests {
     // Intentionally generic backend key.
     const TEST_MAP: &str = "test_map";
 
+    fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
+        let path = seed(sandbox, "gr-test");
+        let data = StateData::open("gr-test").unwrap();
+        let mut fields = Map::new();
+        fields.insert("attempt".into(), Value::String("a1".into()));
+        data.patch(&[], &fields);
+        (path, data)
+    }
+
     fn seed(sandbox: &crate::test_support::Sandbox, gremlin_id: &str) -> PathBuf {
         let state_dir = sandbox
             .path()
@@ -3559,11 +3568,7 @@ mod tests {
     #[test]
     fn patch_merges_and_deletes() {
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
             let mut fields = Map::new();
             fields.insert("stage".into(), Value::String("review".into()));
             d.patch(&["sub_stage".into()], &fields);
@@ -3672,11 +3677,7 @@ mod tests {
         // Many threads race to write the same bail file; exactly one payload
         // must win and no temporary files may be left behind.
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
 
             let handles: Vec<_> = (0..16)
                 .map(|i| {
@@ -3717,11 +3718,7 @@ mod tests {
     #[test]
     fn stage_error_keeps_non_string_values() {
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
             let state_dir = sf.parent().unwrap();
             std::fs::write(
                 state_dir.join("bail_a1.json"),
@@ -4010,11 +4007,7 @@ mod tests {
     #[test]
     fn clear_stage_error_removes_bail_file() {
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
             d.record_stage_error("other", "boom");
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("bail_a1.json").exists());
@@ -4118,6 +4111,15 @@ mod tests {
         let artifact_dir = tmp.path().join("artifacts");
         std::fs::create_dir_all(&artifact_dir).unwrap();
         (tmp, artifact_dir)
+    }
+
+    fn directory_entries(parent: &Path) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
     }
 
     async fn write_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
@@ -4382,63 +4384,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_join_registry_identity() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "k1", "v").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let count = store.join(&other, Collision::Error, None).await.unwrap();
-        assert_eq!(count, 1);
-        // The key is registered and its content is accessible.
-        assert!(store.is_registered("artifact://k1").await);
-        assert_eq!(store.content("artifact://k1", None).await.unwrap(), "v");
-    }
-
-    #[tokio::test]
-    async fn test_join_registry_with_prefix() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "child", "v").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let count = store
-            .join(&other, Collision::Error, Some("parent"))
-            .await
-            .unwrap();
-        // Both the prefixed key and the original key are registered.
-        assert!(count >= 1);
-        assert!(store.is_registered("artifact://parent/child").await);
-        assert!(store.is_registered("artifact://child").await);
-    }
-
-    #[tokio::test]
-    async fn test_join_registry_with_file_copy() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (tmp2, other_dir) = setup_registry();
-        let _ = &tmp2;
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        let src_file = write_file(&other, "note.txt", "hello").await;
-        assert!(Path::new(&src_file).exists());
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let count = store.join(&other, Collision::Error, None).await.unwrap();
-        assert_eq!(count, 1);
-        let stored = store.data_uri("artifact://note.txt").await.unwrap();
-        let p = PathBuf::from(stored);
-        assert!(p.exists());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello");
+    async fn test_join_registry_cases() {
+        let cases = [
+            ("identity", "k1", "v", None),
+            ("with_prefix", "child", "v", Some("parent")),
+            ("with_file_copy", "note.txt", "hello", None),
+        ];
+        for (name, key, value, prefix) in cases {
+            let (_tmp, artifact_dir) = setup_registry();
+            let (_other_tmp, other_dir) = setup_registry();
+            let other = FileSystemStateStore::from_path(other_dir.parent().unwrap().to_path_buf());
+            let src_file = write_file(&other, key, value).await;
+            assert!(Path::new(&src_file).exists(), "{name}: source file");
+            let store =
+                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
+            let count = store.join(&other, Collision::Error, prefix).await.unwrap();
+            if let Some(prefix) = prefix {
+                assert!(count >= 1, "{name}: count");
+                assert!(
+                    store
+                        .is_registered(&format!("artifact://{prefix}/{key}"))
+                        .await,
+                    "{name}: prefixed key"
+                );
+            } else {
+                assert_eq!(count, 1, "{name}: count");
+            }
+            let uri = format!("artifact://{key}");
+            assert!(store.is_registered(&uri).await, "{name}: original key");
+            assert_eq!(
+                store.content(&uri, None).await.unwrap(),
+                value,
+                "{name}: content"
+            );
+            let p = PathBuf::from(store.data_uri(&uri).await.unwrap());
+            assert!(p.exists(), "{name}: destination file");
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                value,
+                "{name}: copied content"
+            );
+        }
     }
 
     // --- join: dangling-reference regression test ---
@@ -4468,172 +4454,200 @@ mod tests {
     // --- join: collision mode tests ---
 
     #[tokio::test]
-    async fn test_join_collision_error() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "dup", "from-other").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        // Pre-register the same key in the destination.
-        write_file(&store, "dup", "existing").await;
-
-        let err = store
-            .join(&other, Collision::Error, None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("duplicate artifact"));
-    }
-
-    #[tokio::test]
-    async fn test_join_collision_ignore() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "dup", "from-other").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "dup", "existing").await;
-
-        let count = store.join(&other, Collision::Ignore, None).await.unwrap();
-        // The duplicate key was skipped.
-        assert_eq!(count, 0);
-        // The existing value is preserved.
-        let content = store.content("artifact://dup", None).await.unwrap();
-        assert_eq!(content, "existing");
+    async fn test_join_collision_cases() {
+        let cases = [("error", Collision::Error), ("ignore", Collision::Ignore)];
+        for (name, collision) in cases {
+            let (_tmp, artifact_dir) = setup_registry();
+            let (_other_tmp, other_dir) = setup_registry();
+            let other = FileSystemStateStore::from_path(other_dir.parent().unwrap().to_path_buf());
+            write_file(&other, "dup", "from-other").await;
+            let store =
+                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
+            write_file(&store, "dup", "existing").await;
+            let result = store.join(&other, collision, None).await;
+            match collision {
+                Collision::Error => assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("duplicate artifact"),
+                    "{name}: duplicate error"
+                ),
+                Collision::Ignore => {
+                    assert_eq!(result.unwrap(), 0, "{name}: duplicate skipped");
+                    assert_eq!(
+                        store.content("artifact://dup", None).await.unwrap(),
+                        "existing",
+                        "{name}: existing content"
+                    );
+                }
+            }
+        }
     }
 
     // --- checkout tests ---
 
     #[tokio::test]
-    async fn test_filesystem_checkout_subset() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "a", "content-a").await;
-        write_file(&store, "b", "content-b").await;
-        write_file(&store, "c", "content-c").await;
-
-        let Checkout {
-            store: localized,
-            artifact_dir: _,
-        } = store
-            .checkout_registry(&["artifact://a".to_string(), "artifact://c".to_string()])
-            .await
-            .unwrap();
-
-        assert!(localized.is_registered("artifact://a").await);
-        assert!(!localized.is_registered("artifact://b").await);
-        assert!(localized.is_registered("artifact://c").await);
-
-        assert_eq!(
-            localized.content("artifact://a", None).await.unwrap(),
-            "content-a"
-        );
-        assert_eq!(
-            localized.content("artifact://c", None).await.unwrap(),
-            "content-c"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_filesystem_checkout_empty_keys() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "a", "content-a").await;
-
-        let Checkout {
-            store: localized,
-            artifact_dir: _,
-        } = store.checkout_registry(&[]).await.unwrap();
-        assert!(localized.keys().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_filesystem_checkout_isolated_directory() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "secret", "classified").await;
-
-        let Checkout {
-            store: _localized,
-            artifact_dir,
-        } = store
-            .checkout_registry(&["artifact://secret".to_string()])
-            .await
-            .unwrap();
-
-        // The checkout lives in a different directory from the source.
-        assert_ne!(artifact_dir, store.artifact_dir());
-        assert!(!artifact_dir.starts_with(store.artifact_dir()));
+    async fn test_filesystem_checkout_cases() {
+        let cases = [
+            (
+                "subset",
+                vec![("a", "content-a"), ("b", "content-b"), ("c", "content-c")],
+                vec!["a", "c"],
+            ),
+            ("empty_keys", vec![("a", "content-a")], vec![]),
+            (
+                "isolated_directory",
+                vec![("secret", "classified")],
+                vec!["secret"],
+            ),
+        ];
+        for (name, files, selected) in cases {
+            let (_tmp, artifact_dir) = setup_registry();
+            let store =
+                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
+            for (key, value) in &files {
+                write_file(&store, key, value).await;
+            }
+            let keys: Vec<_> = selected
+                .iter()
+                .map(|key| format!("artifact://{key}"))
+                .collect();
+            let Checkout {
+                store: localized,
+                artifact_dir,
+            } = store.checkout_registry(&keys).await.unwrap();
+            for (key, value) in files {
+                let uri = format!("artifact://{key}");
+                assert_eq!(
+                    localized.is_registered(&uri).await,
+                    selected.contains(&key),
+                    "{name}: registration {key}"
+                );
+                if selected.contains(&key) {
+                    assert_eq!(
+                        localized.content(&uri, None).await.unwrap(),
+                        value,
+                        "{name}: content {key}"
+                    );
+                }
+            }
+            if selected.is_empty() {
+                assert!(localized.keys().await.is_empty(), "{name}: empty checkout");
+            }
+            assert_ne!(
+                artifact_dir,
+                store.artifact_dir(),
+                "{name}: different directory"
+            );
+            assert!(
+                !artifact_dir.starts_with(store.artifact_dir()),
+                "{name}: isolated directory"
+            );
+        }
     }
 
     // --- artifact_dir tests ---
 
     #[test]
-    fn fork_to_stage_creates_next_attempt_with_preserved_keys() {
-        with_sandbox(None, |sandbox| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let mut initial = Map::new();
-                initial.insert("id".into(), Value::String("gr-fork".into()));
-                initial.insert("stage".into(), Value::String("build".into()));
-                initial.insert("status".into(), Value::String("stopped".into()));
-                let store = FileSystemStateStore::create("gr-fork", &initial, false).unwrap();
+    fn fork_to_stage_success_cases() {
+        let cases = [
+            ("preserved_keys", "gr-fork", "build", "review"),
+            ("non_hyphenated_id", "mygremlin", "first", "second"),
+        ];
+        for (name, id, initial_stage, target_stage) in cases {
+            with_sandbox(None, |sandbox| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let mut initial = Map::new();
+                    initial.insert("id".into(), Value::String(id.into()));
+                    initial.insert("stage".into(), Value::String(initial_stage.into()));
+                    initial.insert("status".into(), Value::String("stopped".into()));
+                    let store = FileSystemStateStore::create(id, &initial, false).unwrap();
 
-                store.patch_map_entry(
-                    ACTIVE_INVOCATIONS,
-                    "parent",
-                    Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
-                );
-                let ordinary = store.fork("gr-child").await.unwrap();
-                assert!(ordinary.read_field(ACTIVE_INVOCATIONS).is_none());
+                    if name == "preserved_keys" {
+                        store.patch_map_entry(
+                            ACTIVE_INVOCATIONS,
+                            "parent",
+                            Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                        );
+                        let ordinary = store.fork("gr-child").await.unwrap();
+                        assert!(
+                            ordinary.read_field(ACTIVE_INVOCATIONS).is_none(),
+                            "{name}: ordinary fork invocations"
+                        );
+                    }
 
-                let uri_a = Uri::new("artifact".into(), "a".into());
-                let uri_b = Uri::new("artifact".into(), "b".into());
-                store.write_into_registry(&uri_a, "A").await.unwrap();
-                store.write_into_registry(&uri_b, "B").await.unwrap();
+                    let uri_a = Uri::new("artifact".into(), "a".into());
+                    let uri_b = Uri::new("artifact".into(), "b".into());
+                    store.write_into_registry(&uri_a, "A").await.unwrap();
+                    store.write_into_registry(&uri_b, "B").await.unwrap();
 
-                let mut rewind = Map::new();
-                rewind.insert("id".into(), Value::String("gr-fork".into()));
-                rewind.insert("stage".into(), Value::String("review".into()));
-                rewind.insert("status".into(), Value::Null);
-                rewind.insert(
-                    ACTIVE_INVOCATIONS.into(),
-                    store.read_field(ACTIVE_INVOCATIONS).unwrap(),
-                );
+                    let mut rewind = Map::new();
+                    rewind.insert("id".into(), Value::String(id.into()));
+                    rewind.insert("stage".into(), Value::String(target_stage.into()));
+                    rewind.insert("status".into(), Value::Null);
+                    if name == "preserved_keys" {
+                        rewind.insert(
+                            ACTIVE_INVOCATIONS.into(),
+                            store.read_field(ACTIVE_INVOCATIONS).unwrap(),
+                        );
+                    }
 
-                let forked = store
-                    .fork_to_stage(&["artifact://a".to_string()], &rewind)
-                    .await
-                    .unwrap();
+                    let forked = store
+                        .fork_to_stage(&["artifact://a".to_string()], &rewind)
+                        .await
+                        .unwrap();
 
-                let fs = forked
-                    .as_any()
-                    .unwrap()
-                    .downcast_ref::<FileSystemStateStore>()
-                    .unwrap();
-                assert!(fs.root_dir().to_string_lossy().ends_with("gr-fork-0002"));
-                assert_eq!(fs.read_str("stage"), "review");
-                assert!(fs.read_field("status").is_none());
-                assert!(fs.read_field("parallel_attempts").is_none());
-                assert!(fs.read_field(ACTIVE_INVOCATIONS).is_none());
-                assert!(store.read_field(ACTIVE_INVOCATIONS).is_some());
-                assert_eq!(fs.keys().await, vec!["artifact://a".to_string()]);
-                assert_eq!(fs.content("artifact://a", None).await.unwrap(), "A");
-                assert!(!fs.is_registered("artifact://b").await);
+                    let fs = forked
+                        .as_any()
+                        .unwrap()
+                        .downcast_ref::<FileSystemStateStore>()
+                        .unwrap();
+                    let expected = format!("{id}-0002");
+                    assert!(
+                        fs.root_dir().to_string_lossy().ends_with(&expected),
+                        "{name}: next attempt"
+                    );
+                    assert_eq!(fs.read_str("stage"), target_stage, "{name}: stage");
+                    assert!(fs.read_field("status").is_none(), "{name}: status");
+                    assert!(
+                        fs.read_field("parallel_attempts").is_none(),
+                        "{name}: parallel attempts"
+                    );
+                    assert!(
+                        fs.read_field(ACTIVE_INVOCATIONS).is_none(),
+                        "{name}: child invocations"
+                    );
+                    assert_eq!(
+                        store.read_field(ACTIVE_INVOCATIONS).is_some(),
+                        name == "preserved_keys",
+                        "{name}: parent invocations"
+                    );
+                    assert_eq!(
+                        fs.keys().await,
+                        vec!["artifact://a".to_string()],
+                        "{name}: keys"
+                    );
+                    assert_eq!(
+                        fs.content("artifact://a", None).await.unwrap(),
+                        "A",
+                        "{name}: content"
+                    );
+                    assert!(
+                        !fs.is_registered("artifact://b").await,
+                        "{name}: excluded key"
+                    );
+                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    assert!(
+                        reopened.root_dir().to_string_lossy().ends_with(&expected),
+                        "{name}: latest attempt"
+                    );
 
-                let _ = sandbox;
+                    let _ = sandbox;
+                });
             });
-        });
+        }
     }
 
     #[test]
@@ -4731,14 +4745,7 @@ mod tests {
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
-                let entries = || {
-                    let mut paths: Vec<_> = std::fs::read_dir(store.root_dir().parent().unwrap())
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .collect();
-                    paths.sort();
-                    paths
-                };
+                let entries = || directory_entries(store.root_dir().parent().unwrap());
                 let before = entries();
                 let mut rewind = initial.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
@@ -4785,14 +4792,7 @@ mod tests {
                 // Fail while carrying the log, after the replacement was written.
                 std::fs::create_dir(store.root_dir().join("log")).unwrap();
                 let parent = store.root_dir().parent().unwrap();
-                let entries = || {
-                    let mut paths: Vec<_> = std::fs::read_dir(parent)
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .collect();
-                    paths.sort();
-                    paths
-                };
+                let entries = || directory_entries(parent);
                 let before = entries();
                 assert!(store
                     .fork_to_stage_with_definition(&[], &initial, Some(b"replacement"))
@@ -4826,20 +4826,17 @@ mod tests {
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
-                let entries = || {
-                    let mut paths: Vec<_> = std::fs::read_dir(parent_dir.parent().unwrap())
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .collect();
-                    paths.sort();
-                    paths
-                };
+                let entries = || directory_entries(parent_dir.parent().unwrap());
                 let before = entries();
                 let mut rewind = initial.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 let keys = ["artifact://kept".to_string()];
 
-                for definition in [None, Some(b"replacement".as_slice())] {
+                let cases = [
+                    ("legacy", None),
+                    ("replacement", Some(b"replacement".as_slice())),
+                ];
+                for (name, definition) in cases {
                     let result = if definition.is_none() {
                         store.fork_to_stage(&keys, &rewind).await
                     } else {
@@ -4849,77 +4846,36 @@ mod tests {
                     };
                     let error = result.unwrap_err();
                     let error = error.downcast_ref::<std::io::Error>().unwrap();
-                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-                    assert!(error.to_string().contains("exhausted at 9999"));
-                    assert!(!attempt_dir_path(id, 10000).exists());
-                    assert_eq!(entries(), before);
-                    assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+                    assert!(error.to_string().contains("exhausted at 9999"), "{name}");
+                    assert!(!attempt_dir_path(id, 10000).exists(), "{name}");
+                    assert_eq!(entries(), before, "{name}");
+                    assert_eq!(
+                        std::fs::read(store.state_file()).unwrap(),
+                        state_before,
+                        "{name}"
+                    );
                     assert_eq!(
                         std::fs::read(store.registry_path()).unwrap(),
-                        registry_before
+                        registry_before,
+                        "{name}"
                     );
                     assert_eq!(
                         std::fs::read(parent_dir.join("definition.json")).unwrap(),
-                        b"original"
+                        b"original",
+                        "{name}"
                     );
                     assert_eq!(
                         store.content("artifact://kept", None).await.unwrap(),
-                        "preserved"
+                        "preserved",
+                        "{name}"
                     );
                     assert_eq!(
                         FileSystemStateStore::open(id).unwrap().root_dir(),
-                        parent_dir
+                        parent_dir,
+                        "{name}"
                     );
                 }
-            });
-        });
-    }
-
-    #[test]
-    fn fork_to_stage_works_with_non_hyphenated_id() {
-        with_sandbox(None, |sandbox| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                // Gremlin ids like "mygremlin" (no internal hyphen) were
-                // previously rejected by strip_attempt_suffix's `base.contains('-')`
-                // guard, causing fork_to_stage to create a malformed directory.
-                let mut initial = Map::new();
-                initial.insert("id".into(), Value::String("mygremlin".into()));
-                initial.insert("stage".into(), Value::String("first".into()));
-                initial.insert("status".into(), Value::String("stopped".into()));
-                let store = FileSystemStateStore::create("mygremlin", &initial, false).unwrap();
-
-                let uri_a = Uri::new("artifact".into(), "a".into());
-                store.write_into_registry(&uri_a, "A").await.unwrap();
-
-                let mut rewind = Map::new();
-                rewind.insert("id".into(), Value::String("mygremlin".into()));
-                rewind.insert("stage".into(), Value::String("second".into()));
-                rewind.insert("status".into(), Value::Null);
-
-                let forked = store
-                    .fork_to_stage(&["artifact://a".to_string()], &rewind)
-                    .await
-                    .unwrap();
-
-                let fs = forked
-                    .as_any()
-                    .unwrap()
-                    .downcast_ref::<FileSystemStateStore>()
-                    .unwrap();
-                // Should create mygremlin-0002, not mygremlin-0001-0001.
-                assert!(fs.root_dir().to_string_lossy().ends_with("mygremlin-0002"));
-                assert_eq!(fs.read_str("stage"), "second");
-                assert_eq!(fs.keys().await, vec!["artifact://a".to_string()]);
-
-                // Verify open finds the latest attempt.
-                let reopened = FileSystemStateStore::open("mygremlin").unwrap();
-                assert!(reopened
-                    .root_dir()
-                    .to_string_lossy()
-                    .ends_with("mygremlin-0002"));
-
-                let _ = sandbox;
             });
         });
     }

@@ -58,6 +58,11 @@ impl Fixture {
             |_| {},
         )
     }
+    fn claim(&self) -> crate::executor::supervisor::run_registry::ControllerClaim {
+        self.registry
+            .claim_controller("owner", "execution")
+            .unwrap()
+    }
     fn request(&self) -> Value {
         json!({"op":"input", "id":"owner", "stage":"build", "stage_run_id":"execution", "req_id":"bind"})
     }
@@ -89,10 +94,7 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
             inbox.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        let _claim = fixture
-            .registry
-            .claim_controller("owner", "execution")
-            .unwrap();
+        let _claim = fixture.claim();
     }
 
     let fixture = Fixture::new().await;
@@ -120,10 +122,7 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
         _ = &mut serving => panic!("ACK writer must remain pending"),
     }
     session.mark_closed().await;
-    let _claim = fixture
-        .registry
-        .claim_controller("owner", "execution")
-        .unwrap();
+    let _claim = fixture.claim();
     serving.await;
     assert!(matches!(
         inbox.try_recv(),
@@ -213,10 +212,7 @@ async fn correction_releases_before_shared_settlement() {
         receipt.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
-    let _claim = fixture
-        .registry
-        .claim_controller("owner", "execution")
-        .unwrap();
+    let _claim = fixture.claim();
 }
 
 // The capability, not the select-loop's prior closure poll, owns authorization.
@@ -228,10 +224,7 @@ async fn released_binding_rejects_dispatch() {
         .await
         .unwrap();
     bound.release_claim();
-    let _claim = fixture
-        .registry
-        .claim_controller("owner", "execution")
-        .unwrap();
+    let _claim = fixture.claim();
     assert!(bound
         .enqueue(|sender| command(
             Command::Bail {
@@ -286,10 +279,7 @@ async fn failed_enqueue_releases_without_queued() {
     request["text"] = json!("fix");
     let result = correction(&request, &bound);
     assert!(result.is_err());
-    let _claim = fixture
-        .registry
-        .claim_controller("owner", "execution")
-        .unwrap();
+    let _claim = fixture.claim();
     let (output, mut frames) = mpsc::unbounded_channel();
     serve_pending_io::<BufReader<tokio::io::Empty>, _, _>(
         None,
@@ -332,10 +322,7 @@ async fn detach_releases_controller_before_original_receipt_settles() {
     }
     assert_eq!(frames.recv().await.unwrap()["type"], "queued");
     assert_eq!(frames.recv().await.unwrap()["type"], "detached");
-    let _claim = fixture
-        .registry
-        .claim_controller("owner", "execution")
-        .unwrap();
+    let _claim = fixture.claim();
     let InputCommand::Correction(correction) = inbox.try_recv().unwrap() else {
         panic!("expected original correction")
     };

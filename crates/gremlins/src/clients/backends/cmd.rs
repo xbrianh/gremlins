@@ -45,18 +45,41 @@ mod attribution_tests {
     use crate::events::{ReceiverHalf, Recv};
 
     #[test]
-    fn producer_identity_keeps_run_and_execution_separate() {
-        let corr = producer_corr_id(None, "parent:child", Some("opaque:execution"));
-        assert_eq!(corr.run(), Some("parent:child"));
-        assert_eq!(corr.stage_run_id(), Some("opaque:execution"));
-        let payload = EventKind::LogLine {
-            id: corr.run().unwrap().to_owned(),
-            line: "hello".into(),
-        };
-        let EventKind::LogLine { id, .. } = payload else {
-            unreachable!();
-        };
-        assert_eq!(id, "parent:child");
+    fn producer_identity_cases() {
+        for (case, run, execution, expected_run, expected_execution) in [
+            (
+                "producer_identity_keeps_run_and_execution_separate",
+                "parent:child",
+                Some("opaque:execution"),
+                Some("parent:child"),
+                Some("opaque:execution"),
+            ),
+            ("missing_identity_run_only", "run", None, Some("run"), None),
+            ("missing_identity_empty", "", None, None, None),
+            (
+                "missing_identity_execution_only",
+                "",
+                Some("execution"),
+                None,
+                Some("execution"),
+            ),
+        ] {
+            let corr = producer_corr_id(None, run, execution);
+            assert_eq!(corr.run(), expected_run, "{case}");
+            assert_eq!(corr.stage_run_id(), expected_execution, "{case}");
+            if run == "parent:child" {
+                let payload = EventKind::LogLine {
+                    id: corr.run().unwrap().to_owned(),
+                    line: "hello".into(),
+                };
+                let EventKind::LogLine { id, .. } = payload else {
+                    unreachable!();
+                };
+                assert_eq!(id, "parent:child", "{case}");
+            } else if run.is_empty() && execution.is_none() {
+                assert_eq!(corr, CorrId::new(), "{case}");
+            }
+        }
     }
 
     #[test]
@@ -151,16 +174,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
             .contains("cost=0.5"));
     }
 
-    #[test]
-    fn missing_identity_does_not_invent_an_execution() {
-        let corr = producer_corr_id(None, "run", None);
-        assert_eq!(corr.run(), Some("run"));
-        assert_eq!(corr.stage_run_id(), None);
-        assert_eq!(producer_corr_id(None, "", None), CorrId::new());
-        let corr = producer_corr_id(None, "", Some("execution"));
-        assert_eq!(corr.run(), None);
-        assert_eq!(corr.stage_run_id(), Some("execution"));
-    }
+
 }
 
 fn footer_re() -> &'static Regex {

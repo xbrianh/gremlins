@@ -262,6 +262,17 @@ mod tests {
         serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
     }
 
+    fn totals(dir: &Path) -> Value {
+        read_json(dir, "state.json")["token_usage"].clone()
+    }
+
+    fn checkpoint_records(dir: &Path) -> usize {
+        read_json(dir, "native_accounting.json")["records"]
+            .as_array()
+            .unwrap()
+            .len()
+    }
+
     fn rows(dir: &Path) -> Vec<Value> {
         std::fs::read_to_string(dir.join("token_usage.jsonl"))
             .unwrap()
@@ -501,10 +512,7 @@ mod tests {
             }
             std::fs::write(dir.path().join("native_accounting.jsonl"), interrupted).unwrap();
             store.native_accounting(None).unwrap();
-            assert_eq!(
-                read_json(dir.path(), "state.json")["token_usage"],
-                json!({"prompt_tokens": 49, "turns": 1})
-            );
+            assert_eq!(totals(dir.path()), json!({"prompt_tokens": 49, "turns": 1}));
             assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
             assert_eq!(
                 std::fs::read(dir.path().join("native_accounting.jsonl")).unwrap(),
@@ -517,18 +525,9 @@ mod tests {
                 .native_accounting(Some(&record("wal-recovery", "execution", "next", 3)))
                 .unwrap();
             store.native_accounting(None).unwrap();
-            assert_eq!(
-                read_json(dir.path(), "state.json")["token_usage"],
-                json!({"prompt_tokens": 52, "turns": 2})
-            );
+            assert_eq!(totals(dir.path()), json!({"prompt_tokens": 52, "turns": 2}));
             assert_eq!(rows(dir.path()).len(), 2);
-            assert_eq!(
-                read_json(dir.path(), "native_accounting.json")["records"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                2
-            );
+            assert_eq!(checkpoint_records(dir.path()), 2);
         }
     }
 
@@ -554,10 +553,7 @@ mod tests {
                 .len(),
             0
         );
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"],
-            json!({})
-        );
+        assert_eq!(totals(dir.path()), json!({}));
         store.native_accounting(Some(&pending)).unwrap();
         assert_eq!(
             std::fs::read(dir.path().join("native_accounting.jsonl")).unwrap(),
@@ -588,35 +584,41 @@ mod tests {
     }
 
     #[test]
-    fn same_length_corrupt_wal_edit_invalidates_warm_cache() {
-        let (dir, store) = seed(json!({}));
-        store
-            .native_accounting(Some(&record("warm-wal", "execution", "first", 3)))
-            .unwrap();
-        store.native_accounting(None).unwrap();
-        let path = dir.path().join("native_accounting.jsonl");
-        let mut wal = std::fs::read(&path).unwrap();
-        let len = wal.len();
-        wal[0] = b'!';
-        std::fs::write(&path, &wal).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), len as u64);
-        assert!(store.native_accounting(None).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), wal);
-    }
-
-    #[test]
-    fn corrupt_checkpoint_invalidates_warm_cache() {
-        let (dir, store) = seed(json!({}));
-        store
-            .native_accounting(Some(&record("warm-checkpoint", "execution", "first", 3)))
-            .unwrap();
-        store.native_accounting(None).unwrap();
-        let path = dir.path().join("native_accounting.json");
-        let mut checkpoint = std::fs::read(&path).unwrap();
-        checkpoint[0] = b'!';
-        std::fs::write(&path, &checkpoint).unwrap();
-        assert!(store.native_accounting(None).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), checkpoint);
+    fn corruption_invalidates_warm_cache() {
+        for (case, run, file, check_length) in [
+            (
+                "same_length_corrupt_wal_edit_invalidates_warm_cache",
+                "warm-wal",
+                "native_accounting.jsonl",
+                true,
+            ),
+            (
+                "corrupt_checkpoint_invalidates_warm_cache",
+                "warm-checkpoint",
+                "native_accounting.json",
+                false,
+            ),
+        ] {
+            let (dir, store) = seed(json!({}));
+            store
+                .native_accounting(Some(&record(run, "execution", "first", 3)))
+                .unwrap();
+            store.native_accounting(None).unwrap();
+            let path = dir.path().join(file);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let len = bytes.len();
+            bytes[0] = b'!';
+            std::fs::write(&path, &bytes).unwrap();
+            if check_length {
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().len(),
+                    len as u64,
+                    "{case}"
+                );
+            }
+            assert!(store.native_accounting(None).is_err(), "{case}");
+            assert_eq!(std::fs::read(path).unwrap(), bytes, "{case}");
+        }
     }
 
     #[test]
@@ -649,28 +651,16 @@ mod tests {
         let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
         reopened.native_accounting(Some(&first)).unwrap();
         reopened.native_accounting(None).unwrap();
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"]["prompt_tokens"],
-            18
-        );
+        assert_eq!(totals(dir.path())["prompt_tokens"], 18);
         assert_eq!(
             std::fs::read(dir.path().join("token_usage.jsonl")).unwrap(),
             before
         );
-        assert_eq!(
-            read_json(dir.path(), "native_accounting.json")["records"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(checkpoint_records(dir.path()), 1);
         // Another request in the same model turn is not a duplicate.
         let second = record("dedup", "execution", "request-2", 3);
         reopened.native_accounting(Some(&second)).unwrap();
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"]["prompt_tokens"],
-            21
-        );
+        assert_eq!(totals(dir.path())["prompt_tokens"], 21);
         assert_eq!(rows(dir.path()).len(), 1);
     }
 
@@ -703,10 +693,7 @@ mod tests {
             }
         }
         store.native_accounting(Some(&first)).unwrap();
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"]["prompt_tokens"],
-            11
-        );
+        assert_eq!(totals(dir.path())["prompt_tokens"], 11);
     }
 
     #[test]
@@ -716,10 +703,7 @@ mod tests {
         entry.usage.reported = false;
         entry.usage.usage.turns = 42;
         store.native_accounting(Some(&entry)).unwrap();
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"],
-            json!({"turns": 1})
-        );
+        assert_eq!(totals(dir.path()), json!({"turns": 1}));
         assert!(rows(dir.path())[0].get("prompt_tokens").is_none());
         let mut failed = record("unreported", "execution", "failed", 3);
         failed.usage.completed = false;
@@ -733,10 +717,7 @@ mod tests {
         drop(store);
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         store.native_accounting(Some(&entry)).unwrap();
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"],
-            json!({"prompt_tokens": 3, "turns": 1})
-        );
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 3, "turns": 1}));
         let rows = rows(dir.path());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["turns"], 1);
@@ -809,10 +790,7 @@ mod tests {
         let projected = rows(dir.path());
         assert_eq!(projected.len(), 3);
         assert_eq!(projected[2]["prompt_tokens"], 5);
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"]["prompt_tokens"],
-            22
-        );
+        assert_eq!(totals(dir.path())["prompt_tokens"], 22);
     }
 
     #[tokio::test]

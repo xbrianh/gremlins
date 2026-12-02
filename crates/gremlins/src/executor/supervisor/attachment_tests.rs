@@ -18,6 +18,10 @@ impl WatchFixture {
         self.bus.emit(DispatchEvent::new(corr.clone(), kind));
     }
 
+    fn chunk(&self, corr: &CorrId, text: &str) {
+        self.emit(corr, EventKind::StreamChunk { text: text.into() });
+    }
+
     fn frame(&self, dispatch: &DispatchEvent<EventKind>) -> Value {
         watch_frame(dispatch, &self.filter).unwrap()
     }
@@ -37,6 +41,24 @@ impl WatchFixture {
             .subscribe(SubscriberRegistration::lossless(self.filter.clone()))
             .unwrap()
     }
+}
+
+async fn receive(rx: &mut ReceiverHalf<EventKind>, name: &str) -> DispatchEvent<EventKind> {
+    let Recv::Event(event) = rx.recv().await else {
+        panic!("missing {name}")
+    };
+    event
+}
+
+async fn read_watch_frame(reader: &mut BufReader<tokio::net::UnixStream>) -> Value {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket::read_json_line(reader),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap()
 }
 
 #[test]
@@ -94,15 +116,8 @@ async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
             Some(stage_type) => untyped.clone().with_stage_type(stage_type),
             None => untyped.clone(),
         };
-        fixture.emit(
-            &corr,
-            EventKind::StreamChunk {
-                text: "live".into(),
-            },
-        );
-        let Recv::Event(event) = rx.recv().await else {
-            panic!("missing chunk")
-        };
+        fixture.chunk(&corr, "live");
+        let event = receive(&mut rx, "chunk").await;
         let live = fixture.frame(&event);
         assert_eq!(live["type"], "stream_chunk");
         assert_eq!(live["text"], "live");
@@ -117,15 +132,8 @@ async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
             untyped.clone().with_stage_run_id("two"),
             untyped.clone().with_run("running-watch:child"),
         ] {
-            fixture.emit(
-                &unrelated,
-                EventKind::StreamChunk {
-                    text: "unknown".into(),
-                },
-            );
-            let Recv::Event(event) = rx.recv().await else {
-                panic!("missing chunk")
-            };
+            fixture.chunk(&unrelated, "unknown");
+            let event = receive(&mut rx, "chunk").await;
             assert!(fixture.frame(&event).get("stage_type").is_none());
         }
     }
@@ -149,9 +157,7 @@ async fn watch_untyped_tool_preserves_tool_and_run_identity() {
             output: "/work".into(),
         },
     );
-    let Recv::Event(event) = rx.recv().await else {
-        panic!("missing tool result")
-    };
+    let event = receive(&mut rx, "tool result").await;
     let frame = fixture.frame(&event);
     assert_eq!(frame["id"], "tool-42");
     assert_eq!(frame["run_id"], "unknown-watch");
@@ -177,20 +183,11 @@ async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
                 active,
             },
         );
-        let Recv::Event(event) = rx.recv().await else {
-            panic!("missing boundary")
-        };
+        let event = receive(&mut rx, "boundary").await;
         assert_eq!(event.corr_id().stage_type(), Some("agent"));
         assert_eq!(fixture.frame(&event)["stage_type"], "exec");
-        fixture.emit(
-            &corr,
-            EventKind::StreamChunk {
-                text: "unclassified".into(),
-            },
-        );
-        let Recv::Event(event) = rx.recv().await else {
-            panic!("missing chunk")
-        };
+        fixture.chunk(&corr, "unclassified");
+        let event = receive(&mut rx, "chunk").await;
         assert!(fixture.frame(&event).get("stage_type").is_none());
     }
 }
@@ -217,9 +214,7 @@ async fn watch_boundaries_never_supply_missing_corr_type() {
                 active: true,
             },
         );
-        let Recv::Event(event) = rx.recv().await else {
-            panic!("missing boundary")
-        };
+        let event = receive(&mut rx, "boundary").await;
         assert!(event.corr_id().stage_type().is_none());
         // Valid boundaries retain their payload type; mismatched run ids are rejected.
         if run == "metadata-watch" {
@@ -227,15 +222,8 @@ async fn watch_boundaries_never_supply_missing_corr_type() {
         } else {
             assert!(watch_frame(&event, &filter).is_none());
         }
-        fixture.emit(
-            &corr,
-            EventKind::StreamChunk {
-                text: "chunk".into(),
-            },
-        );
-        let Recv::Event(event) = rx.recv().await else {
-            panic!("missing chunk")
-        };
+        fixture.chunk(&corr, "chunk");
+        let event = receive(&mut rx, "chunk").await;
         assert!(fixture.frame(&event).get("stage_type").is_none());
     }
 }
@@ -244,19 +232,9 @@ async fn watch_boundaries_never_supply_missing_corr_type() {
 async fn stream_watch_first_frame_is_watched_without_replay() {
     let filter = CorrId::new().with_run("live-watch");
     let fixture = WatchFixture::new(filter.clone());
-    fixture.emit(
-        &filter,
-        EventKind::StreamChunk {
-            text: "pre-subscription chunk".into(),
-        },
-    );
+    fixture.chunk(&filter, "pre-subscription chunk");
     let (_sub, rx) = fixture.subscribe(16);
-    fixture.emit(
-        &filter,
-        EventKind::StreamChunk {
-            text: "queued live chunk".into(),
-        },
-    );
+    fixture.chunk(&filter, "queued live chunk");
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
     let (server_read, server_write) = server.into_split();
     let task = tokio::spawn(async move {
@@ -264,14 +242,7 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
         stream_watch(BufReader::new(server_read), &writer, &filter, rx).await;
     });
     let mut reader = BufReader::new(client);
-    let watched = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        socket::read_json_line(&mut reader),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    let watched = read_watch_frame(&mut reader).await;
     assert_eq!(
         watched,
         serde_json::json!({
@@ -279,14 +250,7 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
             "stage": null, "stage_run_id": null,
         })
     );
-    let chunk = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        socket::read_json_line(&mut reader),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
+    let chunk = read_watch_frame(&mut reader).await;
     assert_eq!(chunk["type"], "stream_chunk");
     assert_eq!(chunk["text"], "queued live chunk");
     assert!(chunk.get("sequence").is_none());
@@ -303,95 +267,70 @@ async fn watch_terminal_identity_and_restart_rules() {
     let (_sub, mut rx) = fixture.subscribe_lossless();
     let stage = CorrId::new().with_run("parent").with_stage("build");
     let exact = stage.clone().with_stage_run_id("chosen");
-    for (run, payload_run, corr_stage, payload_stage, invocation, payload_invocation, expected) in [
+    for (
+        name,
+        (run, corr_stage, invocation),
+        (payload_run, payload_stage, payload_invocation),
+        expected,
+    ) in [
         (
-            "parent",
-            "parent",
-            "build",
-            "build",
-            "chosen",
-            "chosen",
+            "exact",
+            ("parent", "build", "chosen"),
+            ("parent", "build", "chosen"),
             WatchEffect::InvocationClosed,
         ),
         (
-            "parent:child",
-            "parent:child",
-            "build",
-            "build",
-            "chosen",
-            "chosen",
+            "child",
+            ("parent:child", "build", "chosen"),
+            ("parent:child", "build", "chosen"),
             WatchEffect::InvocationClosed,
         ),
         (
-            "parent:childish",
-            "parent:childish",
-            "build",
-            "build",
-            "other",
-            "chosen",
+            "childish_other_invocation",
+            ("parent:childish", "build", "other"),
+            ("parent:childish", "build", "chosen"),
             WatchEffect::None,
         ),
         (
             "foreign",
-            "foreign",
-            "build",
-            "build",
-            "chosen",
-            "chosen",
+            ("foreign", "build", "chosen"),
+            ("foreign", "build", "chosen"),
             WatchEffect::None,
         ),
         (
-            "parent",
-            "other",
-            "build",
-            "build",
-            "chosen",
-            "chosen",
+            "payload_run_mismatch",
+            ("parent", "build", "chosen"),
+            ("other", "build", "chosen"),
             WatchEffect::None,
         ),
         (
-            "parent:child",
-            "parent",
-            "build",
-            "build",
-            "chosen",
-            "chosen",
+            "child_payload_parent",
+            ("parent:child", "build", "chosen"),
+            ("parent", "build", "chosen"),
             WatchEffect::None,
         ),
         (
-            "parent",
-            "parent",
-            "other",
-            "build",
-            "chosen",
-            "chosen",
+            "correlation_stage_mismatch",
+            ("parent", "other", "chosen"),
+            ("parent", "build", "chosen"),
             WatchEffect::None,
         ),
         (
-            "parent",
-            "parent",
-            "build",
-            "other",
-            "chosen",
-            "chosen",
+            "payload_stage_mismatch",
+            ("parent", "build", "chosen"),
+            ("parent", "other", "chosen"),
             WatchEffect::None,
         ),
         (
-            "parent",
-            "parent",
-            "build",
-            "build",
-            "other",
-            "chosen",
+            "correlation_invocation_mismatch",
+            ("parent", "build", "other"),
+            ("parent", "build", "chosen"),
             WatchEffect::None,
         ),
         (
-            "parent",
-            "parent",
-            "build",
-            "build",
-            "chosen",
-            "other",
+            "payload_invocation_mismatch",
+            ("parent", "build", "chosen"),
+            ("parent", "build", "other"),
             WatchEffect::None,
         ),
     ] {
@@ -411,8 +350,8 @@ async fn watch_terminal_identity_and_restart_rules() {
         let Recv::Event(dispatch) = rx.recv().await else {
             panic!("missing boundary")
         };
-        assert_eq!(watch_effect(&dispatch, &exact), expected);
-        assert_eq!(watch_effect(&dispatch, &stage), WatchEffect::None);
+        assert_eq!(watch_effect(&dispatch, &exact), expected, "{name}");
+        assert_eq!(watch_effect(&dispatch, &stage), WatchEffect::None, "{name}");
     }
     for (corr_run, payload_run, matches) in [
         ("parent", "parent", true),

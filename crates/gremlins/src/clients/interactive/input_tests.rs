@@ -10,6 +10,19 @@ fn identity(stage: &str, stage_run: &str) -> ExecutionIdentity {
     }
 }
 
+fn bound_session(
+    factory: &mut InteractiveSessionFactory,
+    registry: &InputRegistry,
+    id: &ExecutionIdentity,
+    cancel: Option<&CancelToken>,
+) -> InteractiveSession {
+    let mut session = factory
+        .next_session_for_stage(&id.stage_run_id, true, cancel)
+        .unwrap();
+    session.bind_input(registry, id.clone(), true, cancel);
+    session
+}
+
 fn receive(session: &mut InteractiveSession) -> crate::clients::execution_input::Correction {
     match session.try_recv_input().unwrap() {
         crate::clients::execution_input::InputCommand::Correction(correction) => correction,
@@ -17,23 +30,6 @@ fn receive(session: &mut InteractiveSession) -> crate::clients::execution_input:
             panic!("expected correction, received control")
         }
     }
-}
-
-#[test]
-fn readonly_binding_records_identity_without_accepting_input() {
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity("A", "a-1");
-    let mut session = factory.next_session_for_stage("a-1", false, None).unwrap();
-    session.bind_input(&registry, id.clone(), false, None);
-
-    assert_eq!(session.input_identity.as_ref(), Some(&id));
-    assert!(handle.input_sender(&id).is_none());
-    assert!(matches!(
-        session.try_recv_input(),
-        Err(TryRecvError::Disconnected)
-    ));
 }
 
 #[test]
@@ -45,10 +41,8 @@ fn cross_factory_handles_route_by_exact_identity() {
     handle_b.set_input_registry(registry.clone());
     let a = identity("A", "a-1");
     let b = identity("B", "b-1");
-    let mut session_a = factory_a.next_session_for_stage("a-1", true, None).unwrap();
-    let mut session_b = factory_b.next_session_for_stage("b-1", true, None).unwrap();
-    session_a.bind_input(&registry, a.clone(), true, None);
-    session_b.bind_input(&registry, b, true, None);
+    let mut session_a = bound_session(&mut factory_a, &registry, &a, None);
+    let mut session_b = bound_session(&mut factory_b, &registry, &b, None);
 
     // Resolve through the other factory without polling either event stream.
     let mut receipt = handle_b
@@ -74,47 +68,62 @@ fn cross_factory_handles_route_by_exact_identity() {
 }
 
 #[test]
-fn cancellation_during_backend_selection_never_publishes_accepting_input() {
-    for cancel_before_session in [false, true] {
-        let registry = InputRegistry::default();
-        let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-        handle.set_input_registry(registry.clone());
-        let cancel = CancelToken::new();
-        if cancel_before_session {
-            cancel.cancel();
-        }
+fn nonaccepting_binding_cases() {
+    for (name, accepts, ended, cancelled) in [
+        (
+            "readonly_binding_records_identity_without_accepting_input",
+            false,
+            false,
+            None,
+        ),
+        (
+            "ended_execution_never_publishes_accepting_input",
+            true,
+            true,
+            None,
+        ),
+        (
+            "cancellation_during_backend_selection_before_session",
+            true,
+            false,
+            Some(true),
+        ),
+        (
+            "cancellation_during_backend_selection_after_session",
+            true,
+            false,
+            Some(false),
+        ),
+    ] {
+        let (registry, mut factory, handle) = pipeline();
         let id = identity("A", "a-1");
-        let mut session = factory
-            .next_session_for_stage("a-1", true, Some(&cancel))
-            .unwrap();
-        if !cancel_before_session {
+        let cancel = CancelToken::new();
+        if cancelled == Some(true) {
             cancel.cancel();
         }
-        assert!(handle.input_sender(&id).is_none());
-        session.bind_input(&registry, id.clone(), true, Some(&cancel));
-        assert_eq!(session.input_identity.as_ref(), Some(&id));
-        assert!(handle.input_sender(&id).is_none());
-        assert!(matches!(
-            session.try_recv_input(),
-            Err(TryRecvError::Disconnected)
-        ));
+        let token = cancelled.map(|_| cancel.as_ref());
+        let mut session = factory
+            .next_session_for_stage("a-1", accepts, token)
+            .unwrap();
+        if ended {
+            session.lifetime.end();
+        }
+        if cancelled == Some(false) {
+            cancel.cancel();
+        }
+        if cancelled.is_some() {
+            assert!(handle.input_sender(&id).is_none(), "{name}: before binding");
+        }
+        session.bind_input(&registry, id.clone(), accepts, token);
+        if !ended {
+            assert_eq!(session.input_identity.as_ref(), Some(&id), "{name}");
+        }
+        assert!(handle.input_sender(&id).is_none(), "{name}: after binding");
+        assert!(
+            matches!(session.try_recv_input(), Err(TryRecvError::Disconnected)),
+            "{name}"
+        );
     }
-}
-
-#[test]
-fn ended_execution_never_publishes_accepting_input() {
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity("A", "a-1");
-    let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
-    session.lifetime.end();
-    session.bind_input(&registry, id.clone(), true, None);
-    assert!(handle.input_sender(&id).is_none());
-    assert!(matches!(
-        session.try_recv_input(),
-        Err(TryRecvError::Disconnected)
-    ));
 }
 
 #[test]
@@ -143,15 +152,10 @@ fn late_bind_after_factory_drop_never_publishes_accepting_input() {
 
 #[test]
 fn cancellation_settles_queued_and_polled_input_without_consumer_progress() {
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
+    let (registry, mut factory, handle) = pipeline();
     let cancel = CancelToken::new();
     let old_id = identity("A", "a-1");
-    let mut old = factory
-        .next_session_for_stage("a-1", true, Some(&cancel))
-        .unwrap();
-    old.bind_input(&registry, old_id.clone(), true, Some(&cancel));
+    let mut old = bound_session(&mut factory, &registry, &old_id, Some(&cancel));
     let sender = handle.input_sender(&old_id).unwrap();
     let mut delivered = sender.try_send("delivered".into(), "done".into()).unwrap();
     receive(&mut old).incorporate(|_, _| {});
@@ -165,15 +169,11 @@ fn cancellation_settles_queued_and_polled_input_without_consumer_progress() {
     assert_eq!(queued_receipt.try_recv(), Ok(Delivery::NotDelivered));
     assert_eq!(delivered.try_recv(), Ok(Delivery::Delivered));
     assert!(handle.input_sender(&old_id).is_none());
-    assert!(matches!(
-        sender.try_send("late".into(), "stale".into()),
-        Err(InputRejected::Revoked)
-    ));
+    assert_revoked(&sender);
     polled.incorporate(|_, _| {});
 
     let new_id = identity("A", "a-2");
-    let mut successor = factory.next_session_for_stage("a-2", true, None).unwrap();
-    successor.bind_input(&registry, new_id.clone(), true, None);
+    let mut successor = bound_session(&mut factory, &registry, &new_id, None);
     assert_eq!(successor.input_identity.as_ref(), Some(&new_id));
     assert!(matches!(
         successor.try_recv_input(),
@@ -194,12 +194,9 @@ fn cancellation_settles_queued_and_polled_input_without_consumer_progress() {
 #[test]
 fn execution_drop_and_factory_teardown_revoke_retained_senders() {
     for teardown_factory in [false, true] {
-        let registry = InputRegistry::default();
-        let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-        handle.set_input_registry(registry.clone());
+        let (registry, mut factory, handle) = pipeline();
         let id = identity("A", "a-1");
-        let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
-        session.bind_input(&registry, id.clone(), true, None);
+        let mut session = bound_session(&mut factory, &registry, &id, None);
         let sender = handle.input_sender(&id).unwrap();
         let mut polled_receipt = sender.try_send("polled".into(), "held".into()).unwrap();
         let polled = receive(&mut session);
@@ -217,39 +214,41 @@ fn execution_drop_and_factory_teardown_revoke_retained_senders() {
         assert_eq!(polled_receipt.try_recv(), Ok(Delivery::NotDelivered));
         assert_eq!(queued_receipt.try_recv(), Ok(Delivery::NotDelivered));
         assert!(handle.input_sender(&id).is_none());
-        assert!(matches!(
-            sender.try_send("late".into(), "stale".into()),
-            Err(InputRejected::Revoked)
-        ));
+        assert_revoked(&sender);
         polled.incorporate(|_, _| {});
     }
 }
 
 #[tokio::test]
-async fn factory_drop_wakes_next_input_on_paused_session_without_cancellation() {
-    paused_next_input_ends(true).await;
+async fn paused_next_input_retirement_cases() {
+    for (name, drop_factory) in [
+        (
+            "factory_drop_wakes_next_input_on_paused_session_without_cancellation",
+            true,
+        ),
+        (
+            "replacement_wakes_next_input_on_paused_session_without_cancellation",
+            false,
+        ),
+    ] {
+        paused_next_input_ends(name, drop_factory).await;
+    }
 }
 
-#[tokio::test]
-async fn replacement_wakes_next_input_on_paused_session_without_cancellation() {
-    paused_next_input_ends(false).await;
-}
-
-async fn paused_next_input_ends(drop_factory: bool) {
+async fn paused_next_input_ends(name: &str, drop_factory: bool) {
     use std::future::{poll_fn, Future};
     use std::task::Poll;
     use std::time::Duration;
 
     let registry = InputRegistry::default();
     let (mut factory, _handle) = InteractiveSessionFactory::for_pipeline();
-    let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
-    session.bind_input(&registry, identity("A", "a-1"), true, None);
+    let mut session = bound_session(&mut factory, &registry, &identity("A", "a-1"), None);
     session.set_inbox_paused(true);
     {
         let next = session.next_input();
         tokio::pin!(next);
         poll_fn(|cx| {
-            assert!(next.as_mut().poll(cx).is_pending());
+            assert!(next.as_mut().poll(cx).is_pending(), "{name}");
             Poll::Ready(())
         })
         .await;
@@ -260,16 +259,19 @@ async fn paused_next_input_ends(drop_factory: bool) {
         } else {
             Some(factory.next_session_for_stage("a-2", true, None).unwrap())
         };
-        assert!(tokio::time::timeout(Duration::from_secs(1), next)
-            .await
-            .expect("execution end must wake paused input without Resume")
-            .is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), next)
+                .await
+                .expect("execution end must wake paused input without Resume")
+                .is_none(),
+            "{name}"
+        );
     }
-    assert!(session.inbox_paused());
+    assert!(session.inbox_paused(), "{name}");
     tokio::time::timeout(Duration::from_secs(1), session.wait_execution_end())
         .await
         .expect("execution end remains latched");
-    assert!(session.next_input().await.is_none());
+    assert!(session.next_input().await.is_none(), "{name}");
 }
 
 #[tokio::test]
@@ -280,10 +282,12 @@ async fn stream_wait_wakes_on_cancel_replacement_and_teardown() {
         let registry = InputRegistry::default();
         let (mut factory, _) = InteractiveSessionFactory::for_pipeline();
         let cancel = CancelToken::new();
-        let mut session = factory
-            .next_session_for_stage("a-1", true, Some(&cancel))
-            .unwrap();
-        session.bind_input(&registry, identity("A", "a-1"), true, Some(&cancel));
+        let session = bound_session(
+            &mut factory,
+            &registry,
+            &identity("A", "a-1"),
+            Some(&cancel),
+        );
         let wait = session.stream_interrupted();
         tokio::pin!(wait);
         assert!(futures::poll!(wait.as_mut()).is_pending());
@@ -303,24 +307,17 @@ async fn stream_wait_wakes_on_cancel_replacement_and_teardown() {
 
 #[test]
 fn replacement_revokes_previous_input_even_while_previous_session_is_alive() {
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
+    let (registry, mut factory, handle) = pipeline();
     let old_id = identity("A", "a-1");
-    let mut old = factory.next_session_for_stage("a-1", true, None).unwrap();
-    old.bind_input(&registry, old_id.clone(), true, None);
+    let mut old = bound_session(&mut factory, &registry, &old_id, None);
     let old_sender = handle.input_sender(&old_id).unwrap();
     let mut receipt = old_sender.try_send("old".into(), "pending".into()).unwrap();
 
     let new_id = identity("A", "a-2");
-    let mut successor = factory.next_session_for_stage("a-2", true, None).unwrap();
-    successor.bind_input(&registry, new_id.clone(), true, None);
+    let mut successor = bound_session(&mut factory, &registry, &new_id, None);
     assert_eq!(receipt.try_recv(), Ok(Delivery::NotDelivered));
     assert!(handle.input_sender(&old_id).is_none());
-    assert!(matches!(
-        old_sender.try_send("late".into(), "stale".into()),
-        Err(InputRejected::Revoked)
-    ));
+    assert_revoked(&old_sender);
     assert!(matches!(
         old.try_recv_input(),
         Err(TryRecvError::Disconnected)
@@ -337,4 +334,18 @@ fn replacement_revokes_previous_input_even_while_previous_session_is_alive() {
         .unwrap();
     receive(&mut successor).incorporate(|_, _| {});
     assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
+}
+
+fn pipeline() -> (InputRegistry, InteractiveSessionFactory, InteractiveHandle) {
+    let registry = InputRegistry::default();
+    let (factory, handle) = InteractiveSessionFactory::for_pipeline();
+    handle.set_input_registry(registry.clone());
+    (registry, factory, handle)
+}
+
+fn assert_revoked(sender: &crate::clients::execution_input::InputSender) {
+    assert!(matches!(
+        sender.try_send("late".into(), "stale".into()),
+        Err(InputRejected::Revoked)
+    ));
 }

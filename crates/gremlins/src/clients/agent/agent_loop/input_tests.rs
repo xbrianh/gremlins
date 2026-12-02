@@ -1,7 +1,9 @@
 use super::{loop_opts, run_agent_loop, test_ctx, RunContext};
 use crate::clients::cancel::CancelToken;
 use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputControl, InputRegistry};
-use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
+use crate::clients::interactive::{
+    InteractiveHandle, InteractiveSession, InteractiveSessionFactory,
+};
 use crate::conversation::new_blank_conversation;
 use futures::{stream, StreamExt};
 use rig_core::completion::{CompletionRequest, Message};
@@ -133,6 +135,67 @@ fn session(
     session
 }
 
+type Agent = tokio::task::JoinHandle<
+    Result<crate::clients::protocol::CompletedRun, crate::clients::error::ClientError>,
+>;
+
+fn start_agent(
+    run: &str,
+    transport: &Scripted,
+) -> (
+    tempfile::TempDir,
+    InteractiveSessionFactory,
+    InteractiveHandle,
+    ExecutionIdentity,
+    Arc<CancelToken>,
+    Agent,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, mut factory, handle) = pipeline();
+    let id = identity(run, "first");
+    let cancel = CancelToken::new();
+    let session = session(&mut factory, &registry, &id, &cancel);
+    let agent = spawn_agent(dir.path(), &id, transport, cancel.clone(), session);
+    (dir, factory, handle, id, cancel, agent)
+}
+
+fn spawn_agent(
+    dir: &std::path::Path,
+    id: &ExecutionIdentity,
+    transport: &Scripted,
+    cancel: Arc<CancelToken>,
+    session: InteractiveSession,
+) -> Agent {
+    tokio::spawn(run_agent_loop(
+        Model::new(MockScript::default(), transport.clone()).erase(),
+        PROMPT,
+        context(dir, &id.run_id),
+        cancel,
+        loop_opts(None),
+        session,
+    ))
+}
+
+async fn assert_delivered(receipt: tokio::sync::oneshot::Receiver<Delivery>) {
+    assert_eq!(
+        timeout(WAIT, receipt).await.unwrap().unwrap(),
+        Delivery::Delivered
+    );
+}
+
+async fn assert_stalled(agent: &mut Agent, transport: &Scripted, requests: usize) {
+    assert!(timeout(QUIET, agent).await.is_err());
+    assert_eq!(transport.requests.lock().unwrap().len(), requests);
+}
+
+fn history(request: &CompletionRequest) -> Vec<Message> {
+    request
+        .chat_history
+        .iter()
+        .map(|m| m.as_ref().clone())
+        .collect()
+}
+
 async fn wait_for_tool_batch(dir: &std::path::Path) {
     timeout(WAIT, async {
         while !dir.join("starts.txt").exists() || !dir.join("effects.txt").exists() {
@@ -145,25 +208,12 @@ async fn wait_for_tool_batch(dir: &std::path::Path) {
 
 #[tokio::test]
 async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity("input-held-tool-correction", "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
     let transport = Scripted {
         held_tools: true,
         ..Default::default()
     };
-    let mut agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &id.run_id),
-        cancel,
-        loop_opts(None),
-        session,
-    ));
+    let (dir, _factory, handle, id, _cancel, mut agent) =
+        start_agent("input-held-tool-correction", &transport);
     wait_for_tool_batch(dir.path()).await;
     let sender = handle.input_sender(&id).unwrap();
     let mut receipt = sender
@@ -173,8 +223,7 @@ async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
         )
         .unwrap();
     drop(sender);
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    assert_stalled(&mut agent, &transport, 1).await;
     assert_eq!(
         receipt.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -192,11 +241,7 @@ async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
     );
     let requests = transport.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    let history: Vec<_> = requests[1]
-        .chat_history
-        .iter()
-        .map(|m| m.as_ref().clone())
-        .collect();
+    let history = history(&requests[1]);
     let rendered = format!("{history:?}");
     assert_eq!(
         rendered
@@ -212,25 +257,12 @@ async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
 #[tokio::test]
 async fn held_tool_cancellation_and_retirement_wake_with_queued_correction() {
     for termination in ["cancel", "drop", "replace"] {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = InputRegistry::default();
-        let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-        handle.set_input_registry(registry.clone());
-        let id = identity(&format!("input-held-tool-{termination}"), "first");
-        let cancel = CancelToken::new();
-        let session = session(&mut factory, &registry, &id, &cancel);
         let transport = Scripted {
             held_tools: true,
             ..Default::default()
         };
-        let mut agent = tokio::spawn(run_agent_loop(
-            Model::new(MockScript::default(), transport.clone()).erase(),
-            PROMPT,
-            context(dir.path(), &id.run_id),
-            cancel.clone(),
-            loop_opts(None),
-            session,
-        ));
+        let (dir, mut factory, handle, id, cancel, mut agent) =
+            start_agent(&format!("input-held-tool-{termination}"), &transport);
         wait_for_tool_batch(dir.path()).await;
         let sender = handle.input_sender(&id).unwrap();
         let mut receipt = sender
@@ -269,51 +301,30 @@ async fn held_tool_cancellation_and_retirement_wake_with_queued_correction() {
 
 #[tokio::test]
 async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progresses() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity("input-pause-step-resume", "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
     let transport = Scripted {
         held: true,
         write_after_hold: true,
         ..Default::default()
     };
-    let mut agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &id.run_id),
-        cancel,
-        loop_opts(None),
-        session,
-    ));
+    let (dir, _factory, handle, id, _cancel, mut agent) =
+        start_agent("input-pause-step-resume", &transport);
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
     let first = handle.input_sender(&id).unwrap();
     let second = handle.clone().input_sender(&id).unwrap();
     drop(first);
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    assert_stalled(&mut agent, &transport, 1).await;
     let pause = second
         .try_control("pause".into(), InputControl::Pause)
         .unwrap();
     drop(second);
-    assert_eq!(
-        timeout(WAIT, pause).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    assert_delivered(pause).await;
+    assert_stalled(&mut agent, &transport, 1).await;
     assert!(!dir.path().join("stepped.txt").exists());
     let sender = handle.clone().input_sender(&id).unwrap();
     let step = sender
         .try_control("step".into(), InputControl::Step)
         .unwrap();
-    assert_eq!(
-        timeout(WAIT, step).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
+    assert_delivered(step).await;
     timeout(WAIT, async {
         while !dir.path().join("stepped.txt").exists() {
             sleep(Duration::from_millis(5)).await;
@@ -321,8 +332,7 @@ async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progres
     })
     .await
     .unwrap();
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), 2);
+    assert_stalled(&mut agent, &transport, 2).await;
     assert_eq!(
         std::fs::read_to_string(dir.path().join("stepped.txt")).unwrap(),
         "one step"
@@ -330,10 +340,7 @@ async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progres
     let resume = sender
         .try_control("resume".into(), InputControl::Resume)
         .unwrap();
-    assert_eq!(
-        timeout(WAIT, resume).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
+    assert_delivered(resume).await;
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
     assert_eq!(transport.requests.lock().unwrap().len(), 3);
 }
@@ -341,9 +348,7 @@ async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progres
 #[tokio::test]
 async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_not_block() {
     let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
+    let (registry, mut factory, handle) = pipeline();
     let id = identity("input-partial-correction", "first");
     let cancel = CancelToken::new();
     let session = session(&mut factory, &registry, &id, &cancel);
@@ -353,14 +358,7 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
         held: true,
         ..Default::default()
     };
-    let agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &id.run_id),
-        cancel,
-        loop_opts(None),
-        session,
-    ));
+    let agent = spawn_agent(dir.path(), &id, &transport, cancel, session);
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
     let sender = handle.input_sender(&id).unwrap();
     let mut receipt = sender
@@ -377,11 +375,7 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
     assert!(handle.input_sender(&id).is_none());
     let requests = transport.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    let history: Vec<_> = requests[1]
-        .chat_history
-        .iter()
-        .map(|m| m.as_ref().clone())
-        .collect();
+    let history = history(&requests[1]);
     assert!(history.windows(2).any(|pair| pair
         == [
             Message::assistant(PARTIAL),
@@ -410,32 +404,18 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
 #[tokio::test]
 async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
     for bail_control in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = InputRegistry::default();
-        let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-        handle.set_input_registry(registry.clone());
-        let id = identity(
+        let transport = Scripted {
+            held: true,
+            ..Default::default()
+        };
+        let (_dir, _factory, handle, id, _cancel, agent) = start_agent(
             if bail_control {
                 "input-bail"
             } else {
                 "input-literal-bail"
             },
-            "first",
+            &transport,
         );
-        let cancel = CancelToken::new();
-        let session = session(&mut factory, &registry, &id, &cancel);
-        let transport = Scripted {
-            held: true,
-            ..Default::default()
-        };
-        let agent = tokio::spawn(run_agent_loop(
-            Model::new(MockScript::default(), transport.clone()).erase(),
-            PROMPT,
-            context(dir.path(), &id.run_id),
-            cancel,
-            loop_opts(None),
-            session,
-        ));
         timeout(WAIT, transport.stalled.notified()).await.unwrap();
         let sender = handle.input_sender(&id).unwrap();
         let receipt = if bail_control {
@@ -445,10 +425,7 @@ async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
         }
         .unwrap();
         drop(sender);
-        assert_eq!(
-            timeout(WAIT, receipt).await.unwrap().unwrap(),
-            Delivery::Delivered
-        );
+        assert_delivered(receipt).await;
         let result = timeout(WAIT, agent).await.unwrap().unwrap();
         let requests = transport.requests.lock().unwrap();
         if bail_control {
@@ -503,36 +480,20 @@ async fn cancelled_before_first_poll_never_requests_model() {
 
 #[tokio::test]
 async fn two_queued_inbox_steps_grant_exactly_two_turns() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    let id = identity("inbox-queued-steps", "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
     let transport = Scripted {
         held: true,
         write_after_hold: true,
         extra_write_turns: 1,
         ..Default::default()
     };
-    let mut agent = tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir.path(), &id.run_id),
-        cancel,
-        loop_opts(None),
-        session,
-    ));
+    let (_dir, _factory, handle, id, _cancel, mut agent) =
+        start_agent("inbox-queued-steps", &transport);
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
     let sender = handle.input_sender(&id).unwrap();
     let pause = sender
         .try_control("pause".into(), InputControl::Pause)
         .unwrap();
-    assert_eq!(
-        timeout(WAIT, pause).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
+    assert_delivered(pause).await;
     // No await between sends: both permits must survive draining one inbox batch.
     let first = sender
         .try_control("step-1".into(), InputControl::Step)
@@ -540,14 +501,8 @@ async fn two_queued_inbox_steps_grant_exactly_two_turns() {
     let second = sender
         .try_control("step-2".into(), InputControl::Step)
         .unwrap();
-    assert_eq!(
-        timeout(WAIT, first).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
-    assert_eq!(
-        timeout(WAIT, second).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
+    assert_delivered(first).await;
+    assert_delivered(second).await;
     timeout(WAIT, async {
         while transport.requests.lock().unwrap().len() < 3 {
             sleep(Duration::from_millis(5)).await;
@@ -555,15 +510,22 @@ async fn two_queued_inbox_steps_grant_exactly_two_turns() {
     })
     .await
     .unwrap();
-    assert!(timeout(QUIET, &mut agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), 3);
+    assert_stalled(&mut agent, &transport, 3).await;
     let resume = sender
         .try_control("resume".into(), InputControl::Resume)
         .unwrap();
-    assert_eq!(
-        timeout(WAIT, resume).await.unwrap().unwrap(),
-        Delivery::Delivered
-    );
+    assert_delivered(resume).await;
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
     assert_eq!(transport.requests.lock().unwrap().len(), 4);
+}
+
+fn pipeline() -> (
+    InputRegistry,
+    InteractiveSessionFactory,
+    crate::clients::interactive::InteractiveHandle,
+) {
+    let registry = InputRegistry::default();
+    let (factory, handle) = InteractiveSessionFactory::for_pipeline();
+    handle.set_input_registry(registry.clone());
+    (registry, factory, handle)
 }

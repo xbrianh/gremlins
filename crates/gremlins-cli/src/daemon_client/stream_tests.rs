@@ -13,6 +13,22 @@ fn connection() -> (mpsc::Sender<Value>, Opened, tokio::task::AbortHandle) {
     (tx, (rx, task), abort)
 }
 
+fn reconnecting(
+    initial: Opened,
+    reopened: Opened,
+    error: &'static str,
+) -> (WatchStream, mpsc::Receiver<Value>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut reopened = Some(reopened);
+    let (watch, rx) = spawn("run".into(), initial, move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        let opened = reopened.take();
+        async move { opened.ok_or_else(|| error.into()) }
+    });
+    (watch, rx, calls)
+}
+
 fn frame(text: u64) -> Value {
     json!({"type":"log", "id":"run", "text":text.to_string()})
 }
@@ -39,6 +55,13 @@ async fn notices(rx: &mut mpsc::Receiver<Value>, id: &str) {
             "message":"watch reconnected; live events during the outage were not shown"
         })
     );
+}
+
+async fn assert_closed(rx: &mut mpsc::Receiver<Value>) {
+    assert!(timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .unwrap()
+        .is_none());
 }
 
 async fn settle() {
@@ -92,14 +115,7 @@ async fn outbox_lag_dedup_resets_when_notice_is_sent() {
 async fn repeated_frames_across_reconnect_without_dedup() {
     let (tx, initial, _) = connection();
     let (reconnect_tx, reopened, _) = connection();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let mut reopened = Some(reopened);
-    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
-        count.fetch_add(1, Ordering::SeqCst);
-        let opened = reopened.take();
-        async move { opened.ok_or_else(|| "unexpected extra reconnect".into()) }
-    });
+    let (mut watch, mut rx, calls) = reconnecting(initial, reopened, "unexpected extra reconnect");
     tx.send(frame(1)).await.unwrap();
     tx.send(frame(2)).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
@@ -254,11 +270,7 @@ async fn initial_connection_has_no_reconnected_notice() {
 async fn reopening_preserves_notice_order_after_queued_output() {
     let (tx, initial, _) = connection();
     let (live_tx, live, _) = connection();
-    let mut live = Some(live);
-    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
-        let opened = live.take();
-        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
-    });
+    let (mut watch, mut rx, _) = reconnecting(initial, live, "unexpected reconnect");
     for value in 0..=CAPACITY as u64 {
         tx.send(frame(value)).await.unwrap();
     }
@@ -273,10 +285,7 @@ async fn reopening_preserves_notice_order_after_queued_output() {
     assert_eq!(next(&mut rx).await["type"], "lagged");
     notices(&mut rx, "run").await;
     assert_eq!(next(&mut rx).await, terminal);
-    assert!(timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .unwrap()
-        .is_none());
+    assert_closed(&mut rx).await;
     watch.cancel().await;
 }
 
@@ -307,11 +316,7 @@ async fn blocked_receiver_pauses_flapping_reopens_and_remains_cancellable() {
 async fn losses_after_reopen_have_a_new_lag_notice() {
     let (tx, initial, _) = connection();
     let (live_tx, live, _) = connection();
-    let mut live = Some(live);
-    let (mut watch, mut rx) = spawn("run".into(), initial, move || {
-        let opened = live.take();
-        async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
-    });
+    let (mut watch, mut rx, _) = reconnecting(initial, live, "unexpected reconnect");
     for value in 0..=CAPACITY as u64 {
         tx.send(frame(value)).await.unwrap();
     }
@@ -365,10 +370,7 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     }
     assert_eq!(next(&mut rx).await["type"], "lagged");
     assert_eq!(next(&mut rx).await, terminal);
-    assert!(timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .unwrap()
-        .is_none());
+    assert_closed(&mut rx).await;
     settle().await;
     assert!(abort.is_finished());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -407,10 +409,7 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
     assert_eq!(next(&mut rx).await, frame(2));
     assert_eq!(next(&mut rx).await, foreign);
     assert_eq!(next(&mut rx).await, terminal);
-    assert!(timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .unwrap()
-        .is_none());
+    assert_closed(&mut rx).await;
     watch.cancel().await;
     assert!(initial_abort.is_finished());
     assert!(reconnect_abort.is_finished());
@@ -419,11 +418,11 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
 
 #[test]
 fn watch_request_preserves_selectors() {
-    for (stage, invocation) in [
-        (None, None),
-        (Some("stage"), None),
-        (None, Some("invocation")),
-        (Some("stage"), Some("invocation")),
+    for (case, stage, invocation) in [
+        ("run", None, None),
+        ("stage", Some("stage"), None),
+        ("invocation", None, Some("invocation")),
+        ("stage_and_invocation", Some("stage"), Some("invocation")),
     ] {
         let request = watch_request(
             "run".into(),
@@ -438,7 +437,7 @@ fn watch_request_preserves_selectors() {
         if let Some(invocation) = invocation {
             expected["stage_run_id"] = json!(invocation);
         }
-        assert_eq!(request, expected);
+        assert_eq!(request, expected, "{case}");
     }
 }
 

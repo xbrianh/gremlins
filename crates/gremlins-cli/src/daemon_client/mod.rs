@@ -12,6 +12,8 @@ mod watch;
 pub(crate) use types::{ChatEvent, ChatRoute, Execution};
 #[cfg(test)]
 mod chat_integration_tests;
+#[cfg(test)]
+mod test_transport;
 
 use gremlins::events::EventKind;
 use serde_json::{json, Value};

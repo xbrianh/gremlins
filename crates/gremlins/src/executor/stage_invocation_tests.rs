@@ -30,6 +30,10 @@ struct Subscription {
 }
 
 impl Subscription {
+    fn for_run(gremlin: &Gremlin) -> Self {
+        Self::new(CorrId::new().with_run(gremlin.id.as_str()))
+    }
+
     fn new(prefix: CorrId) -> Self {
         let (sub, rx) = init_bus()
             .subscribe(SubscriberRegistration::lossless(prefix))
@@ -54,6 +58,14 @@ impl Subscription {
     fn boundaries(&mut self) -> Vec<DispatchEvent<EventKind>> {
         self.drain().into_iter().filter(is_boundary).collect()
     }
+}
+
+fn boundaries(events: &[DispatchEvent<EventKind>]) -> Vec<DispatchEvent<EventKind>> {
+    events
+        .iter()
+        .filter(|event| is_boundary(event))
+        .cloned()
+        .collect()
 }
 
 fn is_boundary(event: &DispatchEvent<EventKind>) -> bool {
@@ -114,6 +126,14 @@ fn fixture(stage: StageSpec) -> (Sandbox, Gremlin, ExecutorStage) {
     (sandbox, gremlin, node)
 }
 
+async fn write_ready(gremlin: &Gremlin) {
+    gremlin
+        .state
+        .write_into_registry(&Uri::parse("artifact://ready").unwrap(), "ready")
+        .await
+        .unwrap();
+}
+
 fn active_invocations(store: &dyn state::StateStore) -> serde_json::Map<String, serde_json::Value> {
     store
         .read_field("active_invocations")
@@ -124,11 +144,16 @@ fn active_invocations(store: &dyn state::StateStore) -> serde_json::Map<String, 
 }
 
 fn assert_no_active_invocations(store: &dyn state::StateStore) {
+    assert_no_active_invocations_for_case("invocation cleanup", store);
+}
+
+fn assert_no_active_invocations_for_case(case: &str, store: &dyn state::StateStore) {
     let active = active_invocations(store);
-    assert!(active.is_empty(), "invocations leaked: {active:?}");
+    assert!(active.is_empty(), "{case}: invocations leaked: {active:?}");
 }
 
 fn assert_active_boundaries(
+    case: &str,
     store: &dyn state::StateStore,
     events: &[DispatchEvent<EventKind>],
     expected_count: usize,
@@ -149,11 +174,27 @@ fn assert_active_boundaries(
             _ => None,
         })
         .collect();
-    assert_eq!(expected.len(), expected_count);
-    assert_eq!(active_invocations(store), expected);
+    assert_eq!(
+        expected.len(),
+        expected_count,
+        "{case}: active boundary count"
+    );
+    assert_eq!(
+        active_invocations(store),
+        expected,
+        "{case}: active invocations"
+    );
 }
 
 fn position(events: &[DispatchEvent<EventKind>], event: &DispatchEvent<EventKind>) -> usize {
+    position_for_case("event position", events, event)
+}
+
+fn position_for_case(
+    case: &str,
+    events: &[DispatchEvent<EventKind>],
+    event: &DispatchEvent<EventKind>,
+) -> usize {
     // EventKind has no PartialEq; compare its complete serialized payload instead.
     let payload = serde_json::to_value(event.kind()).expect("serialize event payload");
     let mut matches = events.iter().enumerate().filter(|(_, candidate)| {
@@ -165,10 +206,10 @@ fn position(events: &[DispatchEvent<EventKind>], event: &DispatchEvent<EventKind
     });
     let (index, _) = matches
         .next()
-        .expect("event must be in the collected lossless subscription");
+        .unwrap_or_else(|| panic!("{case}: event must be in the collected lossless subscription: expected {event:?}, actual {events:?}"));
     assert!(
         matches.next().is_none(),
-        "event identity must be unambiguous"
+        "{case}: event identity must be unambiguous: {event:?} in {events:?}"
     );
     index
 }
@@ -191,7 +232,8 @@ fn position_distinguishes_payloads_with_identical_envelopes() {
     assert_eq!(position(&events, &second), 0);
 }
 
-fn assert_pair(
+fn assert_pair_for_case(
+    case: &str,
     events: &[DispatchEvent<EventKind>],
     run: &str,
     name: &str,
@@ -201,10 +243,17 @@ fn assert_pair(
     assert_eq!(
         events.len(),
         2,
-        "expected exactly one boundary pair: {events:?}"
+        "{case}: expected exactly one boundary pair: {events:?}"
     );
-    assert_eq!(events[0].corr_id(), events[1].corr_id());
-    assert!(position(all, &events[0]) < position(all, &events[1]));
+    assert_eq!(
+        events[0].corr_id(),
+        events[1].corr_id(),
+        "{case}: boundary correlation"
+    );
+    assert!(
+        position_for_case(case, all, &events[0]) < position_for_case(case, all, &events[1]),
+        "{case}: boundary order: {events:?}"
+    );
     for (event, expected_active) in events.iter().zip([true, false]) {
         let EventKind::StageBoundary {
             id,
@@ -214,29 +263,61 @@ fn assert_pair(
             active,
         } = event.kind()
         else {
-            panic!("not a boundary: {event:?}");
+            panic!("{case}: not a boundary: {event:?}");
         };
-        assert_eq!(id, run);
-        assert_eq!(stage, name);
-        assert_eq!(stage_type, kind);
-        assert_eq!(*active, expected_active);
-        assert!(!stage_run_id.is_empty());
-        assert_eq!(event.corr_id().run(), Some(run));
-        assert_eq!(event.corr_id().stage(), Some(name));
-        assert_eq!(event.corr_id().stage_run_id(), Some(stage_run_id.as_str()));
+        assert_eq!(id, run, "{case}: boundary run");
+        assert_eq!(stage, name, "{case}: boundary stage");
+        assert_eq!(stage_type, kind, "{case}: boundary type");
+        assert_eq!(*active, expected_active, "{case}: boundary active");
+        assert!(
+            !stage_run_id.is_empty(),
+            "{case}: empty stage run id: {event:?}"
+        );
+        assert_eq!(event.corr_id().run(), Some(run), "{case}: envelope run");
+        assert_eq!(
+            event.corr_id().stage(),
+            Some(name),
+            "{case}: envelope stage"
+        );
+        assert_eq!(
+            event.corr_id().stage_run_id(),
+            Some(stage_run_id.as_str()),
+            "{case}: envelope stage run"
+        );
     }
 }
 
+fn assert_pair(
+    events: &[DispatchEvent<EventKind>],
+    run: &str,
+    name: &str,
+    kind: &str,
+    all: &[DispatchEvent<EventKind>],
+) {
+    assert_pair_for_case(name, events, run, name, kind, all);
+}
+
 fn assert_nested_pairs(events: &[DispatchEvent<EventKind>], run: &str, leaf: &str, kind: &str) {
-    assert_eq!(events.len(), 4);
-    assert_pair(
+    assert_nested_pairs_for_case(leaf, events, run, leaf, kind);
+}
+
+fn assert_nested_pairs_for_case(
+    case: &str,
+    events: &[DispatchEvent<EventKind>],
+    run: &str,
+    leaf: &str,
+    kind: &str,
+) {
+    assert_eq!(events.len(), 4, "{case}: nested boundary count: {events:?}");
+    assert_pair_for_case(
+        case,
         &[events[0].clone(), events[3].clone()],
         run,
         "outer",
         "sequence",
         events,
     );
-    assert_pair(&events[1..3], run, leaf, kind, events);
+    assert_pair_for_case(case, &events[1..3], run, leaf, kind, events);
 }
 
 fn chat_fixture(
@@ -299,12 +380,12 @@ async fn exec_streams_and_logs_share_boundaries_on_success_and_failure() {
             &format!("printf 'OUT_MARKER\\n'; printf 'ERR_MARKER\\n' >&2; exit {rc}"),
         );
         let (_sandbox, mut gremlin, node) = fixture(stage);
-        let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
+        let mut bus = Subscription::for_run(&gremlin);
         let result = run_stage(&node, &mut gremlin).await;
         assert_eq!(result.is_ok(), rc == 0);
         assert_no_active_invocations(gremlin.state.store_ref());
         let events = bus.drain();
-        let pair: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
+        let pair: Vec<_> = boundaries(&events);
         assert_pair(&pair, gremlin.id.as_str(), "streams", "exec", &events);
         assert_exec_envelopes(&events, &pair);
     }
@@ -312,6 +393,14 @@ async fn exec_streams_and_logs_share_boundaries_on_success_and_failure() {
 
 fn exec(name: &str, command: &str) -> StageSpec {
     ExecBuilder::new(name).cmd(command).build().unwrap()
+}
+
+fn agent(name: &str, model: &str) -> StageSpec {
+    AgentBuilder::new(name)
+        .model(ModelURI::parse(model).unwrap())
+        .prompt("hi")
+        .build()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -341,26 +430,11 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
         &all,
     );
     let leaf_events = leaf.drain();
-    let leaves: Vec<_> = leaf_events
-        .iter()
-        .filter(|e| is_boundary(e))
-        .cloned()
-        .collect();
+    let leaves: Vec<_> = boundaries(&leaf_events);
     assert_eq!(leaves.len(), 4);
-    assert_pair(
-        &leaves[..2],
-        gremlin.id.as_str(),
-        "leaf",
-        "exec",
-        &leaf_events,
-    );
-    assert_pair(
-        &leaves[2..],
-        gremlin.id.as_str(),
-        "leaf",
-        "exec",
-        &leaf_events,
-    );
+    for pair in [&leaves[..2], &leaves[2..]] {
+        assert_pair(pair, gremlin.id.as_str(), "leaf", "exec", &leaf_events);
+    }
     for pair in leaves.chunks(2) {
         let selected: Vec<_> = leaf_events
             .iter()
@@ -390,11 +464,7 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
         .filter(|event| event.corr_id().matches_prefix(leaves[0].corr_id()))
         .cloned()
         .collect();
-    let pair: Vec<_> = selected
-        .iter()
-        .filter(|e| is_boundary(e))
-        .cloned()
-        .collect();
+    let pair: Vec<_> = boundaries(&selected);
     assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec", &selected);
     assert_exec_envelopes(&selected, &pair);
 }
@@ -436,11 +506,7 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
     assert_eq!(stage, "outer");
     assert_eq!(sub_stage.as_deref(), Some("leaf"));
     let selected = leaf.drain();
-    let pair: Vec<_> = selected
-        .iter()
-        .filter(|e| is_boundary(e))
-        .cloned()
-        .collect();
+    let pair: Vec<_> = boundaries(&selected);
     assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec", &events);
     assert_eq!(transition.corr_id(), pair[0].corr_id());
     assert!(position(&events, &pair[0]) < position(&events, transition));
@@ -483,12 +549,8 @@ async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, node) = fixture(stage);
-    gremlin
-        .state
-        .write_into_registry(&Uri::parse("artifact://ready").unwrap(), "ready")
-        .await
-        .unwrap();
-    let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
+    write_ready(&gremlin).await;
+    let mut bus = Subscription::for_run(&gremlin);
     run_stage(&node, &mut gremlin).await.unwrap();
     assert_no_active_invocations(gremlin.state.store_ref());
     let events = bus.boundaries();
@@ -509,11 +571,7 @@ async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, node) = fixture(stage);
-    gremlin
-        .state
-        .write_into_registry(&Uri::parse("artifact://ready").unwrap(), "ready")
-        .await
-        .unwrap();
+    write_ready(&gremlin).await;
     let prefix = CorrId::new().with_run(gremlin.id.as_str());
     let mut bus = Subscription::new(prefix.clone());
     let mut skipped = Subscription::new(prefix.clone().with_stage("skipped"));
@@ -597,7 +655,7 @@ async fn exec_and_preparation_failures_close_leaf_and_enclosing_sequence() {
     ] {
         let stage = SequenceBuilder::new("outer").stage(child).build().unwrap();
         let (_sandbox, mut gremlin, node) = fixture(stage);
-        let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
+        let mut bus = Subscription::for_run(&gremlin);
         assert!(run_stage(&node, &mut gremlin).await.is_err());
         assert_no_active_invocations(gremlin.state.store_ref());
         let events = bus.boundaries();
@@ -643,7 +701,7 @@ impl Backend for FailingBackend {
     }
 }
 
-async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
+async fn backend_case(name: &str, cancel: bool, abort: bool, readonly: bool) {
     let spec = format!("model://anthropic/invocation-{}", state::token_hex(8));
     install_test_backend(
         &spec,
@@ -653,13 +711,7 @@ async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
         }),
     );
     let stage = SequenceBuilder::new("outer")
-        .stage(
-            AgentBuilder::new("agent")
-                .model(ModelURI::parse(&spec).unwrap())
-                .prompt("hi")
-                .build()
-                .unwrap(),
-        )
+        .stage(agent("agent", &spec))
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, node) = fixture(stage);
@@ -675,19 +727,24 @@ async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let Recv::Event(event) = bus.rx.recv().await else { panic!("bus closed") };
+            let Recv::Event(event) = bus.rx.recv().await else { panic!("{name}: bus closed before backend entry") };
             let entered = matches!(event.kind(), EventKind::LogLine { line, .. } if line == "backend entered");
             events.push(event);
             if entered { break; }
         }
-    }).await.expect("backend was not dispatched");
+    }).await.unwrap_or_else(|error| panic!("{name}: backend was not dispatched: {error:?}"));
     if cancel || abort {
-        assert_active_boundaries(store.as_ref(), &events, 2);
+        assert_active_boundaries(name, store.as_ref(), &events, 2);
         let target = interactive.target();
-        assert_eq!(target.accepts_commands(), !readonly);
+        assert_eq!(
+            target.accepts_commands(),
+            !readonly,
+            "{name}: command support"
+        );
         assert_eq!(
             target.stage_run_id(),
-            events.last().unwrap().corr_id().stage_run_id()
+            events.last().unwrap().corr_id().stage_run_id(),
+            "{name}: target stage run"
         );
     }
     if abort {
@@ -697,49 +754,70 @@ async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
     }
     let result = tokio::time::timeout(Duration::from_secs(10), &mut task)
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{name}: backend task timed out: {error:?}"));
     if abort {
-        assert!(result.unwrap_err().is_cancelled());
+        let error = result.expect_err(&format!("{name}: aborted task completed"));
+        assert!(
+            error.is_cancelled(),
+            "{name}: expected cancellation: {error:?}"
+        );
     } else {
-        assert!(result
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("scripted backend failure"));
+        let outcome =
+            result.unwrap_or_else(|error| panic!("{name}: backend task failed to join: {error}"));
+        let error = outcome.expect_err(&format!("{name}: backend unexpectedly succeeded"));
+        assert!(
+            error.to_string().contains("scripted backend failure"),
+            "{name}: unexpected backend error: {error:?}"
+        );
     }
-    assert_no_active_invocations(store.as_ref());
+    assert_no_active_invocations_for_case(name, store.as_ref());
     events.extend(bus.drain());
     let marker = events
         .iter()
         .find(|e| matches!(e.kind(), EventKind::LogLine { line, .. } if line == "backend entered"))
-        .unwrap();
-    let boundaries: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
-    assert_nested_pairs(&boundaries, &id, "agent", "agent");
+        .unwrap_or_else(|| panic!("{name}: missing backend entry marker: {events:?}"));
+    let boundaries: Vec<_> = boundaries(&events);
+    assert_nested_pairs_for_case(name, &boundaries, &id, "agent", "agent");
     assert_eq!(
         marker.corr_id(),
         boundaries[1].corr_id(),
-        "pipeline session must use stage run identity"
+        "{name}: pipeline session must use stage run identity"
     );
-    assert!(position(&events, &boundaries[1]) < position(&events, marker));
-    assert!(position(&events, marker) < position(&events, &boundaries[2]));
+    assert!(
+        position_for_case(name, &events, &boundaries[1]) < position_for_case(name, &events, marker),
+        "{name}: backend marker must follow start: {events:?}"
+    );
+    assert!(
+        position_for_case(name, &events, marker) < position_for_case(name, &events, &boundaries[2]),
+        "{name}: backend marker must precede end: {events:?}"
+    );
 }
 
 #[tokio::test]
-async fn backend_failure_closes_both_pairs_and_shares_session_identity() {
-    backend_case(false, false, false).await;
-}
-#[tokio::test]
-async fn cancellation_closes_both_pairs() {
-    backend_case(true, false, false).await;
-}
-#[tokio::test]
-async fn task_abort_drops_nested_invocations_and_closes_both_pairs() {
-    backend_case(false, true, false).await;
-}
-
-#[tokio::test]
-async fn readonly_backend_under_native_provider_disables_execution_commands() {
-    backend_case(true, false, true).await;
+async fn backend_invocation_outcome_cases() {
+    for (name, cancel, abort, readonly) in [
+        (
+            "backend_failure_closes_both_pairs_and_shares_session_identity",
+            false,
+            false,
+            false,
+        ),
+        ("cancellation_closes_both_pairs", true, false, false),
+        (
+            "task_abort_drops_nested_invocations_and_closes_both_pairs",
+            false,
+            true,
+            false,
+        ),
+        (
+            "readonly_backend_under_native_provider_disables_execution_commands",
+            true,
+            false,
+            true,
+        ),
+    ] {
+        backend_case(name, cancel, abort, readonly).await;
+    }
 }
 
 struct ChatBackend {
@@ -812,13 +890,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
             }),
         );
         releases.push(release);
-        pipeline = pipeline.stage(
-            AgentBuilder::new(name)
-                .model(ModelURI::parse(&spec).unwrap())
-                .prompt("hi")
-                .build()
-                .unwrap(),
-        );
+        pipeline = pipeline.stage(agent(name, &spec));
     }
     let (_sandbox, mut gremlin, node) = fixture(pipeline.build().unwrap());
     gremlin.state.patch(
@@ -833,7 +905,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     gremlin.interactive_sessions = Some(sessions);
     let observer = Gremlin::from(gremlin.id.as_str()).unwrap();
     assert!(observer.active_invocations().is_empty());
-    let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
+    let mut bus = Subscription::for_run(&gremlin);
     let mut task = tokio::spawn(async move { run_stage(&node, &mut gremlin).await });
     let mut events = Vec::new();
     let mut previous_leaf = None;
@@ -929,11 +1001,7 @@ async fn chat_input_and_output_use_invocation_identity() {
                 fail: mode != "success",
             }),
         );
-        let stage = AgentBuilder::new("chat-0001")
-            .model(ModelURI::parse(&spec).unwrap())
-            .prompt("hi")
-            .build()
-            .unwrap();
+        let stage = agent("chat-0001", &spec);
         let (_sandbox, mut gremlin, node, handle) = chat_fixture(stage);
         let id = gremlin.id.to_string();
         let mut bus = Subscription::new(CorrId::new().with_run(&id));
@@ -984,7 +1052,7 @@ async fn chat_input_and_output_use_invocation_identity() {
             let marker = events.last().unwrap().clone();
             let stage_run_id = marker.corr_id().stage_run_id().unwrap();
             assert_eq!(stage_run_id, invocation_id);
-            assert_active_boundaries(store.as_ref(), &events, 1);
+            assert_active_boundaries(mode, store.as_ref(), &events, 1);
             let target = handle.target();
             let execution_end = target.end_signal();
             assert_eq!(target.stage_run_id(), Some(stage_run_id));
@@ -1049,7 +1117,7 @@ async fn chat_input_and_output_use_invocation_identity() {
             };
             assert_no_active_invocations(store.as_ref());
             events.extend(bus.drain());
-            let pair: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
+            let pair: Vec<_> = boundaries(&events);
             assert_pair(&pair, &id, "chat-0001", "agent", &events);
             assert!(invocation_ids.insert(pair[0].corr_id().stage_run_id().unwrap().to_owned()));
             assert_eq!(marker.corr_id(), pair[0].corr_id());
@@ -1092,11 +1160,7 @@ async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
             fail: false,
         }),
     );
-    let stage = AgentBuilder::new("chat-0001")
-        .model(ModelURI::parse(&spec).unwrap())
-        .prompt("hi")
-        .build()
-        .unwrap();
+    let stage = agent("chat-0001", &spec);
     let (_sandbox, mut gremlin, node, handle) = chat_fixture(stage);
     let target = gremlin
         .prepare_interactive_target_with_commands(true)
@@ -1116,7 +1180,7 @@ async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
         .contains("interactive session identity disagrees with stage invocation"));
     assert_no_active_invocations(gremlin.state.store_ref());
     let events = bus.drain();
-    let pair: Vec<_> = events.iter().filter(|e| is_boundary(e)).cloned().collect();
+    let pair: Vec<_> = boundaries(&events);
     assert_pair(&pair, &id, "chat-0001", "agent", &events);
     let invocation_id = pair[0].corr_id().stage_run_id().unwrap();
     assert_ne!(invocation_id, prepared_id);
@@ -1134,13 +1198,7 @@ async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
 async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() {
     // A valid model URI whose command cannot be parsed fails during backend construction.
     let stage = SequenceBuilder::new("outer")
-        .stage(
-            AgentBuilder::new("bad")
-                .model(ModelURI::parse("cmd/\"").unwrap())
-                .prompt("hi")
-                .build()
-                .unwrap(),
-        )
+        .stage(agent("bad", "cmd/\""))
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, node) = fixture(stage);
@@ -1149,7 +1207,7 @@ async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() 
     let before = interactive.target();
     assert_eq!(before.stage_run_id(), None);
     gremlin.interactive_sessions = Some(sessions);
-    let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
+    let mut bus = Subscription::for_run(&gremlin);
     let error = run_stage(&node, &mut gremlin).await.unwrap_err();
     assert!(
         error.to_string().contains("failed to parse command"),
@@ -1181,7 +1239,7 @@ async fn missing_output_bail_closes_leaf_and_enclosing_sequence() {
         .build()
         .unwrap();
     let (_sandbox, mut gremlin, node) = fixture(stage);
-    let mut bus = Subscription::new(CorrId::new().with_run(gremlin.id.as_str()));
+    let mut bus = Subscription::for_run(&gremlin);
     assert!(matches!(
         run_stage(&node, &mut gremlin).await,
         Err(super::RunError::Bail { .. })
@@ -1235,7 +1293,7 @@ async fn parallel_children_have_own_run_identities_visible_to_parent_subscriptio
         assert_ne!(child_id, &id);
         assert_eq!(event.corr_id(), &CorrId::new().with_run(child_id));
     }
-    let events: Vec<_> = all.iter().filter(|e| is_boundary(e)).cloned().collect();
+    let events: Vec<_> = boundaries(&all);
     assert_eq!(
         events.len(),
         6,
