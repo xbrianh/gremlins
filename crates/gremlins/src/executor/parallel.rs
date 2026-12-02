@@ -804,6 +804,7 @@ mod tests {
     use crate::config;
     use crate::definition::StageSpec;
     use crate::definition::{ExecutorStage, StaticDefinition};
+    use crate::events::{EventKind, ReceiverHalf, TryRecvError};
     use crate::executor::gremlin::{validate_gremlin_id, RuntimeConfig};
     use crate::executor::state::{self, StateData};
     use crate::schemas::bootstrap::Bootstrap;
@@ -1258,22 +1259,21 @@ mod tests {
 
     /// Drain bus event_rx until `deadline`, collecting LogLine lines.
     async fn drain_log_bus(
-        rx: &mut gremlins_magic_bus::ReceiverHalf<gremlins_magic_bus::EventKind>,
+        rx: &mut ReceiverHalf<EventKind>,
         deadline: std::time::Instant,
     ) -> Vec<String> {
         let mut lines = Vec::new();
         while std::time::Instant::now() < deadline {
             match rx.try_recv() {
                 Ok(dispatch) => {
-                    if let gremlins_magic_bus::EventKind::LogLine { line, .. } = dispatch.kind() {
+                    if let EventKind::LogLine { line, .. } = dispatch.kind() {
                         lines.push(line.clone());
                     }
                 }
-                Err(gremlins_magic_bus::TryRecvError::Empty) => {
+                Err(TryRecvError::Empty) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Err(gremlins_magic_bus::TryRecvError::Closed)
-                | Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => break,
+                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
             }
         }
         lines
@@ -1299,7 +1299,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
 
-        let (_sub, mut parent_log_rx) = gremlins_magic_bus::subscribe_all();
+        let (_sub, mut parent_log_rx) = crate::events::subscribe_all();
 
         let stage = first_executor_stage(&stages);
         // ErrorPolicy::All with one failing child keeps group_error None so
@@ -1337,7 +1337,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
 
-        let (_sub, mut parent_log_rx) = gremlins_magic_bus::subscribe_all();
+        let (_sub, mut parent_log_rx) = crate::events::subscribe_all();
 
         let stage = first_executor_stage(&stages);
         let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;

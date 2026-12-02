@@ -9,7 +9,7 @@ use rig_core::streaming::{Item, StreamEvent};
 use crate::clients::cancel::CancelToken;
 use crate::clients::error::ClientError;
 use crate::clients::format::{apply_chunk, format_tool_call};
-use gremlins_magic_bus::{emit_corr_event_async, EventKind};
+use crate::events::{emit_corr_event_async, EventKind};
 
 use super::agent_loop::{retry_backoff, LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
 

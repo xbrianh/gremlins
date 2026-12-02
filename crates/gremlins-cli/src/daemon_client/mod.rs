@@ -13,7 +13,7 @@ pub(crate) use types::{ChatEvent, ChatRoute, Execution};
 #[cfg(test)]
 mod chat_integration_tests;
 
-use gremlins_magic_bus::EventKind;
+use gremlins::events::EventKind;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,

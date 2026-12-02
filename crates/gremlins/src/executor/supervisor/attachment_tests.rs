@@ -1,5 +1,5 @@
 use super::*;
-use gremlins_magic_bus::{Bus, CorrId, SubscriberRegistration};
+use crate::events::{Bus, CorrId, ReceiverHalf, Subscriber, SubscriberRegistration};
 
 struct WatchFixture {
     bus: Bus<EventKind>,
@@ -22,13 +22,7 @@ impl WatchFixture {
         watch_frame(dispatch, &self.filter).unwrap()
     }
 
-    fn subscribe(
-        &self,
-        capacity: usize,
-    ) -> (
-        gremlins_magic_bus::Subscriber<EventKind>,
-        gremlins_magic_bus::ReceiverHalf<EventKind>,
-    ) {
+    fn subscribe(&self, capacity: usize) -> (Subscriber<EventKind>, ReceiverHalf<EventKind>) {
         let filter = self.filter.clone();
         self.bus
             .subscribe_filtered(
@@ -38,12 +32,7 @@ impl WatchFixture {
             .unwrap()
     }
 
-    fn subscribe_lossless(
-        &self,
-    ) -> (
-        gremlins_magic_bus::Subscriber<EventKind>,
-        gremlins_magic_bus::ReceiverHalf<EventKind>,
-    ) {
+    fn subscribe_lossless(&self) -> (Subscriber<EventKind>, ReceiverHalf<EventKind>) {
         self.bus
             .subscribe(SubscriberRegistration::lossless(self.filter.clone()))
             .unwrap()

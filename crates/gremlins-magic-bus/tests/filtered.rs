@@ -53,7 +53,7 @@ async fn filtered_live_only_keeps_selected_events_and_lifecycle_in_order() {
             )
             .unwrap();
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        let (_, mut all) = bus
+        let (_subscriber, mut all) = bus
             .subscribe(SubscriberRegistration::lossless(CorrId::new()))
             .unwrap();
         let emitted = batch();

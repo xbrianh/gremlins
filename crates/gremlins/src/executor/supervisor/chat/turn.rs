@@ -37,11 +37,11 @@ use super::super::rpc::ReplyWriter as SharedWriter;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
 use crate::definition::ChatDefinition;
+use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::state::ACTIVE_INVOCATIONS;
-use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
 
 use super::super::chat_handle::ChatGremlinHandle;
 use super::super::run_registry::RunRegistry;

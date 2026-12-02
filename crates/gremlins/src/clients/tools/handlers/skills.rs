@@ -1,7 +1,6 @@
 use async_trait::async_trait;
 
-use gremlins_magic_bus::emit_corr_event_async;
-use gremlins_magic_bus::EventKind;
+use crate::events::{emit_corr_event_async, EventKind};
 
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;

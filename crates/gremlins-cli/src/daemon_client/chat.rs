@@ -5,7 +5,7 @@ use super::{
     ChatEvent, SessionEvent,
 };
 use super::{ChatRoute, Execution};
-use gremlins_magic_bus::EventKind;
+use gremlins::events::EventKind;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::{

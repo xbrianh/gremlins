@@ -3916,7 +3916,7 @@ mod tests {
 
     #[test]
     fn watch_pane_replays_native_tool_events() {
-        use gremlins_magic_bus::EventKind;
+        use gremlins::events::EventKind;
         let (mut live, app) = setup_watch_test(90, 16);
         live.show_runs();
         for event in [

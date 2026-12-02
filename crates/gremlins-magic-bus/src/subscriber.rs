@@ -1,5 +1,6 @@
 //! Producer-side handles and the mailbox that delivers to a receiver.
 
+use crate::bus::RegistryLink;
 use std::fmt;
 
 use tokio::sync::{broadcast, mpsc};
@@ -117,20 +118,30 @@ impl<P: Clone> SubscriberMailbox<P> {
     }
 }
 
-/// The producer-side handle returned by `Bus::subscribe()`.
-#[derive(Debug, Clone)]
+/// A registration and producer-side handle returned by `Bus::subscribe()`.
+///
+/// Dropping this handle unregisters it. Buffered and in-flight deliveries can
+/// still drain before the receiver closes. The handle does not keep the bus alive.
+#[derive(Debug)]
 pub struct Subscriber<P> {
     id: u64,
     prefix: CorrId,
     mailbox: SubscriberMailbox<P>,
+    registry: Option<RegistryLink<P>>,
 }
 
 impl<P: Clone> Subscriber<P> {
-    pub(crate) fn new(id: u64, prefix: CorrId, mailbox: SubscriberMailbox<P>) -> Self {
+    pub(crate) fn new(
+        id: u64,
+        prefix: CorrId,
+        mailbox: SubscriberMailbox<P>,
+        registry: Option<RegistryLink<P>>,
+    ) -> Self {
         Self {
             id,
             prefix,
             mailbox,
+            registry,
         }
     }
 
@@ -154,6 +165,14 @@ impl<P: Clone> Subscriber<P> {
     /// Async send that awaits capacity for backpressured delivery.
     pub async fn send_async(&self, event: DispatchEvent<P>) {
         self.mailbox.send(event).await;
+    }
+}
+
+impl<P> Drop for Subscriber<P> {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.take() {
+            registry.unregister(self.id);
+        }
     }
 }
 

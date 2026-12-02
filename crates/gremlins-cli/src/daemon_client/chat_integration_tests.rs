@@ -4,7 +4,7 @@ use super::{
     transport::{BoxFuture, ReplyEnvelope, SessionTransport, TransportState},
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
-use gremlins_magic_bus::EventKind;
+use gremlins::events::EventKind;
 use serde_json::{json, Value};
 use std::{
     future::Future,

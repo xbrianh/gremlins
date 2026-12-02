@@ -9,11 +9,9 @@ use serde_json::Value;
 
 use crate::config;
 use crate::definition::{StageSpec, StaticDefinition};
+use crate::events::{emit_event, EventKind};
 use crate::executor::gremlin::{Gremlin, GremlinConfig};
 use crate::executor::state;
-
-use gremlins_magic_bus::emit_event;
-use gremlins_magic_bus::EventKind;
 
 use super::super::run_registry::RunRegistry;
 use super::super::session_task::SessionTaskHandle;

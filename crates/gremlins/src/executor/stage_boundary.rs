@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 
 use super::state::{StateStore, ACTIVE_INVOCATIONS};
 
@@ -123,15 +123,16 @@ impl Drop for StageInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::Recv;
 
     #[tokio::test]
     async fn invocation_corr_id_carries_stage_type() {
         let run = format!("stage-type-{}", super::super::state::token_hex(16));
-        let (_subscription, mut events) = gremlins_magic_bus::subscribe_run(&run);
+        let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let invocation = StageInvocation::enter(&run, "worker", "exec");
         assert_eq!(invocation.corr_id().stage_type(), Some("exec"));
         assert_eq!(invocation.corr_id().with_turn(1).stage_type(), Some("exec"));
-        let gremlins_magic_bus::Recv::Event(event) =
+        let Recv::Event(event) =
             tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
                 .await
                 .expect("timed out waiting for opening boundary")
@@ -144,7 +145,7 @@ mod tests {
             EventKind::StageBoundary { active: true, .. }
         ));
         drop(invocation);
-        let gremlins_magic_bus::Recv::Event(event) =
+        let Recv::Event(event) =
             tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
                 .await
                 .expect("timed out waiting for closing boundary")
@@ -237,14 +238,14 @@ mod tests {
         assert!(acquire_lock(&state_file).is_err());
         let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
         let run = format!("failed-persistence-{}", super::super::state::token_hex(16));
-        let (_subscription, mut events) = gremlins_magic_bus::subscribe_run(&run);
+        let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let guard =
             StageInvocation::new(&run, "pipeline/worker", "agent", Some("turn-token"), store);
         let identity = guard.input_identity();
         drop(guard);
 
         for expected_active in [true, false] {
-            let gremlins_magic_bus::Recv::Event(event) =
+            let Recv::Event(event) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
                     .await
                     .expect("timed out waiting for boundary after persistence failure")

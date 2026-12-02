@@ -23,7 +23,7 @@ use crate::clients::error::ClientError;
 use crate::clients::format::{format_tool_call, trunc};
 use crate::clients::protocol::{add_opt, CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::{self, AgentLoopRuntime};
-use gremlins_magic_bus::{emit_corr_event_async, EventKind};
+use crate::events::{emit_corr_event_async, EventKind};
 
 use super::agent_loop::{cancelled_error, DoneDecision, EmptyTurnAction, LoopState};
 

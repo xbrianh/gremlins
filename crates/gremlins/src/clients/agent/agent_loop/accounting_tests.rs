@@ -3,7 +3,7 @@
 #[tokio::test(start_paused = true)]
 async fn retry_live_usage_charges_failed_attempt_without_replacing_last_prompt() {
     let run = uuid::Uuid::new_v4().to_string();
-    let (_guard, mut events) = gremlins_magic_bus::subscribe_run(&run);
+    let (_guard, mut events) = crate::events::subscribe_run(&run);
     let mock = named_mock("retry-live", [vec![usage(10)], done(20)]);
     let probe = mock.clone();
     let model = rig_core::driver::Model::new(
@@ -200,7 +200,7 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
     )
     .unwrap();
     collector.register_execution("execution", "plan").unwrap();
-    let (_events_guard, mut events) = gremlins_magic_bus::subscribe_run(&run);
+    let (_events_guard, mut events) = crate::events::subscribe_run(&run);
     let parent = named_mock(
         "parent-model",
         [

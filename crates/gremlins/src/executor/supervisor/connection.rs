@@ -5,20 +5,17 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-use crate::event_kind::EventKind;
-use crate::Subscriber;
-
 // ---------------------------------------------------------------------------
 // SharedWriter — Arc<Mutex<WriteHalf>> for concurrent socket writes
 // ---------------------------------------------------------------------------
 
-pub struct SharedWriter {
+pub(super) struct SharedWriter {
     inner: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
     close_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl SharedWriter {
-    pub fn new(inner: tokio::net::unix::OwnedWriteHalf) -> Self {
+    pub(super) fn new(inner: tokio::net::unix::OwnedWriteHalf) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             close_tx: tokio::sync::watch::channel(false).0,
@@ -26,11 +23,11 @@ impl SharedWriter {
     }
 
     /// Latch connection closure for all current and future waiters.
-    pub fn mark_closed(&self) {
+    pub(super) fn mark_closed(&self) {
         self.close_tx.send_replace(true);
     }
 
-    pub async fn closed(&self) {
+    pub(super) async fn closed(&self) {
         let mut rx = self.close_tx.subscribe();
         // Borrowing self keeps close_tx alive throughout this wait, so the
         // channel cannot close before the reader latches its closure.
@@ -40,11 +37,11 @@ impl SharedWriter {
     }
 
     /// Owned by the socket reader, never by a writer clone or delivery task.
-    pub fn read_lifetime_guard(&self) -> ReadLifetimeGuard {
+    pub(super) fn read_lifetime_guard(&self) -> ReadLifetimeGuard {
         ReadLifetimeGuard(self.close_tx.clone())
     }
 
-    pub async fn write_json_line(&self, value: &Value) -> Result<(), String> {
+    pub(super) async fn write_json_line(&self, value: &Value) -> Result<(), String> {
         let mut guard = self.inner.lock().await;
         let mut bytes = serde_json::to_vec(value).map_err(|e| format!("JSON encode: {e}"))?;
         bytes.push(b'\n');
@@ -66,42 +63,11 @@ impl Clone for SharedWriter {
 }
 
 /// Marks closure when the socket reader exits, including cancellation.
-pub struct ReadLifetimeGuard(tokio::sync::watch::Sender<bool>);
+pub(super) struct ReadLifetimeGuard(tokio::sync::watch::Sender<bool>);
 
 impl Drop for ReadLifetimeGuard {
     fn drop(&mut self) {
         self.0.send_replace(true);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// BusSubGuard
-// ---------------------------------------------------------------------------
-
-/// RAII guard that unsubscribes a bus subscriber on drop.
-///
-/// Chat turns and debug sessions register run-scoped subscriptions; a
-/// subscription that outlived its consumer would accumulate and — once its
-/// bounded buffer filled — stall the agent loop of a later run that reuses the
-/// same id. Dropping this guard unsubscribes on every exit path, including
-/// early returns.
-pub struct BusSubGuard {
-    subscriber: Option<Subscriber<EventKind>>,
-}
-
-impl BusSubGuard {
-    pub fn new(subscriber: Subscriber<EventKind>) -> Self {
-        Self {
-            subscriber: Some(subscriber),
-        }
-    }
-}
-
-impl Drop for BusSubGuard {
-    fn drop(&mut self) {
-        if let Some(subscriber) = self.subscriber.take() {
-            crate::concrete::init_bus().unsubscribe(&subscriber);
-        }
     }
 }
 
@@ -112,13 +78,16 @@ impl Drop for BusSubGuard {
 /// RAII guard: calls an "up" closure on construction and a "down" closure on
 /// drop.  No longer generic over an actor message type — callers pass
 /// arbitrary hooks via closures.
-pub struct ConnectionGuard {
+pub(super) struct ConnectionGuard {
     down: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConnectionGuard {
     /// `up` is called immediately; `down` is called on drop.
-    pub fn new(up: impl FnOnce() + Send + 'static, down: impl FnOnce() + Send + 'static) -> Self {
+    pub(super) fn new(
+        up: impl FnOnce() + Send + 'static,
+        down: impl FnOnce() + Send + 'static,
+    ) -> Self {
         up();
         Self {
             down: Some(Box::new(down)),

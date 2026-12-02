@@ -10,10 +10,9 @@ use tokio::io::BufReader;
 use super::error_response;
 use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
+use crate::events::{CorrId, DispatchEvent, EventKind, ReceiverHalf, Recv, SubscriberRegistration};
 use crate::executor::gremlin::validate_gremlin_id;
 use crate::executor::socket;
-use gremlins_magic_bus::connection::BusSubGuard;
-use gremlins_magic_bus::{DispatchEvent, EventKind, Recv};
 use tokio::net::unix::OwnedReadHalf;
 
 // ── Wire types ──────────────────────────────────────────────────────────
@@ -125,10 +124,7 @@ enum WatchEffect {
 }
 
 /// Parent lifecycle is shared by mailbox admission and watch termination.
-fn watch_parent_effect(
-    dispatch: &DispatchEvent<EventKind>,
-    filter: &gremlins_magic_bus::CorrId,
-) -> WatchEffect {
+fn watch_parent_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEffect {
     let corr = dispatch.corr_id();
     match dispatch.kind() {
         EventKind::RunStarted { id, .. }
@@ -148,10 +144,7 @@ fn watch_parent_effect(
 }
 
 /// Lifecycle is independent of visibility: a parent can end an invisible selection.
-fn watch_effect(
-    dispatch: &DispatchEvent<EventKind>,
-    filter: &gremlins_magic_bus::CorrId,
-) -> WatchEffect {
+fn watch_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEffect {
     let parent_effect = watch_parent_effect(dispatch, filter);
     if parent_effect != WatchEffect::None {
         return parent_effect;
@@ -179,7 +172,7 @@ fn watch_effect(
 /// Returns true after a terminal event or closure; delivery failures propagate.
 async fn forward_watch(
     writer: &SharedWriter,
-    filter: &gremlins_magic_bus::CorrId,
+    filter: &CorrId,
     event: Recv<EventKind>,
 ) -> Result<bool, String> {
     match event {
@@ -210,7 +203,7 @@ pub(super) fn retired_target_error(request: &Value) -> Option<Value> {
 
 // ── Read-only, correlation-filtered watch ─────────────────────────────
 
-fn watch_filter(request: &Value) -> Result<gremlins_magic_bus::CorrId, String> {
+fn watch_filter(request: &Value) -> Result<CorrId, String> {
     let fields = request
         .as_object()
         .ok_or("watch request must be an object")?;
@@ -233,7 +226,7 @@ fn watch_filter(request: &Value) -> Result<gremlins_magic_bus::CorrId, String> {
             return Err("watch scope must be 'run'".into());
         }
     }
-    let mut filter = gremlins_magic_bus::CorrId::new().with_run(id);
+    let mut filter = CorrId::new().with_run(id);
     for key in ["stage", "stage_run_id"] {
         if let Some(value) = request.get(key) {
             let value = value
@@ -250,10 +243,7 @@ fn watch_filter(request: &Value) -> Result<gremlins_magic_bus::CorrId, String> {
     Ok(filter)
 }
 
-fn watch_frame(
-    dispatch: &DispatchEvent<EventKind>,
-    filter: &gremlins_magic_bus::CorrId,
-) -> Option<Value> {
+fn watch_frame(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> Option<Value> {
     let corr = dispatch.corr_id();
     if !corr.matches_prefix(filter) {
         return None;
@@ -291,7 +281,7 @@ fn watch_frame(
     Some(frame)
 }
 
-fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &gremlins_magic_bus::CorrId) {
+fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &CorrId) {
     if frame.get("stage_type").is_none() {
         if let Some(stage_type) = corr.stage_type() {
             frame["stage_type"] = serde_json::json!(stage_type);
@@ -299,7 +289,7 @@ fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &gremlins_magic_bus:
     }
 }
 
-fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &gremlins_magic_bus::CorrId) -> bool {
+fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
     dispatch.corr_id().matches_prefix(filter)
         || matches!(
             watch_parent_effect(dispatch, filter),
@@ -333,28 +323,24 @@ pub(crate) async fn handle_watch(
             .await;
         return;
     }
-    let bus = gremlins_magic_bus::init_bus();
-    let registration = gremlins_magic_bus::SubscriberRegistration::lag_tolerant(
-        gremlins_magic_bus::CorrId::new().with_run(id),
-        256,
-    );
+    let bus = crate::events::init_bus();
+    let registration = SubscriberRegistration::lag_tolerant(CorrId::new().with_run(id), 256);
     // Keep selector events and parent lifecycle in one ordered mailbox: the
     // latter can end an invisible selection, while sibling output must not
     // consume its lag-tolerant capacity.
     let selection = filter.clone();
     let accepts = move |event: &DispatchEvent<EventKind>| watch_accepts(event, &selection);
-    let (sub, rx) = bus
+    let (_sub, rx) = bus
         .subscribe_filtered(registration, accepts)
         .expect("valid watch subscription");
-    let _guard = BusSubGuard::new(sub);
     stream_watch(reader, writer, &filter, rx).await;
 }
 
 async fn stream_watch(
     mut reader: BufReader<OwnedReadHalf>,
     writer: &SharedWriter,
-    filter: &gremlins_magic_bus::CorrId,
-    mut rx: gremlins_magic_bus::ReceiverHalf<EventKind>,
+    filter: &CorrId,
+    mut rx: ReceiverHalf<EventKind>,
 ) {
     let id = filter.run().expect("validated watch id");
     if writer

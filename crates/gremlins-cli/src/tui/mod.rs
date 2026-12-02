@@ -151,12 +151,12 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
     interrupt: &mut SessionChatInterrupt,
-    event: gremlins_magic_bus::EventKind,
+    event: gremlins::events::EventKind,
     turn: Option<String>,
     route: Option<crate::daemon_client::ChatRoute>,
 ) -> io::Result<()> {
     if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
-        if let gremlins_magic_bus::EventKind::SystemWarning { message, .. } = &event {
+        if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
             if message == crate::daemon_client::chat::DISCONTINUITY_NOTICE {
                 let target = Target::Run {
                     run_id: run_id.clone(),
@@ -2327,14 +2327,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             Some(session_event) = event_rx.recv() => {
                 match session_event {
                 crate::daemon_client::SessionEvent::Bus(event) => {
-                if matches!(&event, gremlins_magic_bus::EventKind::StageBoundary { .. }) {
+                if matches!(&event, gremlins::events::EventKind::StageBoundary { .. }) {
                     if let Ok(value) = serde_json::to_value(&event) {
                         watch_seeds.on_frame(None, &value);
                         app.observe_lifecycle_frame(&value);
                     }
                 }
                 match event {
-                    gremlins_magic_bus::EventKind::RunStarted { id, definition, stage } => {
+                    gremlins::events::EventKind::RunStarted { id, definition, stage } => {
                         log::info!("[run started] {id} ({definition}) stage={stage}");
                         app.on_run_started(id, definition, stage);
                         // Invalidate any in-flight ls snapshot so a stale
@@ -2342,14 +2342,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         // (the snapshot predates the daemon event).
                         status_generation = status_generation.wrapping_add(1);
                     }
-                    gremlins_magic_bus::EventKind::RunCompleted { id, exit_code } => {
+                    gremlins::events::EventKind::RunCompleted { id, exit_code } => {
                         log::info!("[run completed] {id} (exit {exit_code})");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
                             app.watch_follow_error = None;
                         }
                         app.on_run_completed(id);
                     }
-                    gremlins_magic_bus::EventKind::RunFailed { id, exit_code, error } => {
+                    gremlins::events::EventKind::RunFailed { id, exit_code, error } => {
                         let err_detail = error.as_deref().unwrap_or("");
                         if err_detail.is_empty() {
                             log::info!("[run failed] {id} (exit {exit_code})");
@@ -2361,14 +2361,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         }
                         app.on_run_failed(id);
                     }
-                    gremlins_magic_bus::EventKind::RunStopped { id } => {
+                    gremlins::events::EventKind::RunStopped { id } => {
                         log::info!("[run stopped] {id}");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
                             app.watch_follow_error = None;
                         }
                         app.on_run_stopped(id);
                     }
-                    gremlins_magic_bus::EventKind::RunRemoved { id } => {
+                    gremlins::events::EventKind::RunRemoved { id } => {
                         log::info!("[run removed] {id}");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
                             close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
@@ -2379,16 +2379,16 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         // already removed from active_runs.
                         status_generation = status_generation.wrapping_add(1);
                     }
-                    gremlins_magic_bus::EventKind::StageTransition { id, stage, sub_stage } => {
+                    gremlins::events::EventKind::StageTransition { id, stage, sub_stage } => {
                         log::info!("[{id}] stage → {stage}, sub_stage={:?}", sub_stage);
                         app.on_stage_transition(id, stage, sub_stage);
                     }
-                    gremlins_magic_bus::EventKind::Bail { id, reason } => {
+                    gremlins::events::EventKind::Bail { id, reason } => {
                         log::info!("[{id}] bail: {reason}");
                     }
                     // Execution transcripts have a single writer: the passive
                     // watch (or debugger) stream, never current-stage guesses.
-                    gremlins_magic_bus::EventKind::TokenUsage {
+                    gremlins::events::EventKind::TokenUsage {
                         id,
                         usage,
                         cost_usd,
@@ -2508,7 +2508,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     if let Err(error) = result {
                         apply_session_chat_event(
                             &mut app, live_area, &mut interrupt,
-                            gremlins_magic_bus::EventKind::Error { message: error, turn: None },
+                            gremlins::events::EventKind::Error { message: error, turn: None },
                             tag["turn"].as_str().map(str::to_owned), None,
                         )?;
                     }

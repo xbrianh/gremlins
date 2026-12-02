@@ -9,6 +9,7 @@ pub(crate) mod attachment;
 pub(crate) mod chat;
 pub(crate) mod chat_handle;
 pub(crate) mod chat_system_prompt;
+mod connection;
 pub(crate) mod input;
 mod input_rules;
 mod input_wire;
@@ -39,8 +40,8 @@ use tokio::net::UnixListener;
 use tokio::sync::watch;
 
 pub(crate) use self::rpc::ReplyWriter as SharedWriter;
+use crate::events::{init_bus, subscribe_all, Recv};
 use crate::executor::socket::{self, GremlinsDaemonLock};
-use gremlins_magic_bus::{init_bus, subscribe_all};
 
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
@@ -115,6 +116,7 @@ async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     init_bus();
+    crate::events::start_log_forwarder();
     // Capture the base environment once at daemon startup. This is the
     // snapshot chat requests without an explicit `env` field fall back to.
     let _ = base_process_env();
@@ -136,7 +138,7 @@ async fn accept_loop(
                         tokio::spawn(async move {
                             let _guard = {
                                 let registry = Arc::clone(&registry);
-                                gremlins_magic_bus::connection::ConnectionGuard::new(
+                                connection::ConnectionGuard::new(
                                     {
                                         let registry = Arc::clone(&registry);
                                         move || registry.connection_up()
@@ -203,7 +205,7 @@ async fn handle_connection(
                 event = event_rx.recv(), if enabled => event,
             };
             match event {
-                gremlins_magic_bus::Recv::Event(dispatch) => {
+                Recv::Event(dispatch) => {
                     let kind = dispatch.kind();
                     // Stream events belong to per-run/session subscribers
                     // (chat, debug). Forwarding them through the global
@@ -212,7 +214,7 @@ async fn handle_connection(
                     // Log content is read from the run's store via
                     // Gremlin::open_log(), not the session socket.
                     if kind.is_stream_event()
-                        || matches!(kind, gremlins_magic_bus::EventKind::LogLine { .. })
+                        || matches!(kind, crate::events::EventKind::LogLine { .. })
                     {
                         continue;
                     }
@@ -221,7 +223,7 @@ async fn handle_connection(
                         break;
                     }
                 }
-                gremlins_magic_bus::Recv::Lagged(skipped) => {
+                Recv::Lagged(skipped) => {
                     let payload = serde_json::json!({
                         "type": "event_lagged",
                         "skipped": skipped,
@@ -230,7 +232,7 @@ async fn handle_connection(
                         break;
                     }
                 }
-                gremlins_magic_bus::Recv::Closed => break,
+                Recv::Closed => break,
             }
         }
     });
@@ -271,7 +273,7 @@ async fn handle_connection(
             // and await the forwarder's completion.
             drop(events_enabled_tx);
             event_handle.abort();
-            init_bus().unsubscribe(&event_sub);
+            drop(event_sub);
             let _ = event_handle.await;
             if op == "input" {
                 input::handle_input(
@@ -292,8 +294,8 @@ async fn handle_connection(
                 .await;
             }
             // The loop-scope teardown was already performed above;
-            // return directly so we don't try to abort the already-
-            // consumed event handle again.
+            // return directly: both event_sub and event_handle were consumed,
+            // so this path must not reach the disconnect cleanup below.
             return;
         }
 
@@ -311,7 +313,7 @@ async fn handle_connection(
     // On disconnect, don't wait for a blocked write.
     drop(events_enabled_tx);
     event_handle.abort();
-    init_bus().unsubscribe(&event_sub);
+    drop(event_sub);
     let _ = event_handle.await;
 
     // After this connection drops the `ConnectionGuard` will fire a

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use gremlins_magic_bus::connection::{ReadLifetimeGuard, SharedWriter};
+use super::connection::{ReadLifetimeGuard, SharedWriter};
 use serde_json::Value;
 
 #[derive(Clone)]

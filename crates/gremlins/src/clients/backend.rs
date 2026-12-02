@@ -1,3 +1,4 @@
+use crate::events::CorrId;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ pub struct RunParams {
     pub system_prompt: Option<String>,
     pub gremlin_id: Option<String>,
     /// Immutable invocation route for output, independent of the live debugger target.
-    pub(crate) output_corr_id: Option<gremlins_magic_bus::CorrId>,
+    pub(crate) output_corr_id: Option<CorrId>,
     /// Base process environment for tool sandboxing.
     /// When set, replaces `std::env::vars()` as the base for bash tool env.
     pub base_env: Option<HashMap<String, String>>,

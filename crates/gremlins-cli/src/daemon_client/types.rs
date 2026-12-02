@@ -1,4 +1,4 @@
-use gremlins_magic_bus::EventKind;
+use gremlins::events::EventKind;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]

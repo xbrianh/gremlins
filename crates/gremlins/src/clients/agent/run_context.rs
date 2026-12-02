@@ -4,12 +4,13 @@ use crate::clients::backend::RunParams;
 use crate::clients::cancel::ErrorClassifier;
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::tool_specs::ToolMode;
+use crate::events::CorrId;
 
 pub(crate) fn execution_corr_id(
     run_id: &str,
     session: &crate::clients::interactive::InteractiveSession,
-) -> gremlins_magic_bus::CorrId {
-    let mut corr = gremlins_magic_bus::CorrId::new();
+) -> CorrId {
+    let mut corr = CorrId::new();
     if !run_id.is_empty() {
         corr = corr.with_run(run_id);
     }

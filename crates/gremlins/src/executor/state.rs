@@ -671,7 +671,7 @@ pub trait StateStore: Send + Sync + Debug {
     fn outer_conversational_usage(
         &self,
         run_id: &str,
-    ) -> Result<gremlins_magic_bus::stats::UsageStats, StateError> {
+    ) -> Result<crate::events::UsageStats, StateError> {
         use super::accounting::{add, counters};
         self.native_accounting(None)?;
         let mut total = std::collections::BTreeMap::new();
@@ -2517,7 +2517,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
-    delegate!(inner, fn outer_conversational_usage(&self, run_id: &str) -> Result<gremlins_magic_bus::stats::UsageStats, StateError>);
+    delegate!(inner, fn outer_conversational_usage(&self, run_id: &str) -> Result<crate::events::UsageStats, StateError>);
     delegate!(inner, fn native_accounting(&self, record: Option<&super::accounting::UsageRecord>) -> Result<(), StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
     delegate!(inner, fn add_subprocess_cost(&self, amount: f64));

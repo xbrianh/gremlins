@@ -12,7 +12,7 @@ use super::{
     handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
 };
 use crate::clients::client::{Client, ModelURI};
-use crate::clients::protocol::UsageStats;
+use crate::events::UsageStats;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
 use serde_json::Value;
@@ -1161,11 +1161,11 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
             super::error_response("unknown op: \"log\"")
         );
         let barrier_id = format!("gr-log-barrier-{}", crate::executor::state::token_hex(8));
-        gremlins_magic_bus::emit_event(gremlins_magic_bus::EventKind::LogLine {
+        crate::events::emit_event(crate::events::EventKind::LogLine {
             id: barrier_id.clone(),
             line: "must not stream".into(),
         });
-        gremlins_magic_bus::emit_event(gremlins_magic_bus::EventKind::StageTransition {
+        crate::events::emit_event(crate::events::EventKind::StageTransition {
             id: barrier_id.clone(),
             stage: "work".into(),
             sub_stage: None,
@@ -1194,8 +1194,8 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
 
 #[tokio::test]
 async fn session_socket_forwards_lifecycle_but_not_log_lines() {
+    use crate::events::{emit_event, EventKind};
     use crate::executor::socket;
-    use gremlins_magic_bus::{emit_event, EventKind};
     use tokio::io::BufReader;
 
     let (registry, _shutdown) = spawn_test_actor().await;

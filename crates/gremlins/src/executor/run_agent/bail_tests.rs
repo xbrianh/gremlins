@@ -8,6 +8,7 @@ use crate::clients::execution_input::{Delivery, InputControl, InputRegistry};
 use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::clients::InteractiveSession;
+use crate::events::Recv;
 use crate::executor::stage_boundary::StageInvocation;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -27,7 +28,7 @@ impl Backend for BailBackend {
         params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
-        use gremlins_magic_bus::ModelCallUsage;
+        use crate::events::ModelCallUsage;
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as E};
 
         assert!(params.defer_done);
@@ -156,7 +157,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     };
     *model = Some(ModelURI::parse(spec).unwrap());
     let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-    let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+    let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
     let observe = async {
         backend.bailed.notified().await;
         // The real interactive function has returned Bail, but the executor
@@ -173,7 +174,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         backend.release.notify_one();
         if !chat && !fail_accounting {
             loop {
-                let gremlins_magic_bus::Recv::Event(event) = rx.recv().await else {
+                let Recv::Event(event) = rx.recv().await else {
                     panic!("terminal subscription closed or lagged");
                 };
                 if let EventKind::Ended { reason } = event.kind() {

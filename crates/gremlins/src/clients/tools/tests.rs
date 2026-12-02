@@ -18,8 +18,8 @@ use crate::clients::tools::sandbox::{audit, audit_log_path, bash_check, check_to
 use crate::clients::tools::schema::validate_tool_args;
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::core::paths::*;
+use crate::events::{subscribe_run, CorrId, DispatchEvent, EventKind, ReceiverHalf, Recv};
 use crate::test_support::EnvGuard;
-use gremlins_magic_bus::{subscribe_run, CorrId, EventKind, Recv};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -154,9 +154,7 @@ async fn emit_output_without_prefix_keeps_the_raw_id() {
     assert_eq!(id, "call_0", "top-level ids must stay unprefixed");
 }
 
-async fn next_tool_event(
-    rx: &mut gremlins_magic_bus::ReceiverHalf<EventKind>,
-) -> gremlins_magic_bus::DispatchEvent<EventKind> {
+async fn next_tool_event(rx: &mut ReceiverHalf<EventKind>) -> DispatchEvent<EventKind> {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match rx.recv().await {

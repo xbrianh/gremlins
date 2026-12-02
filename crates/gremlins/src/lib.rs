@@ -7,6 +7,7 @@ pub mod config;
 pub(crate) mod conversation;
 pub mod core;
 pub mod definition;
+pub mod events;
 pub mod executor;
 pub use executor::state::GremlinBlobReader;
 pub use gremlins_landscape as landscape;

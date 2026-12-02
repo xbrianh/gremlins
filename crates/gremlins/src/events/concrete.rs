@@ -2,8 +2,10 @@
 
 use std::sync::OnceLock;
 
-use crate::event_kind::EventKind;
-use crate::{Bus, CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegistration};
+use super::EventKind;
+use gremlins_magic_bus::{
+    Bus, CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegistration,
+};
 
 // ---------------------------------------------------------------------------
 // Global event bus
@@ -11,38 +13,9 @@ use crate::{Bus, CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegi
 
 static BUS: OnceLock<Bus<EventKind>> = OnceLock::new();
 
+/// Initialize the process-wide bus without starting any background tasks.
 pub fn init_bus() -> &'static Bus<EventKind> {
-    BUS.get_or_init(|| {
-        let bus = Bus::new();
-        // One-time registration: log every LogLine event via the log crate so
-        // call sites only need `emit_event(EventKind::LogLine { … })` — the bus
-        // subscriber handles the `log::info!()` side automatically.
-        //
-        // Guard with try_current() so emit_event stays safe to call from
-        // synchronous startup code or non-Tokio threads; the subscription is
-        // skipped when no runtime handle is available.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let (_, mut rx) = bus
-                .subscribe(SubscriberRegistration::lag_tolerant(CorrId::new(), 10_000))
-                .expect("log subscriber");
-            handle.spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        crate::Recv::Event(dispatch) => {
-                            if let EventKind::LogLine { line, .. } = dispatch.kind() {
-                                log::info!("{line}");
-                            }
-                        }
-                        crate::Recv::Lagged(n) => {
-                            log::warn!("log subscriber lagged; {n} log lines dropped");
-                        }
-                        crate::Recv::Closed => break,
-                    }
-                }
-            });
-        }
-        bus
-    })
+    BUS.get_or_init(Bus::new)
 }
 
 /// Subscribe to all events on the bus with lag-tolerant delivery (replaces

@@ -6,11 +6,11 @@ use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ProcResult, ShellResult};
 use crate::definition::Exec;
+use crate::events::{emit_corr_event, emit_event, CorrId};
 use crate::executor::state::{self, StateStore};
 use crate::executor::state::{BlobMode, StateData};
 use crate::executor::vars;
 use crate::executor::RunError;
-use gremlins_magic_bus::{emit_corr_event, emit_event, CorrId};
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
@@ -318,7 +318,7 @@ pub async fn run_shell(
         let task = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let ts = state::now_stamp_millis();
-                let event = gremlins_magic_bus::EventKind::ExecOutput {
+                let event = crate::events::EventKind::ExecOutput {
                     id: gid.clone(),
                     is_stderr: ev.is_stderr,
                     text: ev.text,
@@ -393,7 +393,7 @@ pub fn process_shell_result(
     // there is no gremlin_id — the log subscriber handles the log::info!
     // side automatically.
     {
-        use gremlins_magic_bus::EventKind;
+        use crate::events::EventKind;
         let event = EventKind::LogLine {
             id: prepared.gremlin_id.clone().unwrap_or_default(),
             line: format!(
@@ -637,13 +637,11 @@ mod tests {
     }
 
     async fn assert_output_drained(rc: i32) {
-        use gremlins_magic_bus::connection::BusSubGuard;
-        use gremlins_magic_bus::{subscribe_run, EventKind};
+        use crate::events::{subscribe_run, EventKind};
 
         let tmp = tempfile::tempdir().unwrap();
         let id = format!("exec-drain-{}", tmp.path().display());
-        let (sub, mut rx) = subscribe_run(&id);
-        let _guard = BusSubGuard::new(sub);
+        let (_subscription, mut rx) = subscribe_run(&id);
         let command = format!(
             "for ((i=0; i<4096; i++)); do printf 'out-%s\\n' \"$i\"; done; \
              printf 'stderr-tail' >&2; exit {rc}"

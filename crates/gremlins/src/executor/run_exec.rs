@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::client::ModelURI;
 use crate::definition::ExecutorStage;
+use crate::events::{emit_corr_event, EventKind};
 use crate::executor::exec_runner::{
     commit_exec, exec_commit_err, exec_prepare_err, prepare_exec, run_shell,
 };
@@ -15,8 +16,6 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::state::{Checkout, Collision};
 use crate::executor::RunError;
-use gremlins_magic_bus::emit_corr_event;
-use gremlins_magic_bus::EventKind;
 
 // ---------------------------------------------------------------------------
 // Exec

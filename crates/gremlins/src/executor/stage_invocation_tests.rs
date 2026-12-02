@@ -4,10 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gremlins_magic_bus::{
-    init_bus, CorrId, DispatchEvent, EventKind, ReceiverHalf, SubscriberRegistration, TryRecvError,
-};
-
 use crate::artifacts::uri::Uri;
 use crate::builders::agent::AgentBuilder;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
@@ -18,15 +14,18 @@ use crate::clients::client::{install_test_backend, Client, ModelURI};
 use crate::clients::interactive::InteractiveSession;
 use crate::clients::protocol::CompletedRun;
 use crate::definition::{ExecutorStage, StageSpec, StaticDefinition};
+use crate::events::{
+    init_bus, CorrId, DispatchEvent, EventKind, ReceiverHalf, Recv, Subscriber,
+    SubscriberRegistration, TryRecvError,
+};
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin, RuntimeConfig};
 use crate::executor::run::run_stage;
 use crate::executor::state::{self, StateData};
 use crate::schemas::bootstrap::Bootstrap;
 use crate::test_support::Sandbox;
-use gremlins_magic_bus::connection::BusSubGuard;
 
 struct Subscription {
-    _guard: BusSubGuard,
+    _subscriber: Subscriber<EventKind>,
     rx: ReceiverHalf<EventKind>,
 }
 
@@ -36,7 +35,7 @@ impl Subscription {
             .subscribe(SubscriberRegistration::lossless(prefix))
             .unwrap();
         Self {
-            _guard: BusSubGuard::new(sub),
+            _subscriber: sub,
             rx,
         }
     }
@@ -622,7 +621,7 @@ impl Backend for FailingBackend {
         assert_eq!(interactive.accepts_commands(), !self.readonly);
         assert_eq!(interactive.snapshot().accepts_commands(), !self.readonly);
         let corr = params.output_corr_id.as_ref().unwrap();
-        gremlins_magic_bus::emit_corr_event(
+        crate::events::emit_corr_event(
             corr,
             EventKind::LogLine {
                 id: params.gremlin_id.clone().unwrap(),
@@ -676,7 +675,7 @@ async fn backend_case(cancel: bool, abort: bool, readonly: bool) {
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let gremlins_magic_bus::Recv::Event(event) = bus.rx.recv().await else { panic!("bus closed") };
+            let Recv::Event(event) = bus.rx.recv().await else { panic!("bus closed") };
             let entered = matches!(event.kind(), EventKind::LogLine { line, .. } if line == "backend entered");
             events.push(event);
             if entered { break; }
@@ -759,14 +758,14 @@ impl Backend for ChatBackend {
         assert!(interactive.accepts_commands());
         // Capture input identity independently; output must use the supplied invocation route.
         let session = interactive.snapshot();
-        gremlins_magic_bus::emit_corr_event(
+        crate::events::emit_corr_event(
             params.output_corr_id.as_ref().unwrap(),
             EventKind::LogLine {
                 id: params.gremlin_id.clone().unwrap(),
                 line: format!("chat backend session: {}", session.stage_run_id().unwrap()),
             },
         );
-        gremlins_magic_bus::emit_corr_event(
+        crate::events::emit_corr_event(
             params.output_corr_id.as_ref().unwrap(),
             EventKind::StreamChunk {
                 text: "CHAT_MARKER".into(),
@@ -841,7 +840,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     for (index, name) in ["first", "second"].into_iter().enumerate() {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let gremlins_magic_bus::Recv::Event(event) = bus.rx.recv().await else {
+                let Recv::Event(event) = bus.rx.recv().await else {
                     panic!("bus closed");
                 };
                 let entered = matches!(event.kind(), EventKind::StreamChunk { text }
@@ -969,7 +968,7 @@ async fn chat_input_and_output_use_invocation_identity() {
             let mut events = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    let gremlins_magic_bus::Recv::Event(event) = bus.rx.recv().await else {
+                    let Recv::Event(event) = bus.rx.recv().await else {
                         panic!("bus closed");
                     };
                     let entered = matches!(event.kind(), EventKind::LogLine { line, .. }

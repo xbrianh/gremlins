@@ -12,7 +12,7 @@
 use serde_json::{Map, Value};
 
 #[cfg(test)]
-use crate::clients::protocol::{add_opt, UsageStats};
+use crate::events::{add_opt, UsageStats};
 
 pub(crate) use super::super::prompt_msg::PromptMsg;
 

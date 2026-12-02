@@ -361,11 +361,8 @@ impl Backend for AnthropicBackend {
             usage.mark_compaction();
             usage
         });
-        let resp: http::Response<rig_core::http_client::LazyBody<Vec<u8>>> = driver
-            .transport
-            .send(req)
-            .await
-            .map_err(|e| {
+        let resp: http::Response<rig_core::http_client::LazyBody<Vec<u8>>> =
+            driver.transport.send(req).await.map_err(|e| {
                 if let Some(status) = e.non_success_status() {
                     let body = e.non_success_body().unwrap_or_default();
                     if let (Some(accounting), Ok(raw)) = (
@@ -584,21 +581,21 @@ impl AnthropicBackend {
 mod tests {
     use super::*;
     use crate::clients::cancel::CancelToken;
+    use crate::events::CorrId;
     use crate::test_support::EnvGuard;
 
     fn captured_compaction(
         raw: &serde_json::Value,
         success: bool,
-    ) -> gremlins_magic_bus::ModelCallUsage {
-        let corr = gremlins_magic_bus::CorrId::new().with_run(uuid::Uuid::new_v4().to_string());
-        let (_subscription, mut rx) = gremlins_magic_bus::subscribe_run(corr.run().unwrap());
+    ) -> crate::events::ModelCallUsage {
+        let corr = CorrId::new().with_run(uuid::Uuid::new_v4().to_string());
+        let (_subscription, mut rx) = crate::events::subscribe_run(corr.run().unwrap());
         let mut accounting =
             crate::clients::request_usage::RequestUsage::new(&corr, "anthropic", "model", "agent");
         accounting.mark_compaction();
         capture_compaction(&mut accounting, raw, success);
         drop(accounting);
-        let gremlins_magic_bus::EventKind::ModelCallUsage { usage } =
-            rx.try_recv().unwrap().into_kind()
+        let crate::events::EventKind::ModelCallUsage { usage } = rx.try_recv().unwrap().into_kind()
         else {
             panic!("expected compaction accounting");
         };
@@ -731,12 +728,12 @@ mod tests {
             .with_base_url(&base)
             .with_beta("compact-2026-09-04")
             .connect(DynHttpClient::new(ReqwestClient::default()));
-        let corr = gremlins_magic_bus::CorrId::new()
+        let corr = CorrId::new()
             .with_run(uuid::Uuid::new_v4().to_string())
             .with_stage("compact")
             .with_stage_run_id("manual-or-auto")
             .with_turn(3);
-        let (_subscription, mut usage_rx) = gremlins_magic_bus::subscribe_run(corr.run().unwrap());
+        let (_subscription, mut usage_rx) = crate::events::subscribe_run(corr.run().unwrap());
         let context = crate::clients::compaction::ResolvedRequestContext {
             usage_attribution: Some(crate::clients::compaction::UsageAttribution {
                 corr_id: corr.clone(),
@@ -833,7 +830,7 @@ mod tests {
             };
             assert!(message.contains("HTTP 503"));
             let event = usage_rx.try_recv().expect("failed request accounting");
-            let gremlins_magic_bus::EventKind::ModelCallUsage { usage } = event.into_kind() else {
+            let crate::events::EventKind::ModelCallUsage { usage } = event.into_kind() else {
                 panic!("expected compaction accounting");
             };
             assert_eq!(usage.request_kind, "compaction");
@@ -848,7 +845,7 @@ mod tests {
             .try_recv()
             .expect("compaction publishes accounting");
         assert_eq!(event.corr_id(), &corr);
-        let gremlins_magic_bus::EventKind::ModelCallUsage { usage } = event.into_kind() else {
+        let crate::events::EventKind::ModelCallUsage { usage } = event.into_kind() else {
             panic!("expected compaction accounting");
         };
         assert_eq!(usage.request_kind, "compaction");

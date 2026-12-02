@@ -4,6 +4,7 @@
 //! [`crate::conversation::compaction::CompactionState`].
 //! Local-compaction helpers live in [`crate::conversation::compaction`].
 
+use crate::events::CorrId;
 use rig_core::completion::message::{Api, Origin};
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use serde_json::Value;
 /// Ephemeral request ownership; never persisted in provider request context.
 #[derive(Clone, Debug)]
 pub(crate) struct UsageAttribution {
-    pub corr_id: gremlins_magic_bus::CorrId,
+    pub corr_id: CorrId,
     pub agent_id: String,
 }
 
@@ -215,7 +216,7 @@ mod tests {
     fn usage_attribution_is_ephemeral() {
         let mut request = context();
         request.usage_attribution = Some(UsageAttribution {
-            corr_id: gremlins_magic_bus::CorrId::new().with_run("live-run"),
+            corr_id: CorrId::new().with_run("live-run"),
             agent_id: "parent/child".into(),
         });
         let persisted = serde_json::to_value(&request).unwrap();

@@ -28,8 +28,7 @@ use super::lifecycle::{LogRelay, LogWriter};
 #[cfg(test)]
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
-use gremlins_magic_bus::{emit_event, init_bus};
-use gremlins_magic_bus::{EventKind, Subscriber};
+use crate::events::{emit_event, EventKind, Subscriber};
 
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
@@ -51,7 +50,7 @@ pub(crate) struct RunHandle {
     /// Bus subscriber for the run's lossless log-writer subscription.
     /// Held so finish and stop paths can unregister it, preventing the run's
     /// log task, blocking writer, and state store from living until daemon exit.
-    pub log_sub: Option<gremlins_magic_bus::Subscriber<EventKind>>,
+    pub log_sub: Option<Subscriber<EventKind>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -381,7 +380,7 @@ impl RunRegistry {
                 );
             }
         }
-        release_log_sub(&handle);
+        handle.log_sub = None;
         if let Some(writer) = handle.log_writer.take() {
             writer.close().await;
         }
@@ -527,7 +526,7 @@ impl RunRegistry {
 
         let old = self.runs.write().await.remove(&id);
         if let Some(mut old) = old {
-            release_log_sub(&old);
+            old.log_sub = None;
             if let Some(writer) = old.log_writer.take() {
                 writer.close().await;
             }
@@ -581,7 +580,7 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        release_log_sub(handle);
+        handle.log_sub = None;
         if let Some(writer) = handle.log_writer.take() {
             writer.close().await;
         }
@@ -779,12 +778,6 @@ fn insert_run_entry_inner(
         },
     );
     state_rx
-}
-
-fn release_log_sub(handle: &RunHandle) {
-    if let Some(ref sub) = handle.log_sub {
-        init_bus().unsubscribe(sub);
-    }
 }
 
 #[cfg(test)]

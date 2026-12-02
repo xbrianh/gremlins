@@ -8,13 +8,12 @@ use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
 use crate::definition::{ExecutorStage, GremlinDefinition};
+use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::run::run_chat_stage;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
-use gremlins_magic_bus::connection::BusSubGuard;
-use gremlins_magic_bus::{emit_corr_event, subscribe_run, CorrId, EventKind, Recv};
 
 use super::super::run_registry::RunRegistry;
 use super::super::session_task::SessionTaskHandle;
@@ -110,8 +109,7 @@ impl TurnRunner {
     ) {
         // Lossless/unbounded bookkeeping, independent of lossy display readers.
         // Subscribe before spawning so neither skills nor Done can be lost.
-        let (sub, mut rx) = subscribe_run(&self.id);
-        let guard = BusSubGuard::new(sub);
+        let (subscriber, mut rx) = subscribe_run(&self.id);
         let turn_num = chat_conversation::chat_turn_from_stage_name(stage.name());
         // Retain these outside the stage task: panic/abort drops its Gremlin.
         let accounting = Arc::clone(&gremlin.accounting);
@@ -144,9 +142,9 @@ impl TurnRunner {
         // Detach first: late run publishers must not extend terminal cleanup.
         // Lossless sends are synchronous, so the joined producer's events are
         // already queued. Snapshot a finite drain even if a sender is in flight.
-        drop(guard);
+        drop(subscriber);
         let pending = match &rx {
-            gremlins_magic_bus::ReceiverHalf::Lossless(rx) => rx.len(),
+            ReceiverHalf::Lossless(rx) => rx.len(),
             _ => unreachable!("turn bookkeeping requires lossless delivery"),
         };
         for _ in 0..pending {

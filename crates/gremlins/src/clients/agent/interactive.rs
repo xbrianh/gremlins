@@ -3,7 +3,7 @@ use crate::clients::conversation::Conversation;
 use crate::clients::error::ClientError;
 use crate::clients::execution_input::{InputCommand, InputControl, INPUT_CAPACITY};
 use crate::clients::interactive::InteractiveSession;
-use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 
 /// Process execution input only at safe conversation boundaries. A step leaves
 /// the persistent pause set, granting just the next turn. Sender lifetime has

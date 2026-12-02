@@ -1,8 +1,8 @@
 //! Headless tests; included as a child of `request_usage` by the parent module.
 use super::*;
 use crate::clients::backends::anthropic::capture_compaction;
+use crate::events::{init_bus, subscribe_run, ReceiverHalf, TryRecvError};
 use futures::{stream, StreamExt};
-use gremlins_magic_bus::{init_bus, subscribe_run, ReceiverHalf, TryRecvError};
 use rig_core::message::Origin;
 use rig_core::streaming::Relayed;
 use serde_json::{json, Value};
@@ -344,7 +344,7 @@ async fn aborting_pending_task_publishes_one_incomplete_request() {
     assert_eq!(record.usage.turns, 0);
     assert_eq!(record.usage.prompt_tokens, None);
     empty(&mut rx);
-    init_bus().unsubscribe(&sub);
+    drop(sub);
 }
 
 #[tokio::test]
@@ -433,7 +433,7 @@ async fn assert_wire_usage(
     assert!(record.completed);
     assert!(!record.raw.to_string().contains("private"));
     empty(&mut rx);
-    init_bus().unsubscribe(&sub);
+    drop(sub);
     record
 }
 

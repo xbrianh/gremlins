@@ -137,13 +137,13 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
     interrupt: &mut SessionChatInterrupt,
-    event: gremlins_magic_bus::EventKind,
+    event: gremlins::events::EventKind,
     turn: Option<String>,
     execution: Option<crate::daemon_client::Execution>,
 ) -> io::Result<()> {
     let session_chat = app.session_chat_target();
     if turn.is_none() {
-        if let gremlins_magic_bus::EventKind::SystemWarning { message, .. } = &event {
+        if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
             if message != crate::daemon_client::chat::DISCONTINUITY_NOTICE {
                 return Ok(());
             }
@@ -174,7 +174,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         }
     }
 
-    if let gremlins_magic_bus::EventKind::TaskProgress {
+    if let gremlins::events::EventKind::TaskProgress {
         parent_id,
         chain,
         kind,
@@ -211,16 +211,16 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     }
 
     match event {
-        gremlins_magic_bus::EventKind::TurnStarted { stage_run_id } => {
+        gremlins::events::EventKind::TurnStarted { stage_run_id } => {
             log::debug!("chat turn started: stage_run_id={stage_run_id}");
         }
-        gremlins_magic_bus::EventKind::StreamChunk { text, .. } => {
+        gremlins::events::EventKind::StreamChunk { text, .. } => {
             log::debug!("StreamChunk len={}", text.len());
             live_area.with_target_transcript(&session_chat, |transcript, _| {
                 transcript.push_response(&text);
             });
         }
-        gremlins_magic_bus::EventKind::ReasoningChunk { text, .. } => {
+        gremlins::events::EventKind::ReasoningChunk { text, .. } => {
             log::debug!("ReasoningChunk len={}", text.len());
             live_area.with_target_transcript(&session_chat, |_, reasoning| {
                 if reasoning.title_is_empty() {
@@ -229,7 +229,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 reasoning.push_text(&text);
             });
         }
-        gremlins_magic_bus::EventKind::ToolOutputChunk {
+        gremlins::events::EventKind::ToolOutputChunk {
             id,
             name,
             call,
@@ -244,7 +244,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.push_tool_output_chunk(&id, &call, &text);
             });
         }
-        gremlins_magic_bus::EventKind::ToolResult {
+        gremlins::events::EventKind::ToolResult {
             id,
             name: _,
             call,
@@ -256,7 +256,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.reconcile_tool_result(&id, &call, &output);
             });
         }
-        gremlins_magic_bus::EventKind::TurnComplete {
+        gremlins::events::EventKind::TurnComplete {
             turn,
             text,
             tool_calls,
@@ -285,7 +285,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 ));
             });
         }
-        gremlins_magic_bus::EventKind::Done { text, summary, .. } => {
+        gremlins::events::EventKind::Done { text, summary, .. } => {
             log::debug!(
                 "Done text_len={} summary_len={} has_current_turn={}",
                 text.len(),
@@ -314,7 +314,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             finish_session_chat_request(app, live_area);
             screen_app::compose(live_area, app, None)?;
         }
-        gremlins_magic_bus::EventKind::Ended { reason, .. } => {
+        gremlins::events::EventKind::Ended { reason, .. } => {
             // Transcript absence is not owner absence: a submitted turn can end
             // before any transcript turn exists. The owner filter above is authoritative.
             let ended_turn = app.conversations.session_chat_turn().map(str::to_owned);
@@ -338,7 +338,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             }
             screen_app::compose(live_area, app, None)?;
         }
-        gremlins_magic_bus::EventKind::Error { message: msg, .. } => {
+        gremlins::events::EventKind::Error { message: msg, .. } => {
             // submission can fail before execution creates a transcript turn.
             finish_session_chat_request(app, live_area);
             let full = format!("chat error: {msg}");
@@ -354,7 +354,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             });
             screen_app::compose(live_area, app, None)?;
         }
-        gremlins_magic_bus::EventKind::SystemWarning { message: msg, .. } => {
+        gremlins::events::EventKind::SystemWarning { message: msg, .. } => {
             if !live_area.target_has_current_turn(&session_chat) {
                 return Ok(());
             }
@@ -363,7 +363,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.push_transcript_line(full);
             });
         }
-        gremlins_magic_bus::EventKind::TaskProgress { .. } => unreachable!("handled above"),
+        gremlins::events::EventKind::TaskProgress { .. } => unreachable!("handled above"),
         _ => {}
     }
     Ok(())

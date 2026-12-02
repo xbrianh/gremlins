@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::executor::socket;
 
-use gremlins_magic_bus::connection::ConnectionGuard;
+use super::connection::ConnectionGuard;
 
 use super::chat::{handle_cancel_chat, handle_chat};
 use super::ops::{handle_chat_model, handle_compact, handle_session_stop};

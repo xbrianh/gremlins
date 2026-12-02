@@ -345,8 +345,8 @@ async fn run_producer(
     calls: Arc<std::sync::atomic::AtomicUsize>,
 ) -> (crate::executor::gremlin::Gremlin, Vec<CapturedHttpRequest>) {
     use crate::clients::client::{install_test_backend, Client};
+    use crate::events::{subscribe_run, EventKind};
     use crate::executor::gremlin::{Gremlin, GremlinConfig};
-    use gremlins_magic_bus::{subscribe_run, EventKind};
 
     let mut gremlin = Gremlin::init(
         "gr-producer",
@@ -380,8 +380,7 @@ async fn run_producer(
         ChatGptBackend::build_with(spec.model(), &HashMap::new(), &IndexMap::new(), transport)
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
-    let (sub, mut events) = subscribe_run(gremlin.id.as_str());
-    let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+    let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
     let exit = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
         .expect("producer timed out")
@@ -505,15 +504,14 @@ async fn drive(
     transport: DynHttpClient,
 ) -> (Result<i32, String>, Vec<String>) {
     use crate::clients::client::{install_test_backend, Client};
-    use gremlins_magic_bus::{subscribe_run, EventKind};
+    use crate::events::{subscribe_run, EventKind};
     seed_oauth();
     let spec = Client::parse(model).unwrap();
     let backend =
         ChatGptBackend::build_with(spec.model(), &HashMap::new(), &IndexMap::new(), transport)
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
-    let (sub, mut events) = subscribe_run(gremlin.id.as_str());
-    let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+    let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
     let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
         .expect("run timed out")

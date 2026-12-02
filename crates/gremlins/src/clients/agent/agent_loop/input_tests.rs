@@ -348,8 +348,7 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
     let cancel = CancelToken::new();
     let session = session(&mut factory, &registry, &id, &cancel);
     // Subscribe but never consume progress: delivery is not an event acknowledgement.
-    let (sub, _unread) = gremlins_magic_bus::subscribe_run(&id.run_id);
-    let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+    let (_sub, _unread) = crate::events::subscribe_run(&id.run_id);
     let transport = Scripted {
         held: true,
         ..Default::default()

@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::stats::{ModelCallUsage, TurnStats, UsageStats};
+use super::stats::{ModelCallUsage, TurnStats, UsageStats};
 
 /// Every event kind that flows through the bus.
 ///
@@ -231,7 +231,7 @@ impl EventKind {
 #[cfg(test)]
 mod tests {
     use super::EventKind;
-    use crate::ModelCallUsage;
+    use crate::events::ModelCallUsage;
 
     #[test]
     fn active_producer_events_round_trip_with_stream_classification() {

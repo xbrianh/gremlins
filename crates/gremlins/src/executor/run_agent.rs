@@ -17,6 +17,7 @@ use crate::clients::client::ModelURI;
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::config;
 use crate::definition::ExecutorStage;
+use crate::events::{emit_corr_event, EventKind, Subscriber};
 use crate::executor::agent_runner::{
     agent_commit_err, agent_prepare_err, commit_agent, prepare_agent,
 };
@@ -33,13 +34,12 @@ use crate::executor::state;
 use crate::executor::state::{Checkout, Collision, FileSystemStateStore};
 use crate::executor::{stage_failed, RunError};
 use crate::task_kind::TaskKind;
-use gremlins_magic_bus::{emit_corr_event, EventKind};
 use indexmap::IndexMap;
 use rig_core::completion::Message;
 
 async fn run_with_prompt_dumper<T>(
     run: impl std::future::Future<Output = T>,
-    guard: gremlins_magic_bus::connection::BusSubGuard,
+    subscription: Subscriber<EventKind>,
     dumper: impl std::future::Future<Output = ()>,
 ) -> T {
     // No spawned writer: abort drops the dumper, and synchronous per-event
@@ -47,7 +47,7 @@ async fn run_with_prompt_dumper<T>(
     let (result, ()) = tokio::join!(
         async move {
             let result = run.await;
-            drop(guard);
+            drop(subscription);
             result
         },
         dumper,
@@ -443,10 +443,9 @@ pub(crate) async fn run_agent(
     let stage_usage: std::sync::Arc<
         std::sync::Mutex<Option<crate::clients::protocol::UsageStats>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let (prompt_dumper_guard, prompt_dumper) = {
-        use gremlins_magic_bus::{subscribe_run, Recv};
-        let (sub, mut rx) = subscribe_run(gremlin.id.as_str());
-        let guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+    let (prompt_dumper_subscription, prompt_dumper) = {
+        use crate::events::{subscribe_run, Recv};
+        let (subscription, mut rx) = subscribe_run(gremlin.id.as_str());
         let store = gremlin.state.store_handle();
         let prompt_gremlin_id = gremlin.id.to_string();
         let usage_snap = stage_usage.clone();
@@ -483,7 +482,7 @@ pub(crate) async fn run_agent(
                 }
             }
         };
-        (guard, dumper)
+        (subscription, dumper)
     };
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
@@ -643,7 +642,7 @@ pub(crate) async fn run_agent(
                 };
                 (run_result, accounting_result)
             },
-            prompt_dumper_guard,
+            prompt_dumper_subscription,
             prompt_dumper,
         )
         .await;
@@ -833,6 +832,7 @@ mod tests {
     use crate::clients::protocol::CompletedRun;
     use crate::clients::InteractiveSession;
     use crate::definition::{ResolvedModelSelection, StageSpec, StaticDefinition};
+    use crate::events::{CorrId, Recv, TryRecvError};
     use crate::executor::gremlin::{validate_gremlin_id, RuntimeConfig};
     use crate::executor::state::StateData;
     use crate::schemas::bootstrap::Bootstrap;
@@ -841,15 +841,14 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_dumper_drains_before_run_returns() {
-        use gremlins_magic_bus::{subscribe_run, Recv};
+        use crate::events::subscribe_run;
         let id = "prompt-dumper-drain-regression";
-        let (sub, mut rx) = subscribe_run(id);
-        let guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (subscription, mut rx) = subscribe_run(id);
         let mut dumped = Vec::new();
         let result = run_with_prompt_dumper(
             async {
                 emit_corr_event(
-                    &gremlins_magic_bus::CorrId::new().with_run(id),
+                    &CorrId::new().with_run(id),
                     EventKind::PromptRequest {
                         id: id.into(),
                         json: "queued prompt".into(),
@@ -857,7 +856,7 @@ mod tests {
                 );
                 42
             },
-            guard,
+            subscription,
             async {
                 loop {
                     match rx.recv().await {
@@ -886,13 +885,12 @@ mod tests {
             }
         }
 
-        let (sub, _rx) = gremlins_magic_bus::subscribe_run("prompt-dumper-abort-regression");
-        let guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (subscription, _rx) = crate::events::subscribe_run("prompt-dumper-abort-regression");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(run_with_prompt_dumper(
             std::future::pending::<()>(),
-            guard,
+            subscription,
             async move {
                 let _writer = NotifyDrop(Some(dropped_tx));
                 let _ = started_tx.send(());
@@ -1038,7 +1036,7 @@ mod tests {
     impl SessionChatUsageBackend {
         fn report_usage(&self, params: &RunParams, completed: bool) {
             use crate::clients::protocol::UsageStats;
-            use gremlins_magic_bus::ModelCallUsage;
+            use crate::events::ModelCallUsage;
             let baseline = params.usage_baseline.as_ref().unwrap();
             self.baselines
                 .lock()
@@ -1300,7 +1298,7 @@ mod tests {
         });
         install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
         gremlin.model_override = Some(spec.into());
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         let mut executions = vec![];
         for turn in 1..=2 {
             let mut node = chat_node(turn, CHAT_A).await;
@@ -1450,7 +1448,7 @@ mod tests {
                     .insert("missing".into(), "artifact://missing-output".into());
             }
             let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-            let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+            let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
             let result = run_agent(&node, &mut gremlin, &invocation, "", "", None, None).await;
             assert_eq!(result.is_err(), missing_output);
             assert_eq!(
@@ -1491,7 +1489,7 @@ mod tests {
         };
         *model = Some(ModelURI::parse(spec).unwrap());
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         let error = run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
             .await
             .unwrap_err();
@@ -1805,7 +1803,7 @@ mod tests {
         install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
         let cmd = format!("cmd/{}", spec.strip_prefix("anthropic/").unwrap());
         install_test_backend(&cmd, Arc::new(CmdUsageBackend));
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         for (turn, model) in [(1, spec), (2, cmd.as_str()), (3, spec)] {
             gremlin.model_override = Some(model.into());
             gremlin.client = Client::parse(model).unwrap();
@@ -1898,7 +1896,7 @@ mod tests {
             .unwrap(),
         );
         let record = UsageRecord {
-            corr_id: gremlins_magic_bus::CorrId::new()
+            corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
                 .with_stage("chat-previous")
                 .with_stage_run_id("chat-previous"),
@@ -1964,7 +1962,7 @@ mod tests {
                 .as_object()
                 .unwrap(),
         );
-        let corr = gremlins_magic_bus::CorrId::new()
+        let corr = CorrId::new()
             .with_run(gremlin.id.as_str())
             .with_stage("compact")
             .with_stage_run_id("compact");
@@ -1997,7 +1995,7 @@ mod tests {
         };
         *model = Some(ModelURI::parse(spec).unwrap());
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         run_agent(&node, &mut gremlin, &invocation, "", "", None, None)
             .await
             .unwrap();
@@ -2031,7 +2029,7 @@ mod tests {
         gremlin.client = Client::parse(spec).unwrap();
         let node = chat_node(1, CHAT_A).await;
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         run_agent(&node, &mut gremlin, &invocation, "", "nested", None, None)
             .await
             .unwrap();
@@ -2150,7 +2148,7 @@ mod tests {
         gremlin.client = Client::parse(&spec).unwrap();
         let node = chat_node(1, CHAT_A).await;
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
+        let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         let error = run_agent(&node, &mut gremlin, &invocation, "", "nested", None, None)
             .await
             .unwrap_err();
@@ -2234,7 +2232,7 @@ mod tests {
                     EventKind::TokenUsage { .. } => seen_snapshots += 1,
                     _ => {}
                 },
-                Err(gremlins_magic_bus::TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => break,
                 Err(error) => panic!("event subscription failed: {error}"),
             }
         }
@@ -2262,8 +2260,8 @@ mod tests {
     }
 
     async fn assert_cmd_done_events(spec: &str, is_chat: bool, succeeds: bool) {
+        use crate::events::subscribe_run;
         use crate::executor::stage_boundary::StageInvocation;
-        use gremlins_magic_bus::subscribe_run;
 
         let stage = AgentBuilder::new("chat-0001")
             .prompt("This prompt is not the command output")
@@ -2288,8 +2286,7 @@ mod tests {
         let node = chat_node(1, "This prompt is not the command output").await;
         let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
         let corr_id = invocation.corr_id();
-        let (sub, mut rx) = subscribe_run(gremlin.id.as_str());
-        let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (_subscription, mut rx) = subscribe_run(gremlin.id.as_str());
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             run_agent(&node, &mut gremlin, &invocation, "", "", None, None),
@@ -2335,7 +2332,7 @@ mod tests {
                         done.push(text.clone());
                     }
                 }
-                Err(gremlins_magic_bus::TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => break,
                 Err(error) => panic!("event subscription failed: {error}"),
             }
         }

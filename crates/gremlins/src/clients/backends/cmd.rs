@@ -18,7 +18,7 @@ use crate::clients::interactive::InteractiveSession;
 use crate::clients::params::ResolvedParams;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::stream_json::{self, StreamState};
-use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 
 fn producer_corr_id(
     output_corr_id: Option<&CorrId>,
@@ -41,6 +41,8 @@ fn producer_corr_id(
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::events::{ReceiverHalf, Recv};
 
     #[test]
     fn producer_identity_keeps_run_and_execution_separate() {
@@ -85,7 +87,7 @@ mod attribution_tests {
 
     #[cfg(unix)]
     async fn next_log(
-        events: &mut gremlins_magic_bus::ReceiverHalf<EventKind>,
+        events: &mut ReceiverHalf<EventKind>,
         route: &CorrId,
         run_id: &str,
     ) -> String {
@@ -93,7 +95,7 @@ mod attribution_tests {
             .await
             .expect("cmd log was not emitted")
         {
-            gremlins_magic_bus::Recv::Event(event) => event,
+            Recv::Event(event) => event,
             other => panic!("expected event, got {other:?}"),
         };
         assert_eq!(event.corr_id(), route);
@@ -112,8 +114,7 @@ mod attribution_tests {
         use crate::clients::interactive::InteractiveSessionFactory;
 
         let run_id = "cmd.nonpipeline-route";
-        let (sub, mut events) = gremlins_magic_bus::subscribe_run(run_id);
-        let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (_subscription, mut events) = crate::events::subscribe_run(run_id);
         let (dir, backend) = scripted_backend(
             r#"cat >/dev/null
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"unused-session","model":"fake","cwd":"/tmp"}'

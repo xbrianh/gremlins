@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use gremlins_magic_bus::{CorrId, DispatchEvent, EventKind, ModelCallUsage};
 use serde::{Deserialize, Serialize};
+
+use crate::events::{CorrId, DispatchEvent, EventKind, ModelCallUsage, Recv, Subscriber};
 
 use super::state::{StateError, StateStore};
 
@@ -79,7 +80,7 @@ pub struct AccountingCollector {
     stages: Arc<Mutex<HashMap<String, String>>>,
     commands:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), StateError>>>,
-    subscriber: gremlins_magic_bus::Subscriber<EventKind>,
+    _subscriber: Subscriber<EventKind>,
 }
 
 impl AccountingCollector {
@@ -93,7 +94,7 @@ impl AccountingCollector {
             return Ok(existing);
         }
         store.validate_native_accounting()?;
-        let (subscriber, mut receiver) = gremlins_magic_bus::subscribe_run(run_id);
+        let (subscriber, mut receiver) = crate::events::subscribe_run(run_id);
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<
             tokio::sync::oneshot::Sender<Result<(), StateError>>,
         >();
@@ -101,8 +102,9 @@ impl AccountingCollector {
         let handle = Arc::new(Self {
             stages: stages.clone(),
             commands,
-            subscriber,
+            _subscriber: subscriber,
         });
+        registry.insert(run_id.to_owned(), Arc::downgrade(&handle));
         let run_id = run_id.to_owned();
         tokio::spawn(async move {
             let mut failure: Option<String> = None;
@@ -122,14 +124,13 @@ impl AccountingCollector {
                     }
                     event = receiver.recv() => {
                         match event {
-                            gremlins_magic_bus::Recv::Event(event) => capture_blocking(&run_id, &stages, &store, event, &mut failure).await,
+                            Recv::Event(event) => capture_blocking(&run_id, &stages, &store, event, &mut failure).await,
                             _ => { failure.get_or_insert_with(|| "native accounting subscription closed or lagged".into()); break; }
                         }
                     }
                 }
             }
         });
-        registry.insert(run_id_key(&handle.subscriber), Arc::downgrade(&handle));
         Ok(handle)
     }
 
@@ -162,16 +163,6 @@ impl AccountingCollector {
             .map_err(|_| StateError::Other("accounting collector stopped".into()))?;
         rx.await
             .map_err(|_| StateError::Other("accounting barrier lost".into()))?
-    }
-}
-
-fn run_id_key(subscriber: &gremlins_magic_bus::Subscriber<EventKind>) -> String {
-    subscriber.prefix().run().unwrap_or_default().to_owned()
-}
-
-impl Drop for AccountingCollector {
-    fn drop(&mut self) {
-        gremlins_magic_bus::init_bus().unsubscribe(&self.subscriber);
     }
 }
 
@@ -256,8 +247,7 @@ fn capture(
 mod tests {
     use super::super::state::FileSystemStateStore;
     use super::*;
-    use gremlins_magic_bus::emit_corr_event;
-    use gremlins_magic_bus::stats::UsageStats;
+    use crate::events::{emit_corr_event, UsageStats};
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -380,6 +370,30 @@ mod tests {
         ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn collector_is_shared_by_exact_run_until_last_owner_drops() {
+        let (_dir, store) = seed(json!({}));
+        let store = Arc::new(store);
+        let run = "accounting-owned:child";
+        let first = AccountingCollector::start(run, store.clone()).unwrap();
+        let second = AccountingCollector::start(run, store.clone()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let weak = Arc::downgrade(&first);
+        let commands = first.commands.clone();
+        drop(first);
+        second.flush().await.unwrap();
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        // The task must not retain the subscription owner. Dropping the last
+        // owner closes the subscription even while a command sender survives.
+        tokio::time::timeout(std::time::Duration::from_secs(2), commands.closed())
+            .await
+            .unwrap();
+        let replacement = AccountingCollector::start(run, store).unwrap();
+        replacement.flush().await.unwrap();
     }
 
     #[tokio::test]
@@ -868,7 +882,7 @@ mod tests {
         }
         // A child run is not part of the exact run's accounting.
         let (prefix_subscriber, mut prefix_receiver) =
-            gremlins_magic_bus::subscribe_run("accounting-interleaving");
+            crate::events::subscribe_run("accounting-interleaving");
         let foreign = record("accounting-interleaving:child", "left", "foreign", 100);
         emit_corr_event(
             &foreign.corr_id,
@@ -881,7 +895,7 @@ mod tests {
             prefix_receiver.try_recv().unwrap().corr_id().run(),
             Some("accounting-interleaving:child")
         );
-        gremlins_magic_bus::init_bus().unsubscribe(&prefix_subscriber);
+        drop(prefix_subscriber);
         collector.flush().await.unwrap();
         let summary = read_json(dir.path(), "state.json");
         assert_eq!(

@@ -299,6 +299,7 @@ fn make_task_runner_at_depth(
 mod tests {
     use super::*;
     use crate::clients::conversation::ConversationStub;
+    use crate::events::{CorrId, Recv, SubscriberRegistration};
     use rig_core::completion::Message;
     use std::collections::{HashMap, HashSet};
 
@@ -567,7 +568,7 @@ mod tests {
             audit_lock: None,
             id_prefix: String::new(),
             message_prefix: String::new(),
-            corr_id: gremlins_magic_bus::CorrId::new(),
+            corr_id: CorrId::new(),
             discovered_skills: None,
             path_context: crate::clients::path_context::PathContext::default(),
             root_raw_stream_path: None,
@@ -590,10 +591,10 @@ mod tests {
     }
 
     async fn assert_task_bus_envelopes(task_kind: TaskKind, alternate_model: bool) {
-        use gremlins_magic_bus::{CorrId, EventKind};
+        use crate::events::EventKind;
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        gremlins_magic_bus::init_bus();
+        crate::events::init_bus();
         let mut ctx = depth_test_ctx();
         ctx.message_prefix = "task-runner-payload".into();
         let run = format!("test.task-runner.{task_kind}.{alternate_model}");
@@ -605,10 +606,8 @@ mod tests {
         let corr_id = ctx.corr_id.clone();
         let payload_id = ctx.message_prefix.clone();
         // Run-only subscriptions would hide progress routed to the wrong stage/execution.
-        let (_sub, mut rx) = gremlins_magic_bus::init_bus()
-            .subscribe(gremlins_magic_bus::SubscriberRegistration::lossless(
-                corr_id.clone(),
-            ))
+        let (_sub, mut rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
             .unwrap();
         std::fs::write(ctx.cwd.as_ref().unwrap().join("input.txt"), "evidence").unwrap();
 
@@ -1064,20 +1063,18 @@ mod tests {
             selector
         };
         assert!(calls.lock().unwrap().is_empty(), "selection must be lazy");
-        gremlins_magic_bus::init_bus();
+        crate::events::init_bus();
         let run = format!("test.task-recursive.{pinned_fallback}.{grandchild_kind}");
         let mut ctx = depth_test_ctx();
         ctx.message_prefix = "recursive-task-payload".into();
-        ctx.corr_id = gremlins_magic_bus::CorrId::new()
+        ctx.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage_run_id("recursive-execution")
             .with_stage("nested-agent")
             .with_attempt(3);
         let corr_id = ctx.corr_id.clone();
-        let (_sub, mut rx) = gremlins_magic_bus::init_bus()
-            .subscribe(gremlins_magic_bus::SubscriberRegistration::lossless(
-                corr_id.clone(),
-            ))
+        let (_sub, mut rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
             .unwrap();
         let runner = make_task_runner(
             stage.clone().erase(),
@@ -1111,7 +1108,7 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             assert_eq!(event.corr_id(), &corr_id, "nested envelope: {event:?}");
             match event.into_kind() {
-                gremlins_magic_bus::EventKind::TaskProgress {
+                crate::events::EventKind::TaskProgress {
                     parent_id,
                     chain,
                     kind,
@@ -1134,7 +1131,7 @@ mod tests {
                     }
                     chains.insert(chain);
                 }
-                gremlins_magic_bus::EventKind::ToolResult { id, .. } => {
+                crate::events::EventKind::ToolResult { id, .. } => {
                     result_ids.insert(id);
                 }
                 _ => {}
@@ -1497,7 +1494,7 @@ mod tests {
     /// for a `[task.<chain>]`-formatted `task: begin` line.
     mod capture {
         use super::*;
-        use gremlins_magic_bus::{connection::BusSubGuard, EventKind, ReceiverHalf};
+        use crate::events::{EventKind, ReceiverHalf, Subscriber};
 
         /// Filter token for format tests — used to tell which log lines
         /// belong to this runner. Passed as both the runner's prefix (its trailing
@@ -1563,13 +1560,16 @@ mod tests {
 
         fn runner_with_turns(
             turns: Vec<Vec<rig_core::test_utils::MockStreamEvent>>,
-        ) -> (tools::TaskFn, BusSubGuard, ReceiverHalf<EventKind>) {
+        ) -> (
+            tools::TaskFn,
+            Subscriber<EventKind>,
+            ReceiverHalf<EventKind>,
+        ) {
             let mut ctx = depth_test_ctx();
             let prefix = unique_prefix();
             ctx.message_prefix = prefix.clone();
-            ctx.corr_id = gremlins_magic_bus::CorrId::new().with_run(&prefix);
-            let (sub, log_rx) = gremlins_magic_bus::subscribe_run(&prefix);
-            let guard = BusSubGuard::new(sub);
+            ctx.corr_id = CorrId::new().with_run(&prefix);
+            let (subscription, log_rx) = crate::events::subscribe_run(&prefix);
             let runner = make_task_runner(
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
                 None,
@@ -1586,7 +1586,7 @@ mod tests {
                 None,
                 false,
             );
-            (runner, guard, log_rx)
+            (runner, subscription, log_rx)
         }
 
         /// Drain the captured `LogLine` bus events into a Vec.
@@ -1710,7 +1710,7 @@ mod tests {
                 audit_lock: None,
                 id_prefix: String::new(),
                 message_prefix: String::new(),
-                corr_id: gremlins_magic_bus::CorrId::new(),
+                corr_id: CorrId::new(),
                 discovered_skills: None,
                 path_context: crate::clients::path_context::PathContext::default(),
                 root_raw_stream_path,
@@ -2155,28 +2155,26 @@ mod tests {
         /// still reach the live event consumer exactly once.
         #[tokio::test]
         async fn no_root_stream_child_tool_results_reach_live_events_once() {
-            gremlins_magic_bus::init_bus();
+            crate::events::init_bus();
             let _env = crate::test_support::EnvGuard::lock();
             let dir = tempfile::tempdir().unwrap();
             let run_id = "raw_stream_live_event_test";
 
             let mut ctx = task_ctx(dir.path().to_path_buf(), None);
             ctx.message_prefix = run_id.to_string();
-            ctx.corr_id = gremlins_magic_bus::CorrId::new().with_run(run_id);
+            ctx.corr_id = CorrId::new().with_run(run_id);
 
-            let collected = Arc::new(std::sync::Mutex::new(
-                Vec::<gremlins_magic_bus::EventKind>::new(),
-            ));
+            let collected = Arc::new(std::sync::Mutex::new(Vec::<crate::events::EventKind>::new()));
             let sink = collected.clone();
-            let (_sub, mut bus_rx) = gremlins_magic_bus::subscribe_run(run_id);
+            let (_sub, mut bus_rx) = crate::events::subscribe_run(run_id);
             let drain = tokio::spawn(async move {
                 loop {
                     match bus_rx.recv().await {
-                        gremlins_magic_bus::Recv::Event(e) => {
+                        Recv::Event(e) => {
                             sink.lock().unwrap().push(e.into_kind());
                         }
-                        gremlins_magic_bus::Recv::Closed => break,
-                        gremlins_magic_bus::Recv::Lagged(_) => continue,
+                        Recv::Closed => break,
+                        Recv::Lagged(_) => continue,
                     }
                 }
             });
@@ -2215,7 +2213,7 @@ mod tests {
             // There must be at least one ToolResult for the Read call.
             let tool_results: Vec<_> = events
                 .iter()
-                .filter(|e| matches!(e, gremlins_magic_bus::EventKind::ToolResult { .. }))
+                .filter(|e| matches!(e, crate::events::EventKind::ToolResult { .. }))
                 .collect();
             assert!(
                 !tool_results.is_empty(),
@@ -2226,7 +2224,7 @@ mod tests {
             let mut id_counts: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             for e in &events {
-                if let gremlins_magic_bus::EventKind::ToolResult { id, .. } = e {
+                if let crate::events::EventKind::ToolResult { id, .. } = e {
                     *id_counts.entry(id.clone()).or_insert(0) += 1;
                 }
             }

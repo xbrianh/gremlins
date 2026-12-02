@@ -6,21 +6,19 @@ It routes
 matching, using the delivery primitive implied by each subscriber's
 `DeliveryPolicy`.
 
-The gremlins layer instantiates it as `Bus<EventKind>` in
-`concrete.rs` and exposes it through `emit_event(EventKind)` / `subscribe_all()`.
-The bus core stays unaware of any payload beyond the concrete `EventKind`
-(`event_kind.rs`), which lives here so the executor and client layers can share
-it without depending on each other.
+Domain payloads and global wiring live in `gremlins::events`, which instantiates
+`Bus<EventKind>` and exposes emitters and subscription helpers. This crate knows
+only generic payloads; it owns no domain events, global singleton, log forwarding,
+token accounting, or socket helpers.
 
 ## Design principles
 
 These principles govern every use of the bus in the gremlins codebase:
 
-1. **The bus is a global singleton.** One `Bus<EventKind>` per process,
-   initialized once in `concrete.rs::init_bus()`. There is never a second
-   instance and the bus is never reset. Callers reference it through the
-   free functions in `concrete.rs` (`emit_event`, `subscribe_all`, etc.),
-   never by holding a reference to the `Bus` itself.
+1. **The core is generic; global policy belongs to the application.** Independent
+   `Bus<P>` instances are supported. Gremlins uses one process-wide
+   `Bus<EventKind>` through `gremlins::events` free functions. Its `init_bus()`
+   only constructs the bus; starting background consumers is explicit.
 
 2. **Messages are sent at their point of origin.** No aggregation on the
    sender side. No closures, no re-emit, no message handling logic. The
@@ -69,24 +67,18 @@ is emitted at its origin and the chat layer subscribes independently.
 |---|---|
 | `lib.rs` | Module declarations and the crate's public re-exports |
 | `bus.rs` | `Bus<P>` — live fan-out registry, subscription filtering, and serialized routing |
-| `concrete.rs` | The global `Bus<EventKind>`: `init_bus`, `subscribe_all`, `subscribe_run`, `subscribe_run_lag_tolerant`, `subscribe_run_backpressured`, `emit_event`, `emit_run_event_async` |
-| `connection.rs` | `SharedWriter`, `BusSubGuard`, `ConnectionGuard` |
 | `corr_id.rs` | `CorrId` — segment-aware correlation id, prefix matching, tagged string form + parser |
 | `event.rs` | `DispatchEvent<P>` and `Timestamp` — the typed envelope |
-| `event_kind.rs` | `EventKind` — the concrete payload the gremlins layer publishes |
 | `policy.rs` | `DeliveryPolicy` and `SubscriberRegistration` — delivery semantics |
 | `receiver.rs` | `ReceiverHalf<P>`, `Recv<P>`, `TryRecvError` — the half a subscriber polls |
-| `stats.rs` | `UsageStats`, `TurnStats`, `add_opt` — token accounting |
 | `subscriber.rs` | `Subscriber<P>` handle and `SubscriberMailbox<P>` — producer side + channel construction |
 
 Public surface (re-exported from `lib.rs`): `Bus`, `CorrId`, `ParseCorrIdError`,
-`DispatchEvent`, `Timestamp`, `EventKind`, `DeliveryPolicy`,
-`SubscriberRegistration`, `ReceiverHalf`, `Recv`, `TryRecvError`, `Subscriber`,
-`SubscriberError`, `BusSubGuard`, `ConnectionGuard`,
-`SharedWriter`, `UsageStats`, `TurnStats`, `add_opt`, the concrete emitters
-`emit_event`, `emit_corr_event`, `emit_corr_event_async`, and `emit_run_event_async`.
-Unix-domain socket and daemon-lock helpers live in
-`gremlins::executor::socket`, not this crate.
+`DispatchEvent`, `Timestamp`, `DeliveryPolicy`, `SubscriberRegistration`,
+`ReceiverHalf`, `Recv`, `TryRecvError`, `Subscriber`, and `SubscriberError`.
+Connection helpers (`SharedWriter`, `ConnectionGuard`) live in
+`gremlins::executor::supervisor::connection`; Unix-domain socket and daemon-lock
+helpers live in `gremlins::executor::socket`, not this crate.
 
 ## Key concepts
 
@@ -154,8 +146,8 @@ Bounded and lag-tolerant channels require a non-zero capacity
   correlation prefix and predicate. The predicate runs under the state mutex;
   it must be cheap, nonblocking, and must not re-enter the bus. Direct subscriber
   sends bypass this filter.
-- Concrete emitters initialize the global bus. If first initialization occurs
-  outside Tokio, the optional log-forwarding task is skipped.
+- Global emitters in `gremlins::events` may initialize the application bus,
+  but never start background tasks.
 
 ## Display and input boundary
 
@@ -180,10 +172,9 @@ Bounded and lag-tolerant channels require a non-zero capacity
 - **Round-trip is a contract.** `CorrId`'s display/parse pair must survive
   `:` and `\` in string segments. Any change to the tag set or escaping must be
   accompanied by round-trip tests.
-- **`ConnectionGuard` is closure-based.** `new(up, down)` calls `up`
-  immediately and stores a `Send + 'static` `FnOnce` hook to call on drop.
-  It has no actor-message type parameter; callers capture registry handles
-  in the hooks.
+- **Dropping a `Subscriber` unregisters it.** Its weak reference makes drop safe
+  even after the bus is gone. Explicit `Bus::unsubscribe` followed by drop is
+  idempotent; already in-flight bounded deliveries may still complete.
 
 ## Usage pattern
 
@@ -209,18 +200,21 @@ match rx.recv().await {
 }
 ```
 
-A subscriber's receiver observes `Recv::Closed` after `unsubscribe` once
-in-flight deliveries drain, so subscriber tasks can close their log blob or
-connection and exit cleanly.
+Keep `subscriber` alive while receiving. Dropping it unregisters the subscription;
+explicit `bus.unsubscribe(&subscriber)` also removes it. After sender handles and
+in-flight deliveries are released, the receiver drains buffered events and observes
+`Recv::Closed`, so consumers can finish cleanly.
 
 ## How it's wired into gremlins
 
-Global wiring lives in `concrete.rs`; the daemon uses it from
-`crates/gremlins/src/executor/supervisor/mod.rs`:
+Global wiring lives in `gremlins::events` (`crates/gremlins/src/events/concrete.rs`):
 
-- `init_bus()` — one-time construction plus a lag-tolerant subscriber that
-  routes every `LogLine` event through the `log` crate, so call sites only need
-  `emit_event(EventKind::LogLine { … })`.
+- `init_bus()` — one-time construction only; no background tasks.
+- `start_log_forwarder()` — explicitly starts the lag-tolerant `LogLine` → `log`
+  consumer once per process. Production calls belong only in daemon supervisor
+  startup (`supervisor/mod.rs::run_supervisor`) and `drag`'s `run`. Start it inside
+  a Tokio runtime that lives for the process lifetime. Calls outside a runtime
+  warn without consuming initialization, allowing a later in-runtime retry.
 - `emit_event(EventKind)` — maps run-bearing event kinds onto a run-scoped
   `CorrId::new().with_run(id)` so per-gremlin subscribers see only their own
   run; other kinds use the empty `CorrId` and reach only wildcard-compatible filters.
@@ -233,5 +227,5 @@ Global wiring lives in `concrete.rs`; the daemon uses it from
 | Add a new delivery semantics | `policy.rs` + `subscriber.rs::SubscriberMailbox` |
 | Change how events are matched | `corr_id.rs::matches_prefix` |
 | Add a field to a correlation id | `corr_id.rs` (struct, builders/accessors, FIELD_SEGMENTS tag/accessor table, parser) |
-| Add an event variant | `event_kind.rs::EventKind` |
-| Change global bus wiring | `concrete.rs::init_bus`, `subscribe_all`, `emit_event` |
+| Add an event variant | `gremlins::events::EventKind` (`crates/gremlins/src/events/event_kind.rs`) |
+| Change global bus wiring | `crates/gremlins/src/events/concrete.rs` (`init_bus`, `start_log_forwarder`, subscriptions, emitters) |

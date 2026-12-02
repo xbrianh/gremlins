@@ -11,7 +11,6 @@ use rig_core::operation::Completion;
 use tokio::sync::Semaphore;
 
 use crate::clients::interactive::InteractiveSession;
-use gremlins_magic_bus::EventKind;
 
 use super::done_assess::DoneAssessment;
 use super::interactive::inbox_boundary;
@@ -24,7 +23,7 @@ use crate::clients::path_context::PathContext;
 use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::clients::tools::{self, AgentLoopRuntime, ToolOutcome};
-use gremlins_magic_bus::{emit_corr_event, emit_corr_event_async, CorrId};
+use crate::events::{emit_corr_event, emit_corr_event_async, CorrId, EventKind};
 
 pub(crate) use super::run_context::{LoopOpts, RunContext};
 
@@ -1767,7 +1766,6 @@ mod tests {
     use crate::clients::conversation::ConversationStub;
     use crate::clients::format::{assistant_tool_message, key_arg};
     use crate::clients::interactive::InteractiveSessionFactory;
-    use gremlins_magic_bus::{self, Recv};
     use http::StatusCode;
     use rig_core::completion::message::AssistantContent;
     use rig_core::completion::message::{Reasoning, ToolFunction, UserContent};
@@ -1775,25 +1773,13 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Subscribe to run-scoped bus events for the given prefix, returning the
-    /// receiver half so tests can drain `LogLine` events.
-    fn subscribe_log(
-        prefix: &str,
-    ) -> (
-        gremlins_magic_bus::connection::BusSubGuard,
-        gremlins_magic_bus::ReceiverHalf<gremlins_magic_bus::EventKind>,
-    ) {
-        let (sub, rx) = gremlins_magic_bus::subscribe_run(prefix);
-        (gremlins_magic_bus::connection::BusSubGuard::new(sub), rx)
-    }
+    use crate::events::{subscribe_run, ReceiverHalf, Recv};
 
     /// Drain all pending `LogLine` events from the bus receiver into a `Vec<String>`.
-    fn drain_bus_log(
-        rx: &mut gremlins_magic_bus::ReceiverHalf<gremlins_magic_bus::EventKind>,
-    ) -> Vec<String> {
+    fn drain_bus_log(rx: &mut ReceiverHalf<EventKind>) -> Vec<String> {
         let mut lines = Vec::new();
         while let Ok(dispatch) = rx.try_recv() {
-            if let gremlins_magic_bus::EventKind::LogLine { line, .. } = dispatch.kind() {
+            if let EventKind::LogLine { line, .. } = dispatch.kind() {
                 lines.push(line.clone());
             }
         }
@@ -3047,7 +3033,7 @@ mod tests {
             .with_stage("implement")
             .with_attempt(2)
             .with_stage_run_id("invocation-execution");
-        let (_guard, mut rx) = subscribe_log(&run);
+        let (_subscription, mut rx) = subscribe_run(&run);
         let (mut sessions, _) = InteractiveSessionFactory::for_chat();
         let current_target = sessions.next_session();
         assert_ne!(
@@ -3109,7 +3095,7 @@ mod tests {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as E};
 
         let run = format!("native-baseline-{}", uuid::Uuid::new_v4());
-        let (_guard, mut rx) = subscribe_log(&run);
+        let (_subscription, mut rx) = subscribe_run(&run);
         let model = MockCompletionModel::from_stream_turns([vec![
             E::text("final prose"),
             E::tool_call(
@@ -5124,7 +5110,7 @@ mod tests {
     /// child result can't collide on the parent TUI's per-ID live slots.
     #[tokio::test]
     async fn nested_task_shares_stream_and_prefixes_ids() {
-        gremlins_magic_bus::init_bus();
+        crate::events::init_bus();
         let _env = crate::test_support::EnvGuard::lock();
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
@@ -5137,7 +5123,7 @@ mod tests {
 
         let collected = Arc::new(std::sync::Mutex::new(Vec::<EventKind>::new()));
         let sink = collected.clone();
-        let (_sub, mut bus_rx) = gremlins_magic_bus::subscribe_run("nested_task_shares_stream");
+        let (_sub, mut bus_rx) = crate::events::subscribe_run("nested_task_shares_stream");
         let drain = tokio::spawn(async move {
             loop {
                 match bus_rx.recv().await {
@@ -5340,7 +5326,7 @@ mod tests {
     #[tokio::test]
     async fn session_chat_defers_done_but_returns_finalized_run() {
         let run_id = "deferred-session-chat-done";
-        let (_guard, mut rx) = gremlins_magic_bus::subscribe_run(run_id);
+        let (_guard, mut rx) = crate::events::subscribe_run(run_id);
         let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
             rig_core::test_utils::MockStreamEvent::text("finished"),
             rig_core::test_utils::MockStreamEvent::tool_call(
@@ -5394,7 +5380,7 @@ mod tests {
         let tool_defs = tools::tool_definitions(None, false, ToolMode::Full);
         let cancel = CancelToken::new();
         let opts = loop_opts(None);
-        let (_log_guard, mut log_rx) = subscribe_log(prefix);
+        let (_log_subscription, mut log_rx) = subscribe_run(prefix);
 
         let result = run_agent_loop_core(
             false,
@@ -5789,7 +5775,7 @@ mod tests {
         assert_eq!(run.summary.as_deref(), Some("all done"));
     }
 
-    fn assert_no_done_event(rx: &mut gremlins_magic_bus::ReceiverHalf<EventKind>) {
+    fn assert_no_done_event(rx: &mut ReceiverHalf<EventKind>) {
         let mut saw_request = false;
         while let Ok(event) = rx.try_recv() {
             assert!(!matches!(event.kind(), EventKind::Done { .. }));
@@ -5804,7 +5790,7 @@ mod tests {
         let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([done_turn("d1")]);
         let (check, _) = counting_check(vec![DoneVerdict::Error("boom".into())]);
         let run_id = "done-error-at-zero";
-        let (_guard, mut rx) = subscribe_log(run_id);
+        let (_subscription, mut rx) = subscribe_run(run_id);
         let mut ctx = assessed_ctx(0, check);
         ctx.params.gremlin_id = Some(run_id.into());
         let err = run_assessed(&model, ctx, CancelToken::new())
@@ -5852,7 +5838,7 @@ mod tests {
             },
         );
         let run_id = "done-cancel-while-pending";
-        let (_guard, mut rx) = subscribe_log(run_id);
+        let (_subscription, mut rx) = subscribe_run(run_id);
         ctx.params.gremlin_id = Some(run_id.into());
         let cancel = CancelToken::new();
         let run = tokio::spawn({

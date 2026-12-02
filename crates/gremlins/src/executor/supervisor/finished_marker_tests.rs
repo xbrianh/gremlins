@@ -10,6 +10,7 @@ use std::{
 
 use serde_json::{Map, Value};
 
+use crate::events::{emit_event, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{BlobMode, MissingArtifact, StateBlob, StateData, StateError, StateStore},
@@ -17,7 +18,6 @@ use crate::{
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
 };
-use gremlins_magic_bus::{emit_event, EventKind};
 use tokio::sync::{oneshot, watch};
 
 use super::{chat::create_chat_gremlin, ops::control::handle_stop, run_registry::RunRegistry};

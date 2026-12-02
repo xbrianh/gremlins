@@ -9,9 +9,9 @@ use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
 
-use gremlins_magic_bus::EventKind;
-use gremlins_magic_bus::{emit_event, init_bus};
-use gremlins_magic_bus::{CorrId, ReceiverHalf, SubscriberRegistration};
+use crate::events::{
+    emit_event, init_bus, CorrId, EventKind, ReceiverHalf, Recv, Subscriber, SubscriberRegistration,
+};
 
 /// Best-effort relay of a child's log into the parent's event bus.
 #[derive(Clone)]
@@ -27,11 +27,7 @@ pub(crate) struct LogRelay {
 pub(crate) fn setup_gremlin_channels(
     gremlin: &mut Gremlin,
     relay: Option<LogRelay>,
-) -> (
-    InteractiveHandle,
-    LogWriter,
-    gremlins_magic_bus::Subscriber<EventKind>,
-) {
+) -> (InteractiveHandle, LogWriter, Subscriber<EventKind>) {
     let (sessions, interactive_handle) = if gremlin.state.read_str("kind") == "chat" {
         InteractiveSessionFactory::for_chat()
     } else {
@@ -159,7 +155,7 @@ fn spawn_log_writer(
                 biased;
                 result = log_rx.recv() => {
                     match result {
-                        gremlins_magic_bus::Recv::Event(dispatch) => {
+                        Recv::Event(dispatch) => {
                             // Use the event's captured timestamp so the persisted
                             // record matches the emit time, not the receive time.
                             let ts =
@@ -193,11 +189,11 @@ fn spawn_log_writer(
                                 let _ = write_tx.send(stamped);
                             }
                         }
-                        gremlins_magic_bus::Recv::Lagged(_) => {
+                        Recv::Lagged(_) => {
                             // Log writer can't meaningfully recover from lag, but
                             // this is Lossless so lag shouldn't occur.
                         }
-                        gremlins_magic_bus::Recv::Closed => break,
+                        Recv::Closed => break,
                     }
                 }
                 _ = &mut stopped => break,
@@ -249,7 +245,7 @@ mod tests {
                 line: format!("line {n}"),
             });
         }
-        init_bus().unsubscribe(&sub);
+        drop(sub);
         writer.close().await;
         assert!(finished.is_finished());
         use std::io::Read;

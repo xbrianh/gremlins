@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use crate::events::{emit_corr_event, CorrId, EventKind, ModelCallUsage};
 use futures::Stream;
-use gremlins_magic_bus::{emit_corr_event, CorrId, EventKind, ModelCallUsage};
 use rig_core::completion::{CompletionResponse, Usage};
 use rig_core::operation::Completion;
 use rig_core::streaming::Streamed;

@@ -87,6 +87,7 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
+    gremlins::events::start_log_forwarder();
     let cli = Cli::parse();
     let config = DragConfig::load(cli.config.clone(), cli.model.clone())?;
     let comp_config_hash = config.comprehensibility_hash();

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::path_context::PathContext;
+use crate::events::{emit_corr_event_async, CorrId, EventKind};
 use crate::task_kind::TaskKind;
-use gremlins_magic_bus::{emit_corr_event_async, CorrId, EventKind};
 
 type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send>>;
 

@@ -5,7 +5,7 @@ use super::{
     session_chat_events::{apply_session_chat_event, apply_session_chat_identity},
     SessionChatInterrupt,
 };
-use gremlins_magic_bus::EventKind;
+use gremlins::events::EventKind;
 use ratatui::backend::TestBackend;
 use serde_json::json;
 

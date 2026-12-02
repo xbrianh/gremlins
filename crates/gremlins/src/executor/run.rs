@@ -25,12 +25,11 @@ use crate::executor::gremlin::{GremlinConfig, WorkDir};
 use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::parallel::run_parallel;
 
+use crate::events::{emit_corr_event, emit_event, EventKind};
 use crate::executor::stage_boundary::{stage_key, StageInvocation};
 use crate::executor::state;
 use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
-use gremlins_magic_bus::EventKind;
-use gremlins_magic_bus::{emit_corr_event, emit_event};
 use indexmap::IndexMap;
 
 // ---------------------------------------------------------------------------
@@ -609,6 +608,9 @@ impl Gremlin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{
+        CorrId, DispatchEvent, ReceiverHalf, Recv, SubscriberRegistration, TryRecvError,
+    };
     use crate::executor::chat_conversation::{
         chat_turn_from_stage_name, clear_chat_turn_artifact, messages_from_conversation,
         persist_chat_conversation_turn, persist_compacted_conversation, read_chat_conversation,
@@ -777,23 +779,21 @@ mod tests {
         gremlin.definition.next_stage().await.unwrap()
     }
 
-    fn drain_events(
-        rx: &mut gremlins_magic_bus::ReceiverHalf<EventKind>,
-    ) -> Vec<gremlins_magic_bus::DispatchEvent<EventKind>> {
+    fn drain_events(rx: &mut ReceiverHalf<EventKind>) -> Vec<DispatchEvent<EventKind>> {
         let mut events = Vec::new();
         loop {
             match rx.try_recv() {
                 Ok(event) => events.push(event),
-                Err(gremlins_magic_bus::TryRecvError::Empty) => return events,
+                Err(TryRecvError::Empty) => return events,
                 Err(error) => panic!("unexpected bus error: {error}"),
             }
         }
     }
 
     fn execution_events(
-        events: &[gremlins_magic_bus::DispatchEvent<EventKind>],
+        events: &[DispatchEvent<EventKind>],
         stage: &str,
-    ) -> Vec<gremlins_magic_bus::DispatchEvent<EventKind>> {
+    ) -> Vec<DispatchEvent<EventKind>> {
         let owner = events
             .iter()
             .find(|event| {
@@ -808,7 +808,7 @@ mod tests {
             .collect()
     }
 
-    fn has_log(events: &[gremlins_magic_bus::DispatchEvent<EventKind>], text: &str) -> bool {
+    fn has_log(events: &[DispatchEvent<EventKind>], text: &str) -> bool {
         events.iter().any(
             |event| matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains(text)),
         )
@@ -821,27 +821,23 @@ mod tests {
             .build()
             .unwrap()];
         let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let (sub, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
-        let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         let run = gremlin.run(None);
         tokio::pin!(run);
         let owner = loop {
             tokio::select! {
                 result = &mut run => panic!("run ended before boundary: {result:?}"),
                 event = rx.recv() => {
-                    let gremlins_magic_bus::Recv::Event(event) = event else { panic!("bus closed") };
+                    let Recv::Event(event) = event else { panic!("bus closed") };
                     if matches!(event.kind(), EventKind::StageBoundary { .. }) {
                         break event.corr_id().clone();
                     }
                 }
             }
         };
-        let (sub, mut execution_rx) = gremlins_magic_bus::init_bus()
-            .subscribe(gremlins_magic_bus::SubscriberRegistration::lossless(
-                owner.clone(),
-            ))
+        let (_execution_subscription, mut execution_rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(owner.clone()))
             .unwrap();
-        let _execution_guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
         assert!(run.await.is_err());
         let execution = drain_events(&mut execution_rx);
         assert!(has_log(&execution, "stage 'broken': error:"));
@@ -868,8 +864,7 @@ mod tests {
             .build()
             .unwrap()];
         let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let (sub, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
-        let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+        let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         assert_eq!(gremlin.run(None).await.unwrap(), 1);
         let events = drain_events(&mut rx);
         let boundaries: Vec<_> = events
@@ -951,8 +946,7 @@ mod tests {
                 .write_into_registry(&Uri::parse("artifact://done").unwrap(), "yes")
                 .await
                 .unwrap();
-            let (sub, mut rx) = gremlins_magic_bus::subscribe_run(gremlin.id.as_str());
-            let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
+            let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
             assert!(gremlin.run(None).await.is_err());
             let events = drain_events(&mut rx);
             assert!(has_log(
@@ -1667,7 +1661,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
 
-        let (_sub, mut event_rx) = gremlins_magic_bus::subscribe_all();
+        let (_sub, mut event_rx) = crate::events::subscribe_all();
 
         let stage = take_first_stage(&mut gremlin).await;
 
@@ -1686,11 +1680,10 @@ mod tests {
                         lines.push(line.clone());
                     }
                 }
-                Err(gremlins_magic_bus::TryRecvError::Empty) => {
+                Err(TryRecvError::Empty) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Err(gremlins_magic_bus::TryRecvError::Closed)
-                | Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => break,
+                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
             }
         }
         let failure_line = lines
@@ -1888,7 +1881,7 @@ mod tests {
         let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
 
         // Subscribe to the event bus before running so we see the Bail and log lines.
-        let (_event_sub, mut event_rx) = gremlins_magic_bus::subscribe_all();
+        let (_event_sub, mut event_rx) = crate::events::subscribe_all();
 
         assert_eq!(gremlin.run(None).await.unwrap(), 1);
 
@@ -1912,11 +1905,10 @@ mod tests {
                     }
                     _ => {}
                 },
-                Err(gremlins_magic_bus::TryRecvError::Empty) => {
+                Err(TryRecvError::Empty) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Err(gremlins_magic_bus::TryRecvError::Closed)
-                | Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => break,
+                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
             }
         }
         let bail_line = lines
@@ -1959,7 +1951,7 @@ mod tests {
             .unwrap()];
         let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
 
-        let (_sub, mut event_rx) = gremlins_magic_bus::subscribe_all();
+        let (_sub, mut event_rx) = crate::events::subscribe_all();
 
         match gremlin.run(None).await {
             Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "broken"),
@@ -1975,11 +1967,10 @@ mod tests {
                         lines.push(line.clone());
                     }
                 }
-                Err(gremlins_magic_bus::TryRecvError::Empty) => {
+                Err(TryRecvError::Empty) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Err(gremlins_magic_bus::TryRecvError::Closed)
-                | Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => break,
+                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
             }
         }
         let error_line = lines
@@ -2028,13 +2019,13 @@ mod tests {
         let rows_path = state_dir.join("token_usage.jsonl");
         let original_state = std::fs::read(&state_path).unwrap();
         let record = crate::executor::accounting::UsageRecord {
-            corr_id: gremlins_magic_bus::CorrId::new()
+            corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
                 .with_stage("agent")
                 .with_stage_run_id("interrupted-execution")
                 .with_turn(1),
             stage_path: "pipeline/agent".into(),
-            usage: gremlins_magic_bus::ModelCallUsage {
+            usage: crate::events::ModelCallUsage {
                 request_id: "interrupted-request".into(),
                 provider: "test".into(),
                 model: "test".into(),
@@ -2043,7 +2034,7 @@ mod tests {
                 reported: true,
                 completed: true,
                 raw: serde_json::json!({}),
-                usage: gremlins_magic_bus::stats::UsageStats {
+                usage: crate::events::UsageStats {
                     prompt_tokens: Some(17),
                     completion_tokens: Some(5),
                     cached_input_tokens: None,

@@ -1,6 +1,5 @@
 use crate::definition::{ChatDefinition, GremlinDefinition};
-use gremlins_magic_bus::connection::BusSubGuard;
-use gremlins_magic_bus::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf};
+use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf};
 
 #[tokio::test]
 async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
@@ -40,8 +39,7 @@ async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
 #[test]
 fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
     let id = format!("turn-bookkeeping-{}", crate::executor::state::token_hex(16));
-    let (sub, mut rx) = subscribe_run(&id);
-    let guard = BusSubGuard::new(sub);
+    let (subscriber, mut rx) = subscribe_run(&id);
     let corr = CorrId::new().with_run(&id);
     for _ in 0..128 {
         emit_corr_event(
@@ -59,7 +57,7 @@ fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
             usage: None,
         },
     );
-    drop(guard);
+    drop(subscriber);
     emit_corr_event(
         &corr,
         EventKind::StreamChunk {

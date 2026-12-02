@@ -1021,20 +1021,22 @@ diffs the result to the terminal.
 
 ## 9. Magic bus — runtime event routing
 
-`gremlins-magic-bus` is the global singleton event router that carries live
-streaming data from the agent loop to front-end consumers. It replaces the
-pre-#2273 closure-aggregation model, where the agent loop collected events
-into callbacks passed down from the caller.
+`gremlins-magic-bus` supplies a slim, domain-agnostic `Bus<P>` for live fan-out,
+correlation matching, and per-subscriber delivery policies. It owns neither a
+global singleton nor domain payloads. `gremlins::events` owns `EventKind`, usage
+stats, and the process-wide `Bus<EventKind>` wiring that carries streaming data
+from the agent loop to consumers. This replaces the pre-#2273 closure-aggregation
+model, where the agent loop collected events into callbacks from the caller.
 
 ### 9.1 Design principles
 
 These are the architectural rules that govern every bus interaction:
 
-1. **The bus is a global singleton.** One `Bus<EventKind>` per daemon
-   process, initialized once at startup. There is never a second instance
-   and the bus is never reset. Callers reference it through free functions
-   (`emit_event`, `subscribe_all`, `subscribe_run_backpressured`, etc.)
-   rather than by holding a reference.
+1. **The domain bus is a global singleton; the core is generic.**
+   `gremlins::events` owns one `Bus<EventKind>` per process, never reset.
+   Application callers use its free functions (`emit_event`, `subscribe_all`,
+   `subscribe_run_backpressured`, etc.). The generic crate supports independent
+   `Bus<P>` instances and imposes no singleton policy.
 
 2. **Messages are sent at their point of origin.** Each call site that
    produces an observable event emits it directly. No aggregation on the
@@ -1138,18 +1140,30 @@ separate display path and are unchanged here.
 
 ### 9.5 How it is wired
 
-`concrete.rs` provides the bridge between the generic `Bus<P>` and the
-gremlins `EventKind`:
+Global wiring lives in `gremlins::events`
+(`crates/gremlins/src/events/concrete.rs`), bridging the generic `Bus<P>` and
+`EventKind`:
 
-- `init_bus()` — one-time construction plus a lag-tolerant subscriber that
-  routes every `LogLine` event through the `log` crate.
+- `init_bus()` — one-time construction only. Emitters and subscription helpers
+  never start background tasks.
+- `start_log_forwarder()` — explicitly starts the lag-tolerant `LogLine` → `log`
+  consumer once per process. Production calls belong only at daemon supervisor
+  startup (`executor/supervisor/mod.rs::run_supervisor`) and in `drag`'s `run`.
+  Start it inside a Tokio runtime that lives for the process lifetime. Calls
+  outside a runtime warn without consuming initialization, allowing a later retry.
 - `emit_event(EventKind)` — wraps run-bearing event kinds onto a
   run-scoped `CorrId`. Non-run-bearing kinds use the empty `CorrId`.
 - `emit_run_event_async(prefix, EventKind)` — async emit with run prefix.
 - `subscribe_run_backpressured(id, bound)` — a bounded per-run subscription
   for internal consumers, not the viewer-watch forwarding contract.
+- `subscribe_all()` — lag-tolerant subscription for the connection forwarder.
 - Viewer watches subscribe independently with lag-tolerant delivery; a stalled
   viewer does not backpressure the producer.
+
+Socket connection helpers (`SharedWriter`, `ConnectionGuard`) live in
+`crates/gremlins/src/executor/supervisor/connection.rs`; Unix-domain socket and
+daemon-lock helpers live in `crates/gremlins/src/executor/socket.rs`, not the
+bus crate.
 
 ### 9.6 Live-only passive watch and separate execution input
 

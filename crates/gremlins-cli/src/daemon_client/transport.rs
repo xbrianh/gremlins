@@ -7,8 +7,8 @@ use super::{
     stream::Opened,
     Execution, SessionEvent,
 };
+use gremlins::events::EventKind;
 use gremlins::executor::socket;
-use gremlins_magic_bus::EventKind;
 use serde_json::{json, Value};
 use std::{
     future::Future,

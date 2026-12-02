@@ -41,8 +41,7 @@ impl Timestamp {
 
 /// A single event dispatched across the bus.
 ///
-/// `P` is the domain-specific payload. The bus core does not interpret it; the
-/// gremlins layer will instantiate `Bus<EventKind>`.
+/// `P` is the domain-specific payload; the bus does not interpret it.
 #[derive(Debug, Clone)]
 pub struct DispatchEvent<P> {
     corr_id: CorrId,
