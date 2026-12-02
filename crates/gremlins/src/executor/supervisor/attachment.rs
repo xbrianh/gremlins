@@ -1,7 +1,6 @@
 //! Read-only, correlation-filtered watch streams for one gremlin.
 //!
-//! Native history and live display share ordering, metadata, and terminal rules.
-//! Streams are bounded and lag-tolerant, with explicit gap reports.
+//! Streams deliver only live events and are bounded and lag-tolerant.
 
 use std::sync::Arc;
 
@@ -14,7 +13,7 @@ use super::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
 use crate::executor::socket;
 use gremlins_magic_bus::connection::BusSubGuard;
-use gremlins_magic_bus::{DispatchEvent, EventKind, HistorySnapshot, Recv};
+use gremlins_magic_bus::{DispatchEvent, EventKind, Recv};
 use tokio::net::unix::OwnedReadHalf;
 
 // ── Wire types ──────────────────────────────────────────────────────────
@@ -177,64 +176,6 @@ fn watch_effect(
     }
 }
 
-/// Apply the watch filter to both the display frame and lifecycle effect.
-fn watch_dispatch(
-    dispatch: &DispatchEvent<EventKind>,
-    filter: &gremlins_magic_bus::CorrId,
-) -> (Option<Value>, WatchEffect) {
-    let frame = watch_frame(dispatch, filter);
-    let effect = watch_effect(dispatch, filter);
-    (frame, effect)
-}
-
-async fn write_history(
-    writer: &SharedWriter,
-    filter: &gremlins_magic_bus::CorrId,
-    history: HistorySnapshot<EventKind>,
-    tails: Vec<Value>,
-) -> Result<bool, String> {
-    if !history.complete {
-        writer
-            .write_json_line(&serde_json::json!({
-                "type": "history_gap",
-                "id": filter.run(), "scope": "run",
-                "stage": filter.stage(), "stage_run_id": filter.stage_run_id(),
-                "reason": "history_incomplete",
-                "through_sequence": history.through_sequence,
-                "evicted_through_sequence": history.evicted_through_sequence,
-            }))
-            .await?;
-        // Disk tails are unscoped snapshots, not a bridge across the bus gap.
-        // They can overlap retained/live output and never establish coverage.
-        for tail in tails {
-            writer.write_json_line(&tail).await?;
-        }
-    }
-    let mut run_terminal = false;
-    let mut invocation_terminal = false;
-    for dispatch in history.events {
-        let (frame, effect) = watch_dispatch(&dispatch, filter);
-        match effect {
-            WatchEffect::None => {}
-            WatchEffect::RunStarted => run_terminal = false,
-            WatchEffect::RunEnded => run_terminal = true,
-            WatchEffect::InvocationClosed => invocation_terminal = true,
-        }
-        if let Some(value) = frame {
-            writer.write_json_line(&value).await?;
-        }
-    }
-    let mut checkpoint = serde_json::json!({
-        "type": "replay_checkpoint", "id": filter.run(), "scope": "run",
-        "stage": filter.stage(), "stage_run_id": filter.stage_run_id(),
-    });
-    checkpoint["complete"] = serde_json::json!(history.complete);
-    checkpoint["through_sequence"] = serde_json::json!(history.through_sequence);
-    checkpoint["evicted_through_sequence"] = serde_json::json!(history.evicted_through_sequence);
-    writer.write_json_line(&checkpoint).await?;
-    Ok(run_terminal || invocation_terminal)
-}
-
 /// Returns true after a terminal event or closure; delivery failures propagate.
 async fn forward_watch(
     writer: &SharedWriter,
@@ -243,9 +184,9 @@ async fn forward_watch(
 ) -> Result<bool, String> {
     match event {
         Recv::Event(dispatch) => {
-            let (frame, effect) = watch_dispatch(&dispatch, filter);
+            let frame = watch_frame(&dispatch, filter);
             let terminal = matches!(
-                effect,
+                watch_effect(&dispatch, filter),
                 WatchEffect::RunEnded | WatchEffect::InvocationClosed
             );
             if let Some(frame) = frame {
@@ -269,14 +210,14 @@ pub(super) fn retired_target_error(request: &Value) -> Option<Value> {
 
 // ── Read-only, correlation-filtered watch ─────────────────────────────
 
-fn watch_filter(request: &Value) -> Result<(gremlins_magic_bus::CorrId, bool), String> {
+fn watch_filter(request: &Value) -> Result<gremlins_magic_bus::CorrId, String> {
     let fields = request
         .as_object()
         .ok_or("watch request must be an object")?;
     for key in fields.keys() {
         if !matches!(
             key.as_str(),
-            "op" | "id" | "session_id" | "req_id" | "scope" | "stage" | "stage_run_id" | "replay"
+            "op" | "id" | "session_id" | "req_id" | "scope" | "stage" | "stage_run_id"
         ) {
             return Err(format!("unsupported watch field '{key}'"));
         }
@@ -306,11 +247,7 @@ fn watch_filter(request: &Value) -> Result<(gremlins_magic_bus::CorrId, bool), S
             };
         }
     }
-    let replay = match request.get("replay") {
-        None => false,
-        Some(value) => value.as_bool().ok_or("'replay' must be a boolean")?,
-    };
-    Ok((filter, replay))
+    Ok(filter)
 }
 
 fn watch_frame(
@@ -334,7 +271,6 @@ fn watch_frame(
     } else {
         run_kind_frame(dispatch.kind())?
     };
-    frame["sequence"] = serde_json::json!(dispatch.sequence());
     frame["run_id"] = serde_json::json!(run);
     if let Some(stage) = corr.stage() {
         // Display transitions can name an enclosing stage. Keep that payload
@@ -371,7 +307,7 @@ fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &gremlins_magic_bu
         )
 }
 
-/// Observe native history/live events without acquiring an input lease.
+/// Observe live events without acquiring an input lease.
 /// Shared entry point for control and verified auxiliary socket dispatch.
 pub(crate) async fn handle_watch(
     request: &Value,
@@ -383,7 +319,7 @@ pub(crate) async fn handle_watch(
         let _ = writer.write_json_line(&error).await;
         return;
     }
-    let (filter, replay) = match watch_filter(request) {
+    let filter = match watch_filter(request) {
         Ok(selection) => selection,
         Err(error) => {
             let _ = writer.write_json_line(&error_response(&error)).await;
@@ -407,67 +343,29 @@ pub(crate) async fn handle_watch(
     // consume its lag-tolerant capacity.
     let selection = filter.clone();
     let accepts = move |event: &DispatchEvent<EventKind>| watch_accepts(event, &selection);
-    let (sub, rx, history) = if replay {
-        let (sub, rx, history) = bus
-            .subscribe_with_history_filtered(registration, accepts)
-            .expect("valid watch subscription");
-        (sub, rx, Some(history))
-    } else {
-        let (sub, rx) = bus
-            .subscribe_filtered(registration, accepts)
-            .expect("valid watch subscription");
-        (sub, rx, None)
-    };
+    let (sub, rx) = bus
+        .subscribe_filtered(registration, accepts)
+        .expect("valid watch subscription");
     let _guard = BusSubGuard::new(sub);
-    let context = WatchContext {
-        writer,
-        registry,
-        filter: &filter,
-    };
-    stream_watch(reader, context, rx, history, replay).await;
-}
-
-struct WatchContext<'a> {
-    writer: &'a SharedWriter,
-    registry: &'a Arc<RunRegistry>,
-    filter: &'a gremlins_magic_bus::CorrId,
+    stream_watch(reader, writer, &filter, rx).await;
 }
 
 async fn stream_watch(
     mut reader: BufReader<OwnedReadHalf>,
-    context: WatchContext<'_>,
+    writer: &SharedWriter,
+    filter: &gremlins_magic_bus::CorrId,
     mut rx: gremlins_magic_bus::ReceiverHalf<EventKind>,
-    history: Option<HistorySnapshot<EventKind>>,
-    replay: bool,
 ) {
-    let WatchContext {
-        writer,
-        registry,
-        filter,
-    } = context;
     let id = filter.run().expect("validated watch id");
     if writer
         .write_json_line(&serde_json::json!({
-            "type": "watched", "id": id, "scope": "run", "replay": replay,
+            "type": "watched", "id": id, "scope": "run",
             "stage": filter.stage(), "stage_run_id": filter.stage_run_id(),
         }))
         .await
         .is_err()
     {
         return;
-    }
-    if let Some(history) = history {
-        // Registration and the history cut precede all persistence I/O. Live
-        // events remain queued with their original bus sequences during reads.
-        let tails = if history.complete {
-            Vec::new()
-        } else {
-            super::persisted::watch_tails(filter, registry).await
-        };
-        match write_history(writer, filter, history, tails).await {
-            Ok(false) => {}
-            Ok(true) | Err(_) => return,
-        }
     }
     loop {
         tokio::select! {

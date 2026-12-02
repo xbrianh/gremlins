@@ -20,12 +20,12 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `rpc.rs` | `ReplyWriter`: request-local reply correlation over the bus crate's domain-neutral `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
 | `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, `reap_client_for`, and `LogRelay`. |
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
-| `attachment.rs` | Passive `handle_watch`: filtered run/stage/invocation bus display, lifecycle, and replay. No control ownership or pause-on-entry. |
+| `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
 | `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
-| `store.rs` | Canonical live-first `resolve_store_for_id` for persisted readers and query handlers; requires existing disk state and preserves wire errors. |
+| `store.rs` | Canonical live-first `resolve_store_for_id` for persisted readers and query handlers, plus committed `read_definition`; requires existing disk state and preserves wire errors. |
 | `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
 | `ops/` | Socket op handlers. See `ops/AGENTS.md`. |
@@ -53,7 +53,7 @@ Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- A log flush handle for persisted-history handoff
+- An owned log writer for persisted log completion
 - An `InteractiveHandle` for observation and exact execution inbox lookup
 - The gremlin's `StateStore`
 - A bus `Subscriber<EventKind>` for the lossless log writer
@@ -93,35 +93,14 @@ auxiliary sockets. Retirement cancels the persistent chat task, waits for the
 turn's done signal, removes/stops/reaps old run ids, then reserves a new id
 without creating a run. Closed/torn-down sessions reject replacement.
 
-### Conservative run replay
+### Live-only passive watch
 
-- Passive `watch` opts into history with `"replay": true`. Its `watched`
-  acknowledgment echoes the run and optional stage/invocation selectors;
-  replay sends a checkpoint before live delivery. No attachment capability is involved.
-- Replay atomically snapshots the bounded in-memory bus journal and registers
-  live delivery. It sends `history_gap` when history is incomplete, retained
-  display frames with their original `sequence`, then `replay_checkpoint`
-  (`complete`, `through_sequence`, `evicted_through_sequence`) before live frames.
-  Live run display frames carry `sequence` even without replay negotiation.
-- Incomplete replay also sends applicable `persisted_tail` frames after the gap
-  and before retained bus events. These raw log/agent/exec tails may overlap
-  retained/live output; `through_sequence` and `covered_sequences` are null.
-  Exact `stage_run_id` selectors never receive unscoped persisted tails.
-  Shared persisted replay readers live in `persisted.rs`.
-- Completeness is conservative and bus-global: any eviction or retention omission
-  makes it false, even for unrelated run filters. This is an in-memory cut, not
-  proof that a disk tail covers live output. Lag-tolerant delivery can still lag.
-- Persisted watch tails (`persisted_tail` frames) preserve raw log/agent/exec
-  lines and metadata, returning
-  `through_sequence: null` and `covered_sequences: null`. Exec `.events` sidecars
-  are neither written nor trusted: process-local sequence values can collide
-  across restarts. Empty/missing tails also assert no coverage.
-- Bus journal insertion, snapshotting, and subscription registration are atomic
-  under the bus mutex; persistence/read callbacks run outside it. No disk I/O
-  under that lock, and no atomic publication/persistence guarantee. Compatibility
-  bus read helpers return zero rather than asserting a persisted replay cut.
-- Exact execution-scoped persisted agent history/live merging remains deferred;
-  neither correlation metadata nor replay checkpoints establish that guarantee.
+- `watch` uses a dedicated connection: `watched` comes before live frames.
+  It does not load prior output or persisted tails.
+- Delivery is lag-tolerant: explicit `lagged` records report gaps without
+  backpressuring producers.
+- History comes from the run's StateStore blobs, not watch. Operational log
+  follow reads through `Gremlin::open_log()`.
 
 ## Key invariants
 

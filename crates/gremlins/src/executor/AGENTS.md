@@ -27,7 +27,6 @@ semantics. Keep those seams intact.
 | `chat_conversation.rs` | Chat turn serialization, persistence, history reads, and compaction storage through `StateStore`. |
 | `model_resolution.rs` | Stage model precedence and client resolution, using runtime configuration and state inputs. |
 | `run_exec.rs` | Exec stage runner: thin wrapper around `prepare_exec` + `run_shell` + `commit_exec` from `exec_runner`. |
-| `blob_io.rs` | Bounded raw blob tail reads; `read_exec_tail` ignores legacy `.events` sidecars and asserts no sequence coverage. |
 | `stage_boundary.rs` | `StageInvocation` guard: assigns exact invocation identity, emits a starting `StageBoundary` before content, and closes it on drop (including cancellation). `stage_type` is descriptive, not input authority. |
 | `socket.rs` | Unix-domain socket + daemon lock helpers. Lives in `executor::socket`. The socket lives at `$state_root/executor.sock`. |
 | `exec_runner.rs` | Exec leaf execution: `prepare_exec`, `run_shell`, and `commit_exec`. Owns `ExecPrepared` and `ExecError`. |
@@ -103,7 +102,7 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-interactive handle, state store, log flush handle and bus subscription).
+interactive handle, state store, owned log writer and bus subscription).
 `RunRegistry::launch_child` registers a run and spawns its task;
 `handle_run_finished` removes it, publishes the terminal `RunState`, emits
 the terminal bus event, and releases the log subscription. Stop paths
@@ -113,27 +112,15 @@ The lock protocol serializes daemon startup: parent CLI acquires
 `executor.lock`, dups the fd, and spawns `gremlins serve <fd>`; the child
 reconstructs the lock from the inherited fd (`crate::executor::socket`).
 
-### Replay and persistence limits
+### Live-only watch and operational logs
 
-- The bus journals events and atomically snapshots history/registers live delivery
-  under its state lock. Persistence/read callbacks run outside it: no I/O under
-  the bus lock, and no atomic persistence/publication guarantee.
-- Exec replay reads the raw `command_logs/exec-*.log`, preserving runner preamble,
-  footer, and other metadata. `exec_runner` does not write `.events` sidecars;
-  `blob_io::read_exec_tail` ignores existing ones wholesale. Their process-local
-  sequences can collide after restart and are not durable output identities.
-- Persisted watch tails (`persisted_tail` frames) return raw lines with
-  `through_sequence: null` and `covered_sequences: null`, including empty/missing
-  blobs. Disk tails assert no coverage of live events; replay must use the
-  incomplete-history fallback.
-  The bus compatibility read helpers likewise return zero, not a persisted cut.
+- Passive `watch` displays only live bus events. Delivery is lag-tolerant with
+  explicit `lagged` records and never backpressures producers.
 - Operational `log` follow reads only through `Gremlin::open_log()` and stops
-  through `Gremlin::is_finished()`. Its byte follower has no subscription or
-  sequence cut. The run-owned `LogWriter` remains a bus subscriber; session
-  sockets explicitly exclude `LogLine` without changing bus classification.
-  Explicit watch attachments and their bounded replay remain separate.
-- Exact execution-scoped persisted agent history/live merging is deferred.
-  Correlation metadata and in-memory replay do not establish that guarantee.
+  through `Gremlin::is_finished()`. Its byte follower has no bus subscription.
+  The run-owned `LogWriter` remains a bus subscriber; session sockets explicitly
+  exclude `LogLine` without changing bus classification. Watch does not load
+  prior output or fall back to persisted tails.
 
 ## Key invariants
 
@@ -176,7 +163,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 | Understand forking | `gremlin.rs::Gremlin::fork`, `parallel.rs::run_parallel` |
 | Change parallel error policy / merging | `parallel.rs` — `run_parallel`, `merge_child_artifacts`, `aggregate_child_costs` |
 | Add a supervisor op | `supervisor/ops/` — `control.rs` (launch/stop/resume/rm), `model.rs` (model/chat_model/compact), `query.rs` (ls/status/info/artifact/snapshot). Wire new ops through `dispatch_op` in `supervisor/mod.rs`. |
-| Add or change stage streaming / replay | `stage_boundary.rs` (boundary producer), `supervisor/attachment.rs` (passive native watch), `supervisor/input.rs` (separate exact execution input), and `gremlins-cli/src/tui/watch_replay.rs` (history/live handoff) |
+| Add or change live stage display / input | `stage_boundary.rs` (boundary producer), `supervisor/attachment.rs` (live-only passive watch), and `supervisor/input.rs` (separate exact execution input) |
 | Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |
 | Add or change exec stage execution | `run_exec.rs` + `exec_runner.rs` |
 | Change the daemon socket/lock protocol | `executor::socket::GremlinsDaemonLock`, `bind_socket`, `connect_socket` |

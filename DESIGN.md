@@ -1151,7 +1151,7 @@ gremlins `EventKind`:
 - Viewer watches subscribe independently with lag-tolerant delivery; a stalled
   viewer does not backpressure the producer.
 
-### 9.6 Passive watch, replay, and separate execution input
+### 9.6 Live-only passive watch and separate execution input
 
 Watch uses `op: "watch"` on a dedicated connection and receives `watched`.
 The optional `stage` and `stage_run_id` selectors filter native display and
@@ -1169,29 +1169,13 @@ invocation identity do not authorize input.
 
 The server `stage_stream` operation/module and CLI legacy stage-stream client
 are retired. The producer-side `executor/stage_boundary.rs` remains. The CLI
-`follow_run` requests watch replay, validates `watched`, then receives an atomic
-native snapshot/live cut ending in `replay_checkpoint`. Historical and live native frames carry
-process-local emission sequences, not durable cross-restart cursors. The journal
-holds at most 16,384 records per exact run and 65,536 globally; prompt requests are not
-retained. Eviction/omission produces explicit `history_gap` and conservative
-checkpoint completeness/sequence watermarks, with no unbounded tombstones.
-The CLI bounds snapshot collection to 65,536 frames and its socket queue to 256.
-Incomplete/unavailable replay falls back to a persisted 500-line tail, preserving
-restart replay. Active fallback keeps the original live subscription and warns
-of discontinuity/possible overlap. There is no content matching or duplicate
-suppression, no replacement watch, and no second live log follow. Every
-collected original native frame is preserved alongside disk history. Stage
-transcripts may contain other executions: exact execution-scoped agent merging
-is deferred, and incomplete fallback is not an exact merge.
-
-Exec fallback reads raw logs with preamble/footer metadata preserved; legacy
-`.events` sidecars are ignored and no new sidecars are written, avoiding sequence
-identity collisions across daemon epochs. Bounded blob/run-log tails assert no
-sequence coverage. Operational log follow instead reads the run's ordinary log
-blob through `Gremlin::open_log()`; it has no bus replay or sequence cut.
-Bus journal insertion and
-snapshot/subscription registration are atomic under its mutex, but persistence
-callbacks and disk reads run outside it; no disk I/O is performed under that lock.
+`follow_run` opens a live-only watch, validates `watched`, and displays subsequent
+native events. Watch does not load prior output or fall back to persisted tails.
+On reconnect, clients show `reconnecting` / `reconnected` and re-read persisted
+active invocations rather than reconstructing lifecycle state from bus history.
+History comes only from the run's StateStore blobs.
+Operational log follow is separate: it reads the run's ordinary log blob through
+`Gremlin::open_log()`.
 
 Control uses separate `op: "input"`, resolving a live inbox once by run id and
 `stage_run_id` (with optional stage validation). It acquires a supervisor-owned

@@ -9,7 +9,6 @@ use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
 
-use super::run_registry::{LogFlushHandle, LogSnapshot, LogSnapshotRequest};
 use gremlins_magic_bus::EventKind;
 use gremlins_magic_bus::{emit_event, init_bus};
 use gremlins_magic_bus::{CorrId, ReceiverHalf, SubscriberRegistration};
@@ -54,8 +53,8 @@ pub(crate) fn setup_gremlin_channels(
         ))
         .expect("lossless subscription cannot fail");
 
-    let log_flush = spawn_log_writer(log_rx, store, relay, run_id);
-    (interactive_handle, log_flush, log_sub)
+    let log_writer = spawn_log_writer(log_rx, store, relay, run_id);
+    (interactive_handle, log_writer, log_sub)
 }
 
 pub(crate) async fn run_gremlin_task(
@@ -107,16 +106,11 @@ pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandl
 }
 
 pub(crate) struct LogWriter {
-    flush: LogFlushHandle,
     task: tokio::task::JoinHandle<()>,
     stop: tokio::sync::oneshot::Sender<()>,
 }
 
 impl LogWriter {
-    pub(crate) fn flush_handle(&self) -> &LogFlushHandle {
-        &self.flush
-    }
-
     pub(crate) async fn close(self) {
         let _ = self.stop.send(());
         self.task.await.expect("log writer panicked");
@@ -124,20 +118,13 @@ impl LogWriter {
 }
 
 /// Spawn a task that reads log events from the bus and appends to the state
-/// blob, returning its owner and snapshot channel. Unsubscribe before closing.
+/// blob, returning its owner. Unsubscribe before closing.
 fn spawn_log_writer(
     mut log_rx: ReceiverHalf<EventKind>,
     store: Arc<dyn state::StateStore + Send + Sync>,
     relay: Option<LogRelay>,
     run_id: String,
 ) -> LogWriter {
-    let (barrier_tx, mut barrier_rx) = tokio::sync::mpsc::unbounded_channel::<LogSnapshotRequest>();
-
-    enum WriteCmd {
-        Event(String),
-        Snapshot(LogSnapshotRequest),
-    }
-
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let file: Option<Arc<std::sync::Mutex<Box<dyn state::StateBlob>>>> =
@@ -152,50 +139,16 @@ fn spawn_log_writer(
         // A single long-lived blocking writer drains a channel of stamped
         // whole events, so the async task never blocks on the synchronous
         // `StateBlob` handle and no blocking-pool job is spawned per line.
-        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<WriteCmd>();
+        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let writer = file.map(|file| {
             tokio::task::spawn_blocking(move || {
-                while let Some(cmd) = write_rx.blocking_recv() {
-                    match cmd {
-                        WriteCmd::Event(stamped) => {
-                            let mut guard = match file.lock() {
-                                Ok(guard) => guard,
-                                Err(_) => return,
-                            };
-                            if guard.write_all(stamped.as_bytes()).is_err()
-                                || guard.flush().is_err()
-                            {
-                                return;
-                            }
-                        }
-                        WriteCmd::Snapshot(request) => {
-                            use std::io::Read;
-                            let Ok(mut blob) =
-                                store.open(state::RUN_LOG_BLOB, state::BlobMode::Read)
-                            else {
-                                continue;
-                            };
-                            let content = match request.max_lines {
-                                Some(0) => Ok(String::new()),
-                                Some(max_lines) => {
-                                    crate::executor::blob_io::read_tail_lines(&mut *blob, max_lines)
-                                        .map(|lines| {
-                                            if lines.is_empty() {
-                                                String::new()
-                                            } else {
-                                                format!("{}\n", lines.join("\n"))
-                                            }
-                                        })
-                                }
-                                None => {
-                                    let mut content = String::new();
-                                    blob.read_to_string(&mut content).map(|_| content)
-                                }
-                            };
-                            if let Ok(content) = content {
-                                let _ = request.ack.send(LogSnapshot { content });
-                            }
-                        }
+                while let Some(stamped) = write_rx.blocking_recv() {
+                    let mut guard = match file.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    if guard.write_all(stamped.as_bytes()).is_err() || guard.flush().is_err() {
+                        return;
                     }
                 }
             })
@@ -237,7 +190,7 @@ fn spawn_log_writer(
                                 }
                             }
                             if writer.is_some() {
-                                let _ = write_tx.send(WriteCmd::Event(stamped));
+                                let _ = write_tx.send(stamped);
                             }
                         }
                         gremlins_magic_bus::Recv::Lagged(_) => {
@@ -248,15 +201,6 @@ fn spawn_log_writer(
                     }
                 }
                 _ = &mut stopped => break,
-                // Snapshot reads are ordered with writes, so content and watermark
-                // describe the same cut even as producers keep emitting.
-                Some(ack) = barrier_rx.recv() => {
-                    if writer.is_some() {
-                        let _ = write_tx.send(WriteCmd::Snapshot(ack));
-                    } else {
-                        drop(ack);
-                    }
-                }
             }
         }
         drop(write_tx);
@@ -264,11 +208,7 @@ fn spawn_log_writer(
             writer.await.expect("blocking log writer panicked");
         }
     });
-    LogWriter {
-        flush: barrier_tx,
-        task,
-        stop,
-    }
+    LogWriter { task, stop }
 }
 
 // ── Terminal reap ──────────────────────────────────────────────────────

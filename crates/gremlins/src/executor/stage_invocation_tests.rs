@@ -327,21 +327,19 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
     run_stage(&node, &mut gremlin).await.unwrap();
     assert_no_active_invocations(gremlin.state.store_ref());
     assert!(exact.drain().is_empty());
-    // Native bus history uses the same stage run prefix for both halves.
-    let (sub, _, history) = init_bus()
-        .subscribe_with_history(SubscriberRegistration::lossless(
-            leaves[0].corr_id().clone(),
-        ))
-        .unwrap();
-    let _guard = BusSubGuard::new(sub);
-    let selected: Vec<_> = history
-        .events
+    // Captured live events use the same stage run prefix for both halves.
+    let selected: Vec<_> = leaf_events
+        .iter()
+        .filter(|event| event.corr_id().matches_prefix(leaves[0].corr_id()))
+        .cloned()
+        .collect();
+    let pair: Vec<_> = selected
         .iter()
         .filter(|e| is_boundary(e))
         .cloned()
         .collect();
-    assert_pair(&selected, gremlin.id.as_str(), "leaf", "exec");
-    assert_exec_envelopes(&history.events, &selected);
+    assert_pair(&pair, gremlin.id.as_str(), "leaf", "exec");
+    assert_exec_envelopes(&selected, &pair);
 }
 
 #[tokio::test]
@@ -402,20 +400,14 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
         .iter()
         .any(|event| { matches!(event.kind(), EventKind::StageTransition { .. }) }));
 
-    // Exact invocation filtering must include the transition in history and exclude reruns.
-    let (sub, _, history) = init_bus()
-        .subscribe_with_history(SubscriberRegistration::lossless(
-            transition.corr_id().clone(),
-        ))
-        .unwrap();
-    let _guard = BusSubGuard::new(sub);
-    let history_transitions: Vec<_> = history
-        .events
+    // Exact invocation filtering must include the captured transition and exclude reruns.
+    let invocation_transitions: Vec<_> = events
         .iter()
+        .filter(|event| event.corr_id().matches_prefix(transition.corr_id()))
         .filter(|event| matches!(event.kind(), EventKind::StageTransition { .. }))
         .collect();
-    assert_eq!(history_transitions.len(), 1);
-    assert_eq!(history_transitions[0].sequence(), transition.sequence());
+    assert_eq!(invocation_transitions.len(), 1);
+    assert_eq!(invocation_transitions[0].sequence(), transition.sequence());
     let mut exact = Subscription::new(transition.corr_id().clone());
     run_stage(&node, &mut gremlin).await.unwrap();
     assert_no_active_invocations(gremlin.state.store_ref());

@@ -801,17 +801,11 @@ mod tests {
                     && event.corr_id().stage() == Some(stage)
             })
             .expect("stage boundary");
-        let (sub, _rx, history) = gremlins_magic_bus::init_bus()
-            .subscribe_with_history(gremlins_magic_bus::SubscriberRegistration::lossless(
-                owner.corr_id().clone(),
-            ))
-            .unwrap();
-        let _guard = gremlins_magic_bus::connection::BusSubGuard::new(sub);
-        assert!(history
-            .events
+        events
             .iter()
-            .all(|event| event.corr_id() == owner.corr_id()));
-        history.events
+            .filter(|event| event.corr_id() == owner.corr_id())
+            .cloned()
+            .collect()
     }
 
     fn has_log(events: &[gremlins_magic_bus::DispatchEvent<EventKind>], text: &str) -> bool {

@@ -383,7 +383,7 @@ async fn handle_read_definition(request: &Value, registry: &Arc<RunRegistry>) ->
         Err(resp) => return resp,
     };
 
-    match super::persisted::read_definition(&id, registry).await {
+    match super::store::read_definition(&id, registry).await {
         Ok(definition) => ok_response(definition.to_expanded_json()),
         Err(response) => response,
     }

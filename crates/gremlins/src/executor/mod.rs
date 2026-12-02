@@ -103,7 +103,6 @@ pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
 
 pub mod accounting;
 pub mod agent_runner;
-pub mod blob_io;
 pub mod bootstrap;
 pub(crate) mod chat_conversation;
 pub(crate) mod dsl_done;

@@ -7,9 +7,9 @@ struct WatchFixture {
 }
 
 impl WatchFixture {
-    fn new(filter: CorrId, history_limit: usize) -> Self {
+    fn new(filter: CorrId) -> Self {
         Self {
-            bus: Bus::with_history_limits(history_limit, history_limit),
+            bus: Bus::new(),
             filter,
         }
     }
@@ -22,25 +22,20 @@ impl WatchFixture {
         watch_frame(dispatch, &self.filter).unwrap()
     }
 
-    fn chunk(&self, corr: &CorrId, text: &str) -> Value {
-        self.frame(&DispatchEvent::new(
-            corr.clone(),
-            EventKind::StreamChunk { text: text.into() },
-        ))
-    }
-
     fn subscribe(
         &self,
         capacity: usize,
     ) -> (
         gremlins_magic_bus::Subscriber<EventKind>,
         gremlins_magic_bus::ReceiverHalf<EventKind>,
-        gremlins_magic_bus::HistorySnapshot<EventKind>,
     ) {
-        self.subscribe_with(SubscriberRegistration::lag_tolerant(
-            self.filter.clone(),
-            capacity,
-        ))
+        let filter = self.filter.clone();
+        self.bus
+            .subscribe_filtered(
+                SubscriberRegistration::lag_tolerant(self.filter.clone(), capacity),
+                move |event| watch_accepts(event, &filter),
+            )
+            .unwrap()
     }
 
     fn subscribe_lossless(
@@ -48,20 +43,10 @@ impl WatchFixture {
     ) -> (
         gremlins_magic_bus::Subscriber<EventKind>,
         gremlins_magic_bus::ReceiverHalf<EventKind>,
-        gremlins_magic_bus::HistorySnapshot<EventKind>,
     ) {
-        self.subscribe_with(SubscriberRegistration::lossless(self.filter.clone()))
-    }
-
-    fn subscribe_with(
-        &self,
-        registration: SubscriberRegistration,
-    ) -> (
-        gremlins_magic_bus::Subscriber<EventKind>,
-        gremlins_magic_bus::ReceiverHalf<EventKind>,
-        gremlins_magic_bus::HistorySnapshot<EventKind>,
-    ) {
-        self.bus.subscribe_with_history(registration).unwrap()
+        self.bus
+            .subscribe(SubscriberRegistration::lossless(self.filter.clone()))
+            .unwrap()
     }
 }
 
@@ -88,8 +73,18 @@ fn watch_rejects_invalid_selectors_without_broadening() {
     );
 }
 
+#[test]
+fn watch_rejects_replay_true_and_false() {
+    for replay in [true, false] {
+        assert_eq!(
+            watch_filter(&serde_json::json!({"id": "watch-test", "replay": replay})).unwrap_err(),
+            "unsupported watch field 'replay'"
+        );
+    }
+}
+
 #[tokio::test]
-async fn watch_corr_type_survives_evicted_or_absent_boundary_in_replay_and_live() {
+async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
     for stage_type in [
         Some("agent"),
         Some("exec"),
@@ -99,7 +94,8 @@ async fn watch_corr_type_survives_evicted_or_absent_boundary_in_replay_and_live(
         None,
     ] {
         let filter = CorrId::new().with_run("running-watch");
-        let fixture = WatchFixture::new(filter.clone(), 1);
+        let fixture = WatchFixture::new(filter.clone());
+        let (_sub, mut rx) = fixture.subscribe(256);
         let untyped = filter
             .clone()
             .with_stage("worker")
@@ -109,67 +105,24 @@ async fn watch_corr_type_survives_evicted_or_absent_boundary_in_replay_and_live(
             Some(stage_type) => untyped.clone().with_stage_type(stage_type),
             None => untyped.clone(),
         };
-        let boundary = |active| {
-            DispatchEvent::new(
-                corr.clone(),
-                EventKind::StageBoundary {
-                    id: "running-watch".into(),
-                    stage: "worker".into(),
-                    stage_run_id: "one".into(),
-                    stage_type: stage_type.unwrap_or("unknown").into(),
-                    active,
-                },
-            )
-        };
-        // Only one case has boundary evidence; all other typed cases have none.
-        if stage_type == Some("agent") {
-            fixture.bus.emit(boundary(true));
-        }
-        fixture.emit(
-            &corr,
-            EventKind::TurnStarted {
-                stage_run_id: "one".into(),
-            },
-        );
         fixture.emit(
             &corr,
             EventKind::StreamChunk {
-                text: "retained".into(),
+                text: "live".into(),
             },
         );
-        let (_, mut rx, history) = fixture.subscribe(256);
-        assert!(!history.complete);
-        assert_eq!(history.events.len(), 1);
-        assert!(matches!(
-            history.events[0].kind(),
-            EventKind::StreamChunk { .. }
-        ));
-        let cut = history.through_sequence;
-        let retained = fixture.frame(&history.events[0]);
-        assert_eq!(retained["type"], "stream_chunk");
-        assert_eq!(retained["sequence"], cut);
-        assert_eq!(
-            retained.get("stage_type").and_then(Value::as_str),
-            stage_type
-        );
-        fixture
-            .bus
-            .emit_async(DispatchEvent::new(
-                corr.clone(),
-                EventKind::StreamChunk {
-                    text: "live".into(),
-                },
-            ))
-            .await;
         let Recv::Event(event) = rx.recv().await else {
             panic!("missing chunk")
         };
         let live = fixture.frame(&event);
-        assert_eq!(live["sequence"], cut + 1);
+        assert_eq!(live["type"], "stream_chunk");
+        assert_eq!(live["text"], "live");
+        assert!(live.get("sequence").is_none());
         assert_eq!(live.get("stage_type").and_then(Value::as_str), stage_type);
+        assert_eq!(live["run_id"], "running-watch");
+        assert_eq!(live["stage"], "worker");
         assert_eq!(live["stage_run_id"], "one");
         assert_eq!(live["correlation_turn"], "caller-turn");
-        // Other stages, invocations, and descendant runs cannot inherit this type.
         for unrelated in [
             untyped.clone().with_stage("other"),
             untyped.clone().with_stage_run_id("two"),
@@ -186,113 +139,44 @@ async fn watch_corr_type_survives_evicted_or_absent_boundary_in_replay_and_live(
             };
             assert!(fixture.frame(&event).get("stage_type").is_none());
         }
-        if stage_type.is_some() {
-            fixture.bus.emit(boundary(false));
-            let _ = rx.recv().await;
-            fixture.emit(
-                &untyped,
-                EventKind::StreamChunk {
-                    text: "after close".into(),
-                },
-            );
-            let Recv::Event(event) = rx.recv().await else {
-                panic!("missing chunk")
-            };
-            assert!(fixture.frame(&event).get("stage_type").is_none());
-        }
     }
 }
 
 #[tokio::test]
-async fn watch_truncated_replay_uses_corr_type_without_guessing_agents() {
-    for stage_type in ["agent", "exec", "sequence", "parallel", "unknown"] {
-        let filter = CorrId::new().with_run("truncated-watch");
-        let fixture = WatchFixture::new(filter.clone(), 2);
-        let corr = filter
-            .clone()
-            .with_stage("worker")
-            .with_stage_run_id("one")
-            .with_turn_token("caller-turn")
-            .with_stage_type(stage_type);
-        let boundary = |active| {
-            DispatchEvent::new(
-                corr.clone(),
-                EventKind::StageBoundary {
-                    id: "truncated-watch".into(),
-                    stage: "worker".into(),
-                    stage_run_id: "one".into(),
-                    stage_type: stage_type.into(),
-                    active,
-                },
-            )
-        };
-        fixture.bus.emit(boundary(true));
-        fixture.emit(
-            &corr,
-            EventKind::StreamChunk {
-                text: "retained".into(),
-            },
-        );
-        fixture.bus.emit(boundary(false));
-        let (_, _, history) = fixture.subscribe(256);
-        assert!(!history.complete);
-        assert_eq!(history.events.len(), 2);
-        let chunk = fixture.frame(&history.events[0]);
-        assert_eq!(chunk["type"], "stream_chunk");
-        assert_eq!(chunk["sequence"], 2);
-        assert_eq!(chunk["stage_type"], stage_type);
-        assert_eq!(chunk["stage_run_id"], "one");
-        assert_eq!(chunk["correlation_turn"], "caller-turn");
-        assert_eq!(fixture.frame(&history.events[1])["active"], false);
-        // Closing evidence must not classify an untyped later frame.
-        let after_close = fixture.chunk(
-            &filter.clone().with_stage("worker").with_stage_run_id("one"),
-            "after close",
-        );
-        assert!(after_close.get("stage_type").is_none());
-        for unrelated in [
-            filter.clone().with_stage("worker").with_stage_run_id("two"),
-            CorrId::new()
-                .with_run("truncated-watch:child")
-                .with_stage("worker")
-                .with_stage_run_id("one"),
-        ] {
-            let frame = fixture.chunk(&unrelated, "unknown");
-            assert!(frame.get("stage_type").is_none());
-        }
-    }
-    {
-        let corr = CorrId::new()
-            .with_run("unknown-watch")
-            .with_stage("worker")
-            .with_stage_run_id("one")
-            .with_turn_token("turn");
-        let fixture = WatchFixture::new(corr.clone(), 1);
-        let frame = fixture.chunk(&corr, "retained");
-        assert_eq!(frame["type"], "stream_chunk");
-        assert!(frame.get("stage_type").is_none());
-        assert_eq!(frame["stage_run_id"], "one");
-        assert_eq!(frame["correlation_turn"], "turn");
-        let tool = DispatchEvent::new(
-            corr.clone(),
-            EventKind::ToolResult {
-                id: "tool-42".into(),
-                name: "Bash".into(),
-                call: "pwd".into(),
-                output: "/work".into(),
-            },
-        );
-        let frame = fixture.frame(&tool);
-        assert_eq!(frame["id"], "tool-42");
-        assert_eq!(frame["run_id"], "unknown-watch");
-    }
+async fn watch_untyped_tool_preserves_tool_and_run_identity() {
+    let corr = CorrId::new()
+        .with_run("unknown-watch")
+        .with_stage("worker")
+        .with_stage_run_id("one")
+        .with_turn_token("turn");
+    let fixture = WatchFixture::new(corr.clone());
+    let (_sub, mut rx) = fixture.subscribe_lossless();
+    fixture.emit(
+        &corr,
+        EventKind::ToolResult {
+            id: "tool-42".into(),
+            name: "Bash".into(),
+            call: "pwd".into(),
+            output: "/work".into(),
+        },
+    );
+    let Recv::Event(event) = rx.recv().await else {
+        panic!("missing tool result")
+    };
+    let frame = fixture.frame(&event);
+    assert_eq!(frame["id"], "tool-42");
+    assert_eq!(frame["run_id"], "unknown-watch");
+    assert_eq!(frame["stage_run_id"], "one");
+    assert_eq!(frame["correlation_turn"], "turn");
+    assert!(frame.get("stage_type").is_none());
 }
 
-#[test]
-fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
+#[tokio::test]
+async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
     let filter = CorrId::new().with_run("closed-watch");
     let corr = filter.clone().with_stage("worker").with_stage_run_id("one");
-    let fixture = WatchFixture::new(filter.clone(), 4);
+    let fixture = WatchFixture::new(filter);
+    let (_sub, mut rx) = fixture.subscribe_lossless();
     for active in [true, false] {
         fixture.emit(
             &corr.clone().with_stage_type("agent"),
@@ -304,18 +188,26 @@ fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
                 active,
             },
         );
+        let Recv::Event(event) = rx.recv().await else {
+            panic!("missing boundary")
+        };
+        assert_eq!(event.corr_id().stage_type(), Some("agent"));
+        assert_eq!(fixture.frame(&event)["stage_type"], "exec");
+        fixture.emit(
+            &corr,
+            EventKind::StreamChunk {
+                text: "unclassified".into(),
+            },
+        );
+        let Recv::Event(event) = rx.recv().await else {
+            panic!("missing chunk")
+        };
+        assert!(fixture.frame(&event).get("stage_type").is_none());
     }
-    let (_, _, history) = fixture.subscribe_lossless();
-    for dispatch in &history.events {
-        assert_eq!(dispatch.corr_id().stage_type(), Some("agent"));
-        assert_eq!(fixture.frame(dispatch)["stage_type"], "exec");
-    }
-    let frame = fixture.chunk(&corr, "late");
-    assert!(frame.get("stage_type").is_none());
 }
 
-#[test]
-fn watch_boundaries_never_supply_missing_corr_type() {
+#[tokio::test]
+async fn watch_boundaries_never_supply_missing_corr_type() {
     let filter = CorrId::new().with_run("metadata-watch");
     let corr = filter.clone().with_stage("worker").with_stage_run_id("one");
     for (run, stage, invocation) in [
@@ -324,7 +216,8 @@ fn watch_boundaries_never_supply_missing_corr_type() {
         ("metadata-watch", "container", "one"),
         ("metadata-watch", "worker", "other"),
     ] {
-        let fixture = WatchFixture::new(filter.clone(), 1);
+        let fixture = WatchFixture::new(filter.clone());
+        let (_sub, mut rx) = fixture.subscribe(16);
         fixture.emit(
             &corr,
             EventKind::StageBoundary {
@@ -335,24 +228,90 @@ fn watch_boundaries_never_supply_missing_corr_type() {
                 active: true,
             },
         );
+        let Recv::Event(event) = rx.recv().await else {
+            panic!("missing boundary")
+        };
+        assert!(event.corr_id().stage_type().is_none());
+        // Valid boundaries retain their payload type; mismatched run ids are rejected.
+        if run == "metadata-watch" {
+            assert_eq!(fixture.frame(&event)["stage_type"], "agent");
+        } else {
+            assert!(watch_frame(&event, &filter).is_none());
+        }
         fixture.emit(
             &corr,
             EventKind::StreamChunk {
                 text: "chunk".into(),
             },
         );
-        let (_, _, history) = fixture.subscribe(16);
-        assert!(fixture
-            .frame(&history.events[0])
-            .get("stage_type")
-            .is_none());
-        let frame = fixture.chunk(&corr, "unclassified");
-        assert!(frame.get("stage_type").is_none());
+        let Recv::Event(event) = rx.recv().await else {
+            panic!("missing chunk")
+        };
+        assert!(fixture.frame(&event).get("stage_type").is_none());
     }
 }
 
-#[test]
-fn watch_terminal_identity_and_restart_rules() {
+#[tokio::test]
+async fn stream_watch_first_frame_is_watched_without_replay() {
+    let filter = CorrId::new().with_run("live-watch");
+    let fixture = WatchFixture::new(filter.clone());
+    fixture.emit(
+        &filter,
+        EventKind::StreamChunk {
+            text: "pre-subscription chunk".into(),
+        },
+    );
+    let (_sub, rx) = fixture.subscribe(16);
+    fixture.emit(
+        &filter,
+        EventKind::StreamChunk {
+            text: "queued live chunk".into(),
+        },
+    );
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let (server_read, server_write) = server.into_split();
+    let task = tokio::spawn(async move {
+        let writer = SharedWriter::new(server_write);
+        stream_watch(BufReader::new(server_read), &writer, &filter, rx).await;
+    });
+    let mut reader = BufReader::new(client);
+    let watched = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket::read_json_line(&mut reader),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        watched,
+        serde_json::json!({
+            "type": "watched", "id": "live-watch", "scope": "run",
+            "stage": null, "stage_run_id": null,
+        })
+    );
+    let chunk = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket::read_json_line(&mut reader),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(chunk["type"], "stream_chunk");
+    assert_eq!(chunk["text"], "queued live chunk");
+    assert!(chunk.get("sequence").is_none());
+    drop(reader);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn watch_terminal_identity_and_restart_rules() {
+    let fixture = WatchFixture::new(CorrId::new());
+    let (_sub, mut rx) = fixture.subscribe_lossless();
     let stage = CorrId::new().with_run("parent").with_stage("build");
     let exact = stage.clone().with_stage_run_id("chosen");
     for (run, payload_run, corr_stage, payload_stage, invocation, payload_invocation, expected) in [
@@ -447,8 +406,8 @@ fn watch_terminal_identity_and_restart_rules() {
             WatchEffect::None,
         ),
     ] {
-        let dispatch = DispatchEvent::new(
-            CorrId::new()
+        fixture.emit(
+            &CorrId::new()
                 .with_run(run)
                 .with_stage(corr_stage)
                 .with_stage_run_id(invocation),
@@ -460,6 +419,9 @@ fn watch_terminal_identity_and_restart_rules() {
                 active: false,
             },
         );
+        let Recv::Event(dispatch) = rx.recv().await else {
+            panic!("missing boundary")
+        };
         assert_eq!(watch_effect(&dispatch, &exact), expected);
         assert_eq!(watch_effect(&dispatch, &stage), WatchEffect::None);
     }
@@ -497,7 +459,10 @@ fn watch_terminal_identity_and_restart_rules() {
             } else {
                 WatchEffect::RunEnded
             };
-            let dispatch = DispatchEvent::new(CorrId::new().with_run(corr_run), kind);
+            fixture.emit(&CorrId::new().with_run(corr_run), kind);
+            let Recv::Event(dispatch) = rx.recv().await else {
+                panic!("missing run lifecycle event")
+            };
             for filter in [&exact, &stage] {
                 assert_eq!(watch_effect(&dispatch, filter), expected);
             }

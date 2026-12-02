@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tokio::sync::{mpsc, oneshot, watch, RwLock};
+use tokio::sync::{oneshot, watch, RwLock};
 
 use serde_json::{Map, Value};
 
@@ -46,8 +46,8 @@ pub(crate) struct RunHandle {
     /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::StateStore + Send + Sync>,
-    /// Requests an atomic persisted-log snapshot and its bus watermark.
-    pub log_flush: Option<LogWriter>,
+    /// Owns the log writer so finish and stop paths can drain and join it.
+    pub log_writer: Option<LogWriter>,
     /// Bus subscriber for the run's lossless log-writer subscription.
     /// Held so finish and stop paths can unregister it, preventing the run's
     /// log task, blocking writer, and state store from living until daemon exit.
@@ -66,39 +66,6 @@ pub(crate) struct RunState {
 
 /// The state store handle a live run exposes to the query ops.
 pub(crate) type StoreHandle = Arc<dyn state::StateStore + Send + Sync>;
-
-/// Persisted content captured by the blocking log writer.
-pub(crate) struct LogSnapshot {
-    pub content: String,
-}
-
-impl LogSnapshot {
-    async fn request_tail(flush: &LogFlushHandle, max_lines: usize) -> Option<Self> {
-        let (tx, rx) = oneshot::channel();
-        flush
-            .send(LogSnapshotRequest {
-                max_lines: Some(max_lines),
-                ack: tx,
-            })
-            .ok()?;
-        rx.await.ok()
-    }
-
-    pub(crate) fn tail(&self, max_lines: usize) -> Vec<String> {
-        let lines: Vec<_> = self.content.lines().collect();
-        lines[lines.len().saturating_sub(max_lines)..]
-            .iter()
-            .map(|line| (*line).to_owned())
-            .collect()
-    }
-}
-
-pub(crate) struct LogSnapshotRequest {
-    pub max_lines: Option<usize>,
-    pub ack: oneshot::Sender<LogSnapshot>,
-}
-
-pub(crate) type LogFlushHandle = mpsc::UnboundedSender<LogSnapshotRequest>;
 
 /// What `stop_run` hands back when the id was live: the run's state
 /// broadcaster so the caller can finish client cleanup.
@@ -320,25 +287,6 @@ impl RunRegistry {
         })
     }
 
-    /// Read only the requested tail at the writer's committed cut. Tail snapshots
-    /// carry no full-history coverage and must not suppress live bus events.
-    pub(crate) async fn get_run_log_tail_snapshot(
-        &self,
-        id: &str,
-        max_lines: usize,
-    ) -> Option<LogSnapshot> {
-        let flush = self
-            .runs
-            .read()
-            .await
-            .get(id)?
-            .log_flush
-            .as_ref()?
-            .flush_handle()
-            .clone();
-        LogSnapshot::request_tail(&flush, max_lines).await
-    }
-
     /// Swap a run's cancel token. Returns `true` if the id was live.
     pub(crate) async fn set_run_cancel(&self, id: &str, cancel: Arc<CancelToken>) -> bool {
         let mut runs = self.runs.write().await;
@@ -434,7 +382,7 @@ impl RunRegistry {
             }
         }
         release_log_sub(&handle);
-        if let Some(writer) = handle.log_flush.take() {
+        if let Some(writer) = handle.log_writer.take() {
             writer.close().await;
         }
         handle.store.write_terminal_state(1);
@@ -493,7 +441,7 @@ impl RunRegistry {
             common.interactive,
             common.store,
             common.accounting,
-            common.log_flush,
+            common.log_writer,
             common.log_sub,
             initial,
         )
@@ -549,7 +497,7 @@ impl RunRegistry {
                 common.interactive,
                 common.store,
                 common.accounting,
-                common.log_flush,
+                common.log_writer,
                 common.log_sub,
                 initial,
             )
@@ -580,7 +528,7 @@ impl RunRegistry {
         let old = self.runs.write().await.remove(&id);
         if let Some(mut old) = old {
             release_log_sub(&old);
-            if let Some(writer) = old.log_flush.take() {
+            if let Some(writer) = old.log_writer.take() {
                 writer.close().await;
             }
         }
@@ -595,7 +543,7 @@ impl RunRegistry {
                 common.interactive,
                 common.store,
                 common.accounting,
-                common.log_flush,
+                common.log_writer,
                 common.log_sub,
                 RunState {
                     id: id.clone(),
@@ -634,7 +582,7 @@ impl RunRegistry {
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
         release_log_sub(handle);
-        if let Some(writer) = handle.log_flush.take() {
+        if let Some(writer) = handle.log_writer.take() {
             writer.close().await;
         }
         handle.store.write_terminal_state(result);
@@ -696,7 +644,7 @@ impl RunRegistry {
         interactive: InteractiveHandle,
         store: StoreHandle,
         accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-        log_flush: Option<LogWriter>,
+        log_writer: Option<LogWriter>,
         log_sub: Option<Subscriber<EventKind>>,
         initial_state: RunState,
     ) -> watch::Receiver<RunState> {
@@ -710,7 +658,7 @@ impl RunRegistry {
             interactive,
             store,
             accounting,
-            log_flush,
+            log_writer,
             log_sub,
             initial_state,
         )
@@ -725,7 +673,7 @@ struct LaunchCommon {
     interactive: InteractiveHandle,
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    log_flush: Option<LogWriter>,
+    log_writer: Option<LogWriter>,
     log_sub: Option<Subscriber<EventKind>>,
 }
 
@@ -735,7 +683,7 @@ fn launch_common(
     relay: Option<LogRelay>,
 ) -> LaunchCommon {
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
-    let (interactive, log_flush, log_sub) = setup_gremlin_channels(gremlin, relay);
+    let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin, relay);
     let store = gremlin.state.store_handle();
     let accounting = Arc::clone(&gremlin.accounting);
     let cancel = gremlin.cancel_token.clone();
@@ -746,7 +694,7 @@ fn launch_common(
         interactive,
         store,
         accounting,
-        log_flush: Some(log_flush),
+        log_writer: Some(log_writer),
         log_sub: Some(log_sub),
     }
 }
@@ -810,7 +758,7 @@ fn insert_run_entry_inner(
     interactive: InteractiveHandle,
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    log_flush: Option<LogWriter>,
+    log_writer: Option<LogWriter>,
     log_sub: Option<Subscriber<EventKind>>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
@@ -826,7 +774,7 @@ fn insert_run_entry_inner(
             store,
             accounting,
             producer_done: Vec::new(),
-            log_flush,
+            log_writer,
             log_sub,
         },
     );

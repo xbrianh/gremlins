@@ -15,7 +15,6 @@ mod input_wire;
 pub(crate) mod lifecycle;
 pub(crate) mod ops;
 pub(crate) mod pending_scope;
-mod persisted;
 pub(crate) mod prompt_msg;
 mod rpc;
 pub(crate) mod run_registry;
