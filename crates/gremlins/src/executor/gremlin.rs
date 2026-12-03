@@ -1961,19 +1961,34 @@ pub(crate) fn resolve_env(
 
 #[cfg(test)]
 mod tests {
+    async fn init_stub(gremlin: &mut Gremlin) {
+        assert!(gremlin.definition.is_stub());
+        gremlin.init_runtime(None).await.unwrap();
+    }
+
+    fn workspace_path(gremlin: &Gremlin) -> PathBuf {
+        gremlin
+            .workdir
+            .as_ref()
+            .expect("a workspace")
+            .path()
+            .to_path_buf()
+    }
+
     use super::*;
+    use crate::executor::test_harness::GremlinBuilder;
 
     use crate::executor::state::FileSystemStateStore;
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
+
+    // Sandbox guards may span awaits: these tests use current-thread runtimes.
 
     #[test]
     fn open_log_and_finished_read_the_store() {
         use std::io::Read;
 
         let dir = tempfile::tempdir().unwrap();
-        let gremlin = test_gremlin(
-            "gr-log-reader",
-            dir.path().to_path_buf(),
+        let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
             dir.path().to_path_buf(),
             None,
             dir.path().to_path_buf(),
@@ -2004,16 +2019,7 @@ mod tests {
 
     #[tokio::test]
     async fn aborting_prepared_chat_turn_ends_only_that_execution() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let state_dir = sandbox.path().join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let mut gremlin = test_gremlin(
-            "gr-prepared",
-            state_dir.clone(),
-            state_dir,
-            None,
-            sandbox.path().to_path_buf(),
-        );
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([]).stub().id("gr-prepared").build();
         let (sessions, handle) = crate::clients::interactive::InteractiveSessionFactory::for_chat();
         gremlin.interactive_sessions = Some(sessions);
         let stage_run_id = gremlin
@@ -2167,13 +2173,10 @@ mod tests {
             env_binary(),
         );
         let cases = [
-            ("injects_system_vars", None, false, false, false),
+            ("injects_system_vars", None),
             (
                 "sources_and_keeps_system_vars",
                 Some(sourced_script.as_str()),
-                true,
-                false,
-                false,
             ),
             (
                 "lets_the_script_read_system_vars",
@@ -2181,28 +2184,21 @@ mod tests {
                     "export VIRTUAL_ENV=\"${GREMLIN_WORKDIR}/.venv\"\n\
                        export GREMLIN_WORKDIR=/hijacked\n",
                 ),
-                true,
-                true,
-                false,
             ),
-            (
-                "reports_bootstrap_failure",
-                Some("exit 3"),
-                false,
-                false,
-                true,
-            ),
-            ("injects_source_vars", None, false, false, false),
+            ("reports_bootstrap_failure", Some("exit 3")),
+            ("injects_source_vars", None),
         ];
 
-        for (name, script, create_project, has_workdir, fails) in cases {
+        for (name, script) in cases {
+            let fails = name == "reports_bootstrap_failure";
+            let has_workdir = name == "lets_the_script_read_system_vars";
             let dir = tempfile::tempdir().unwrap();
             let project_root = if fails {
                 dir.path().to_path_buf()
             } else {
                 dir.path().join("project")
             };
-            if create_project {
+            if script.is_some() && !fails {
                 std::fs::create_dir_all(&project_root).unwrap();
             }
             let workdir = dir.path().join("wd");
@@ -2236,18 +2232,14 @@ mod tests {
             let env = result.unwrap_or_else(|error| panic!("{name}: unexpected {error:?}"));
             match name {
                 "injects_system_vars" | "sources_and_keeps_system_vars" => {
-                    assert_eq!(env["GREMLINS_GREMLIN_ID"], "gr-test", "{name}");
-                    assert_eq!(
-                        env["GREMLINS_PROJECT_ROOT"],
-                        project_root.to_string_lossy(),
-                        "{name}"
-                    );
-                    assert_eq!(env["GREMLIN_WORKDIR"], "", "{name}");
-                    assert_eq!(
-                        env["GREMLINS_STATE_DIR"],
-                        state_dir.to_string_lossy(),
-                        "{name}"
-                    );
+                    for (key, expected) in [
+                        ("GREMLINS_GREMLIN_ID", "gr-test".into()),
+                        ("GREMLINS_PROJECT_ROOT", project_root.to_string_lossy()),
+                        ("GREMLIN_WORKDIR", "".into()),
+                        ("GREMLINS_STATE_DIR", state_dir.to_string_lossy()),
+                    ] {
+                        assert_eq!(env[key], expected, "{name}: {key}");
+                    }
                     if name == "sources_and_keeps_system_vars" {
                         assert_eq!(env["GREMLINS_TEST_SOURCED"], "yes", "{name}");
                         assert_eq!(env["PATH"], "/custom", "{name}");
@@ -2284,18 +2276,97 @@ mod tests {
 
     // --- lifecycle ---
 
-    fn init_persistent_gremlin(fx: &GitSandbox) -> Gremlin {
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
+    macro_rules! git_fixture {
+        () => {{
+            let fixture = GitSandbox::new();
+            if fixture.is_skipped() {
+                eprintln!("git is unavailable; skipping {}", module_path!());
+                return;
+            }
+            fixture
+        }};
+        ($ephemeral:expr) => {{
+            let fixture = git_fixture!();
+            let gremlin = init_git_gremlin(&fixture, $ephemeral);
+            (fixture, gremlin)
+        }};
+    }
+
+    fn load_definition(fx: &GitSandbox) -> StaticDefinition {
+        StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap()
+    }
+
+    fn init_definition(
+        fx: &GitSandbox,
+        id: &str,
+        definition: &StaticDefinition,
+        ephemeral: bool,
+    ) -> Result<Gremlin, RunError> {
         Gremlin::init(
-            "gr-test",
+            id,
             fx.definition_path(),
-            &definition,
+            definition,
             &HashMap::new(),
             None,
-            &GremlinConfig::default(),
+            &GremlinConfig {
+                ephemeral,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn init_git_gremlin(fx: &GitSandbox, ephemeral: bool) -> Gremlin {
+        init_definition(fx, "gr-test", &load_definition(fx), ephemeral).unwrap()
+    }
+
+    async fn fork_child(parent: &Gremlin, id: &str, definition: StaticDefinition) -> Gremlin {
+        fork_grouped_child(parent, id, "", "", "", definition).await
+    }
+
+    async fn fork_grouped_child(
+        parent: &Gremlin,
+        id: &str,
+        parent_id: &str,
+        group: &str,
+        key: &str,
+        definition: StaticDefinition,
+    ) -> Gremlin {
+        parent
+            .fork(id, parent_id, group, key, None, Box::new(definition), None)
+            .await
+            .unwrap()
+    }
+
+    fn definition_snapshot(gremlin: &Gremlin) -> Value {
+        serde_json::from_reader(
+            gremlin
+                .state
+                .open_blob("definition.json", BlobMode::Read)
+                .unwrap(),
         )
         .unwrap()
+    }
+
+    fn assert_definition(gremlin: &Gremlin, name: &str) {
+        assert_eq!(gremlin.definition.name(), name);
+        assert_eq!(gremlin.definition.default_model().to_string(), "cmd/true");
+    }
+
+    async fn assert_resumed_stage(gremlin: &mut Gremlin, check_type: bool) {
+        assert_definition(gremlin, "definition");
+        let stage = gremlin.definition.next_stage().await.unwrap();
+        assert_eq!(stage.name(), "run");
+        if check_type {
+            assert_eq!(stage.stage_type(), "exec");
+        }
+        assert_done(gremlin).await;
+    }
+
+    async fn assert_done(gremlin: &mut Gremlin) {
+        assert!(matches!(
+            gremlin.definition.next_stage().await.unwrap(),
+            crate::definition::ExecutorStage::Done
+        ));
     }
 
     fn read_state(path: &Path) -> Value {
@@ -2305,19 +2376,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_creates_state_and_workspace() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping create_creates_state_and_workspace");
-            return;
-        }
+        let (_fx, mut gremlin) = git_fixture!(false);
 
-        let mut gremlin = init_persistent_gremlin(&fx);
-
-        let workdir = gremlin
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .expect("a workspace");
+        let workdir = workspace_path(&gremlin);
         assert!(workdir.is_dir(), "{workdir:?}");
 
         assert!(gremlin.state.exists("state.json"));
@@ -2355,13 +2416,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_then_from_roundtrips() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping create_then_from_roundtrips");
-            return;
-        }
-
-        let mut launched = init_persistent_gremlin(&fx);
+        let (_fx, mut launched) = git_fixture!(false);
         let id = launched.id.to_string();
         let mut opened = Gremlin::from(&id).unwrap();
 
@@ -2385,19 +2440,9 @@ mod tests {
 
     #[tokio::test]
     async fn from_then_clean_needs_no_run() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping from_then_clean_needs_no_run");
-            return;
-        }
-
-        let created = init_persistent_gremlin(&fx);
+        let (fx, created) = git_fixture!(false);
         let id = created.id.to_string();
-        let workdir = created
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .unwrap();
+        let workdir = workspace_path(&created);
         drop(created);
 
         // A handle reconstructed purely for cleanup: no `run`, so the
@@ -2413,19 +2458,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn clean_preserves_state_dir_with_closed_marker() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping clean_preserves_state_dir_with_closed_marker");
-            return;
-        }
-
-        let created = init_persistent_gremlin(&fx);
+        let (_fx, created) = git_fixture!(false);
         let id = created.id.to_string();
-        let workdir = created
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .unwrap();
+        let workdir = workspace_path(&created);
         let state_dir = created.state.state_dir();
         drop(created);
 
@@ -2444,18 +2479,9 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env guard holds a plain mutex across the run's awaits; safe because
-    // `#[tokio::test]` drives a current-thread runtime, so no other task can be
-    // scheduled on this thread while the lock is held.
     #[allow(clippy::await_holding_lock)]
     async fn from_then_run_triggers_lazy_init() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping from_then_run_triggers_lazy_init");
-            return;
-        }
-
-        let launched = init_persistent_gremlin(&fx);
+        let (fx, launched) = git_fixture!(false);
         let id = launched.id.to_string();
         let revision = launched.state.read_field("definition_revision").unwrap();
         // The compatibility blob and source are not authoritative after commit.
@@ -2501,30 +2527,12 @@ mod tests {
         if fx.is_skipped() {
             return;
         }
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let parent = Gremlin::init(
-            "gr-clean-parent",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .unwrap();
+        let definition = load_definition(&fx);
+        let parent = init_definition(&fx, "gr-clean-parent", &definition, false).unwrap();
         let branch = definition.clone_with_stages(Vec::new());
         assert!(branch.land.is_none());
-        let child = parent
-            .fork("gr-clean-child", "", "", "", None, Box::new(branch), None)
-            .await
-            .unwrap();
-        let snapshot: Value = serde_json::from_reader(
-            child
-                .state
-                .open_blob("definition.json", BlobMode::Read)
-                .unwrap(),
-        )
-        .unwrap();
+        let child = fork_child(&parent, "gr-clean-child", branch).await;
+        let snapshot = definition_snapshot(&child);
         assert!(snapshot["land"].get("land_cmds").is_none());
         assert_eq!(snapshot["land"]["clean_cmds"].as_array().unwrap().len(), 1);
         drop(child);
@@ -2538,13 +2546,7 @@ mod tests {
 
     #[tokio::test]
     async fn fork_copies_artifacts_and_seeds_child_state() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping fork_copies_artifacts_and_seeds_child_state");
-            return;
-        }
-
-        let parent = init_persistent_gremlin(&fx);
+        let (fx, parent) = git_fixture!(false);
 
         let parent_note = Uri::parse("artifact://note.txt").unwrap();
         parent
@@ -2553,9 +2555,7 @@ mod tests {
             .await
             .unwrap();
 
-        let child_def =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let child_provider: Box<dyn GremlinDefinition> = Box::new(child_def);
+        let child_provider: Box<dyn GremlinDefinition> = Box::new(load_definition(&fx));
         let model = ModelURI::parse("cmd/true").unwrap();
         let task_models = IndexMap::from([("review".to_string(), "cmd/true".to_string())]);
         let child = parent
@@ -2597,16 +2597,8 @@ mod tests {
         assert!(raw["pid"].is_null());
         assert!(raw.get("token_usage").is_none());
 
-        let parent_workdir = parent
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .unwrap();
-        let child_workdir = child
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .expect("child workspace");
+        let parent_workdir = workspace_path(&parent);
+        let child_workdir = workspace_path(&child);
         assert_ne!(child_workdir, parent_workdir);
         assert!(child_workdir.is_dir(), "{child_workdir:?}");
 
@@ -2621,39 +2613,21 @@ mod tests {
 
     #[tokio::test]
     async fn fork_keeps_parent_id_unless_one_is_given() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping fork_keeps_parent_id_unless_one_is_given");
-            return;
-        }
-
-        let parent = init_persistent_gremlin(&fx);
+        let (fx, parent) = git_fixture!(false);
 
         // Mirrors the reference implementation: an empty argument falls
         // back to whatever the parent state carries (usually the parent's
         // own parent, or nothing at all), never to the parent's own id.
-        let child_def_a =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let child_provider_a: Box<dyn GremlinDefinition> = Box::new(child_def_a);
-        parent
-            .fork("gr-a", "", "", "", None, child_provider_a, None)
-            .await
-            .unwrap();
-        let child_def_b =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let child_provider_b: Box<dyn GremlinDefinition> = Box::new(child_def_b);
-        parent
-            .fork(
-                "gr-b",
-                "gr-root",
-                "group",
-                "key",
-                None,
-                child_provider_b,
-                None,
-            )
-            .await
-            .unwrap();
+        fork_child(&parent, "gr-a", load_definition(&fx)).await;
+        fork_grouped_child(
+            &parent,
+            "gr-b",
+            "gr-root",
+            "group",
+            "key",
+            load_definition(&fx),
+        )
+        .await;
 
         for (child_id, expected) in [("gr-a", ""), ("gr-b", "gr-root")] {
             let raw = read_state(
@@ -2693,147 +2667,79 @@ mod tests {
 
     // --- cleanup ---
 
-    /// A hand-built gremlin whose paths point wherever the test wants.
-    ///
-    /// `clean` only reads `id`, `state_dir`, `workdir` and
-    /// `project_root`, so a full `launch` would just be git fixture noise for
-    /// the cases that are not about launch at all.
-    fn test_gremlin(
-        id: &str,
+    struct CleanupFixture {
+        _sandbox: tempfile::TempDir,
         state_dir: PathBuf,
-        _artifact_dir: PathBuf,
-        workdir: Option<PathBuf>,
-        project_root: PathBuf,
-    ) -> Gremlin {
-        Gremlin {
-            id: validate_gremlin_id(id).unwrap(),
-            definition_path: None,
-            model_override: None,
-            definition: Box::new(StaticDefinition::stub()),
-            workdir: workdir.map(WorkDir::Persistent),
-            project_root,
-            state: StateData::from_store(
-                Some(id.to_string()),
-                Box::new(FileSystemStateStore::from_path(state_dir)),
-            ),
-            env: HashMap::new(),
-            client: Client::parse("cmd/true").unwrap(),
-            loop_iter: "1".to_string(),
-            stage_inputs: HashMap::new(),
-            runtime_config: RuntimeConfig::default(),
-            cancel_token: None,
-            interactive_sessions: None,
-            is_daemon_run: false,
-            execution_inputs: InputRegistry::default(),
-            clean_cmds: Vec::new(),
-            enclosing_task_models: None,
-            enclosing_model: None,
-            discovered_skills: None,
-            extra_sandbox_roots: Vec::new(),
-            native_definition: None,
-            accounting: Default::default(),
+        workdir: PathBuf,
+        gremlin: Gremlin,
+    }
+
+    impl CleanupFixture {
+        fn new(id: &str, workspace: Option<&str>, state: bool) -> Self {
+            let sandbox = tempfile::tempdir().unwrap();
+            let state_dir = sandbox.path().join("state").join(id);
+            let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
+            std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
+            if state {
+                std::fs::write(state_dir.join("state.json"), "{}").unwrap();
+            }
+            if workspace.is_some() {
+                std::fs::create_dir_all(&workdir).unwrap();
+            }
+            let gremlin = GremlinBuilder::new([]).stub().id(id).at(
+                state_dir.clone(),
+                workspace.map(|_| WorkDir::Persistent(workdir.clone())),
+                PathBuf::new(),
+            );
+            Self {
+                _sandbox: sandbox,
+                state_dir,
+                workdir,
+                gremlin,
+            }
         }
     }
 
     #[tokio::test]
     async fn clean_true_removes_everything() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let id = "gr-clean";
-        let state_dir = sandbox.path().join("state").join(id);
-        let artifact_dir = state_dir.join("artifacts");
-        let workdir = sandbox.path().join("workspace");
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::write(state_dir.join("state.json"), "{}").unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
-        std::fs::write(workdir.join("file"), "data").unwrap();
+        let fx = CleanupFixture::new("gr-clean", Some("workspace"), true);
+        std::fs::write(fx.workdir.join("file"), "data").unwrap();
+        fx.gremlin.clean(true).await;
 
-        test_gremlin(
-            id,
-            state_dir.clone(),
-            artifact_dir.clone(),
-            Some(workdir.clone()),
-            PathBuf::new(),
-        )
-        .clean(true)
-        .await;
-
-        assert!(!state_dir.exists(), "state dir should be gone");
-        assert!(!workdir.exists(), "workspace should be gone");
+        assert!(!fx.state_dir.exists(), "state dir should be gone");
+        assert!(!fx.workdir.exists(), "workspace should be gone");
     }
 
     #[tokio::test]
     async fn clean_false_leaves_state_dir_with_closed_marker() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let id = "gr-clean-keep";
-        let state_dir = sandbox.path().join("state").join(id);
-        let artifact_dir = state_dir.join("artifacts");
-        let workdir = sandbox.path().join("workspace-keep");
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::write(state_dir.join("state.json"), "{}").unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
+        let fx = CleanupFixture::new("gr-clean-keep", Some("workspace-keep"), true);
+        fx.gremlin.clean(false).await;
 
-        test_gremlin(
-            id,
-            state_dir.clone(),
-            artifact_dir.clone(),
-            Some(workdir.clone()),
-            PathBuf::new(),
-        )
-        .clean(false)
-        .await;
-
-        assert!(!workdir.exists(), "workspace should be gone");
-        assert!(state_dir.is_dir(), "state dir should remain");
+        assert!(!fx.workdir.exists(), "workspace should be gone");
+        assert!(fx.state_dir.is_dir(), "state dir should remain");
         assert!(
-            state_dir.join("closed").is_file(),
+            fx.state_dir.join("closed").is_file(),
             "closed marker should be present"
         );
     }
 
     #[tokio::test]
     async fn clean_succeeds_without_a_workspace() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let id = "gr-clean-nowt";
-        let state_dir = sandbox.path().join("state").join(id);
-        let artifact_dir = state_dir.join("artifacts");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-
-        test_gremlin(id, state_dir.clone(), artifact_dir, None, PathBuf::new())
-            .clean(true)
-            .await;
+        let fx = CleanupFixture::new("gr-clean-nowt", None, false);
+        fx.gremlin.clean(true).await;
+        let state_dir = fx.state_dir;
 
         assert!(!state_dir.exists());
     }
 
     #[tokio::test]
     async fn clean_falls_back_to_rmtree_outside_a_git_repo() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let id = "gr-clean-nogit";
-        let state_dir = sandbox.path().join("state").join(id);
-        let artifact_dir = state_dir.join("artifacts");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-
-        // A workspace directory that is not a git repository: the
-        // rmtree fallback is what actually deletes the directory.
-        let workdir = sandbox.path().join("workspace-nogit");
-        std::fs::create_dir_all(&workdir).unwrap();
+        let mut fx = CleanupFixture::new("gr-clean-nogit", Some("workspace-nogit"), false);
+        let workdir = fx.workdir;
         std::fs::write(workdir.join("file"), "data").unwrap();
-        let project_root = sandbox.path().join("not-a-repo");
-        std::fs::create_dir_all(&project_root).unwrap();
-
-        test_gremlin(
-            id,
-            state_dir,
-            artifact_dir,
-            Some(workdir.clone()),
-            project_root,
-        )
-        .clean(true)
-        .await;
+        fx.gremlin.project_root = fx._sandbox.path().join("not-a-repo");
+        std::fs::create_dir_all(&fx.gremlin.project_root).unwrap();
+        fx.gremlin.clean(true).await;
 
         assert!(!workdir.exists(), "rmtree fallback should remove it");
     }
@@ -2848,121 +2754,106 @@ mod tests {
     /// tolerate its absence.
     const HERMETIC_DEFINITION_NO_SENTINEL: &str = r#"{"default_model": "cmd/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
 
-    fn write_hermetic_state(sandbox: &Path, id: &str, definition_body: &str) -> (PathBuf, PathBuf) {
-        let state_dir = sandbox.join("state").join(format!("{id}-0001"));
-        std::fs::create_dir_all(&state_dir).unwrap();
+    struct ResumeFixture {
+        sandbox: Sandbox,
+        id: String,
+        state_dir: PathBuf,
+        project_root: PathBuf,
+        workdir: PathBuf,
+    }
 
-        let project_root = sandbox.join("project");
-        std::fs::create_dir_all(&project_root).unwrap();
+    impl ResumeFixture {
+        fn new(id: &str) -> Self {
+            let sandbox = Sandbox::new();
+            let state_dir = sandbox.join("state").join(format!("{id}-0001"));
+            let project_root = sandbox.join("project");
+            let workdir = sandbox.join("workspace");
+            for path in [
+                state_dir.join("artifacts"),
+                project_root.clone(),
+                workdir.clone(),
+            ] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            Self {
+                sandbox,
+                id: id.into(),
+                state_dir,
+                project_root,
+                workdir,
+            }
+        }
 
-        let definition_path = state_dir.join("definition.json");
-        std::fs::write(&definition_path, definition_body).unwrap();
+        fn open(&self) -> Gremlin {
+            Gremlin::from(&self.id).unwrap()
+        }
 
-        let state_json = serde_json::json!({
-            "id": id,
-            "kind": "demo",
-            "project_root": project_root.to_string_lossy(),
-            "definition_path": definition_path.to_string_lossy(),
-            "workdir": "",
-            "status": "running",
-            "pid": null,
-            "exit_code": null,
-            "model": "",
-            "attempt": "0001",
-        });
-        std::fs::write(
-            state_dir.join("state.json"),
-            serde_json::to_string_pretty(&state_json).unwrap(),
-        )
-        .unwrap();
+        fn write_state(&self, source: &Path, finished: bool) {
+            let state = serde_json::json!({
+                "id": self.id, "kind": "demo", "project_root": self.project_root,
+                "definition_path": source, "workdir": self.workdir,
+                "status": if finished { "finished" } else { "running" }, "pid": null,
+                "exit_code": if finished { Some(0) } else { None }, "model": "", "attempt": "0001",
+            });
+            std::fs::write(
+                self.state_dir.join("state.json"),
+                serde_json::to_string_pretty(&state).unwrap(),
+            )
+            .unwrap();
+        }
 
-        (state_dir, project_root)
+        fn hermetic(id: &str, body: &str) -> Self {
+            let mut fx = Self::new(id);
+            fx.workdir = PathBuf::new();
+            let path = fx.state_dir.join("definition.json");
+            std::fs::write(&path, body).unwrap();
+            fx.write_state(&path, false);
+            fx
+        }
     }
 
     #[tokio::test]
-    // The env guard holds a plain mutex across the run's awaits; safe because
-    // `#[tokio::test]` drives a current-thread runtime, so no other task can be
-    // scheduled on this thread while the lock is held.
     #[allow(clippy::await_holding_lock)]
     async fn from_with_hermetic_snapshot_loads_via_expanded_path() {
-        let mut env = EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
+        let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
+        assert!(fx.state_dir.join("definition.json").is_file());
 
-        let (state_dir, project_root) =
-            write_hermetic_state(sandbox.path(), "gr-hermetic", HERMETIC_DEFINITION);
-        assert!(state_dir.join("definition.json").is_file());
+        let mut gremlin = fx.open();
+        assert_eq!(gremlin.project_root, fx.project_root);
+        init_stub(&mut gremlin).await;
 
-        let mut gremlin = Gremlin::from("gr-hermetic").unwrap();
-        assert_eq!(gremlin.project_root, project_root);
-        assert!(gremlin.definition.is_stub());
-
-        gremlin.init_runtime(None).await.unwrap();
-
-        assert_eq!(gremlin.definition.name(), "definition");
-        assert_eq!(gremlin.definition.default_model().to_string(), "cmd/true");
         // project_root came from state.json, not from a walk.
-        assert_eq!(gremlin.project_root, project_root);
-
-        // Verify stages via next_stage.
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "run");
-        assert_eq!(stage.stage_type(), "exec");
-        assert!(matches!(
-            gremlin.definition.next_stage().await.unwrap(),
-            crate::definition::ExecutorStage::Done
-        ));
+        assert_eq!(gremlin.project_root, fx.project_root);
+        assert_resumed_stage(&mut gremlin, true).await;
     }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn from_with_hermetic_snapshot_without_sentinel_still_loads() {
-        let mut env = EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
+        let fx = ResumeFixture::hermetic("gr-hermetic-nosent", HERMETIC_DEFINITION_NO_SENTINEL);
+        assert!(fx.state_dir.join("definition.json").is_file());
 
-        let (state_dir, _project_root) = write_hermetic_state(
-            sandbox.path(),
-            "gr-hermetic-nosent",
-            HERMETIC_DEFINITION_NO_SENTINEL,
-        );
-        assert!(state_dir.join("definition.json").is_file());
-
-        let mut gremlin = Gremlin::from("gr-hermetic-nosent").unwrap();
+        let mut gremlin = fx.open();
 
         gremlin.init_runtime(None).await.unwrap();
 
-        assert_eq!(gremlin.definition.name(), "definition");
-        assert_eq!(gremlin.definition.default_model().to_string(), "cmd/true");
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "run");
-        assert!(matches!(
-            gremlin.definition.next_stage().await.unwrap(),
-            crate::definition::ExecutorStage::Done
-        ));
+        assert_resumed_stage(&mut gremlin, false).await;
     }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn from_without_hermetic_snapshot_falls_back_to_kind() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!(
-                "git is unavailable; skipping from_without_hermetic_snapshot_falls_back_to_kind"
-            );
-            return;
-        }
+        let fx = git_fixture!();
 
         // Manually create a state directory without a definition.json so
         // `from` falls back to resolving by kind.
-        let state_dir = fx.join("state").join("gr-noherm-0001");
+        let state_dir = fx.join("state/gr-noherm-0001");
         std::fs::create_dir_all(&state_dir).unwrap();
-        let project_root = fx.repo_path();
-        let state_json = serde_json::json!({
+        let state = serde_json::json!({
             "id": "gr-noherm",
             "kind": "demo",
-            "project_root": project_root.to_string_lossy(),
-            "definition_path": fx.definition_path().to_string_lossy(),
+            "project_root": fx.repo_path(),
+            "definition_path": fx.definition_path(),
             "workdir": "",
             "status": "running",
             "pid": null,
@@ -2970,50 +2861,25 @@ mod tests {
             "model": "",
             "attempt": "0001",
         });
-        std::fs::write(
-            state_dir.join("state.json"),
-            serde_json::to_string_pretty(&state_json).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(state_dir.join("state.json"), state.to_string()).unwrap();
 
         let mut gremlin = Gremlin::from("gr-noherm").unwrap();
-        assert!(gremlin.definition.is_stub());
+        init_stub(&mut gremlin).await;
 
-        gremlin.init_runtime(None).await.unwrap();
-
-        assert_eq!(gremlin.definition.name(), "demo");
-        assert_eq!(gremlin.definition.default_model().to_string(), "cmd/true");
-        // Verify no stages via next_stage.
-        assert!(matches!(
-            gremlin.definition.next_stage().await.unwrap(),
-            crate::definition::ExecutorStage::Done
-        ));
+        assert_definition(&gremlin, "demo");
+        assert_done(&mut gremlin).await;
     }
 
     // --- clean_cmds execution ---
 
     #[tokio::test]
-    // The env guard holds a plain mutex across the run's awaits; safe because
-    // `#[tokio::test]` drives a current-thread runtime, so no other task can be
-    // scheduled on this thread while the lock is held.
     #[allow(clippy::await_holding_lock)]
     async fn clean_runs_clean_cmds_before_teardown() {
-        let mut env = EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
-        let id = "gr-clean-cmds";
-        let state_dir = sandbox.path().join("state").join(format!("{id}-0001"));
-        let artifact_dir = state_dir.join("artifacts");
-        let workdir = sandbox.path().join("workspace");
-        let project_root = sandbox.path().join("project");
-
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
-        std::fs::create_dir_all(&project_root).unwrap();
+        let fx = ResumeFixture::new("gr-clean-cmds");
+        let state_dir = &fx.state_dir;
 
         // A marker file that the clean command will create.
-        let marker = sandbox.path().join("clean-ran");
+        let marker = fx.sandbox.join("clean-ran");
 
         // Write a hermetic definition with clean_cmds.
         let definition_json = format!(
@@ -3023,27 +2889,10 @@ mod tests {
         let definition_path = state_dir.join("definition.json");
         std::fs::write(&definition_path, &definition_json).unwrap();
 
-        let state_json = serde_json::json!({
-            "id": id,
-            "kind": "demo",
-            "project_root": project_root.to_string_lossy(),
-            "definition_path": definition_path.to_string_lossy(),
-            "workdir": workdir.to_string_lossy(),
-            "status": "finished",
-            "pid": null,
-            "exit_code": 0,
-            "model": "",
-            "attempt": "0001",
-        });
-        std::fs::write(
-            state_dir.join("state.json"),
-            serde_json::to_string_pretty(&state_json).unwrap(),
-        )
-        .unwrap();
+        fx.write_state(&definition_path, true);
 
-        let mut gremlin = Gremlin::from(id).unwrap();
-        assert!(gremlin.definition.is_stub());
-        gremlin.init_runtime(None).await.unwrap();
+        let mut gremlin = fx.open();
+        init_stub(&mut gremlin).await;
         assert!(!gremlin.definition.is_stub());
         assert_eq!(gremlin.definition.clean_cmds().len(), 1);
 
@@ -3061,9 +2910,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // The env guard holds a plain mutex across the run's awaits; safe because
-    // `#[tokio::test]` drives a current-thread runtime, so no other task can be
-    // scheduled on this thread while the lock is held.
     #[allow(clippy::await_holding_lock)]
     async fn attach_clean_cmds_snapshot_cases() {
         let cases = [
@@ -3085,24 +2931,18 @@ mod tests {
         ];
 
         for (name, id, expected_error) in cases {
-            let mut env = EnvGuard::lock();
-            let sandbox = tempfile::tempdir().unwrap();
-            env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
-
-            let state_dir = sandbox.path().join("state").join(format!("{id}-0001"));
-            let artifact_dir = state_dir.join("artifacts");
-            let workdir = sandbox.path().join("workspace");
-            let project_root = sandbox.path().join("project");
-
-            std::fs::create_dir_all(&artifact_dir).unwrap();
-            std::fs::create_dir_all(&state_dir).unwrap();
-            std::fs::create_dir_all(&workdir).unwrap();
-            std::fs::create_dir_all(&project_root).unwrap();
+            let fx = ResumeFixture::new(id);
+            let ResumeFixture {
+                state_dir,
+                workdir,
+                project_root,
+                ..
+            } = &fx;
 
             // Only the hermetic snapshot is available, not the recorded source.
             let source_definition = project_root.join("since-deleted.json5");
-            let marker = sandbox.path().join("clean-ran");
-            let bootstrap_ran = sandbox.path().join("bootstrap-ran");
+            let marker = fx.sandbox.join("clean-ran");
+            let bootstrap_ran = fx.sandbox.join("bootstrap-ran");
 
             // Clean-only parsing must not require a default model or settings.
             let definition_json = format!(
@@ -3118,29 +2958,14 @@ mod tests {
                 Some(_) => std::fs::write(state_dir.join("definition.json"), b"\xff\xfe").unwrap(),
             }
 
-            std::fs::write(
-                state_dir.join("state.json"),
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "id": id,
-                    "kind": "demo",
-                    "project_root": project_root.to_string_lossy(),
-                    "definition_path": if expected_error.is_none() {
-                        source_definition.to_string_lossy().into_owned()
-                    } else {
-                        String::new()
-                    },
-                    "workdir": workdir.to_string_lossy(),
-                    "status": "finished",
-                    "pid": null,
-                    "exit_code": 0,
-                    "model": "",
-                    "attempt": "0001",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+            let recorded_source = if expected_error.is_none() {
+                source_definition.as_path()
+            } else {
+                Path::new("")
+            };
+            fx.write_state(recorded_source, true);
 
-            let mut gremlin = Gremlin::from(id).unwrap();
+            let mut gremlin = fx.open();
             assert!(
                 gremlin.definition.is_stub(),
                 "{name}: initial definition should be a stub"
@@ -3173,101 +2998,50 @@ mod tests {
             gremlin.clean(true).await;
 
             if expected_error.is_none() {
-                assert!(
-                    marker.exists(),
-                    "{name}: clean_cmds from the snapshot should have run before teardown"
-                );
+                assert!(marker.exists(), "{name}: snapshot clean command must run");
             }
-            assert!(
-                !bootstrap_ran.exists(),
-                "{name}: attach_clean_cmds must not source bootstrap.env"
-            );
-            assert!(
-                !state_dir.exists(),
-                "{name}: state dir should be gone after clean(true); teardown must continue without clean commands"
-            );
-            assert!(
-                !workdir.exists(),
-                "{name}: workspace should be gone after clean(true), even without clean commands"
-            );
+            for (path, label) in [
+                (&bootstrap_ran, "bootstrap.env must not run"),
+                (state_dir, "state teardown must continue"),
+                (workdir, "workspace teardown must continue"),
+            ] {
+                assert!(!path.exists(), "{name}: {label}: {}", path.display());
+            }
         }
     }
 
     #[tokio::test]
     async fn clean_skips_cmds_for_stub_definition() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let id = "gr-clean-stub";
-        let state_dir = sandbox.path().join("state").join(id);
-        let artifact_dir = state_dir.join("artifacts");
-        let workdir = sandbox.path().join("workspace");
+        let fx = CleanupFixture::new("gr-clean-stub", Some("workspace"), true);
+        assert!(fx.gremlin.definition.is_stub());
+        fx.gremlin.clean(true).await;
 
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::write(state_dir.join("state.json"), "{}").unwrap();
-        std::fs::create_dir_all(&workdir).unwrap();
-
-        // A stub definition — clean_cmds must be skipped silently.
-        let gremlin = test_gremlin(
-            id,
-            state_dir.clone(),
-            artifact_dir.clone(),
-            Some(workdir.clone()),
-            PathBuf::new(),
-        );
-        assert!(gremlin.definition.is_stub());
-        gremlin.clean(true).await;
-
-        assert!(!state_dir.exists(), "state dir should be gone");
+        assert!(!fx.state_dir.exists(), "state dir should be gone");
     }
-    fn init_ephemeral_gremlin(fx: &GitSandbox) -> Gremlin {
-        let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        Gremlin::init(
-            "gr-test",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig {
-                ephemeral: true,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn ephemeral_init_uses_temp_dirs() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping ephemeral_init_uses_temp_dirs");
-            return;
-        }
-
-        let gremlin = init_ephemeral_gremlin(&fx);
+        let (_fx, gremlin) = git_fixture!(true);
 
         // State and workspace are temp-backed.
         assert!(gremlin.state.exists("state.json"), "state dir exists");
-        let workdir = gremlin.workdir.as_ref().unwrap().path().to_path_buf();
+        let workdir = workspace_path(&gremlin);
 
         assert!(workdir.exists(), "workdir exists");
 
         // No files under config roots.
-        let config_state = config::state_root();
-        let config_work = config::work_root();
-        assert!(
-            !config_state.join(gremlin.id.as_str()).exists(),
-            "no state under config root"
-        );
-        assert!(
-            !config_work.join(gremlin.id.as_str()).exists(),
-            "no workdir under config root"
-        );
+        for (root, label) in [
+            (config::state_root(), "state"),
+            (config::work_root(), "workdir"),
+        ] {
+            assert!(
+                !root.join(gremlin.id.as_str()).exists(),
+                "no {label} under config root"
+            );
+        }
 
         // Drop the gremlin — TempDirs clean up.
-        let workdir2 = workdir.clone();
         drop(gremlin);
-        assert!(!workdir2.exists(), "workdir cleaned on drop");
+        assert!(!workdir.exists(), "workdir cleaned on drop");
     }
 
     fn nested_definition(with_check: bool) -> StaticDefinition {
@@ -3287,52 +3061,7 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn native_check_in_nested_stage_rejects_serialization_and_persistent_launch() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            return;
-        }
-        let definition = nested_definition(true);
-        assert_eq!(definition.native_check_stage(), Some("inner"));
-        let err = definition.serialize().unwrap_err().to_string();
-        assert!(err.contains("inner"), "{err}");
-
-        let err = Gremlin::init(
-            "gr-native",
-            fx.definition_path(),
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig::default(),
-        )
-        .err()
-        .expect("persistent launch must fail")
-        .to_string();
-        assert!(err.contains("inner") && err.contains("ephemeral"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn native_check_survives_ephemeral_init_runtime_and_plain_definition_round_trips() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            return;
-        }
-        let cfg = GremlinConfig {
-            ephemeral: true,
-            ..Default::default()
-        };
-        let mut gremlin = Gremlin::init(
-            "gr-native-ok",
-            fx.definition_path(),
-            &nested_definition(true),
-            &HashMap::new(),
-            None,
-            &cfg,
-        )
-        .unwrap();
-        assert!(!gremlin.state.exists("definition.json"));
-        gremlin.init_runtime(None).await.unwrap();
+    async fn native_check(gremlin: &mut Gremlin) -> crate::builders::DoneCheck {
         use crate::definition::ExecutorStage;
         let ExecutorStage::Sequence(seq) = gremlin.definition.next_stage().await.unwrap() else {
             panic!("expected sequence");
@@ -3340,7 +3069,35 @@ mod tests {
         let ExecutorStage::Agent { stage, .. } = &seq.stages[0] else {
             panic!("expected agent");
         };
-        assert!(stage.done_check.is_some(), "live callable must be retained");
+        stage
+            .done_check
+            .clone()
+            .expect("live callable must be retained")
+    }
+
+    #[tokio::test]
+    async fn native_check_in_nested_stage_rejects_serialization_and_persistent_launch() {
+        let fx = git_fixture!();
+        let definition = nested_definition(true);
+        assert_eq!(definition.native_check_stage(), Some("inner"));
+        let err = definition.serialize().unwrap_err().to_string();
+        assert!(err.contains("inner"), "{err}");
+
+        let err = init_definition(&fx, "gr-native", &definition, false)
+            .err()
+            .expect("persistent launch must fail")
+            .to_string();
+        assert!(err.contains("inner") && err.contains("ephemeral"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn native_check_survives_ephemeral_init_runtime_and_plain_definition_round_trips() {
+        let fx = git_fixture!();
+        let mut gremlin =
+            init_definition(&fx, "gr-native-ok", &nested_definition(true), true).unwrap();
+        assert!(!gremlin.state.exists("definition.json"));
+        gremlin.init_runtime(None).await.unwrap();
+        native_check(&mut gremlin).await;
 
         let plain = nested_definition(false);
         let bytes = plain.serialize().unwrap();
@@ -3352,53 +3109,27 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_fork_executes_native_check() {
         use crate::builders::{DoneContext, DoneVerdict};
-        use crate::definition::ExecutorStage;
 
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            return;
-        }
-        let mut parent = Gremlin::init(
-            "gr-native-parent",
-            fx.definition_path(),
-            &nested_definition(true),
-            &HashMap::new(),
-            None,
-            &GremlinConfig {
-                ephemeral: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let fx = git_fixture!();
+        let mut parent =
+            init_definition(&fx, "gr-native-parent", &nested_definition(true), true).unwrap();
         parent.init_runtime(None).await.unwrap();
-        let mut child = parent
-            .fork_with_context(
-                "gr-native-child",
-                "gr-native-parent",
-                "group",
-                "key",
-                None,
-                Box::new(nested_definition(true)),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        let mut child = fork_grouped_child(
+            &parent,
+            "gr-native-child",
+            "gr-native-parent",
+            "group",
+            "key",
+            nested_definition(true),
+        )
+        .await;
         assert!(!child.state.exists("definition.json"));
         child.init_runtime(None).await.unwrap();
-        let ExecutorStage::Sequence(seq) = child.definition.next_stage().await.unwrap() else {
-            panic!("expected sequence");
-        };
-        let ExecutorStage::Agent { stage, .. } = &seq.stages[0] else {
-            panic!("expected agent");
-        };
-        let verdict = stage
-            .done_check
-            .as_ref()
-            .expect("fork must retain the live callable")
+        let verdict = native_check(&mut child)
+            .await
             .call(DoneContext {
                 summary: "done".to_string(),
-                cwd: child.workdir.as_ref().unwrap().path().to_path_buf(),
+                cwd: workspace_path(&child),
                 outputs: Vec::new(),
                 cancel: CancelToken::new(),
             })
@@ -3408,21 +3139,9 @@ mod tests {
 
     #[tokio::test]
     async fn ephemeral_fork_propagates_temp_backing() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping ephemeral_fork_propagates_temp_backing");
-            return;
-        }
+        let (fx, parent) = git_fixture!(true);
 
-        let parent = init_ephemeral_gremlin(&fx);
-
-        let child_def =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
-        let child_provider: Box<dyn GremlinDefinition> = Box::new(child_def);
-        let child = parent
-            .fork("gr-child", "", "", "", None, child_provider, None)
-            .await
-            .unwrap();
+        let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
 
         // Child state dir is temp-backed (not under config::state_root).
         let child_state_display = child.state.state_uri_display();
@@ -3432,17 +3151,16 @@ mod tests {
         );
 
         // Child workdir is temp-backed.
-        let child_workdir = child.workdir.as_ref().unwrap().path().to_path_buf();
+        let child_workdir = workspace_path(&child);
         assert!(
             !child_workdir.starts_with(config::work_root()),
             "child workdir is temp-backed"
         );
 
         // Drop parent and child — all TempDirs clean up.
-        let child_workdir2 = child_workdir.clone();
         drop(child);
         drop(parent);
-        assert!(!child_workdir2.exists(), "child workdir cleaned on drop");
+        assert!(!child_workdir.exists(), "child workdir cleaned on drop");
     }
 
     #[test]
@@ -3455,13 +3173,7 @@ mod tests {
 
     #[tokio::test]
     async fn ephemeral_clean_is_noop() {
-        let fx = GitSandbox::new();
-        if fx.is_skipped() {
-            eprintln!("git is unavailable; skipping ephemeral_clean_is_noop");
-            return;
-        }
-
-        let gremlin = init_ephemeral_gremlin(&fx);
+        let (_fx, gremlin) = git_fixture!(true);
 
         // clean() on an ephemeral gremlin is harmless — TempDir destructor
         // handles actual cleanup.
@@ -3524,22 +3236,17 @@ mod tests {
             selection["default_model"],
             definition.default_model.to_string()
         );
-        assert_eq!(selection["stage_models_exact"]["plan"], "cmd/profile-plan");
-        assert_eq!(
-            selection["stage_models_exact"]["inherited"],
-            "cmd/inherited"
-        );
-        assert_eq!(selection["stage_models_exact"]["fallback"], "cmd/global");
-        assert_eq!(
-            selection["stage_models_prefix"]["review"],
-            "cmd/profile-review"
-        );
-        assert_eq!(selection["task_models"]["Scout"], "openrouter/test-task");
-        assert_eq!(
-            selection["task_models"]["Implement"],
-            "openrouter/test-task"
-        );
-        let snapshot = read_state(&gremlin.state.state_dir().join("definition.json"));
+        for (map, key, expected) in [
+            ("stage_models_exact", "plan", "cmd/profile-plan"),
+            ("stage_models_exact", "inherited", "cmd/inherited"),
+            ("stage_models_exact", "fallback", "cmd/global"),
+            ("stage_models_prefix", "review", "cmd/profile-review"),
+            ("task_models", "Scout", "openrouter/test-task"),
+            ("task_models", "Implement", "openrouter/test-task"),
+        ] {
+            assert_eq!(selection[map][key], expected, "{map}.{key}");
+        }
+        let snapshot = definition_snapshot(&gremlin);
         assert!(snapshot.get("resolved_model_selection").is_none());
         gremlin.init_runtime(None).await.unwrap();
         assert!(gremlin.runtime_config.resolved_model_selection.is_none());
@@ -3579,48 +3286,36 @@ model-profiles:
         ));
         config::init_global().unwrap();
 
-        // With a profile override, profile_stage maps get the override's
-        // entries merged on top of the default profile's entries.
-        let rc = RuntimeConfig::snapshot(Some("profile/drag"));
-        assert_eq!(
-            rc.profile_stage_models_exact.get("plan").unwrap(),
-            "cmd/drag-plan"
-        );
-        assert_eq!(
-            rc.profile_stage_models_exact.get("compile").unwrap(),
-            "cmd/drag-compile"
-        );
-        // "review" is in the global default profile ("deep") but not in "drag",
-        // so it should survive.
-        assert_eq!(
-            rc.profile_stage_models_exact.get("review").unwrap(),
-            "cmd/deep-review"
-        );
-
-        // With a concrete model string (not profile/...), profile_stage maps
-        // are unchanged — only the global default profile's entries exist.
-        let rc2 = RuntimeConfig::snapshot(Some("opernouter/anthropic/claude-sonnet-4"));
-        assert_eq!(
-            rc2.profile_stage_models_exact.get("plan").unwrap(),
-            "cmd/deep-plan"
-        );
-        assert_eq!(
-            rc2.profile_stage_models_exact.get("review").unwrap(),
-            "cmd/deep-review"
-        );
-        assert!(!rc2.profile_stage_models_exact.contains_key("compile"));
-
-        // With None, profile_stage maps just hold the global default profile.
-        let rc3 = RuntimeConfig::snapshot(None);
-        assert_eq!(
-            rc3.profile_stage_models_exact.get("plan").unwrap(),
-            "cmd/deep-plan"
-        );
-        assert_eq!(
-            rc3.profile_stage_models_exact.get("review").unwrap(),
-            "cmd/deep-review"
-        );
-        assert!(!rc3.profile_stage_models_exact.contains_key("compile"));
+        for (selection, expected) in [
+            (
+                Some("profile/drag"),
+                vec![
+                    ("plan", "cmd/drag-plan"),
+                    ("compile", "cmd/drag-compile"),
+                    ("review", "cmd/deep-review"),
+                ],
+            ),
+            (
+                Some("opernouter/anthropic/claude-sonnet-4"),
+                vec![("plan", "cmd/deep-plan"), ("review", "cmd/deep-review")],
+            ),
+            (
+                None,
+                vec![("plan", "cmd/deep-plan"), ("review", "cmd/deep-review")],
+            ),
+        ] {
+            let config = RuntimeConfig::snapshot(selection);
+            for (stage, model) in expected {
+                assert_eq!(
+                    config.profile_stage_models_exact.get(stage).unwrap(),
+                    model,
+                    "selection {selection:?}, stage {stage}"
+                );
+            }
+            if selection != Some("profile/drag") {
+                assert!(!config.profile_stage_models_exact.contains_key("compile"));
+            }
+        }
 
         config::clear_global();
     }

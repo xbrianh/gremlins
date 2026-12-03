@@ -94,3 +94,10 @@ pub async fn list_models(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod test_helpers {
+    pub(crate) fn test_dyn_http() -> rig_core::http_client::DynHttpClient {
+        rig_core::http_client::DynHttpClient::new(rig_reqwest::shared())
+    }
+}

@@ -69,75 +69,9 @@ fn compaction_cancelled_before_response_keeps_request_kind() {
     assert!(!record.reported);
 }
 
-#[tokio::test]
-async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
-    use crate::executor::accounting::AccountingCollector;
-    use crate::executor::state::FileSystemStateStore;
-
-    let corr = corr();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-    let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
-    let collector = AccountingCollector::start(corr.run().unwrap(), store).unwrap();
-    collector
-        .register_execution(corr.stage_run_id().unwrap(), "pipeline/agent")
-        .unwrap();
-
-    let mut compaction = RequestUsage::new(&corr, "anthropic", "model", "agent");
-    compaction.mark_compaction();
-    capture_compaction(
-        &mut compaction,
-        &json!({
-            "usage": {"iterations": [{"type": "compaction",
-                "input_tokens": 100, "output_tokens": 20,
-                "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10}]}
-        }),
-        true,
-    );
-    drop(compaction);
-    let mut usage = Usage::default();
-    usage.input_tokens = Some(30);
-    usage.output_tokens = Some(5);
-    let mut agent = done(&corr, "agent", response(usage, json!({})));
-    while agent.next().await.is_some() {}
-    drop(agent);
-    collector.flush().await.unwrap();
-
-    let read = |name: &str| -> Value {
-        serde_json::from_slice(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
-    };
-    let run = read("state.json");
-    let execution: Value = serde_json::from_str(
-        std::fs::read_to_string(dir.path().join("token_usage.jsonl"))
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    for summary in [&run["token_usage"], &execution] {
-        assert_eq!(summary["turns"], 1);
-        assert_eq!(summary["prompt_tokens"], 180);
-        assert_eq!(summary["completion_tokens"], 25);
-        assert_eq!(summary["cached_input_tokens"], 40);
-        assert_eq!(summary["cache_creation_input_tokens"], 10);
-    }
-    let journal = read("native_accounting.json");
-    let records = journal["records"].as_array().unwrap();
-    assert_eq!(records.len(), 2);
-    assert_ne!(
-        records[0]["usage"]["request_id"],
-        records[1]["usage"]["request_id"]
-    );
-    for record in records {
-        assert_eq!(record["usage"]["completed"], true);
-        assert_eq!(record["usage"]["reported"], true);
-    }
-}
-
 #[test]
 fn compaction_capture_cases() {
-    for (name, raw, completed, reported, prompt, completion, cached, creation) in [
+    for (name, raw, completed, expected) in [
         (
             "compaction_iterations_are_charged_without_summary_prose",
             json!({
@@ -150,21 +84,14 @@ fn compaction_capture_cases() {
                 ]}
             }),
             true,
-            true,
-            Some(200),
-            Some(25),
-            Some(40),
-            Some(10),
+            json!({"prompt_tokens": 200, "completion_tokens": 25,
+                "cached_input_tokens": 40, "cache_creation_input_tokens": 10, "turns": 0}),
         ),
         (
             "compaction_missing_counters_do_not_use_zero_top_level_totals",
             json!({"usage": {"input_tokens": 0, "output_tokens": 0}}),
             true,
-            false,
-            None,
-            None,
-            None,
-            None,
+            json!({"turns": 0}),
         ),
         (
             "compaction_error_json_retains_charges_without_completed_turn",
@@ -172,21 +99,14 @@ fn compaction_capture_cases() {
                 "usage": {"iterations": [{"type": "compaction", "input_tokens": 100,
                     "output_tokens": 20, "cache_read_input_tokens": 40}]}}),
             false,
-            true,
-            Some(140),
-            Some(20),
-            Some(40),
-            None,
+            json!({"prompt_tokens": 140, "completion_tokens": 20,
+                "cached_input_tokens": 40, "turns": 0}),
         ),
         (
             "compaction_error_without_usage_does_not_invent_charges_or_turns",
             json!({"error": {"message": "private failure"}}),
             false,
-            false,
-            None,
-            None,
-            None,
-            None,
+            json!({"turns": 0}),
         ),
     ] {
         let corr = corr();
@@ -202,36 +122,30 @@ fn compaction_capture_cases() {
         drop(owner);
         let record = published(&mut rx, &corr);
         assert_eq!(record.completed, completed, "{name}");
+        let reported = expected.get("prompt_tokens").is_some();
         assert_eq!(record.reported, reported, "{name}");
         assert_eq!(record.agent_id, chain, "{name}");
         assert_eq!(record.model, model, "{name}");
         assert_eq!(record.request_kind, "compaction", "{name}");
-        assert_eq!(record.usage.turns, 0, "{name}");
-        assert_eq!(record.usage.prompt_tokens, prompt, "{name}");
-        assert_eq!(record.usage.completion_tokens, completion, "{name}");
-        assert_eq!(record.usage.cached_input_tokens, cached, "{name}");
-        assert_eq!(record.usage.cache_creation_input_tokens, creation, "{name}");
+        assert_eq!(
+            serde_json::to_value(&record.usage).unwrap(),
+            expected,
+            "{name}"
+        );
         if reported {
             assert_eq!(record.raw, json!({"usage": raw["usage"]}), "{name}");
         }
         if name == "compaction_error_without_usage_does_not_invent_charges_or_turns" {
-            assert_eq!(
-                serde_json::to_value(&record.usage).unwrap(),
-                json!({"turns": 0}),
-                "{name}"
-            );
             assert_eq!(
                 record.raw,
                 serde_json::to_value(Usage::default()).unwrap(),
                 "{name}"
             );
         }
-        if name == "compaction_error_json_retains_charges_without_completed_turn" {
-            assert!(
-                !serde_json::to_string(&record).unwrap().contains("private"),
-                "{name}"
-            );
-        }
+        assert!(
+            !serde_json::to_string(&record).unwrap().contains("private"),
+            "{name}"
+        );
         empty(&mut rx);
     }
 }
@@ -298,39 +212,6 @@ fn empty_for_case(case: &str, rx: &mut ReceiverHalf<EventKind>) {
 }
 
 #[tokio::test]
-async fn missing_usage_stays_missing_and_fallback_never_copies_response() {
-    for usage in [
-        Usage::default(),
-        Usage::new().input_tokens(0).output_tokens(0),
-    ] {
-        let corr = corr();
-        let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-        let expected = serde_json::to_value(usage).unwrap();
-        let reported = usage.is_reported();
-        let mut stream = done(
-            &corr,
-            "root",
-            response(usage, json!({"content": "private", "error": "private"})),
-        );
-        assert!(stream.next().await.is_none());
-        drop(stream);
-        let record = published(&mut rx, &corr);
-        assert!(record.completed);
-        assert_eq!(record.reported, reported);
-        assert_eq!(record.raw, expected);
-        assert_eq!(
-            record.usage.prompt_tokens,
-            if reported { Some(0) } else { None }
-        );
-        assert_eq!(
-            record.usage.completion_tokens,
-            if reported { Some(0) } else { None }
-        );
-        assert_eq!(record.usage.turns, 1);
-    }
-}
-
-#[tokio::test]
 async fn aborting_pending_task_publishes_one_incomplete_request() {
     let corr = corr();
     let (sub, mut rx) = subscribe_run(corr.run().unwrap());
@@ -363,30 +244,69 @@ async fn aborting_pending_task_publishes_one_incomplete_request() {
 }
 
 #[tokio::test]
-async fn provider_error_or_abort_keeps_reported_usage_without_completed_turn() {
-    for aborted in [false, true] {
-        let mut response = response(
+async fn request_completion_outcome_cases() {
+    for (case, usage, failure, expected) in [
+        ("missing_usage", Usage::default(), None, json!({"turns": 1})),
+        (
+            "explicit_zero_usage",
+            Usage::new().input_tokens(0).output_tokens(0),
+            None,
+            json!({"prompt_tokens": 0, "completion_tokens": 0, "turns": 1}),
+        ),
+        (
+            "provider_error",
             Usage::new().input_tokens(25),
-            json!({"usage": {"input_tokens": 25}, "error": "private failure"}),
-        );
-        if aborted {
-            response.aborted = Some("private cancellation".into());
-        } else {
-            response.error = Some("private failure".into());
-        }
+            Some(false),
+            json!({"prompt_tokens": 25, "turns": 0}),
+        ),
+        (
+            "provider_abort",
+            Usage::new().input_tokens(25),
+            Some(true),
+            json!({"prompt_tokens": 25, "turns": 0}),
+        ),
+    ] {
         let corr = corr();
         let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-        let mut stream = done(&corr, "[task.a3f1]", response);
-        while let Some(item) = stream.next().await {
-            let _ = item;
+        let fallback_raw = serde_json::to_value(usage).unwrap();
+        let reported = usage.is_reported();
+        let raw = if failure.is_some() {
+            json!({"usage": {"input_tokens": 25}, "error": "private failure"})
+        } else {
+            json!({"content": "private", "error": "private"})
+        };
+        let mut response = response(usage, raw);
+        match failure {
+            Some(true) => response.aborted = Some("private cancellation".into()),
+            Some(false) => response.error = Some("private failure".into()),
+            None => {}
+        }
+        let chain = if failure.is_some() {
+            "[task.a3f1]"
+        } else {
+            "root"
+        };
+        let mut stream = done(&corr, chain, response);
+        if failure.is_none() {
+            assert!(stream.next().await.is_none(), "{case}");
+        } else {
+            while stream.next().await.is_some() {}
         }
         drop(stream);
         let record = published(&mut rx, &corr);
-        assert!(!record.completed);
-        assert!(record.reported);
-        assert_eq!(record.usage.prompt_tokens, Some(25));
-        assert_eq!(record.usage.turns, 0);
-        assert_eq!(record.raw, json!({"usage": {"input_tokens": 25}}));
+        assert_eq!(record.completed, failure.is_none(), "{case}");
+        assert_eq!(record.reported, reported, "{case}");
+        assert_eq!(
+            serde_json::to_value(&record.usage).unwrap(),
+            expected,
+            "{case}"
+        );
+        let expected_raw = if failure.is_some() {
+            json!({"usage": {"input_tokens": 25}})
+        } else {
+            fallback_raw
+        };
+        assert_eq!(record.raw, expected_raw, "{case}");
     }
 }
 
@@ -467,28 +387,20 @@ fn assert_successive_requests(case: &str, records: &[ModelCallUsage]) {
         records[0].agent_id, records[1].agent_id,
         "{case}: same agent"
     );
+    let prompts: Vec<_> = records
+        .iter()
+        .map(|r| r.usage.prompt_tokens.unwrap())
+        .collect();
+    assert_eq!(prompts, [50_000, 60_000], "{case}: successive prompts");
     assert_eq!(
-        records[0].usage.prompt_tokens,
-        Some(50_000),
-        "{case}: first prompt"
-    );
-    assert_eq!(
-        records[1].usage.prompt_tokens,
-        Some(60_000),
-        "{case}: second prompt"
+        prompts.iter().sum::<u64>(),
+        110_000,
+        "{case}: total prompt tokens"
     );
     assert_eq!(
         records[1].usage.cached_input_tokens,
         Some(40_000),
         "{case}: second cached input"
-    );
-    assert_eq!(
-        records
-            .iter()
-            .map(|r| r.usage.prompt_tokens.unwrap())
-            .sum::<u64>(),
-        110_000,
-        "{case}: total prompt tokens"
     );
     assert_eq!(
         records.iter().map(|r| r.usage.turns).sum::<usize>(),
@@ -599,39 +511,32 @@ fn responses_fixture(input: u64, cached: u64, copilot: bool) -> (CompletionRespo
 
 #[tokio::test]
 async fn stream_wire_usage_cases() {
-    for (name, fixture, copilot) in [
+    for (name, fixture, variants) in [
         (
             "anthropic_stream_wire_keeps_disjoint_cache_and_reasoning_metadata",
             anthropic_fixture as WireFixture,
-            false,
+            &[false][..],
         ),
         (
-            "chat_stream_wire_keeps_inclusive_usage_and_copilot_billing/openai",
+            "chat_stream_wire_keeps_inclusive_usage_and_copilot_billing",
             chat_fixture as WireFixture,
-            false,
+            &[false, true][..],
         ),
         (
-            "chat_stream_wire_keeps_inclusive_usage_and_copilot_billing/copilot",
-            chat_fixture as WireFixture,
-            true,
-        ),
-        (
-            "responses_stream_wire_keeps_usage_and_sibling_copilot_billing/openai",
+            "responses_stream_wire_keeps_usage_and_sibling_copilot_billing",
             responses_fixture as WireFixture,
-            false,
-        ),
-        (
-            "responses_stream_wire_keeps_usage_and_sibling_copilot_billing/copilot",
-            responses_fixture as WireFixture,
-            true,
+            &[false, true][..],
         ),
     ] {
-        let corr = corr();
-        let mut records = Vec::new();
-        for (input, cached) in [(50_000, 0), (60_000, 40_000)] {
-            let (response, raw, expected) = fixture(input, cached, copilot);
-            records.push(assert_wire_usage(name, &corr, response, raw, expected).await);
+        for &copilot in variants {
+            let case = format!("{name}/copilot={copilot}");
+            let corr = corr();
+            let mut records = Vec::new();
+            for (input, cached) in [(50_000, 0), (60_000, 40_000)] {
+                let (response, raw, expected) = fixture(input, cached, copilot);
+                records.push(assert_wire_usage(&case, &corr, response, raw, expected).await);
+            }
+            assert_successive_requests(&case, &records);
         }
-        assert_successive_requests(name, &records);
     }
 }

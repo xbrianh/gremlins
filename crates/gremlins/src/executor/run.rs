@@ -5,13 +5,9 @@
 
 #[cfg(test)]
 use std::collections::HashMap;
-#[cfg(test)]
-use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-#[cfg(test)]
-use crate::clients::client::Client;
 use crate::clients::client::ModelURI;
 use crate::config;
 use crate::core::text::truncate;
@@ -21,7 +17,7 @@ use crate::definition::ExecutorStage;
 use crate::executor::bootstrap::run_definition_bootstrap;
 use crate::executor::gremlin::Gremlin;
 #[cfg(test)]
-use crate::executor::gremlin::{GremlinConfig, WorkDir};
+use crate::executor::gremlin::GremlinConfig;
 use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::parallel::run_parallel;
 
@@ -608,16 +604,16 @@ impl Gremlin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{
-        CorrId, DispatchEvent, ReceiverHalf, Recv, SubscriberRegistration, TryRecvError,
-    };
+    use crate::events::{CorrId, DispatchEvent};
     use crate::executor::chat_conversation::{
         chat_turn_from_stage_name, clear_chat_turn_artifact, messages_from_conversation,
         persist_chat_conversation_turn, persist_compacted_conversation, read_chat_conversation,
     };
+    use crate::executor::gremlin::RuntimeConfig;
     use crate::executor::run_agent::resolve_task_models;
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::test_harness::{exec, usage_rows, GremlinBuilder};
     use crate::task_kind::TaskKind;
+    use crate::test_support::{drain_events, drain_log_lines, Subscription};
 
     use crate::artifacts::uri::Uri;
     use crate::builders::agent::AgentBuilder;
@@ -625,131 +621,61 @@ mod tests {
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::builders::exec::ExecBuilder;
 
-    use crate::definition::StageSpec;
-    use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
-    use crate::executor::gremlin::validate_gremlin_id;
-    use crate::executor::state::{self, StateData};
+    use crate::definition::{GremlinDefinition, StageSpec, StaticDefinition};
+    use crate::executor::state;
     use crate::schemas::bootstrap::Bootstrap;
     use crate::test_support::{GitSandbox, Sandbox};
 
-    fn model(spec: &str) -> ModelURI {
-        ModelURI::parse(spec).unwrap()
-    }
+    use rig_core::completion::Message;
 
-    /// A minimal gremlin for testing: no git, no worktree, seeded state.
-    fn test_gremlin(stages: Vec<StageSpec>, default_model: &str) -> (Sandbox, Gremlin) {
-        test_gremlin_with_bootstrap(stages, default_model, Bootstrap::default())
-    }
+    type Fixture = (Sandbox, Gremlin);
 
-    fn test_gremlin_with_bootstrap(
-        stages: Vec<StageSpec>,
-        default_model: &str,
-        bootstrap: Bootstrap,
-    ) -> (Sandbox, Gremlin) {
-        test_gremlin_full(stages, None, default_model, bootstrap)
-    }
-
-    fn test_gremlin_full(
-        stages: Vec<StageSpec>,
-        land: Option<StageSpec>,
-        default_model: &str,
-        bootstrap: Bootstrap,
-    ) -> (Sandbox, Gremlin) {
-        let sandbox = Sandbox::new();
-        let id = format!("gr-test-{}", state::secure_token_hex(16).unwrap());
-        let state_dir = state::attempt_dir_path(&id, 1);
-        std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let data = serde_json::json!({"id":id,"attempt":"test-0001","stage":"starting","model":default_model});
-        state::write_state(&state_dir, data.as_object().unwrap()).unwrap();
-
-        // Spawn a test actor so the parallel executor has a mailbox for
-        // launch_child / stop_child.
-        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let registry = std::sync::Arc::new(
-            crate::executor::supervisor::run_registry::RunRegistry::new(shutdown_tx),
-        );
-        let mut runtime_config = crate::executor::gremlin::RuntimeConfig::snapshot(None);
-        runtime_config.registry = Some(registry);
-
-        let gremlin = Gremlin {
-            id: validate_gremlin_id(&id).unwrap(),
-            definition: Box::new(StaticDefinition::new(
-                "test".to_string(),
-                PathBuf::from("test.yaml"),
-                model(default_model),
-                bootstrap,
-                stages,
-                land,
-                vec![],
-                serde_json::Value::Null,
-                None,
-            )),
-            definition_path: None,
-            model_override: None,
-            workdir: None,
-            project_root: sandbox.path().to_path_buf(),
-            state: StateData::open(&id).unwrap(),
-            env: HashMap::new(),
-            client: Client::parse(default_model).unwrap(),
-            loop_iter: "1".to_string(),
-            stage_inputs: HashMap::new(),
-            runtime_config,
-            cancel_token: None,
-            interactive_sessions: None,
-            is_daemon_run: false,
-            execution_inputs: Default::default(),
-            clean_cmds: Vec::new(),
-            enclosing_task_models: None,
-            enclosing_model: None,
-            discovered_skills: None,
-            extra_sandbox_roots: Vec::new(),
-            native_definition: None,
-            accounting: Default::default(),
+    macro_rules! async_cases {
+        ($helper:ident; $($name:ident => ($($arg:expr),* $(,)?);)*) => {
+            $(#[tokio::test]
+            async fn $name() {
+                $helper($($arg),*).await;
+            })*
         };
-        (sandbox, gremlin)
     }
 
-    #[tokio::test]
-    async fn run_clears_stale_active_invocations_before_accounting_failure() {
-        let (_sandbox, mut gremlin) = test_gremlin(vec![], "cmd/true");
-        gremlin.state.store_ref().patch_map_entry(
-            ACTIVE_INVOCATIONS,
-            "stale-execution",
-            Some(serde_json::json!({
-                "stage": "interrupted-stage",
-                "stage_type": "exec",
-            })),
-        );
-        assert_eq!(
-            gremlin.state.read_field(ACTIVE_INVOCATIONS).unwrap(),
-            serde_json::json!({
-                "stale-execution": {
-                    "stage": "interrupted-stage",
-                    "stage_type": "exec",
-                }
-            })
-        );
+    fn corrupt_accounting(gremlin: &Gremlin) {
         std::fs::write(
             gremlin.state.state_dir().join("native_accounting.json"),
             b"invalid journal",
         )
         .unwrap();
+    }
+
+    fn model(spec: &str) -> ModelURI {
+        ModelURI::parse(spec).unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_clears_stale_active_invocations_before_accounting_failure() {
+        let (_sandbox, mut gremlin) = stage_fixture([]);
+        let stale = serde_json::json!({"stage": "interrupted-stage", "stage_type": "exec"});
+        gremlin.state.store_ref().patch_map_entry(
+            ACTIVE_INVOCATIONS,
+            "stale-execution",
+            Some(stale.clone()),
+        );
+        assert_eq!(
+            gremlin.state.read_field(ACTIVE_INVOCATIONS).unwrap(),
+            serde_json::json!({"stale-execution": stale})
+        );
+        corrupt_accounting(&gremlin);
 
         assert!(gremlin.run(None).await.is_err());
 
-        let raw: Value = serde_json::from_slice(
-            &std::fs::read(gremlin.state.state_dir().join("state.json")).unwrap(),
-        )
-        .unwrap();
+        let raw = read_state(&gremlin.state.state_dir());
         assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
         assert!(!gremlin.state.state_dir().join("finished").exists());
     }
 
     #[tokio::test]
     async fn run_retains_one_collector_and_finish_surfaces_barrier_errors() {
-        let (_sandbox, mut gremlin) = test_gremlin(vec![], "cmd/true");
+        let (_sandbox, mut gremlin) = stage_fixture([]);
         let collector = gremlin.ensure_accounting().unwrap();
         let weak = std::sync::Arc::downgrade(&collector);
         drop(collector);
@@ -762,11 +688,7 @@ mod tests {
         ));
         retained.register_execution("leaf", "stage").unwrap();
         gremlin.flush_accounting().await.unwrap();
-        std::fs::write(
-            gremlin.state.state_dir().join("native_accounting.json"),
-            b"invalid journal",
-        )
-        .unwrap();
+        corrupt_accounting(&gremlin);
         assert!(gremlin.finish(0).await.is_err());
         assert!(
             !gremlin.state.read_str("stage_error").is_empty()
@@ -774,19 +696,100 @@ mod tests {
         );
     }
 
-    /// Take the first stage from the gremlin's definition via `next_stage()`.
-    async fn take_first_stage(gremlin: &mut Gremlin) -> ExecutorStage {
-        gremlin.definition.next_stage().await.unwrap()
+    fn sequence(
+        name: &str,
+        iterations: u32,
+        children: impl IntoIterator<Item = StageSpec>,
+    ) -> StageSpec {
+        children
+            .into_iter()
+            .fold(
+                SequenceBuilder::new(name).max_iterations(iterations),
+                |builder, child| builder.stage(child),
+            )
+            .build()
+            .unwrap()
     }
 
-    fn drain_events(rx: &mut ReceiverHalf<EventKind>) -> Vec<DispatchEvent<EventKind>> {
-        let mut events = Vec::new();
-        loop {
-            match rx.try_recv() {
-                Ok(event) => events.push(event),
-                Err(TryRecvError::Empty) => return events,
-                Err(error) => panic!("unexpected bus error: {error}"),
-            }
+    async fn register(gremlin: &Gremlin, uri: &str, content: &str) {
+        gremlin
+            .state
+            .write_into_registry(&Uri::parse(uri).unwrap(), content)
+            .await
+            .unwrap();
+    }
+
+    fn bootstrap_fixture(stage: StageSpec, command: &str) -> Fixture {
+        GremlinBuilder::new([stage])
+            .random_id()
+            .bootstrap(Bootstrap {
+                cmds: vec![command.into()],
+                ..Default::default()
+            })
+            .worktree()
+            .build()
+    }
+
+    fn sequence_fixture(
+        name: &str,
+        iterations: u32,
+        children: impl IntoIterator<Item = StageSpec>,
+    ) -> Fixture {
+        stage_fixture([sequence(name, iterations, children)])
+    }
+
+    fn stage_fixture(stages: impl IntoIterator<Item = StageSpec>) -> Fixture {
+        GremlinBuilder::new(stages).land(None).random_id().build()
+    }
+
+    fn assert_stage_failed<T: std::fmt::Debug>(result: Result<T, RunError>, expected: &str) {
+        match result {
+            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, expected),
+            other => panic!("expected StageFailed, got {other:?}"),
+        }
+    }
+
+    fn assert_exhausted(result: Result<(), RunError>) {
+        match result {
+            Err(RunError::Bail { reason }) => assert!(reason.contains("exhausted"), "{reason}"),
+            other => panic!("expected Bail, got {other:?}"),
+        }
+    }
+
+    fn parallel(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
+        children
+            .into_iter()
+            .fold(ParallelBuilder::new("group"), |b, child| b.stage(child))
+            .build()
+            .unwrap()
+    }
+
+    fn agent(name: &str, spec: &str, prompt: &str) -> AgentBuilder {
+        AgentBuilder::new(name).model(model(spec)).prompt(prompt)
+    }
+
+    fn assert_contains(text: &str, expected: &str) {
+        assert!(text.contains(expected), "expected {expected:?} in {text:?}");
+    }
+
+    fn log_line<'a>(lines: &'a [String], text: &str) -> &'a str {
+        lines
+            .iter()
+            .find(|line| line.contains(text))
+            .expect("expected log line")
+    }
+
+    async fn dispatch_first(gremlin: &mut Gremlin) -> Result<(), RunError> {
+        let stage = gremlin.definition.next_stage().await.unwrap();
+        run_stage(&stage, gremlin).await
+    }
+
+    async fn assert_dispatch(stages: impl IntoIterator<Item = StageSpec>, failure: Option<&str>) {
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let result = dispatch_first(&mut gremlin).await;
+        match failure {
+            Some(stage) => assert_stage_failed(result, stage),
+            None => assert!(result.is_ok(), "expected Ok, got {result:?}"),
         }
     }
 
@@ -808,42 +811,57 @@ mod tests {
             .collect()
     }
 
+    fn assert_start_before_enter(events: &[DispatchEvent<EventKind>], owner: &CorrId) {
+        let stage = owner.stage().unwrap();
+        let owned: Vec<_> = events
+            .iter()
+            .filter(|event| event.corr_id() == owner)
+            .cloned()
+            .collect();
+        let positions = ["starting", "entering"].map(|action| {
+            let prefix = format!("stage '{stage}': {action} (type=");
+            log_lines(&owned)
+                .enumerate()
+                .filter_map(|(index, line)| line.starts_with(&prefix).then_some(index))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(positions[0].len(), 1);
+        assert!(
+            positions[0][0] < positions[1][0],
+            "starting must precede entering for {stage}"
+        );
+    }
+
+    fn log_lines(events: &[DispatchEvent<EventKind>]) -> impl Iterator<Item = &str> {
+        events.iter().filter_map(|event| match event.kind() {
+            EventKind::LogLine { line, .. } => Some(line.as_str()),
+            _ => None,
+        })
+    }
+
     fn has_log(events: &[DispatchEvent<EventKind>], text: &str) -> bool {
-        events.iter().any(
-            |event| matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains(text)),
-        )
+        log_lines(events).any(|line| line.contains(text))
     }
 
     #[tokio::test]
     async fn execution_filter_receives_live_shell_error_but_not_run_finish() {
-        let stages = vec![ExecBuilder::new("broken")
-            .cmds(vec!["sleep 0.1; exit 7".into()])
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
+        let stages = vec![exec("broken", "sleep 0.1; exit 7")];
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let mut events = Subscription::for_run(&gremlin);
         let run = gremlin.run(None);
         tokio::pin!(run);
-        let owner = loop {
-            tokio::select! {
-                result = &mut run => panic!("run ended before boundary: {result:?}"),
-                event = rx.recv() => {
-                    let Recv::Event(event) = event else { panic!("bus closed") };
-                    if matches!(event.kind(), EventKind::StageBoundary { .. }) {
-                        break event.corr_id().clone();
-                    }
-                }
-            }
+        let boundary = tokio::select! {
+            result = &mut run => panic!("run ended before boundary: {result:?}"),
+            events = events.until("stage boundary", |kind| matches!(kind, EventKind::StageBoundary { .. })) => events,
         };
-        let (_execution_subscription, mut execution_rx) = crate::events::init_bus()
-            .subscribe(SubscriberRegistration::lossless(owner.clone()))
-            .unwrap();
+        let owner = boundary.last().unwrap().corr_id().clone();
+        let mut execution_events = Subscription::new(owner.clone());
         assert!(run.await.is_err());
-        let execution = drain_events(&mut execution_rx);
+        let execution = execution_events.drain();
         assert!(has_log(&execution, "stage 'broken': error:"));
         assert!(execution.iter().all(|event| event.corr_id() == &owner));
         assert!(!has_log(&execution, "finished ("));
-        let events = drain_events(&mut rx);
+        let events = events.drain();
         assert!(events.iter().any(|event| {
             matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("finished ("))
                 && event.corr_id().stage_run_id().is_none()
@@ -852,18 +870,12 @@ mod tests {
 
     #[tokio::test]
     async fn sequence_logs_use_own_execution_and_bail_stays_run_only() {
-        let stages = vec![SequenceBuilder::new("poll")
-            .max_iterations(2)
-            .skip_if_exists("artifact://missing")
-            .stage(
-                ExecBuilder::new("tick")
-                    .cmds(vec!["true".into()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let stages = [
+            guarded_sequence("poll", 2, "artifact://missing", exec("tick", "true"))
+                .build()
+                .unwrap(),
+        ];
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
         let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
         assert_eq!(gremlin.run(None).await.unwrap(), 1);
         let events = drain_events(&mut rx);
@@ -873,32 +885,7 @@ mod tests {
             .collect();
         assert_eq!(boundaries.len(), 3, "sequence and both child attempts");
         for boundary in boundaries {
-            let stage = boundary.corr_id().stage().unwrap();
-            let logs: Vec<_> = events
-                .iter()
-                .filter(|event| event.corr_id() == boundary.corr_id())
-                .filter_map(|event| match event.kind() {
-                    EventKind::LogLine { line, .. } => Some(line.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let starting = format!("stage '{stage}': starting (type=");
-            let entering = format!("stage '{stage}': entering (type=");
-            assert_eq!(
-                logs.iter()
-                    .filter(|line| line.starts_with(&starting))
-                    .count(),
-                1
-            );
-            let start = logs
-                .iter()
-                .position(|line| line.starts_with(&starting))
-                .unwrap();
-            let enter = logs
-                .iter()
-                .position(|line| line.starts_with(&entering))
-                .unwrap();
-            assert!(start < enter, "starting must precede entering for {stage}");
+            assert_start_before_enter(&events, boundary.corr_id());
         }
         let sequence = execution_events(&events, "poll");
         assert!(has_log(&sequence, "iteration 1/2 starting"));
@@ -918,34 +905,18 @@ mod tests {
     async fn sequence_skip_and_child_failure_routes_belong_to_sequence() {
         for iterations in [1, 2] {
             let stages = vec![
-                SequenceBuilder::new("skip")
-                    .max_iterations(iterations)
-                    .skip_if_exists("artifact://done")
-                    .stage(
-                        ExecBuilder::new("unused")
-                            .cmds(vec!["true".into()])
-                            .build()
-                            .unwrap(),
-                    )
-                    .build()
-                    .unwrap(),
-                SequenceBuilder::new("failed")
-                    .max_iterations(2)
-                    .stage(
-                        ExecBuilder::new("bad")
-                            .cmds(vec!["exit 1".into()])
-                            .build()
-                            .unwrap(),
-                    )
-                    .build()
-                    .unwrap(),
+                guarded_sequence(
+                    "skip",
+                    iterations,
+                    "artifact://done",
+                    exec("unused", "true"),
+                )
+                .build()
+                .unwrap(),
+                sequence("failed", 2, [exec("bad", "exit 1")]),
             ];
-            let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-            gremlin
-                .state
-                .write_into_registry(&Uri::parse("artifact://done").unwrap(), "yes")
-                .await
-                .unwrap();
+            let (_sandbox, mut gremlin) = stage_fixture(stages);
+            register(&gremlin, "artifact://done", "yes").await;
             let (_subscription, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
             assert!(gremlin.run(None).await.is_err());
             let events = drain_events(&mut rx);
@@ -974,7 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn loop_iter_defaults_to_one() {
-        let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
+        let (_sandbox, gremlin) = stage_fixture([]);
         assert_eq!(gremlin.loop_iter, "1");
     }
 
@@ -983,17 +954,18 @@ mod tests {
         // A forked gremlin inherits its parent's loop_iter scope. Artifact
         // URIs containing {loop_iter} must resolve to the inherited value
         // (e.g. "1"), not the child's attempt-scoped value.
-        let stages = vec![ExecBuilder::new("child-stage")
+        let stages = [ExecBuilder::new("child-stage")
             .cmd("echo ok > {result}")
             .output("result", output("artifact://test-{loop_iter}.txt"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
 
         // Write parent_id to state so is_fork is true.
-        let mut fields = Map::new();
-        fields.insert("parent_id".into(), Value::String("parent-gr-1234".into()));
-        gremlin.state.patch(&[], &fields);
+        gremlin.state.patch(
+            &[],
+            &Map::from_iter([("parent_id".into(), Value::from("parent-gr-1234"))]),
+        );
 
         gremlin.run(None).await.unwrap();
 
@@ -1028,8 +1000,6 @@ mod tests {
     #[test]
     fn messages_from_conversation_round_trips_all_variants() {
         use rig_core::completion::message::{CallId, ToolName};
-        use rig_core::completion::Message;
-
         let messages = vec![
             Message::System {
                 content: "you are a chat assistant".to_string(),
@@ -1056,26 +1026,42 @@ mod tests {
         assert!(messages_from_conversation("{}").is_err());
     }
 
-    #[tokio::test]
-    async fn chat_conversation_persists_per_turn_artifact() {
-        use rig_core::completion::Message;
+    fn user_messages(text: &str) -> Vec<Message> {
+        vec![Message::user(text.to_string())]
+    }
 
-        let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
-        let messages = vec![
-            Message::user("hello".to_string()),
-            Message::user("world".to_string()),
-        ];
-
-        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &messages)
-            .await
-            .unwrap();
-
-        let json = gremlin
+    async fn conversation_turn(gremlin: &Gremlin, turn: usize) -> Vec<Message> {
+        let uri = format!("artifact://conversation/{turn:04}.json");
+        let raw = gremlin
             .state
-            .content("artifact://conversation/0001.json", None)
+            .content(&uri, None)
             .await
             .expect("conversation artifact must be readable");
-        let round_tripped = messages_from_conversation(&json).expect("artifact must parse");
+        serde_json::from_str(&raw).expect("conversation artifact must parse")
+    }
+
+    async fn conversation_fixture(turns: &[(usize, Vec<Message>)]) -> Fixture {
+        let fixture = stage_fixture([]);
+        for (turn, messages) in turns {
+            persist_chat_conversation_turn(fixture.1.state.store_ref(), *turn, messages)
+                .await
+                .unwrap();
+        }
+        fixture
+    }
+
+    async fn assert_empty_turn(gremlin: &Gremlin, turn: usize) {
+        assert!(conversation_turn(gremlin, turn).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_conversation_persists_per_turn_artifact() {
+        let messages = ["hello", "world"]
+            .map(|text| Message::user(text.to_string()))
+            .to_vec();
+        let (_sandbox, gremlin) = conversation_fixture(&[(1, messages.clone())]).await;
+
+        let round_tripped = conversation_turn(&gremlin, 1).await;
         assert_eq!(
             round_tripped, messages,
             "the persisted per-turn artifact must be verbatim"
@@ -1084,19 +1070,10 @@ mod tests {
 
     #[tokio::test]
     async fn read_chat_conversation_walks_per_turn_artifacts() {
-        use rig_core::completion::Message;
-
-        let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
-
-        let turn1 = vec![Message::user("hello".to_string())];
-        let turn2 = vec![Message::user("world".to_string())];
-
-        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &turn1)
-            .await
-            .unwrap();
-        persist_chat_conversation_turn(gremlin.state.store_ref(), 2, &turn2)
-            .await
-            .unwrap();
+        let turn1 = user_messages("hello");
+        let turn2 = user_messages("world");
+        let (_sandbox, gremlin) =
+            conversation_fixture(&[(1, turn1.clone()), (2, turn2.clone())]).await;
 
         let history = read_chat_conversation(gremlin.state.store_ref(), None).await;
         assert_eq!(history.len(), 2);
@@ -1106,107 +1083,38 @@ mod tests {
 
     #[tokio::test]
     async fn persist_compacted_conversation_clears_turns_beyond_1000() {
-        use rig_core::completion::Message;
+        // Include an unbounded turn number to catch duplicate replay after compaction.
+        let (_sandbox, gremlin) =
+            conversation_fixture(&[(1, user_messages("old")), (1000, user_messages("late"))]).await;
 
-        let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
-
-        // A long-running chat can accumulate arbitrary turn numbers; the
-        // old bounded scan missed 1000+ and replayed duplicate history.
-        persist_chat_conversation_turn(
-            gremlin.state.store_ref(),
-            1,
-            &[Message::user("old".to_string())],
-        )
-        .await
-        .unwrap();
-        persist_chat_conversation_turn(
-            gremlin.state.store_ref(),
-            1000,
-            &[Message::user("late".to_string())],
-        )
-        .await
-        .unwrap();
-
-        let compacted = vec![Message::user("summary".to_string())];
+        let compacted = user_messages("summary");
         persist_compacted_conversation(gremlin.state.store_ref(), &compacted)
             .await
             .unwrap();
 
         // Turn 1 holds the replacement; turn 1000 is cleared to `[]`.
-        let turn1: Vec<Message> = serde_json::from_str(
-            &gremlin
-                .state
-                .content("artifact://conversation/0001.json", None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let turn1 = conversation_turn(&gremlin, 1).await;
         assert_eq!(turn1, compacted);
 
-        let turn1000: Vec<Message> = serde_json::from_str(
-            &gremlin
-                .state
-                .content("artifact://conversation/1000.json", None)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(
-            turn1000.is_empty(),
-            "registered later turns must be cleared after compaction"
-        );
+        assert_empty_turn(&gremlin, 1000).await;
     }
 
-    #[tokio::test]
-    async fn persist_chat_conversation_turn_writes_empty_array() {
-        use rig_core::completion::Message;
-
-        let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
-
-        // Write an empty diff — this must produce a valid [] artifact so
-        // a rollback's stale artifact is overwritten rather than preserved.
-        let empty: Vec<Message> = vec![];
-        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &empty)
-            .await
-            .expect("persisting an empty diff must succeed");
-
-        let json = gremlin
-            .state
-            .content("artifact://conversation/0001.json", None)
-            .await
-            .expect("empty per-turn artifact must be readable");
-        let round_tripped: Vec<Message> =
-            serde_json::from_str(&json).expect("empty artifact must parse");
-        assert!(
-            round_tripped.is_empty(),
-            "empty diff must produce an empty artifact array"
-        );
+    async fn assert_empty_conversation(clear: bool) {
+        let messages = if clear {
+            user_messages("ghost")
+        } else {
+            vec![]
+        };
+        let (_sandbox, gremlin) = conversation_fixture(&[(1, messages)]).await;
+        if clear {
+            clear_chat_turn_artifact(gremlin.state.store_ref(), 1).await;
+        }
+        assert_empty_turn(&gremlin, 1).await;
     }
 
-    #[tokio::test]
-    async fn clear_chat_turn_artifact_writes_empty_array() {
-        use rig_core::completion::Message;
-
-        let (_sandbox, gremlin) = test_gremlin(vec![], "cmd/true");
-
-        let t1 = vec![Message::user("ghost".to_string())];
-        persist_chat_conversation_turn(gremlin.state.store_ref(), 1, &t1)
-            .await
-            .unwrap();
-
-        // Clear must overwrite the ghost.
-        clear_chat_turn_artifact(gremlin.state.store_ref(), 1).await;
-
-        let json = gremlin
-            .state
-            .content("artifact://conversation/0001.json", None)
-            .await
-            .expect("cleared artifact must be readable");
-        let msgs: Vec<Message> = serde_json::from_str(&json).unwrap();
-        assert!(
-            msgs.is_empty(),
-            "cleared turn artifact must be an empty array"
-        );
+    async_cases! { assert_empty_conversation;
+        persist_chat_conversation_turn_writes_empty_array => (false);
+        clear_chat_turn_artifact_writes_empty_array => (true);
     }
 
     #[test]
@@ -1223,15 +1131,11 @@ mod tests {
     /// Regression: ensure task-model maps aren't confused with stage-model maps.
     #[tokio::test]
     async fn resolve_task_models_uses_task_maps_not_stage_maps() {
-        let (_sandbox, mut gremlin) = test_gremlin(vec![], "cmd/true");
-        gremlin
-            .runtime_config
-            .stage_models_exact
-            .insert("writer".into(), "cmd/stage-model".into());
-        gremlin
-            .runtime_config
-            .stage_models_prefix
-            .insert("wri".into(), "cmd/stage-prefix".into());
+        let (_sandbox, mut gremlin) = stage_fixture([]);
+        gremlin.runtime_config = model_maps(&[
+            (GlobalExact, "writer", "cmd/stage-model"),
+            (GlobalPrefix, "wri", "cmd/stage-prefix"),
+        ]);
         gremlin.runtime_config.default_task_models =
             Some(IndexMap::from([("Scout".into(), "openai/mini".into())]));
         let by_kind = resolve_task_models(
@@ -1252,27 +1156,75 @@ mod tests {
 
     // --- model resolution ---
 
+    #[derive(Clone, Copy)]
+    enum ModelMap {
+        GlobalExact,
+        GlobalPrefix,
+        ProfileExact,
+        ProfilePrefix,
+    }
+
+    use ModelMap::*;
+
+    fn model_maps(entries: &[(ModelMap, &str, &str)]) -> RuntimeConfig {
+        let mut config = RuntimeConfig::default();
+        for (map, key, value) in entries {
+            let target = match map {
+                GlobalExact => &mut config.stage_models_exact,
+                GlobalPrefix => &mut config.stage_models_prefix,
+                ProfileExact => &mut config.profile_stage_models_exact,
+                ProfilePrefix => &mut config.profile_stage_models_prefix,
+            };
+            target.insert((*key).into(), (*value).into());
+        }
+        config
+    }
+
+    async fn assert_map_precedence(stage: &str, maps: [ModelMap; 2], keys: [&str; 2]) {
+        let entries = [
+            (maps[0], keys[0], "cmd/winner"),
+            (maps[1], keys[1], "cmd/loser"),
+        ];
+        assert_mapped(stage, &entries, "cmd/winner").await;
+    }
+
+    async fn assert_pin_beats_profile(pins: [Option<&str>; 2], expected: &str) {
+        assert_resolved(
+            "plan",
+            pins,
+            model_maps(&[(ProfileExact, "plan", "cmd/profile-plan")]),
+            expected,
+        )
+        .await;
+    }
+
     /// Shared helper for resolve_model_spec assertions.
+    async fn assert_mapped(stage: &str, maps: &[(ModelMap, &str, &str)], expected: &str) {
+        assert_resolved(stage, [None, None], model_maps(maps), expected).await;
+    }
+
     async fn assert_resolved(
         stage_name: &str,
-        stage_model: Option<&str>,
-        enclosing: Option<&ModelURI>,
-        setup: impl FnOnce(&mut Gremlin),
+        pins: [Option<&str>; 2],
+        config: RuntimeConfig,
         expected: &str,
     ) {
         let mut b = AgentBuilder::new(stage_name).prompt("hi");
-        if let Some(m) = stage_model {
+        if let Some(m) = pins[0] {
             b = b.model(model(m));
         }
-        let (_sandbox, mut gremlin) = test_gremlin(vec![b.build().unwrap()], "cmd/default");
-        setup(&mut gremlin);
-        let stage = take_first_stage(&mut gremlin).await;
+        let (_sandbox, mut gremlin) = GremlinBuilder::new(vec![b.build().unwrap()])
+            .model("cmd/default")
+            .random_id()
+            .build();
+        gremlin.runtime_config = config;
+        let stage = gremlin.definition.next_stage().await.unwrap();
         let resolved = resolve_model_spec(
             &stage,
             &gremlin.runtime_config,
             gremlin.state.store_ref(),
             gremlin.definition.default_model(),
-            enclosing,
+            pins[1].map(model).as_ref(),
         )
         .unwrap();
         assert_eq!(resolved.to_string(), expected);
@@ -1280,7 +1232,6 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_replacement_overrides_all_old_pins() {
-        let enclosing = model("cmd/old-enclosing");
         for (name, expected) in [
             ("review-exact", "cmd/new-exact"),
             ("review-long-leaf", "cmd/new-long"),
@@ -1289,28 +1240,24 @@ mod tests {
         ] {
             assert_resolved(
                 name,
-                Some("cmd/old-stage"),
-                Some(&enclosing),
-                |g| {
-                    g.runtime_config
-                        .stage_models_exact
-                        .insert(name.into(), "cmd/old-global".into());
-                    g.runtime_config
-                        .profile_stage_models_exact
-                        .insert(name.into(), "cmd/old-profile".into());
-                    g.runtime_config.resolved_model_selection =
-                        Some(crate::definition::ResolvedModelSelection {
-                            requested: "profile/replacement".into(),
-                            default_model: "cmd/new-default".into(),
-                            stage_models_exact: [("review-exact".into(), "cmd/new-exact".into())]
-                                .into(),
-                            stage_models_prefix: [
-                                ("review-".into(), "cmd/new-prefix".into()),
-                                ("review-long-".into(), "cmd/new-long".into()),
-                            ]
+                [Some("cmd/old-stage"), Some("cmd/old-enclosing")],
+                RuntimeConfig {
+                    resolved_model_selection: Some(crate::definition::ResolvedModelSelection {
+                        requested: "profile/replacement".into(),
+                        default_model: "cmd/new-default".into(),
+                        stage_models_exact: [("review-exact".into(), "cmd/new-exact".into())]
                             .into(),
-                            task_models: None,
-                        });
+                        stage_models_prefix: [
+                            ("review-".into(), "cmd/new-prefix".into()),
+                            ("review-long-".into(), "cmd/new-long".into()),
+                        ]
+                        .into(),
+                        task_models: None,
+                    }),
+                    ..model_maps(&[
+                        (GlobalExact, name, "cmd/old-global"),
+                        (ProfileExact, name, "cmd/old-profile"),
+                    ])
                 },
                 expected,
             )
@@ -1318,168 +1265,44 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn resolve_model_spec_profile_map_wins_over_global_map() {
-        assert_resolved(
-            "plan",
-            None,
-            None,
-            |g| {
-                g.runtime_config
-                    .profile_stage_models_exact
-                    .insert("plan".into(), "cmd/profile-plan".into());
-                g.runtime_config
-                    .stage_models_exact
-                    .insert("plan".into(), "cmd/global-plan".into());
-            },
-            "cmd/profile-plan",
-        )
-        .await;
+    async_cases! { assert_map_precedence;
+        resolve_model_spec_profile_map_wins_over_global_map => (
+            "plan", [ProfileExact, GlobalExact], ["plan", "plan"]
+        );
+        resolve_model_spec_profile_exact_beats_profile_prefix => (
+            "plan-stage", [ProfileExact, ProfilePrefix], ["plan-stage", "plan-"]
+        );
+        resolve_model_spec_profile_prefix_wins_over_global_prefix => (
+            "plan-work", [ProfilePrefix, GlobalPrefix], ["plan-", "plan-"]
+        );
     }
 
-    #[tokio::test]
-    async fn resolve_model_spec_profile_exact_beats_profile_prefix() {
-        assert_resolved(
-            "plan-stage",
-            None,
-            None,
-            |g| {
-                g.runtime_config
-                    .profile_stage_models_exact
-                    .insert("plan-stage".into(), "cmd/profile-exact".into());
-                g.runtime_config
-                    .profile_stage_models_prefix
-                    .insert("plan-".into(), "cmd/profile-prefix".into());
-            },
-            "cmd/profile-exact",
-        )
-        .await;
+    async_cases! { assert_pin_beats_profile;
+        resolve_model_spec_stage_model_beats_profile_map => ([Some("cmd/stage"), None], "cmd/stage");
+        resolve_model_spec_enclosing_model_beats_profile_map => ([None, Some("cmd/enclosing")], "cmd/enclosing");
     }
 
-    #[tokio::test]
-    async fn resolve_model_spec_profile_prefix_wins_over_global_prefix() {
-        assert_resolved(
-            "plan-work",
-            None,
-            None,
-            |g| {
-                g.runtime_config
-                    .profile_stage_models_prefix
-                    .insert("plan-".into(), "cmd/profile-prefix".into());
-                g.runtime_config
-                    .stage_models_prefix
-                    .insert("plan-".into(), "cmd/global-prefix".into());
-            },
-            "cmd/profile-prefix",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn resolve_model_spec_stage_model_beats_profile_map() {
-        assert_resolved(
-            "plan",
-            Some("cmd/stage"),
-            None,
-            |g| {
-                g.runtime_config
-                    .profile_stage_models_exact
-                    .insert("plan".into(), "cmd/profile-plan".into());
-            },
-            "cmd/stage",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn resolve_model_spec_enclosing_model_beats_profile_map() {
-        let enc = model("cmd/enclosing");
-        assert_resolved(
-            "plan",
-            None,
-            Some(&enc),
-            |g| {
-                g.runtime_config
-                    .profile_stage_models_exact
-                    .insert("plan".into(), "cmd/profile-plan".into());
-            },
-            "cmd/enclosing",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn resolve_model_spec_falls_back_to_global_map() {
-        assert_resolved(
-            "review",
-            None,
-            None,
-            |g| {
-                g.runtime_config
-                    .stage_models_exact
-                    .insert("review".into(), "cmd/global-review".into());
-            },
-            "cmd/global-review",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn resolve_model_spec_falls_back_to_definition_default() {
-        assert_resolved("review", None, None, |_| {}, "cmd/default").await;
+    async_cases! { assert_mapped;
+        resolve_model_spec_falls_back_to_global_map => (
+            "review", &[(GlobalExact, "review", "cmd/global-review")], "cmd/global-review"
+        );
+        resolve_model_spec_falls_back_to_definition_default => ("review", &[], "cmd/default");
     }
 
     // --- agent ---
 
-    #[tokio::test]
-    async fn agent_skips_when_the_guard_artifact_is_live() {
-        let stages = vec![SequenceBuilder::new("writer")
-            .skip_if_exists("artifact://done.md")
-            .stage(
-                AgentBuilder::new("writer-inner")
-                    .model(model("cmd/false"))
-                    .prompt("hi")
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        gremlin
-            .state
-            .write_into_registry(&Uri::parse("artifact://done.md").unwrap(), "done")
-            .await
-            .unwrap();
-
-        let stage = take_first_stage(&mut gremlin).await;
-        assert!(run_stage(&stage, &mut gremlin).await.is_ok());
+    async fn assert_guard_skips_failing_agent(guard: &str) {
+        let child = agent("writer-inner", "cmd/false", "hi").build().unwrap();
+        let stages = [guarded_sequence("writer", 1, guard, child).build().unwrap()];
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        register(&gremlin, "artifact://done.md", "done").await;
+        // cmd/false fails if either spelling misses the registered artifact.
+        assert!(dispatch_first(&mut gremlin).await.is_ok(), "guard {guard}");
     }
 
-    #[tokio::test]
-    async fn skip_guard_accepts_a_bare_key() {
-        // The guard is spelled without the scheme; it must still match the
-        // registered URI, which is the only way the artifact is known.
-        let stages = vec![SequenceBuilder::new("writer")
-            .skip_if_exists("done.md")
-            .stage(
-                AgentBuilder::new("writer-inner")
-                    .model(model("cmd/false"))
-                    .prompt("hi")
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        gremlin
-            .state
-            .write_into_registry(&Uri::parse("artifact://done.md").unwrap(), "done")
-            .await
-            .unwrap();
-
-        let stage = take_first_stage(&mut gremlin).await;
-        // `cmd/false` would fail the stage if the guard did not skip it.
-        assert!(run_stage(&stage, &mut gremlin).await.is_ok());
+    async_cases! { assert_guard_skips_failing_agent;
+        agent_skips_when_the_guard_artifact_is_live => ("artifact://done.md");
+        skip_guard_accepts_a_bare_key => ("done.md");
     }
 
     #[tokio::test]
@@ -1492,24 +1315,15 @@ mod tests {
             .prompt("write {out}")
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-        run_stage(&stage, &mut gremlin).await.unwrap();
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        dispatch_first(&mut gremlin).await.unwrap();
         assert!(gremlin.state.is_registered("artifact://writer.md").await);
     }
 
     #[tokio::test]
     async fn agent_missing_artifact_bails() {
-        let stages = vec![AgentBuilder::new("writer")
-            .model(model("cmd/sh -c 'cat >/dev/null'"))
-            .output("out", output("artifact://out.md"))
-            .prompt("write {out}")
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        match run_stage(&stage, &mut gremlin).await {
+        let (_sandbox, mut gremlin) = stage_fixture([missing_output_agent("write {out}")]);
+        match dispatch_first(&mut gremlin).await {
             Err(RunError::Bail { .. }) => {}
             other => panic!("expected Bail, got {other:?}"),
         }
@@ -1519,75 +1333,51 @@ mod tests {
 
     #[tokio::test]
     async fn exec_runs_its_commands() {
-        let stages = vec![ExecBuilder::new("noop")
-            .cmds(vec!["true".to_string()])
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-        assert!(run_stage(&stage, &mut gremlin).await.is_ok());
+        assert_dispatch([exec("noop", "true")], None).await;
     }
 
     #[tokio::test]
     async fn exec_non_zero_exit_fails_the_stage() {
-        let stages = vec![ExecBuilder::new("broken")
-            .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        match run_stage(&stage, &mut gremlin).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "broken"),
-            other => panic!("expected StageFailed, got {other:?}"),
-        }
+        assert_dispatch([broken_exec("broken")], Some("broken")).await;
     }
 
     // --- sequence ---
 
     #[tokio::test]
     async fn sequence_runs_children_in_order() {
-        let stages = vec![SequenceBuilder::new("seq")
-            .stage(
-                ExecBuilder::new("one")
-                    .cmds(vec!["echo one > one.marker".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("two")
-                    .cmds(vec!["echo two > two.marker".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        run_stage(&stage, &mut gremlin).await.unwrap();
+        let (sandbox, mut gremlin) = sequence_fixture(
+            "seq",
+            1,
+            [
+                exec("one", "echo one > one.marker"),
+                exec("two", "echo two > two.marker"),
+            ],
+        );
+        dispatch_first(&mut gremlin).await.unwrap();
         assert!(sandbox.path().join("one.marker").exists());
         assert!(sandbox.path().join("two.marker").exists());
     }
 
-    #[tokio::test]
-    async fn sequence_propagates_a_child_failure() {
-        let stages = vec![SequenceBuilder::new("seq")
-            .stage(
-                ExecBuilder::new("broken")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
+    async_cases! { assert_dispatch;
+        sequence_propagates_a_child_failure => (
+            [sequence("seq", 1, [broken_exec("broken")])], Some("broken")
+        );
+    }
 
-        match run_stage(&stage, &mut gremlin).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "broken"),
-            other => panic!("expected StageFailed, got {other:?}"),
-        }
+    fn guarded_sequence(
+        name: &str,
+        iterations: u32,
+        guard: &str,
+        child: StageSpec,
+    ) -> SequenceBuilder {
+        SequenceBuilder::new(name)
+            .max_iterations(iterations)
+            .skip_if_exists(guard)
+            .stage(child)
+    }
+
+    fn polling_sequence(iterations: u32) -> SequenceBuilder {
+        guarded_sequence("poll", iterations, "artifact://done", exec("tick", "true"))
     }
 
     // --- repeating sequence (was loop) ---
@@ -1596,289 +1386,112 @@ mod tests {
     async fn repeating_sequence_stops_when_the_artifact_exists() {
         // `skip_if_exists` on a sequence with max_iterations > 1 stops early
         // when the guard artifact is present.
-        let stages = vec![SequenceBuilder::new("poll")
-            .max_iterations(3)
-            .skip_if_exists("artifact://done")
-            .stage(
-                ExecBuilder::new("tick")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        gremlin
-            .state
-            .write_into_registry(&Uri::parse("artifact://done").unwrap(), "yes")
-            .await
-            .unwrap();
+        let (_sandbox, mut gremlin) = stage_fixture([polling_sequence(3).build().unwrap()]);
+        register(&gremlin, "artifact://done", "yes").await;
 
-        let stage = take_first_stage(&mut gremlin).await;
-        assert!(run_stage(&stage, &mut gremlin).await.is_ok());
+        assert!(dispatch_first(&mut gremlin).await.is_ok());
         // The loop_iter is reset on the stop path too.
         assert_eq!(gremlin.loop_iter, "1");
     }
 
-    #[tokio::test]
-    async fn repeating_sequence_exhaustion_bails() {
-        let stages = vec![SequenceBuilder::new("poll")
-            .max_iterations(2)
-            .skip_if_exists("artifact://done")
-            .stage(
-                ExecBuilder::new("tick")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        match run_stage(&stage, &mut gremlin).await {
-            Err(RunError::Bail { reason }) => {
-                assert!(reason.contains("exhausted"), "{reason}");
-            }
-            other => panic!("expected Bail, got {other:?}"),
-        }
+    async fn assert_poll_exhausted(builder: SequenceBuilder) {
+        let (_sandbox, mut gremlin) = stage_fixture([builder.build().unwrap()]);
+        assert_exhausted(dispatch_first(&mut gremlin).await);
         assert_eq!(gremlin.loop_iter, "1");
+    }
+
+    async_cases! { assert_poll_exhausted;
+        repeating_sequence_exhaustion_bails => (polling_sequence(2));
+        repeating_sequence_with_interval_sleeps => (polling_sequence(3).interval(0.01));
     }
 
     #[tokio::test]
     async fn repeating_sequence_child_error_propagates() {
         // A child that fails with a non-zero exit causes the repeating
         // sequence to propagate the error.
-        let stages = vec![SequenceBuilder::new("poll")
-            .max_iterations(3)
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let (_sandbox, mut gremlin) = sequence_fixture("poll", 3, [broken_exec("bad")]);
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
-        let stage = take_first_stage(&mut gremlin).await;
-
-        match run_stage(&stage, &mut gremlin).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "bad"),
-            other => panic!("expected StageFailed, got {other:?}"),
-        }
+        assert_stage_failed(dispatch_first(&mut gremlin).await, "bad");
 
         // The repeating sequence logs the child failure via LogLine events.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut lines = Vec::new();
-        while std::time::Instant::now() < deadline {
-            match event_rx.try_recv() {
-                Ok(dispatch) => {
-                    if let EventKind::LogLine { line, .. } = dispatch.kind() {
-                        lines.push(line.clone());
-                    }
-                }
-                Err(TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
-            }
-        }
-        let failure_line = lines
-            .iter()
-            .find(|l| l.contains("child stage failed"))
-            .expect("log should contain the child failure line");
-        assert!(
-            failure_line.contains("poll"),
-            "failure line must name the sequence: {failure_line}"
-        );
-        assert!(
-            failure_line.contains("bad"),
-            "failure line must name the failing child: {failure_line}"
-        );
+        let lines = drain_log_lines(&mut event_rx);
+        let failure_line = log_line(&lines, "child stage failed");
+        assert_contains(failure_line, "poll");
+        assert_contains(failure_line, "bad");
     }
 
-    #[tokio::test]
-    async fn repeating_sequence_iter_scope_is_preserved() {
-        // The iteration key is the sequence name, even when nested inside
-        // another sequence.
-        let stages = vec![SequenceBuilder::new("seq")
-            .stage(
-                SequenceBuilder::new("poll")
-                    .max_iterations(2)
-                    .stage(
-                        ExecBuilder::new("tick")
-                            .cmds(vec!["true".to_string()])
-                            .build()
-                            .unwrap(),
-                    )
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        // Should run without error — the inner sequence runs twice.
-        run_stage(&stage, &mut gremlin).await.unwrap();
+    async_cases! { assert_dispatch;
+        repeating_sequence_iter_scope_is_preserved => (
+            [sequence("seq", 1, [sequence("poll", 2, [exec("tick", "true")])])], None
+        );
     }
 
     #[tokio::test]
     async fn nested_repeating_sequences_join_their_own_names() {
-        let stages = vec![SequenceBuilder::new("outer")
-            .max_iterations(2)
-            .stage(
-                SequenceBuilder::new("inner")
-                    .max_iterations(2)
-                    .stage(
-                        ExecBuilder::new("tick")
-                            .cmds(vec!["true".to_string()])
-                            .build()
-                            .unwrap(),
-                    )
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        run_stage(&stage, &mut gremlin).await.unwrap();
-        assert_eq!(gremlin.loop_iter, "1");
-    }
-
-    #[tokio::test]
-    async fn repeating_sequence_with_interval_sleeps() {
-        // The builder places `interval` at the top level.
-        let stages = vec![SequenceBuilder::new("poll")
-            .max_iterations(3)
-            .skip_if_exists("artifact://done")
-            .interval(0.01)
-            .stage(
-                ExecBuilder::new("tick")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        // Should run 3 iterations with 10ms sleeps, then bail on exhaustion.
-        match run_stage(&stage, &mut gremlin).await {
-            Err(RunError::Bail { reason }) => {
-                assert!(reason.contains("exhausted"), "{reason}");
-            }
-            other => panic!("expected Bail, got {other:?}"),
-        }
+        let (_sandbox, mut gremlin) =
+            sequence_fixture("outer", 2, [sequence("inner", 2, [exec("tick", "true")])]);
+        dispatch_first(&mut gremlin).await.unwrap();
         assert_eq!(gremlin.loop_iter, "1");
     }
 
     // --- parallel ---
 
-    #[tokio::test]
-    async fn parallel_is_dispatched_to_run_parallel() {
-        // A single-child parallel group with a trivially successful exec
-        // stage exercises the new path through `run_parallel`.
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let stage = take_first_stage(&mut gremlin).await;
-
-        let result = run_stage(&stage, &mut gremlin).await;
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
+    async_cases! { assert_dispatch;
+        parallel_is_dispatched_to_run_parallel => ([parallel([exec("a", "true")])], None);
     }
 
     // --- the run loop ---
 
     #[tokio::test]
     async fn run_walks_every_stage_and_writes_terminal_state() {
-        let stages = vec![
-            ExecBuilder::new("one")
-                .cmds(vec!["true".to_string()])
-                .build()
-                .unwrap(),
-            ExecBuilder::new("two")
-                .cmds(vec!["true".to_string()])
-                .build()
-                .unwrap(),
-        ];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{}-0001", gremlin.id.as_str()));
+        let (_sandbox, mut gremlin) = stage_fixture([exec("one", "true"), exec("two", "true")]);
+        let state_dir = gremlin.state.state_dir().to_path_buf();
 
-        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        let raw = run_and_read_state(&mut gremlin, 0).await;
         assert!(state_dir.join("finished").is_file());
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-                .unwrap();
-        assert_eq!(raw["status"], "done");
-        assert_eq!(raw["exit_code"], 0);
+        assert_terminal(&raw, "done", 0);
+    }
+
+    fn broken_exec(name: &str) -> StageSpec {
+        exec(name, "gremlins-nonexistent-cmd-xyz")
+    }
+
+    async fn run_and_read_state(gremlin: &mut Gremlin, code: i32) -> Value {
+        assert_eq!(gremlin.run(None).await.unwrap(), code);
+        read_state(&gremlin.state.state_dir())
+    }
+
+    fn assert_terminal(state: &Value, status: &str, exit_code: i32) {
+        assert_eq!(state["status"], status);
+        assert_eq!(state["exit_code"], exit_code);
+    }
+
+    fn broken_fixture() -> Fixture {
+        stage_fixture([broken_exec("broken")])
+    }
+
+    fn missing_output_agent(prompt: &str) -> StageSpec {
+        agent("writer", "cmd/sh -c 'cat >/dev/null'", prompt)
+            .output("out", output("artifact://out.md"))
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn run_records_a_bail_and_returns_one() {
-        // A missing non-optional artifact causes a Bail.
-        let stages = vec![AgentBuilder::new("writer")
-            .model(model("cmd/sh -c 'cat >/dev/null'"))
-            .output("out", output("artifact://out.md"))
-            .prompt("hi {out}")
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{}-0001", gremlin.id.as_str()));
-
-        assert_eq!(gremlin.run(None).await.unwrap(), 1);
-
-        let bail_file = std::fs::read_dir(&state_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("bail_"))
-            })
-            .expect("a bail file");
-        let bail: Value =
-            serde_json::from_str(&std::fs::read_to_string(bail_file).unwrap()).unwrap();
-        assert_eq!(bail["class"], "other");
-
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-                .unwrap();
-        assert_eq!(raw["status"], "stopped");
-        assert_eq!(raw["exit_code"], 1);
+        let (_sandbox, mut gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
+        let raw = run_and_read_state(&mut gremlin, 1).await;
+        assert_eq!(read_bail(&gremlin.state.state_dir())["class"], "other");
+        assert_terminal(&raw, "stopped", 1);
     }
 
     #[tokio::test]
     async fn run_bail_logs_artifact_key_in_child_log_and_parent_relay() {
         // A missing non-optional artifact causes a Bail. The artifact key
         // must appear in the child's own log and in the parent relay channel.
-        let stages = vec![AgentBuilder::new("writer")
-            .model(model("cmd/sh -c 'cat >/dev/null'"))
-            .output("out", output("artifact://out.md"))
-            .prompt("hi {out}")
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let (_sandbox, mut gremlin) = stage_fixture([missing_output_agent("hi {out}")]);
 
         // Subscribe to the event bus before running so we see the Bail and log lines.
         let (_event_sub, mut event_rx) = crate::events::subscribe_all();
@@ -1886,58 +1499,24 @@ mod tests {
         assert_eq!(gremlin.run(None).await.unwrap(), 1);
 
         // ── log via bus ──
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut lines = Vec::new();
+        let events = drain_events(&mut event_rx);
         let mut got_bail = false;
-        while std::time::Instant::now() < deadline {
-            match event_rx.try_recv() {
-                Ok(dispatch) => match dispatch.kind() {
-                    EventKind::LogLine { line, .. } => {
-                        lines.push(line.clone());
-                    }
-                    EventKind::Bail { ref id, ref reason } => {
-                        assert!(!id.is_empty(), "Bail event id must not be empty");
-                        assert!(
-                            reason.contains("out"),
-                            "Bail reason must mention the missing artifact: {reason}"
-                        );
-                        got_bail = true;
-                    }
-                    _ => {}
-                },
-                Err(TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
+        for event in &events {
+            if let EventKind::Bail { id, reason } = event.kind() {
+                assert!(!id.is_empty(), "Bail event id must not be empty");
+                assert_contains(reason, "out");
+                got_bail = true;
             }
         }
-        let bail_line = lines
-            .iter()
-            .find(|l| l.starts_with("stage 'writer': bailed:"))
-            .expect("parent log should contain the bail line");
-        assert!(
-            bail_line.contains("out"),
-            "bail line must mention the missing artifact key: {bail_line}"
-        );
         assert!(got_bail, "expected a Bail event, but none was received");
+        let bail_line = log_lines(&events)
+            .find(|line| line.starts_with("stage 'writer': bailed:"))
+            .expect("parent log should contain the bail line");
+        assert_contains(bail_line, "out");
 
         // ── persisted bail file ──
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{}-0001", gremlin.id.as_str()));
-        let bail_file = std::fs::read_dir(&state_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("bail_"))
-            })
-            .expect("a bail file");
-        let bail: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(bail_file).unwrap()).unwrap();
+        let state_dir = gremlin.state.state_dir().to_path_buf();
+        let bail = read_bail(&state_dir);
         assert_eq!(bail["class"], "other");
     }
 
@@ -1945,61 +1524,25 @@ mod tests {
     async fn run_non_bail_failure_reaches_parent_log() {
         // A non-bail failure (StageFailed) must still reach the parent log
         // channel so operators can see it in the live log.
-        let stages = vec![ExecBuilder::new("broken")
-            .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let (_sandbox, mut gremlin) = broken_fixture();
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
-        match gremlin.run(None).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "broken"),
-            other => panic!("expected StageFailed, got {other:?}"),
-        }
+        assert_stage_failed(gremlin.run(None).await, "broken");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut lines = Vec::new();
-        while std::time::Instant::now() < deadline {
-            match event_rx.try_recv() {
-                Ok(dispatch) => {
-                    if let EventKind::LogLine { line, .. } = dispatch.kind() {
-                        lines.push(line.clone());
-                    }
-                }
-                Err(TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                Err(TryRecvError::Closed) | Err(TryRecvError::Lagged(_)) => break,
-            }
-        }
-        let error_line = lines
-            .iter()
-            .find(|l| l.contains("stage 'broken': error:"))
-            .expect("parent log should contain the error line");
-        assert!(
-            error_line.contains("broken"),
-            "error line must name the failing stage: {error_line}"
-        );
+        let lines = drain_log_lines(&mut event_rx);
+        let error_line = log_line(&lines, "stage 'broken': error:");
+        assert_contains(error_line, "broken");
     }
 
     #[tokio::test]
     async fn run_resumes_from_a_named_stage() {
         let stages = vec![
-            ExecBuilder::new("first")
-                .cmds(vec!["touch first.marker".to_string()])
-                .build()
-                .unwrap(),
-            ExecBuilder::new("second")
-                .cmds(vec!["touch second.marker".to_string()])
-                .build()
-                .unwrap(),
-            ExecBuilder::new("third")
-                .cmds(vec!["touch third.marker".to_string()])
-                .build()
-                .unwrap(),
+            exec("first", "touch first.marker"),
+            exec("second", "touch second.marker"),
+            exec("third", "touch third.marker"),
         ];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let (sandbox, mut gremlin) = stage_fixture(stages);
 
         assert_eq!(gremlin.run(Some("second")).await.unwrap(), 0);
         assert!(!sandbox.path().join("first.marker").exists());
@@ -2009,11 +1552,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_exec_only_resume_reconciles_interrupted_native_accounting() {
-        let stages = vec![ExecBuilder::new("resume")
-            .cmds(vec!["touch resumed.marker".to_string()])
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
+        let (sandbox, mut gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
         let state_dir = gremlin.state.state_dir();
         let state_path = state_dir.join("state.json");
         let rows_path = state_dir.join("token_usage.jsonl");
@@ -2025,24 +1564,12 @@ mod tests {
                 .with_stage_run_id("interrupted-execution")
                 .with_turn(1),
             stage_path: "pipeline/agent".into(),
-            usage: crate::events::ModelCallUsage {
-                request_id: "interrupted-request".into(),
-                provider: "test".into(),
-                model: "test".into(),
-                agent_id: "agent".into(),
-                request_kind: String::new(),
-                reported: true,
-                completed: true,
-                raw: serde_json::json!({}),
-                usage: crate::events::UsageStats {
-                    prompt_tokens: Some(17),
-                    completion_tokens: Some(5),
-                    cached_input_tokens: None,
-                    cache_creation_input_tokens: None,
-                    reasoning_tokens: None,
-                    turns: 1,
-                },
-            },
+            usage: serde_json::from_value(serde_json::json!({
+                "request_id": "interrupted-request", "provider": "test", "model": "test",
+                "agent_id": "agent", "request_kind": "", "reported": true, "completed": true,
+                "raw": {}, "usage": {"prompt_tokens":17, "completion_tokens":5, "turns":1}
+            }))
+            .unwrap(),
         };
         gremlin
             .state
@@ -2057,16 +1584,12 @@ mod tests {
         assert_eq!(gremlin.run(Some("resume")).await.unwrap(), 0);
         assert!(sandbox.path().join("resumed.marker").exists());
         assert!(gremlin.accounting.get().is_none());
-        let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        let state = read_json(&state_path);
         assert_eq!(
             state["token_usage"],
             serde_json::json!({"prompt_tokens": 17, "completion_tokens": 5, "turns": 1})
         );
-        let rows = std::fs::read_to_string(rows_path).unwrap();
-        let rows: Vec<Value> = rows
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = usage_rows(&gremlin);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "pipeline.agent");
         assert_eq!(rows[0]["stage_run_id"], "interrupted-execution");
@@ -2081,35 +1604,13 @@ mod tests {
         // On the first run the group fails (ErrorPolicy::Any). On resume, the
         // successful child must be skipped because its done marker persisted
         // under the original (now-reused) attempt scope.
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("good")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["false".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{}-0001", gremlin.id.as_str()));
+        let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let state_dir = gremlin.state.state_dir().to_path_buf();
 
         // First run: group fails because "bad" exits non-zero.
-        match gremlin.run(None).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "bad"),
-            other => panic!("expected StageFailed, got {other:?}"),
-        }
-        let state_after: Value =
-            serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-                .unwrap();
+        assert_stage_failed(gremlin.run(None).await, "bad");
+        let state_after: Value = read_state(&state_dir);
         let first_attempt = state_after["attempt"].as_str().unwrap().to_string();
         assert!(
             first_attempt.starts_with("group-"),
@@ -2134,19 +1635,15 @@ mod tests {
         if bail_path.exists() {
             std::fs::remove_file(&bail_path).unwrap();
         }
-        let mut fields = serde_json::Map::new();
-        fields.insert("status".into(), Value::String("running".to_string()));
-        gremlin.state.patch(&["exit_code".to_string()], &fields);
+        gremlin.state.patch(
+            &["exit_code".into()],
+            &Map::from_iter([("status".into(), Value::from("running"))]),
+        );
 
         // Resume: attempt is reused so "good" is skipped.
-        match gremlin.run(Some("group")).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "bad"),
-            other => panic!("expected StageFailed on resume, got {other:?}"),
-        }
+        assert_stage_failed(gremlin.run(Some("group")).await, "bad");
 
-        let state_final: Value =
-            serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-                .unwrap();
+        let state_final: Value = read_state(&state_dir);
         let second_attempt = state_final["attempt"].as_str().unwrap();
         assert_eq!(
             second_attempt, first_attempt,
@@ -2162,30 +1659,17 @@ mod tests {
 
     #[tokio::test]
     async fn run_propagates_a_non_bail_failure() {
-        let stages = vec![ExecBuilder::new("broken")
-            .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin(stages, "cmd/true");
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{}-0001", gremlin.id.as_str()));
+        let (_sandbox, mut gremlin) = broken_fixture();
+        let state_dir = gremlin.state.state_dir().to_path_buf();
 
-        match gremlin.run(None).await {
-            Err(RunError::StageFailed { stage, .. }) => assert_eq!(stage, "broken"),
-            other => panic!("expected StageFailed, got {other:?}"),
-        }
+        assert_stage_failed(gremlin.run(None).await, "broken");
         // The failure is on record even though it is not a bail.
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-                .unwrap();
+        let raw: Value = read_state(&state_dir);
         let attempt = raw["attempt"].as_str().unwrap();
         assert!(state_dir.join(format!("bail_{attempt}.json")).is_file());
         // ...and the terminal state is written on that path too.
         assert!(state_dir.join("finished").is_file());
-        assert_eq!(raw["status"], "stopped");
-        assert_eq!(raw["exit_code"], 1);
+        assert_terminal(&raw, "stopped", 1);
     }
 
     // --- bootstrap integration ---
@@ -2193,38 +1677,15 @@ mod tests {
     /// `run` runs the bootstrap before the stage walk; failure is a bail.
     #[tokio::test]
     async fn run_fails_the_bootstrap_and_records_a_bail() {
-        let stages = vec![ExecBuilder::new("never")
-            .cmds(vec!["touch never.marker".to_string()])
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin_with_bootstrap(
-            stages,
-            "cmd/true",
-            Bootstrap {
-                cmds: vec!["exit 5".to_string()],
-                ..Default::default()
-            },
-        );
+        let (sandbox, mut gremlin) =
+            bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
         let worktree = sandbox.path().join("worktree");
-        std::fs::create_dir_all(&worktree).unwrap();
-        gremlin.workdir = Some(WorkDir::Persistent(worktree.clone()));
-        let state_dir = sandbox
-            .path()
-            .join("state")
-            .join(format!("{}-0001", gremlin.id.as_str()));
+        let state_dir = gremlin.state.state_dir().to_path_buf();
 
-        assert_eq!(gremlin.run(None).await.unwrap(), 1);
+        let raw = run_and_read_state(&mut gremlin, 1).await;
         assert!(!worktree.join("never.marker").exists());
-
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
-                .unwrap();
-        assert_eq!(raw["status"], "stopped");
-        assert_eq!(raw["exit_code"], 1);
-        let bail: Value = serde_json::from_str(
-            &std::fs::read_to_string(state_dir.join("bail_test-0001.json")).unwrap(),
-        )
-        .unwrap();
+        assert_terminal(&raw, "stopped", 1);
+        let bail = read_json(state_dir.join("bail_test-0001.json"));
         assert_eq!(bail["class"], "other");
         assert!(bail["detail"]
             .as_str()
@@ -2234,21 +1695,11 @@ mod tests {
 
     #[tokio::test]
     async fn run_runs_the_bootstrap_before_the_stages() {
-        let stages = vec![ExecBuilder::new("reader")
-            .cmds(vec!["cat marker.txt > read.txt".to_string()])
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin_with_bootstrap(
-            stages,
-            "cmd/true",
-            Bootstrap {
-                cmds: vec!["echo prepared > marker.txt".to_string()],
-                ..Default::default()
-            },
+        let (sandbox, mut gremlin) = bootstrap_fixture(
+            exec("reader", "cat marker.txt > read.txt"),
+            "echo prepared > marker.txt",
         );
         let worktree = sandbox.path().join("worktree");
-        std::fs::create_dir_all(&worktree).unwrap();
-        gremlin.workdir = Some(WorkDir::Persistent(worktree.clone()));
 
         // The stage `cat`s a file only the bootstrap wrote: a non-zero exit
         // here would mean the ordering was wrong.
@@ -2259,21 +1710,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_skips_the_bootstrap_on_resume() {
-        let stages = vec![ExecBuilder::new("only")
-            .cmds(vec!["true".to_string()])
-            .build()
-            .unwrap()];
-        let (sandbox, mut gremlin) = test_gremlin_with_bootstrap(
-            stages,
-            "cmd/true",
-            Bootstrap {
-                cmds: vec!["touch bootstrap.marker".to_string()],
-                ..Default::default()
-            },
-        );
+        let (sandbox, mut gremlin) =
+            bootstrap_fixture(exec("only", "true"), "touch bootstrap.marker");
         let worktree = sandbox.path().join("worktree");
-        std::fs::create_dir_all(&worktree).unwrap();
-        gremlin.workdir = Some(WorkDir::Persistent(worktree.clone()));
 
         assert_eq!(gremlin.run(Some("only")).await.unwrap(), 0);
         assert!(!worktree.join("bootstrap.marker").exists());
@@ -2315,29 +1754,40 @@ mod tests {
         // Read back through the handle's own state surface.
         let raw = gremlin.state.state_tree();
         assert_eq!(code, 0);
-        assert_eq!(raw["status"], "done");
-        assert_eq!(raw["exit_code"], 0);
+        assert_terminal(&Value::Object(raw), "done", 0);
+    }
+
+    fn read_json(path: impl AsRef<std::path::Path>) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn read_state(state_dir: &std::path::Path) -> Value {
+        read_json(state_dir.join("state.json"))
+    }
+
+    fn read_bail(state_dir: &std::path::Path) -> Value {
+        let state = read_state(state_dir);
+        let attempt = state["attempt"].as_str().unwrap();
+        read_json(state_dir.join(format!("bail_{attempt}.json")))
+    }
+
+    fn emit_usage(stage: &str, usage: &[(&str, i64)]) -> Value {
+        let (_sandbox, gremlin) = stage_fixture([]);
+        let usage = usage
+            .iter()
+            .map(|(key, value)| ((*key).into(), *value))
+            .collect();
+        state::emit_stage_token_usage(gremlin.state.store_ref(), stage, &usage);
+        read_json(gremlin.state.state_dir().join("token_usage.jsonl"))
     }
 
     #[test]
     fn emit_stage_token_usage_writes_valid_jsonl() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state/g-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::write(state_dir.join("state.json"), r#"{"id": "g"}"#).unwrap();
-        let store = FileSystemStateStore::from_path(state_dir.clone());
-        let store_ref: &dyn StateStore = &store;
-
-        let mut usage = HashMap::new();
-        usage.insert("prompt_tokens".to_string(), 100i64);
-        usage.insert("completion_tokens".to_string(), 50i64);
-
-        // Slash-separated path → dot-separated in JSON
-        state::emit_stage_token_usage(store_ref, "reviews/complexity-review", &usage);
-
-        let raw = std::fs::read_to_string(state_dir.join("token_usage.jsonl")).unwrap();
-        let line = raw.trim();
-        let val: serde_json::Value = serde_json::from_str(line).unwrap();
+        // Slash-separated path → dot-separated in JSON.
+        let val = emit_usage(
+            "reviews/complexity-review",
+            &[("prompt_tokens", 100), ("completion_tokens", 50)],
+        );
         assert_eq!(val["stage"], "reviews.complexity-review");
         assert_eq!(val["prompt_tokens"], 100);
         assert_eq!(val["completion_tokens"], 50);
@@ -2345,21 +1795,7 @@ mod tests {
 
     #[test]
     fn emit_stage_token_usage_skips_reserved_stage_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state/g-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::write(state_dir.join("state.json"), r#"{"id": "g"}"#).unwrap();
-        let store = FileSystemStateStore::from_path(state_dir.clone());
-        let store_ref: &dyn StateStore = &store;
-
-        let mut usage = HashMap::new();
-        usage.insert("prompt_tokens".to_string(), 10i64);
-        usage.insert("stage".to_string(), 999i64); // reserved key
-
-        state::emit_stage_token_usage(store_ref, "reviews/test", &usage);
-
-        let raw = std::fs::read_to_string(state_dir.join("token_usage.jsonl")).unwrap();
-        let val: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+        let val = emit_usage("reviews/test", &[("prompt_tokens", 10), ("stage", 999)]);
         // The reserved 'stage' key must not overwrite our dot-separated path.
         assert_eq!(val["stage"], "reviews.test");
         assert_eq!(val["prompt_tokens"], 10);

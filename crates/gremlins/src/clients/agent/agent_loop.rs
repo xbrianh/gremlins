@@ -1667,15 +1667,8 @@ pub(crate) fn loop_opts(filter: Option<&[String]>) -> LoopOpts<'_> {
 #[cfg(test)]
 pub(crate) fn loop_opts_preserve_reasoning(filter: Option<&[String]>) -> LoopOpts<'_> {
     LoopOpts {
-        extra: None,
-        tool_filter: filter,
-        tool_mode: ToolMode::Full,
-        classify_error: None,
-        temperature: None,
-        max_tokens: None,
         preserve_reasoning_in_history: true,
-        preamble: None,
-        single_turn: false,
+        ..loop_opts(filter)
     }
 }
 
@@ -1688,32 +1681,15 @@ pub(crate) fn test_ctx(
         Box::new(crate::clients::conversation::ConversationStub::new("hi"));
     RunContext {
         params: crate::clients::backend::RunParams {
-            defer_done: false,
-            usage_baseline: None,
             prompt: "hi".into(),
             label: "t".into(),
             model: Some("mock".into()),
             raw_path,
             capture_events: true,
-            on_timeout_prompt: None,
-            max_retries: 0,
             cwd,
-            artifact_dir: None,
             idle_timeout: Some(0.05),
-            extra_env: None,
-            expected_artifact_paths: vec![],
-            done: None,
-            system_prompt: None,
-            gremlin_id: None,
-            output_corr_id: None,
-            base_env: None,
-            allow_all: false,
-            task_models: None,
-            cancel_token: None,
             prepopulated_conversation: conv.clone(),
-            discovered_skills: None,
-            extra_sandbox_roots: Vec::new(),
-            path_context: PathContext::default(),
+            ..crate::clients::backend::RunParams::empty()
         },
         prefix: "[t] ".into(),
         idle_timeout: 0.05,
@@ -1745,16 +1721,6 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
 }
 
 #[cfg(test)]
-pub(crate) fn test_tool_ctx_with_prefix(prefix: &str) -> crate::clients::tools::AgentLoopRuntime {
-    let mut ctx = test_tool_ctx();
-    ctx.message_prefix = prefix.to_string();
-    if !prefix.is_empty() {
-        ctx.corr_id = CorrId::new().with_run(prefix);
-    }
-    ctx
-}
-
-#[cfg(test)]
 mod accounting_tests;
 
 #[cfg(test)]
@@ -1763,28 +1729,172 @@ mod interrupted_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clients::agent::scripted::{
+        named_mock, PendingTransport, Scripted, ScriptedModel, Step,
+    };
     use crate::clients::conversation::ConversationStub;
     use crate::clients::format::{assistant_tool_message, key_arg};
     use crate::clients::interactive::InteractiveSessionFactory;
     use http::StatusCode;
     use rig_core::completion::message::AssistantContent;
-    use rig_core::completion::message::{Reasoning, ToolFunction, UserContent};
+    use rig_core::completion::message::{Reasoning, ToolFunction, ToolResultContent, UserContent};
     use rig_core::operation::Completion;
+    use rig_core::test_utils::MockStreamEvent;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::events::{subscribe_run, ReceiverHalf, Recv};
 
-    /// Drain all pending `LogLine` events from the bus receiver into a `Vec<String>`.
-    fn drain_bus_log(rx: &mut ReceiverHalf<EventKind>) -> Vec<String> {
-        let mut lines = Vec::new();
-        while let Ok(dispatch) = rx.try_recv() {
-            if let EventKind::LogLine { line, .. } = dispatch.kind() {
-                lines.push(line.clone());
-            }
-        }
-        lines
+    fn request_tool_results(request: &CompletionRequest) -> Vec<String> {
+        let contents = request
+            .chat_history
+            .iter()
+            .filter_map(|m| user_content(m.as_ref()));
+        contents
+            .flatten()
+            .filter_map(|content| {
+                let UserContent::ToolResult(result) = content else {
+                    return None;
+                };
+                Some(
+                    result
+                        .content
+                        .iter()
+                        .filter_map(|c| match c {
+                            ToolResultContent::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
     }
+
+    fn captured_content(event: &serde_json::Value) -> &str {
+        event["message"]["content"][0]["content"].as_str().unwrap()
+    }
+
+    fn first_tool_result(events: &[serde_json::Value]) -> &str {
+        captured_content(captured_kind(events, "tool_result")[0])
+    }
+
+    fn captured_kind<'a>(
+        events: &'a [serde_json::Value],
+        kind: &str,
+    ) -> Vec<&'a serde_json::Value> {
+        events
+            .iter()
+            .filter(|event| event["message"]["content"][0]["type"] == kind)
+            .collect()
+    }
+
+    fn assert_tool_fields(
+        events: &[serde_json::Value],
+        kind: &str,
+        field: &str,
+        expected: &[&str],
+    ) {
+        assert_equals(
+            captured_kind(events, kind)
+                .iter()
+                .map(|event| &event["message"]["content"][0][field]),
+            expected.iter().copied(),
+        );
+    }
+
+    #[track_caller]
+    fn assert_contains(actual: impl std::fmt::Display, expected: &str) {
+        assert!(
+            actual.to_string().contains(expected),
+            "expected {expected:?} in {actual}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_equals<A, E>(
+        actual: impl IntoIterator<Item = A>,
+        expected: impl IntoIterator<Item = E>,
+    ) where
+        A: std::fmt::Debug + PartialEq<E>,
+        E: std::fmt::Debug,
+    {
+        assert_eq!(
+            actual.into_iter().collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+
+    fn scripted_turn(events: impl IntoIterator<Item = MockStreamEvent>) -> Vec<MockStreamEvent> {
+        events
+            .into_iter()
+            .chain([MockStreamEvent::final_response_with_default_usage()])
+            .collect()
+    }
+
+    fn task_call(id: &str, kind: &str, prompt: &str) -> MockStreamEvent {
+        MockStreamEvent::tool_call(id, "Task", serde_json::json!({"kind":kind,"prompt":prompt}))
+    }
+
+    fn bash_call(id: &str, command: &str) -> MockStreamEvent {
+        MockStreamEvent::tool_call(id, "Bash", serde_json::json!({"command": command}))
+    }
+
+    fn read_call(id: &str, path: impl AsRef<std::path::Path>) -> MockStreamEvent {
+        MockStreamEvent::tool_call(id, "Read", serde_json::json!({"file_path": path.as_ref()}))
+    }
+
+    fn write_call(id: &str, path: impl AsRef<std::path::Path>, content: &str) -> MockStreamEvent {
+        MockStreamEvent::tool_call(
+            id,
+            "Write",
+            serde_json::json!({"file_path":path.as_ref(), "content":content}),
+        )
+    }
+
+    fn reply_turn(text: &str, summary: &str) -> Vec<MockStreamEvent> {
+        scripted_turn([MockStreamEvent::text(text), done_call("done1", summary)])
+    }
+
+    fn finished_turn(id: &str, summary: &str) -> Vec<MockStreamEvent> {
+        scripted_turn([done_call(id, summary)])
+    }
+
+    fn done_call(id: &str, summary: &str) -> MockStreamEvent {
+        MockStreamEvent::tool_call(id, "Done", serde_json::json!({"summary": summary}))
+    }
+
+    fn run_context(
+        cwd: Option<std::path::PathBuf>,
+        raw_path: Option<std::path::PathBuf>,
+    ) -> RunContext {
+        let mut ctx = test_ctx(cwd, raw_path);
+        set_idle_timeout(&mut ctx, 5.0);
+        ctx
+    }
+
+    /// Runs with a fresh cancellation token, default loop options, and an unattached session.
+    pub(super) async fn run_test_loop(
+        model: rig_core::driver::DynModel<Completion>,
+        prompt: &str,
+        ctx: RunContext,
+    ) -> Result<CompletedRun, ClientError> {
+        run_agent_loop(
+            model,
+            prompt,
+            ctx,
+            CancelToken::new(),
+            loop_opts(None),
+            InteractiveSession::unattached(),
+        )
+        .await
+    }
+
+    fn set_idle_timeout(ctx: &mut RunContext, seconds: f64) {
+        ctx.idle_timeout = seconds;
+        ctx.params.idle_timeout = Some(seconds);
+    }
+
+    use crate::test_support::drain_log_lines as drain_bus_log;
 
     #[tokio::test]
     async fn normal_builder_installs_resolved_context_and_appends_prompt_once() {
@@ -1816,10 +1926,7 @@ mod tests {
             .await
             .unwrap();
         let context = state.conv.request_context().expect("resolved context");
-        let attribution = context
-            .usage_attribution
-            .as_ref()
-            .expect("usage attribution");
+        let attribution = context.usage_attribution.as_ref().unwrap();
         assert_eq!(attribution.corr_id, state.corr_id);
         assert_eq!(attribution.agent_id, "context-test");
         assert_eq!(context.model, "effective-model");
@@ -1827,17 +1934,16 @@ mod tests {
         assert_eq!(context.extra, opts.extra);
         assert_eq!(context.temperature, opts.temperature);
         assert_eq!(context.max_tokens, opts.max_tokens);
-        assert_eq!(
+        assert_equals(
             request
                 .chat_history
                 .iter()
-                .map(|m| m.as_ref().clone())
-                .collect::<Vec<_>>(),
-            vec![
+                .map(|message| message.as_ref().clone()),
+            [
                 Message::system("system"),
                 Message::user("history"),
-                Message::user("pending")
-            ]
+                Message::user("pending"),
+            ],
         );
     }
 
@@ -1868,34 +1974,23 @@ mod tests {
 
     #[test]
     fn default_classifier() {
-        // 5xx → retryable
-        let err = ProviderError::from_http_response(StatusCode::SERVICE_UNAVAILABLE, "boom");
-        assert!(matches!(
-            default_classify(err),
-            ClientError::ApiServerError { .. }
-        ));
-
-        // 429 → retryable
-        let err = ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, "slow down");
-        assert!(matches!(
-            default_classify(err),
-            ClientError::ApiServerError { .. }
-        ));
-
-        // 400 → NOT retryable
-        let err = ProviderError::from_http_response(StatusCode::BAD_REQUEST, "bad prompt");
-        assert!(matches!(default_classify(err), ClientError::Runtime { .. }));
-
-        // 401 → NOT retryable
-        let err = ProviderError::from_http_response(StatusCode::UNAUTHORIZED, "bad key");
-        assert!(matches!(default_classify(err), ClientError::Runtime { .. }));
-
-        // No HTTP status → retryable
-        let err = ProviderError::Provider("something broke".into());
-        assert!(matches!(
-            default_classify(err),
-            ClientError::ApiServerError { .. }
-        ));
+        for err in [
+            ProviderError::from_http_response(StatusCode::SERVICE_UNAVAILABLE, "boom"),
+            ProviderError::from_http_response(StatusCode::TOO_MANY_REQUESTS, "slow down"),
+            ProviderError::Provider("something broke".into()),
+        ] {
+            assert!(matches!(
+                default_classify(err),
+                ClientError::ApiServerError { .. }
+            ));
+        }
+        for (status, message) in [
+            (StatusCode::BAD_REQUEST, "bad prompt"),
+            (StatusCode::UNAUTHORIZED, "bad key"),
+        ] {
+            let err = ProviderError::from_http_response(status, message);
+            assert!(matches!(default_classify(err), ClientError::Runtime { .. }));
+        }
     }
 
     #[test]
@@ -1905,9 +2000,10 @@ mod tests {
         assert_eq!(text["message"]["content"][0]["text"], "hello");
 
         let tool = tool_use_event("id42", "Bash", &serde_json::json!({"command": "ls"}));
-        assert_eq!(tool["message"]["content"][0]["type"], "tool_use");
-        assert_eq!(tool["message"]["content"][0]["name"], "Bash");
-        assert_eq!(tool["message"]["content"][0]["id"], "id42");
+        assert_equals(
+            ["type", "name", "id"].map(|key| &tool["message"]["content"][0][key]),
+            ["tool_use", "Bash", "id42"],
+        );
 
         let result = tool_result_event("id42", "ok", None);
         assert_eq!(result["type"], "user");
@@ -1917,157 +2013,137 @@ mod tests {
 
     #[test]
     fn key_arg_picks_known_fields() {
-        assert_eq!(
-            key_arg(&serde_json::json!({"file_path": "/tmp/x.py"})),
-            "/tmp/x.py"
-        );
-        assert_eq!(
-            key_arg(&serde_json::json!({"command": "echo hi"})),
-            "echo hi"
-        );
+        for (key, value) in [("file_path", "/tmp/x.py"), ("command", "echo hi")] {
+            assert_eq!(key_arg(&serde_json::json!({key: value})), value);
+        }
         assert_eq!(key_arg(&serde_json::json!({})), "");
+    }
+
+    use serde_json::{json, Value};
+
+    fn formatting_args(tool: &str, mut args: serde_json::Value) -> serde_json::Value {
+        let (key, value) = match tool {
+            "Read" | "Write" | "Edit" => ("file_path", "src/main.rs"),
+            "Grep" => ("pattern", "fn run"),
+            "Glob" => ("pattern", "**/*.rs"),
+            _ => return args,
+        };
+        let object = args.as_object_mut().unwrap();
+        object.entry(key).or_insert(value.into());
+        args
+    }
+
+    fn formatted_title(tool: &str, extras: serde_json::Value) -> String {
+        format_tool_call_parts(tool, &formatting_args(tool, extras))
+    }
+
+    fn formatted_log(tool: &str, extras: serde_json::Value) -> String {
+        enrich_log_line(tool, &formatting_args(tool, extras))
+    }
+
+    fn assert_title(extras: serde_json::Value, expected: &str) {
+        let tool = expected.split('(').next().unwrap();
+        assert_eq!(formatted_title(tool, extras), expected);
+    }
+
+    fn assert_substrings(text: &str, cases: &[(&str, bool)]) {
+        for &(needle, present) in cases {
+            assert_eq!(text.contains(needle), present, "{needle:?} in {text}");
+        }
+    }
+
+    fn grep_with_secondaries(context_after: usize, format: fn(&str, Value) -> String) -> String {
+        let text = format(
+            "Grep",
+            json!({"path": "src/", "glob": "*.rs", "max_matches": 50,
+                "context_before": 2, "context_after": context_after}),
+        );
+        let needles = "path=\"src/\" glob=\"*.rs\" max_matches=50 context_before=2";
+        for needle in needles.split_whitespace() {
+            assert!(text.contains(needle), "{needle:?} in {text}");
+        }
+        text
+    }
+
+    fn capped_log(tool: &str, extras: serde_json::Value, cases: &[(&str, bool)]) -> String {
+        let line = formatted_log(tool, extras);
+        assert_substrings(&line, cases);
+        assert!(line.len() <= 200, "exceeds 200-char cap: {line}");
+        line
     }
 
     #[test]
     fn format_tool_call_parts_read_with_offset_limit() {
-        // Read with offset and limit.
-        let args = serde_json::json!({"file_path": "src/main.rs", "offset": 100, "limit": 50});
-        assert_eq!(
-            format_tool_call_parts("Read", &args),
-            "Read(file_path=\"src/main.rs\", offset=100, limit=50)"
+        let args = json!({"offset": 100, "limit": 50});
+        assert_title(
+            args,
+            "Read(file_path=\"src/main.rs\", offset=100, limit=50)",
         );
     }
 
     #[test]
     fn format_tool_call_parts_read_bare_no_secondaries() {
-        // Read with no offset/limit renders same as today.
-        let args = serde_json::json!({"file_path": "src/main.rs"});
-        assert_eq!(
-            format_tool_call_parts("Read", &args),
-            "Read(file_path=\"src/main.rs\")"
-        );
+        assert_title(json!({}), "Read(file_path=\"src/main.rs\")");
     }
 
     #[test]
     fn format_tool_call_parts_read_zero_secondaries_omitted() {
-        // Read with offset=0, limit=0 — both omitted.
-        let args = serde_json::json!({"file_path": "src/main.rs", "offset": 0, "limit": 0});
-        assert_eq!(
-            format_tool_call_parts("Read", &args),
-            "Read(file_path=\"src/main.rs\")"
-        );
-    }
-
-    #[test]
-    fn format_tool_call_parts_grep_with_all_secondaries() {
-        let args = serde_json::json!({
-            "pattern": "fn run",
-            "path": "src/",
-            "glob": "*.rs",
-            "max_matches": 50,
-            "context_before": 2,
-            "context_after": 3
-        });
-        let title = format_tool_call_parts("Grep", &args);
-        assert!(title.starts_with("Grep(pattern=\"fn run\""), "{title}");
-        assert!(title.contains("path=\"src/\""), "{title}");
-        assert!(title.contains("glob=\"*.rs\""), "{title}");
-        assert!(title.contains("max_matches=50"), "{title}");
-        assert!(title.contains("context_before=2"), "{title}");
-        assert!(title.contains("context_after=3"), "{title}");
+        let args = json!({"offset": 0, "limit": 0});
+        assert_title(args, "Read(file_path=\"src/main.rs\")");
     }
 
     #[test]
     fn format_tool_call_parts_grep_bare_pattern_only() {
-        // Grep with only pattern — no secondaries.
-        let args = serde_json::json!({"pattern": "fn run"});
-        assert_eq!(
-            format_tool_call_parts("Grep", &args),
-            "Grep(pattern=\"fn run\")"
-        );
+        assert_title(json!({}), "Grep(pattern=\"fn run\")");
     }
 
     #[test]
     fn format_tool_call_parts_grep_zero_secondaries_omitted() {
-        // Grep with zero context values — omitted.
-        let args = serde_json::json!({
-            "pattern": "fn run",
-            "context_before": 0,
-            "context_after": 0,
-            "max_matches": 0
-        });
-        assert_eq!(
-            format_tool_call_parts("Grep", &args),
-            "Grep(pattern=\"fn run\")"
-        );
+        let args = json!({"context_before": 0, "context_after": 0, "max_matches": 0});
+        assert_title(args, "Grep(pattern=\"fn run\")");
     }
 
     #[test]
     fn format_tool_call_parts_grep_empty_string_secondaries_omitted() {
-        // Grep with empty glob/path — omitted.
-        let args = serde_json::json!({
-            "pattern": "fn run",
-            "glob": "",
-            "path": ""
-        });
-        assert_eq!(
-            format_tool_call_parts("Grep", &args),
-            "Grep(pattern=\"fn run\")"
-        );
+        assert_title(json!({"glob": "", "path": ""}), "Grep(pattern=\"fn run\")");
+    }
+
+    #[test]
+    fn format_tool_call_parts_grep_with_all_secondaries() {
+        let title = grep_with_secondaries(3, formatted_title);
+        assert!(title.starts_with("Grep(pattern=\"fn run\""), "{title}");
+        assert!(title.contains("context_after=3"), "{title}");
     }
 
     #[test]
     fn format_tool_call_parts_long_grep_glob_truncated() {
         let long_glob = format!("*{}.rs", "x".repeat(300));
-        let args = serde_json::json!({"pattern": "fn run", "glob": &long_glob});
-        let title = format_tool_call_parts("Grep", &args);
+        let title = formatted_title("Grep", json!({"glob": &long_glob}));
         assert!(title.starts_with("Grep(pattern=\"fn run\""), "{title}");
-        assert!(title.contains("glob=\""), "{title}");
         // The glob value must be truncated; the full 300+ chars won't appear.
-        assert!(
-            !title.contains(&long_glob),
-            "long glob must be truncated: {title}"
-        );
+        assert_substrings(&title, &[("glob=\"", true), (&long_glob, false)]);
     }
 
     #[test]
     fn format_tool_call_parts_uses_file_path_key() {
-        // Read, Write, Edit must use file_path, not path.
-        let args = serde_json::json!({"file_path": "src/main.rs"});
-        assert_eq!(
-            format_tool_call_parts("Read", &args),
-            "Read(file_path=\"src/main.rs\")"
-        );
-        assert_eq!(
-            format_tool_call_parts("Write", &args),
-            "Write(file_path=\"src/main.rs\")"
-        );
-        assert_eq!(
-            format_tool_call_parts("Edit", &args),
-            "Edit(file_path=\"src/main.rs\")"
-        );
+        for tool in ["Read", "Write", "Edit"] {
+            assert_title(json!({}), &format!("{tool}(file_path=\"src/main.rs\")"));
+        }
     }
 
     #[test]
     fn format_tool_call_parts_landscape_and_done() {
-        assert_eq!(
-            format_tool_call_parts("Landscape", &serde_json::json!({"file_path": "Cargo.toml"})),
-            "Landscape(file_path=\"Cargo.toml\")"
-        );
-        // Landscape with depth.
-        assert_eq!(
-            format_tool_call_parts(
-                "Landscape",
-                &serde_json::json!({"file_path": "src", "depth": 2})
-            ),
-            "Landscape(file_path=\"src\", depth=2)"
-        );
-        assert_eq!(
-            format_tool_call_parts("Done", &serde_json::json!({"summary": "Fixed it"})),
-            "Done(summary=\"Fixed it\")"
-        );
+        let cargo = json!({"file_path": "Cargo.toml"});
+        let src = json!({"file_path": "src", "depth": 2});
+        for (args, expected) in [
+            (cargo, "Landscape(file_path=\"Cargo.toml\")"),
+            (src, "Landscape(file_path=\"src\", depth=2)"),
+            (json!({"summary": "Fixed it"}), "Done(summary=\"Fixed it\")"),
+        ] {
+            assert_title(args, expected);
+        }
         // Long Done summary is truncated.
-        let long = format_tool_call_parts("Done", &serde_json::json!({"summary": "x".repeat(300)}));
+        let long = formatted_title("Done", serde_json::json!({"summary": "x".repeat(300)}));
         assert!(long.len() < 200, "long summary must be truncated: {long}");
         assert!(long.starts_with("Done(summary=\""));
     }
@@ -2075,99 +2151,44 @@ mod tests {
     #[test]
     fn format_tool_call_parts_no_vestigial_web_fetch() {
         // WebFetch no longer exists; unrecognized tools get bare name.
-        assert_eq!(
-            format_tool_call_parts("WebFetch", &serde_json::json!({"url": "https://x.com"})),
-            "WebFetch"
-        );
+        assert_title(serde_json::json!({"url": "https://x.com"}), "WebFetch");
     }
 
     #[test]
     fn enrich_log_line_secondary_args() {
-        // Read with offset and limit.
-        let line = enrich_log_line(
-            "Read",
-            &serde_json::json!({"file_path": "foo.rs", "offset": 100, "limit": 50}),
-        );
-        assert!(line.contains("offset=100"), "{line}");
-        assert!(line.contains("limit=50"), "{line}");
-
-        // Read with zero offset/limit — omitted.
-        let line = enrich_log_line(
-            "Read",
-            &serde_json::json!({"file_path": "foo.rs", "offset": 0, "limit": 0}),
-        );
-        assert!(!line.contains("offset"), "{line}");
-        assert!(!line.contains("limit"), "{line}");
-
-        // Bash with timeout.
-        let line = enrich_log_line(
-            "Bash",
-            &serde_json::json!({"command": "make test", "timeout": 60}),
-        );
-        assert!(line.contains("timeout=60"), "{line}");
-        assert!(
-            line.contains("\"make test\""),
-            "primary must be quoted when extras present: {line}"
-        );
-
-        // Bash with zero timeout — omitted, no quoting.
-        let line = enrich_log_line(
-            "Bash",
-            &serde_json::json!({"command": "make test", "timeout": 0}),
-        );
-        assert!(!line.contains("timeout"), "{line}");
-        assert!(!line.contains('"'), "no extras → no quoting: {line}");
-
-        // Grep with path, glob, max_matches, context_before, context_after.
-        let line = enrich_log_line(
-            "Grep",
-            &serde_json::json!({
-                "pattern": "fn run",
-                "path": "src/",
-                "glob": "*.rs",
-                "max_matches": 50,
-                "context_before": 2,
-                "context_after": 0,
-            }),
-        );
-        assert!(line.contains("path=\"src/\""), "{line}");
-        assert!(line.contains("glob=\"*.rs\""), "{line}");
-        assert!(line.contains("max_matches=50"), "{line}");
-        assert!(line.contains("context_before=2"), "{line}");
-        assert!(
-            !line.contains("context_after"),
-            "zero context_after omitted: {line}"
-        );
-
-        // Glob with path.
-        let line = enrich_log_line(
-            "Glob",
-            &serde_json::json!({"pattern": "**/*.rs", "path": "src/"}),
-        );
-        assert!(line.contains("path=\"src/\""), "{line}");
-
-        // Glob without path.
-        let line = enrich_log_line("Glob", &serde_json::json!({"pattern": "**/*.rs"}));
-        assert!(!line.contains("path="), "{line}");
+        let read = |offset, limit| json!({"file_path": "foo.rs", "offset": offset, "limit": limit});
+        let bash = |timeout| json!({"command": "make test", "timeout": timeout});
+        let cases: [(_, _, &[(&str, bool)]); 6] = [
+            (
+                "Read",
+                read(100, 50),
+                &[("offset=100", true), ("limit=50", true)],
+            ),
+            ("Read", read(0, 0), &[("offset", false), ("limit", false)]),
+            (
+                "Bash",
+                bash(60),
+                &[("timeout=60", true), ("\"make test\"", true)],
+            ),
+            ("Bash", bash(0), &[("timeout", false), ("\"", false)]),
+            ("Glob", json!({"path": "src/"}), &[("path=\"src/\"", true)]),
+            ("Glob", json!({}), &[("path=", false)]),
+        ];
+        for (tool, args, expected) in cases {
+            assert_substrings(&formatted_log(tool, args), expected);
+        }
+        let line = grep_with_secondaries(0, formatted_log);
+        assert_substrings(&line, &[("context_after", false)]);
     }
 
     #[test]
     fn enrich_log_line_truncates_long_primary_before_extras() {
         // A very long Bash command should be truncated so timeout fits.
         let long_cmd = "echo ".repeat(50).trim().to_string();
-        let line = enrich_log_line(
+        capped_log(
             "Bash",
-            &serde_json::json!({"command": long_cmd, "timeout": 30}),
-        );
-        assert!(line.contains("timeout=30"), "timeout lost: {line}");
-        assert!(
-            line.contains("...\""),
-            "long primary should be truncated: {line}"
-        );
-        assert!(
-            line.len() <= 200,
-            "enriched line must fit the 200-char cap, got {}: {line}",
-            line.len()
+            json!({"command": long_cmd, "timeout": 30}),
+            &[("timeout=30", true), ("...\"", true)],
         );
     }
 
@@ -2177,82 +2198,42 @@ mod tests {
     /// `trunc(..., 200)`.
     #[test]
     fn enrich_log_line_suffix_exceeds_cap() {
-        let line = enrich_log_line(
+        let line = capped_log(
             "Grep",
-            &serde_json::json!({
-                "pattern": "fn run",
-                "max_matches": 50,
-                "glob": format!("*{}.rs", "x".repeat(300)),
-                "path": "crates/gremlins/src/clients",
-                "context_before": 2,
-                "context_after": 2,
-            }),
+            json!({"max_matches": 50, "glob": format!("*{}.rs", "x".repeat(300)),
+                "path": "crates/gremlins/src/clients", "context_before": 2, "context_after": 2}),
+            &[("max_matches=50", true), ("context_after=2", false)],
         );
         assert!(
             line.starts_with("\"...\" "),
-            "oversized suffix must use the quoted placeholder: {line}"
+            "expected quoted placeholder: {line}"
         );
-        assert!(
-            line.len() <= 200,
-            "enriched line must fit the 200-char cap, got {}: {line}",
-            line.len()
-        );
-        assert!(
-            line.contains("max_matches=50"),
-            "leading context values should survive truncation: {line}"
-        );
-        assert!(
-            !line.contains("context_after=2"),
-            "trailing context past the cap must be truncated: {line}"
-        );
+    }
+
+    fn assert_untruncated_secondary(tool: &str, key: &str, value: String, primary: &str) {
+        let line = capped_log(tool, json!({key: value}), &[]);
+        assert_eq!(line, format!("{primary:?} {key}={value:?}"));
     }
 
     #[test]
     fn enrich_log_line_keeps_long_grep_glob_untruncated() {
-        // A glob that exceeds the title cap must still be logged verbatim:
-        // logging applies only its own whole-line 200-char budget.
-        let glob = "y".repeat(150);
-        let line = enrich_log_line(
-            "Grep",
-            &serde_json::json!({ "pattern": "fn run", "glob": glob }),
-        );
-        let expected = format!("\"fn run\" glob={glob:?}");
-        assert_eq!(line, expected);
-        assert!(
-            line.len() <= 200,
-            "enriched line must fit the 200-char cap, got {}: {line}",
-            line.len()
-        );
+        // Values exceeding the title cap still fit the whole-line log budget.
+        assert_untruncated_secondary("Grep", "glob", "y".repeat(150), "fn run");
     }
 
     #[test]
     fn enrich_log_line_keeps_long_glob_path_untruncated() {
-        // Same regression for Glob's path secondary value.
-        let path = "z".repeat(150);
-        let line = enrich_log_line(
-            "Glob",
-            &serde_json::json!({ "pattern": "**/*.rs", "path": path }),
-        );
-        let expected = format!("\"**/*.rs\" path={path:?}");
-        assert_eq!(line, expected);
-        assert!(
-            line.len() <= 200,
-            "enriched line must fit the 200-char cap, got {}: {line}",
-            line.len()
-        );
+        assert_untruncated_secondary("Glob", "path", "z".repeat(150), "**/*.rs");
     }
 
     #[test]
     fn key_arg_includes_summary() {
-        assert_eq!(
-            key_arg(&serde_json::json!({"summary": "Completed task"})),
-            "Completed task"
-        );
         // summary is lower priority than file_path, command, pattern.
-        assert_eq!(
-            key_arg(&serde_json::json!({"file_path": "/tmp/x", "summary": "ignored"})),
-            "/tmp/x"
-        );
+        let summary = json!({"summary": "Completed task"});
+        let file = json!({"file_path": "/tmp/x", "summary": "ignored"});
+        for (args, expected) in [(summary, "Completed task"), (file, "/tmp/x")] {
+            assert_eq!(key_arg(&args), expected);
+        }
     }
 
     #[tokio::test]
@@ -2280,21 +2261,11 @@ mod tests {
     async fn oversized_prompt_fails_hard_before_any_request() {
         let _env = crate::test_support::EnvGuard::lock();
         crate::config::set_test_max_prompt_bytes(16);
-        let inner = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::text("should not run"),
-        ]]);
-        let model = inner.clone().erase();
+        let inner = Scripted::new([vec![MockStreamEvent::text("should not run")]]);
+        let model = inner.clone().erase("oversized-prompt");
         let prompt = "x".repeat(10_000);
 
-        let result = run_agent_loop(
-            model,
-            &prompt,
-            test_ctx(None, None),
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await;
+        let result = run_test_loop(model, &prompt, test_ctx(None, None)).await;
 
         match result {
             Err(ClientError::PromptTooLarge { limit, actual }) => {
@@ -2310,90 +2281,43 @@ mod tests {
         );
     }
 
-    /// A transport whose frames never resolve — the stream hangs forever.
-    #[derive(Clone)]
-    struct PendingTransport;
-
-    impl rig_core::driver::Transport<rig_core::test_utils::MockScript> for PendingTransport {
-        fn send(
-            &self,
-            _request: rig_core::completion::CompletionRequest,
-            _exchange: rig_core::driver::Exchange,
-        ) -> rig_core::driver::Opening<rig_core::test_utils::MockFrame> {
-            rig_core::driver::Opening::ready(rig_core::driver::Opened::new(
-                futures::stream::pending(),
-            ))
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn loop_idle_timeout_exhausts_timeout_retries() {
-        let ctx = test_ctx(None, None);
-        let cancel = CancelToken::new();
+        let mut fixture = LoopFixture::new();
+        set_idle_timeout(&mut fixture.ctx, 0.05);
         let model = rig_core::driver::Model::new(
             rig_core::test_utils::MockScript::default(),
             PendingTransport,
         )
         .erase();
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone(),
-            "hi",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-        // The stream hangs forever, so each turn hits the idle timeout
-        // (0.05 s). After 3 turn-level timeout retries (5 + 15 + 30 s) the
-        // fourth attempt exhausts the budget and returns RetryExhausted.
-        // Total wall-clock: 4 × 0.05 + 5 + 15 + 30 ≈ 50.3 s.
-        tokio::time::advance(Duration::from_secs(52)).await;
-        let err = handle.await.unwrap().unwrap_err();
-        assert!(
-            matches!(err, ClientError::RetryExhausted { .. }),
-            "expected ClientError::RetryExhausted after exhausted timeout retries, got {err:?}"
-        );
+        let handle = fixture.spawn_cancellable(model, "hi", CancelToken::new());
+        // Four 0.05s timeouts plus backoffs (5 + 15 + 30s) exhaust the budget.
+        assert_retry_exhausted(handle, 52, "timeout").await;
     }
 
     #[tokio::test]
     async fn loop_mid_tool_cancel_returns_runtime_without_waiting_for_tool() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("started");
-        let pidfile = dir.path().join("pid");
+        let fixture = LoopFixture::new();
+        let marker = fixture.path.join("started");
+        let pidfile = fixture.path.join("pid");
 
-        // A Bash tool call that records its PID and signals when it starts,
-        // then hangs until killed by the dropped join_all future.
-        // Uses a pure-bash infinite loop (while true; do :; done) so no
-        // child process is spawned — avoiding GNU Make jobserver pipe leaks
-        // that would keep `make -j` waiting forever.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "c1",
-                "Bash",
-                serde_json::json!({
-                    "command": format!(
-                        "echo $$ > {}; touch {}; while true; do :; done",
-                        pidfile.display(),
-                        marker.display()
-                    ),
-                    "timeout": 3600
-                }),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
+        // Record the PID and signal startup, then hang until join_all is dropped.
+        // Pure Bash avoids child processes leaking GNU Make jobserver pipes.
+        let model = Scripted::new([scripted_turn([MockStreamEvent::tool_call(
+            "c1",
+            "Bash",
+            serde_json::json!({
+                "command": format!(
+                    "echo $$ > {}; touch {}; while true; do :; done",
+                    pidfile.display(),
+                    marker.display()
+                ),
+                "timeout": 3600
+            }),
+        )])])
+        .erase("mid-tool-cancel");
         let cancel = CancelToken::new();
-
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "go",
-            ctx,
-            cancel.clone(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
+        let handle = fixture.spawn_cancellable(model, "go", cancel.clone());
 
         // Wait until the Bash child has started so the loop is in Phase 2.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2412,31 +2336,24 @@ mod tests {
 
         cancel.cancel();
 
-        // Cancellation must unblock the loop promptly instead of waiting for
-        // the (3600s) tool future to finish.
-        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        // Cancellation must not wait for the 3600s tool future.
+        let result = within_deadline(handle, "cancel must unblock the agent loop promptly")
             .await
-            .expect("cancel must unblock the agent loop promptly")
             .unwrap();
-        match result {
-            Err(ClientError::Cancelled) => {}
-            other => panic!("expected Cancelled, got: {other:?}"),
-        }
+        assert!(
+            matches!(result, Err(ClientError::Cancelled)),
+            "expected Cancelled, got: {result:?}"
+        );
 
-        // The dropped join_all future must have killed the Bash child.
-        // Poll until the pid is gone.
+        // Dropping join_all must kill and reap the Bash child.
         let reaped = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if !process_alive(pid) {
-                    break;
-                }
+            while process_alive(pid) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;
         if reaped.is_err() {
-            // Best-effort cleanup so a failed assertion does not orphan the
-            // child on the test host.
+            // Best-effort cleanup on failure.
             let _ = std::process::Command::new("kill")
                 .arg(pid.to_string())
                 .status();
@@ -2459,243 +2376,240 @@ mod tests {
             .unwrap_or(false)
     }
 
-    #[tokio::test]
-    async fn loop_tool_then_text() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("out.txt");
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": target.to_str().unwrap(),
-                        "content": "hello"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("wrote it"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.exit_code, 0);
-        assert_eq!(result.text_result.as_deref(), Some("wrote it"));
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
-        let events = result.events.unwrap();
-        assert!(events
-            .iter()
-            .any(|e| e["message"]["content"][0]["type"] == "tool_use"));
-        assert!(events
-            .iter()
-            .any(|e| e["message"]["content"][0]["type"] == "tool_result"));
+    /// Keeps the workspace alive through execution and request inspection.
+    struct LoopFixture {
+        _sandbox: tempfile::TempDir,
+        pub path: std::path::PathBuf,
+        ctx: RunContext,
+        model: ScriptedModel,
     }
 
-    /// A prior turn's structured `reasoning` item (with an id) must survive
-    /// into the reconstructed history so that a `function_call` referencing
-    /// it is re-serialized beside its reasoning item — not orphaned.
-    #[test]
-    fn assistant_tool_message_retains_reasoning_items() {
-        let reasoning = Reasoning {
-            text: "thinking hard".to_string(),
-            redacted: false,
-            native: None,
+    impl LoopFixture {
+        fn new() -> Self {
+            let sandbox = tempfile::tempdir().unwrap();
+            let path = sandbox.path().to_path_buf();
+            Self {
+                ctx: run_context(Some(path.clone()), None),
+                _sandbox: sandbox,
+                path,
+                model: named_mock("mock", []),
+            }
+        }
+
+        fn file(&self, name: &str, content: &str) -> std::path::PathBuf {
+            let path = self.path.join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+
+        fn artifacts(&mut self, paths: Vec<std::path::PathBuf>, budget: usize) {
+            self.ctx.expected_artifact_paths = paths;
+            self.ctx.reminder_budget = budget;
+            self.ctx.completion_nudge_budget = 0;
+        }
+
+        async fn finish_tools(
+            &mut self,
+            prompt: &str,
+            calls: impl IntoIterator<Item = MockStreamEvent>,
+            text: &str,
+        ) -> CompletedRun {
+            self.run(prompt, [scripted_turn(calls), reply_turn(text, "done")])
+                .await
+        }
+
+        async fn finish(&self, prompt: &str) -> CompletedRun {
+            self.run_with_opts(prompt, loop_opts(None)).await
+        }
+
+        async fn reply(&mut self, prompt: &str, text: &str, summary: &str) -> CompletedRun {
+            self.run(prompt, [reply_turn(text, summary)]).await
+        }
+
+        fn script_tools(&mut self, calls: impl IntoIterator<Item = MockStreamEvent>, text: &str) {
+            self.script([scripted_turn(calls), reply_turn(text, "done")]);
+        }
+
+        fn script(&mut self, turns: impl IntoIterator<Item = Vec<MockStreamEvent>>) {
+            let turns = turns
+                .into_iter()
+                .map(|events| {
+                    if events.is_empty() {
+                        vec![Step::Wait {
+                            started: Arc::new(tokio::sync::Notify::new()),
+                            release: Arc::new(tokio::sync::Notify::new()),
+                        }]
+                    } else {
+                        vec![Step::Events(events)]
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.model = ScriptedModel::from_steps("mock", turns);
+        }
+
+        async fn run_with_opts(&self, prompt: &str, opts: LoopOpts<'_>) -> CompletedRun {
+            run_agent_loop(
+                self.model.clone().erase(),
+                prompt,
+                self.ctx.clone(),
+                CancelToken::new(),
+                opts,
+                InteractiveSession::unattached(),
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn run(
+            &mut self,
+            prompt: &str,
+            turns: impl IntoIterator<Item = Vec<MockStreamEvent>>,
+        ) -> CompletedRun {
+            self.script(turns);
+            self.finish(prompt).await
+        }
+
+        fn spawn_cancellable(
+            &self,
+            model: DynModel<Completion>,
+            prompt: &'static str,
+            cancel: Arc<CancelToken>,
+        ) -> tokio::task::JoinHandle<Result<CompletedRun, ClientError>> {
+            tokio::spawn(run_agent_loop(
+                model,
+                prompt,
+                self.ctx.clone(),
+                cancel,
+                loop_opts(None),
+                InteractiveSession::unattached(),
+            ))
+        }
+
+        fn spawn(
+            &self,
+            prompt: &'static str,
+        ) -> tokio::task::JoinHandle<Result<CompletedRun, ClientError>> {
+            self.spawn_cancellable(self.model.clone().erase(), prompt, CancelToken::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_tool_then_text() {
+        let mut fixture = LoopFixture::new();
+        let target = fixture.path.join("out.txt");
+        let result = fixture
+            .finish_tools("write", [write_call("c1", &target, "hello")], "wrote it")
+            .await;
+        assert_eq!(result.exit_code, 0);
+        assert_text(&result, "wrote it");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        let events = result.events.unwrap();
+        assert!(!captured_kind(&events, "tool_use").is_empty());
+        assert!(!captured_kind(&events, "tool_result").is_empty());
+    }
+
+    fn reasoning_text(content: &AssistantContent) -> Option<&str> {
+        match content {
+            AssistantContent::Reasoning(r) => Some(&r.text),
+            AssistantContent::Text(t) if t.text == "thinking" => Some(&t.text),
+            _ => None,
+        }
+    }
+
+    fn captured_id(event: &serde_json::Value) -> &serde_json::Value {
+        &event["message"]["content"][0]["tool_use_id"]
+    }
+
+    macro_rules! first_matching {
+        ($items:expr, $pattern:pat $(if $guard:expr)? => $value:expr, $reason:literal) => {
+            $items.iter().find_map(|item| match item {
+                $pattern $(if $guard)? => Some($value),
+                _ => None,
+            }).expect($reason)
         };
+    }
+
+    fn assert_turns(result: &CompletedRun, turns: usize, reason: &str) {
+        let usage = result.token_usage.as_ref().unwrap();
+        assert_eq!(usage.turns, turns, "{reason}");
+    }
+
+    fn reasoning_message(
+        text: &str,
+        thinking: &str,
+        preserve: bool,
+    ) -> rig_core::completion::message::AssistantMessage {
+        let reasoning = Reasoning::new(thinking);
         let call = ToolCall::from_wire(
             "fc_item",
             ToolFunction::new(
                 ToolName::new("Read").unwrap(),
-                serde_json::json!({ "file_path": "/tmp/x" }),
+                serde_json::json!({"file_path":"/tmp/x"}),
             ),
         );
+        match assistant_tool_message(text, &[reasoning], &[call], preserve, None) {
+            Message::Assistant(message) => message,
+            _ => panic!("expected an assistant message"),
+        }
+    }
 
-        let message = assistant_tool_message(
-            "",
-            std::slice::from_ref(&reasoning),
-            std::slice::from_ref(&call),
-            true,
-            None,
-        );
-
-        let Message::Assistant(ref msg) = message else {
-            panic!("expected an assistant message");
-        };
+    /// Reconstructed history must retain reasoning beside its referencing tool call.
+    #[test]
+    fn assistant_tool_message_retains_reasoning_items() {
+        let msg = reasoning_message("", "thinking hard", true);
         assert_eq!(msg.content.len(), 2);
-        match &msg.content[0] {
-            AssistantContent::Reasoning(r) => {
-                assert_eq!(r.text, "thinking hard");
-            }
-            other => panic!("first item must be reasoning, got {other:?}"),
-        }
-        // The wire-form tool call must carry its provider id ("fc_item") so
-        // the back half of the test can assert it round-trips correctly.
-        match &msg.content[1] {
-            AssistantContent::ToolCall(tc) => {
-                let provider = tc
-                    .id
-                    .provider()
-                    .expect("wire-form call retains its provider id");
-                assert_eq!(provider.as_str(), "fc_item");
-            }
-            other => panic!("second item must be the tool call, got {other:?}"),
-        }
+        let reasoning = first_matching!(&msg.content[..1], AssistantContent::Reasoning(r) => r, "first item must be reasoning");
+        assert_eq!(reasoning.text, "thinking hard");
+        // The wire-form tool call must retain its provider id.
+        let call = first_matching!(&msg.content[1..2], AssistantContent::ToolCall(c) => c, "second item must be the tool call");
+        assert_equals(call.id.provider().map(|id| id.as_str()), ["fc_item"]);
     }
 
     #[test]
     fn assistant_tool_message_omits_reasoning_items_when_false() {
-        let reasoning = Reasoning {
-            text: "should be excluded".to_string(),
-            redacted: false,
-            native: None,
-        };
-        let call = ToolCall::from_wire(
-            "fc_item",
-            ToolFunction::new(
-                ToolName::new("Read").unwrap(),
-                serde_json::json!({ "file_path": "/tmp/x" }),
-            ),
-        );
-
-        let message = assistant_tool_message(
-            "some text",
-            std::slice::from_ref(&reasoning),
-            std::slice::from_ref(&call),
-            false,
-            None,
-        );
-
-        let Message::Assistant(ref msg) = message else {
-            panic!("expected an assistant message");
-        };
+        let msg = reasoning_message("some text", "should be excluded", false);
         assert_eq!(msg.content.len(), 2, "text and tool call, no reasoning");
-        match &msg.content[0] {
-            AssistantContent::Text(t) => assert_eq!(&t.text, "some text"),
-            other => panic!("first item must be text, got {other:?}"),
-        }
-        match &msg.content[1] {
-            AssistantContent::ToolCall(_) => {}
-            other => panic!("second item must be tool call, got {other:?}"),
-        }
+        let text = first_matching!(&msg.content[..1], AssistantContent::Text(t) => &t.text, "first item must be text");
+        assert_eq!(text, "some text");
+        first_matching!(&msg.content[1..2], AssistantContent::ToolCall(_) => (), "second item must be tool call");
     }
 
-    /// End-to-end: a turn that streams a structured `reasoning` item followed
-    /// by a `function_call` referencing it must replay that reasoning item on
-    /// the next request, so it is not orphaned in the reconstructed history.
+    async fn replayed_reasoning(preserve: bool, reasoning_id: &str) -> Vec<AssistantContent> {
+        let mut fixture = LoopFixture::new();
+        let file = fixture.file("x.txt", "content");
+        fixture.script([
+            scripted_turn([
+                MockStreamEvent::reasoning("thinking").with_reasoning_id(reasoning_id),
+                read_call("c1", &file),
+            ]),
+            finished_turn("done1", "done"),
+        ]);
+        let mut opts = loop_opts(None);
+        opts.preserve_reasoning_in_history = preserve;
+        let result = fixture.run_with_opts("read then finish", opts).await;
+        assert_eq!(result.exit_code, 0);
+        let requests = fixture.model.requests();
+        assert_eq!(requests.len(), 2);
+        first_matching!(requests[1].chat_history.iter().map(|m| m.as_ref()).collect::<Vec<_>>(),
+            Message::Assistant(message) => message.content.clone().into_iter().collect(),
+            "second request carries the prior assistant turn")
+    }
+
+    /// Replay reasoning before its referencing function call on the next request.
     #[tokio::test]
     async fn loop_replays_reasoning_item_beside_function_call() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-reasoning-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("x.txt");
-        std::fs::write(&f, "content").unwrap();
-
-        // Turn 0: reasoning (rs_1) then a Read tool call referencing it.
-        // Turn 1: Done. The second request must carry rs_1 beside the call.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::reasoning("thinking")
-                    .with_reasoning_id("rs_1"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Read",
-                    serde_json::json!({ "file_path": f.to_str().unwrap() }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({ "summary": "done" }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "read then finish",
-            ctx,
-            cancel,
-            loop_opts_preserve_reasoning(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.exit_code, 0);
-
-        let reqs = model.requests();
-        assert_eq!(reqs.len(), 2);
-        let second = &reqs[1];
-        let assistant = second
-            .chat_history
-            .iter()
-            .find(|m| matches!(m.as_ref(), Message::Assistant(_)))
-            .expect("second request carries the prior assistant turn");
-        let Message::Assistant(ref msg) = assistant.as_ref() else {
-            unreachable!()
-        };
-        // rig 0.46 replays another provider's reasoning block as plain text
-        // unless the wire accepts foreign reasoning; either way the reasoning
-        // text must lead the replayed turn. Pin the match to the expected
-        // text so a regression that drops reasoning while emitting unrelated
-        // text cannot pass.
-        let reasoning = msg.content.first().and_then(|c| match c {
-            AssistantContent::Reasoning(r) => Some(r.text.clone()),
-            AssistantContent::Text(t) if t.text == "thinking" => Some(t.text.clone()),
-            _ => None,
-        });
+        let content = replayed_reasoning(true, "rs_1").await;
+        // rig 0.46 may replay foreign reasoning as text; match the expected
+        // text so unrelated text cannot mask dropped reasoning.
+        let reasoning = content.first().and_then(reasoning_text);
         assert_eq!(
-            reasoning.as_deref(),
+            reasoning,
             Some("thinking"),
-            "reasoning text must survive into the replay: {msg:#?}"
+            "reasoning text must survive into the replay: {content:#?}"
         );
-        // The reasoning item must precede the referencing function_call in the
-        // replayed content so the call is not orphaned. Pin to the known
-        // reasoning text to prevent a false pass if reasoning is dropped.
-        let reasoning_at = msg.content.iter().position(|c| {
-            matches!(c, AssistantContent::Reasoning(_))
-                || matches!(c, AssistantContent::Text(t) if t.text == "thinking")
-        });
-        let call_at = msg
-            .content
+        // Known reasoning must precede the call, not leave it orphaned.
+        let reasoning_at = content.iter().position(|c| reasoning_text(c).is_some());
+        let call_at = content
             .iter()
             .position(|c| matches!(c, AssistantContent::ToolCall(_)));
         assert!(
@@ -2708,186 +2622,43 @@ mod tests {
         );
     }
 
-    /// End-to-end: with `preserve_reasoning_in_history = false`, a turn that
-    /// streams a structured `reasoning` item followed by a `function_call`
-    /// referencing it must omit the reasoning item from the replayed history
-    /// while keeping the text and tool calls — the reasoning content is only
-    /// needed in logs/metrics/TUI, not in re-sent input.
+    /// Disabling reasoning replay must retain tool calls but omit reasoning.
     #[tokio::test]
     async fn loop_omits_reasoning_item_from_replay_when_flag_false() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-omit-reasoning-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("x.txt");
-        std::fs::write(&f, "content").unwrap();
+        let content = replayed_reasoning(false, "rs_skip").await;
 
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::reasoning("thinking")
-                    .with_reasoning_id("rs_skip"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Read",
-                    serde_json::json!({ "file_path": f.to_str().unwrap() }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({ "summary": "done" }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "read then finish",
-            ctx,
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.exit_code, 0);
-
-        let reqs = model.requests();
-        assert_eq!(reqs.len(), 2);
-        let second = &reqs[1];
-        let assistant = second
-            .chat_history
-            .iter()
-            .find(|m| matches!(m.as_ref(), Message::Assistant(_)))
-            .expect("second request carries the prior assistant turn");
-        let Message::Assistant(ref msg) = assistant.as_ref() else {
-            unreachable!()
-        };
-
-        // The reasoning item must NOT appear in the replayed history.
         assert!(
-            !msg.content
+            !content
                 .iter()
                 .any(|c| matches!(c, AssistantContent::Reasoning(_))),
             "flag=false must omit reasoning items from replayed history"
         );
-        // The tool call must still be present.
-        let call = msg
-            .content
-            .iter()
-            .find(|c| matches!(c, AssistantContent::ToolCall(_)));
-        assert!(call.is_some(), "tool call must survive into the replay");
+        first_matching!(content, AssistantContent::ToolCall(_) => (),
+            "tool call must survive into the replay");
     }
 
-    /// A 429 on turn N must back off and retry turn N in place — not restart
-    /// the loop from turn 0 — and `turn_num` must count only completed turns.
+    /// Retry 429s in place, preserving history and counting only completed turns.
     #[tokio::test(start_paused = true)]
     async fn loop_429_retries_same_turn_without_losing_history() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-429-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("x.txt");
-        std::fs::write(&f, "content").unwrap();
-
-        // Turn 0: Read tool call (completes).
-        // Turn 1 attempt 1: text + tool call, then a 429 mid-stream error
-        // (retried — the partial text and tool call must be discarded).
-        // Turn 1 attempt 2: Done (completes).
-        let side_effect = dir.join("side.txt");
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
+        let fixture = retry_after_read(|dir| {
             vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Read",
-                    serde_json::json!({ "file_path": f.to_str().unwrap() }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("partial"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "w1",
-                    "Write",
-                    serde_json::json!({ "file_path": side_effect.to_str().unwrap(), "content": "x" }),
-                ),
-                rig_core::test_utils::MockStreamEvent::error("http://429: slow down"),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("recovered"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({ "summary": "done" }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "read then finish",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-        // Skip past the default turn-level schedule's first backoff (2s;
-        // schedule [2, 5, 10, 60, 120]).
-        tokio::time::advance(Duration::from_secs(3)).await;
-        let result = handle.await.unwrap().unwrap();
-
-        assert_eq!(result.text_result.as_deref(), Some("recovered"));
-
-        // The aborted turn's partial text and tool call must be discarded:
-        // no duplicated text and no tool side effect from the 429 turn.
+                MockStreamEvent::text("partial"),
+                write_call("w1", dir.join("side.txt"), "x"),
+                MockStreamEvent::error("http://429: slow down"),
+            ]
+        })
+        .await;
+        // Discard partial text and tools from the aborted 429 turn.
         assert!(
-            !side_effect.exists(),
+            !fixture.path.join("side.txt").exists(),
             "aborted turn's Write must not have executed"
         );
 
-        // Three requests: turn 0, turn 1 (429), turn 1 retry (Done).
-        assert_eq!(model.requests().len(), 3);
-
-        // The retried turn must carry the prior turn's history — the Read
-        // tool result from turn 0 must still be present in the final request.
-        let reqs = model.requests();
-        let final_req = reqs.last().unwrap();
-        let history = format!("{:?}", final_req.chat_history);
-        assert!(
-            history.contains("x.txt"),
-            "retried turn must retain turn 0 history, got: {history}"
-        );
-
-        // turn_num counts completed turns only: turn 0 + turn 1 = 2, not 3.
-        let usage = result.token_usage.unwrap();
-        assert_eq!(usage.turns, 2, "turn_num must exclude the retried attempt");
+        // The final retry must retain turn 0's Read result.
+        fixture.assert_request_text(2, "x.txt");
     }
 
-    /// A wire that fails `encode` once — a request error with no HTTP status,
-    /// which `default_classify` treats as retryable — then delegates to
-    /// [`MockScript`]. Exercises the `model.stream(builder)` `Err(e)` branch,
-    /// which the mid-stream 429 tests never reach.
+    /// Fail encode once with a retryable request error, then delegate to MockScript.
     #[derive(Clone)]
     struct FailingOnceWire {
         inner: rig_core::test_utils::MockScript,
@@ -2924,108 +2695,42 @@ mod tests {
         }
     }
 
-    /// A transport that records each request and answers with a single `Done`
-    /// turn, so the retried attempt can be observed to succeed.
-    #[derive(Clone)]
-    struct RecordingDoneTransport {
-        requests: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
-    }
-
-    impl rig_core::driver::Transport<FailingOnceWire> for RecordingDoneTransport {
-        fn send(
-            &self,
-            request: CompletionRequest,
-            _exchange: rig_core::driver::Exchange,
-        ) -> rig_core::driver::Opening<rig_core::test_utils::MockFrame> {
-            self.requests.lock().unwrap().push(request);
-            rig_core::driver::Opening::ready(rig_core::driver::Opened::new(futures::stream::iter(
-                [
-                    Ok(rig_core::test_utils::MockFrame::Event(
-                        rig_core::test_utils::MockStreamEvent::tool_call(
-                            "done1",
-                            "Done",
-                            serde_json::json!({"summary": "done"}),
-                        ),
-                    )),
-                    Ok(rig_core::test_utils::MockFrame::Event(
-                        rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-                    )),
-                ],
-            )))
-        }
-    }
-
-    /// An immediate `model.stream(builder)` failure — a request error with no
-    /// HTTP status, which `default_classify` treats as retryable — must back
-    /// off and re-execute the same turn, then succeed. This exercises the
-    /// `Err(e)` branch of the stream-open match, distinct from mid-stream
-    /// errors.
+    /// Stream-open errors must retry in place, distinct from mid-stream failures.
     #[tokio::test(start_paused = true)]
     async fn loop_immediate_stream_error_retries_same_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-immediate-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fixture = LoopFixture::new();
+        let transport = Scripted::new([finished_turn("done1", "done")]);
+        let requests = transport.clone();
         let model = rig_core::driver::Model::new(
             FailingOnceWire {
                 inner: rig_core::test_utils::MockScript::default(),
                 failed: Arc::new(AtomicBool::new(false)),
             },
-            RecordingDoneTransport {
-                requests: requests.clone(),
-            },
+            transport,
         )
         .erase();
 
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
+        let handle = fixture.spawn_cancellable(model, "finish", CancelToken::new());
+        // Skip the first 2s backoff (schedule: 2, 5, 10, 60, 120).
+        let result = advance_loop(handle, 3).await.unwrap();
 
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone(),
-            "finish",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-        // Skip past the default turn-level schedule's first backoff (2s;
-        // schedule [2, 5, 10, 60, 120]).
-        tokio::time::advance(Duration::from_secs(3)).await;
-        let result = handle.await.unwrap().unwrap();
+        assert_text(&result, "done");
 
-        assert_eq!(result.text_result.as_deref(), Some("done"));
-
-        // The failed encode never reaches the transport; only the retried
-        // attempt does, and it must carry the original prompt.
-        let recorded = requests.lock().unwrap();
+        // Only the retry reaches transport, carrying the original prompt.
+        let recorded = requests.requests();
         assert_eq!(
             recorded.len(),
             1,
             "only the retried attempt reaches the transport"
         );
-        let history = format!("{:?}", recorded[0].chat_history);
-        assert!(
-            history.contains("finish"),
-            "retried request must carry the original prompt, got: {history}"
-        );
+        assert_contains(format!("{:?}", recorded[0].chat_history), "finish");
 
-        // turn_num counts completed turns only: the failed attempt is excluded.
-        let usage = result.token_usage.unwrap();
-        assert_eq!(usage.turns, 1, "turn_num must exclude the retried attempt");
+        assert_turns(&result, 1, "turn_num must exclude the retried attempt");
     }
 
     #[tokio::test(start_paused = true)]
     async fn invocation_route_survives_stream_retry_and_target_change() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as E};
+        use rig_core::test_utils::MockStreamEvent as E;
 
         let run = format!("native-route-{}", uuid::Uuid::new_v4());
         let route = CorrId::new()
@@ -3041,27 +2746,19 @@ mod tests {
             route.stage_run_id()
         );
         // Headless producers are independent of whichever interactive target is current.
-        let session = InteractiveSession::unattached();
-        let model = MockCompletionModel::from_stream_turns([
+        let mut fixture = LoopFixture::new();
+        fixture.ctx = test_ctx(None, None);
+        fixture.script([
             vec![E::text("before retry"), E::error("http://429: slow down")],
-            vec![
-                E::text("after retry"),
-                E::tool_call("done", "Done", serde_json::json!({"summary": "done"})),
-                E::final_response_with_default_usage(),
-            ],
+            scripted_turn([E::text("after retry"), done_call("done", "done")]),
         ]);
-        let mut ctx = test_ctx(None, None);
-        ctx.params.gremlin_id = Some(run);
-        ctx.params.output_corr_id = Some(route.clone());
-        assert_eq!(ctx.params.clone().output_corr_id, Some(route.clone()));
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "finish",
-            ctx,
-            CancelToken::new(),
-            loop_opts(None),
-            session,
-        ));
+        fixture.ctx.params.gremlin_id = Some(run);
+        fixture.ctx.params.output_corr_id = Some(route.clone());
+        assert_eq!(
+            fixture.ctx.params.clone().output_corr_id,
+            Some(route.clone())
+        );
+        let handle = fixture.spawn("finish");
         let mut saw_retry = false;
         while !saw_retry {
             let Recv::Event(event) = rx.recv().await else {
@@ -3073,12 +2770,8 @@ mod tests {
         }
         let successor = sessions.next_session();
         assert_ne!(successor.snapshot().stage_run_id(), route.stage_run_id());
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(
-            handle.await.unwrap().unwrap().text_result.as_deref(),
-            Some("after retry")
-        );
-        assert_eq!(model.requests().len(), 2);
+        assert_text(&advance_loop(handle, 3).await.unwrap(), "after retry");
+        assert_eq!(fixture.model.requests().len(), 2);
         let mut saw_usage = false;
         let mut saw_text = false;
         while let Ok(event) = rx.try_recv() {
@@ -3090,19 +2783,26 @@ mod tests {
         assert!(saw_usage, "late usage must retain the invocation route");
     }
 
+    fn usage_tokens(usage: &UsageStats) -> [Option<u64>; 5] {
+        [
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+            usage.reasoning_tokens,
+        ]
+    }
+
     #[tokio::test]
     async fn native_chat_events_add_baseline_without_changing_local_accounting() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as E};
+        use rig_core::test_utils::MockStreamEvent as E;
 
         let run = format!("native-baseline-{}", uuid::Uuid::new_v4());
         let (_subscription, mut rx) = subscribe_run(&run);
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let mut fixture = LoopFixture::new();
+        fixture.script([vec![
             E::text("final prose"),
-            E::tool_call(
-                "done",
-                "Done",
-                serde_json::json!({"summary": "separate summary"}),
-            ),
+            done_call("done", "separate summary"),
             E::final_response(
                 Usage::new()
                     .input_tokens(100)
@@ -3112,9 +2812,9 @@ mod tests {
                     .reasoning_tokens(5),
             ),
         ]]);
-        let mut ctx = test_ctx(None, None);
-        ctx.params.gremlin_id = Some(run);
-        ctx.params.usage_baseline = Some(UsageStats {
+        fixture.ctx = test_ctx(None, None);
+        fixture.ctx.params.gremlin_id = Some(run);
+        fixture.ctx.params.usage_baseline = Some(UsageStats {
             prompt_tokens: Some(1000),
             completion_tokens: Some(2000),
             cached_input_tokens: Some(3000),
@@ -3122,29 +2822,17 @@ mod tests {
             reasoning_tokens: Some(5000),
             turns: 7,
         });
-        assert_eq!(ctx.params.clone().usage_baseline.unwrap().turns, 7);
-        let completed = run_agent_loop(
-            model.erase(),
-            "finish",
-            ctx,
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(completed.text_result.as_deref(), Some("final prose"));
-        assert_eq!(completed.summary.as_deref(), Some("separate summary"));
+        assert_eq!(fixture.ctx.params.clone().usage_baseline.unwrap().turns, 7);
+        let completed = fixture.finish("finish").await;
+        assert_text(&completed, "final prose");
+        assert_summary(&completed, "separate summary");
         let local = completed.token_usage.unwrap();
         assert_eq!(local.turns, 1);
-        assert_eq!(local.prompt_tokens, Some(100));
-        assert_eq!(local.completion_tokens, Some(20));
-        assert_eq!(local.cached_input_tokens, Some(30));
-        assert_eq!(local.cache_creation_input_tokens, Some(40));
-        assert_eq!(local.reasoning_tokens, Some(5));
-        let mut saw_done = false;
-        let mut saw_turn = false;
-        let mut saw_live = false;
+        assert_equals(
+            usage_tokens(&local),
+            [Some(100), Some(20), Some(30), Some(40), Some(5)],
+        );
+        let mut seen = [false; 3];
         while let Ok(event) = rx.try_recv() {
             let usage = match event.kind() {
                 EventKind::Done {
@@ -3154,11 +2842,11 @@ mod tests {
                 } => {
                     assert_eq!(text, "final prose");
                     assert_eq!(summary, "separate summary");
-                    saw_done = true;
+                    seen[0] = true;
                     usage.as_ref().unwrap()
                 }
                 EventKind::TurnComplete { totals, .. } => {
-                    saw_turn = true;
+                    seen[1] = true;
                     totals.as_ref().unwrap()
                 }
                 EventKind::TokenUsage {
@@ -3169,284 +2857,112 @@ mod tests {
                 } => {
                     assert_eq!(*last_prompt_tokens, local.prompt_tokens);
                     assert_eq!(*last_cached_input_tokens, local.cached_input_tokens);
-                    saw_live = true;
+                    seen[2] = true;
                     usage
                 }
                 _ => continue,
             };
             assert_eq!(usage.turns, 8);
-            assert_eq!(
-                usage.prompt_tokens,
-                Some(1000 + local.prompt_tokens.unwrap_or(0))
-            );
-            assert_eq!(
-                usage.completion_tokens,
-                Some(2000 + local.completion_tokens.unwrap_or(0))
-            );
-            assert_eq!(
-                usage.cached_input_tokens,
-                Some(3000 + local.cached_input_tokens.unwrap_or(0))
-            );
-            assert_eq!(
-                usage.cache_creation_input_tokens,
-                Some(4000 + local.cache_creation_input_tokens.unwrap_or(0))
-            );
-            assert_eq!(
-                usage.reasoning_tokens,
-                Some(5000 + local.reasoning_tokens.unwrap_or(0))
+            assert_equals(
+                usage_tokens(usage),
+                usage_tokens(&local)
+                    .into_iter()
+                    .zip([1000, 2000, 3000, 4000, 5000])
+                    .map(|(local, baseline)| Some(baseline + local.unwrap_or(0))),
             );
         }
-        assert!(saw_done && saw_turn && saw_live);
+        assert!(seen.into_iter().all(|seen| seen));
     }
 
-    /// A cancel token set during the turn-level backoff must abandon the
-    /// retry immediately rather than sleeping out the full backoff window.
-    #[tokio::test(start_paused = true)]
-    async fn loop_429_backoff_observes_cancellation() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-429-cancel-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::error("http://429: slow down"),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "boom",
-            ctx.clone(),
-            cancel.clone(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-
-        // Let the loop reach the retry backoff, then cancel mid-sleep.
-        tokio::time::advance(Duration::from_millis(500)).await;
-        cancel.cancel();
-        tokio::time::advance(Duration::from_millis(500)).await;
-
-        let result = handle.await.unwrap();
-        match result {
-            Err(ClientError::Cancelled) => {}
-            other => panic!("expected cancellation, got: {other:?}"),
-        }
-    }
-
-    /// When turn-level 429 retries are exhausted, the error must surface as
-    /// `RetryExhausted` so callers do not mistake it for a still-retryable
-    /// transient error.
-    #[tokio::test(start_paused = true)]
-    async fn loop_429_exhausted_retries_returns_retry_exhausted() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-429-exhaust-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Every attempt returns 429 — the mock repeats the last turn.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::error("http://429: slow down"),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "boom",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-        // Advance past all five turn-level backoffs:
-        // 2 + 5 + 10 + 60 + 120 = 197 s.
-        tokio::time::advance(Duration::from_secs(200)).await;
-        let err = handle.await.unwrap().unwrap_err();
+    async fn assert_retry_exhausted(
+        handle: tokio::task::JoinHandle<Result<CompletedRun, ClientError>>,
+        seconds: u64,
+        kind: &str,
+    ) {
+        let err = advance_loop(handle, seconds).await.unwrap_err();
         assert!(
             matches!(err, ClientError::RetryExhausted { .. }),
-            "expected ClientError::RetryExhausted after exhausted turn retries, got {err:?}"
+            "expected ClientError::RetryExhausted after exhausted {kind} retries, got {err:?}"
         );
     }
 
-    /// A timeout on turn N must back off and retry turn N in place — not
-    /// restart the loop from turn 0 — and `turn_num` must count only
-    /// completed turns.
-    #[tokio::test(start_paused = true)]
-    async fn loop_timeout_retries_same_turn_without_losing_history() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-timeout-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("x.txt");
-        std::fs::write(&f, "content").unwrap();
-
-        // Turn 0: Read tool call (completes).
-        // Turn 1 attempt 1: hangs (idle timeout fires) — retried.
-        // Turn 1 attempt 2: Done (completes).
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Read",
-                    serde_json::json!({ "file_path": f.to_str().unwrap() }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            // This stream never produces an event — it hangs until the idle
-            // timeout fires.
-            vec![],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("recovered"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({ "summary": "done" }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        // Short idle timeout so we don't need huge advances.
-        ctx.idle_timeout = 0.1;
-        ctx.params.idle_timeout = Some(0.1);
-        let cancel = CancelToken::new();
-
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "read then finish",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-        // Advance to let turn 0 complete, then the timeout fires (0.1 s),
-        // then the turn-level backoff runs (2 s), then turn 1 retry
-        // completes.
-        tokio::time::advance(Duration::from_secs(5)).await;
-        let result = handle.await.unwrap().unwrap();
-
-        assert_eq!(result.text_result.as_deref(), Some("recovered"));
-
-        // Three requests: turn 0, turn 1 (timeout), turn 1 retry (Done).
-        assert_eq!(model.requests().len(), 3);
-
-        // turn_num counts completed turns only: turn 0 + turn 1 = 2.
-        let usage = result.token_usage.unwrap();
-        assert_eq!(
-            usage.turns, 2,
-            "turn_num must exclude the timed-out attempt"
-        );
+    async fn advance_loop(
+        handle: tokio::task::JoinHandle<Result<CompletedRun, ClientError>>,
+        seconds: u64,
+    ) -> Result<CompletedRun, ClientError> {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        handle.await.unwrap()
     }
 
-    /// A cancel token set during the timeout backoff must abandon the retry
-    /// immediately.
-    #[tokio::test(start_paused = true)]
-    async fn loop_timeout_backoff_observes_cancellation() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-timeout-cancel-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Empty stream — hangs until timeout.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 0.1;
-        ctx.params.idle_timeout = Some(0.1);
+    async fn cancel_during_backoff(events: Vec<MockStreamEvent>, timeout: f64) {
+        let mut fixture = LoopFixture::new();
+        fixture.script([events]);
+        set_idle_timeout(&mut fixture.ctx, timeout);
         let cancel = CancelToken::new();
-
-        let handle = tokio::spawn(run_agent_loop(
-            model.clone().erase(),
-            "boom",
-            ctx.clone(),
-            cancel.clone(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        ));
-
-        // Let the idle timeout fire (0.1 s), then cancel during backoff.
+        let handle =
+            fixture.spawn_cancellable(fixture.model.clone().erase(), "boom", cancel.clone());
         tokio::time::advance(Duration::from_millis(500)).await;
         cancel.cancel();
         tokio::time::advance(Duration::from_millis(500)).await;
-
         let result = handle.await.unwrap();
-        match result {
-            Err(ClientError::Cancelled) => {}
-            other => panic!("expected cancellation, got: {other:?}"),
-        }
+        assert!(
+            matches!(result, Err(ClientError::Cancelled)),
+            "expected cancellation, got: {result:?}"
+        );
     }
 
-    /// The `Done` summary must survive alongside streamed text: when the
-    /// model streams a final message and then calls `Done(summary)`, the
-    /// returned `CompletedRun` carries both the streamed text (as
-    /// `text_result`) and the summary (as `summary`), distinctly.
+    /// Cancellation must interrupt the turn-level backoff.
+    #[tokio::test(start_paused = true)]
+    async fn loop_429_backoff_observes_cancellation() {
+        cancel_during_backoff(vec![MockStreamEvent::error("http://429: slow down")], 5.0).await;
+    }
+
+    /// Exhausted 429 retries must surface as RetryExhausted, not a transient error.
+    #[tokio::test(start_paused = true)]
+    async fn loop_429_exhausted_retries_returns_retry_exhausted() {
+        // Every attempt, including all five retries, returns 429.
+        let mut fixture = LoopFixture::new();
+        fixture.script((0..6).map(|_| vec![MockStreamEvent::error("http://429: slow down")]));
+        let handle = fixture.spawn("boom");
+        // Skip all five backoffs: 2 + 5 + 10 + 60 + 120 = 197s.
+        assert_retry_exhausted(handle, 200, "turn").await;
+    }
+
+    async fn retry_after_read(
+        error: impl FnOnce(&std::path::Path) -> Vec<MockStreamEvent>,
+    ) -> LoopFixture {
+        let mut fixture = LoopFixture::new();
+        let file = fixture.file("x.txt", "content");
+        let failed = error(&fixture.path);
+        fixture.script([
+            scripted_turn([read_call("c1", &file)]),
+            failed,
+            reply_turn("recovered", "done"),
+        ]);
+        set_idle_timeout(&mut fixture.ctx, 0.1);
+        let handle = fixture.spawn("read then finish");
+        let result = advance_loop(handle, 5).await.unwrap();
+        assert_text(&result, "recovered");
+        assert_eq!(fixture.model.requests().len(), 3);
+        assert_turns(&result, 2, "turn_num must exclude the retried attempt");
+        fixture
+    }
+
+    /// Timeout retries preserve history and count only completed turns.
+    #[tokio::test(start_paused = true)]
+    async fn loop_timeout_retries_same_turn_without_losing_history() {
+        retry_after_read(|_| vec![]).await;
+    }
+
+    /// Cancellation must interrupt the timeout backoff.
+    #[tokio::test(start_paused = true)]
+    async fn loop_timeout_backoff_observes_cancellation() {
+        cancel_during_backoff(vec![], 0.1).await;
+    }
+
     #[tokio::test]
     async fn loop_done_summary_survives_alongside_streamed_text() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-summary-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::text("here is my full answer"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "answered the question"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "hi",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        // Streamed text remains authoritative for the response body.
-        assert_eq!(
-            result.text_result.as_deref(),
-            Some("here is my full answer")
-        );
-        // The summary is preserved distinctly, not discarded.
-        assert_eq!(result.summary.as_deref(), Some("answered the question"));
+        assert_done_response("here is my full answer", "answered the question").await;
     }
 
     /// When the model calls `Done(summary)` without streaming any text, the
@@ -3454,230 +2970,61 @@ mod tests {
     /// is also carried as the distinct summary field.
     #[tokio::test]
     async fn loop_done_summary_fallback_when_no_streamed_text() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-summary-fb-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        assert_done_response("", "did the thing").await;
+    }
 
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "did the thing"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "hi",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("did the thing"));
-        assert_eq!(result.summary.as_deref(), Some("did the thing"));
+    async fn assert_done_response(text: &str, summary: &str) {
+        let turn = if text.is_empty() {
+            finished_turn("done1", summary)
+        } else {
+            reply_turn(text, summary)
+        };
+        let result = LoopFixture::new().run("hi", [turn]).await;
+        assert_text(&result, if text.is_empty() { summary } else { text });
+        assert_summary(&result, summary);
     }
 
     #[tokio::test]
     async fn loop_bash_tool_uses_cwd() {
-        // Reproduction: a Bash tool call issued by the model must run inside
-        // the gremlin worktree (cwd), not the process's own current directory.
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-cwd-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("marker.txt"), "in-worktree").unwrap();
+        let mut fixture = LoopFixture::new();
+        fixture.file("marker.txt", "in-worktree");
 
-        // Use a relative Bash command so any cwd mishandling shows up: `pwd`
-        // must resolve to `dir`, not the process cwd.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Bash",
-                    serde_json::json!({ "command": "pwd; ls" }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("saw it"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "where am i",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
+        let result = fixture
+            .finish_tools("where am i", [bash_call("c1", "pwd; ls")], "saw it")
+            .await;
         let events = result.events.unwrap();
-        let result_evt = events
-            .iter()
-            .find(|e| e["message"]["content"][0]["type"] == "tool_result")
-            .unwrap();
-        let content = result_evt["message"]["content"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(
-            content.contains(dir.to_str().unwrap()),
-            "Bash tool should run in cwd={}, got: {content}",
-            dir.display()
-        );
-        assert!(
-            content.contains("marker.txt"),
-            "Bash `ls` should see worktree marker, got: {content}"
-        );
+        let content = first_tool_result(&events);
+        assert_contains(content, fixture.path.to_str().unwrap());
+        assert_contains(content, "marker.txt");
     }
 
     #[tokio::test]
     async fn loop_filtered_tool_refused() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-filter-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("must-not-exist.txt");
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": target.to_str().unwrap(),
-                        "content": "nope"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("blocked"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let filter = vec!["Read".to_string()];
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(Some(&filter)),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
+        let mut fixture = LoopFixture::new();
+        let target = fixture.path.join("must-not-exist.txt");
+        fixture.script_tools([write_call("c1", &target, "nope")], "blocked");
+        let filter = ["Read".to_string()];
+        let result = fixture
+            .run_with_opts("write", loop_opts(Some(&filter)))
+            .await;
         assert!(!target.exists());
-        let events = result.events.unwrap();
-        let result_evt = events
-            .iter()
-            .find(|e| e["message"]["content"][0]["type"] == "tool_result")
-            .unwrap();
-        let content = result_evt["message"]["content"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(content.contains("unknown tool"));
-        let reqs = model.requests();
-        let history: Vec<&Message> = reqs[1].chat_history.iter().map(|m| m.as_ref()).collect();
+        assert_contains(first_tool_result(&result.events.unwrap()), "unknown tool");
         // Denied calls appear in history as tool results.
-        let history_debug = format!("{:?}", history);
-        assert!(
-            history_debug.contains("Write"),
-            "denied call must appear in history: {history_debug}"
-        );
+        fixture.assert_request_text(1, "Write");
     }
 
     #[tokio::test]
     async fn loop_writes_audit_jsonl() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-audit-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let raw = dir.join("run.jsonl");
-        let target = dir.join("out.txt");
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": target.to_str().unwrap(),
-                        "content": "x"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("ok"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), Some(raw.clone()));
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        let audit = dir.join("run.audit.jsonl");
+        let mut fixture = LoopFixture::new();
+        fixture.ctx = run_context(
+            Some(fixture.path.clone()),
+            Some(fixture.path.join("run.jsonl")),
+        );
+        let target = fixture.path.join("out.txt");
+        fixture
+            .finish_tools("write", [write_call("c1", &target, "x")], "ok")
+            .await;
+        let audit = fixture.path.join("run.audit.jsonl");
         assert!(audit.exists());
         let entry: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&audit).unwrap()).unwrap();
@@ -3687,274 +3034,64 @@ mod tests {
 
     #[tokio::test]
     async fn loop_concurrent_multi_tool_in_one_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-conc-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f1 = dir.join("a.txt");
-        let f2 = dir.join("b.txt");
-        std::fs::write(&f1, "alpha").unwrap();
-        std::fs::write(&f2, "beta").unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Read",
-                    serde_json::json!({"file_path": f1.to_str().unwrap()}),
-                ),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c2",
-                    "Read",
-                    serde_json::json!({"file_path": f2.to_str().unwrap()}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("both read"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "read both",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("both read"));
+        let mut fixture = LoopFixture::new();
+        let calls = [
+            read_call("c1", fixture.file("a.txt", "alpha")),
+            read_call("c2", fixture.file("b.txt", "beta")),
+        ];
+        let result = fixture.finish_tools("read both", calls, "both read").await;
+        assert_text(&result, "both read");
         let events = result.events.unwrap();
-        // Two tool_use events, then two tool_result events, in order
-        let tool_uses: Vec<_> = events
-            .iter()
-            .filter(|e| e["message"]["content"][0]["type"] == "tool_use")
-            .collect();
-        assert_eq!(tool_uses.len(), 2);
-        assert_eq!(tool_uses[0]["message"]["content"][0]["id"], "c1");
-        assert_eq!(tool_uses[1]["message"]["content"][0]["id"], "c2");
-        let results: Vec<_> = events
-            .iter()
-            .filter(|e| e["message"]["content"][0]["type"] == "tool_result")
-            .collect();
-        assert_eq!(results.len(), 2);
-        assert!(results[0]["message"]["content"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("alpha"));
-        assert!(results[1]["message"]["content"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("beta"));
+        assert_tool_fields(&events, "tool_use", "id", &["c1", "c2"]);
+        assert_result_contents(&events, &["alpha", "beta"]);
     }
 
     #[tokio::test]
     async fn loop_concurrent_mixed_tools_with_failure() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-mixed-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let read_file = dir.join("readme.txt");
-        let write_file = dir.join("out.txt");
-        std::fs::write(&read_file, "before").unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "r1",
-                    "Read",
-                    serde_json::json!({"file_path": read_file.to_str().unwrap()}),
-                ),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "w1",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": write_file.to_str().unwrap(),
-                        "content": "mixed"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "b1",
-                    "Bash",
-                    serde_json::json!({"command": "exit 1"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("done"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "mix",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("done"));
+        let mut fixture = LoopFixture::new();
+        let write_file = fixture.path.join("out.txt");
+        let calls = [
+            read_call("r1", fixture.file("readme.txt", "before")),
+            write_call("w1", &write_file, "mixed"),
+            bash_call("b1", "exit 1"),
+        ];
+        let result = fixture.finish_tools("mix", calls, "done").await;
+        assert_text(&result, "done");
         let events = result.events.unwrap();
-        let tool_uses: Vec<_> = events
-            .iter()
-            .filter(|e| e["message"]["content"][0]["type"] == "tool_use")
-            .collect();
-        assert_eq!(tool_uses.len(), 3);
-        assert_eq!(tool_uses[0]["message"]["content"][0]["name"], "Read");
-        assert_eq!(tool_uses[1]["message"]["content"][0]["name"], "Write");
-        assert_eq!(tool_uses[2]["message"]["content"][0]["name"], "Bash");
-        let results: Vec<_> = events
-            .iter()
-            .filter(|e| e["message"]["content"][0]["type"] == "tool_result")
-            .collect();
-        assert_eq!(results.len(), 3);
-        // Read result contains "before"
-        assert!(results[0]["message"]["content"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("before"));
-        // Write result confirms write
+        assert_tool_fields(&events, "tool_use", "name", &["Read", "Write", "Bash"]);
+        assert_result_contents(&events, &["before", "OK", "[exit 1]"]);
         assert_eq!(
-            results[1]["message"]["content"][0]["content"]
-                .as_str()
-                .unwrap(),
+            captured_content(captured_kind(&events, "tool_result")[1]),
             "OK"
         );
-        // Bash result contains exit failure info
-        let bash_content = results[2]["message"]["content"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(
-            bash_content.contains("[exit 1]"),
-            "bash failure not as expected: {bash_content}"
-        );
-        // All three tool_results map to their ids
-        assert_eq!(results[0]["message"]["content"][0]["tool_use_id"], "r1");
-        assert_eq!(results[1]["message"]["content"][0]["tool_use_id"], "w1");
-        assert_eq!(results[2]["message"]["content"][0]["tool_use_id"], "b1");
-        // Write actually happened
+        assert_tool_fields(&events, "tool_result", "tool_use_id", &["r1", "w1", "b1"]);
         assert_eq!(std::fs::read_to_string(&write_file).unwrap(), "mixed");
+    }
+
+    fn assert_result_contents(events: &[serde_json::Value], expected: &[&str]) {
+        let results = captured_kind(events, "tool_result");
+        assert_eq!(results.len(), expected.len());
+        for (result, text) in results.iter().zip(expected) {
+            assert_contains(captured_content(result), text);
+        }
     }
 
     #[tokio::test]
     async fn loop_system_prompt_injected_as_preamble() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-sys-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::text("ok"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "done"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.params.system_prompt = Some("you are a harness".into());
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "hi",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("ok"));
-
-        let requests = model.requests();
-        assert!(!requests.is_empty());
-        for req in requests {
-            match req.chat_history.first().map(|m| m.as_ref()) {
-                Some(Message::System { content }) => assert_eq!(content, "you are a harness"),
-                other => panic!("system prompt must lead the history, got: {other:?}"),
-            }
+        let fixture = preamble_scenario(Some("you are a harness")).await;
+        for req in fixture.model.requests() {
+            assert_equals(
+                req.chat_history.first().map(|message| message.as_ref()),
+                [&Message::system("you are a harness")],
+            );
         }
     }
 
     #[tokio::test]
     async fn loop_no_system_preamble_injected() {
         // With no system_prompt set, the harness must not inject a preamble.
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-nosys-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::text("ok"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "done"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "hi",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("ok"));
-
-        for req in model.requests() {
+        let fixture = preamble_scenario(None).await;
+        for req in fixture.model.requests() {
             assert!(
                 req.system_instructions().is_none(),
                 "harness must not inject preamble"
@@ -3967,70 +3104,27 @@ mod tests {
         }
     }
 
+    async fn preamble_scenario(prompt: Option<&str>) -> LoopFixture {
+        let mut fixture = LoopFixture::new();
+        fixture.ctx.params.system_prompt = prompt.map(str::to_owned);
+        assert_text(&fixture.reply("hi", "ok", "done").await, "ok");
+        assert!(!fixture.model.requests().is_empty());
+        fixture
+    }
+
     #[tokio::test]
     async fn reminder_writes_missing_artifact_on_second_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-remind-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("expected.md");
+        let mut fixture = LoopFixture::new();
+        let target = fixture.path.join("expected.md");
+        fixture.artifacts(vec![target.clone()], 1);
 
-        // Turn 1: text-only, no tool calls → triggers reminder.
-        // Turn 2: Write tool call → writes the file.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("here is the content"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": target.to_str().unwrap(),
-                        "content": "written after reminder"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("done"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.expected_artifact_paths = vec![target.clone()];
-        ctx.reminder_budget = 1;
-        ctx.completion_nudge_budget = 0;
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("done"));
+        let turns = [
+            reply_turn("here is the content", "done"),
+            scripted_turn([write_call("c1", &target, "written after reminder")]),
+            reply_turn("done", "done"),
+        ];
+        let result = fixture.run("write", turns).await;
+        assert_text(&result, "done");
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "written after reminder"
@@ -4039,112 +3133,40 @@ mod tests {
 
     #[tokio::test]
     async fn reminder_exhausted_still_returns_when_missing() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-remind-exh-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("never-written.md");
+        let mut fixture = LoopFixture::new();
+        let target = fixture.path.join("never-written.md");
+        fixture.artifacts(vec![target.clone()], 1);
 
-        // Turn 1: text-only → reminder injected.
-        // Turn 2: text-only again → budget exhausted (reminder + nudge both 0),
-        // falls through and returns.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("first try"),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("still no write"),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.expected_artifact_paths = vec![target.clone()];
-        ctx.reminder_budget = 1;
-        ctx.completion_nudge_budget = 0;
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
+        let result = fixture
+            .run("write", ["first try", "still no write"].map(text_turn))
+            .await;
         // Returns normally — file is still missing (Python verify_produced catches it).
-        assert_eq!(result.text_result.as_deref(), Some("still no write"));
+        assert_text(&result, "still no write");
         assert!(!target.exists());
     }
 
     #[tokio::test]
     async fn completion_nudge_then_done() {
-        // Positive completion-nudge budget: text-only turn gets a nudge,
-        // model responds with Done on the next turn.
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-nudge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut fixture = LoopFixture::new();
+        fixture.ctx.completion_nudge_budget = 1;
 
-        // Turn 1: text-only → triggers completion nudge.
-        // Turn 2: Done call → completes.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("thinking..."),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("all done"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "completed task"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.completion_nudge_budget = 1;
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "do it",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        // Done succeeds; text is non-empty so it's the result.
-        assert_eq!(result.text_result.as_deref(), Some("all done"));
-        // Two requests: initial turn + post-nudge turn.
-        assert_eq!(model.requests().len(), 2);
-        // Verify the nudge was recorded in captured events.
+        let result = fixture
+            .run(
+                "do it",
+                [
+                    text_turn("thinking..."),
+                    reply_turn("all done", "completed task"),
+                ],
+            )
+            .await;
+        assert_text(&result, "all done");
+        assert_eq!(fixture.model.requests().len(), 2);
         let events = result.events.unwrap();
-        let nudge_evt = events.iter().find(|e| {
-            e["type"] == "reminder"
+        assert!(
+            events.iter().any(|e| e["type"] == "reminder"
                 && e["message"]
                     .as_str()
-                    .is_some_and(|m| m.contains("call the Done tool"))
-        });
-        assert!(
-            nudge_evt.is_some(),
+                    .is_some_and(|m| m.contains("call the Done tool"))),
             "completion nudge must appear in captured events"
         );
     }
@@ -4152,322 +3174,173 @@ mod tests {
     #[tokio::test]
     async fn mixed_done_with_other_tools_is_rejected() {
         let _env = crate::test_support::EnvGuard::lock();
-        // Done mixed with other tool calls in the same turn must be
-        // rejected with an error; no tools from that turn may execute.
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-mixed-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("out.txt");
+        let mut fixture = LoopFixture::new();
+        let target = fixture.path.join("out.txt");
 
-        // Turn 1: Write + Done mixed → rejected, nothing executes.
-        // Turn 2: Write solo → writes the file.
-        // Turn 3: Done solo → completes.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": target.to_str().unwrap(),
-                        "content": "hello"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "mixed"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c2",
-                    "Write",
-                    serde_json::json!({
-                        "file_path": target.to_str().unwrap(),
-                        "content": "hello"
-                    }),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("done"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done2",
-                    "Done",
-                    serde_json::json!({"summary": "done after fix"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        // File was written on the retry, not in the mixed turn.
+        let turns = [
+            scripted_turn([
+                write_call("c1", &target, "hello"),
+                done_call("done1", "mixed"),
+            ]),
+            scripted_turn([write_call("c2", &target, "hello")]),
+            reply_turn("done", "done after fix"),
+        ];
+        let result = fixture.run("write", turns).await;
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
-        assert_eq!(result.text_result.as_deref(), Some("done"));
-        // The Done error was recorded in captured events.
+        assert_text(&result, "done");
         let events = result.events.unwrap();
-        let done_error = events.iter().find(|e| {
-            e["message"]["content"][0]["type"] == "tool_result"
-                && e["message"]["content"][0]["tool_use_id"] == "done1"
-        });
         assert!(
-            done_error.is_none(),
+            !captured_kind(&events, "tool_result")
+                .iter()
+                .any(|e| captured_id(e) == "done1"),
             "mixed-turn Done does not produce a captured tool result — the rejection is in history only"
         );
-        // The Write also did not produce a captured event from the mixed turn.
         assert!(
-            !events.iter().any(|e| {
-                e["message"]["content"][0]
-                    .get("tool_use_id")
-                    .is_some_and(|id| id == "c1")
-            }),
+            !events.iter().any(|e| captured_id(e) == "c1"),
             "mixed-turn Write must not appear in captured events"
         );
     }
 
     #[tokio::test]
     async fn reminder_not_triggered_when_no_expected_paths() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-remind-none-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::text("just text"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "done"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        // No expected paths, no reminder budget — should be a single-turn run.
-        ctx.expected_artifact_paths = vec![];
-        ctx.reminder_budget = 0;
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "hi",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("just text"));
-        // Only one request — no reminder loop.
-        assert_eq!(model.requests().len(), 1);
+        let mut fixture = LoopFixture::new();
+        fixture.artifacts(vec![], 0);
+        let result = fixture.reply("hi", "just text", "done").await;
+        assert_text(&result, "just text");
+        assert_eq!(fixture.model.requests().len(), 1);
     }
 
     // ── native Done assessment edge cases ────────────────────────────
 
-    fn native_done(id: &str) -> rig_core::test_utils::MockStreamEvent {
-        rig_core::test_utils::MockStreamEvent::tool_call(
-            id,
-            "Done",
-            serde_json::json!({"summary": "finished"}),
-        )
+    use crate::stage_spec::done_check::{DoneCheck, DoneOutput, DoneVerdict};
+    use std::sync::atomic::AtomicUsize;
+
+    impl LoopFixture {
+        async fn check_stage_calls(
+            &mut self,
+            budget: usize,
+            paths: Vec<std::path::PathBuf>,
+            turns: impl IntoIterator<Item = Vec<MockStreamEvent>>,
+            requests: Option<usize>,
+            expected_calls: usize,
+            reason: &str,
+        ) {
+            let (mut check, calls) =
+                counting_check((0..expected_calls).map(|_| DoneVerdict::Accept).collect());
+            check.outputs = paths.into_iter().map(native_output).collect();
+            self.assess(budget, check);
+            self.run("go", turns).await;
+            if let Some(count) = requests {
+                self.assert_request_count(count, reason);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{reason}");
+        }
     }
 
-    fn native_end() -> rig_core::test_utils::MockStreamEvent {
-        rig_core::test_utils::MockStreamEvent::final_response_with_default_usage()
+    fn native_output(path: std::path::PathBuf) -> DoneOutput {
+        DoneOutput {
+            key: "k".into(),
+            uri: "artifact://k".into(),
+            path,
+        }
     }
 
-    /// A counting accepting check plus its invocation counter.
-    fn native_counter() -> (
-        crate::stage_spec::done_check::DoneCheck,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    async fn rejected_done(
+        turns: impl IntoIterator<Item = Vec<MockStreamEvent>>,
+        requests: Option<usize>,
+        reason: &str,
     ) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let check = crate::stage_spec::done_check::DoneCheck::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            async { crate::stage_spec::done_check::DoneVerdict::Accept }
-        });
-        (check, calls)
-    }
-
-    fn native_ctx(
-        dir: &std::path::Path,
-        outputs: Vec<std::path::PathBuf>,
-        check: Option<crate::stage_spec::done_check::DoneCheck>,
-        reminder_budget: usize,
-    ) -> RunContext {
-        let mut ctx = test_ctx(Some(dir.to_path_buf()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.reminder_budget = reminder_budget;
-        ctx.completion_nudge_budget = 0;
-        ctx.params.done = Some(DoneAssessment {
-            artifact: None,
-            outputs: outputs
-                .into_iter()
-                .map(|path| crate::stage_spec::done_check::DoneOutput {
-                    key: "k".into(),
-                    uri: "artifact://k".into(),
-                    path,
-                })
-                .collect(),
-            check,
-        });
-        ctx
-    }
-
-    async fn native_run(
-        model: &rig_core::test_utils::MockCompletionModel,
-        ctx: RunContext,
-    ) -> Result<CompletedRun, ClientError> {
-        run_agent_loop(
-            model.clone().erase(),
-            "go",
-            ctx,
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
+        LoopFixture::new()
+            .check_stage_calls(0, vec![], turns, requests, 1, reason)
+            .await;
     }
 
     #[tokio::test]
     async fn mixed_done_does_not_invoke_stage_check() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
         let _env = crate::test_support::EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("w.txt");
-        let model = MockCompletionModel::from_stream_turns([
-            vec![
-                MockStreamEvent::tool_call(
-                    "c1",
-                    "Write",
-                    serde_json::json!({"file_path": target.to_str().unwrap(), "content": "x"}),
-                ),
-                native_done("d1"),
-                native_end(),
+        let sandbox = tempfile::tempdir().unwrap();
+        let target = sandbox.path().join("w.txt");
+        rejected_done(
+            [
+                scripted_turn([write_call("c1", &target, "x"), done_call("d1", "all done")]),
+                done_turn("d2"),
             ],
-            vec![native_done("d2"), native_end()],
-        ]);
-        let (check, calls) = native_counter();
-        let ctx = native_ctx(dir.path(), vec![], Some(check), 0);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            None,
+            "mixed Done is not assessed",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn duplicate_done_is_rejected_before_stage_check() {
-        use rig_core::test_utils::MockCompletionModel;
-        let dir = tempfile::tempdir().unwrap();
-        let model = MockCompletionModel::from_stream_turns([
-            vec![native_done("d1"), native_done("d2"), native_end()],
-            vec![native_done("solo"), native_end()],
-        ]);
-        let (check, calls) = native_counter();
-        let ctx = native_ctx(dir.path(), vec![], Some(check), 0);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(model.requests().len(), 2, "duplicate Done must retry");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        rejected_done(
+            [
+                scripted_turn([done_call("d1", "all done"), done_call("d2", "all done")]),
+                done_turn("solo"),
+            ],
+            Some(2),
+            "duplicate Done must retry",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn nested_task_done_does_not_invoke_stage_check() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-        let dir = tempfile::tempdir().unwrap();
-        let model = MockCompletionModel::from_stream_turns([
-            vec![
-                MockStreamEvent::tool_call(
-                    "t1",
-                    "Task",
-                    serde_json::json!({"kind": "Scout", "prompt": "look"}),
-                ),
-                native_end(),
+        rejected_done(
+            [
+                scripted_turn([task_call("t1", "Scout", "look")]),
+                reply_turn("found", "all done"),
+                done_turn("outer"),
             ],
-            vec![
-                MockStreamEvent::text("found"),
-                native_done("child"),
-                native_end(),
-            ],
-            vec![native_done("outer"), native_end()],
-        ]);
-        let (check, calls) = native_counter();
-        let ctx = native_ctx(dir.path(), vec![], Some(check), 0);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "only the outer Done is assessed"
-        );
+            None,
+            "only the outer Done is assessed",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn text_only_reminds_for_required_only_and_never_calls_check() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-        let dir = tempfile::tempdir().unwrap();
-        let required = dir.path().join("required.md");
-        let text_turn = |t: &str| vec![MockStreamEvent::text(t), native_end()];
-
-        // Required output missing: one reminder, then fall through.
-        let (check, calls) = native_counter();
-        let model = MockCompletionModel::from_stream_turns([text_turn("a"), text_turn("b")]);
-        let ctx = native_ctx(dir.path(), vec![required.clone()], Some(check), 1);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(model.requests().len(), 2, "one artifact reminder");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // Only an optional output is absent: it is not in `outputs`, no reminder.
-        let (check, calls) = native_counter();
-        let model = MockCompletionModel::from_stream_turns([text_turn("a")]);
-        let ctx = native_ctx(dir.path(), vec![], Some(check), 1);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(model.requests().len(), 1, "no reminder for optional-only");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let mut fixture = LoopFixture::new();
+        for (paths, texts, reason) in [
+            (
+                vec![fixture.path.join("required.md")],
+                &["a", "b"][..],
+                "one artifact reminder",
+            ),
+            (vec![], &["a"][..], "no reminder for optional-only"),
+        ] {
+            fixture
+                .check_stage_calls(
+                    1,
+                    paths,
+                    texts.iter().map(|text| text_turn(text)),
+                    Some(texts.len()),
+                    0,
+                    reason,
+                )
+                .await;
+        }
     }
 
     #[tokio::test]
     async fn sibling_same_named_file_does_not_satisfy_and_nothing_is_created() {
-        use rig_core::test_utils::MockCompletionModel;
-        let dir = tempfile::tempdir().unwrap();
-        let mine = dir.path().join("mine");
-        let sibling = dir.path().join("sibling");
+        let mut fixture = LoopFixture::new();
+        let mine = fixture.path.join("mine");
+        let sibling = fixture.path.join("sibling");
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::create_dir_all(&sibling).unwrap();
         std::fs::write(sibling.join("out.txt"), "other").unwrap();
-        let model = MockCompletionModel::from_stream_turns([
-            vec![native_done("d1"), native_end()],
-            vec![native_done("d2"), native_end()],
-        ]);
-        let (check, calls) = native_counter();
-        let ctx = native_ctx(&mine, vec![mine.join("out.txt")], Some(check), 1);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(model.requests().len(), 2, "first Done was sent back");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        fixture.ctx.params.cwd = Some(mine.clone());
+        fixture
+            .check_stage_calls(
+                1,
+                vec![mine.join("out.txt")],
+                [done_turn("d1"), done_turn("d2")],
+                Some(2),
+                0,
+                "first Done was sent back",
+            )
+            .await;
         assert!(
             !mine.join("out.txt").exists(),
             "presence check creates nothing"
@@ -4477,97 +3350,31 @@ mod tests {
 
     #[tokio::test]
     async fn stage_without_outputs_or_function_completes_on_first_done() {
-        use rig_core::test_utils::MockCompletionModel;
-        let dir = tempfile::tempdir().unwrap();
-        let model = MockCompletionModel::from_stream_turns([vec![native_done("d"), native_end()]]);
-        let ctx = native_ctx(dir.path(), vec![], None, 3);
-        native_run(&model, ctx).await.unwrap();
-        assert_eq!(model.requests().len(), 1);
+        let mut fixture = LoopFixture::assessed(3, assessment(None));
+        fixture.run("go", [done_turn("d")]).await;
+        fixture.assert_request_count(1, "stage completes on first Done");
     }
 
     /// A single message can request at most the Task fan-out cap; the excess
     /// short-circuit instead of spawning more child loops.
     #[tokio::test]
     async fn task_calls_are_capped_per_message() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-task-cap-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut fixture = LoopFixture::new();
 
         let cap = tools::max_per_message("Task").expect("Task must be capped");
         let over = cap + 1;
-        let mut turn = Vec::new();
-        for i in 0..over {
-            turn.push(rig_core::test_utils::MockStreamEvent::tool_call(
-                format!("c{i}"),
-                "Task",
-                serde_json::json!({"kind": "Scout", "prompt": format!("p{i}")}),
-            ));
-        }
-        turn.push(rig_core::test_utils::MockStreamEvent::final_response_with_default_usage());
+        let turn = scripted_turn(
+            (0..over).map(|i| task_call(&format!("c{i}"), "Scout", &format!("p{i}"))),
+        );
         // Each permitted Task runs a nested loop, so script enough text turns
         // for all of them plus the outer loop's wrap-up turn.
         let mut turns = vec![turn];
-        turns.extend((0..over + 1).map(|_| {
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("ok"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ]
-        }));
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns(turns);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        run_agent_loop(
-            model.clone().erase(),
-            "fan out",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
+        turns.extend((0..over + 1).map(|_| reply_turn("ok", "done")));
+        fixture.run("fan out", turns).await;
 
-        let reqs = model.requests();
+        let reqs = fixture.model.requests();
         // The outer loop's second request carries every Task result.
-        let results: Vec<String> = reqs
-            .last()
-            .unwrap()
-            .chat_history
-            .iter()
-            .flat_map(|m| match m.as_ref() {
-                Message::User { content } => content
-                    .iter()
-                    .filter_map(|c| match c {
-                        UserContent::ToolResult(r) => Some(
-                            r.content
-                                .iter()
-                                .filter_map(|rc| match rc {
-                                    rig_core::completion::message::ToolResultContent::Text(t) => {
-                                        Some(t.text.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<String>(),
-                        ),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => vec![],
-            })
-            .collect();
+        let results = request_tool_results(reqs.last().unwrap());
         assert_eq!(results.len(), over, "every call must get a result");
         let rejected = results.iter().filter(|r| r.contains("at most")).count();
         assert_eq!(rejected, 1, "only the call past the cap is rejected");
@@ -4577,250 +3384,141 @@ mod tests {
     /// model the factory builds, and nothing else about the Task call changes.
     #[tokio::test]
     async fn task_models_override_selects_the_task_model() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-
-        let dir = tempfile::tempdir().unwrap();
-
-        let task_call = |id: &str| {
-            MockStreamEvent::tool_call(
-                id,
-                "Task",
-                serde_json::json!({"kind": "Scout", "prompt": "look around"}),
-            )
-        };
-        let done_call = |id: &str, summary: &str| {
-            MockStreamEvent::tool_call(id, "Done", serde_json::json!({"summary": summary}))
-        };
-
-        // The outer loop delegates once, then finishes.
-        let parent = MockCompletionModel::from_stream_turns([
-            vec![
-                task_call("t1"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                done_call("d1", "outer done"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
+        let mut fixture = LoopFixture::new();
         // The overridden model is the one that actually answers the task.
-        let child = MockCompletionModel::from_stream_turns([vec![
-            MockStreamEvent::text("scout result"),
-            done_call("d2", "scout result"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-
-        let child_handle = child.clone();
+        let child = scout_model();
+        let selected = task_model(&child, None, None);
         let factory: super::super::task::TaskModelFactory =
             crate::clients::agent::task_models::sync_factory(move |spec: &str| {
                 assert_eq!(spec, "openai/mini", "factory receives the matched spec");
-                Ok(super::super::task::TaskModel {
-                    model: child_handle.clone().erase(),
-                    backend: None,
-                    temperature: None,
-                    max_tokens: None,
-                    extra: None,
-                    preserve_reasoning: None,
-                })
+                Ok(selected.clone())
             });
 
-        let selector = super::super::task::TaskModelSelector::new(
-            HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
-            factory,
-        )
-        .expect("a configured task-models map yields a selector");
-        let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.params.task_models = Some(selector);
-
-        run_agent_loop(
-            parent.clone().erase(),
-            "go",
-            ctx.clone(),
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
+        fixture.ctx.params.task_models = Some(
+            super::super::task::TaskModelSelector::new(
+                HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
+                factory,
+            )
+            .expect("a configured task-models map yields a selector"),
+        );
+        fixture.script_task("look around");
+        fixture.finish("go").await;
 
         // The overridden model ran the task and its reply came back verbatim.
         assert!(
             !child.requests().is_empty(),
             "the task-models model must be the one that ran the Task"
         );
-        let reqs = parent.requests();
-        let parent_history = &reqs.last().unwrap().chat_history;
-        let task_result = parent_history
-            .iter()
-            .flat_map(|m| match m.as_ref() {
-                Message::User { content } => content
-                    .iter()
-                    .filter_map(|c| match c {
-                        UserContent::ToolResult(r) => Some(
-                            r.content
-                                .iter()
-                                .filter_map(|rc| match rc {
-                                    rig_core::completion::message::ToolResultContent::Text(t) => {
-                                        Some(t.text.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<String>(),
-                        ),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                _ => vec![],
-            })
-            .find(|t| t.contains("scout result"))
-            .expect("task result must reach the parent history");
-        assert!(
-            task_result.contains("# Scout"),
-            "task result should carry its kind header, got: {task_result}"
-        );
+        let reqs = fixture.model.requests();
+        let results = request_tool_results(reqs.last().unwrap());
+        let task_result = first_matching!(results, text if text.contains("scout result") => text,
+            "task result must reach the parent history");
+        assert_contains(task_result, "# Scout");
     }
 
-    // Observe contexts at the conversation boundary, not merely the selector output.
-    #[derive(Clone)]
+    use super::super::{task::TaskModel, task_models::TaskModelSelector};
+    use crate::clients::{backend::Backend, compaction::ResolvedRequestContext};
+
+    // Observe the context consumed by real render_turn auto-compaction.
     struct ContextProbe {
-        inner: Box<dyn crate::clients::conversation::Conversation>,
-        seen: std::sync::Arc<
-            std::sync::Mutex<Vec<crate::clients::compaction::ResolvedRequestContext>>,
-        >,
+        provider: &'static str,
+        seen: Arc<std::sync::Mutex<Vec<ResolvedRequestContext>>>,
     }
 
     #[async_trait::async_trait]
-    impl crate::clients::conversation::Conversation for ContextProbe {
-        fn clone_box(&self) -> Box<dyn crate::clients::conversation::Conversation> {
-            Box::new(self.clone())
-        }
-        fn record_prose(&mut self, text: &str) {
-            self.inner.record_prose(text);
-        }
-        fn record_turn(
-            &mut self,
-            text: &str,
-            reasoning: &[Reasoning],
-            calls: &[rig_core::completion::message::ToolCall],
-            tokens: Option<u64>,
-            origin: Option<rig_core::completion::message::Origin>,
-        ) {
-            self.inner
-                .record_turn(text, reasoning, calls, tokens, origin);
-        }
-        fn finish_turn(&mut self, results: Vec<Message>) {
-            self.inner.finish_turn(results);
-        }
-        fn record_interrupted_response(&mut self, text: String, reasoning: &[Reasoning]) {
-            self.inner.record_interrupted_response(text, reasoning);
-        }
-        async fn render_turn(
-            &mut self,
-            nested: bool,
-            system: Option<String>,
-        ) -> Result<
-            crate::clients::conversation::TurnScript,
-            crate::clients::conversation::TurnScriptError,
-        > {
-            self.seen.lock().unwrap().push(
-                self.inner
-                    .request_context()
-                    .expect("context installed before render"),
-            );
-            self.inner.render_turn(nested, system).await
-        }
-        fn finalize(
-            &mut self,
-            turn: usize,
-            text: &str,
-            reasoning: &[Reasoning],
-            done: Option<&rig_core::completion::message::ToolCall>,
-        ) -> crate::clients::conversation::RunArtifact {
-            self.inner.finalize(turn, text, reasoning, done)
-        }
-        fn fork(&self) -> Box<dyn crate::clients::conversation::Conversation> {
-            Box::new(Self {
-                inner: self.inner.fork(),
-                seen: self.seen.clone(),
-            })
-        }
-        fn spawn_child(&self, prompt: &str) -> Box<dyn crate::clients::conversation::Conversation> {
-            Box::new(Self {
-                inner: self.inner.spawn_child(prompt),
-                seen: self.seen.clone(),
-            })
-        }
-        fn set_next_prompt(&mut self, prompt: &str) {
-            self.inner.set_next_prompt(prompt);
-        }
-        fn inject_operator(&mut self, text: &str) {
-            self.inner.inject_operator(text);
-        }
-        fn done_rejected(
-            &mut self,
-            text: &str,
-            reasoning: &[Reasoning],
-            calls: &[rig_core::completion::message::ToolCall],
-            results: Vec<Message>,
-            prompt: Message,
-        ) {
-            self.inner
-                .done_rejected(text, reasoning, calls, results, prompt);
-        }
-        fn messages(&self) -> Vec<Message> {
-            self.inner.messages()
-        }
-        fn set_preserve_reasoning(&mut self, preserve: bool) {
-            self.inner.set_preserve_reasoning(preserve);
-        }
-        fn set_request_backend(
-            &mut self,
-            backend: Option<std::sync::Arc<dyn crate::clients::backend::Backend>>,
-        ) {
-            self.inner.set_request_backend(backend);
-        }
-        fn set_request_context(
-            &mut self,
-            context: crate::clients::compaction::ResolvedRequestContext,
-        ) {
-            self.inner.set_request_context(context);
-        }
-        fn request_provider(&self) -> Option<&str> {
-            self.inner.request_provider()
-        }
-        fn request_context(&self) -> Option<crate::clients::compaction::ResolvedRequestContext> {
-            self.inner.request_context()
-        }
-    }
-
-    struct NamedBackend(&'static str);
-
-    #[async_trait::async_trait]
-    impl crate::clients::backend::Backend for NamedBackend {
+    impl crate::clients::backend::Backend for ContextProbe {
         async fn run(
             &self,
             _: crate::clients::backend::RunParams,
             _: InteractiveSession,
         ) -> Result<crate::clients::protocol::CompletedRun, ClientError> {
-            unreachable!("only backend identity is used")
+            unreachable!("compaction observer must not run a model")
         }
         fn model(&self) -> &str {
             "mock"
         }
         fn name(&self) -> &'static str {
-            self.0
+            self.provider
+        }
+        fn supports_compaction(&self) -> bool {
+            true
+        }
+        async fn compact(
+            &self,
+            messages: &[Message],
+            context: &ResolvedRequestContext,
+            _: Option<&str>,
+        ) -> Result<Option<crate::clients::protocol::CompactionResult>, ClientError> {
+            assert!(!messages.is_empty());
+            assert_eq!(context.provider, self.provider);
+            // A phase may compact repeatedly as tool turns accumulate. Keep
+            // its first observation, but never merge parent/child/parent phases.
+            let mut seen = self.seen.lock().unwrap();
+            let attribution = context.usage_attribution.as_ref().unwrap();
+            if seen.last().is_none_or(|last| {
+                last.usage_attribution.as_ref().unwrap().agent_id != attribution.agent_id
+            }) {
+                seen.push(context.clone());
+            }
+            Ok(Some(crate::clients::protocol::CompactionResult {
+                block: Some(crate::clients::protocol::CompactionBlock {
+                    content: "summary".into(),
+                    signature: "test-signature".into(),
+                    encrypted_content: None,
+                    tool_changes: None,
+                }),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+            }))
         }
     }
 
-    #[tokio::test]
+    fn task_model(
+        child: &ScriptedModel,
+        backend: Option<Arc<dyn Backend>>,
+        max_tokens: Option<u64>,
+    ) -> TaskModel {
+        TaskModel {
+            model: child.clone().erase(),
+            backend,
+            temperature: None,
+            max_tokens,
+            extra: None,
+            preserve_reasoning: None,
+        }
+    }
+
+    fn task_selector(
+        kind: crate::task_kind::TaskKind,
+        child: &ScriptedModel,
+        backend: Option<Arc<dyn Backend>>,
+        max_tokens: Option<u64>,
+    ) -> Option<TaskModelSelector> {
+        use super::super::task_models::{sync_factory, TaskModelSelector};
+        let selected = task_model(child, backend, max_tokens);
+        TaskModelSelector::new(
+            HashMap::from([(kind, "test/model".into())]),
+            sync_factory(move |_| Ok(selected.clone())),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn task_child_request_context_uses_selected_backend() {
-        use crate::clients::agent::task_models::{sync_factory, TaskModel, TaskModelSelector};
         use crate::conversation::standard::StandardConversation;
         use crate::task_kind::TaskKind;
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
         use std::sync::{Arc, Mutex};
+
+        let _env = crate::test_support::EnvGuard::lock();
+        struct ResetThreshold(u64);
+        impl Drop for ResetThreshold {
+            fn drop(&mut self) {
+                crate::config::set_test_compaction_threshold_tokens(self.0);
+            }
+        }
+        let _reset = ResetThreshold(crate::config::compaction_threshold_tokens());
+        // Fresh children read the thread-local default rather than inheriting
+        // the parent's per-conversation threshold.
+        crate::config::set_test_compaction_threshold_tokens(0);
 
         // Fork ignores even an explicit mapping; unmapped Implement inherits.
         for (kind, mapped, expected) in [
@@ -4829,72 +3527,52 @@ mod tests {
             (TaskKind::Fork, true, "parent"),
             (TaskKind::Implement, false, "parent"),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let done = || {
-                vec![
-                    MockStreamEvent::tool_call(
-                        "done",
-                        "Done",
-                        serde_json::json!({"summary": "ok"}),
-                    ),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ]
+            let mut fixture = LoopFixture::new();
+            let usage = Usage::new().input_tokens(1).output_tokens(1);
+            let turn = |event| vec![event, MockStreamEvent::final_response(usage)];
+            let done = || turn(done_call("done", "ok"));
+            // Fork and unmapped tasks use the parent's model. Fresh children
+            // need >10 completed exchanges before render_turn can compact;
+            // forked children can compact after their first read turn.
+            let child_turns = || {
+                (0..11)
+                    .map(|i| turn(read_call(&format!("read-{i}"), "/dev/null")))
+                    .chain([done()])
+                    .collect::<Vec<_>>()
             };
-            let parent = MockCompletionModel::from_stream_turns([
-                vec![
-                    MockStreamEvent::tool_call(
-                        "task",
-                        "Task",
-                        serde_json::json!({"kind": kind.to_string(), "prompt": "work"}),
-                    ),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-                done(),
-                done(),
-            ]);
-            let child = MockCompletionModel::from_stream_turns([done()]);
-            let factory = sync_factory(move |_| {
-                Ok(TaskModel {
-                    model: child.clone().erase(),
-                    backend: Some(Arc::new(NamedBackend("child"))),
-                    temperature: None,
-                    max_tokens: None,
-                    extra: None,
-                    preserve_reasoning: None,
-                })
-            });
+            let call = task_call("task", &kind.to_string(), "work");
+            let mut parent_turns = vec![turn(call)];
+            if kind == TaskKind::Fork || !mapped {
+                parent_turns.extend(child_turns());
+            }
+            parent_turns.push(done());
+            fixture.script(parent_turns);
+            let child = named_mock("child", child_turns());
             let seen = Arc::new(Mutex::new(Vec::new()));
-            let conv = ContextProbe {
-                inner: Box::new(StandardConversation::new(
-                    "go",
-                    false,
-                    None,
-                    Some(Arc::new(NamedBackend("parent"))),
-                )),
-                seen: seen.clone(),
+            let backend = |provider| -> Arc<dyn Backend> {
+                Arc::new(ContextProbe {
+                    provider,
+                    seen: seen.clone(),
+                })
             };
-            let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
-            ctx.idle_timeout = 5.0;
-            ctx.params.idle_timeout = Some(5.0);
-            ctx.params.task_models = TaskModelSelector::new(
-                HashMap::from([(
-                    if mapped { kind } else { TaskKind::Scout },
-                    "test/model".into(),
-                )]),
-                factory,
+            let history = (0..11)
+                .flat_map(|_| [Message::user("seed"), Message::assistant("reply")])
+                .collect();
+            let mut conv =
+                StandardConversation::new("go", false, Some(history), Some(backend("parent")));
+            conv.set_compaction_threshold_tokens(0);
+            // Seed positive usage too: history alone does not trigger compaction.
+            conv.record_turn("seed reply", &[], &[], Some(1), None);
+            conv.set_next_prompt("go");
+            fixture.ctx.params.task_models = task_selector(
+                if mapped { kind } else { TaskKind::Scout },
+                &child,
+                Some(backend("child")),
+                None,
             );
-            ctx.params.prepopulated_conversation = Box::new(conv.clone());
-            ctx.prepopulated_conversation = Box::new(conv);
-            run_agent_loop(
-                parent.erase(),
-                "go",
-                ctx,
-                CancelToken::new(),
-                loop_opts(None),
-                InteractiveSession::unattached(),
-            )
-            .await
-            .unwrap();
+            fixture.ctx.params.prepopulated_conversation = conv.clone_box();
+            fixture.ctx.prepopulated_conversation = Box::new(conv);
+            fixture.run_with_opts("go", loop_opts(None)).await;
             let contexts = seen.lock().unwrap();
             assert_eq!(contexts.len(), 3, "parent, child, parent for {kind}");
             assert_eq!(contexts[0].provider, "parent");
@@ -4905,199 +3583,62 @@ mod tests {
 
     // ── max_tokens propagation tests ─────────────────────────────────
 
-    /// When `LoopOpts.max_tokens` is `Some(8192)`, every turn's
-    /// `CompletionRequest` must carry `max_tokens: Some(8192)`.
     #[tokio::test]
     async fn max_tokens_set_on_every_turn() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-mt-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Two-turn run: tool call then Done.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Read",
-                    serde_json::json!({"file_path": "/dev/null"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("done"),
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": "done"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let mut opts = loop_opts(None);
-        opts.max_tokens = Some(8192);
-        run_agent_loop(
-            model.clone().erase(),
-            "go",
-            ctx,
-            cancel,
-            opts,
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-
-        for req in model.requests() {
-            assert_eq!(
-                req.max_tokens,
-                Some(8192),
-                "every turn must carry max_tokens=8192"
-            );
-        }
+        let mut fixture = LoopFixture::new();
+        fixture.script_tools([read_call("c1", "/dev/null")], "done");
+        fixture.run_with_opts("go", token_opts(Some(8192))).await;
+        assert_request_field(&fixture.model, |r| r.max_tokens, Some(8192));
     }
 
     /// When `LoopOpts.max_tokens` is `None`, the `CompletionRequest`
     /// must leave `max_tokens` unset.
     #[tokio::test]
     async fn max_tokens_none_leaves_field_unset() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-mtnone-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let mut fixture = LoopFixture::new();
+        fixture.run("go", [reply_turn("ok", "done")]).await;
+        assert_request_field(&fixture.model, |r| r.max_tokens, None);
+    }
 
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::text("ok"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "done"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        let cancel = CancelToken::new();
-        let opts = loop_opts(None); // max_tokens: None
-        run_agent_loop(
-            model.clone().erase(),
-            "go",
-            ctx,
-            cancel,
-            opts,
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
+    fn scout_model() -> ScriptedModel {
+        named_mock("scout", [reply_turn("scout result", "scout result")])
+    }
 
-        for req in model.requests() {
-            assert_eq!(
-                req.max_tokens, None,
-                "max_tokens must be None when not set in opts"
-            );
+    fn done_turn(id: &str) -> Vec<MockStreamEvent> {
+        finished_turn(id, "all done")
+    }
+
+    fn assert_request_field<T: std::fmt::Debug + PartialEq>(
+        model: &ScriptedModel,
+        field: impl Fn(&CompletionRequest) -> T,
+        expected: T,
+    ) {
+        for request in model.requests() {
+            assert_eq!(field(&request), expected);
         }
+    }
+
+    fn token_opts(max_tokens: Option<u64>) -> LoopOpts<'static> {
+        LoopOpts {
+            max_tokens,
+            ..loop_opts(None)
+        }
+    }
+
+    async fn task_request_models(tokens: Option<u64>) -> [ScriptedModel; 2] {
+        let mut fixture = LoopFixture::new();
+        fixture.script_task("look");
+        let child = fixture.select_scout(tokens);
+        fixture.run_with_opts("go", token_opts(tokens)).await;
+        [fixture.model, child]
     }
 
     /// When `max_tokens` is set, it propagates through the Task runner
     /// to every nested agent loop turn.
     #[tokio::test]
     async fn max_tokens_propagates_to_nested_task() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-
-        let dir = tempfile::tempdir().unwrap();
-
-        let task_call = |id: &str| {
-            MockStreamEvent::tool_call(
-                id,
-                "Task",
-                serde_json::json!({"kind": "Scout", "prompt": "look"}),
-            )
-        };
-        let done_call = |id: &str, summary: &str| {
-            MockStreamEvent::tool_call(id, "Done", serde_json::json!({"summary": summary}))
-        };
-
-        let parent = MockCompletionModel::from_stream_turns([
-            vec![
-                task_call("t1"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                done_call("d1", "outer done"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let child = MockCompletionModel::from_stream_turns([vec![
-            MockStreamEvent::text("scout result"),
-            done_call("d2", "scout result"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-
-        let child_handle = child.clone();
-        let factory: super::super::task::TaskModelFactory =
-            crate::clients::agent::task_models::sync_factory(move |_spec: &str| {
-                Ok(super::super::task::TaskModel {
-                    model: child_handle.clone().erase(),
-                    backend: None,
-                    temperature: None,
-                    max_tokens: Some(8192),
-                    extra: None,
-                    preserve_reasoning: None,
-                })
-            });
-
-        let selector = super::super::task::TaskModelSelector::new(
-            HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
-            factory,
-        )
-        .expect("configured");
-        let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.params.task_models = Some(selector);
-        let mut opts = loop_opts(None);
-        opts.max_tokens = Some(8192);
-
-        run_agent_loop(
-            parent.clone().erase(),
-            "go",
-            ctx,
-            CancelToken::new(),
-            opts,
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-
-        // Parent turns must carry max_tokens.
-        for req in parent.requests() {
-            assert_eq!(
-                req.max_tokens,
-                Some(8192),
-                "parent turn must carry max_tokens"
-            );
-        }
-        // Child (nested task) turns must also carry max_tokens.
-        for req in child.requests() {
-            assert_eq!(
-                req.max_tokens,
-                Some(8192),
-                "nested task turn must carry max_tokens"
-            );
+        for model in task_request_models(Some(8192)).await {
+            assert_request_field(&model, |r| r.max_tokens, Some(8192));
         }
     }
 
@@ -5112,131 +3653,42 @@ mod tests {
     async fn nested_task_shares_stream_and_prefixes_ids() {
         crate::events::init_bus();
         let _env = crate::test_support::EnvGuard::lock();
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        let mut ctx = test_ctx(None, None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        // Use a test-specific run id so the per-run bus subscription doesn't
-        // pick up events from other parallel tests.
-        ctx.params.gremlin_id = Some("nested_task_shares_stream".to_string());
+        // Isolate the per-run subscription from parallel tests.
+        let mut fixture = LoopFixture::new().identified("nested_task_shares_stream");
 
-        let collected = Arc::new(std::sync::Mutex::new(Vec::<EventKind>::new()));
-        let sink = collected.clone();
         let (_sub, mut bus_rx) = crate::events::subscribe_run("nested_task_shares_stream");
-        let drain = tokio::spawn(async move {
-            loop {
-                match bus_rx.recv().await {
-                    Recv::Event(e) => {
-                        let kind = e.into_kind();
-                        sink.lock().unwrap().push(kind);
-                    }
-                    Recv::Closed => break,
-                    Recv::Lagged(_) => continue,
-                }
-            }
-        });
 
         // parent turn 1 delegates, child runs a Bash command (live output)
         // then finishes, parent turn 2 finishes.
-        let model = MockCompletionModel::from_stream_turns([
-            vec![
-                MockStreamEvent::tool_call(
-                    "t1",
-                    "Task",
-                    serde_json::json!({"kind": "Scout", "prompt": "go"}),
-                ),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                MockStreamEvent::tool_call(
-                    "call_0",
-                    "Bash",
-                    serde_json::json!({"command": "echo hello-from-child"}),
-                ),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                MockStreamEvent::tool_call(
-                    "call_1",
-                    "Done",
-                    serde_json::json!({"summary": "child done"}),
-                ),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                MockStreamEvent::tool_call(
-                    "t2",
-                    "Done",
-                    serde_json::json!({"summary": "parent done"}),
-                ),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
+        fixture.script([
+            scripted_turn([task_call("t1", "Scout", "go")]),
+            scripted_turn([bash_call("call_0", "echo hello-from-child")]),
+            finished_turn("call_1", "child done"),
+            finished_turn("t2", "parent done"),
         ]);
 
-        let run = tokio::time::timeout(
-            Duration::from_secs(15),
-            run_agent_loop(
-                model.erase(),
-                "go",
-                ctx,
-                CancelToken::new(),
-                loop_opts(None),
-                InteractiveSession::unattached(),
-            ),
-        )
-        .await
-        .expect("nested Task must not stall on a bounded stream");
-        run.unwrap();
-        // Every sender drops once the loop returns, so the drain task ends.
-        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
-
-        let events = collected.lock().unwrap().clone();
+        tokio::time::timeout(Duration::from_secs(15), fixture.finish("go"))
+            .await
+            .expect("nested Task must not stall on a bounded stream");
+        let events = drain_kinds(&mut bus_rx);
 
         // The child's live Bash output must reach the parent stream, carrying
         // the task-chain prefix rather than the raw provider id.
-        let child_chunk_id = events
-            .iter()
-            .find_map(|e| match e {
-                EventKind::ToolOutputChunk { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .expect("child Bash live output must be forwarded to the parent stream");
-        assert_ne!(
-            child_chunk_id, "call_0",
-            "child id must not reuse the raw provider id"
-        );
-        assert!(
-            child_chunk_id.ends_with(".call_0"),
-            "child id must carry the task-chain prefix, got {child_chunk_id}"
-        );
+        let child_chunk_id = first_matching!(events, EventKind::ToolOutputChunk { id, .. } => id, "missing child output");
+        assert_ne!(child_chunk_id, "call_0");
+        assert!(child_chunk_id.ends_with(".call_0"), "{child_chunk_id}");
 
         // The matching ToolResult must use the same prefixed id so the live
         // slot and its committed block line up.
-        let child_result_id = events
-            .iter()
-            .find_map(|e| match e {
-                EventKind::ToolResult { id, name, .. }
-                    if name == "Bash" && id.ends_with("call_0") =>
-                {
-                    Some(id.clone())
-                }
-                _ => None,
-            })
-            .expect("child Bash ToolResult must be forwarded");
-        assert_eq!(
-            child_result_id, child_chunk_id,
-            "child chunk and result ids must match"
-        );
+        let child_result_id = first_matching!(events,
+            EventKind::ToolResult { id, name, .. } if name == "Bash" && id.ends_with("call_0") => id,
+            "child Bash ToolResult must be forwarded");
+        assert_eq!(child_result_id, child_chunk_id);
 
         // The parent's own Task result keeps its raw, unprefixed id.
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                EventKind::ToolResult { id, .. } if id == "t1"
-            )),
-            "parent ToolResult id must stay unprefixed"
-        );
+        first_matching!(events, EventKind::ToolResult { id, .. } if id == "t1" => (),
+            "parent ToolResult id must stay unprefixed");
     }
 
     /// Regression: the agent loop must never inject a `temperature` field on
@@ -5244,204 +3696,104 @@ mod tests {
     /// loop and nested Task alike — must leave `temperature` unset.
     #[tokio::test]
     async fn temperature_is_never_set() {
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-
-        let dir = tempfile::tempdir().unwrap();
-
-        let task_call = |id: &str| {
-            MockStreamEvent::tool_call(
-                id,
-                "Task",
-                serde_json::json!({"kind": "Scout", "prompt": "look"}),
-            )
-        };
-        let done_call = |id: &str, summary: &str| {
-            MockStreamEvent::tool_call(id, "Done", serde_json::json!({ "summary": summary }))
-        };
-
-        let parent = MockCompletionModel::from_stream_turns([
-            vec![
-                task_call("t1"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                done_call("d1", "outer done"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
-        let child = MockCompletionModel::from_stream_turns([vec![
-            MockStreamEvent::text("scout result"),
-            done_call("d2", "scout result"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-
-        let child_handle = child.clone();
-        let factory: super::super::task::TaskModelFactory =
-            crate::clients::agent::task_models::sync_factory(move |_spec: &str| {
-                Ok(super::super::task::TaskModel {
-                    model: child_handle.clone().erase(),
-                    backend: None,
-                    temperature: None,
-                    max_tokens: None,
-                    extra: None,
-                    preserve_reasoning: None,
-                })
-            });
-
-        let selector = super::super::task::TaskModelSelector::new(
-            HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
-            factory,
-        )
-        .expect("configured");
-        let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.params.task_models = Some(selector);
-
-        run_agent_loop(
-            parent.clone().erase(),
-            "go",
-            ctx,
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-
-        for req in parent.requests() {
-            assert_eq!(
-                req.temperature, None,
-                "parent turn must not set temperature"
-            );
-        }
-        for req in child.requests() {
-            assert_eq!(
-                req.temperature, None,
-                "nested task turn must not set temperature"
-            );
+        for model in task_request_models(None).await {
+            assert_request_field(&model, |r| r.temperature, None);
         }
     }
 
     #[tokio::test]
     async fn session_chat_defers_done_but_returns_finalized_run() {
-        let run_id = "deferred-session-chat-done";
-        let (_guard, mut rx) = crate::events::subscribe_run(run_id);
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([[
-            rig_core::test_utils::MockStreamEvent::text("finished"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "saved"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(None, None);
-        ctx.params.gremlin_id = Some(run_id.into());
-        ctx.params.defer_done = true;
-        let result = run_agent_loop(
-            model.erase(),
-            "hello",
-            ctx,
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text_result.as_deref(), Some("finished"));
-        assert_eq!(result.summary.as_deref(), Some("saved"));
+        let (_guard, mut rx) = subscribe_run("deferred-session-chat-done");
+        let mut fixture = LoopFixture::new().identified("deferred-session-chat-done");
+        fixture.ctx.params.defer_done = true;
+        let result = fixture.reply("hello", "finished", "saved").await;
+        assert_text(&result, "finished");
+        assert_summary(&result, "saved");
         assert!(result.conversation.is_some());
-        assert_eq!(result.token_usage.unwrap().turns, 1);
-        while let Ok(event) = rx.try_recv() {
-            assert!(!matches!(event.kind(), EventKind::Done { .. }));
-        }
+        assert_turns(&result, 1, "single session turn");
+        assert_no_done_event(&mut rx);
     }
 
     /// Fix 1 regression: a solo `Done` never flows through the normal
     /// tool-execution path, so the completion handler must itself emit the
     /// `tool: Done <summary>` log line and record the Done action-ledger entry
     /// in the returned history. Both are asserted here at the loop level.
+    async fn run_history_loop(prefix: &str, conversation: Box<dyn Conversation>) -> CompletedRun {
+        let mut fixture = LoopFixture::new().identified(prefix);
+        fixture.ctx.prepopulated_conversation = conversation;
+        fixture.reply("go", "finished", "implemented the fix").await
+    }
+
     #[tokio::test]
     async fn loop_done_emits_log_and_ledger() {
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::text("all finished"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "implemented the fix"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]])
-        .erase();
-
-        let prefix = "done_test";
-        let tool_ctx = test_tool_ctx_with_prefix(prefix);
-        let tool_defs = tools::tool_definitions(None, false, ToolMode::Full);
-        let cancel = CancelToken::new();
-        let opts = loop_opts(None);
-        let (_log_subscription, mut log_rx) = subscribe_run(prefix);
-
-        let result = run_agent_loop_core(
-            false,
-            None,
-            &model,
-            "do the thing",
-            None,
-            &tool_ctx,
-            &tool_defs,
-            &cancel,
-            &opts,
-            "[t] ",
-            10,
-            5.0,
-            &mut None,
-            &mut None,
-            false,
-            None,
-            0,
-            0,
-            InteractiveSession::unattached(),
-            Box::new(ConversationStub::new("hi")),
-            false,
-            "",
-            "",
-            "",
-            "",
-        )
-        .await
-        .unwrap();
+        let (_log_subscription, mut log_rx) = subscribe_run("done_test");
+        let result = run_history_loop("done_test", Box::new(ConversationStub::new("hi"))).await;
 
         // The Done summary must reach the `tool:` log line.
         let logs = drain_bus_log(&mut log_rx);
-        assert!(
-            logs.iter()
-                .any(|l| l.contains("tool: Done implemented the fix")),
-            "Done must reach the tool log line, got: {logs:#?}"
-        );
+        assert_contains(logs.join("\n"), "tool: Done implemented the fix");
 
         // The Done action ledger must be persisted in the returned history.
-        let messages = result
+        let messages = done_history(&result);
+        let entries = messages.iter().filter_map(user_content).flatten();
+        let ledger = entries.filter_map(ledger_text);
+        let ledger = ledger.collect::<Vec<_>>().join("\n");
+        assert_contains(ledger, "Done implemented the fix");
+    }
+
+    fn assert_text(run: &CompletedRun, expected: &str) {
+        assert_eq!(run.text_result.as_deref(), Some(expected));
+    }
+
+    fn assert_summary(run: &CompletedRun, expected: &str) {
+        assert_eq!(run.summary.as_deref(), Some(expected));
+    }
+
+    fn text_turn(text: &str) -> Vec<MockStreamEvent> {
+        scripted_turn([MockStreamEvent::text(text)])
+    }
+
+    fn done_history(run: &CompletedRun) -> Vec<Message> {
+        let messages = run
             .conversation
             .as_ref()
             .expect("Done run must return conversation")
             .messages();
-        let ledger = messages
-            .iter()
-            .find_map(|m| match m {
-                Message::User { content } => content.iter().find_map(|c| match c {
-                    UserContent::Text(t)
-                        if t.text.starts_with("[turn ")
-                            && t.text.contains("Done implemented the fix") =>
-                    {
-                        Some(t.text.clone())
-                    }
-                    _ => None,
-                }),
-                _ => None,
-            })
-            .expect("Done ledger entry must be present in returned history");
-        assert!(ledger.contains("Done implemented the fix"), "{ledger}");
+        assert_alternating_users(&messages);
+        messages
+    }
+
+    fn user_content(message: &Message) -> Option<&[UserContent]> {
+        match message {
+            Message::User { content } => Some(content.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn ledger_text(content: &UserContent) -> Option<&str> {
+        match content {
+            UserContent::Text(text) if text.text.starts_with("[turn ") => Some(&text.text),
+            _ => None,
+        }
+    }
+
+    fn is_tool_result(content: &UserContent) -> bool {
+        matches!(content, UserContent::ToolResult(_))
+    }
+
+    fn done_positions(messages: &[Message]) -> Vec<usize> {
+        let positions: Vec<_> = messages.iter().enumerate().filter_map(|(index, message)| {
+            matches!(message, Message::Assistant(msg) if msg.content.iter().any(
+                |content| matches!(content, AssistantContent::ToolCall(call) if call.function.name == "Done")
+            )).then_some(index)
+        }).collect();
+        assert!(!positions.is_empty(), "missing Done tool_use");
+        positions
+    }
+
+    fn assert_alternating_users(messages: &[Message]) {
+        let user = |m| user_content(m).is_some();
+        assert!(!messages.windows(2).any(|p| user(&p[0]) && user(&p[1])));
     }
 
     /// The Done completion path must never produce two consecutive `Message::User`
@@ -5452,145 +3804,36 @@ mod tests {
     /// user message.
     #[tokio::test]
     async fn loop_done_persisted_history_has_no_consecutive_user_messages() {
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::text("all finished"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "implemented the fix"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]])
-        .erase();
-
-        let tool_ctx = test_tool_ctx();
-        let tool_defs = tools::tool_definitions(None, false, ToolMode::Full);
-        let cancel = CancelToken::new();
-        let opts = loop_opts(None);
-
-        let result = run_agent_loop_core(
-            false,
-            None,
-            &model,
-            "do the thing",
-            None,
-            &tool_ctx,
-            &tool_defs,
-            &cancel,
-            &opts,
-            "[t] ",
-            10,
-            5.0,
-            &mut None,
-            &mut None,
-            false,
-            None,
-            0,
-            0,
-            InteractiveSession::unattached(),
-            // Run against the shipped implementation, not the stub: this test
-            // guards the prompt-commit invariant in `StandardConversation`.
-            crate::conversation::new_blank_conversation("hi", false, None),
-            false,
-            "",
-            "",
-            "",
-            "",
-        )
-        .await
-        .unwrap();
-
-        let messages = result
-            .conversation
-            .as_ref()
-            .expect("Done run must return conversation")
-            .messages();
+        let conversation = crate::conversation::new_blank_conversation("hi", false, None);
+        let result = run_history_loop("done_history", conversation).await;
 
         // Assert no consecutive user messages.
-        let mut prev_was_user = false;
-        for (i, m) in messages.iter().enumerate() {
-            let is_user = matches!(m, Message::User { .. });
-            if is_user {
-                assert!(
-                    !prev_was_user,
-                    "consecutive User messages at indices {} and {}: {messages:#?}",
-                    i - 1,
-                    i
-                );
-            }
-            prev_was_user = is_user;
-        }
+        let messages = done_history(&result);
 
         // The Done tool_use (assistant) must be immediately followed by a user
         // message containing a matching ToolResult.
-        let mut done_tool_use_seen = false;
-        for (i, m) in messages.iter().enumerate() {
-            if let Message::Assistant(ref msg) = m {
-                let has_done = msg.content.iter().any(
-                    |c| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "Done"),
-                );
-                if has_done {
-                    done_tool_use_seen = true;
-                    assert!(
-                        i + 1 < messages.len(),
-                        "Done tool_use at end of history with no following message"
-                    );
-                    let next = &messages[i + 1];
-                    assert!(
-                        matches!(next, Message::User { .. }),
-                        "Done tool_use at {i} must be followed by a User message, got: {next:?}"
-                    );
-                    if let Message::User { content } = next {
-                        let has_tool_result = content
-                            .iter()
-                            .any(|c| matches!(c, UserContent::ToolResult(_)));
-                        assert!(
-                            has_tool_result,
-                            "Done tool_use at {i} must be followed by a user message with a ToolResult, got: {content:?}"
-                        );
-                    }
-                }
-            }
+        for index in done_positions(&messages) {
+            let content = messages
+                .get(index + 1)
+                .and_then(user_content)
+                .expect("Done tool_use needs a following User message");
+            assert!(
+                content.iter().any(is_tool_result),
+                "missing result at {index}"
+            );
         }
-        assert!(
-            done_tool_use_seen,
-            "Done tool_use must appear in persisted history"
-        );
 
         // The Done tool_result and action ledger text must appear in the
         // same user message (ToolResult first, then Text — Anthropic
         // requires tool_result blocks to precede text blocks).
-        let merged = messages.iter().find_map(|m| match m {
-            Message::User { content } => {
-                let has_ledger = content
-                    .iter()
-                    .any(|c| matches!(c, UserContent::Text(t) if t.text.starts_with("[turn ")));
-                let has_tool_result = content
-                    .iter()
-                    .any(|c| matches!(c, UserContent::ToolResult(_)));
-                if has_ledger && has_tool_result {
-                    Some(content.clone())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        });
-        assert!(
-            merged.is_some(),
-            "ledger text and Done tool_result must be merged into one user message"
-        );
-        let content = merged.unwrap();
-        let ledger_pos = content
-            .iter()
-            .position(|c| matches!(c, UserContent::Text(_)));
-        let result_pos = content
-            .iter()
-            .position(|c| matches!(c, UserContent::ToolResult(_)));
-        assert!(
-            result_pos < ledger_pos,
-            "Done tool_result must precede action ledger in the merged message (Anthropic requires tool_result blocks before text blocks)"
-        );
+        let content = first_matching!(messages,
+            Message::User { content } if content.iter().any(|item| ledger_text(item).is_some())
+                && content.iter().any(is_tool_result) => content,
+            "ledger text and Done tool_result must be merged into one user message");
+        let is_text = |c: &UserContent| matches!(c, UserContent::Text(_));
+        let ledger_pos = content.iter().position(is_text);
+        let result_pos = content.iter().position(is_tool_result);
+        assert!(result_pos < ledger_pos, "tool_result must precede ledger");
     }
 
     /// When the artifact-reminder budget is exhausted (zero), Done is
@@ -5598,301 +3841,199 @@ mod tests {
     /// history must also avoid consecutive User messages.
     #[tokio::test]
     async fn loop_done_artifact_reminder_exhausted_no_consecutive_user_messages() {
-        let dir = std::env::temp_dir().join(format!(
-            "gremlins-oa-remind-exh-done-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("never-written.md");
-
-        // Single Done turn with reminder budget 0 — accepted immediately
-        // via the exhausted-acceptance path.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::text("still no write"),
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                "done1",
-                "Done",
-                serde_json::json!({"summary": "done without artifact"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.expected_artifact_paths = vec![target.clone()];
-        ctx.reminder_budget = 0; // exhausted — Done accepted with missing artifacts
-        ctx.completion_nudge_budget = 0;
+        let mut fixture = LoopFixture::new();
+        fixture.artifacts(vec![fixture.path.join("missing")], 0);
         // Guard the shipped prompt-commit invariant, not the test stub.
-        ctx.prepopulated_conversation =
+        fixture.ctx.prepopulated_conversation =
             crate::conversation::new_blank_conversation("hi", false, None);
-        let cancel = CancelToken::new();
-        let result = run_agent_loop(
-            model.clone().erase(),
-            "write",
-            ctx.clone(),
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-        .unwrap();
-
-        let messages = result
-            .conversation
-            .as_ref()
-            .expect("Done run must return conversation")
-            .messages();
+        let result = fixture.reply("write", "no write", "no artifact").await;
 
         // No consecutive User messages.
-        let mut prev_was_user = false;
-        for (i, m) in messages.iter().enumerate() {
-            let is_user = matches!(m, Message::User { .. });
-            if is_user {
-                assert!(
-                    !prev_was_user,
-                    "consecutive User messages at indices {} and {} in artifact-exhausted path: {messages:#?}",
-                    i - 1,
-                    i
-                );
-            }
-            prev_was_user = is_user;
-        }
+        let messages = done_history(&result);
 
         // The artifact-exhausted path must not duplicate the user prompt /
         // assistant message pair in the persisted history.
         // Count how many times the Done tool_use appears.
-        let done_count = messages.iter().filter(|m| {
-            matches!(m, Message::Assistant(ref msg)
-                if msg.content.iter().any(|c| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "Done")))
-        }).count();
-        assert_eq!(
-            done_count, 1,
-            "Done tool_use must appear exactly once in artifact-exhausted path, got {done_count}"
-        );
+        let done_count = done_positions(&messages).len();
+        assert_eq!(done_count, 1, "artifact-exhausted Done must appear once");
     }
 
     // ── native done assessment ────────────────────────────────────────────
 
-    fn done_turn(id: &str) -> Vec<rig_core::test_utils::MockStreamEvent> {
-        vec![
-            rig_core::test_utils::MockStreamEvent::tool_call(
-                id,
-                "Done",
-                serde_json::json!({"summary": "all done"}),
-            ),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]
+    impl LoopFixture {
+        fn identified(mut self, id: &str) -> Self {
+            self.ctx.params.gremlin_id = Some(id.into());
+            self
+        }
+
+        fn assert_request_count(&self, expected: usize, reason: &str) {
+            assert_eq!(self.model.requests().len(), expected, "{reason}");
+        }
+
+        fn assert_request_text(&self, index: usize, text: &str) {
+            assert_contains(
+                format!("{:?}", self.model.requests()[index].chat_history),
+                text,
+            );
+        }
+
+        fn script_task(&mut self, prompt: &str) {
+            self.script([
+                scripted_turn([task_call("t1", "Scout", prompt)]),
+                finished_turn("d1", "outer done"),
+            ]);
+        }
+
+        fn select_scout(&mut self, max_tokens: Option<u64>) -> ScriptedModel {
+            let child = scout_model();
+            self.ctx.params.task_models =
+                task_selector(crate::task_kind::TaskKind::Scout, &child, None, max_tokens);
+            child
+        }
+
+        fn assessed(reminder_budget: usize, check: DoneAssessment) -> Self {
+            let mut fixture = Self::new();
+            fixture.assess(reminder_budget, check);
+            fixture
+        }
+
+        fn assess(&mut self, reminder_budget: usize, check: DoneAssessment) {
+            self.ctx.params.done = Some(check);
+            self.ctx.reminder_budget = reminder_budget;
+            self.ctx.completion_nudge_budget = 0;
+        }
     }
 
-    fn assessed_ctx(
-        reminder_budget: usize,
-        check: super::super::done_assess::DoneAssessment,
-    ) -> RunContext {
-        let mut ctx = test_ctx(None, None);
-        ctx.idle_timeout = 5.0;
-        ctx.params.idle_timeout = Some(5.0);
-        ctx.params.done = Some(check);
-        ctx.reminder_budget = reminder_budget;
-        ctx.completion_nudge_budget = 0;
-        ctx
+    fn assessment(check: Option<DoneCheck>) -> DoneAssessment {
+        DoneAssessment {
+            outputs: vec![],
+            check,
+            artifact: None,
+        }
     }
 
-    fn counting_check(
-        verdicts: Vec<crate::stage_spec::done_check::DoneVerdict>,
-    ) -> (
-        super::super::done_assess::DoneAssessment,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fn counting_check(verdicts: Vec<DoneVerdict>) -> (DoneAssessment, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
-        let verdicts = Arc::new(std::sync::Mutex::new(verdicts.into_iter()));
-        let check = crate::stage_spec::done_check::DoneCheck::new(move |ctx| {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let verdicts = std::sync::Mutex::new(verdicts.into_iter());
+        let check = DoneCheck::new(move |ctx| {
+            counter.fetch_add(1, Ordering::SeqCst);
             assert_eq!(ctx.summary, "all done");
             let verdict = verdicts.lock().unwrap().next().expect("verdict scripted");
             async move { verdict }
         });
-        (
-            super::super::done_assess::DoneAssessment {
-                outputs: vec![],
-                check: Some(check),
-                artifact: None,
-            },
-            calls,
-        )
+        (assessment(Some(check)), calls)
     }
 
-    async fn run_assessed(
-        model: &rig_core::test_utils::MockCompletionModel,
-        ctx: RunContext,
-        cancel: Arc<CancelToken>,
-    ) -> Result<CompletedRun, ClientError> {
-        run_agent_loop(
-            model.clone().erase(),
-            "go",
-            ctx,
-            cancel,
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
+    async fn assessed_run(budget: usize, diagnostic: &str) -> LoopFixture {
+        let mut verdicts = vec![DoneVerdict::Retry(diagnostic.into())];
+        verdicts.extend((0..budget).map(|_| DoneVerdict::Accept));
+        let count = verdicts.len();
+        let (check, calls) = counting_check(verdicts);
+        let mut fixture = LoopFixture::assessed(budget, check);
+        let turns = (0..count).map(|i| done_turn(&format!("d{i}")));
+        let run = fixture.run("go", turns).await;
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+        assert_summary(&run, "all done");
+        fixture
     }
 
     #[tokio::test]
     async fn done_check_retry_reaches_same_conversation_then_accepts() {
-        use crate::stage_spec::done_check::DoneVerdict;
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            done_turn("d1"),
-            done_turn("d2"),
-        ]);
-        let (check, calls) = counting_check(vec![
-            DoneVerdict::Retry("DISTINCTIVE-DIAGNOSTIC".into()),
-            DoneVerdict::Accept,
-        ]);
-        let run = run_assessed(&model, assessed_ctx(1, check), CancelToken::new())
-            .await
-            .unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(run.summary.as_deref(), Some("all done"));
-        let reqs = model.requests();
-        assert_eq!(reqs.len(), 2);
-        assert!(format!("{:?}", reqs[1]).contains("DISTINCTIVE-DIAGNOSTIC"));
+        let fixture = assessed_run(1, "DISTINCTIVE-DIAGNOSTIC").await;
+        fixture.assert_request_count(2, "assessment retries once");
+        fixture.assert_request_text(1, "DISTINCTIVE-DIAGNOSTIC");
     }
 
     #[tokio::test]
     async fn done_check_retry_at_zero_budget_falls_through() {
-        use crate::stage_spec::done_check::DoneVerdict;
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([done_turn("d1")]);
-        let (check, calls) = counting_check(vec![DoneVerdict::Retry("nope".into())]);
-        let run = run_assessed(&model, assessed_ctx(0, check), CancelToken::new())
-            .await
-            .unwrap();
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(run.summary.as_deref(), Some("all done"));
+        assessed_run(0, "nope").await;
+    }
+
+    fn drain_kinds(rx: &mut ReceiverHalf<EventKind>) -> Vec<EventKind> {
+        crate::test_support::drain_events(rx)
+            .into_iter()
+            .map(|event| event.into_kind())
+            .collect()
     }
 
     fn assert_no_done_event(rx: &mut ReceiverHalf<EventKind>) {
-        let mut saw_request = false;
-        while let Ok(event) = rx.try_recv() {
-            assert!(!matches!(event.kind(), EventKind::Done { .. }));
-            saw_request |= matches!(event.kind(), EventKind::PromptRequest { .. });
-        }
-        assert!(saw_request, "expected events from the assessed run");
+        let events = drain_kinds(rx);
+        assert!(events.iter().all(|e| !matches!(e, EventKind::Done { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, EventKind::PromptRequest { .. })));
     }
 
     #[tokio::test]
     async fn done_check_error_fails_run_even_at_zero_budget() {
-        use crate::stage_spec::done_check::DoneVerdict;
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([done_turn("d1")]);
         let (check, _) = counting_check(vec![DoneVerdict::Error("boom".into())]);
-        let run_id = "done-error-at-zero";
-        let (_subscription, mut rx) = subscribe_run(run_id);
-        let mut ctx = assessed_ctx(0, check);
-        ctx.params.gremlin_id = Some(run_id.into());
-        let err = run_assessed(&model, ctx, CancelToken::new())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
-        assert_eq!(model.requests().len(), 1);
+        let (_subscription, mut rx) = subscribe_run("done-error-at-zero");
+        let mut fixture = LoopFixture::assessed(0, check).identified("done-error-at-zero");
+        fixture.script([done_turn("d1")]);
+        let err = fixture.spawn("go").await.unwrap().unwrap_err();
+        assert_contains(err, "boom");
+        fixture.assert_request_count(1, "assessment errors stop the run");
         assert_no_done_event(&mut rx);
+    }
+
+    async fn within_deadline<T>(future: impl std::future::Future<Output = T>, reason: &str) -> T {
+        tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .expect(reason)
     }
 
     #[tokio::test]
     async fn done_check_cancellation_wins_over_pending_assessor() {
-        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
-        impl Drop for DropSignal {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            done_turn("d1"),
-            done_turn("d2"),
-        ]);
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
-        let entered = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
-        let dropped = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
-        let check = crate::stage_spec::done_check::DoneCheck::new(move |ctx| {
+        let entered = std::sync::Mutex::new(Some(entered_tx));
+        let dropped = std::sync::Mutex::new(Some(dropped_tx));
+        let check = DoneCheck::new(move |ctx| {
             if let Some(tx) = entered.lock().unwrap().take() {
                 let _ = tx.send(ctx.cancel);
             }
-            let guard = DropSignal(dropped.lock().unwrap().take());
+            let guard = dropped.lock().unwrap().take();
             async move {
                 let _guard = guard;
-                std::future::pending::<crate::stage_spec::done_check::DoneVerdict>().await
+                std::future::pending::<DoneVerdict>().await
             }
         });
-        let mut ctx = assessed_ctx(
-            1,
-            super::super::done_assess::DoneAssessment {
-                outputs: vec![],
-                check: Some(check),
-                artifact: None,
-            },
-        );
-        let run_id = "done-cancel-while-pending";
-        let (_subscription, mut rx) = subscribe_run(run_id);
-        ctx.params.gremlin_id = Some(run_id.into());
+        let (_subscription, mut rx) = subscribe_run("done-cancel-while-pending");
+        let mut fixture = LoopFixture::assessed(1, assessment(Some(check)))
+            .identified("done-cancel-while-pending");
+        fixture.script([done_turn("d1"), done_turn("d2")]);
         let cancel = CancelToken::new();
-        let run = tokio::spawn({
-            let model = model.clone();
-            let cancel = cancel.clone();
-            async move { run_assessed(&model, ctx, cancel).await }
-        });
-        let deadline = Duration::from_secs(5);
-        let signal = tokio::time::timeout(deadline, entered_rx)
+        let run = fixture.spawn_cancellable(fixture.model.clone().erase(), "go", cancel.clone());
+        let signal = within_deadline(entered_rx, "assessor never entered")
             .await
-            .expect("assessor never entered")
             .unwrap();
         cancel.cancel();
-        let result = tokio::time::timeout(deadline, run)
+        let result = within_deadline(run, "agent did not stop after cancellation")
             .await
-            .expect("agent did not stop after cancellation")
             .unwrap();
         assert!(matches!(result, Err(ClientError::Cancelled)));
         assert!(signal.is_cancelled());
-        tokio::time::timeout(deadline, dropped_rx)
+        assert!(within_deadline(dropped_rx, "assessor future not dropped")
             .await
-            .expect("assessor future not dropped")
-            .unwrap();
+            .is_err());
         assert_no_done_event(&mut rx);
-        assert_eq!(model.requests().len(), 1);
+        fixture.assert_request_count(1, "cancellation stops the run");
     }
 
     #[tokio::test]
     async fn text_only_turn_never_calls_done_check() {
-        use crate::stage_spec::done_check::DoneVerdict;
-        let dir = tempfile::tempdir().unwrap();
-        let required = dir.path().join("required.md");
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("no tools"),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-            vec![
-                rig_core::test_utils::MockStreamEvent::text("still no tools"),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
+        let mut fixture = LoopFixture::new();
+        let required = fixture.path.join("required.md");
         let (mut check, calls) = counting_check(vec![DoneVerdict::Accept]);
-        check.outputs = vec![crate::stage_spec::done_check::DoneOutput {
-            key: "r".into(),
-            uri: "artifact://r".into(),
-            path: required.clone(),
-        }];
-        let run = run_assessed(&model, assessed_ctx(1, check), CancelToken::new())
-            .await
-            .unwrap();
-        assert_eq!(run.text_result.as_deref(), Some("still no tools"));
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(format!("{:?}", model.requests()[1]).contains("required.md"));
+        check.outputs = vec![native_output(required.clone())];
+        fixture.assess(1, check);
+        let run = fixture
+            .run("go", ["no tools", "still no tools"].map(text_turn))
+            .await;
+        assert_text(&run, "still no tools");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        fixture.assert_request_text(1, "required.md");
         assert!(!required.exists());
     }
 }

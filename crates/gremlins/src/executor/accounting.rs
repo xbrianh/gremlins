@@ -247,7 +247,7 @@ fn capture(
 mod tests {
     use super::super::state::FileSystemStateStore;
     use super::*;
-    use crate::events::{emit_corr_event, UsageStats};
+    use crate::events::emit_corr_event;
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -289,24 +289,13 @@ mod tests {
                 .with_stage_run_id(execution)
                 .with_turn(1),
             stage_path: "pipeline/agent".into(),
-            usage: ModelCallUsage {
-                request_id: request.into(),
-                provider: "test".into(),
-                model: "test".into(),
-                agent_id: "agent".into(),
-                request_kind: String::new(),
-                reported: true,
-                completed: true,
-                raw: json!({}),
-                usage: UsageStats {
-                    prompt_tokens: Some(tokens),
-                    completion_tokens: None,
-                    cached_input_tokens: None,
-                    cache_creation_input_tokens: None,
-                    reasoning_tokens: None,
-                    turns: 1,
-                },
-            },
+            usage: serde_json::from_value(json!({
+                "request_id": request, "provider": "test", "model": "test",
+                "agent_id": "agent", "request_kind": "", "reported": true,
+                "completed": true, "raw": {},
+                "usage": {"prompt_tokens": tokens, "turns": 1}
+            }))
+            .unwrap(),
         }
     }
 
@@ -909,6 +898,62 @@ mod tests {
             assert_eq!(row["stage"], path.replace('/', "."));
             assert_eq!(row["prompt_tokens"], tokens);
             assert_eq!(row["turns"], turns);
+        }
+    }
+    #[tokio::test]
+    async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
+        use crate::clients::backends::anthropic::capture_compaction;
+        use crate::clients::request_usage::RequestUsage;
+        use crate::executor::accounting_test_support::{accounting_run, read_json, usage_rows};
+        use rig_core::completion::Usage;
+
+        let (dir, run, collector) = accounting_run();
+        let corr = CorrId::new()
+            .with_run(run)
+            .with_stage_run_id("stage-instance");
+        collector
+            .register_execution(corr.stage_run_id().unwrap(), "pipeline/agent")
+            .unwrap();
+
+        let mut compaction = RequestUsage::new(&corr, "anthropic", "model", "agent");
+        compaction.mark_compaction();
+        capture_compaction(
+            &mut compaction,
+            &json!({
+                "usage": {"iterations": [{"type": "compaction",
+                    "input_tokens": 100, "output_tokens": 20,
+                    "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10}]}
+            }),
+            true,
+        );
+        drop(compaction);
+        let mut usage = Usage::default();
+        usage.input_tokens = Some(30);
+        usage.output_tokens = Some(5);
+        let mut agent = RequestUsage::new(&corr, "provider", "model", "agent");
+        agent.capture_usage(&usage, &json!({}), true, true);
+        drop(agent);
+        collector.flush().await.unwrap();
+
+        let run = read_json(dir.path(), "state.json");
+        let execution = usage_rows(dir.path()).remove(0);
+        for summary in [&run["token_usage"], &execution] {
+            assert_eq!(summary["turns"], 1);
+            assert_eq!(summary["prompt_tokens"], 180);
+            assert_eq!(summary["completion_tokens"], 25);
+            assert_eq!(summary["cached_input_tokens"], 40);
+            assert_eq!(summary["cache_creation_input_tokens"], 10);
+        }
+        let journal = read_json(dir.path(), "native_accounting.json");
+        let records = journal["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_ne!(
+            records[0]["usage"]["request_id"],
+            records[1]["usage"]["request_id"]
+        );
+        for record in records {
+            assert_eq!(record["usage"]["completed"], true);
+            assert_eq!(record["usage"]["reported"], true);
         }
     }
 }

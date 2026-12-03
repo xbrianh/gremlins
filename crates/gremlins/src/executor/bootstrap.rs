@@ -465,22 +465,9 @@ async fn run_cli_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::test_harness::GremlinBuilder;
 
-    use crate::config;
-
-    use std::path::PathBuf;
-
-    use crate::clients::client::{Client, ModelURI};
-
-    use crate::definition::StaticDefinition;
-    use crate::executor::gremlin::{validate_gremlin_id, WorkDir};
-    use crate::executor::state::{self, StateData};
     use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
-    use crate::test_support::Sandbox;
-
-    fn model(spec: &str) -> ModelURI {
-        ModelURI::parse(spec).unwrap()
-    }
 
     // --- DSL parsing ---
 
@@ -543,31 +530,14 @@ mod tests {
 
     #[test]
     fn bind_artifact_args_are_validated() {
-        let ok = vec!["artifact://plan.md".to_string(), "plan".to_string()];
         assert_eq!(
-            parse_bind_artifact_args(&ok).unwrap(),
-            ("plan".to_string(), "artifact://plan.md".to_string())
+            parse_bind_artifact_args(&strings(&["artifact://plan.md", "plan"])).unwrap(),
+            ("plan".into(), "artifact://plan.md".into())
         );
-
-        let one = vec!["artifact://plan.md".to_string()];
-        assert!(parse_bind_artifact_args(&one)
-            .unwrap_err()
-            .contains("requires 2 arguments"));
-
-        let empty_uri = vec![String::new(), "plan".to_string()];
-        assert!(parse_bind_artifact_args(&empty_uri)
-            .unwrap_err()
-            .contains("uri must be non-empty"));
-
-        let empty_key = vec!["artifact://plan.md".to_string(), String::new()];
-        assert!(parse_bind_artifact_args(&empty_key)
-            .unwrap_err()
-            .contains("source_key must be non-empty"));
-
-        let no_scheme = vec!["plan.md".to_string(), "plan".to_string()];
-        assert!(parse_bind_artifact_args(&no_scheme)
-            .unwrap_err()
-            .contains("does not look like a URI"));
+        assert_bind_error(&["artifact://plan.md"], "requires 2 arguments");
+        assert_bind_error(&["", "plan"], "uri must be non-empty");
+        assert_bind_error(&["artifact://plan.md", ""], "source_key must be non-empty");
+        assert_bind_error(&["plan.md", "plan"], "does not look like a URI");
 
         // A trailing comma declares a third, empty argument: three args, so
         // the exact-arity check rejects it rather than silently reading two.
@@ -576,6 +546,11 @@ mod tests {
         assert!(parse_bind_artifact_args(&trailing_comma)
             .unwrap_err()
             .contains("requires 2 arguments"));
+    }
+
+    fn assert_bind_error(args: &[&str], message: &str) {
+        let error = parse_bind_artifact_args(&strings(args)).unwrap_err();
+        assert!(error.contains(message), "{args:?}: {error}");
     }
 
     // --- failure detail ---
@@ -596,131 +571,50 @@ mod tests {
 
     // --- run_bootstrap ---
 
-    #[tokio::test]
-    async fn run_bootstrap_is_a_noop_without_commands() {
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).into()).collect()
+    }
+
+    async fn bootstrap_commands(commands: &[&str]) -> Result<(), RunError> {
         let dir = tempfile::tempdir().unwrap();
         let env = std::env::vars().collect();
-        assert!(run_bootstrap(&[], dir.path(), &env, None).await.is_ok());
-        assert!(run_bootstrap(&["   ".to_string()], dir.path(), &env, None)
-            .await
-            .is_ok());
+        run_bootstrap(&strings(commands), dir.path(), &env, None).await
+    }
+
+    #[tokio::test]
+    async fn run_bootstrap_is_a_noop_without_commands() {
+        assert!(bootstrap_commands(&[]).await.is_ok());
+        assert!(bootstrap_commands(&["   "]).await.is_ok());
     }
 
     #[tokio::test]
     async fn run_bootstrap_reports_the_exit_code() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = std::env::vars().collect();
-        let error = run_bootstrap(&["exit 7".to_string()], dir.path(), &env, None)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            RunError::BootstrapFailed { exit_code: 7, .. }
-        ));
+        let error = bootstrap_commands(&["exit 7"]).await.unwrap_err();
+        assert_exit_code(error, 7);
     }
 
     #[tokio::test]
     async fn run_bootstrap_reports_stdout_when_stderr_is_blank() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = std::env::vars().collect();
         // stderr says nothing but a newline; the reason is on stdout.
-        let error = run_bootstrap(
-            &["printf 'the reason'; printf '\\n' >&2; exit 9".to_string()],
-            dir.path(),
-            &env,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = bootstrap_commands(&["printf 'the reason'; printf '\\n' >&2; exit 9"])
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("the reason"), "got: {error}");
     }
 
     #[tokio::test]
     async fn run_bootstrap_injects_the_cwd_variable() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = std::env::vars().collect();
-        run_bootstrap(
-            &["test \"$GREMLINS_BOOTSTRAP_CWD\" = \"$(pwd)\"".to_string()],
-            dir.path(),
-            &env,
-            None,
-        )
-        .await
-        .unwrap();
+        bootstrap_commands(&["test \"$GREMLINS_BOOTSTRAP_CWD\" = \"$(pwd)\""])
+            .await
+            .unwrap();
     }
 
     // --- definition bootstrap ---
 
-    /// A gremlin with a worktree and a seeded state directory: everything
-    /// `run_definition_bootstrap` touches.
-    fn test_gremlin(
-        bootstrap: Bootstrap,
-        stage_inputs: HashMap<String, String>,
-    ) -> (Sandbox, Gremlin) {
-        let sandbox = Sandbox::new();
-        let state_dir = config::state_root().join("gr-test-0001");
-        let worktree = sandbox.path().join("worktree");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-
-        let data = serde_json::json!({
-            "id": "gr-test",
-            "attempt": "test-0001",
-            "stage": "starting",
-            "model": "cmd/true",
-        });
-        state::write_state(&state_dir, data.as_object().unwrap()).unwrap();
-
-        let state_data = StateData::open("gr-test").unwrap();
-
-        let gremlin = Gremlin {
-            id: validate_gremlin_id("gr-test").unwrap(),
-            definition_path: None,
-            model_override: None,
-            definition: Box::new(StaticDefinition::new(
-                "test".to_string(),
-                PathBuf::from("test.yaml"),
-                model("cmd/true"),
-                bootstrap,
-                Vec::new(),
-                None,
-                vec![],
-                serde_json::Value::Null,
-                None,
-            )),
-            workdir: Some(WorkDir::Persistent(worktree)),
-            project_root: sandbox.path().to_path_buf(),
-            state: state_data,
-            env: std::env::vars().collect(),
-            client: Client::parse("cmd/true").unwrap(),
-            stage_inputs,
-            loop_iter: "1".to_string(),
-            runtime_config: crate::executor::gremlin::RuntimeConfig::snapshot(None),
-            cancel_token: None,
-            interactive_sessions: None,
-            is_daemon_run: false,
-            execution_inputs: Default::default(),
-            clean_cmds: Vec::new(),
-            enclosing_task_models: None,
-            enclosing_model: None,
-            discovered_skills: None,
-            extra_sandbox_roots: Vec::new(),
-            native_definition: None,
-            accounting: Default::default(),
-        };
-        (sandbox, gremlin)
-    }
-
     #[tokio::test]
     async fn cmds_run_in_the_worktree() {
-        let bootstrap = Bootstrap {
-            cmds: vec!["echo hello > marker.txt".to_string()],
-            ..Default::default()
-        };
-        let (sandbox, mut gremlin) = test_gremlin(bootstrap, HashMap::new());
-
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        let (sandbox, _gremlin) =
+            bootstrapped(command_bootstrap("echo hello > marker.txt"), &[]).await;
 
         assert!(sandbox.path().join("worktree").join("marker.txt").is_file());
     }
@@ -731,45 +625,19 @@ mod tests {
         let source = tmp.path().join("plan.md");
         std::fs::write(&source, "# plan\n").unwrap();
 
-        let bootstrap = Bootstrap {
-            launch_cmds: vec![r#"gremlins:bind_artifact("artifact://plan.md", plan)"#.to_string()],
-            ..Default::default()
-        };
-        let inputs = HashMap::from([("plan".to_string(), source.to_string_lossy().into_owned())]);
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, inputs);
-
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        let bootstrap = launch_bootstrap(r#"gremlins:bind_artifact("artifact://plan.md", plan)"#);
+        let (_sandbox, gremlin) =
+            bootstrapped(bootstrap, &[("plan", &source.to_string_lossy())]).await;
 
         assert!(gremlin.state.is_registered("artifact://plan.md").await);
-        assert_eq!(
-            gremlin
-                .state
-                .content("artifact://plan.md", None)
-                .await
-                .unwrap(),
-            "# plan\n"
-        );
+        assert_artifact(&gremlin, "artifact://plan.md", "# plan\n").await;
     }
 
     #[tokio::test]
     async fn launch_dsl_writes_inline_text() {
-        let bootstrap = Bootstrap {
-            launch_cmds: vec![r#"gremlins:bind_artifact("artifact://note.txt", note)"#.to_string()],
-            ..Default::default()
-        };
-        let inputs = HashMap::from([("note".to_string(), "hello".to_string())]);
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, inputs);
+        let (_sandbox, gremlin) = bootstrapped(bind_note(), &[("note", "hello")]).await;
 
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
-
-        assert_eq!(
-            gremlin
-                .state
-                .content("artifact://note.txt", None)
-                .await
-                .unwrap(),
-            "hello"
-        );
+        assert_artifact(&gremlin, "artifact://note.txt", "hello").await;
     }
 
     #[tokio::test]
@@ -777,28 +645,12 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let cwd_file = tempfile::NamedTempFile::new_in(&cwd).unwrap();
         std::fs::write(cwd_file.path(), "same-named file in process cwd").unwrap();
-        let file_name = cwd_file
-            .path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap()
-            .to_string();
+        let file_name = cwd_file.path().file_name().unwrap().to_str().unwrap();
 
-        let bootstrap = Bootstrap {
-            launch_cmds: vec![r#"gremlins:bind_artifact("artifact://note.txt", note)"#.to_string()],
-            ..Default::default()
-        };
-        let inputs = HashMap::from([("note".to_string(), file_name.clone())]);
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, inputs);
-
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        let (_sandbox, gremlin) = bootstrapped(bind_note(), &[("note", file_name)]).await;
 
         assert_eq!(
-            gremlin
-                .state
-                .content("artifact://note.txt", None)
-                .await
-                .unwrap(),
+            artifact(&gremlin, "artifact://note.txt").await,
             file_name,
             "relative inline text must stay verbatim even when the process cwd has a same-named file"
         );
@@ -806,41 +658,22 @@ mod tests {
 
     #[tokio::test]
     async fn launch_dsl_skips_an_absent_source() {
-        let bootstrap = Bootstrap {
-            launch_cmds: vec![r#"gremlins:bind_artifact("artifact://plan.md", plan)"#.to_string()],
-            ..Default::default()
-        };
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, HashMap::new());
-
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        let bootstrap = launch_bootstrap(r#"gremlins:bind_artifact("artifact://plan.md", plan)"#);
+        let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
         assert!(!gremlin.state.is_registered("artifact://plan.md").await);
     }
 
     #[tokio::test]
     async fn unknown_dsl_command_fails() {
-        let bootstrap = Bootstrap {
-            launch_cmds: vec!["gremlins:nonsense(a, b)".to_string()],
-            ..Default::default()
-        };
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, HashMap::new());
-
-        let error = run_definition_bootstrap(&mut gremlin, false)
-            .await
-            .unwrap_err();
+        let error = bootstrap_error(launch_bootstrap("gremlins:nonsense(a, b)")).await;
         assert!(error.to_string().contains("unknown gremlins: command"));
     }
 
     #[tokio::test]
     async fn launch_shell_commands_are_substituted() {
-        let bootstrap = Bootstrap {
-            launch_cmds: vec!["echo {greeting} > greeting.txt".to_string()],
-            ..Default::default()
-        };
-        let inputs = HashMap::from([("greeting".to_string(), "hi".to_string())]);
-        let (sandbox, mut gremlin) = test_gremlin(bootstrap, inputs);
-
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        let bootstrap = launch_bootstrap("echo {greeting} > greeting.txt");
+        let (sandbox, _gremlin) = bootstrapped(bootstrap, &[("greeting", "hi")]).await;
 
         let written =
             std::fs::read_to_string(sandbox.path().join("worktree").join("greeting.txt")).unwrap();
@@ -853,7 +686,7 @@ mod tests {
             cli_out: HashMap::from([("pr".to_string(), "artifact://pr.txt".to_string())]),
             ..Default::default()
         };
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, HashMap::new());
+        let (_sandbox, mut gremlin) = bootstrap_fixture(bootstrap, &[]);
 
         // run_cli_out verifies the bound file exists, so stage the output first.
         let uri = Uri::parse("artifact://pr.txt").unwrap();
@@ -867,93 +700,105 @@ mod tests {
 
     #[tokio::test]
     async fn failing_cmds_are_reported() {
-        let bootstrap = Bootstrap {
-            cmds: vec!["exit 3".to_string()],
-            ..Default::default()
-        };
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, HashMap::new());
+        let error = bootstrap_error(command_bootstrap("exit 3")).await;
+        assert_exit_code(error, 3);
+    }
 
-        let error = run_definition_bootstrap(&mut gremlin, false)
+    fn assert_exit_code(error: RunError, expected: i32) {
+        assert!(
+            matches!(error, RunError::BootstrapFailed { exit_code, .. } if exit_code == expected)
+        );
+    }
+
+    async fn bootstrap_error(bootstrap: Bootstrap) -> RunError {
+        let (_sandbox, mut gremlin) = bootstrap_fixture(bootstrap, &[]);
+        run_definition_bootstrap(&mut gremlin, false)
             .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            RunError::BootstrapFailed { exit_code: 3, .. }
-        ));
+            .unwrap_err()
+    }
+
+    fn command_bootstrap(command: &str) -> Bootstrap {
+        Bootstrap {
+            cmds: strings(&[command]),
+            ..Default::default()
+        }
+    }
+
+    fn launch_bootstrap(command: &str) -> Bootstrap {
+        Bootstrap {
+            launch_cmds: vec![command.into()],
+            ..Default::default()
+        }
+    }
+
+    async fn assert_artifact(gremlin: &Gremlin, uri: &str, expected: &str) {
+        assert_eq!(artifact(gremlin, uri).await, expected);
+    }
+
+    async fn artifact(gremlin: &Gremlin, uri: &str) -> String {
+        gremlin.state.content(uri, None).await.unwrap()
+    }
+
+    fn bootstrap_fixture(
+        bootstrap: Bootstrap,
+        inputs: &[(&str, &str)],
+    ) -> (crate::test_support::Sandbox, Gremlin) {
+        let inputs = inputs.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        GremlinBuilder::new([])
+            .bootstrap(bootstrap)
+            .inputs(inputs)
+            .env(std::env::vars().collect())
+            .worktree()
+            .build()
+    }
+
+    async fn bootstrapped(
+        bootstrap: Bootstrap,
+        inputs: &[(&str, &str)],
+    ) -> (crate::test_support::Sandbox, Gremlin) {
+        let (sandbox, mut gremlin) = bootstrap_fixture(bootstrap, inputs);
+        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        (sandbox, gremlin)
+    }
+
+    fn bind_note() -> Bootstrap {
+        launch_bootstrap(r#"gremlins:bind_artifact("artifact://note.txt", note)"#)
+    }
+
+    fn default_note_bootstrap() -> Bootstrap {
+        let source = InputSource::new(
+            "note".into(),
+            vec!["string".into()],
+            true,
+            Some("default value".into()),
+        )
+        .unwrap();
+        Bootstrap {
+            source: Some(InputSources::new(HashMap::from([("note".into(), source)]))),
+            ..bind_note()
+        }
     }
 
     #[tokio::test]
     async fn launch_dsl_sees_default_when_input_is_absent() {
-        let mut sources = HashMap::new();
-        sources.insert(
-            "note".to_string(),
-            InputSource::new(
-                "note".to_string(),
-                vec!["string".to_string()],
-                true,
-                Some("default value".to_string()),
-            )
-            .unwrap(),
-        );
-        let input_sources = InputSources::new(sources);
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            launch_cmds: vec![r#"gremlins:bind_artifact("artifact://note.txt", note)"#.to_string()],
-            ..Default::default()
-        };
         // No stage_input for "note" — the default should be used.
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, HashMap::new());
-
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+        let (_sandbox, gremlin) = bootstrapped(default_note_bootstrap(), &[]).await;
 
         assert!(gremlin.state.is_registered("artifact://note.txt").await);
-        assert_eq!(
-            gremlin
-                .state
-                .content("artifact://note.txt", None)
-                .await
-                .unwrap(),
-            "default value"
-        );
+        assert_artifact(&gremlin, "artifact://note.txt", "default value").await;
     }
 
     #[tokio::test]
     async fn cli_input_overrides_default_for_dsl() {
-        let mut sources = HashMap::new();
-        sources.insert(
-            "note".to_string(),
-            InputSource::new(
-                "note".to_string(),
-                vec!["string".to_string()],
-                true,
-                Some("default value".to_string()),
-            )
-            .unwrap(),
-        );
-        let input_sources = InputSources::new(sources);
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            launch_cmds: vec![r#"gremlins:bind_artifact("artifact://note.txt", note)"#.to_string()],
-            ..Default::default()
-        };
-        let inputs = HashMap::from([("note".to_string(), "cli override".to_string())]);
-        let (_sandbox, mut gremlin) = test_gremlin(bootstrap, inputs);
+        let (_sandbox, gremlin) =
+            bootstrapped(default_note_bootstrap(), &[("note", "cli override")]).await;
 
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
-
-        assert_eq!(
-            gremlin
-                .state
-                .content("artifact://note.txt", None)
-                .await
-                .unwrap(),
-            "cli override"
-        );
+        assert_artifact(&gremlin, "artifact://note.txt", "cli override").await;
     }
 
     #[tokio::test]
     async fn an_empty_bootstrap_does_nothing() {
-        let (_sandbox, mut gremlin) = test_gremlin(Bootstrap::default(), HashMap::new());
+        let (_sandbox, mut gremlin) = bootstrap_fixture(Bootstrap::default(), &[]);
         assert!(run_definition_bootstrap(&mut gremlin, false).await.is_ok());
     }
 }

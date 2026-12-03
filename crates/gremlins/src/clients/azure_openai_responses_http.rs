@@ -188,9 +188,7 @@ mod tests {
 
     // ── construction ─────────────────────────────────────────────────
 
-    fn test_dyn_http() -> DynHttpClient {
-        DynHttpClient::new(rig_reqwest::shared())
-    }
+    use crate::clients::test_helpers::test_dyn_http;
 
     /// Spawn a tiny HTTP listener on localhost, return its port.
     fn bind_ephemeral() -> (std::net::TcpListener, u16) {

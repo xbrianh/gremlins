@@ -1,16 +1,18 @@
 use super::{loop_opts, run_agent_loop, test_ctx, RunContext};
 use crate::clients::cancel::CancelToken;
-use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputControl, InputRegistry};
+use crate::clients::error::ClientError;
+use crate::clients::execution_input::{
+    Delivery, ExecutionIdentity, InputControl, InputRegistry, InputSender,
+};
 use crate::clients::interactive::{
     InteractiveHandle, InteractiveSession, InteractiveSessionFactory,
 };
+use crate::clients::protocol::CompletedRun;
 use crate::conversation::new_blank_conversation;
-use futures::{stream, StreamExt};
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
-use rig_core::test_utils::{MockFrame, MockScript, MockStreamEvent as Event};
+use rig_core::test_utils::MockStreamEvent as Event;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -27,89 +29,47 @@ fn finish() -> Vec<Event> {
     ]
 }
 
-// Drain a prefix, then signal a pending tail.
-#[derive(Clone, Default)]
-struct Scripted {
-    requests: Arc<Mutex<Vec<CompletionRequest>>>,
-    stalled: Arc<Notify>,
-    release: Arc<Notify>,
-    held: bool,
-    write_after_hold: bool,
-    held_tools: bool,
-    // Additional nonterminal turns for queued-step regressions.
-    extra_write_turns: usize,
-}
+use crate::clients::agent::scripted::{Scripted, Step};
 
-impl Transport<MockScript> for Scripted {
-    fn send(&self, request: CompletionRequest, _: Exchange) -> Opening<MockFrame> {
-        let mut requests = self.requests.lock().unwrap();
-        requests.push(request);
-        let n = requests.len();
-        if self.held_tools && n == 1 {
-            let events = vec![
-                Event::tool_call(
-                    "effect",
-                    "Bash",
-                    json!({"command":"printf 'effect\\n' >> effects.txt", "timeout":10}),
-                ),
-                Event::tool_call(
-                    "held",
-                    "Bash",
-                    json!({"command":"printf 'started\\n' >> starts.txt; while [ ! -f release ]; do sleep 0.01; done; printf 'completed\\n'", "timeout":10}),
-                ),
-                Event::final_response_with_default_usage(),
-            ];
-            return Opening::ready(Opened::new(
-                stream::iter(events).map(MockFrame::Event).map(Ok),
-            ));
+fn scripted(held: bool, write_after_hold: bool, held_tools: bool, extra: usize) -> Scripted {
+    let stalled = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut turns = Vec::new();
+    if held_tools {
+        turns.push(vec![Step::Events(vec![
+            Event::tool_call("effect", "Bash", json!({"command":"printf 'effect\\n' >> effects.txt", "timeout":10})),
+            Event::tool_call("held", "Bash", json!({"command":"printf 'started\\n' >> starts.txt; while [ ! -f release ]; do sleep 0.01; done; printf 'completed\\n'", "timeout":10})),
+            Event::final_response_with_default_usage(),
+        ])]);
+    } else {
+        if held {
+            turns.push(vec![
+                Step::Events(vec![Event::text(PARTIAL)]),
+                Step::Wait {
+                    started: stalled.clone(),
+                    release: release.clone(),
+                },
+                Step::Events(finish()),
+            ]);
         }
-        if self.held && n == 1 {
-            let stalled = self.stalled.clone();
-            let release = self.release.clone();
-            let prefix = stream::iter([Ok(MockFrame::Event(Event::text(PARTIAL)))]);
-            let tail = stream::once(async move {
-                stalled.notify_one();
-                release.notified().await;
-                Ok(MockFrame::Event(Event::tool_call(
-                    "done",
-                    "Done",
-                    json!({"summary":"finished"}),
-                )))
-            });
-            return Opening::ready(Opened::new(prefix.chain(tail).chain(stream::iter([Ok(
-                MockFrame::Event(Event::final_response_with_default_usage()),
-            )]))));
+        if !held || write_after_hold {
+            for _ in 0..=extra {
+                turns.push(vec![Step::Events(vec![
+                    Event::tool_call(
+                        "write",
+                        "Write",
+                        json!({"file_path":"stepped.txt", "content":"one step"}),
+                    ),
+                    Event::final_response_with_default_usage(),
+                ])]);
+            }
         }
-        let write_turn = if self.held { 2 } else { 1 };
-        let events = if !self.held_tools
-            && (!self.held || self.write_after_hold)
-            && (write_turn..=write_turn + self.extra_write_turns).contains(&n)
-        {
-            let tool = Event::tool_call(
-                "write",
-                "Write",
-                json!({"file_path":"stepped.txt", "content":"one step"}),
-            );
-            vec![tool, Event::final_response_with_default_usage()]
-        } else {
-            assert!(
-                n <= (if self.write_after_hold { 3 } else { 2 }) + self.extra_write_turns,
-                "unexpected request #{n}"
-            );
-            finish()
-        };
-        Opening::ready(Opened::new(
-            stream::iter(events).map(MockFrame::Event).map(Ok),
-        ))
     }
-}
-
-fn identity(run: &str, stage_run: &str) -> ExecutionIdentity {
-    ExecutionIdentity {
-        run_id: run.into(),
-        stage_name: "same-stage".into(),
-        stage_run_id: stage_run.into(),
-    }
+    turns.push(vec![Step::Events(finish())]);
+    let mut transport = Scripted::steps(turns);
+    transport.stalled = stalled;
+    transport.release = release;
+    transport
 }
 
 fn context(dir: &std::path::Path, run: &str) -> RunContext {
@@ -122,61 +82,87 @@ fn context(dir: &std::path::Path, run: &str) -> RunContext {
     ctx
 }
 
-fn session(
-    factory: &mut InteractiveSessionFactory,
-    registry: &InputRegistry,
-    id: &ExecutionIdentity,
-    cancel: &CancelToken,
-) -> InteractiveSession {
-    let mut session = factory
-        .next_session_for_stage(&id.stage_run_id, true, Some(cancel))
-        .unwrap();
-    session.bind_input(registry, id.clone(), true, Some(cancel));
-    session
-}
+type Agent = tokio::task::JoinHandle<Result<CompletedRun, ClientError>>;
+type Receipt = tokio::sync::oneshot::Receiver<Delivery>;
 
-type Agent = tokio::task::JoinHandle<
-    Result<crate::clients::protocol::CompletedRun, crate::clients::error::ClientError>,
->;
-
-fn start_agent(
-    run: &str,
-    transport: &Scripted,
-) -> (
-    tempfile::TempDir,
-    InteractiveSessionFactory,
-    InteractiveHandle,
-    ExecutionIdentity,
-    Arc<CancelToken>,
-    Agent,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, mut factory, handle) = pipeline();
-    let id = identity(run, "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
-    let agent = spawn_agent(dir.path(), &id, transport, cancel.clone(), session);
-    (dir, factory, handle, id, cancel, agent)
-}
-
-fn spawn_agent(
-    dir: &std::path::Path,
-    id: &ExecutionIdentity,
-    transport: &Scripted,
+struct Fixture {
+    dir: tempfile::TempDir,
+    factory: InteractiveSessionFactory,
+    handle: InteractiveHandle,
+    id: ExecutionIdentity,
     cancel: Arc<CancelToken>,
-    session: InteractiveSession,
-) -> Agent {
-    tokio::spawn(run_agent_loop(
-        Model::new(MockScript::default(), transport.clone()).erase(),
-        PROMPT,
-        context(dir, &id.run_id),
-        cancel,
-        loop_opts(None),
-        session,
-    ))
+    session: Option<InteractiveSession>,
 }
 
-async fn assert_delivered(receipt: tokio::sync::oneshot::Receiver<Delivery>) {
+impl Fixture {
+    fn new(run: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = InputRegistry::default();
+        let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
+        handle.set_input_registry(registry.clone());
+        let id = ExecutionIdentity {
+            run_id: run.into(),
+            stage_name: "same-stage".into(),
+            stage_run_id: "first".into(),
+        };
+        let cancel = CancelToken::new();
+        let mut session = factory
+            .next_session_for_stage(&id.stage_run_id, true, Some(&cancel))
+            .unwrap();
+        session.bind_input(&registry, id.clone(), true, Some(&cancel));
+        Self {
+            dir,
+            factory,
+            handle,
+            id,
+            cancel,
+            session: Some(session),
+        }
+    }
+
+    fn run(
+        &mut self,
+        transport: &Scripted,
+    ) -> impl std::future::Future<Output = Result<CompletedRun, ClientError>> + Send + 'static {
+        run_agent_loop(
+            transport.clone().erase("input-test"),
+            PROMPT,
+            context(self.dir.path(), &self.id.run_id),
+            self.cancel.clone(),
+            loop_opts(None),
+            self.session.take().unwrap(),
+        )
+    }
+
+    fn sender(&self) -> InputSender {
+        self.handle.input_sender(&self.id).unwrap()
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+}
+
+fn control(sender: &InputSender, id: &str, control: InputControl) -> Receipt {
+    sender.try_control(id.into(), control).unwrap()
+}
+
+fn correction(sender: &InputSender, text: &str) -> Receipt {
+    sender.try_send("correction".into(), text.into()).unwrap()
+}
+
+fn assert_operator_once(rendered: &str, text: &str) {
+    assert_eq!(rendered.matches(&format!("[operator]: {text}")).count(), 1);
+}
+
+fn assert_pending(receipt: &mut Receipt) {
+    assert_eq!(
+        receipt.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+}
+
+async fn assert_delivered(receipt: Receipt) {
     assert_eq!(
         timeout(WAIT, receipt).await.unwrap().unwrap(),
         Delivery::Delivered
@@ -185,7 +171,7 @@ async fn assert_delivered(receipt: tokio::sync::oneshot::Receiver<Delivery>) {
 
 async fn assert_stalled(agent: &mut Agent, transport: &Scripted, requests: usize) {
     assert!(timeout(QUIET, agent).await.is_err());
-    assert_eq!(transport.requests.lock().unwrap().len(), requests);
+    assert_eq!(transport.requests().len(), requests);
 }
 
 fn history(request: &CompletionRequest) -> Vec<Message> {
@@ -196,9 +182,9 @@ fn history(request: &CompletionRequest) -> Vec<Message> {
         .collect()
 }
 
-async fn wait_for_tool_batch(dir: &std::path::Path) {
+async fn wait_until(mut ready: impl FnMut() -> bool) {
     timeout(WAIT, async {
-        while !dir.join("starts.txt").exists() || !dir.join("effects.txt").exists() {
+        while !ready() {
             sleep(Duration::from_millis(5)).await;
         }
     })
@@ -206,49 +192,37 @@ async fn wait_for_tool_batch(dir: &std::path::Path) {
     .unwrap();
 }
 
+async fn wait_for_tool_batch(dir: &std::path::Path) {
+    wait_until(|| dir.join("starts.txt").exists() && dir.join("effects.txt").exists()).await;
+}
+
 #[tokio::test]
 async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
-    let transport = Scripted {
-        held_tools: true,
-        ..Default::default()
-    };
-    let (dir, _factory, handle, id, _cancel, mut agent) =
-        start_agent("input-held-tool-correction", &transport);
-    wait_for_tool_batch(dir.path()).await;
-    let sender = handle.input_sender(&id).unwrap();
-    let mut receipt = sender
-        .try_send(
-            "correction".into(),
-            "Incorporate the completed tool results.".into(),
-        )
-        .unwrap();
+    let transport = scripted(false, false, true, 0);
+    let mut f = Fixture::new("input-held-tool-correction");
+    let mut agent = tokio::spawn(f.run(&transport));
+    wait_for_tool_batch(f.dir.path()).await;
+    let sender = f.sender();
+    let mut receipt = correction(&sender, "Incorporate the completed tool results.");
     drop(sender);
     assert_stalled(&mut agent, &transport, 1).await;
-    assert_eq!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    );
-    std::fs::write(dir.path().join("release"), "").unwrap();
+    assert_pending(&mut receipt);
+    std::fs::write(f.file("release"), "").unwrap();
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
     assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("effects.txt")).unwrap(),
+        std::fs::read_to_string(f.file("effects.txt")).unwrap(),
         "effect\n"
     );
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("starts.txt")).unwrap(),
+        std::fs::read_to_string(f.file("starts.txt")).unwrap(),
         "started\n"
     );
-    let requests = transport.requests.lock().unwrap();
+    let requests = transport.requests();
     assert_eq!(requests.len(), 2);
     let history = history(&requests[1]);
     let rendered = format!("{history:?}");
-    assert_eq!(
-        rendered
-            .matches("[operator]: Incorporate the completed tool results.")
-            .count(),
-        1
-    );
+    assert_operator_once(&rendered, "Incorporate the completed tool results.");
     assert!(rendered.contains("completed"));
     assert!(rendered.find("completed").unwrap() < rendered.find("[operator]:").unwrap());
     assert!(rendered.contains("effect"));
@@ -257,123 +231,85 @@ async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
 #[tokio::test]
 async fn held_tool_cancellation_and_retirement_wake_with_queued_correction() {
     for termination in ["cancel", "drop", "replace"] {
-        let transport = Scripted {
-            held_tools: true,
-            ..Default::default()
-        };
-        let (dir, mut factory, handle, id, cancel, mut agent) =
-            start_agent(&format!("input-held-tool-{termination}"), &transport);
-        wait_for_tool_batch(dir.path()).await;
-        let sender = handle.input_sender(&id).unwrap();
-        let mut receipt = sender
-            .try_send("correction".into(), "Do not replay tools.".into())
-            .unwrap();
+        let transport = scripted(false, false, true, 0);
+        let mut f = Fixture::new(&format!("input-held-tool-{termination}"));
+        let mut agent = tokio::spawn(f.run(&transport));
+        wait_for_tool_batch(f.dir.path()).await;
+        let sender = f.sender();
+        let mut receipt = correction(&sender, "Do not replay tools.");
         assert!(timeout(QUIET, &mut agent).await.is_err());
-        assert_eq!(
-            receipt.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        );
+        assert_pending(&mut receipt);
         let _successor = match termination {
             "cancel" => {
-                cancel.cancel();
+                f.cancel.cancel();
                 None
             }
             "drop" => {
-                drop(factory);
+                drop(f.factory);
                 None
             }
             _ => Some(
-                factory
+                f.factory
                     .next_session_for_stage("replacement", true, None)
                     .unwrap(),
             ),
         };
         assert!(matches!(
             timeout(WAIT, agent).await.unwrap().unwrap(),
-            Err(crate::clients::error::ClientError::Cancelled)
+            Err(ClientError::Cancelled)
         ));
-        assert_eq!(cancel.is_cancelled(), termination == "cancel");
-        assert_eq!(transport.requests.lock().unwrap().len(), 1);
-        assert!(!dir.path().join("release").exists());
-        assert!(handle.input_sender(&id).is_none());
+        assert_eq!(f.cancel.is_cancelled(), termination == "cancel");
+        assert_eq!(transport.requests().len(), 1);
+        assert!(!f.dir.path().join("release").exists());
+        assert!(f.handle.input_sender(&f.id).is_none());
     }
 }
 
 #[tokio::test]
 async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progresses() {
-    let transport = Scripted {
-        held: true,
-        write_after_hold: true,
-        ..Default::default()
-    };
-    let (dir, _factory, handle, id, _cancel, mut agent) =
-        start_agent("input-pause-step-resume", &transport);
+    let transport = scripted(true, true, false, 0);
+    let mut f = Fixture::new("input-pause-step-resume");
+    let mut agent = tokio::spawn(f.run(&transport));
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
-    let first = handle.input_sender(&id).unwrap();
-    let second = handle.clone().input_sender(&id).unwrap();
+    let first = f.sender();
+    let second = f.handle.clone().input_sender(&f.id).unwrap();
     drop(first);
     assert_stalled(&mut agent, &transport, 1).await;
-    let pause = second
-        .try_control("pause".into(), InputControl::Pause)
-        .unwrap();
+    let pause = control(&second, "pause", InputControl::Pause);
     drop(second);
     assert_delivered(pause).await;
     assert_stalled(&mut agent, &transport, 1).await;
-    assert!(!dir.path().join("stepped.txt").exists());
-    let sender = handle.clone().input_sender(&id).unwrap();
-    let step = sender
-        .try_control("step".into(), InputControl::Step)
-        .unwrap();
-    assert_delivered(step).await;
-    timeout(WAIT, async {
-        while !dir.path().join("stepped.txt").exists() {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert!(!f.file("stepped.txt").exists());
+    let sender = f.handle.clone().input_sender(&f.id).unwrap();
+    assert_delivered(control(&sender, "step", InputControl::Step)).await;
+    wait_until(|| f.file("stepped.txt").exists()).await;
     assert_stalled(&mut agent, &transport, 2).await;
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("stepped.txt")).unwrap(),
+        std::fs::read_to_string(f.file("stepped.txt")).unwrap(),
         "one step"
     );
-    let resume = sender
-        .try_control("resume".into(), InputControl::Resume)
-        .unwrap();
-    assert_delivered(resume).await;
+    assert_delivered(control(&sender, "resume", InputControl::Resume)).await;
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
-    assert_eq!(transport.requests.lock().unwrap().len(), 3);
+    assert_eq!(transport.requests().len(), 3);
 }
 
 #[tokio::test]
 async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_not_block() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, mut factory, handle) = pipeline();
-    let id = identity("input-partial-correction", "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
+    let mut f = Fixture::new("input-partial-correction");
     // Subscribe but never consume progress: delivery is not an event acknowledgement.
-    let (_sub, _unread) = crate::events::subscribe_run(&id.run_id);
-    let transport = Scripted {
-        held: true,
-        ..Default::default()
-    };
-    let agent = spawn_agent(dir.path(), &id, &transport, cancel, session);
+    let (_sub, _unread) = crate::events::subscribe_run(&f.id.run_id);
+    let transport = scripted(true, false, false, 0);
+    let agent = tokio::spawn(f.run(&transport));
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
-    let sender = handle.input_sender(&id).unwrap();
-    let mut receipt = sender
-        .try_send("correction".into(), "Use the new implementation.".into())
-        .unwrap();
-    assert_eq!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    );
+    let sender = f.sender();
+    let mut receipt = correction(&sender, "Use the new implementation.");
+    assert_pending(&mut receipt);
     drop(sender);
     // Leave the receipt unread until after execution has ended.
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
     assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
-    assert!(handle.input_sender(&id).is_none());
-    let requests = transport.requests.lock().unwrap();
+    assert!(f.handle.input_sender(&f.id).is_none());
+    let requests = transport.requests();
     assert_eq!(requests.len(), 2);
     let history = history(&requests[1]);
     assert!(history.windows(2).any(|pair| pair
@@ -382,12 +318,7 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
             Message::user("[operator]: Use the new implementation.")
         ]));
     let rendered = format!("{history:?}");
-    assert_eq!(
-        rendered
-            .matches("[operator]: Use the new implementation.")
-            .count(),
-        1
-    );
+    assert_operator_once(&rendered, "Use the new implementation.");
     let systems = |request: &CompletionRequest| {
         request
             .chat_history
@@ -404,20 +335,15 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
 #[tokio::test]
 async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
     for bail_control in [false, true] {
-        let transport = Scripted {
-            held: true,
-            ..Default::default()
-        };
-        let (_dir, _factory, handle, id, _cancel, agent) = start_agent(
-            if bail_control {
-                "input-bail"
-            } else {
-                "input-literal-bail"
-            },
-            &transport,
-        );
+        let transport = scripted(true, false, false, 0);
+        let mut f = Fixture::new(if bail_control {
+            "input-bail"
+        } else {
+            "input-literal-bail"
+        });
+        let agent = tokio::spawn(f.run(&transport));
         timeout(WAIT, transport.stalled.notified()).await.unwrap();
-        let sender = handle.input_sender(&id).unwrap();
+        let sender = f.sender();
         let receipt = if bail_control {
             sender.try_control("bail".into(), InputControl::Bail(None))
         } else {
@@ -427,11 +353,11 @@ async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
         drop(sender);
         assert_delivered(receipt).await;
         let result = timeout(WAIT, agent).await.unwrap().unwrap();
-        let requests = transport.requests.lock().unwrap();
+        let requests = transport.requests();
         if bail_control {
             assert!(matches!(
                 result,
-                Err(crate::clients::error::ClientError::Bail { reason })
+                Err(ClientError::Bail { reason })
                     if reason == "operator bailed"
             ));
             assert_eq!(requests.len(), 1);
@@ -443,89 +369,37 @@ async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
                 .iter()
                 .any(|message| message.as_ref() == &Message::user("[operator]: bail")));
         }
-        assert!(handle.input_sender(&id).is_none());
+        assert!(f.handle.input_sender(&f.id).is_none());
     }
 }
 
 #[tokio::test]
 async fn cancelled_before_first_poll_never_requests_model() {
-    let dir = tempfile::tempdir().unwrap();
-    let registry = InputRegistry::default();
-    let (mut factory, _) = InteractiveSessionFactory::for_pipeline();
-    let id = identity("input-cancel-before-poll", "first");
-    let cancel = CancelToken::new();
-    let session = session(&mut factory, &registry, &id, &cancel);
-    let transport = Scripted::default();
-    cancel.cancel();
+    let mut f = Fixture::new("input-cancel-before-poll");
+    let transport = scripted(false, false, false, 0);
+    f.cancel.cancel();
 
-    let result = timeout(
-        WAIT,
-        run_agent_loop(
-            Model::new(MockScript::default(), transport.clone()).erase(),
-            PROMPT,
-            context(dir.path(), &id.run_id),
-            cancel,
-            loop_opts(None),
-            session,
-        ),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        result,
-        Err(crate::clients::error::ClientError::Cancelled)
-    ));
-    assert!(transport.requests.lock().unwrap().is_empty());
+    let result = timeout(WAIT, f.run(&transport)).await.unwrap();
+    assert!(matches!(result, Err(ClientError::Cancelled)));
+    assert!(transport.requests().is_empty());
 }
 
 #[tokio::test]
 async fn two_queued_inbox_steps_grant_exactly_two_turns() {
-    let transport = Scripted {
-        held: true,
-        write_after_hold: true,
-        extra_write_turns: 1,
-        ..Default::default()
-    };
-    let (_dir, _factory, handle, id, _cancel, mut agent) =
-        start_agent("inbox-queued-steps", &transport);
+    let transport = scripted(true, true, false, 1);
+    let mut f = Fixture::new("inbox-queued-steps");
+    let mut agent = tokio::spawn(f.run(&transport));
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
-    let sender = handle.input_sender(&id).unwrap();
-    let pause = sender
-        .try_control("pause".into(), InputControl::Pause)
-        .unwrap();
-    assert_delivered(pause).await;
+    let sender = f.sender();
+    assert_delivered(control(&sender, "pause", InputControl::Pause)).await;
     // No await between sends: both permits must survive draining one inbox batch.
-    let first = sender
-        .try_control("step-1".into(), InputControl::Step)
-        .unwrap();
-    let second = sender
-        .try_control("step-2".into(), InputControl::Step)
-        .unwrap();
+    let first = control(&sender, "step-1", InputControl::Step);
+    let second = control(&sender, "step-2", InputControl::Step);
     assert_delivered(first).await;
     assert_delivered(second).await;
-    timeout(WAIT, async {
-        while transport.requests.lock().unwrap().len() < 3 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until(|| transport.requests().len() >= 3).await;
     assert_stalled(&mut agent, &transport, 3).await;
-    let resume = sender
-        .try_control("resume".into(), InputControl::Resume)
-        .unwrap();
-    assert_delivered(resume).await;
+    assert_delivered(control(&sender, "resume", InputControl::Resume)).await;
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
-    assert_eq!(transport.requests.lock().unwrap().len(), 4);
-}
-
-fn pipeline() -> (
-    InputRegistry,
-    InteractiveSessionFactory,
-    crate::clients::interactive::InteractiveHandle,
-) {
-    let registry = InputRegistry::default();
-    let (factory, handle) = InteractiveSessionFactory::for_pipeline();
-    handle.set_input_registry(registry.clone());
-    (registry, factory, handle)
+    assert_eq!(transport.requests().len(), 4);
 }

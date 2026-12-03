@@ -6,6 +6,10 @@
 //! owns the sequential run loop that walks a definition's stages and drives each
 //! one through its guard, scope, and bail bookkeeping.
 
+#[cfg(test)]
+#[path = "accounting_support_tests.rs"]
+pub(crate) mod accounting_test_support;
+
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -120,3 +124,7 @@ mod stage_invocation_tests;
 pub mod state;
 pub mod supervisor;
 pub mod vars;
+
+#[cfg(test)]
+#[path = "test_harness_tests.rs"]
+pub(crate) mod test_harness;

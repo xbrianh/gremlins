@@ -1,4 +1,4 @@
-use super::tests::{chat_node, test_gremlin};
+use super::tests::chat_node;
 use super::*;
 use crate::builders::agent::AgentBuilder;
 use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
@@ -10,6 +10,8 @@ use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
 use crate::executor::stage_boundary::StageInvocation;
+use crate::executor::test_harness::{usage_rows, GremlinBuilder};
+use crate::test_support::drain_events;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -127,7 +129,9 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .prompt("bail regression")
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin) = test_gremlin(stage);
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([stage])
+        .model("cmd/run-agent-old-default")
+        .build();
     if chat {
         gremlin.state.patch(
             &[],
@@ -162,7 +166,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         backend.bailed.notified().await;
         // The real interactive function has returned Bail, but the executor
         // has not yet crossed its persistence/error boundary.
-        while let Ok(event) = rx.try_recv() {
+        for event in drain_events(&mut rx) {
             assert!(
                 !matches!(
                     event.kind(),
@@ -218,19 +222,13 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         let usage = gremlin.state.read_field("token_usage").unwrap();
         assert_eq!(usage["prompt_tokens"], 17);
         assert_eq!(usage["completion_tokens"], 3);
-        let rows =
-            std::fs::read_to_string(config::state_root().join("gr-test-0001/token_usage.jsonl"))
-                .unwrap();
-        let rows: Vec<serde_json::Value> = rows
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows = usage_rows(&gremlin);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage_run_id"], invocation.stage_run_id);
         assert_eq!(rows[0]["prompt_tokens"], 17);
     }
     let mut ended = 0;
-    while let Ok(event) = rx.try_recv() {
+    for event in drain_events(&mut rx) {
         assert!(!matches!(event.kind(), EventKind::Done { .. }));
         if let EventKind::Ended { reason } = event.kind() {
             assert_eq!(event.corr_id(), &invocation.corr_id());

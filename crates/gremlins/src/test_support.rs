@@ -19,6 +19,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::config;
 
+#[path = "test_support/event_tests.rs"]
+mod events;
+pub(crate) use events::{drain_events, drain_log_lines, position, within, Subscription};
+
 /// Environment variables the path resolvers read directly.
 const OVERRIDES: &[&str] = &[
     "GREMLINS_SANDBOX_ROOT",
