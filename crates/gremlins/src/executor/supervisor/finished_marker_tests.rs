@@ -215,8 +215,16 @@ async fn race(stop: bool) {
         let mut log = String::new();
         std::io::Read::read_to_string(&mut store.open("log", BlobMode::Read).unwrap(), &mut log)
             .unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
+            .filter_map(|record| match record.event {
+                EventKind::LogLine { line, .. } => Some(line),
+                _ => None,
+            })
+            .collect();
         for i in 0..count {
-            assert!(log.contains(&format!("accepted-{i}\n")), "missing {i}");
+            assert!(lines.contains(&format!("accepted-{i}")), "missing {i}");
         }
         assert_eq!(store.state_tree()["exit_code"], if stop { 1 } else { 0 });
         assert_eq!(

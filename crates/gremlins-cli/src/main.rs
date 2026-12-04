@@ -152,6 +152,9 @@ enum Cmds {
     Log {
         /// Gremlin id whose log to follow.
         id: String,
+        /// Print structured log records as JSON lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Send input only to known run and stage invocation IDs.
     ///
@@ -356,7 +359,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             )
             .await
         }
-        Some(Cmds::Log { id }) => log_gremlin(&id).await,
+        Some(Cmds::Log { id, json }) => log_gremlin(&id, json).await,
         Some(Cmds::Debug { id, stage_run_id }) => debug_gremlin(&id, &stage_run_id).await,
         Some(Cmds::Watch {
             id,
@@ -1018,7 +1021,7 @@ async fn artifact_cmd(
 }
 
 /// Read the run log directly; terminal output follows until the run ends.
-async fn log_gremlin(id: &str) -> Result<(), String> {
+async fn log_gremlin(id: &str, json: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
     validate_gremlin_id(id).map_err(|_| {
@@ -1027,7 +1030,12 @@ async fn log_gremlin(id: &str) -> Result<(), String> {
 
     let follow = std::io::stdout().is_terminal();
 
-    let (mut follower, initial) = daemon_client::LogFollow::start(id, None)?;
+    let format = if json {
+        daemon_client::Format::Json
+    } else {
+        daemon_client::Format::Text
+    };
+    let (mut follower, initial) = daemon_client::LogFollow::start(id, None, format)?;
     for line in initial {
         println!("{line}");
     }

@@ -12,6 +12,7 @@ pub mod executor;
 pub use executor::state::GremlinBlobReader;
 pub use gremlins_landscape as landscape;
 pub use gremlins_magic_bus as magic_bus;
+pub mod log_record;
 pub mod model_uri;
 pub mod prelude;
 pub mod schemas;

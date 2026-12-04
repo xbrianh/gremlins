@@ -2085,7 +2085,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         live_area.push_transcript_block(lines);
                                     }
                                     CommandResult::FollowLog { id } => {
-                                        match crate::daemon_client::LogFollow::start(&id, Some(200)) {
+                                        match crate::daemon_client::LogFollow::start(
+                                            &id,
+                                            Some(200),
+                                            crate::daemon_client::Format::Text,
+                                        ) {
                                             Ok((follow, lines)) => {
                                                 log_follow = Some(follow);
                                                 frame_tick.reset();

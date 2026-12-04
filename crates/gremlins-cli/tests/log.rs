@@ -1,6 +1,7 @@
 //! Store-backed CLI logs remain readable after the executor has exited.
 #![cfg(unix)]
 
+use gremlins::{events::EventKind, log_record::LogRecord};
 use std::{fs, path::Path, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};
 
@@ -71,8 +72,50 @@ async fn finished_run_log_matches_blob_without_daemon() {
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir.join("state.json")).unwrap()).unwrap();
     let id = state["id"].as_str().unwrap();
-    let expected = fs::read(state_dir.join("log")).unwrap();
+    // Include a chat-stream event even though this fixture uses an exec stage.
+    let stream = LogRecord {
+        ts: 1234,
+        seq: u64::MAX,
+        corr_id: gremlins::events::CorrId::new().with_run(id),
+        model: Some("test-model".into()),
+        task_kind: Some("Scout".into()),
+        event: EventKind::StreamChunk {
+            text: "streamed text".into(),
+        },
+    };
+    use std::io::Write;
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(state_dir.join("log"))
+            .unwrap(),
+        "{}",
+        serde_json::to_string(&stream).unwrap()
+    )
+    .unwrap();
+    let blob = fs::read_to_string(state_dir.join("log")).unwrap();
+    let expected: Vec<LogRecord> = blob
+        .lines()
+        .map(|line| LogRecord::decode(line).unwrap())
+        .collect();
     assert!(!expected.is_empty(), "the producer must have logged");
+    assert!(
+        expected
+            .iter()
+            .any(|record| !matches!(&record.event, EventKind::LogLine { .. })),
+        "the blob must include structured events omitted from text output"
+    );
+    let mut expected_text = String::new();
+    for record in &expected {
+        for line in record.render_text() {
+            expected_text.push_str(&line);
+            expected_text.push('\n');
+        }
+    }
+    assert!(
+        !expected_text.is_empty(),
+        "the producer must have log lines"
+    );
     // The executor shuts down when the final run and session have gone away.
     // Acquiring its exclusive lock proves the next command cannot use a daemon.
     let lock = timeout(Duration::from_secs(30), async {
@@ -87,12 +130,31 @@ async fn finished_run_log_matches_blob_without_daemon() {
     })
     .await
     .expect("executor did not stop after its run ended");
+    let json_output = cli(root.path())
+        .args(["log", id, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_output.stderr)
+    );
+    let records: Vec<LogRecord> = std::str::from_utf8(&json_output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| LogRecord::decode(line).unwrap())
+        .collect();
+    assert_eq!(
+        serde_json::to_value(&records).unwrap(),
+        serde_json::to_value(&expected).unwrap(),
+        "JSON output must preserve every record and its metadata"
+    );
     let output = cli(root.path()).args(["log", id]).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, expected);
+    assert_eq!(output.stdout, expected_text.as_bytes());
     drop(lock);
 }

@@ -55,6 +55,15 @@ impl<R: Read + Seek> LineFollower<R> {
         Ok((follower, lines))
     }
 
+    /// Scan complete lines through the current EOF without collecting the log.
+    /// Keep a trailing fragment and defer concurrent appends to the next read.
+    pub fn scan(blob: R, mut visit: impl FnMut(String)) -> io::Result<Self> {
+        let mut follower = Self::new(blob);
+        let end = follower.reader.seek(SeekFrom::End(0))?;
+        follower.read_bytes_into(end, &mut visit)?;
+        Ok(follower)
+    }
+
     /// Read appended bytes, returning complete lines only.
     pub fn read_new(&mut self) -> io::Result<ReadNew> {
         if self.reader.seek(SeekFrom::End(0))? < self.position() {
@@ -67,9 +76,14 @@ impl<R: Read + Seek> LineFollower<R> {
     }
 
     fn read_bytes(&mut self, limit: u64) -> io::Result<Vec<String>> {
+        let mut lines = Vec::new();
+        self.read_bytes_into(limit, &mut |line| lines.push(line))?;
+        Ok(lines)
+    }
+
+    fn read_bytes_into(&mut self, limit: u64, visit: &mut impl FnMut(String)) -> io::Result<()> {
         self.reader.seek(SeekFrom::Start(self.pos))?;
         let mut reader = self.reader.by_ref().take(limit);
-        let mut lines = Vec::new();
         loop {
             let count = reader.read_until(b'\n', &mut self.partial)?;
             self.pos += count as u64;
@@ -78,11 +92,11 @@ impl<R: Read + Seek> LineFollower<R> {
             }
             if self.partial.last() == Some(&b'\n') {
                 self.partial.pop();
-                lines.push(String::from_utf8_lossy(&self.partial).into_owned());
+                visit(String::from_utf8_lossy(&self.partial).into_owned());
                 self.partial.clear();
             }
         }
-        Ok(lines)
+        Ok(())
     }
 
     pub fn position(&self) -> u64 {
@@ -132,6 +146,21 @@ mod tests {
             assert_eq!(follower.position(), writer.stream_position().unwrap());
             assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
         }
+    }
+
+    #[test]
+    fn scan_visits_lines_and_retains_fragment_for_follow() {
+        let (_dir, mut writer, reader) = fixture();
+        writer.write_all(b"one\ntwo\nfrag").unwrap();
+        let mut lines = Vec::new();
+        let mut follower = LineFollower::scan(reader, |line| lines.push(line)).unwrap();
+        assert_eq!(lines, ["one", "two"]);
+        assert_eq!(follower.position(), 12);
+        writer.write_all(b"ment\nthree\n").unwrap();
+        assert_eq!(
+            follower.read_new().unwrap(),
+            ReadNew::Lines(vec!["fragment".into(), "three".into()])
+        );
     }
 
     #[test]
