@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::path_context::PathContext;
-use crate::events::{emit_corr_event_async, CorrId, EventKind};
+use crate::events::{EventKind, EventRoute};
 use crate::task_kind::TaskKind;
 
 type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send>>;
@@ -98,7 +98,7 @@ pub(crate) struct AgentLoopRuntime {
     /// Run-scoped payload id (gremlin_id). Empty in tests / naked runs.
     pub(crate) message_prefix: String,
     /// Event attribution, independent of payload and nested tool-call IDs.
-    pub(crate) corr_id: CorrId,
+    pub(crate) route: EventRoute,
     /// Discovered skills for this session. Session-bound so concurrent chat
     /// sessions resolve their own project's skills instead of a shared slot.
     /// When `None`, skills-gated tools (Mischief, WebSearch) are rejected at
@@ -124,15 +124,13 @@ impl AgentLoopRuntime {
     /// The chunk id carries `id_prefix` so nested
     /// task loops keep their IDs unique on the shared stream.
     pub(crate) async fn emit_output(&self, id: &str, name: &str, call: &str, text: &str) {
-        emit_corr_event_async(
-            &self.corr_id,
-            EventKind::ToolOutputChunk {
+        self.route
+            .emit_async(EventKind::ToolOutputChunk {
                 id: format!("{}{}", self.id_prefix, id),
                 name: name.to_string(),
                 call: call.to_string(),
                 text: text.to_string(),
-            },
-        )
-        .await;
+            })
+            .await;
     }
 }

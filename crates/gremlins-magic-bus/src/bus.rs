@@ -44,9 +44,18 @@ impl<P> Subscription<P> {
 
 struct BusState<P> {
     subscribers: Vec<Subscription<P>>,
+    last_seq: u64,
 }
 
 impl<P> BusState<P> {
+    fn stamp(&mut self, event: &mut DispatchEvent<P>) {
+        self.last_seq = self
+            .last_seq
+            .checked_add(1)
+            .expect("bus sequence exhausted");
+        event.set_seq(self.last_seq);
+    }
+
     // Return ownership so filters and mailboxes are destroyed after unlocking.
     fn remove(&mut self, id: u64) -> Option<Subscription<P>> {
         let index = self.subscribers.iter().position(|entry| entry.id == id)?;
@@ -84,6 +93,7 @@ impl<P: Clone + Send + 'static> Bus<P> {
         Self {
             state: Arc::new(Mutex::new(BusState {
                 subscribers: Vec::new(),
+                last_seq: 0,
             })),
             next_id: AtomicU64::new(1),
         }
@@ -145,10 +155,13 @@ impl<P: Clone + Send + 'static> Bus<P> {
         drop(removed);
     }
 
+    /// Assign a bus-local sequence under the routing lock, even without matches.
+    /// Every matching subscriber receives the same sequence and context.
     /// Fan out synchronously. Never blocks; backpressured subscribers drop
     /// events when full. This is the path for log-shaped records.
-    pub fn emit(&self, event: DispatchEvent<P>) {
-        let state = self.state.lock().expect("bus state poisoned");
+    pub fn emit(&self, mut event: DispatchEvent<P>) {
+        let mut state = self.state.lock().expect("bus state poisoned");
+        state.stamp(&mut event);
         for subscription in &state.subscribers {
             if subscription.matches(&event) {
                 subscription.mailbox.try_send(event.clone());
@@ -165,9 +178,10 @@ impl<P: Clone + Send + 'static> Bus<P> {
     /// resumed tasks can send out of order when multiple permits are available.
     /// Cancellation can drop pending bounded deliveries.
     /// Direct `Subscriber::send` calls bypass this bus ordering contract.
-    pub async fn emit_async(&self, event: DispatchEvent<P>) {
+    pub async fn emit_async(&self, mut event: DispatchEvent<P>) {
         let pending = {
-            let state = self.state.lock().expect("bus state poisoned");
+            let mut state = self.state.lock().expect("bus state poisoned");
+            state.stamp(&mut event);
             let mut pending = Vec::new();
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);

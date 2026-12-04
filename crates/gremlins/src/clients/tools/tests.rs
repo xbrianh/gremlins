@@ -18,7 +18,9 @@ use crate::clients::tools::sandbox::{audit, audit_log_path, bash_check, check_to
 use crate::clients::tools::schema::validate_tool_args;
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::core::paths::*;
-use crate::events::{subscribe_run, CorrId, DispatchEvent, EventKind, ReceiverHalf, Recv};
+use crate::events::{
+    subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
+};
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -76,7 +78,10 @@ fn tmp() -> PathBuf {
 
 fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
+        route: EventRoute::new(
+            CorrId::new().with_run("tools-test"),
+            EventContext::default(),
+        ),
         cwd: Some(cwd.to_path_buf()),
         extra_env: None,
         base_env: None,
@@ -99,7 +104,7 @@ async fn emit_output_prefixes_the_tool_call_id() {
     let mut c = ctx(&dir);
     c.id_prefix = "a3f1.".to_string();
     c.message_prefix = "test.prefix".to_string();
-    c.corr_id = CorrId::new().with_run("test.prefix");
+    c.route.corr_id = CorrId::new().with_run("test.prefix");
 
     let (_sub, mut rx) = subscribe_run("test.prefix");
 
@@ -134,7 +139,7 @@ async fn emit_output_without_prefix_keeps_the_raw_id() {
     let dir = tmp();
     let mut c = ctx(&dir);
     c.message_prefix = "test.no-prefix".to_string();
-    c.corr_id = CorrId::new().with_run("test.no-prefix");
+    c.route.corr_id = CorrId::new().with_run("test.no-prefix");
 
     let (_sub, mut rx) = subscribe_run("test.no-prefix");
 
@@ -172,10 +177,14 @@ async fn next_tool_event(rx: &mut ReceiverHalf<EventKind>) -> DispatchEvent<Even
 async fn tool_output_nested_clone_preserves_execution_attribution() {
     let mut parent = ctx(&tmp());
     parent.message_prefix = "payload-only".into();
-    parent.corr_id = CorrId::new()
+    parent.route.corr_id = CorrId::new()
         .with_run("test.tools.nested-correlation")
         .with_stage("agent")
         .with_stage_run_id("execution-original");
+    parent.route.context = EventContext {
+        model: Some("test/tool-model".into()),
+        task_kind: Some("Scout".into()),
+    };
     let mut nested = parent.clone();
     nested.id_prefix = "task.child.".into();
     let (_sub, mut rx) = subscribe_run("test.tools.nested-correlation");
@@ -185,7 +194,9 @@ async fn tool_output_nested_clone_preserves_execution_attribution() {
 
     for (id, text) in [("call_0", "parent"), ("task.child.call_0", "nested")] {
         let event = next_tool_event(&mut rx).await;
-        assert_eq!(event.corr_id(), &parent.corr_id);
+        assert_eq!(event.corr_id(), &parent.route.corr_id);
+        assert_eq!(event.context().model.as_deref(), Some("test/tool-model"));
+        assert_eq!(event.context().task_kind.as_deref(), Some("Scout"));
         assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
         match event.into_kind() {
             EventKind::ToolOutputChunk {
@@ -206,7 +217,7 @@ async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
     let mut c = ctx(&tmp());
     c.message_prefix = "skill-payload-id".into();
     c.id_prefix = "task.child.".into();
-    c.corr_id = CorrId::new()
+    c.route.corr_id = CorrId::new()
         .with_run("test.tools.skill-correlation")
         .with_stage("agent")
         .with_stage_run_id("skill-execution");
@@ -218,13 +229,19 @@ async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
         },
         files: vec![],
     }]));
+    c.route.context = EventContext {
+        model: Some("test/skill-model".into()),
+        task_kind: Some("Implement".into()),
+    };
     let nested = c.clone();
     let (_sub, mut rx) = subscribe_run("test.tools.skill-correlation");
 
     let result = load_skill_invoke(&nested, &serde_json::json!({"name": "pdf"})).await;
     assert!(result.starts_with("Skill \"pdf\" loaded successfully."));
     let event = next_tool_event(&mut rx).await;
-    assert_eq!(event.corr_id(), &c.corr_id);
+    assert_eq!(event.corr_id(), &c.route.corr_id);
+    assert_eq!(event.context().model.as_deref(), Some("test/skill-model"));
+    assert_eq!(event.context().task_kind.as_deref(), Some("Implement"));
     match event.into_kind() {
         EventKind::SkillLoaded { id, name } => {
             assert_eq!(id, "skill-payload-id");
@@ -438,7 +455,7 @@ async fn bash_streaming_emits_completed_lines_and_final_flush() {
     let dir = tmp();
     let mut c = ctx(&dir);
     c.message_prefix = "test.bash".to_string();
-    c.corr_id = CorrId::new().with_run("test.bash");
+    c.route.corr_id = CorrId::new().with_run("test.bash");
 
     let (_sub, mut rx) = subscribe_run("test.bash");
 
@@ -567,20 +584,8 @@ async fn bash_invoke_respects_cwd() {
     let marker = "gremlins-cwd-test-marker";
     std::fs::write(dir.join(marker), "ok").unwrap();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"command": "pwd; ls"}).to_string();
     let output = bash_invoke(&c, &args, "tool-test-id").await.0;
@@ -604,20 +609,9 @@ async fn bash_invoke_cwd_none_uses_project_root() {
     let dir = tmp();
     std::env::set_var("GREMLINS_PROJECT_ROOT", dir.to_str().unwrap());
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
         cwd: None,
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let expected = canonicalize_or_ancestor(&dir);
     let args = serde_json::json!({"command": "pwd"}).to_string();
@@ -639,20 +633,9 @@ async fn bash_invoke_cwd_none_diverges_from_process_cwd() {
     let daemon = tmp();
     std::env::set_var("GREMLINS_PROJECT_ROOT", project.to_str().unwrap());
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
         cwd: None,
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![project.clone()]),
-        audit_log: None,
-        allowed_tools: None,
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&project)
     };
     let expected = canonicalize_or_ancestor(&project);
     // Ensure the daemon cwd is genuinely different from project root.
@@ -1082,20 +1065,9 @@ async fn mischief_invoke_blocked_in_headless() {
     // omits Mischief must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "Mischief", &c, "{}").await;
     assert!(
@@ -1110,20 +1082,9 @@ async fn websearch_invoke_blocked_in_headless() {
     // omits WebSearch must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke(
         "tool-test-id",
@@ -1144,20 +1105,9 @@ async fn websearch_invoke_blocked_in_headless_no_filter() {
     // reject it — the None branch must not open a bypass.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: None,
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke(
         "tool-test-id",
@@ -1178,20 +1128,9 @@ async fn websearch_invoke_blocked_in_headless_explicit_allowlist() {
     // includes it the gate must reject the call.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into(), "WebSearch".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke(
         "tool-test-id",
@@ -1212,20 +1151,10 @@ async fn mischief_invoke_allowed_when_skills_available() {
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
         discovered_skills: Some(Arc::new(vec![])),
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "Mischief", &c, "{}").await;
     assert!(
@@ -1362,20 +1291,9 @@ async fn load_skill_invoke_blocked_in_headless() {
     // omits LoadSkill must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
     assert!(
@@ -1390,20 +1308,10 @@ async fn load_skill_invoke_allowed_when_skills_available() {
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
         discovered_skills: Some(Arc::new(vec![])),
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
     assert!(
@@ -2209,20 +2117,9 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
     let dir = tmp();
     let target = dir.join("must-not-exist.txt");
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
         allowed_tools: Some(vec!["Read".into()]),
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let write_args =
         serde_json::json!({"file_path": target.to_str().unwrap(), "content": "nope"}).to_string();
@@ -3160,20 +3057,8 @@ fn edit_scope_end_line_without_start_accepted() {
 async fn task_no_callback_returns_error() {
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "do something"}).to_string();
     let result = invoke("tool-test-id", "Task", &c, &args).await;
@@ -3190,20 +3075,9 @@ async fn task_callback_called_when_set() {
         Box::pin(async move { ToolOutcome::text(format!("task result: {kind} / {prompt}")) })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
         task_fn: Some(task_fn),
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "do something"}).to_string();
     let result = invoke("tool-test-id", "Task", &c, &args).await;
@@ -3218,20 +3092,9 @@ async fn task_empty_prompt_returns_error() {
         Box::pin(async move { ToolOutcome::text("should not be called") })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
         task_fn: Some(task_fn),
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": ""}).to_string();
     let result = invoke("tool-test-id", "Task", &c, &args).await;
@@ -3253,20 +3116,9 @@ async fn task_unknown_kind_rejected_before_callback() {
         Box::pin(async move { ToolOutcome::text("should not be called") })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
         task_fn: Some(task_fn),
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Bogus", "prompt": "go"}).to_string();
     let result = invoke("tool-test-id", "Task", &c, &args).await;
@@ -3284,20 +3136,9 @@ async fn task_result_is_headered_with_kind() {
         Box::pin(async move { ToolOutcome::text("body") })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
         task_fn: Some(task_fn),
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "go"}).to_string();
     assert_eq!(
@@ -3733,20 +3574,9 @@ async fn invoke_does_not_cap_task() {
         Box::pin(async move { ToolOutcome::text("x".repeat(500)) })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(dir.clone()),
-        extra_env: None,
-        base_env: None,
-        sandbox: SandboxMode::Roots(vec![dir.clone()]),
-        audit_log: None,
-        allowed_tools: None,
         task_fn: Some(task_fn),
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "go"}).to_string();
     std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "10");
@@ -3765,20 +3595,9 @@ async fn invoke_does_not_cap_task() {
 
 fn allow_all_ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
-        corr_id: CorrId::new().with_run("tools-test"),
-        cwd: Some(cwd.to_path_buf()),
-        extra_env: None,
-        base_env: None,
         sandbox: SandboxMode::AllowAll,
-        audit_log: None,
-        allowed_tools: None,
-        task_fn: None,
-        audit_lock: None,
-        id_prefix: String::new(),
         message_prefix: String::new(),
-        discovered_skills: None,
-        path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
+        ..ctx(cwd)
     }
 }
 

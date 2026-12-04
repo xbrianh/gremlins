@@ -154,7 +154,7 @@ impl StandardConversation {
         self.request_context
             .as_ref()
             .and_then(|context| context.usage_attribution.as_ref())
-            .map(|attribution| &attribution.corr_id)
+            .map(|attribution| &attribution.route.corr_id)
     }
 
     #[cfg(test)]

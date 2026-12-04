@@ -6,21 +6,21 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use crate::events::{emit_corr_event, CorrId, EventKind, ModelCallUsage};
+use crate::events::{EventKind, EventRoute, ModelCallUsage};
 use futures::Stream;
 use rig_core::completion::{CompletionResponse, Usage};
 use rig_core::operation::Completion;
 use rig_core::streaming::Streamed;
 
 pub(crate) struct RequestUsage {
-    corr_id: CorrId,
+    route: EventRoute,
     record: Option<ModelCallUsage>,
 }
 
 impl RequestUsage {
-    pub(crate) fn new(corr_id: &CorrId, provider: &str, model: &str, chain: &str) -> Self {
+    pub(crate) fn new(route: &EventRoute, provider: &str, model: &str, chain: &str) -> Self {
         Self {
-            corr_id: corr_id.clone(),
+            route: route.clone(),
             record: Some(ModelCallUsage {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 provider: provider.into(),
@@ -71,7 +71,7 @@ impl RequestUsage {
 impl Drop for RequestUsage {
     fn drop(&mut self) {
         if let Some(usage) = self.record.take() {
-            emit_corr_event(&self.corr_id, EventKind::ModelCallUsage { usage });
+            self.route.emit(EventKind::ModelCallUsage { usage });
         }
     }
 }

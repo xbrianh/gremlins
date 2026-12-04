@@ -4,7 +4,7 @@
 //! [`crate::conversation::compaction::CompactionState`].
 //! Local-compaction helpers live in [`crate::conversation::compaction`].
 
-use crate::events::CorrId;
+use crate::events::EventRoute;
 use rig_core::completion::message::{Api, Origin};
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use serde_json::Value;
 /// Ephemeral request ownership; never persisted in provider request context.
 #[derive(Clone, Debug)]
 pub(crate) struct UsageAttribution {
-    pub corr_id: CorrId,
+    pub route: EventRoute,
     pub agent_id: String,
 }
 
@@ -135,6 +135,7 @@ pub(crate) fn compaction_block_as_message(block: &CompactionBlock, model: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{CorrId, EventContext};
     use rig_core::completion::message::{AssistantContent, ToolName};
     use rig_core::completion::{CompletionRequest, ToolDefinition};
     use rig_core::operation::Completion;
@@ -216,7 +217,7 @@ mod tests {
     fn usage_attribution_is_ephemeral() {
         let mut request = context();
         request.usage_attribution = Some(UsageAttribution {
-            corr_id: CorrId::new().with_run("live-run"),
+            route: EventRoute::new(CorrId::new().with_run("live-run"), EventContext::default()),
             agent_id: "parent/child".into(),
         });
         let persisted = serde_json::to_value(&request).unwrap();

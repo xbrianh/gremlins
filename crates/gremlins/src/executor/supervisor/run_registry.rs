@@ -900,6 +900,7 @@ mod lifecycle_event_tests {
                     .await
                     .expect("lifecycle event stream did not close")
             {
+                assert_eq!(event.context(), &crate::events::EventContext::default());
                 // Check the terminal variant against the requested result, not just its exit code.
                 match event.kind() {
                     EventKind::RunStarted {

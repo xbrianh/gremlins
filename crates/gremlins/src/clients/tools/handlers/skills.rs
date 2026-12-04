@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::events::{emit_corr_event_async, EventKind};
+use crate::events::EventKind;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;
@@ -63,14 +63,12 @@ pub(crate) async fn load_skill_invoke(ctx: &AgentLoopRuntime, args: &serde_json:
     //
     // Emit the canonical name from the resolved skill, not the raw
     // invocation argument, in case find_skill resolved an alias.
-    emit_corr_event_async(
-        &ctx.corr_id,
-        EventKind::SkillLoaded {
+    ctx.route
+        .emit_async(EventKind::SkillLoaded {
             id: ctx.message_prefix.clone(),
             name: loaded.skill.name.clone(),
-        },
-    )
-    .await;
+        })
+        .await;
 
     // Return a body-free acknowledgement. The skill body is injected as a
     // trusted system-prompt amendment at the next turn boundary, not written

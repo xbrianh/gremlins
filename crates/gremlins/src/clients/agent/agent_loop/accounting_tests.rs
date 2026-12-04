@@ -351,7 +351,7 @@ async fn delegated_run(
     let mut runtime = test_tool_ctx();
     runtime.cwd = Some(dir.to_owned());
     runtime.message_prefix = run.to_owned();
-    runtime.corr_id = CorrId::new()
+    runtime.route.corr_id = CorrId::new()
         .with_run(run)
         .with_stage("plan")
         .with_stage_run_id("execution");

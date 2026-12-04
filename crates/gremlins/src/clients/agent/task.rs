@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::clients::path_context::PathContext;
 use crate::clients::tools::{self, AgentLoopRuntime};
+use crate::events::EventContext;
 use crate::task_kind::TaskKind;
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
@@ -185,10 +186,12 @@ fn make_task_runner_at_depth(
                 let child_preserve_reasoning = selected
                     .preserve_reasoning
                     .unwrap_or(preserve_reasoning_in_history);
-                // Use the model's own id() when available; fall back to the
-                // parent model name so that log lines always identify the
-                // actual model sent to the API.
+                // Keep the display fallback separate from structured model identity.
                 let model_name = selected_model.id().unwrap_or("?").to_string();
+                child_ctx.route.context = EventContext {
+                    model: selected_model.id().map(str::to_owned),
+                    task_kind: Some(kind.to_string()),
+                };
 
                 let new_chain = child_chain(&id_chain);
                 // Build the child prefix: [model_name] goes after the stage
@@ -299,7 +302,7 @@ fn make_task_runner_at_depth(
 mod tests {
     use super::*;
     use crate::clients::conversation::ConversationStub;
-    use crate::events::{CorrId, Recv, SubscriberRegistration};
+    use crate::events::{CorrId, EventRoute, Recv, SubscriberRegistration};
     use rig_core::completion::Message;
     use std::collections::{HashMap, HashSet};
 
@@ -568,7 +571,7 @@ mod tests {
             audit_lock: None,
             id_prefix: String::new(),
             message_prefix: String::new(),
-            corr_id: CorrId::new().with_run("task-test"),
+            route: EventRoute::new(CorrId::new().with_run("task-test"), EventContext::default()),
             discovered_skills: None,
             path_context: crate::clients::path_context::PathContext::default(),
             root_raw_stream_path: None,
@@ -577,33 +580,44 @@ mod tests {
 
     #[tokio::test]
     async fn make_task_runner_invokes_and_sets_task_fn() {
-        assert_task_bus_envelopes(TaskKind::Scout, false).await;
+        for kind in [TaskKind::Scout, TaskKind::Implement] {
+            assert_task_bus_envelopes(kind, false).await;
+        }
     }
 
     #[tokio::test]
     async fn fork_retains_invocation_bus_envelopes() {
-        assert_task_bus_envelopes(TaskKind::Fork, false).await;
+        for alternate_model in [false, true] {
+            assert_task_bus_envelopes(TaskKind::Fork, alternate_model).await;
+        }
     }
 
     #[tokio::test]
     async fn alternate_model_retains_invocation_bus_envelopes() {
-        assert_task_bus_envelopes(TaskKind::Scout, true).await;
+        for kind in [TaskKind::Scout, TaskKind::Implement] {
+            assert_task_bus_envelopes(kind, true).await;
+        }
     }
 
     async fn assert_task_bus_envelopes(task_kind: TaskKind, alternate_model: bool) {
+        use super::super::scripted::named_mock;
         use crate::events::EventKind;
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        use rig_core::test_utils::MockStreamEvent;
 
         crate::events::init_bus();
         let mut ctx = depth_test_ctx();
         ctx.message_prefix = "task-runner-payload".into();
         let run = format!("test.task-runner.{task_kind}.{alternate_model}");
-        ctx.corr_id = CorrId::new()
+        ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage("agent")
             .with_attempt(7)
             .with_stage_run_id("execution-original");
-        let corr_id = ctx.corr_id.clone();
+        ctx.route.context = EventContext {
+            model: Some("parent-model".into()),
+            task_kind: Some("parent-kind".into()),
+        };
+        let corr_id = ctx.route.corr_id.clone();
         let payload_id = ctx.message_prefix.clone();
         // Run-only subscriptions would hide progress routed to the wrong stage/execution.
         let (_sub, mut rx) = crate::events::init_bus()
@@ -611,22 +625,34 @@ mod tests {
             .unwrap();
         std::fs::write(ctx.cwd.as_ref().unwrap().join("input.txt"), "evidence").unwrap();
 
-        let model = MockCompletionModel::from_stream_turns([
-            vec![
-                MockStreamEvent::tool_call(
-                    "read-call",
-                    "Read",
-                    serde_json::json!({"file_path": "input.txt"}),
-                ),
-                MockStreamEvent::final_response_with_default_usage(),
+        let model_id = if alternate_model && task_kind != TaskKind::Fork {
+            "selected-request-model"
+        } else {
+            "parent-request-model"
+        };
+        let model = named_mock(
+            model_id,
+            [
+                vec![
+                    MockStreamEvent::tool_call(
+                        "read-call",
+                        "Read",
+                        serde_json::json!({"file_path": "input.txt"}),
+                    ),
+                    MockStreamEvent::final_response_with_default_usage(),
+                ],
+                vec![
+                    MockStreamEvent::text("nested reply"),
+                    MockStreamEvent::final_response_with_default_usage(),
+                ],
             ],
-            vec![
-                MockStreamEvent::text("nested reply"),
-                MockStreamEvent::final_response_with_default_usage(),
-            ],
-        ]);
+        );
 
-        let unused_parent = MockCompletionModel::from_turns([]);
+        let expected_context = crate::events::EventContext {
+            model: Some(model.clone().erase().id().unwrap_or("?").to_string()),
+            task_kind: Some(task_kind.to_string()),
+        };
+        let unused_parent = named_mock("unused-parent-model", []);
         let selected = model.clone();
         let selector = alternate_model.then(|| {
             TaskModelSelector::new(
@@ -646,7 +672,7 @@ mod tests {
         });
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            if alternate_model {
+            if alternate_model && task_kind != TaskKind::Fork {
                 unused_parent.clone().erase()
             } else {
                 model.clone().erase()
@@ -687,15 +713,9 @@ mod tests {
         let mut saw_log = false;
         let mut saw_reply = false;
         while let Ok(event) = rx.try_recv() {
-            match event.kind() {
-                EventKind::TaskProgress { .. }
-                | EventKind::ToolResult { .. }
-                | EventKind::LogLine { .. } => {
-                    assert_eq!(event.corr_id(), &corr_id);
-                    assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
-                }
-                _ => continue,
-            }
+            assert_eq!(event.corr_id(), &corr_id);
+            assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
+            assert_eq!(event.context(), &expected_context, "{event:?}");
             match event.into_kind() {
                 EventKind::TaskProgress {
                     parent_id,
@@ -725,7 +745,7 @@ mod tests {
                     assert_eq!(id, payload_id);
                     saw_log = true;
                 }
-                _ => unreachable!(),
+                _ => {}
             }
         }
         let chain = progress_chain.expect("nested model must emit TaskProgress");
@@ -742,6 +762,114 @@ mod tests {
                     "unexpected system prompt: {content}"
                 ),
                 other => panic!("task must inject a system prompt, got: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_events_remain_top_level_after_task_returns() {
+        use super::super::scripted::{
+            bash_call, named_mock, read_call, reply_turn, scripted_turn, task_call, task_selector,
+            LoopFixture,
+        };
+        use crate::events::{EventContext, EventKind};
+
+        for kind in [TaskKind::Scout, TaskKind::Implement, TaskKind::Fork] {
+            for alternate_model in [false, true]
+                .into_iter()
+                .filter(|alternate| kind != TaskKind::Fork || !alternate)
+            {
+                let run = format!("parent-envelope-{}", uuid::Uuid::new_v4());
+                let mut fixture = LoopFixture::new().identified(&run);
+                fixture.file("input.txt", "child evidence");
+                let route = fixture.ctx.params.output_corr_id.clone();
+                let (_sub, mut rx) = crate::events::init_bus()
+                    .subscribe(SubscriberRegistration::lossless(route.clone()))
+                    .unwrap();
+                let delegated =
+                    scripted_turn([task_call("delegate", &kind.to_string(), "read input.txt")]);
+                let child_read = scripted_turn([
+                    read_call("child-read", "input.txt"),
+                    bash_call("child-output", "printf 'child chunk evidence'"),
+                ]);
+                let child_reply = reply_turn("child reply", "child done");
+                let parent_reply = reply_turn("parent resumed", "parent done");
+                let selected = alternate_model && kind != TaskKind::Fork;
+                if selected {
+                    let child = named_mock("child-model", [child_read, child_reply]);
+                    fixture.task_models(task_selector(kind, &child, None, None));
+                    fixture.model = named_mock("parent-model", [delegated, parent_reply]);
+                } else {
+                    fixture.model = named_mock(
+                        "parent-model",
+                        [delegated, child_read, child_reply, parent_reply],
+                    );
+                }
+                fixture.finish("delegate then finish").await;
+
+                let parent_context = EventContext {
+                    model: Some("parent-model".into()),
+                    task_kind: None,
+                };
+                let child_context = EventContext {
+                    model: Some(
+                        if selected {
+                            "child-model"
+                        } else {
+                            "parent-model"
+                        }
+                        .into(),
+                    ),
+                    task_kind: Some(kind.to_string()),
+                };
+                let mut parent_resumed = false;
+                let mut parent_tool = false;
+                let mut parent_complete = false;
+                let mut child_stream = false;
+                let mut child_tool = false;
+                let mut child_chain = None;
+                let mut child_chunk_ids = Vec::new();
+                while let Ok(event) = rx.try_recv() {
+                    assert_eq!(event.corr_id(), &route);
+                    if let EventKind::ToolOutputChunk { id, name, text, .. } = event.kind() {
+                        assert_eq!(event.context(), &child_context, "{event:?}");
+                        assert_eq!(name, "Bash");
+                        assert!(text.contains("child chunk evidence"), "{event:?}");
+                        child_chunk_ids.push(id.clone());
+                    }
+                    if event.context().task_kind.is_some() {
+                        assert_eq!(event.context(), &child_context, "{event:?}");
+                        if let EventKind::TaskProgress { chain, text, .. } = event.kind() {
+                            child_chain = Some(chain.clone());
+                            child_stream |= text == "child reply";
+                        }
+                        child_tool |= matches!(event.kind(), EventKind::ToolResult { .. });
+                    } else {
+                        assert_eq!(event.context(), &parent_context, "{event:?}");
+                        parent_resumed |= matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("parent resumed"));
+                        parent_tool |= matches!(event.kind(), EventKind::ToolResult { .. });
+                        parent_complete |= matches!(event.kind(), EventKind::TurnComplete { .. });
+                    }
+                }
+                assert!(parent_resumed, "resumed parent must retain task_kind None");
+                assert!(parent_tool, "parent Task result must retain task_kind None");
+                assert!(
+                    parent_complete,
+                    "parent completion must retain task_kind None"
+                );
+                assert!(
+                    child_stream,
+                    "child must emit attributed streaming TaskProgress"
+                );
+                assert!(child_tool, "child must emit attributed tool results");
+                let child_chain = child_chain.expect("child must emit TaskProgress");
+                assert!(
+                    !child_chunk_ids.is_empty(),
+                    "child Bash must emit output chunks"
+                );
+                for id in child_chunk_ids {
+                    assert_eq!(id, format!("{child_chain}.child-output"));
+                }
             }
         }
     }
@@ -1067,12 +1195,12 @@ mod tests {
         let run = format!("test.task-recursive.{pinned_fallback}.{grandchild_kind}");
         let mut ctx = depth_test_ctx();
         ctx.message_prefix = "recursive-task-payload".into();
-        ctx.corr_id = CorrId::new()
+        ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage_run_id("recursive-execution")
             .with_stage("nested-agent")
             .with_attempt(3);
-        let corr_id = ctx.corr_id.clone();
+        let corr_id = ctx.route.corr_id.clone();
         let (_sub, mut rx) = crate::events::init_bus()
             .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
             .unwrap();
@@ -1568,7 +1696,7 @@ mod tests {
             let mut ctx = depth_test_ctx();
             let prefix = unique_prefix();
             ctx.message_prefix = prefix.clone();
-            ctx.corr_id = CorrId::new().with_run(&prefix);
+            ctx.route.corr_id = CorrId::new().with_run(&prefix);
             let (subscription, log_rx) = crate::events::subscribe_run(&prefix);
             let runner = make_task_runner(
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
@@ -1710,7 +1838,10 @@ mod tests {
                 audit_lock: None,
                 id_prefix: String::new(),
                 message_prefix: String::new(),
-                corr_id: CorrId::new().with_run("task-test"),
+                route: EventRoute::new(
+                    CorrId::new().with_run("task-test"),
+                    EventContext::default(),
+                ),
                 discovered_skills: None,
                 path_context: crate::clients::path_context::PathContext::default(),
                 root_raw_stream_path,
@@ -2162,7 +2293,7 @@ mod tests {
 
             let mut ctx = task_ctx(dir.path().to_path_buf(), None);
             ctx.message_prefix = run_id.to_string();
-            ctx.corr_id = CorrId::new().with_run(run_id);
+            ctx.route.corr_id = CorrId::new().with_run(run_id);
 
             let collected = Arc::new(std::sync::Mutex::new(Vec::<crate::events::EventKind>::new()));
             let sink = collected.clone();

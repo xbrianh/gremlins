@@ -3,7 +3,7 @@ use crate::clients::conversation::Conversation;
 use crate::clients::error::ClientError;
 use crate::clients::execution_input::{InputCommand, InputControl, INPUT_CAPACITY};
 use crate::clients::interactive::InteractiveSession;
-use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::events::{EventKind, EventRoute};
 
 /// Process execution input only at safe conversation boundaries. A step leaves
 /// the persistent pause set, granting just the next turn. Sender lifetime has
@@ -13,7 +13,7 @@ pub(super) async fn inbox_boundary(
     conv: &mut dyn Conversation,
     session: &mut InteractiveSession,
     message_prefix: &str,
-    corr_id: &CorrId,
+    route: &EventRoute,
     mut step: bool,
 ) -> Result<bool, ClientError> {
     let mut processed = 0;
@@ -64,13 +64,10 @@ pub(super) async fn inbox_boundary(
                 // Synchronous bus emission uses try_send, dropping full display
                 // mailboxes rather than awaiting subscriber backpressure.
                 if let Some(text) = display {
-                    emit_corr_event(
-                        corr_id,
-                        EventKind::OperatorMessage {
-                            id: message_prefix.to_string(),
-                            text,
-                        },
-                    );
+                    route.emit(EventKind::OperatorMessage {
+                        id: message_prefix.to_string(),
+                        text,
+                    });
                 }
             }
             InputCommand::Control(control) => {

@@ -23,7 +23,7 @@ use crate::clients::error::ClientError;
 use crate::clients::format::{format_tool_call, trunc};
 use crate::clients::protocol::{add_opt, CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::{self, AgentLoopRuntime};
-use crate::events::{emit_corr_event_async, EventKind};
+use crate::events::EventKind;
 
 use super::agent_loop::{cancelled_error, DoneDecision, EmptyTurnAction, LoopState};
 
@@ -199,7 +199,7 @@ pub(super) async fn handle_done_decision(
                     _ = cancel.cancelled() => {
                         return Err(cancelled_error());
                     }
-                    _ = emit_corr_event_async(&state.corr_id, EventKind::Done {
+                    _ = state.route.emit_async(EventKind::Done {
                         text: result_text.clone(),
                         summary: done_summary.clone(),
                         usage: Some(event_usage(state.usage_baseline.as_ref(), &usage)),
@@ -434,7 +434,7 @@ pub(super) async fn emit_turn_artifacts(
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = emit_corr_event_async(&state.corr_id, EventKind::TaskProgress {
+                _ = state.route.emit_async(EventKind::TaskProgress {
                     parent_id: parent_id.to_string(),
                     chain: chain.to_string(),
                     kind: kind.to_string(),
@@ -455,7 +455,7 @@ pub(super) async fn emit_turn_artifacts(
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = emit_corr_event_async(&state.corr_id, EventKind::TurnComplete {
+                _ = state.route.emit_async(EventKind::TurnComplete {
                     turn: state.turn_num,
                     text: text.to_string(),
                     tool_calls: tool_calls.iter().map(format_tool_call).collect(),

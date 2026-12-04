@@ -16,6 +16,8 @@ pub enum ReceiverHalf<P> {
 
 /// The outcome of polling a subscriber receiver.
 #[derive(Debug)]
+// Keep delivery inline rather than adding a heap allocation to every receive.
+#[allow(clippy::large_enum_variant)]
 pub enum Recv<P> {
     /// A delivered event.
     Event(DispatchEvent<P>),

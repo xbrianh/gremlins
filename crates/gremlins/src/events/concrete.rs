@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::EventKind;
+use super::{EventContext, EventKind};
 use gremlins_magic_bus::{
     Bus, CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegistration,
 };
@@ -12,6 +12,27 @@ use gremlins_magic_bus::{
 // ---------------------------------------------------------------------------
 
 static BUS: OnceLock<Bus<EventKind>> = OnceLock::new();
+
+/// A producer's captured correlation identity and descriptive context.
+#[derive(Clone, Debug)]
+pub(crate) struct EventRoute {
+    pub(crate) corr_id: CorrId,
+    pub(crate) context: EventContext,
+}
+
+impl EventRoute {
+    pub(crate) fn new(corr_id: CorrId, context: EventContext) -> Self {
+        Self { corr_id, context }
+    }
+
+    pub(crate) fn emit(&self, kind: EventKind) {
+        emit_corr_event_with_context(&self.corr_id, self.context.clone(), kind);
+    }
+
+    pub(crate) async fn emit_async(&self, kind: EventKind) {
+        emit_corr_event_async_with_context(&self.corr_id, self.context.clone(), kind).await;
+    }
+}
 
 /// Initialize the process-wide bus without starting any background tasks.
 pub fn init_bus() -> &'static Bus<EventKind> {
@@ -82,8 +103,93 @@ pub fn emit_corr_event(corr_id: &CorrId, event: EventKind) {
     init_bus().emit(event);
 }
 
+/// Emit with descriptive context and the producer's captured correlation identity.
+pub fn emit_corr_event_with_context(corr_id: &CorrId, context: EventContext, kind: EventKind) {
+    let event = checked(corr_id, kind).with_context(context);
+    init_bus().emit(event);
+}
+
+/// Await delivery with descriptive context and the producer's captured identity.
+pub async fn emit_corr_event_async_with_context(
+    corr_id: &CorrId,
+    context: EventContext,
+    kind: EventKind,
+) {
+    let event = checked(corr_id, kind).with_context(context);
+    init_bus().emit_async(event).await;
+}
+
 /// Await delivery using the producer's captured correlation identity.
 pub async fn emit_corr_event_async(corr_id: &CorrId, event: EventKind) {
     let event = checked(corr_id, event);
     init_bus().emit_async(event).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Recv;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "emitted events require a run CorrId")]
+    fn route_preserves_run_identity_assertion() {
+        EventRoute::new(CorrId::new(), EventContext::default()).emit(EventKind::LogLine {
+            id: String::new(),
+            line: String::new(),
+        });
+    }
+
+    #[tokio::test]
+    async fn emit_helpers_preserve_context_and_default_legacy_events() {
+        let corr_id = CorrId::new()
+            .with_run("context-emit-helpers")
+            .with_stage("implement")
+            .with_stage_run_id("context-invocation")
+            .with_attempt(2);
+        let (_subscription, mut events) = subscribe_run(corr_id.run().unwrap());
+        let context = EventContext {
+            model: Some("provider/model".into()),
+            task_kind: Some("implement".into()),
+        };
+        let kind = || EventKind::LogLine {
+            id: corr_id.run().unwrap().into(),
+            line: "context test".into(),
+        };
+        let route = EventRoute::new(corr_id.clone(), context.clone());
+        route.emit(kind());
+        route.emit_async(kind()).await;
+        emit_corr_event_with_context(&corr_id, context.clone(), kind());
+        emit_corr_event_async_with_context(&corr_id, context.clone(), kind()).await;
+        emit_corr_event(&corr_id, kind());
+        emit_corr_event_async(&corr_id, kind()).await;
+
+        let mut previous_seq = 0;
+        for expected in [
+            context.clone(),
+            context.clone(),
+            context.clone(),
+            context,
+            EventContext::default(),
+            EventContext::default(),
+        ] {
+            let received = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap();
+            let Recv::Event(event) = received else {
+                panic!("expected emitted event, got {received:?}");
+            };
+            assert_eq!(event.corr_id(), &corr_id);
+            assert_eq!(event.context(), &expected);
+            match event.kind() {
+                EventKind::LogLine { id, line } => {
+                    assert_eq!(id, corr_id.run().unwrap());
+                    assert_eq!(line, "context test");
+                }
+                other => panic!("expected LogLine, got {other:?}"),
+            }
+            assert!(event.seq() > previous_seq);
+            previous_seq = event.seq();
+        }
+    }
 }

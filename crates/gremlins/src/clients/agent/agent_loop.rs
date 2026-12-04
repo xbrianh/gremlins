@@ -23,7 +23,9 @@ use crate::clients::path_context::PathContext;
 use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::clients::tools::{self, AgentLoopRuntime, ToolOutcome};
-use crate::events::{emit_corr_event, emit_corr_event_async, CorrId, EventKind};
+#[cfg(test)]
+use crate::events::CorrId;
+use crate::events::{EventContext, EventKind, EventRoute};
 
 pub(crate) use super::run_context::{LoopOpts, RunContext};
 
@@ -93,7 +95,7 @@ pub(super) struct LoopState {
     pub(super) single_turn: bool,
     /// Run-scoped id for direct bus emission of log lines and stream events.
     pub(super) message_prefix: String,
-    pub(super) corr_id: CorrId,
+    pub(super) route: EventRoute,
 }
 
 /// Result of streaming one turn's request: the accumulated assistant content
@@ -162,7 +164,7 @@ impl LoopState {
         max_turns: usize,
         preserve_reasoning_in_history: bool,
         message_prefix: &str,
-        corr_id: CorrId,
+        route: EventRoute,
     ) -> Self {
         let mut conv = prepopulated_conversation;
         // Always apply the stage prompt so chat continuations (built by
@@ -198,7 +200,7 @@ impl LoopState {
             completion_nudge_budget,
             single_turn,
             message_prefix: message_prefix.to_string(),
-            corr_id,
+            route,
         }
     }
 
@@ -206,18 +208,15 @@ impl LoopState {
     /// subscriber) and the event bus (when a message prefix is set).
     ///
     /// When `message_prefix` is empty (naked runs / tests with no subscriber),
-    /// the `emit_corr_event` call is skipped to avoid per-message allocation and
+    /// the route emission is skipped to avoid per-message allocation and
     /// lock overhead on the hot path.
     pub(super) fn hook_log(&self, msg: &str) {
         log::info!("{msg}");
         if !self.message_prefix.is_empty() {
-            emit_corr_event(
-                &self.corr_id,
-                EventKind::LogLine {
-                    id: self.message_prefix.clone(),
-                    line: msg.to_string(),
-                },
-            );
+            self.route.emit(EventKind::LogLine {
+                id: self.message_prefix.clone(),
+                line: msg.to_string(),
+            });
         }
     }
 
@@ -254,19 +253,16 @@ impl LoopState {
         // DEBUG-threshold check. Nested loops never dump (they share the
         // parent run's id and would otherwise duplicate the parent's dumps).
         if !nested {
-            emit_corr_event(
-                &self.corr_id,
-                EventKind::PromptRequest {
-                    id: self.message_prefix.clone(),
-                    json: serde_json::to_string_pretty(&builder).unwrap_or_default(),
-                },
-            );
+            self.route.emit(EventKind::PromptRequest {
+                id: self.message_prefix.clone(),
+                json: serde_json::to_string_pretty(&builder).unwrap_or_default(),
+            });
         }
 
         // Phase 2: launch the model stream, handling pre-stream errors and
         // retry inline (each path returns early).
         let usage = crate::clients::request_usage::RequestUsage::new(
-            &self.corr_id,
+            &self.route,
             self.conv.request_provider().unwrap_or_default(),
             model.id().unwrap_or_default(),
             chain,
@@ -347,7 +343,7 @@ impl LoopState {
         let effective_system = self.system_prompt.clone().or_else(|| opts.preamble.clone());
         let mut context = crate::clients::compaction::ResolvedRequestContext {
             usage_attribution: Some(crate::clients::compaction::UsageAttribution {
-                corr_id: self.corr_id.clone(),
+                route: self.route.clone(),
                 agent_id: chain.to_owned(),
             }),
             provider: self.conv.request_provider().unwrap_or_default().to_owned(),
@@ -556,7 +552,7 @@ impl LoopState {
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = emit_corr_event_async(&self.corr_id, EventKind::ToolResult {
+                _ = self.route.emit_async(EventKind::ToolResult {
                     id: format!("{}{}", tool_ctx.id_prefix, job.id),
                     name: job.name.clone(),
                     call: job.call.clone(),
@@ -604,7 +600,7 @@ impl LoopState {
                 &mut *self.conv,
                 &mut self.interactive,
                 &self.message_prefix,
-                &self.corr_id,
+                &self.route,
                 step,
             )
             .await?;
@@ -625,7 +621,7 @@ impl LoopState {
                 &mut *self.conv,
                 &mut self.interactive,
                 &self.message_prefix,
-                &self.corr_id,
+                &self.route,
                 std::mem::take(&mut self.pending_inbox_step),
             )
             .await?;
@@ -1008,7 +1004,13 @@ pub(crate) async fn run_agent_loop(
         audit_lock: Some(Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
         message_prefix: message_prefix.clone(),
-        corr_id: ctx.params.output_corr_id.clone(),
+        route: EventRoute::new(
+            ctx.params.output_corr_id.clone(),
+            EventContext {
+                model: model.id().map(str::to_owned),
+                task_kind: None,
+            },
+        ),
         discovered_skills: ctx.params.discovered_skills.clone(),
         path_context: ctx.params.path_context.clone(),
         root_raw_stream_path: raw_path.clone(),
@@ -1203,13 +1205,10 @@ pub(crate) async fn run_agent_loop_nested(
     let wants_events = !nested_tool_ctx.message_prefix.is_empty();
     log::info!("{prefix}task: begin (max_turns={max_turns})");
     if !nested_tool_ctx.message_prefix.is_empty() {
-        emit_corr_event(
-            &nested_tool_ctx.corr_id,
-            EventKind::LogLine {
-                id: nested_tool_ctx.message_prefix.clone(),
-                line: format!("{prefix}task: begin (max_turns={max_turns})"),
-            },
-        );
+        nested_tool_ctx.route.emit(EventKind::LogLine {
+            id: nested_tool_ctx.message_prefix.clone(),
+            line: format!("{prefix}task: begin (max_turns={max_turns})"),
+        });
     }
     let result = run_agent_loop_core(
         false,
@@ -1241,13 +1240,10 @@ pub(crate) async fn run_agent_loop_nested(
     .await;
     log::info!("{prefix}task: end");
     if !nested_tool_ctx.message_prefix.is_empty() {
-        emit_corr_event(
-            &nested_tool_ctx.corr_id,
-            EventKind::LogLine {
-                id: nested_tool_ctx.message_prefix.clone(),
-                line: format!("{prefix}task: end"),
-            },
-        );
+        nested_tool_ctx.route.emit(EventKind::LogLine {
+            id: nested_tool_ctx.message_prefix.clone(),
+            line: format!("{prefix}task: end"),
+        });
     }
     result
 }
@@ -1320,8 +1316,9 @@ pub(crate) async fn run_agent_loop_core(
         max_turns,
         opts.preserve_reasoning_in_history,
         &tool_ctx.message_prefix,
-        tool_ctx.corr_id.clone(),
+        tool_ctx.route.clone(),
     );
+    // Model selection owns attribution; the loop and its tools share it unchanged.
     state.defer_done = defer_done;
     state.usage_baseline = usage_baseline;
     let loop_start = Instant::now();
@@ -1410,16 +1407,13 @@ pub(crate) async fn run_agent_loop_core(
                 .as_ref()
                 .map(|ts| (ts.prompt_tokens, ts.cached_input_tokens))
                 .unwrap_or((None, None));
-            emit_corr_event(
-                &state.corr_id,
-                EventKind::TokenUsage {
-                    id: state.message_prefix.clone(),
-                    usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
-                    cost_usd: None,
-                    last_prompt_tokens: last_prompt,
-                    last_cached_input_tokens: last_cached,
-                },
-            );
+            state.route.emit(EventKind::TokenUsage {
+                id: state.message_prefix.clone(),
+                usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
+                cost_usd: None,
+                last_prompt_tokens: last_prompt,
+                last_cached_input_tokens: last_cached,
+            });
         }
 
         emit_turn_stats(prefix, state.turn_num, turn_stats.as_ref(), &totals);
@@ -1711,7 +1705,10 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         audit_lock: Some(std::sync::Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
         message_prefix: String::new(),
-        corr_id: CorrId::new().with_run("agent-loop-tool-test"),
+        route: EventRoute::new(
+            CorrId::new().with_run("agent-loop-tool-test"),
+            EventContext::default(),
+        ),
         discovered_skills: None,
         path_context: PathContext::default(),
         root_raw_stream_path: None,
@@ -1816,8 +1813,15 @@ mod tests {
             1,
             false,
             "context-test",
-            CorrId::new().with_run("context-test"),
+            EventRoute::new(
+                CorrId::new().with_run("context-test"),
+                EventContext::default(),
+            ),
         );
+        state.route.context = EventContext {
+            model: Some("effective-model".into()),
+            task_kind: Some("Implement".into()),
+        };
         let mut opts = loop_opts(None);
         opts.extra = Some(serde_json::json!({"thinking": {"type": "adaptive"}}));
         opts.temperature = Some(0.5);
@@ -1828,7 +1832,9 @@ mod tests {
             .unwrap();
         let context = state.conv.request_context().expect("resolved context");
         let attribution = context.usage_attribution.as_ref().unwrap();
-        assert_eq!(attribution.corr_id, state.corr_id);
+        assert_eq!(attribution.route.corr_id, state.route.corr_id);
+        // Validate compaction attribution plumbing here, not the event-emission path.
+        assert_eq!(attribution.route.context, state.route.context);
         assert_eq!(attribution.agent_id, "context-test");
         assert_eq!(context.model, "effective-model");
         assert_eq!(context.system.as_deref(), Some("system"));
@@ -2417,7 +2423,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn invocation_route_survives_stream_retry_and_target_change() {
+    async fn top_level_context_and_route_survive_stream_retry_and_target_change() {
         use rig_core::test_utils::MockStreamEvent as E;
 
         let run = format!("native-route-{}", uuid::Uuid::new_v4());
@@ -2435,11 +2441,21 @@ mod tests {
         );
         // Headless producers are independent of whichever interactive target is current.
         let mut fixture = LoopFixture::new();
-        fixture.configure(|ctx| *ctx = test_ctx(None, None));
-        fixture.script([
-            vec![E::text("before retry"), E::error("http://429: slow down")],
-            scripted_turn([E::text("after retry"), done_call("done", "done")]),
-        ]);
+        let file = fixture.file("route.txt", "route fixture contents");
+        let cwd = fixture.path.clone();
+        fixture.configure(|ctx| *ctx = test_ctx(Some(cwd), None));
+        fixture.model = ScriptedModel::from_turns(
+            "actual-request-model",
+            [
+                vec![E::text("before retry"), E::error("http://429: slow down")],
+                scripted_turn([E::text("after retry"), read_call("read-route", &file)]),
+                reply_turn("after retry", "done"),
+            ],
+        );
+        let expected_context = EventContext {
+            model: Some("actual-request-model".to_string()),
+            task_kind: None,
+        };
         fixture.configure(|ctx| {
             ctx.params.gremlin_id = Some(run);
             ctx.params.output_corr_id = route.clone();
@@ -2452,22 +2468,38 @@ mod tests {
                 panic!("expected invocation output envelope");
             };
             assert_eq!(event.corr_id(), &route);
+            assert_eq!(event.context(), &expected_context, "{event:?}");
             saw_retry =
                 matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("retry:"));
         }
         let successor = sessions.next_session();
         assert_ne!(successor.snapshot().stage_run_id(), route.stage_run_id());
         assert_text(&advance_loop(handle, 3).await.unwrap(), "after retry");
-        assert_eq!(fixture.model.requests().len(), 2);
+        assert_eq!(fixture.model.requests().len(), 3);
         let mut saw_usage = false;
         let mut saw_text = false;
+        let mut saw_stream_chunk = false;
+        let mut saw_tool_output = false;
+        let mut saw_turn_complete = false;
+        let mut saw_model_call_usage = false;
         for event in drain_events(&mut rx) {
             assert_eq!(event.corr_id(), &route);
+            assert_eq!(event.context(), &expected_context, "{event:?}");
             saw_usage |= matches!(event.kind(), EventKind::TokenUsage { .. });
             saw_text |= matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("after retry"));
+            saw_stream_chunk |= matches!(event.kind(), EventKind::StreamChunk { text } if text.contains("after retry"));
+            saw_tool_output |= matches!(event.kind(),
+                EventKind::ToolResult { name, output, .. }
+                    if name == "Read" && output.contains("route fixture contents"));
+            saw_turn_complete |= matches!(event.kind(), EventKind::TurnComplete { text, .. } if text.contains("after retry"));
+            saw_model_call_usage |= matches!(event.kind(), EventKind::ModelCallUsage { .. });
         }
         assert!(saw_text, "retried text must retain the invocation route");
         assert!(saw_usage, "late usage must retain the invocation route");
+        assert!(saw_stream_chunk, "missing retried StreamChunk");
+        assert!(saw_tool_output, "missing successful Read ToolResult");
+        assert!(saw_turn_complete, "missing retried TurnComplete");
+        assert!(saw_model_call_usage, "missing late ModelCallUsage");
     }
 
     fn usage_tokens(usage: &UsageStats) -> [Option<u64>; 5] {

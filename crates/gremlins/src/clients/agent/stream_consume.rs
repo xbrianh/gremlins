@@ -9,7 +9,7 @@ use rig_core::streaming::{Item, StreamEvent};
 use crate::clients::cancel::CancelToken;
 use crate::clients::error::ClientError;
 use crate::clients::format::{apply_chunk, format_tool_call};
-use crate::events::{emit_corr_event_async, EventKind};
+use crate::events::EventKind;
 
 use super::agent_loop::{retry_backoff, LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
 
@@ -123,7 +123,7 @@ pub(super) async fn consume_stream_events(
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(ClientError::Cancelled),
-                            _ = emit_corr_event_async(&state.corr_id, EventKind::StreamReset) => {}
+                            _ = state.route.emit_async(EventKind::StreamReset) => {}
                         }
                     }
                     return Ok(StreamTurnOutcome::RetryModelError);
@@ -153,7 +153,7 @@ pub(super) async fn consume_stream_events(
                                     _ = cancel.cancelled() => {
                                         return Err(ClientError::Cancelled);
                                     }
-                                    _ = emit_corr_event_async(&state.corr_id, EventKind::TaskProgress {
+                                    _ = state.route.emit_async(EventKind::TaskProgress {
                                         parent_id: parent_id.to_string(),
                                         chain: chain.to_string(),
                                         kind: kind.to_string(),
@@ -171,7 +171,7 @@ pub(super) async fn consume_stream_events(
                                     _ = cancel.cancelled() => {
                                         return Err(ClientError::Cancelled);
                                     }
-                                    _ = emit_corr_event_async(&state.corr_id, EventKind::TaskProgress {
+                                    _ = state.route.emit_async(EventKind::TaskProgress {
                                         parent_id: parent_id.to_string(),
                                         chain: chain.to_string(),
                                         kind: kind.to_string(),
@@ -193,7 +193,7 @@ pub(super) async fn consume_stream_events(
                                     _ = cancel.cancelled() => {
                                         return Err(ClientError::Cancelled);
                                     }
-                                    _ = emit_corr_event_async(&state.corr_id, EventKind::TaskProgress {
+                                    _ = state.route.emit_async(EventKind::TaskProgress {
                                         parent_id: parent_id.to_string(),
                                         chain: chain.to_string(),
                                         kind: kind.to_string(),
@@ -215,7 +215,7 @@ pub(super) async fn consume_stream_events(
                                     _ = cancel.cancelled() => {
                                         return Err(ClientError::Cancelled);
                                     }
-                                    _ = emit_corr_event_async(&state.corr_id, EventKind::StreamChunk {
+                                    _ = state.route.emit_async(EventKind::StreamChunk {
                                         text: text.clone(),
                                     }) => {}
                                 }
@@ -226,7 +226,7 @@ pub(super) async fn consume_stream_events(
                                     _ = cancel.cancelled() => {
                                         return Err(ClientError::Cancelled);
                                     }
-                                    _ = emit_corr_event_async(&state.corr_id, EventKind::ReasoningChunk {
+                                    _ = state.route.emit_async(EventKind::ReasoningChunk {
                                         text: text.clone(),
                                     }) => {}
                                 }
@@ -241,7 +241,7 @@ pub(super) async fn consume_stream_events(
                                     _ = cancel.cancelled() => {
                                         return Err(ClientError::Cancelled);
                                     }
-                                    _ = emit_corr_event_async(&state.corr_id, EventKind::ReasoningChunk {
+                                    _ = state.route.emit_async(EventKind::ReasoningChunk {
                                         text: format_tool_call(tc),
                                     }) => {}
                                 }

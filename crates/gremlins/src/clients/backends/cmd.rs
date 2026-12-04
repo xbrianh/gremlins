@@ -18,13 +18,13 @@ use crate::clients::interactive::InteractiveSession;
 use crate::clients::params::ResolvedParams;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::stream_json::{self, StreamState};
-use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::events::{EventContext, EventKind, EventRoute};
 
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
     #[cfg(unix)]
-    use crate::events::{ReceiverHalf, Recv};
+    use crate::events::{CorrId, ReceiverHalf, Recv};
 
     #[cfg(unix)]
     fn scripted_backend(script: &str) -> (tempfile::TempDir, CmdBackend) {
@@ -32,7 +32,7 @@ mod attribution_tests {
         let path = dir.path().join("agent.sh");
         std::fs::write(&path, script).unwrap();
         let backend = CmdBackend::new(&format!(
-            "/bin/sh '{}' --output-format stream-json",
+            "sh -c 'sh \"$0\"' '{}' --output-format stream-json",
             path.display()
         ))
         .unwrap();
@@ -42,7 +42,7 @@ mod attribution_tests {
     #[cfg(unix)]
     async fn next_log(
         events: &mut ReceiverHalf<EventKind>,
-        route: &CorrId,
+        route: &EventRoute,
         run_id: &str,
     ) -> String {
         let event = match tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -52,7 +52,8 @@ mod attribution_tests {
             Recv::Event(event) => event,
             other => panic!("expected event, got {other:?}"),
         };
-        assert_eq!(event.corr_id(), route);
+        assert_eq!(event.corr_id(), &route.corr_id);
+        assert_eq!(event.context(), &route.context);
         match event.kind() {
             EventKind::LogLine { id, line } => {
                 assert_eq!(id, run_id);
@@ -85,9 +86,18 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         assert_ne!(route.stage_run_id(), session.snapshot().stage_run_id());
         let mut params = RunParams::empty(route.clone());
         params.gremlin_id = Some(run_id.into());
+        // Attribution must use the command name, not a requested API model.
+        params.model = Some("requested-model".into());
         params.capture_events = true;
         let raw_path = dir.path().join("raw.jsonl");
         params.raw_path = Some(raw_path.clone());
+        let route = EventRoute::new(
+            route,
+            EventContext {
+                model: Some("sh".into()),
+                task_kind: None,
+            },
+        );
         let completed = backend.run(params, session).await.unwrap();
         assert_eq!(completed.cost_usd, Some(0.5));
         let captured = completed.events.as_ref().unwrap();
@@ -132,7 +142,7 @@ struct CmdContext {
     prefix: String,
     artifact_dir: Option<PathBuf>,
     gremlin_id: String,
-    corr_id: CorrId,
+    route: EventRoute,
 }
 
 impl CmdBackend {
@@ -421,7 +431,7 @@ impl CmdBackend {
             capture_events,
             idle_timeout,
             artifact_dir,
-            corr_id,
+            route,
         ) = {
             (
                 ctx.model.clone(),
@@ -432,7 +442,7 @@ impl CmdBackend {
                 ctx.capture_events,
                 ctx.idle_timeout,
                 ctx.artifact_dir.clone(),
-                ctx.corr_id.clone(),
+                ctx.route.clone(),
             )
         };
 
@@ -448,13 +458,10 @@ impl CmdBackend {
         let result = if self.stream_json {
             let gid = gremlin_id.to_string();
             let on_log: &(dyn Fn(String) + Send + Sync) = &move |msg: String| {
-                emit_corr_event(
-                    &corr_id,
-                    EventKind::LogLine {
-                        id: gid.clone(),
-                        line: msg,
-                    },
-                );
+                route.emit(EventKind::LogLine {
+                    id: gid.clone(),
+                    line: msg,
+                });
             };
             let (state, events, timed_out) = Self::read_stream_json(
                 &mut child,
@@ -570,7 +577,13 @@ impl Backend for CmdBackend {
             prefix,
             artifact_dir: params.artifact_dir.clone(),
             gremlin_id: params.gremlin_id.clone().unwrap_or_default(),
-            corr_id: params.output_corr_id.clone(),
+            route: EventRoute::new(
+                params.output_corr_id.clone(),
+                EventContext {
+                    model: self.command.first().cloned(),
+                    task_kind: None,
+                },
+            ),
         };
         let result = self.attempt(&effective_prompt, &mut context).await;
 

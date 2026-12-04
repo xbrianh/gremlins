@@ -915,7 +915,8 @@ mod tests {
             .register_execution(corr.stage_run_id().unwrap(), "pipeline/agent")
             .unwrap();
 
-        let mut compaction = RequestUsage::new(&corr, "anthropic", "model", "agent");
+        let route = crate::events::EventRoute::new(corr, crate::events::EventContext::default());
+        let mut compaction = RequestUsage::new(&route, "anthropic", "model", "agent");
         compaction.mark_compaction();
         capture_compaction(
             &mut compaction,
@@ -930,7 +931,7 @@ mod tests {
         let mut usage = Usage::default();
         usage.input_tokens = Some(30);
         usage.output_tokens = Some(5);
-        let mut agent = RequestUsage::new(&corr, "provider", "model", "agent");
+        let mut agent = RequestUsage::new(&route, "provider", "model", "agent");
         agent.capture_usage(&usage, &json!({}), true, true);
         drop(agent);
         collector.flush().await.unwrap();
