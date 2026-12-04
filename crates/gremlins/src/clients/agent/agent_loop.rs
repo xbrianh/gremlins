@@ -1008,9 +1008,7 @@ pub(crate) async fn run_agent_loop(
         audit_lock: Some(Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
         message_prefix: message_prefix.clone(),
-        corr_id: ctx.params.output_corr_id.clone().unwrap_or_else(|| {
-            super::run_context::execution_corr_id(&message_prefix, &interactive)
-        }),
+        corr_id: ctx.params.output_corr_id.clone(),
         discovered_skills: ctx.params.discovered_skills.clone(),
         path_context: ctx.params.path_context.clone(),
         root_raw_stream_path: raw_path.clone(),
@@ -1689,7 +1687,7 @@ pub(crate) fn test_ctx(
             cwd,
             idle_timeout: Some(0.05),
             prepopulated_conversation: conv.clone(),
-            ..crate::clients::backend::RunParams::empty()
+            ..crate::clients::backend::RunParams::empty(CorrId::new().with_run("agent-loop-test"))
         },
         prefix: "[t] ".into(),
         idle_timeout: 0.05,
@@ -1713,7 +1711,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         audit_lock: Some(std::sync::Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
         message_prefix: String::new(),
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("agent-loop-tool-test"),
         discovered_skills: None,
         path_context: PathContext::default(),
         root_raw_stream_path: None,
@@ -1818,7 +1816,7 @@ mod tests {
             1,
             false,
             "context-test",
-            CorrId::new(),
+            CorrId::new().with_run("context-test"),
         );
         let mut opts = loop_opts(None);
         opts.extra = Some(serde_json::json!({"thinking": {"type": "adaptive"}}));
@@ -2444,8 +2442,8 @@ mod tests {
         ]);
         fixture.configure(|ctx| {
             ctx.params.gremlin_id = Some(run);
-            ctx.params.output_corr_id = Some(route.clone());
-            assert_eq!(ctx.params.clone().output_corr_id, Some(route.clone()));
+            ctx.params.output_corr_id = route.clone();
+            assert_eq!(ctx.params.clone().output_corr_id, route.clone());
         });
         let handle = fixture.spawn("finish");
         let mut saw_retry = false;

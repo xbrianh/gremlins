@@ -417,6 +417,56 @@ impl Gremlin {
         CorrId::new().with_run(self.id.as_str())
     }
 
+    fn stage_corr_id(&self, stage: &ExecutorStage) -> CorrId {
+        self.run_corr_id().with_stage(stage.name())
+    }
+
+    async fn run_announced_stage(
+        &mut self,
+        stage: &ExecutorStage,
+        is_fork: bool,
+    ) -> Result<(), RunError> {
+        let corr = self.stage_corr_id(stage);
+        self.state.set_stage(stage.name(), None, "");
+        emit_corr_event(
+            &corr,
+            EventKind::StageTransition {
+                id: self.id.to_string(),
+                stage: stage.name().to_string(),
+                sub_stage: None,
+            },
+        );
+
+        let existing_attempt = self.state.read_str("attempt");
+        let attempt = if existing_attempt.starts_with(&format!("{}-", stage.name())) {
+            self.state.clear_stage_error(&existing_attempt);
+            existing_attempt
+        } else {
+            format!("{}-{}", stage.name(), state::token_hex(4))
+        };
+        let mut fields = Map::new();
+        fields.insert("attempt".into(), Value::String(attempt.clone()));
+        self.state.patch(&[], &fields);
+
+        let saved_loop_iter = self.loop_iter.clone();
+        if !is_fork {
+            self.loop_iter = format!("{}~{}", saved_loop_iter, attempt);
+        }
+        let result = run_stage(stage, self).await;
+        self.loop_iter = saved_loop_iter;
+
+        if let Err(RunError::Bail { reason }) = &result {
+            emit_corr_event(
+                &corr,
+                EventKind::Bail {
+                    id: self.id.to_string(),
+                    reason: reason.clone(),
+                },
+            );
+        }
+        result
+    }
+
     /// Drive every stage to the end, returning the exit code.
     /// `resume_from` names a stage to resume from (None = fresh start).
     pub async fn run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
@@ -428,7 +478,6 @@ impl Gremlin {
         self.state.store_handle().native_accounting(None)?;
         self.init_runtime(resume_from).await?;
 
-        let corr = self.run_corr_id();
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
@@ -436,7 +485,7 @@ impl Gremlin {
         if self.workdir.is_some() && resume_from.is_none() && has_bootstrap {
             if let Err(error) = run_definition_bootstrap(self, is_fork).await {
                 emit_corr_event(
-                    &corr,
+                    &self.run_corr_id(),
                     EventKind::LogLine {
                         id: self.id.to_string(),
                         line: "bootstrap failed".to_string(),
@@ -474,7 +523,7 @@ impl Gremlin {
             if let Some(ref ct) = self.cancel_token {
                 if ct.is_cancelled() {
                     emit_corr_event(
-                        &corr,
+                        &self.run_corr_id(),
                         EventKind::LogLine {
                             id: self.id.to_string(),
                             line: "cancelled".to_string(),
@@ -485,45 +534,9 @@ impl Gremlin {
                 }
             }
 
-            self.state.set_stage(stage.name(), None, "");
-            emit_corr_event(
-                &corr,
-                EventKind::StageTransition {
-                    id: self.id.to_string(),
-                    stage: stage.name().to_string(),
-                    sub_stage: None,
-                },
-            );
-
-            let existing_attempt = self.state.read_str("attempt");
-            let attempt = if existing_attempt.starts_with(&format!("{}-", stage.name())) {
-                self.state.clear_stage_error(&existing_attempt);
-                existing_attempt
-            } else {
-                format!("{}-{}", stage.name(), state::token_hex(4))
-            };
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String(attempt.clone()));
-            self.state.patch(&[], &fields);
-
-            let saved_loop_iter = self.loop_iter.clone();
-            if !is_fork {
-                self.loop_iter = format!("{}~{}", saved_loop_iter, attempt);
-            }
-
-            let stage_result = run_stage(&stage, self).await;
-            self.loop_iter = saved_loop_iter;
-
-            match stage_result {
+            match self.run_announced_stage(&stage, is_fork).await {
                 Ok(()) => {}
                 Err(RunError::Bail { reason }) => {
-                    emit_corr_event(
-                        &corr,
-                        EventKind::Bail {
-                            id: self.id.to_string(),
-                            reason: reason.clone(),
-                        },
-                    );
                     self.state
                         .record_stage_error("other", &truncate(&reason, 200));
                     exit_code = 1;
@@ -916,10 +929,79 @@ mod tests {
         assert!(!sequence
             .iter()
             .any(|event| matches!(event.kind(), EventKind::Bail { .. })));
-        assert!(events
+        let bail: Vec<_> = events
             .iter()
-            .any(|event| matches!(event.kind(), EventKind::Bail { .. })
-                && event.corr_id().stage_run_id().is_none()));
+            .filter(|event| matches!(event.kind(), EventKind::Bail { .. }))
+            .collect();
+        assert_eq!(bail.len(), 1);
+        assert_eq!(bail[0].corr_id().run(), Some(gremlin.id.as_str()));
+        assert_eq!(bail[0].corr_id().stage(), Some("poll"));
+        assert!(bail[0].corr_id().stage_run_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn two_stage_subscriptions_isolate_run_loop_transitions_and_bail() {
+        let stages = [
+            exec("first", "true"),
+            guarded_sequence("poll", 2, "artifact://missing", exec("tick", "true"))
+                .build()
+                .unwrap(),
+        ];
+        let (_sandbox, mut gremlin) = stage_fixture(stages);
+        let run_corr = CorrId::new().with_run(gremlin.id.as_str());
+        let mut run_events = Subscription::new(run_corr.clone());
+        let mut first_events = Subscription::new(run_corr.clone().with_stage("first"));
+        let mut poll_events = Subscription::new(run_corr.clone().with_stage("poll"));
+
+        assert_eq!(gremlin.run(None).await.unwrap(), 1);
+
+        let run = run_events.drain();
+        let first = first_events.drain();
+        let poll = poll_events.drain();
+        for (events, stage) in [(&first, "first"), (&poll, "poll")] {
+            assert!(!events.is_empty());
+            assert!(events.iter().all(|event| {
+                event.corr_id().run() == Some(gremlin.id.as_str())
+                    && event.corr_id().stage() == Some(stage)
+            }));
+            let transitions: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.corr_id().stage_run_id().is_none()
+                        && matches!(
+                            event.kind(),
+                            EventKind::StageTransition {
+                                sub_stage: None,
+                                ..
+                            }
+                        )
+                })
+                .collect();
+            assert_eq!(transitions.len(), 1);
+            assert!(
+                matches!(transitions[0].kind(), EventKind::StageTransition { stage: name, .. } if name == stage)
+            );
+            assert!(transitions[0].corr_id().stage_run_id().is_none());
+            assert!(!has_log(events, "finished ("));
+        }
+        assert!(!first
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::Bail { .. })));
+        let bails: Vec<_> = poll
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::Bail { .. }))
+            .collect();
+        assert_eq!(bails.len(), 1);
+        assert!(bails[0].corr_id().stage_run_id().is_none());
+        assert!(run
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::Bail { .. })));
+        assert!(has_log(&run, "finished (exit_code=1)"));
+        for event in run.iter().filter(|event| {
+            matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("finished ("))
+        }) {
+            assert_eq!(event.corr_id(), &run_corr);
+        }
     }
 
     #[tokio::test]

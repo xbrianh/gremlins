@@ -385,8 +385,7 @@ impl Backend for ChatBackend {
             }
             None => ("backend", "backend entered".into()),
         };
-        let emit =
-            |kind| crate::events::emit_corr_event(params.output_corr_id.as_ref().unwrap(), kind);
+        let emit = |kind| crate::events::emit_corr_event(&params.output_corr_id, kind);
         emit(LogLine {
             id: params.gremlin_id.clone().unwrap(),
             line,

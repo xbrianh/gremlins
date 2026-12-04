@@ -14,6 +14,7 @@ use rig_core::completion::Message;
 use serde::Serialize;
 
 use crate::clients::protocol::CompactionBlock;
+use crate::events::CorrId;
 
 /// Compute a cut index so `to_compact = &history[..cut]` and
 /// `kept = &history[cut..]`. The cut lands on a completed-turn boundary:
@@ -275,6 +276,7 @@ pub(crate) async fn run_local_compaction(
     to_compact: &[Message],
     instructions: Option<&str>,
     system_prompt: Option<&str>,
+    corr_id: &CorrId,
 ) -> Option<(Message, Option<u64>, Option<u64>)> {
     let summarization_instructions = instructions.unwrap_or(DEFAULT_LOCAL_COMPACTION_PROMPT);
 
@@ -312,6 +314,7 @@ pub(crate) async fn run_local_compaction(
         LOCAL_COMPACTION_PROMPT,
         preamble,
         Some(LOCAL_COMPACTION_MAX_TOKENS),
+        corr_id,
     )
     .await
     {
@@ -381,6 +384,143 @@ fn summary_looks_truncated(text: &str) -> bool {
 mod tests {
     use super::*;
     use rig_core::completion::message::{AssistantContent, AssistantMessage, Text, UserContent};
+
+    struct LocalBackend;
+
+    #[async_trait::async_trait]
+    impl crate::clients::backend::Backend for LocalBackend {
+        async fn run(
+            &self,
+            _: crate::clients::backend::RunParams,
+            _: crate::clients::InteractiveSession,
+        ) -> Result<crate::clients::protocol::CompletedRun, crate::clients::backend::ClientError>
+        {
+            panic!("local compaction uses make_model, not Backend::run")
+        }
+
+        fn model(&self) -> &str {
+            "local-compaction-test"
+        }
+        fn name(&self) -> &'static str {
+            "anthropic"
+        }
+
+        fn build_model(
+            &self,
+            _: &str,
+        ) -> Option<rig_core::driver::DynModel<rig_core::operation::Completion>> {
+            use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+            Some(
+                MockCompletionModel::from_stream_turns([vec![
+                    MockStreamEvent::text("A complete local summary."),
+                    MockStreamEvent::final_response_with_default_usage(),
+                ]])
+                .erase(),
+            )
+        }
+
+        fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+            Some(Default::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn real_local_compaction_prompt_request_retains_caller_corr_id() {
+        use crate::events::{subscribe_run, CorrId, EventKind};
+        let corr_id = CorrId::new()
+            .with_run(uuid::Uuid::new_v4().to_string())
+            .with_stage("implement")
+            .with_stage_run_id("local-compaction-owner")
+            .with_attempt(2)
+            .with_turn(7)
+            .with_turn_token("caller-turn");
+        let spec = format!(
+            "model://anthropic/local-compaction-{}",
+            uuid::Uuid::new_v4()
+        );
+        crate::clients::client::install_test_backend(&spec, std::sync::Arc::new(LocalBackend));
+        let (_subscription, mut rx) = subscribe_run(corr_id.run().unwrap());
+        let stage_prefix = CorrId::new()
+            .with_run(corr_id.run().unwrap())
+            .with_stage("implement");
+        let (_stage_subscription, mut stage_rx) = crate::events::init_bus()
+            .subscribe(gremlins_magic_bus::SubscriberRegistration::lossless(
+                stage_prefix,
+            ))
+            .unwrap();
+        let history = [Message::user("Summarize this history.")];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_local_compaction(&spec, &history, None, None, &corr_id),
+        )
+        .await
+        .expect("real local compaction must finish");
+        result.expect("real local compaction must succeed");
+        for receiver in [&mut rx, &mut stage_rx] {
+            let mut received_prompt = false;
+            while let Ok(event) = receiver.try_recv() {
+                if let EventKind::PromptRequest { .. } = event.kind() {
+                    assert_eq!(event.corr_id(), &corr_id);
+                    received_prompt = true;
+                }
+            }
+            assert!(
+                received_prompt,
+                "PromptRequest must reach run/stage subscribers"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_compact_real_local_prompt_request_retains_run_and_stage_corr_id() {
+        use crate::clients::backend::Backend;
+        use crate::conversation::standard::StandardConversation;
+        use crate::events::{CorrId, EventKind};
+
+        let corr_id = CorrId::new()
+            .with_run(uuid::Uuid::new_v4().to_string())
+            .with_stage("implement");
+        let backend = std::sync::Arc::new(LocalBackend);
+        assert!(!backend.supports_compaction());
+        let spec = format!("{}/{}", backend.name(), backend.model());
+        let client = crate::clients::client::Client::parse(&spec).unwrap();
+        // The pool uses canonical ModelURI keys even for a provider/model input.
+        let installed: std::sync::Arc<dyn Backend> = backend.clone();
+        crate::clients::client::install_test_backend(&client.to_string(), installed.clone());
+        assert!(std::sync::Arc::ptr_eq(
+            &client.get_or_build_backend().unwrap(),
+            &installed,
+        ));
+        let (_subscription, mut rx) = crate::events::init_bus()
+            .subscribe(gremlins_magic_bus::SubscriberRegistration::lossless(
+                corr_id.clone(),
+            ))
+            .unwrap();
+        let history = paired_history(20);
+        let mut conversation =
+            StandardConversation::new("Next prompt", false, Some(history), Some(backend));
+
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conversation.compact(None, None, &corr_id),
+        )
+        .await
+        .expect("standard compaction must finish")
+        .expect("real default local summarizer must succeed");
+        assert!(matches!(report.strategy, CompactionStrategy::Local));
+
+        let mut received_prompt = false;
+        while let Ok(event) = rx.try_recv() {
+            if let EventKind::PromptRequest { .. } = event.kind() {
+                assert_eq!(event.corr_id(), &corr_id);
+                received_prompt = true;
+            }
+        }
+        assert!(
+            received_prompt,
+            "PromptRequest must reach stage subscribers"
+        );
+    }
 
     /// Build a simple user message with one text block.
     fn user_msg<S: Into<String>>(s: S) -> Message {

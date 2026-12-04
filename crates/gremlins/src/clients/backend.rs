@@ -37,7 +37,7 @@ pub struct RunParams {
     pub system_prompt: Option<String>,
     pub gremlin_id: Option<String>,
     /// Immutable invocation route for output, independent of the live debugger target.
-    pub(crate) output_corr_id: Option<CorrId>,
+    pub(crate) output_corr_id: CorrId,
     /// Base process environment for tool sandboxing.
     /// When set, replaces `std::env::vars()` as the base for bash tool env.
     pub base_env: Option<HashMap<String, String>>,
@@ -81,7 +81,7 @@ impl RunParams {
     /// with the actual conversation before running; the blank value here only
     /// satisfies the struct invariant so every field can start from a real
     /// default.
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn empty(output_corr_id: CorrId) -> Self {
         Self {
             defer_done: false,
             usage_baseline: None,
@@ -100,7 +100,7 @@ impl RunParams {
             done: None,
             system_prompt: None,
             gremlin_id: None,
-            output_corr_id: None,
+            output_corr_id,
             base_env: None,
             allow_all: false,
             task_models: None,

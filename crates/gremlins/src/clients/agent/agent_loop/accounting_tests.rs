@@ -258,12 +258,10 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
 fn accounting_context(cwd: Option<std::path::PathBuf>, run: &str, execution: &str) -> RunContext {
     let mut ctx = test_ctx(cwd, None);
     ctx.params.gremlin_id = Some(run.to_owned());
-    ctx.params.output_corr_id = Some(
-        CorrId::new()
-            .with_run(run)
-            .with_stage("plan")
-            .with_stage_run_id(execution),
-    );
+    ctx.params.output_corr_id = CorrId::new()
+        .with_run(run)
+        .with_stage("plan")
+        .with_stage_run_id(execution);
     ctx
 }
 

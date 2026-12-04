@@ -24,6 +24,7 @@
 //! `compaction_threshold_tokens`, it runs automatically before the
 //! byte-size gate.
 
+use crate::events::CorrId;
 use async_trait::async_trait;
 use rig_core::completion::message::{AssistantContent, Origin, Reasoning, ToolCall};
 use rig_core::completion::Message;
@@ -49,9 +50,26 @@ type LocalSummarizer = for<'a> fn(
     &'a [Message],
     Option<&'a str>,
     Option<&'a str>,
+    &'a CorrId,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = LocalSummary> + Send + 'a>,
 >;
+
+fn default_local_summarizer<'a>(
+    spec: &'a str,
+    messages: &'a [Message],
+    instructions: Option<&'a str>,
+    system: Option<&'a str>,
+    corr_id: &'a CorrId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalSummary> + Send + 'a>> {
+    Box::pin(run_local_compaction(
+        spec,
+        messages,
+        instructions,
+        system,
+        corr_id,
+    ))
+}
 
 /// The standard [`Conversation`] implementation.
 pub(crate) struct StandardConversation {
@@ -106,9 +124,7 @@ impl StandardConversation {
             finalized_messages: None,
             backend,
             request_context: None,
-            local_summarizer: |spec, messages, instructions, system| {
-                Box::pin(run_local_compaction(spec, messages, instructions, system))
-            },
+            local_summarizer: default_local_summarizer,
             compacted_prefix: false,
             compaction_threshold_tokens: threshold,
         }
@@ -130,6 +146,15 @@ impl StandardConversation {
     /// headless pipeline runs inside the same daemon still compact.
     pub(crate) fn set_compaction_threshold_tokens(&mut self, threshold: u64) {
         self.compaction_threshold_tokens = threshold;
+    }
+
+    /// The loop installs usage attribution with its request context. Restored
+    /// contexts may lack it; local compaction must not invent a run event route.
+    fn loop_corr_id(&self) -> Option<&CorrId> {
+        self.request_context
+            .as_ref()
+            .and_then(|context| context.usage_attribution.as_ref())
+            .map(|attribution| &attribution.corr_id)
     }
 
     #[cfg(test)]
@@ -176,6 +201,18 @@ impl StandardConversation {
         &mut self,
         system_prompt: Option<&str>,
         instructions: Option<&str>,
+        corr_id: &CorrId,
+    ) -> Option<CompactionReport> {
+        self.compact_with_route(system_prompt, instructions, Some(corr_id))
+            .await
+    }
+
+    // Server compaction needs no event route; only the local summary request does.
+    async fn compact_with_route(
+        &mut self,
+        system_prompt: Option<&str>,
+        instructions: Option<&str>,
+        corr_id: Option<&CorrId>,
     ) -> Option<CompactionReport> {
         let backend = match &self.backend {
             Some(b) => b,
@@ -221,9 +258,13 @@ impl StandardConversation {
         }
 
         // ── Local compaction ──
+        let Some(corr_id) = corr_id.filter(|corr_id| corr_id.run().is_some()) else {
+            log::warn!("Skipping local compaction: caller has no run CorrId");
+            return None;
+        };
         let spec = format!("{}/{}", backend.name(), backend.model());
         if let Some((summary_msg, input_tokens, output_tokens)) =
-            (self.local_summarizer)(&spec, &to_compact, instructions, system_prompt).await
+            (self.local_summarizer)(&spec, &to_compact, instructions, system_prompt, corr_id).await
         {
             self.commit_compaction(summary_msg, &kept);
             return Some(CompactionReport {
@@ -350,8 +391,14 @@ impl Conversation for StandardConversation {
                 log::info!(
                     "auto-compaction: last_prompt_tokens={tokens} exceeds threshold={threshold}"
                 );
-                self.compact(combined_system.as_deref(), None).await;
-                self.compacted_prefix = true;
+                let corr_id = self.loop_corr_id().cloned();
+                if self
+                    .compact_with_route(combined_system.as_deref(), None, corr_id.as_ref())
+                    .await
+                    .is_some()
+                {
+                    self.compacted_prefix = true;
+                }
                 self.last_prompt_tokens = None;
             }
         }

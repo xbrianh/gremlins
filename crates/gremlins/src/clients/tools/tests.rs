@@ -76,7 +76,7 @@ fn tmp() -> PathBuf {
 
 fn ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(cwd.to_path_buf()),
         extra_env: None,
         base_env: None,
@@ -567,7 +567,7 @@ async fn bash_invoke_respects_cwd() {
     let marker = "gremlins-cwd-test-marker";
     std::fs::write(dir.join(marker), "ok").unwrap();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -604,7 +604,7 @@ async fn bash_invoke_cwd_none_uses_project_root() {
     let dir = tmp();
     std::env::set_var("GREMLINS_PROJECT_ROOT", dir.to_str().unwrap());
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: None,
         extra_env: None,
         base_env: None,
@@ -639,7 +639,7 @@ async fn bash_invoke_cwd_none_diverges_from_process_cwd() {
     let daemon = tmp();
     std::env::set_var("GREMLINS_PROJECT_ROOT", project.to_str().unwrap());
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: None,
         extra_env: None,
         base_env: None,
@@ -1082,7 +1082,7 @@ async fn mischief_invoke_blocked_in_headless() {
     // omits Mischief must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -1110,7 +1110,7 @@ async fn websearch_invoke_blocked_in_headless() {
     // omits WebSearch must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -1144,7 +1144,7 @@ async fn websearch_invoke_blocked_in_headless_no_filter() {
     // reject it — the None branch must not open a bypass.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -1178,7 +1178,7 @@ async fn websearch_invoke_blocked_in_headless_explicit_allowlist() {
     // includes it the gate must reject the call.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -1212,7 +1212,7 @@ async fn mischief_invoke_allowed_when_skills_available() {
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -1362,7 +1362,7 @@ async fn load_skill_invoke_blocked_in_headless() {
     // omits LoadSkill must get "unknown tool".
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -1390,7 +1390,7 @@ async fn load_skill_invoke_allowed_when_skills_available() {
     // even when the allowlist omits it.
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -2209,7 +2209,7 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
     let dir = tmp();
     let target = dir.join("must-not-exist.txt");
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3160,7 +3160,7 @@ fn edit_scope_end_line_without_start_accepted() {
 async fn task_no_callback_returns_error() {
     let dir = tmp();
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3190,7 +3190,7 @@ async fn task_callback_called_when_set() {
         Box::pin(async move { ToolOutcome::text(format!("task result: {kind} / {prompt}")) })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3218,7 +3218,7 @@ async fn task_empty_prompt_returns_error() {
         Box::pin(async move { ToolOutcome::text("should not be called") })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3253,7 +3253,7 @@ async fn task_unknown_kind_rejected_before_callback() {
         Box::pin(async move { ToolOutcome::text("should not be called") })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3284,7 +3284,7 @@ async fn task_result_is_headered_with_kind() {
         Box::pin(async move { ToolOutcome::text("body") })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3733,7 +3733,7 @@ async fn invoke_does_not_cap_task() {
         Box::pin(async move { ToolOutcome::text("x".repeat(500)) })
     });
     let c = AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(dir.clone()),
         extra_env: None,
         base_env: None,
@@ -3765,7 +3765,7 @@ async fn invoke_does_not_cap_task() {
 
 fn allow_all_ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
-        corr_id: CorrId::new(),
+        corr_id: CorrId::new().with_run("tools-test"),
         cwd: Some(cwd.to_path_buf()),
         extra_env: None,
         base_env: None,

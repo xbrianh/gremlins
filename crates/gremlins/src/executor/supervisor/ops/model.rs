@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::clients::client::Client as LlmClient;
 use crate::clients::conversation::Conversation;
 use crate::config;
+use crate::events::CorrId;
 
 use super::super::session_task::SessionTaskHandle;
 use super::super::{error_response, ok_response};
@@ -117,7 +118,8 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
     let mut conv = reconstruct_compaction_conversation(verbatim_history, request_context, backend);
     let system_prompt = manual_compaction_system(conv.request_context());
 
-    match conv.compact(system_prompt.as_deref(), None).await {
+    let corr_id = CorrId::new().with_run(&id);
+    match conv.compact(system_prompt.as_deref(), None, &corr_id).await {
         Some(report) => {
             let messages = conv.committed_history();
             // Convert the error to a `String` inside the match arm so no
@@ -271,8 +273,11 @@ mod tests {
         let history = history();
         let mut conv =
             reconstruct_compaction_conversation(history.clone(), Some(restored), backend.clone());
-        conv.set_local_summarizer(|_, _, _, _| panic!("server context must be reused"));
-        let report = conv.compact(None, None).await.unwrap();
+        conv.set_local_summarizer(|_, _, _, _, _| panic!("server context must be reused"));
+        let report = conv
+            .compact(None, None, &CorrId::new().with_run("chat-test"))
+            .await
+            .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Server));
         let calls = backend.0.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -295,14 +300,21 @@ mod tests {
             let expected = serde_json::to_value(&retained).unwrap();
             let mut conv =
                 reconstruct_compaction_conversation(history(), Some(retained), backend.clone());
-            conv.set_local_summarizer(|_, messages, _, system| {
+            conv.set_local_summarizer(|_, messages, _, system, _| {
                 assert!(!messages.is_empty());
                 assert!(system.is_none() || system == Some("retained system"));
                 Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
             });
             let prompt = manual_compaction_system(conv.request_context());
             assert_eq!(prompt, system);
-            let report = conv.compact(prompt.as_deref(), None).await.unwrap();
+            let report = conv
+                .compact(
+                    prompt.as_deref(),
+                    None,
+                    &CorrId::new().with_run("chat-test"),
+                )
+                .await
+                .unwrap();
             assert!(matches!(report.strategy, CompactionStrategy::Local));
             assert!(backend.0.lock().unwrap().is_empty());
             assert_eq!(
@@ -316,7 +328,7 @@ mod tests {
     async fn manual_reconstruction_without_context_skips_server_and_falls_back_locally() {
         let backend = Arc::new(ManualBackend::default());
         let mut conv = reconstruct_compaction_conversation(history(), None, backend.clone());
-        conv.set_local_summarizer(|_, messages, _, system| {
+        conv.set_local_summarizer(|_, messages, _, system, _| {
             assert_eq!(
                 system,
                 Some(crate::executor::supervisor::chat_system_prompt::chat_system_prompt())
@@ -325,7 +337,14 @@ mod tests {
             Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
         });
         let system = manual_compaction_system(conv.request_context());
-        let report = conv.compact(system.as_deref(), None).await.unwrap();
+        let report = conv
+            .compact(
+                system.as_deref(),
+                None,
+                &CorrId::new().with_run("chat-test"),
+            )
+            .await
+            .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Local));
         assert!(backend.0.lock().unwrap().is_empty());
         assert!(conv.request_context().is_none());

@@ -607,6 +607,7 @@ impl LoopFixture {
         self.configure(|ctx| {
             *ctx = test_ctx(None, None);
             ctx.params.gremlin_id = Some(run.into());
+            ctx.params.output_corr_id = ctx.params.output_corr_id.clone().with_run(run);
             ctx.params.usage_baseline = Some(UsageStats {
                 prompt_tokens: Some(1000),
                 completion_tokens: Some(2000),
@@ -623,6 +624,7 @@ impl LoopFixture {
 impl LoopFixture {
     pub(crate) fn identified(mut self, id: &str) -> Self {
         self.ctx.params.gremlin_id = Some(id.into());
+        self.ctx.params.output_corr_id = self.ctx.params.output_corr_id.clone().with_run(id);
         self
     }
 

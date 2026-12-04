@@ -21,7 +21,7 @@ async fn render_conversation(params: &mut RunParams) -> Vec<Message> {
 
 fn emit_usage(params: &RunParams, usage: UsageStats) {
     emit_corr_event(
-        params.output_corr_id.as_ref().unwrap(),
+        &params.output_corr_id,
         EventKind::TokenUsage {
             id: params.gremlin_id.clone().unwrap(),
             last_prompt_tokens: usage.prompt_tokens,
@@ -87,7 +87,7 @@ impl Backend for UsageBackend {
             record_tokens(&self.baselines, params.usage_baseline.as_ref());
             let first_turn = self.locals.lock().unwrap().is_empty();
             let correction = inputs.filter(|_| first_turn).map(|inputs| {
-                let corr = params.output_corr_id.as_ref().unwrap();
+                let corr = &params.output_corr_id;
                 let run = corr.run().unwrap();
                 let invocation = corr.stage_run_id().unwrap();
                 let (_, sender) = inputs
@@ -151,7 +151,7 @@ impl Backend for UsageBackend {
             }
             UsageMode::Reported => {
                 record_tokens(&self.baselines, params.usage_baseline.as_ref());
-                let corr = params.output_corr_id.as_ref().unwrap();
+                let corr = &params.output_corr_id;
                 // Live snapshots may be corrected or include Task usage. Only the
                 // final request record is durable, as with the native stream guard.
                 emit_usage(&params, prompt_usage(4));

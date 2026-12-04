@@ -68,14 +68,22 @@ pub fn subscribe_run_backpressured(
         .expect("backpressured subscription cannot fail")
 }
 
+fn checked(corr_id: &CorrId, event: EventKind) -> DispatchEvent<EventKind> {
+    debug_assert!(
+        corr_id.run().is_some(),
+        "emitted events require a run CorrId"
+    );
+    DispatchEvent::new(corr_id.clone(), event)
+}
+
 /// Emit at the producer with its captured correlation identity.
 pub fn emit_corr_event(corr_id: &CorrId, event: EventKind) {
-    init_bus().emit(DispatchEvent::new(corr_id.clone(), event));
+    let event = checked(corr_id, event);
+    init_bus().emit(event);
 }
 
 /// Await delivery using the producer's captured correlation identity.
 pub async fn emit_corr_event_async(corr_id: &CorrId, event: EventKind) {
-    init_bus()
-        .emit_async(DispatchEvent::new(corr_id.clone(), event))
-        .await;
+    let event = checked(corr_id, event);
+    init_bus().emit_async(event).await;
 }

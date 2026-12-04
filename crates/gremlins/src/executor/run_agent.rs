@@ -560,7 +560,7 @@ pub(crate) async fn run_agent(
     };
     let params = RunParams {
         defer_done: is_chat || is_native,
-        output_corr_id: Some(corr_id.clone()),
+        output_corr_id: corr_id.clone(),
         usage_baseline: usage_baseline.clone(),
         prompt: prepared.user_prompt(),
         label: prepared.name.clone(),

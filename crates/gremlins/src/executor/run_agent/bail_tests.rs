@@ -34,7 +34,7 @@ impl Backend for BailBackend {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as E};
 
         assert!(params.defer_done);
-        let corr = params.output_corr_id.as_ref().unwrap();
+        let corr = &params.output_corr_id;
         if self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
             let journal = config::state_root().join("gr-test-0001/native_accounting.json");

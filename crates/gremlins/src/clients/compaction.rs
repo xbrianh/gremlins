@@ -191,7 +191,7 @@ mod tests {
                 serde_json::to_value(context).unwrap(),
                 serde_json::to_value(crate::clients::compaction::tests::context()).unwrap()
             );
-            assert_eq!(instructions, Some("instructions"));
+            assert!(instructions.is_none() || instructions == Some("instructions"));
             *self.received.lock().unwrap() = messages.to_vec();
             if !self.server_summary {
                 return Ok(None);
@@ -402,7 +402,11 @@ mod tests {
         let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
         conv.set_request_context(context());
         let report = conv
-            .compact(Some("system"), Some("instructions"))
+            .compact(
+                Some("system"),
+                Some("instructions"),
+                &CorrId::new().with_run("compaction-test"),
+            )
             .await
             .expect("server success");
         assert!(matches!(
@@ -424,6 +428,40 @@ mod tests {
                 "cache_control": {"type": "ephemeral"}
             }),
         );
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_without_attribution_preserves_server_path() {
+        for server_summary in [true, false] {
+            let backend = Arc::new(CompactionBackend {
+                provider: "anthropic",
+                received: Mutex::new(vec![]),
+                server_summary,
+            });
+            let mut history = older_prefix();
+            history.extend(retained());
+            let mut conv =
+                StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
+            conv.set_request_context(context());
+            conv.set_compaction_threshold_tokens(1);
+            conv.record_turn("last answer", &[], &[], Some(2), None);
+            let before = conv.committed_history();
+            conv.set_local_summarizer(|_, _, _, _, _| {
+                panic!("local compaction must not run without a caller route")
+            });
+
+            conv.render_turn(false, Some("system".into()))
+                .await
+                .expect("missing attribution must not panic or prevent rendering");
+
+            assert!(!backend.received.lock().unwrap().is_empty());
+            assert_eq!(conv.compacted_prefix(), server_summary);
+            if server_summary {
+                assert!(conv.committed_history().len() < before.len());
+            } else {
+                assert_eq!(conv.committed_history(), before);
+            }
+        }
     }
 
     #[test]
@@ -474,13 +512,17 @@ mod tests {
             let mut resolved = context();
             resolved.provider = context_provider.into();
             conv.set_request_context(resolved);
-            conv.set_local_summarizer(|spec, messages, _, _| {
+            conv.set_local_summarizer(|spec, messages, _, _, _| {
                 assert!(spec.ends_with("/configured-model-not-effective-model"));
                 assert_eq!(messages, older_prefix());
                 Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), None, None)) })
             });
             let report = conv
-                .compact(Some("system"), Some("instructions"))
+                .compact(
+                    Some("system"),
+                    Some("instructions"),
+                    &CorrId::new().with_run("compaction-test"),
+                )
                 .await
                 .expect("server or local summary");
             assert_eq!(
@@ -503,10 +545,13 @@ mod tests {
         let mut history = older_prefix();
         history.extend(retained());
         let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
-        conv.set_local_summarizer(|_, _, _, _| {
+        conv.set_local_summarizer(|_, _, _, _, _| {
             Box::pin(async { Some((Message::assistant("LOCAL SUMMARY"), None, None)) })
         });
-        let report = conv.compact(None, None).await.expect("local fallback");
+        let report = conv
+            .compact(None, None, &CorrId::new().with_run("compaction-test"))
+            .await
+            .expect("local fallback");
         assert!(matches!(
             report.strategy,
             crate::conversation::compaction::CompactionStrategy::Local
@@ -526,7 +571,7 @@ mod tests {
         let mut history = prefix.clone();
         history.extend(retained());
         let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend.clone()));
-        conv.set_local_summarizer(|spec, messages, instructions, system| {
+        conv.set_local_summarizer(|spec, messages, instructions, system, _| {
             assert_eq!(spec, "anthropic/configured-model-not-effective-model");
             assert_eq!(messages, older_prefix());
             assert_eq!(instructions, Some("instructions"));
@@ -535,7 +580,11 @@ mod tests {
         });
         conv.set_request_context(context());
         let report = conv
-            .compact(Some("system"), Some("instructions"))
+            .compact(
+                Some("system"),
+                Some("instructions"),
+                &CorrId::new().with_run("compaction-test"),
+            )
             .await
             .expect("local success after server returns no block");
         assert!(matches!(
@@ -585,14 +634,18 @@ mod tests {
         let mut history = older_prefix();
         history.extend(retained());
         let mut conv = StandardConversation::new(NEXT, true, Some(history), Some(backend));
-        conv.set_local_summarizer(|spec, messages, _, _| {
+        conv.set_local_summarizer(|spec, messages, _, _, _| {
             assert_eq!(spec, "openai/configured-model-not-effective-model");
             assert_eq!(messages, older_prefix());
             Box::pin(async { Some((Message::assistant("OTHER SUMMARY"), None, None)) })
         });
-        conv.compact(Some("system"), Some("instructions"))
-            .await
-            .expect("other provider local compaction succeeds");
+        conv.compact(
+            Some("system"),
+            Some("instructions"),
+            &CorrId::new().with_run("compaction-test"),
+        )
+        .await
+        .expect("other provider local compaction succeeds");
         // The harness replays persisted history on the original Anthropic model.
         assert_compacted_wire(&conv, json!({"type": "text", "text": "OTHER SUMMARY"}));
     }

@@ -20,80 +20,11 @@ use crate::clients::protocol::CompletedRun;
 use crate::clients::stream_json::{self, StreamState};
 use crate::events::{emit_corr_event, CorrId, EventKind};
 
-fn producer_corr_id(
-    output_corr_id: Option<&CorrId>,
-    run_id: &str,
-    stage_run_id: Option<&str>,
-) -> CorrId {
-    if let Some(corr_id) = output_corr_id {
-        return corr_id.clone();
-    }
-    let mut corr_id = CorrId::new();
-    if !run_id.is_empty() {
-        corr_id = corr_id.with_run(run_id);
-    }
-    if let Some(stage_run_id) = stage_run_id {
-        corr_id = corr_id.with_stage_run_id(stage_run_id);
-    }
-    corr_id
-}
-
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
     #[cfg(unix)]
     use crate::events::{ReceiverHalf, Recv};
-
-    #[test]
-    fn producer_identity_cases() {
-        for (case, run, execution, expected_run, expected_execution) in [
-            (
-                "producer_identity_keeps_run_and_execution_separate",
-                "parent:child",
-                Some("opaque:execution"),
-                Some("parent:child"),
-                Some("opaque:execution"),
-            ),
-            ("missing_identity_run_only", "run", None, Some("run"), None),
-            ("missing_identity_empty", "", None, None, None),
-            (
-                "missing_identity_execution_only",
-                "",
-                Some("execution"),
-                None,
-                Some("execution"),
-            ),
-        ] {
-            let corr = producer_corr_id(None, run, execution);
-            assert_eq!(corr.run(), expected_run, "{case}");
-            assert_eq!(corr.stage_run_id(), expected_execution, "{case}");
-            if run == "parent:child" {
-                let payload = EventKind::LogLine {
-                    id: corr.run().unwrap().to_owned(),
-                    line: "hello".into(),
-                };
-                let EventKind::LogLine { id, .. } = payload else {
-                    unreachable!();
-                };
-                assert_eq!(id, "parent:child", "{case}");
-            } else if run.is_empty() && execution.is_none() {
-                assert_eq!(corr, CorrId::new(), "{case}");
-            }
-        }
-    }
-
-    #[test]
-    fn explicit_route_is_not_reconstructed_from_current_identity() {
-        let route = CorrId::new()
-            .with_run("pipeline")
-            .with_stage("implement")
-            .with_stage_run_id("stage-execution")
-            .with_attempt(2);
-        assert_eq!(
-            producer_corr_id(Some(&route), "other-run", Some("current-target")),
-            route
-        );
-    }
 
     #[cfg(unix)]
     fn scripted_backend(script: &str) -> (tempfile::TempDir, CmdBackend) {
@@ -133,7 +64,7 @@ mod attribution_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn nonpipeline_logs_keep_snapshot_execution_in_actual_envelopes() {
+    async fn nonpipeline_logs_keep_supplied_route_in_actual_envelopes() {
         use crate::clients::interactive::InteractiveSessionFactory;
 
         let run_id = "cmd.nonpipeline-route";
@@ -148,8 +79,11 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         let session = factory.next_session_with_commands(false, None).unwrap();
         let route = CorrId::new()
             .with_run(run_id)
-            .with_stage_run_id(session.snapshot().stage_run_id().unwrap());
-        let mut params = RunParams::empty();
+            .with_stage("implement")
+            .with_stage_run_id("cmd-invocation")
+            .with_attempt(2);
+        assert_ne!(route.stage_run_id(), session.snapshot().stage_run_id());
+        let mut params = RunParams::empty(route.clone());
         params.gremlin_id = Some(run_id.into());
         params.capture_events = true;
         let raw_path = dir.path().join("raw.jsonl");
@@ -173,8 +107,6 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
             .await
             .contains("cost=0.5"));
     }
-
-
 }
 
 fn footer_re() -> &'static Regex {
@@ -610,7 +542,7 @@ impl Backend for CmdBackend {
     async fn run(
         &self,
         params: RunParams,
-        interactive: InteractiveSession,
+        _interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
         // Concatenation of harness system prompt and definition user content —
         // this is the single string bound for the child process's stdin.
@@ -628,13 +560,6 @@ impl Backend for CmdBackend {
             format!("[{}] ", params.label)
         };
 
-        let gremlin_id = params.gremlin_id.clone().unwrap_or_default();
-        let snapshot = interactive.snapshot();
-        let corr_id = producer_corr_id(
-            params.output_corr_id.as_ref(),
-            &gremlin_id,
-            snapshot.stage_run_id(),
-        );
         let mut context = CmdContext {
             model: params.model.clone(),
             raw_path: params.raw_path.clone(),
@@ -642,10 +567,10 @@ impl Backend for CmdBackend {
             cwd: params.cwd.clone(),
             idle_timeout,
             extra_env: params.extra_env.clone(),
-            prefix: prefix.clone(),
+            prefix,
             artifact_dir: params.artifact_dir.clone(),
-            gremlin_id: gremlin_id.clone(),
-            corr_id: corr_id.clone(),
+            gremlin_id: params.gremlin_id.clone().unwrap_or_default(),
+            corr_id: params.output_corr_id.clone(),
         };
         let result = self.attempt(&effective_prompt, &mut context).await;
 
