@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::clients::path_context::PathContext;
@@ -8,48 +7,31 @@ use crate::task_kind::TaskKind;
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
+use super::task_id::child_task_id;
 pub(crate) use super::task_models::*;
 
 const MAX_DEPTH: u32 = 3;
 
-/// Per-process monotonic source of task id segments. A clock-derived value
-/// cannot separate siblings spawned microseconds apart, and duplicate segments
-/// are exactly the log ambiguity this id exists to remove.
-static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Segments are always four lowercase hex digits (`[task.a3f1]`), so the counter
-/// draws from its low 16 bits and ids repeat every 65 536 task invocations. A
-/// repeat can only alias a sibling spawned that many invocations later, which is
-/// fine for runs well under that many tasks.
-fn next_segment() -> String {
-    format!("{:04x}", TASK_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff)
-}
-
-/// Append a segment to the parent chain, so grandchildren carry full lineage.
-fn extend_chain(parent: &str, seg: &str) -> String {
-    if parent.is_empty() {
-        seg.to_string()
-    } else {
-        format!("{parent}.{seg}")
-    }
-}
-
-/// Chain of a task spawned under `parent`; empty parent means a first-level one.
-fn child_chain(parent: &str) -> String {
-    extend_chain(parent, &next_segment())
-}
-
-/// Log prefix of a task: `[task.<seg>[.<seg>…]] `, one 4-hex-digit
-/// segment per nesting level.
-fn task_prefix(chain: &str) -> String {
-    format!("[task.{chain}] ")
+fn child_runtime(
+    mut ctx: AgentLoopRuntime,
+    task_id: &str,
+    kind: TaskKind,
+    model: Option<&str>,
+) -> AgentLoopRuntime {
+    // The parent's prompt-specific path cache must not short-circuit child discovery.
+    ctx.path_context = PathContext::default();
+    ctx.route.context = EventContext {
+        model: model.map(str::to_owned),
+        task_kind: Some(kind.to_string()),
+    };
+    ctx.route.corr_id = ctx.route.corr_id.with_task(task_id);
+    ctx
 }
 
 /// Build a task runner closure. Called once per backend before the agent loop.
 /// The returned closure captures the model, tool filter, cancel token,
 /// and the original `AgentLoopRuntime` — everything needed to run
-/// a nested agent loop. Task log prefixes come only from the generated id chain;
-/// structured event context carries the selected model identity.
+/// a nested agent loop. Structured event context carries task and model identity.
 ///
 /// `task_model_selector` carries the `task-models` configuration, so each
 /// invocation resolves its own model from its own `kind`. `None` means
@@ -103,7 +85,7 @@ fn make_task_runner_at_depth(
     idle_timeout: f64,
     max_turns: usize,
     depth: u32,
-    id_chain: String,
+    parent_task_id: String,
     completion_nudge_budget: usize,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
@@ -111,21 +93,21 @@ fn make_task_runner_at_depth(
     preserve_reasoning_in_history: bool,
 ) -> tools::TaskFn {
     Arc::new(
-        move |kind: TaskKind,
-              task: String,
-              parent_conversation: Box<dyn crate::clients::conversation::Conversation>,
-              parent_id: String,
-              parent_call: String| {
+        move |launch: tools::TaskLaunch,
+              parent_conversation: Box<dyn crate::clients::conversation::Conversation>| {
+            let tools::TaskLaunch {
+                kind,
+                prompt: task,
+                parent_tool_call_id: parent_id,
+                parent_call,
+                turn,
+            } = launch;
             let model = model.clone();
             let task_model_selector = task_model_selector.clone();
             let tool_filter = tool_filter.clone();
             let cancel = cancel.clone();
-            let mut child_ctx = ctx.clone();
-            // Child workers never inherit the parent's resolved path cache: the
-            // cache is keyed to the parent prompt and would short-circuit
-            // discovery in a task whose context is entirely different.
-            child_ctx.path_context = PathContext::default();
-            let id_chain = id_chain.clone();
+            let child_ctx = ctx.clone();
+            let parent_task_id = parent_task_id.clone();
             let extra = extra.clone();
             let parent_id = parent_id.clone();
             let parent_call = parent_call.clone();
@@ -180,13 +162,8 @@ fn make_task_runner_at_depth(
                 let child_preserve_reasoning = selected
                     .preserve_reasoning
                     .unwrap_or(preserve_reasoning_in_history);
-                child_ctx.route.context = EventContext {
-                    model: selected_model.id().map(str::to_owned),
-                    task_kind: Some(kind.to_string()),
-                };
-
-                let new_chain = child_chain(&id_chain);
-                let child_prefix = task_prefix(&new_chain);
+                let task_id = child_task_id(&parent_task_id, turn);
+                let mut child_ctx = child_runtime(child_ctx, &task_id, kind, selected_model.id());
 
                 // Inject a child runner one level deeper so a nested task can
                 // recurse again, bounded by MAX_DEPTH along this call chain.
@@ -199,7 +176,7 @@ fn make_task_runner_at_depth(
                     idle_timeout,
                     max_turns,
                     depth + 1,
-                    new_chain.clone(),
+                    task_id.clone(),
                     completion_nudge_budget,
                     selected_temperature,
                     selected_max_tokens,
@@ -226,8 +203,7 @@ fn make_task_runner_at_depth(
                     &child_ctx,
                     &cancel,
                     tool_filter.as_deref(),
-                    &child_prefix,
-                    &new_chain,
+                    &task_id,
                     idle_timeout,
                     max_turns,
                     completion_nudge_budget,
@@ -283,11 +259,13 @@ fn make_task_runner_at_depth(
 
 #[cfg(test)]
 mod tests {
+    use super::super::agent_loop::test_tool_ctx;
     use super::*;
     use crate::clients::conversation::ConversationStub;
     use crate::events::{CorrId, EventRoute, Recv, SubscriberRegistration};
     use rig_core::completion::Message;
     use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A [`TaskModel`] wrapping a mock completion model with no request
     /// options, for selector tests that distinguish the built model by its
@@ -305,30 +283,43 @@ mod tests {
     }
 
     #[test]
-    fn segments_are_four_hex_digits() {
-        for seg in (0..2000).map(|_| next_segment()) {
-            assert_eq!(seg.len(), 4, "segment {seg} must be four hex digits");
-            assert!(
-                seg.chars().all(|c| c.is_ascii_hexdigit()),
-                "segment {seg} must be hex"
-            );
-        }
+    fn child_runtime_resets_paths_and_preserves_parent_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("parent.rs"), "fn parent() {}\n").unwrap();
+        let mut parent = depth_test_ctx();
+        parent.path_context = PathContext::new("parent.rs");
+        parent.path_context.resolve(tmp.path());
+        assert!(!parent.path_context.is_empty());
+        parent.route.context = EventContext {
+            model: Some("parent-model".into()),
+            task_kind: None,
+        };
+        let parent_route = parent.route.clone();
+        let child = child_runtime(
+            parent.clone(),
+            "2.a3f1",
+            TaskKind::Scout,
+            Some("child-model"),
+        );
+
+        assert!(child.path_context.is_empty());
+        assert!(!parent.path_context.is_empty());
+        assert_eq!(
+            child.route.corr_id,
+            parent_route.corr_id.clone().with_task("2.a3f1")
+        );
+        assert_eq!(child.route.context.model.as_deref(), Some("child-model"));
+        assert_eq!(
+            child.route.context.task_kind,
+            Some(TaskKind::Scout.to_string())
+        );
+        assert_eq!(parent.route.context, parent_route.context);
+        assert_eq!(child.cwd, parent.cwd);
+        assert_eq!(child.event_payload_id, parent.event_payload_id);
     }
 
-    #[test]
-    fn chain_appends_and_prefix_wraps() {
-        assert_eq!(extend_chain("", "a"), "a");
-        assert_eq!(extend_chain("a", "b"), "a.b");
-        assert_eq!(extend_chain("a.b", "c"), "a.b.c");
-        assert_eq!(child_chain("a.b").split('.').count(), 3);
-        assert!(child_chain("a").starts_with("a."));
-        assert_eq!(task_prefix("a3f1.b72e"), "[task.a3f1.b72e] ");
-    }
-
-    #[test]
-    fn sibling_segments_do_not_collide_in_rapid_succession() {
-        let segs: HashSet<String> = (0..1000).map(|_| child_chain("")).collect();
-        assert_eq!(segs.len(), 1000, "sibling segments must be distinct");
+    fn parse_task_id(task_id: &str) -> Vec<(usize, &str)> {
+        super::super::task_id::parse_task_id(task_id).expect("valid task id")
     }
 
     #[test]
@@ -542,19 +533,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         AgentLoopRuntime {
             cwd: Some(dir.clone()),
-            extra_env: None,
-            base_env: None,
             sandbox: tools::SandboxMode::Roots(vec![dir]),
-            audit_log: None,
-            allowed_tools: None,
-            task_fn: None,
             audit_lock: None,
-            id_prefix: String::new(),
-            event_payload_id: String::new(),
             route: EventRoute::new(CorrId::new().with_run("task-test"), EventContext::default()),
-            discovered_skills: None,
-            path_context: crate::clients::path_context::PathContext::default(),
-            root_raw_stream_path: None,
+            ..test_tool_ctx()
         }
     }
 
@@ -671,11 +653,14 @@ mod tests {
 
         // First invocation: depth 0 < 3, should succeed.
         let output = runner(
-            task_kind,
-            "first call".into(),
+            tools::TaskLaunch {
+                kind: task_kind,
+                prompt: "first call".into(),
+                parent_tool_call_id: "parent-message".into(),
+                parent_call: "task-call".into(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            "parent-message".into(),
-            "task-call".into(),
         )
         .await;
         assert!(
@@ -690,7 +675,9 @@ mod tests {
         let mut saw_log = false;
         let mut saw_reply = false;
         while let Ok(event) = rx.try_recv() {
-            assert_eq!(event.corr_id(), &corr_id);
+            let task_id = event.corr_id().task().expect("child task id");
+            assert_eq!(event.corr_id(), &corr_id.clone().with_task(task_id));
+            assert_eq!(parse_task_id(task_id)[0].0, 1);
             assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
             assert_eq!(event.context(), &expected_context, "{event:?}");
             match event.into_kind() {
@@ -705,7 +692,7 @@ mod tests {
                     assert_eq!(parent_id, "parent-message");
                     assert_eq!(call, "task-call");
                     assert_eq!(kind, task_kind.to_string());
-                    assert!(!chain.is_empty());
+                    assert_eq!(parse_task_id(&chain).len(), 1);
                     if let Some(previous) = &progress_chain {
                         assert_eq!(&chain, previous);
                     }
@@ -806,7 +793,12 @@ mod tests {
                 let mut child_chain = None;
                 let mut child_chunk_ids = Vec::new();
                 while let Ok(event) = rx.try_recv() {
-                    assert_eq!(event.corr_id(), &route);
+                    if let Some(task_id) = event.corr_id().task() {
+                        assert_eq!(event.corr_id(), &route.clone().with_task(task_id));
+                        parse_task_id(task_id);
+                    } else {
+                        assert_eq!(event.corr_id(), &route);
+                    }
                     if let EventKind::ToolOutputChunk { id, name, text, .. } = event.kind() {
                         assert_eq!(event.context(), &child_context, "{event:?}");
                         assert_eq!(name, "Bash");
@@ -822,6 +814,7 @@ mod tests {
                         child_tool |= matches!(event.kind(), EventKind::ToolResult { .. });
                     } else {
                         assert_eq!(event.context(), &parent_context, "{event:?}");
+                        assert_eq!(event.corr_id().task(), None, "parent must remain top-level");
                         parent_resumed |= matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("parent resumed"));
                         parent_tool |= matches!(event.kind(), EventKind::ToolResult { .. });
                         parent_complete |= matches!(event.kind(), EventKind::TurnComplete { .. });
@@ -865,11 +858,14 @@ mod tests {
         );
 
         let output = runner(
-            TaskKind::Scout,
-            "x".repeat(10_000),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "x".repeat(10_000),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
         )
         .await;
         assert!(
@@ -933,11 +929,14 @@ mod tests {
         let parent_history = vec![Message::user("earlier parent turn")];
         let parent_conversation = Box::new(ConversationStub::with_history("", parent_history));
         let output = runner(
-            TaskKind::Fork,
-            "child task".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Fork,
+                prompt: "child task".into(),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             parent_conversation,
-            String::new(),
-            String::new(),
         )
         .await;
 
@@ -1042,11 +1041,14 @@ mod tests {
         );
 
         let output = runner(
-            TaskKind::Scout,
-            "go".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "go".into(),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
         )
         .await;
         assert!(
@@ -1178,11 +1180,14 @@ mod tests {
             false,
         );
         let output = runner(
-            TaskKind::Scout,
-            "mapped scout prompt sentinel".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "mapped scout prompt sentinel".into(),
+                parent_tool_call_id: "outer-task-id".into(),
+                parent_call: "outer-task-call".into(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            "outer-task-id".into(),
-            "outer-task-call".into(),
         )
         .await;
         assert_eq!(output.output, "scout result");
@@ -1191,7 +1196,9 @@ mod tests {
         let mut nested_text_chains = HashSet::new();
         let mut result_ids = HashSet::new();
         while let Ok(event) = rx.try_recv() {
-            assert_eq!(event.corr_id(), &corr_id, "nested envelope: {event:?}");
+            let task_id = event.corr_id().task().expect("nested task id");
+            assert_eq!(event.corr_id(), &corr_id.clone().with_task(task_id));
+            parse_task_id(task_id);
             match event.into_kind() {
                 crate::events::EventKind::TaskProgress {
                     parent_id,
@@ -1201,9 +1208,10 @@ mod tests {
                     text,
                     ..
                 } => {
-                    if chain.contains('.') {
+                    if parse_task_id(&chain).len() > 1 {
                         assert_eq!(kind, grandchild_kind.to_string());
-                        let (parent_chain, _) = chain.rsplit_once('.').unwrap();
+                        let (without_segment, _) = chain.rsplit_once('.').unwrap();
+                        let (parent_chain, _) = without_segment.rsplit_once('.').unwrap();
                         assert_eq!(parent_id, format!("{parent_chain}.recursive-task"));
                         if text.contains("grandchild result") {
                             nested_text_chains.insert(chain.clone());
@@ -1223,8 +1231,14 @@ mod tests {
             }
         }
         assert_eq!(chains.len(), 2, "both levels must emit progress");
-        let parent_chain = chains.iter().find(|chain| !chain.contains('.')).unwrap();
-        let child_chain = chains.iter().find(|chain| chain.contains('.')).unwrap();
+        let parent_chain = chains
+            .iter()
+            .find(|id| parse_task_id(id).len() == 1)
+            .unwrap();
+        let child_chain = chains
+            .iter()
+            .find(|id| parse_task_id(id).len() == 2)
+            .unwrap();
         assert!(child_chain.starts_with(&format!("{parent_chain}.")));
         assert_eq!(
             nested_text_chains,
@@ -1335,11 +1349,14 @@ mod tests {
         );
 
         let output = runner(
-            TaskKind::Scout,
-            "go".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "go".into(),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
         )
         .await;
         assert!(
@@ -1383,11 +1400,14 @@ mod tests {
         );
 
         let blocked = runner(
-            TaskKind::Scout,
-            "too deep".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "too deep".into(),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
         )
         .await;
         assert!(
@@ -1419,11 +1439,14 @@ mod tests {
         );
 
         let handle = tokio::spawn(runner(
-            TaskKind::Scout,
-            "transient".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "transient".into(),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
         ));
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
         let output = handle.await.unwrap();
@@ -1468,11 +1491,14 @@ mod tests {
         );
 
         let handle = tokio::spawn(runner(
-            TaskKind::Scout,
-            "exhaust".into(),
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "exhaust".into(),
+                parent_tool_call_id: String::new(),
+                parent_call: String::new(),
+                turn: 1,
+            },
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
         ));
         tokio::time::advance(std::time::Duration::from_secs(200)).await;
         let output = handle.await.unwrap();
@@ -1525,11 +1551,14 @@ mod tests {
         let handles: Vec<_> = (0..10)
             .map(|i| {
                 tokio::spawn(runner.clone()(
-                    TaskKind::Scout,
-                    format!("call {i}"),
+                    tools::TaskLaunch {
+                        kind: TaskKind::Scout,
+                        prompt: format!("call {i}"),
+                        parent_tool_call_id: String::new(),
+                        parent_call: String::new(),
+                        turn: 1,
+                    },
                     Box::new(ConversationStub::new("")),
-                    String::new(),
-                    String::new(),
                 ))
             })
             .collect();
@@ -1543,8 +1572,7 @@ mod tests {
         }
     }
 
-    /// Prefix/lineage assertions that read the emitted `LogLine` bus events
-    /// for a `[task.<chain>]`-formatted `task: begin` line.
+    /// Lineage lives in log event correlation ids, not text prefixes.
     mod capture {
         use super::*;
         use crate::events::{EventKind, ReceiverHalf, Subscriber};
@@ -1552,25 +1580,15 @@ mod tests {
         /// Base for isolated test run routes.
         const TEST_BASE: &str = "[task-test]";
 
-        /// `[task.<chain>]` of every begin line this test's runner logged.
-        fn task_prefixes(lines: &[String]) -> Vec<String> {
+        fn task_ids(lines: &[(String, String)]) -> Vec<String> {
             lines
                 .iter()
-                .filter(|l| l.contains("task: begin"))
-                .map(|l| {
-                    let chain = l.split_once("[task.").expect("begin line carries an id").1;
-                    format!("[task.{}]", chain.split_once(']').unwrap().0)
-                })
-                .collect()
-        }
-
-        fn segments_of(prefixes: &[String]) -> Vec<String> {
-            prefixes
-                .iter()
-                .map(|p| {
-                    p.trim_start_matches("[task.")
-                        .trim_end_matches(']')
-                        .to_string()
+                .filter(|(_, line)| line.contains("task: begin"))
+                .map(|(id, line)| {
+                    assert!(line.starts_with("task: begin"), "{line:?}");
+                    assert!(!line.contains("[task."), "{line:?}");
+                    parse_task_id(id);
+                    id.clone()
                 })
                 .collect()
         }
@@ -1637,73 +1655,67 @@ mod tests {
         }
 
         /// Drain the captured `LogLine` bus events into a Vec.
-        fn drain_log(rx: &mut ReceiverHalf<EventKind>) -> Vec<String> {
+        fn drain_log(rx: &mut ReceiverHalf<EventKind>) -> Vec<(String, String)> {
             let mut lines = Vec::new();
             while let Ok(dispatch) = rx.try_recv() {
                 if let EventKind::LogLine { line, .. } = dispatch.kind() {
-                    lines.push(line.clone());
+                    lines.push((
+                        dispatch.corr_id().task().expect("task log id").to_owned(),
+                        line.clone(),
+                    ));
                 }
             }
             lines
         }
 
         #[test]
-        fn task_prefix_wraps_a_single_segment_at_depth_one() {
+        fn task_id_has_one_turn_segment_pair_at_depth_one() {
             let (runner, _guard, mut log_rx) = runner_with_turns(vec![turn_text("only")]);
             block_on(runner(
-                TaskKind::Scout,
-                "task".into(),
+                tools::TaskLaunch {
+                    kind: TaskKind::Scout,
+                    prompt: "task".into(),
+                    parent_tool_call_id: String::new(),
+                    parent_call: String::new(),
+                    turn: 7,
+                },
                 Box::new(ConversationStub::new("")),
-                String::new(),
-                String::new(),
             ));
             let lines = drain_log(&mut log_rx);
-            let segments = segments_of(&task_prefixes(&lines));
+            let segments = task_ids(&lines);
             assert_eq!(segments.len(), 1, "get {segments:?} from {lines:?}");
-            assert_eq!(
-                segments[0].len(),
-                4,
-                "segment should be a four-digit id, got {segments:?}"
-            );
-            assert!(
-                segments[0].chars().all(|c| c.is_ascii_hexdigit()),
-                "segment should be an id, got {segments:?}"
-            );
+            let pairs = parse_task_id(&segments[0]);
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].0, 7);
         }
 
         /// The child runner the parent injects is what a nested call runs, so
-        /// its prefix must carry the parent's segment as lineage.
+        /// its task id must carry the parent's turn/segment pair as lineage.
         #[test]
-        fn nested_task_prefix_is_only_the_task_chain() {
+        fn nested_task_ids_preserve_lineage_without_text_prefixes() {
             let (runner, _guard, mut log_rx) =
                 runner_with_turns(vec![turn_task_call(), turn_text("leaf"), turn_text("done")]);
             block_on(runner(
-                TaskKind::Scout,
-                "task".into(),
+                tools::TaskLaunch {
+                    kind: TaskKind::Scout,
+                    prompt: "task".into(),
+                    parent_tool_call_id: String::new(),
+                    parent_call: String::new(),
+                    turn: 7,
+                },
                 Box::new(ConversationStub::new("")),
-                String::new(),
-                String::new(),
             ));
             let lines = drain_log(&mut log_rx);
-            let prefixes = task_prefixes(&lines);
-            let segments = segments_of(&prefixes);
+            let segments = task_ids(&lines);
             assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
-            for (line, prefix) in lines
-                .iter()
-                .filter(|line| line.contains("task: begin"))
-                .zip(&prefixes)
-            {
-                assert!(
-                    line.starts_with(&format!("{prefix} task: begin")),
-                    "{line:?}"
-                );
+            for (_, line) in &lines {
                 assert!(!line.contains(TEST_BASE), "{line:?}");
                 assert!(!line.contains("[stage]"), "{line:?}");
                 assert!(!line.contains("[model]"), "{line:?}");
             }
             let (parent, child) = (&segments[0], &segments[1]);
             assert_eq!(
-                child.split('.').count(),
+                parse_task_id(child).len(),
                 2,
                 "{child} should be a two-segment chain"
             );
@@ -1721,26 +1733,34 @@ mod tests {
                 runner_with_turns(vec![turn_text("a"), turn_text("b")]);
             block_on(async {
                 runner(
-                    TaskKind::Scout,
-                    "one".into(),
+                    tools::TaskLaunch {
+                        kind: TaskKind::Scout,
+                        prompt: "one".into(),
+                        parent_tool_call_id: String::new(),
+                        parent_call: String::new(),
+                        turn: 7,
+                    },
                     Box::new(ConversationStub::new("")),
-                    String::new(),
-                    String::new(),
                 )
                 .await;
                 runner(
-                    TaskKind::Scout,
-                    "two".into(),
+                    tools::TaskLaunch {
+                        kind: TaskKind::Scout,
+                        prompt: "two".into(),
+                        parent_tool_call_id: String::new(),
+                        parent_call: String::new(),
+                        turn: 8,
+                    },
                     Box::new(ConversationStub::new("")),
-                    String::new(),
-                    String::new(),
                 )
                 .await;
             });
             let lines = drain_log(&mut log_rx);
-            let segments = segments_of(&task_prefixes(&lines));
+            let segments = task_ids(&lines);
             assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
             assert_ne!(segments[0], segments[1], "siblings must not share an id");
+            assert_eq!(parse_task_id(&segments[0])[0].0, 7);
+            assert_eq!(parse_task_id(&segments[1])[0].0, 8);
         }
     }
 
@@ -1762,22 +1782,14 @@ mod tests {
         ) -> AgentLoopRuntime {
             AgentLoopRuntime {
                 cwd: Some(dir.clone()),
-                extra_env: None,
-                base_env: None,
                 sandbox: tools::SandboxMode::Roots(vec![dir]),
-                audit_log: None,
-                allowed_tools: None,
-                task_fn: None,
                 audit_lock: None,
-                id_prefix: String::new(),
-                event_payload_id: String::new(),
                 route: EventRoute::new(
                     CorrId::new().with_run("task-test"),
                     EventContext::default(),
                 ),
-                discovered_skills: None,
-                path_context: crate::clients::path_context::PathContext::default(),
                 root_raw_stream_path,
+                ..test_tool_ctx()
             }
         }
 
@@ -1848,7 +1860,7 @@ mod tests {
             // Pre-create the expected child filename with sentinel content.
             // The nested loop should detect it exists and fall back to a
             // suffixed name (exclusive creation).
-            let expected_child = dir.path().join("stream-implement.task.a3f1.jsonl");
+            let expected_child = dir.path().join("stream-implement.task.1.a3f1.jsonl");
             std::fs::write(&expected_child, "pre-existing sentinel\n").unwrap();
 
             // Two models with distinguishable summaries so sibling files differ.
@@ -1864,8 +1876,7 @@ mod tests {
                 &ctx,
                 &cancel,
                 None,
-                "[sib-a]",
-                "a3f1",
+                "1.a3f1",
                 5.0,
                 10,
                 0,
@@ -1885,8 +1896,7 @@ mod tests {
                 &ctx,
                 &cancel,
                 None,
-                "[sib-b]",
-                "b72e",
+                "1.b72e",
                 5.0,
                 10,
                 0,
@@ -1912,7 +1922,7 @@ mod tests {
             );
 
             // A suffixed file should have been created for sibling A.
-            let suffixed = dir.path().join("stream-implement.task.a3f1-0001.jsonl");
+            let suffixed = dir.path().join("stream-implement.task.1.a3f1-0001.jsonl");
             assert!(
                 suffixed.exists(),
                 "suffixed file {} should exist",
@@ -1920,7 +1930,7 @@ mod tests {
             );
 
             // Sibling B file with distinct chain.
-            let second_child = dir.path().join("stream-implement.task.b72e.jsonl");
+            let second_child = dir.path().join("stream-implement.task.1.b72e.jsonl");
             assert!(
                 second_child.exists(),
                 "second sibling file {} should exist",
@@ -2011,9 +2021,9 @@ mod tests {
             );
         }
 
-        /// A grandchild (depth-2 task) creates a three-segment filename.
+        /// A grandchild filename preserves both turn/segment pairs.
         #[tokio::test]
-        async fn grandchild_gets_three_segment_filename() {
+        async fn grandchild_gets_two_turn_segment_pairs_in_filename() {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("stream-main.jsonl");
             std::fs::write(&root, "[]\n").unwrap();
@@ -2027,9 +2037,9 @@ mod tests {
             // invoked.  We set up the child_ctx with task_fn pointing to a
             // runner that, when invoked, returns a static result.
             let grandchild_model = read_then_done_model("gc.txt", "gc-done").erase();
-            let child_id_chain = "0001".to_string();
+            let child_task_id = "1.0001".to_string();
 
-            // Run as if a parent spawned a child at id_chain "0001".
+            // Run as if a parent spawned task 1.0001.
             let ctx = task_ctx(dir.path().to_path_buf(), Some(root.clone()));
             let cancel = crate::clients::cancel::CancelToken::new();
 
@@ -2047,7 +2057,7 @@ mod tests {
                 5.0,
                 10,
                 0, // depth 0 for the runner that *becomes* depth 1 when called
-                child_id_chain.clone(),
+                child_task_id.clone(),
                 0,
                 None,
                 None,
@@ -2058,7 +2068,7 @@ mod tests {
             // Now the child model calls Task to spawn a grandchild — the
             // injected task_fn will route this to itself at depth 1→2.
             // The child_model must call Task, and we run as a nested loop
-            // at id_chain "0001".
+            // at task id 1.0001.
             let child_model = MockCompletionModel::from_stream_turns([
                 vec![
                     MockStreamEvent::tool_call(
@@ -2087,8 +2097,7 @@ mod tests {
                 &ctx_with_fn,
                 &cancel,
                 None,
-                "[task]",
-                "0001",
+                "1.0001",
                 5.0,
                 10,
                 0,
@@ -2105,55 +2114,47 @@ mod tests {
             .expect("child nested loop must succeed");
 
             // The child (depth 1) file must exist.
-            let child_file = dir.path().join("stream-main.task.0001.jsonl");
+            let child_file = dir.path().join("stream-main.task.1.0001.jsonl");
             assert!(
                 child_file.exists(),
                 "child file {} should exist",
                 child_file.display()
             );
 
-            // The grandchild (depth 2) file must exist with the full chain:
-            // stream-main.task.<child_chain>.<gc_seg>.jsonl
-            // The gc_seg is a four-hex-digit segment appended by the task runner
-            // to the parent chain, so we get stream-main.task.0001.NNNN.jsonl.
+            // The grandchild file includes its parent's id and launching turn.
             let gc_files: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
                 .filter_map(|e| e.ok())
                 .filter(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with("stream-main.task.0001.")
+                    name.starts_with("stream-main.task.1.0001.")
                         && name.ends_with(".jsonl")
-                        && name != "stream-main.task.0001.jsonl"
+                        && name != "stream-main.task.1.0001.jsonl"
                 })
                 .collect();
             assert!(
                 !gc_files.is_empty(),
-                "grandchild file must exist (expected stream-main.task.0001.NNNN.jsonl)"
+                "grandchild file must exist with parent and child turn/segment pairs"
             );
 
-            // Verify the exact three-segment chain pattern (four hex digits).
+            // Validate the full task id encoded in the filename.
             let gc_name = gc_files[0].file_name().to_string_lossy().to_string();
             assert!(
-                gc_name.starts_with("stream-main.task.0001.")
+                gc_name.starts_with("stream-main.task.1.0001.")
                     && gc_name.ends_with(".jsonl")
-                    && gc_name != "stream-main.task.0001.jsonl",
-                "grandchild file name must have three hex-segment chain: got {gc_name}"
+                    && gc_name != "stream-main.task.1.0001.jsonl",
+                "grandchild filename must preserve its parent task id: {gc_name}"
             );
-            // The third segment must be exactly four hex digits + .jsonl.
-            let seg_part = gc_name
-                .strip_prefix("stream-main.task.0001.")
+            // Each nesting level contributes a decimal turn and four hex digits.
+            let task_id = gc_name
+                .strip_prefix("stream-main.task.")
                 .unwrap()
                 .strip_suffix(".jsonl")
                 .unwrap();
-            assert_eq!(
-                seg_part.len(),
-                4,
-                "third segment must be four hex digits, got {seg_part}"
-            );
-            assert!(
-                seg_part.chars().all(|c| c.is_ascii_hexdigit()),
-                "third segment must be hex, got {seg_part}"
-            );
+            let pairs = parse_task_id(task_id);
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(pairs[0], (1, "0001"));
+            assert_eq!(pairs[1].0, 1);
 
             // The grandchild file must be valid JSONL.
             let gc_events = lines(&gc_files[0].path());
@@ -2183,8 +2184,7 @@ mod tests {
                 &ctx,
                 &crate::clients::cancel::CancelToken::new(),
                 None,
-                "[task]",
-                "0001",
+                "1.0001",
                 5.0,
                 10,
                 0,
@@ -2251,8 +2251,7 @@ mod tests {
                 &ctx,
                 &crate::clients::cancel::CancelToken::new(),
                 None,
-                "[task]",
-                "0001",
+                "1.0001",
                 5.0,
                 10,
                 0,

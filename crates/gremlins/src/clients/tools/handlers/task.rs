@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use crate::clients::conversation::Conversation;
 use crate::clients::format::format_tool_call_parts;
 use crate::clients::tools::registry::{str_detail, ToolHandler};
-use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
+use crate::clients::tools::runtime::{AgentLoopRuntime, TaskLaunch, ToolOutcome};
 use crate::clients::tools::util::{parse_args, preview_str};
 
 /// The Task tool. Fans out to a child agent loop and returns the child's
@@ -64,9 +64,19 @@ impl ToolHandler for TaskTool {
         } else {
             conv.spawn_child(prompt)
         };
-        let parent_id = format!("{}{}", ctx.id_prefix, id);
+        let parent_tool_call_id = format!("{}{}", ctx.id_prefix, id);
         let call = format_tool_call_parts("Task", &args);
-        let child_outcome = f(kind, prompt.to_string(), conversation, parent_id, call).await;
+        let child_outcome = f(
+            TaskLaunch {
+                kind,
+                prompt: prompt.to_string(),
+                parent_tool_call_id,
+                parent_call: call,
+                turn: ctx.turn,
+            },
+            conversation,
+        )
+        .await;
         // Label the result so concurrent Task outputs can be told apart.
         let final_output = format!("# {kind}\n\n{}", child_outcome.output);
         log::info!(

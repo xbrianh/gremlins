@@ -6,6 +6,7 @@ pub(crate) mod run_context;
 pub(crate) mod stream_consume;
 pub(crate) mod system_prompts;
 pub(crate) mod task;
+mod task_id;
 pub(crate) mod task_models;
 pub(crate) mod turn_flow;
 

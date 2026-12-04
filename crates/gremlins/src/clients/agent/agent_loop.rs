@@ -472,7 +472,8 @@ impl LoopState {
         prefix: &str,
         cancel: &CancelToken,
     ) -> Result<Vec<ToolOutcome>, ClientError> {
-        let ctx = tool_ctx.clone();
+        let mut ctx = tool_ctx.clone();
+        ctx.turn = self.turn_num;
         let sem = Arc::new(Semaphore::new(tools::MAX_CONCURRENT_TOOLS));
         // Borrow self.conv as &dyn Conversation so concurrent async blocks
         // can seed child task loops without needing a mutable borrow.
@@ -990,6 +991,7 @@ pub(crate) async fn run_agent_loop(
         audit_log,
         allowed_tools: opts.tool_filter.map(|s| s.to_vec()),
         task_fn: None,
+        turn: 0,
         audit_lock: Some(Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
         event_payload_id: event_payload_id.clone(),
@@ -1077,8 +1079,7 @@ pub(crate) async fn run_agent_loop_nested(
     tool_ctx: &AgentLoopRuntime,
     cancel: &CancelToken,
     tool_filter: Option<&[String]>,
-    prefix: &str,
-    id_chain: &str,
+    task_id: &str,
     idle_timeout: f64,
     max_turns: usize,
     completion_nudge_budget: usize,
@@ -1110,11 +1111,10 @@ pub(crate) async fn run_agent_loop_nested(
     let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full);
     // Open a per-task raw stream file when the root stream path is available.
     // Derive the sibling filename from the root stream stem and the task id
-    // chain, e.g. stream-implement.task.0001.jsonl.  Create exclusively; if
+    // lineage, e.g. stream-implement.task.3.0001.jsonl. Create exclusively; if
     // the name already exists, insert a numbered suffix (-0001, -0002, …)
-    // between the chain and .jsonl and retry (bounded).  The suffix uses a
-    // leading hyphen so it can never collide with a real id-chain segment
-    // (all segments are dot-separated hex).
+    // between the task id and .jsonl and retry (bounded). The hyphen cannot
+    // collide with the dot-separated turn/hex lineage.
     let mut raw: Option<std::fs::File> = match &tool_ctx.root_raw_stream_path {
         Some(root) => {
             let stem = match root.file_stem() {
@@ -1129,7 +1129,7 @@ pub(crate) async fn run_agent_loop_nested(
                 }
             };
             let parent_dir = root.parent().unwrap_or(std::path::Path::new("."));
-            let base = format!("{}.task.{}.jsonl", stem.to_string_lossy(), id_chain);
+            let base = format!("{}.task.{}.jsonl", stem.to_string_lossy(), task_id);
             let candidate = parent_dir.join(&base);
 
             // Try `create_new` in a bounded retry loop.  This avoids the
@@ -1158,7 +1158,7 @@ pub(crate) async fn run_agent_loop_nested(
                         current = parent_dir.join(format!(
                             "{}.task.{}-{:04}.jsonl",
                             stem.to_string_lossy(),
-                            id_chain,
+                            task_id,
                             suffix
                         ));
                     }
@@ -1179,21 +1179,15 @@ pub(crate) async fn run_agent_loop_nested(
     let mut captured: Option<Vec<serde_json::Value>> = None;
     let mut nested_tool_ctx = tool_ctx.clone();
     nested_tool_ctx.discovered_skills = None;
-    // Nested loops keep the parent's event route (so their `ToolResult` events
-    // reach the parent TUI) and id for structured event payloads.
-    // Prefix this task's tool call IDs with its chain so two tasks that reuse a
+    // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
-    nested_tool_ctx.id_prefix = if id_chain.is_empty() {
-        String::new()
-    } else {
-        format!("{id_chain}.")
-    };
+    nested_tool_ctx.id_prefix = format!("{task_id}.");
     let wants_events = !nested_tool_ctx.event_payload_id.is_empty();
-    log::info!("{prefix}task: begin (max_turns={max_turns})");
+    log::info!("task: begin (max_turns={max_turns})");
     if !nested_tool_ctx.event_payload_id.is_empty() {
         nested_tool_ctx.route.emit(EventKind::LogLine {
-            line: format!("{prefix}task: begin (max_turns={max_turns})"),
+            line: format!("task: begin (max_turns={max_turns})"),
         });
     }
     let result = run_agent_loop_core(
@@ -1206,7 +1200,7 @@ pub(crate) async fn run_agent_loop_nested(
         &tool_defs,
         cancel,
         &opts,
-        prefix,
+        "",
         max_turns,
         idle_timeout,
         &mut raw,
@@ -1221,13 +1215,13 @@ pub(crate) async fn run_agent_loop_nested(
         parent_id,
         parent_call,
         kind,
-        id_chain,
+        task_id,
     )
     .await;
-    log::info!("{prefix}task: end");
+    log::info!("task: end");
     if !nested_tool_ctx.event_payload_id.is_empty() {
         nested_tool_ctx.route.emit(EventKind::LogLine {
-            line: format!("{prefix}task: end"),
+            line: "task: end".into(),
         });
     }
     result
@@ -1686,6 +1680,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         audit_log: None,
         allowed_tools: None,
         task_fn: None,
+        turn: 0,
         audit_lock: Some(std::sync::Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
         event_payload_id: String::new(),
@@ -3595,3 +3590,6 @@ mod tests {
 
 #[cfg(test)]
 mod input_tests;
+
+#[cfg(test)]
+mod task_corr_tests;

@@ -37,22 +37,20 @@ impl ToolOutcome {
     }
 }
 
+pub(crate) struct TaskLaunch {
+    pub(crate) kind: TaskKind,
+    pub(crate) prompt: String,
+    /// Parent tool-call ID with `id_prefix` already applied.
+    pub(crate) parent_tool_call_id: String,
+    pub(crate) parent_call: String,
+    pub(crate) turn: usize,
+}
+
 /// Callback that `invoke` calls for Task tool invocations.
 ///
-/// The third parameter carries the parent's conversation.
 /// Fork receives a clone of the parent conversation; Scout/Implement
 /// receive a fresh conversation seeded from the parent's contexts.
-pub(crate) type TaskFn = Arc<
-    dyn Fn(
-            TaskKind,
-            String,
-            Box<dyn Conversation>,
-            String, // parent tool-call id (with id_prefix applied)
-            String, // formatted tool call for title row
-        ) -> ToolFuture
-        + Send
-        + Sync,
->;
+pub(crate) type TaskFn = Arc<dyn Fn(TaskLaunch, Box<dyn Conversation>) -> ToolFuture + Send + Sync>;
 
 /// How tool-path sandboxing is applied for a stage's agent loop.
 ///
@@ -86,6 +84,8 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) audit_log: Option<PathBuf>,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) task_fn: Option<TaskFn>,
+    /// Turn of the loop currently dispatching tools.
+    pub(crate) turn: usize,
     pub(crate) audit_lock: Option<Arc<std::sync::Mutex<()>>>,
     /// Prefix prepended to tool call IDs emitted on the shared event stream.
     ///

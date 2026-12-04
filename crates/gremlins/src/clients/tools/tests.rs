@@ -89,6 +89,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
         audit_log: None,
         allowed_tools: None,
         task_fn: None,
+        turn: 0,
         audit_lock: None,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
@@ -3070,12 +3071,17 @@ async fn task_callback_called_when_set() {
     let dir = tmp();
     let called = Arc::new(std::sync::Mutex::new(false));
     let called2 = called.clone();
-    let task_fn: TaskFn = Arc::new(move |kind, prompt, _history, _parent_id, _parent_call| {
+    let task_fn: TaskFn = Arc::new(move |launch, _history| {
+        let TaskLaunch {
+            kind, prompt, turn, ..
+        } = launch;
+        assert_eq!(turn, 42);
         *called2.lock().unwrap() = true;
         Box::pin(async move { ToolOutcome::text(format!("task result: {kind} / {prompt}")) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
+        turn: 42,
         event_payload_id: String::new(),
         ..ctx(&dir)
     };
@@ -3088,7 +3094,7 @@ async fn task_callback_called_when_set() {
 #[tokio::test]
 async fn task_empty_prompt_returns_error() {
     let dir = tmp();
-    let task_fn: TaskFn = Arc::new(|_kind, _prompt, _history, _parent_id, _parent_call| {
+    let task_fn: TaskFn = Arc::new(|_launch, _history| {
         Box::pin(async move { ToolOutcome::text("should not be called") })
     });
     let c = AgentLoopRuntime {
@@ -3111,7 +3117,7 @@ async fn task_unknown_kind_rejected_before_callback() {
     let dir = tmp();
     let called = Arc::new(std::sync::Mutex::new(false));
     let called2 = called.clone();
-    let task_fn: TaskFn = Arc::new(move |_kind, _prompt, _history, _parent_id, _parent_call| {
+    let task_fn: TaskFn = Arc::new(move |_launch, _history| {
         *called2.lock().unwrap() = true;
         Box::pin(async move { ToolOutcome::text("should not be called") })
     });
@@ -3132,9 +3138,8 @@ async fn task_unknown_kind_rejected_before_callback() {
 #[tokio::test]
 async fn task_result_is_headered_with_kind() {
     let dir = tmp();
-    let task_fn: TaskFn = Arc::new(|_k, _p, _history, _parent_id, _parent_call| {
-        Box::pin(async move { ToolOutcome::text("body") })
-    });
+    let task_fn: TaskFn =
+        Arc::new(|_launch, _history| Box::pin(async move { ToolOutcome::text("body") }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),
@@ -3570,9 +3575,8 @@ async fn invoke_does_not_cap_done() {
 async fn invoke_does_not_cap_task() {
     let _env = crate::test_support::EnvGuard::lock();
     let dir = tmp();
-    let task_fn: TaskFn = Arc::new(|_k, _p, _history, _parent_id, _parent_call| {
-        Box::pin(async move { ToolOutcome::text("x".repeat(500)) })
-    });
+    let task_fn: TaskFn =
+        Arc::new(|_launch, _history| Box::pin(async move { ToolOutcome::text("x".repeat(500)) }));
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
         event_payload_id: String::new(),

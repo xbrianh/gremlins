@@ -66,7 +66,7 @@ impl LogRecord {
         let belongs = dispatch
             .corr_id()
             .run()
-            .is_some_and(|run| CorrId::run_is_self_or_descendant(run, run_id));
+            .is_some_and(|run| CorrId::is_self_or_descendant(run, run_id));
         if !belongs || excluded {
             return None;
         }

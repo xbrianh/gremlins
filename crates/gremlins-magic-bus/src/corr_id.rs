@@ -3,7 +3,7 @@
 //! A [`CorrId`] names a point in the gremlin lifecycle:
 //!
 //! ```text
-//! run -> stage -> turn -> tool -> attempt
+//! run -> stage -> task -> turn -> tool -> attempt
 //! ```
 //!
 //! Prefix matching is deliberately segment-aware rather than string-based:
@@ -24,7 +24,7 @@
 //!
 //! # String form
 //!
-//! The tagged form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
+//! The tagged form is `r:<run>:s:<stage>:k:<task>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
 //! missing segments omitted entirely. String segment values may contain `:`
 //! and `\`; both are escaped on render (`\:` and `\\`) and unescaped on parse,
 //! so `to_string().parse::<CorrId>()` always round-trips for a valid
@@ -41,6 +41,7 @@ use std::str::FromStr;
 pub struct CorrId {
     run: Option<String>,
     stage: Option<String>,
+    task: Option<String>,
     turn: Option<u64>,
     tool: Option<String>,
     attempt: Option<u32>,
@@ -62,6 +63,14 @@ impl CorrId {
 
     pub fn with_stage(mut self, value: impl Into<String>) -> Self {
         self.stage = Some(into_segment(value));
+        self
+    }
+
+    /// Set a dot-hierarchical task identity.
+    ///
+    /// Panics if the value is empty, like the other string segment builders.
+    pub fn with_task(mut self, value: impl Into<String>) -> Self {
+        self.task = Some(into_segment(value));
         self
     }
 
@@ -124,6 +133,10 @@ impl CorrId {
         self.stage.as_deref()
     }
 
+    pub fn task(&self) -> Option<&str> {
+        self.task.as_deref()
+    }
+
     pub fn turn(&self) -> Option<u64> {
         self.turn
     }
@@ -136,12 +149,13 @@ impl CorrId {
         self.attempt
     }
 
-    /// Whether `run` equals `ancestor` or extends it at a dot boundary.
+    /// Whether `value` equals `ancestor` or extends it at a dot boundary.
     ///
-    /// Colons and backslashes are opaque characters in these raw run values,
+    /// Colons and backslashes are opaque characters in these raw values,
     /// not hierarchy separators. No normalization or validation is performed.
-    pub fn run_is_self_or_descendant(run: &str, ancestor: &str) -> bool {
-        run.strip_prefix(ancestor)
+    pub fn is_self_or_descendant(value: &str, ancestor: &str) -> bool {
+        value
+            .strip_prefix(ancestor)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 
@@ -150,20 +164,16 @@ impl CorrId {
     /// Every field set on `prefix` must match the corresponding field on
     /// `self`. A `None` field in `prefix` matches any value.
     ///
-    /// **Run** uses ancestor matching only at dot boundaries:
-    /// run `parent` matches `parent.child` and `parent.child.grand`, but not
+    /// **Run** and **task** use ancestor matching only at dot boundaries:
+    /// `parent` matches `parent.child` and `parent.child.grand`, but not
     /// `parent:child`. All other fields, including the opaque
     /// **stage-run id**, remain exact-match: `r:ab` does *not* match `r:abc`.
     pub fn matches_prefix(&self, prefix: &CorrId) -> bool {
-        self.tagged_segments().zip(prefix.tagged_segments()).all(
-            |((tag, actual), (_, expected))| {
-                if tag == b'r' {
-                    run_matches_ancestor(prefix.run(), self.run())
-                } else {
-                    segment_matches(&actual, &expected)
-                }
-            },
-        )
+        FIELD_SEGMENTS.iter().all(|segment| match segment.tag {
+            b'r' => matches_ancestor(prefix.run(), self.run()),
+            b'k' => matches_ancestor(prefix.task(), self.task()),
+            _ => segment_matches(&(segment.value)(self), &(segment.value)(prefix)),
+        })
     }
 
     /// Values in canonical tag order, shared by rendering and matching.
@@ -173,10 +183,10 @@ impl CorrId {
             .map(|segment| (segment.tag, (segment.value)(self)))
     }
 
-    /// Parse the tagged string form, with optional `x:<stage_run_id>`,
+    /// Parse the tagged string form, with optional `k:<task>`, `x:<stage_run_id>`,
     /// `q:<turn_token>`, and `y:<stage_type>`.
     ///
-    /// Segments must appear in the fixed run -> stage -> turn -> tool ->
+    /// Segments must appear in the fixed run -> stage -> task -> turn -> tool ->
     /// attempt -> stage-run id -> turn token -> stage type order;
     /// each tag may appear at most once. String values may
     /// use `\:` and `\\` escapes for literal `:` and `\` characters.
@@ -210,6 +220,10 @@ const FIELD_SEGMENTS: &[FieldSegment] = &[
     FieldSegment {
         tag: b's',
         value: |id| id.stage().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b'k',
+        value: |id| id.task().map(SegmentValue::Text),
     },
     FieldSegment {
         tag: b't',
@@ -349,6 +363,7 @@ fn interpret_segments(
         match segment.tag {
             b'r' => corr_id.run = Some(value),
             b's' => corr_id.stage = Some(value),
+            b'k' => corr_id.task = Some(value),
             b't' => {
                 corr_id.turn = Some(
                     value
@@ -420,14 +435,14 @@ fn escape_segment(value: &str) -> String {
     escaped
 }
 
-/// Check for equality or ancestry at a dot boundary in the run value.
+/// Check for equality or ancestry at a dot boundary in a run or task value.
 /// A `None` prefix matches anything. Colons are opaque value characters,
 /// not ancestry separators; tagged syntax and escaping do not affect this.
-fn run_matches_ancestor(prefix_run: Option<&str>, event_run: Option<&str>) -> bool {
-    match (prefix_run, event_run) {
+fn matches_ancestor(prefix: Option<&str>, event: Option<&str>) -> bool {
+    match (prefix, event) {
         (None, _) => true,
         (Some(_), None) => false,
-        (Some(prefix), Some(event)) => CorrId::run_is_self_or_descendant(event, prefix),
+        (Some(prefix), Some(event)) => CorrId::is_self_or_descendant(event, prefix),
     }
 }
 
@@ -467,7 +482,7 @@ impl FromStr for CorrId {
 /// Error returned when a string is not a well-formed correlation identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseCorrIdError {
-    /// A segment starts with a tag other than `r`, `s`, `t`, `c`, `a`, `x`, `q`, or `y`.
+    /// A segment starts with a tag other than `r`, `s`, `k`, `t`, `c`, `a`, `x`, `q`, or `y`.
     UnknownTag,
     /// A tag is not followed by `:`.
     MissingColon,
@@ -475,7 +490,7 @@ pub enum ParseCorrIdError {
     EmptyValue,
     /// The same segment tag appears more than once.
     DuplicateTag,
-    /// Segments violate run -> stage -> turn -> tool -> attempt -> stage-run id -> turn token -> stage type order.
+    /// Segments violate run -> stage -> task -> turn -> tool -> attempt -> stage-run id -> turn token -> stage type order.
     OutOfOrder,
     /// A `\` escape is not followed by `\` or `:`.
     InvalidEscape,
@@ -517,6 +532,94 @@ mod tests {
     }
 
     #[test]
+    fn task_round_trips_in_canonical_order() {
+        assert_eq!(full().task(), None);
+        for value in ["task", "parent.child", r"opaque:雪\:k:value", ":", "\\"] {
+            for base in [CorrId::new(), full()] {
+                let id = base.with_task(value.to_owned());
+                assert_eq!(id.task(), Some(value));
+                assert_eq!(id.to_string().parse::<CorrId>().unwrap(), id);
+                assert_eq!(id.with_task("replacement").task(), Some("replacement"));
+            }
+        }
+        let id = full()
+            .with_task(r"task:child\leaf")
+            .with_stage_run_id("invocation")
+            .with_turn_token("token")
+            .with_stage_type("agent");
+        assert_eq!(
+            id.to_string(),
+            r"r:abc123:s:reviews/checks:k:task\:child\\leaf:t:3:c:call_0:a:1:x:invocation:q:token:y:agent"
+        );
+        assert_eq!(id.to_string().parse::<CorrId>().unwrap(), id);
+    }
+
+    #[test]
+    fn task_launching_turn_selects_descendants() {
+        let text = "r:P:s:impl:k:3.a3f1:t:2";
+        let parsed = CorrId::try_parse(text).unwrap();
+        assert_eq!(parsed.task(), Some("3.a3f1"));
+        assert_eq!(parsed.to_string(), text);
+        assert!(CorrId::try_parse("r:P:k:3.a3f1:s:impl").is_err());
+
+        let event = CorrId::try_parse("r:P:s:impl:k:3.a3f1.2.b2c4").unwrap();
+        for (task, expected) in [
+            ("3", true),
+            ("3.a3f1", true),
+            ("30", false),
+            ("3.a3f2", false),
+        ] {
+            let prefix = CorrId::new()
+                .with_run("P")
+                .with_stage("impl")
+                .with_task(task);
+            assert_eq!(event.matches_prefix(&prefix), expected);
+        }
+    }
+
+    #[test]
+    fn task_parser_validation() {
+        for (input, expected) in [
+            ("k:", ParseCorrIdError::EmptyValue),
+            ("k:a:k:b", ParseCorrIdError::DuplicateTag),
+            ("k:a:s:b", ParseCorrIdError::OutOfOrder),
+            ("t:1:k:a", ParseCorrIdError::OutOfOrder),
+            (r"k:a\z", ParseCorrIdError::InvalidEscape),
+            (r"k:a\", ParseCorrIdError::InvalidEscape),
+            ("k:a:", ParseCorrIdError::TrailingDelimiter),
+            ("k", ParseCorrIdError::MissingColon),
+        ] {
+            assert_eq!(CorrId::try_parse(input).unwrap_err(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty")]
+    fn empty_task_is_rejected() {
+        CorrId::new().with_task("");
+    }
+
+    #[test]
+    fn task_matching_is_optional_and_combines_with_other_fields() {
+        let prefix = CorrId::new().with_run("run").with_task("parent");
+        let event = full().with_run("run.child").with_task("parent.child");
+        assert!(event.matches_prefix(&prefix));
+        assert!(event.matches_prefix(&CorrId::new()));
+        assert!(!full().with_run("run").matches_prefix(&prefix));
+        assert!(!event.matches_prefix(&prefix.clone().with_stage("other")));
+        assert!(!event.matches_prefix(&prefix.clone().with_run("other")));
+        assert!(!event.matches_prefix(&prefix.clone().with_turn(99)));
+        assert!(!event.matches_prefix(&prefix.with_stage_run_id("missing")));
+        assert_ne!(full(), full().with_task("parent"));
+        for input in ["", "r:X", "s:S:t:1", "r:X:s:S:t:1:c:C:a:1:x:X:q:Q:y:Y"] {
+            let legacy: CorrId = input.parse().unwrap();
+            assert_eq!(legacy.task(), None);
+            assert_eq!(legacy.to_string(), input);
+            assert!(legacy.clone().with_task("task").matches_prefix(&legacy));
+        }
+    }
+
+    #[test]
     fn run_helper_dot_boundary_semantics() {
         for (run, ancestor, expected) in [
             ("", "", true),
@@ -529,7 +632,7 @@ mod tests {
             ("雪.child", "雪", true),
         ] {
             assert_eq!(
-                CorrId::run_is_self_or_descendant(run, ancestor),
+                CorrId::is_self_or_descendant(run, ancestor),
                 expected,
                 "run={run:?}, ancestor={ancestor:?}"
             );
@@ -840,13 +943,13 @@ mod tests {
             ("parent.child", "parent:child.grand", false),
             ("parent:child", "parent.child:grand", false),
         ] {
-            assert_eq!(
-                CorrId::new()
-                    .with_run(event)
-                    .matches_prefix(&CorrId::new().with_run(prefix)),
-                expected,
-                "prefix {prefix:?}, event {event:?}",
-            );
+            for builder in [CorrId::with_run, CorrId::with_task] {
+                assert_eq!(
+                    builder(CorrId::new(), event).matches_prefix(&builder(CorrId::new(), prefix)),
+                    expected,
+                    "prefix {prefix:?}, event {event:?}",
+                );
+            }
         }
     }
 
