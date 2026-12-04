@@ -613,7 +613,7 @@ mod tests {
     use crate::executor::run_agent::resolve_task_models;
     use crate::executor::test_harness::{exec, usage_rows, GremlinBuilder};
     use crate::task_kind::TaskKind;
-    use crate::test_support::{drain_events, drain_log_lines, Subscription};
+    use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
 
     use crate::artifacts::uri::Uri;
     use crate::builders::agent::AgentBuilder;
@@ -766,10 +766,6 @@ mod tests {
 
     fn agent(name: &str, spec: &str, prompt: &str) -> AgentBuilder {
         AgentBuilder::new(name).model(model(spec)).prompt(prompt)
-    }
-
-    fn assert_contains(text: &str, expected: &str) {
-        assert!(text.contains(expected), "expected {expected:?} in {text:?}");
     }
 
     fn log_line<'a>(lines: &'a [String], text: &str) -> &'a str {

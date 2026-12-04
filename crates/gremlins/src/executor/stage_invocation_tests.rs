@@ -1,577 +1,358 @@
 //! Executor dispatch tests against native bus envelopes, not attachment projections.
-use super::test_harness::exec;
-use crate::test_support::{position, within, Subscription};
-use std::collections::HashSet;
-use std::sync::Arc;
-
-use crate::artifacts::uri::Uri;
-use crate::builders::agent::AgentBuilder;
-use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
-use crate::builders::exec::ExecBuilder;
-use crate::clients::backend::{Backend, ClientError, RunParams};
-use crate::clients::cancel::CancelToken;
-use crate::clients::client::{install_test_backend, ModelURI};
-use crate::clients::execution_input::{
-    Delivery, InputRejected, InputSender, Receipt, INPUT_CAPACITY,
+use super::{
+    gremlin::Gremlin,
+    run::{run_chat_stage, run_stage},
+    stage_boundary::StageInvocation,
+    state,
+    supervisor::run_registry::RunRegistry,
+    test_harness::{exec, GremlinBuilder},
 };
-use crate::clients::interactive::{
-    DebugTarget, InteractiveHandle, InteractiveSession, InteractiveSessionFactory,
+use crate::clients::backend::ClientError::Runtime;
+use crate::{
+    artifacts::uri::Uri,
+    builders::{
+        agent::AgentBuilder as Agent,
+        artifacts::output,
+        composite::{ParallelBuilder as Parallel, SequenceBuilder as Sequence},
+        exec::ExecBuilder as Exec,
+    },
+    clients::{
+        backend::{Backend, ClientError, RunParams},
+        cancel::CancelToken,
+        client::{install_test_backend, ModelURI},
+        execution_input::{Delivery, InputRejected, INPUT_CAPACITY},
+        interactive::{
+            InteractiveHandle, InteractiveSession, InteractiveSessionFactory as Sessions,
+        },
+        protocol::CompletedRun,
+    },
+    definition::{ExecutorStage, StageSpec},
+    events::{CorrId, DispatchEvent, EventKind, EventKind::*},
+    test_support::{assert_contains, position, within, Sandbox, Subscription},
 };
-use crate::clients::protocol::CompletedRun;
-use crate::definition::{ExecutorStage, StageSpec};
-use crate::events::{CorrId, DispatchEvent, EventKind};
-use crate::executor::gremlin::Gremlin;
-use crate::executor::run::run_stage;
-use crate::executor::state;
-use crate::executor::supervisor::run_registry::RunRegistry;
-use crate::test_support::Sandbox;
 use serde_json::{json, to_value, Map, Value};
+use std::{collections::HashSet, sync::Arc};
+use tokio::sync::Notify;
 
+macro_rules! built {
+    ($builder:expr) => {
+        $builder.build().unwrap()
+    };
+}
+const OUTER: &str = "outer";
+const STREAMS: [&str; 2] = ["OUT_MARKER", "ERR_MARKER"];
+const TURN: &str = "chat-0001";
+const READY: &str = "artifact://ready";
 type Event = DispatchEvent<EventKind>;
-
-fn boundaries(events: &[Event]) -> Vec<Event> {
-    selected(events, is_boundary)
+type Store = Arc<dyn state::StateStore + Send + Sync>;
+type RunResult = Result<(), super::RunError>;
+type Task = tokio::task::JoinHandle<(Gremlin, RunResult)>;
+fn single<'a>(events: &[&'a Event]) -> &'a Event {
+    assert_eq!(events.len(), 1);
+    events[0]
 }
-
-fn selected(events: &[Event], predicate: impl Fn(&Event) -> bool) -> Vec<Event> {
-    events
-        .iter()
-        .filter(|event| predicate(event))
-        .cloned()
-        .collect()
+fn payload(event: &Event) -> Value {
+    to_value(event.kind()).unwrap()
 }
-
-fn stage_subscriptions<const N: usize>(gremlin: &Gremlin, names: [&str; N]) -> [Subscription; N] {
-    names
-        .map(|name| Subscription::new(CorrId::new().with_run(gremlin.id.as_str()).with_stage(name)))
+macro_rules! assert_kind {
+    ($event:expr, $($json:tt)+) => {
+        assert_eq!(payload($event), json!($($json)+));
+    };
 }
-
-async fn assert_rerun_excluded(gremlin: &mut Gremlin, node: &ExecutorStage, prefix: CorrId) {
-    let mut exact = Subscription::new(prefix);
-    run_stage(node, gremlin).await.unwrap();
-    assert_no_active_invocations(gremlin.state.store_ref());
-    assert!(exact.drain().is_empty());
+macro_rules! selectors {
+    ($($name:ident => $pattern:pat $(if $guard:expr)?,)*) => {
+        $(fn $name(kind: &EventKind) -> bool { matches!(kind, $pattern $(if $guard)?) })*
+    };
 }
-
-fn is_transition(event: &Event) -> bool {
-    matches!(event.kind(), EventKind::StageTransition { .. })
+selectors! {
+    chat_marker => StreamChunk { text } if text == "CHAT_MARKER",
+    chat_session => LogLine { line, .. } if line.starts_with("chat backend session: "),
+    backend_marker => LogLine { line, .. } if line == "backend entered",
+    is_transition => StageTransition { .. },
+    is_boundary => StageBoundary { .. },
+    is_content => ExecOutput { .. } | LogLine { .. },
+    is_active => StageBoundary { active: true, .. },
 }
-fn assert_kind(event: &Event, expected: Value) {
-    assert_eq!(to_value(event.kind()).unwrap(), expected);
+fn patch(g: &mut Gremlin, key: &str, value: &str) {
+    g.state.patch(&[], json!({key: value}).as_object().unwrap());
 }
-
-fn chat_marker(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::StreamChunk { text } if text == "CHAT_MARKER")
-}
-fn chat_session(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::LogLine { line, .. } if line.starts_with("chat backend session: "))
-}
-fn backend_marker(kind: &EventKind) -> bool {
-    matches!(kind, EventKind::LogLine { line, .. } if line == "backend entered")
-}
-
 fn stage_run(event: &Event) -> &str {
     event.corr_id().stage_run_id().unwrap()
 }
-
-fn is_boundary(event: &Event) -> bool {
-    matches!(event.kind(), EventKind::StageBoundary { .. })
+struct Fixture {
+    _sandbox: Sandbox,
+    gremlin: Option<Gremlin>,
+    node: Arc<ExecutorStage>,
+    handle: Option<InteractiveHandle>,
+    bus: Subscription,
+    store: Store,
+    trace: Trace,
+    running: Option<Task>,
+    cancel: Arc<CancelToken>,
+    chat: bool,
 }
-
-async fn fixture(stage: StageSpec) -> (Sandbox, Gremlin, ExecutorStage) {
-    let (sandbox, mut gremlin) = super::test_harness::GremlinBuilder::new([stage])
-        .random_id()
-        .build();
-    let node = gremlin.definition.next_stage().await.unwrap();
-    (sandbox, gremlin, node)
+impl Fixture {
+    fn assert_active(&self, case: &str, count: usize) {
+        let expected = active_boundaries(&self.trace.events);
+        assert_eq!(expected.len(), count, "{case}: count");
+        assert_eq!(active_invocations(&*self.store), expected, "{case}: active");
+    }
+    fn subscriptions<const N: usize>(&mut self, names: [&str; N]) -> [Subscription; N] {
+        let prefix = CorrId::new().with_run(&self.trace.run);
+        names.map(|name| Subscription::new(prefix.clone().with_stage(name)))
+    }
+    async fn new(stage: StageSpec, chat: bool) -> Self {
+        let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
+        let node = Arc::new(g.definition.next_stage().await.unwrap());
+        let handle = if chat {
+            let (sessions, handle) = Sessions::for_chat();
+            handle.set_input_registry(g.execution_inputs.clone());
+            g.interactive_sessions = Some(sessions);
+            patch(&mut g, "kind", "chat");
+            Some(handle)
+        } else {
+            None
+        };
+        let bus = Subscription::for_run(&g);
+        let store = g.state.store_handle();
+        let trace = Trace::new(g.id.to_string(), Vec::new());
+        Self {
+            _sandbox: sandbox,
+            gremlin: Some(g),
+            node,
+            handle,
+            bus,
+            store,
+            trace,
+            running: None,
+            cancel: CancelToken::new(),
+            chat,
+        }
+    }
+    fn pipeline_sessions(&mut self) -> InteractiveHandle {
+        let (sessions, handle) = Sessions::for_pipeline();
+        self.gremlin.as_mut().unwrap().interactive_sessions = Some(sessions);
+        handle
+    }
+    async fn nested(stage: StageSpec, leaf: &str, kind: &str) -> RunResult {
+        let (result, trace) = Self::run(sequence(OUTER, [stage])).await;
+        trace.nested(leaf, kind);
+        result
+    }
+    async fn with_ready(stage: StageSpec) -> Self {
+        let fx = Self::new(stage, false).await;
+        let uri = Uri::parse(READY).unwrap();
+        fx.store.write_into_registry(&uri, "ready").await.unwrap();
+        fx
+    }
+    fn spawn(&mut self) -> Option<String> {
+        let mut g = self.gremlin.take().unwrap();
+        let node = self.node.clone();
+        self.cancel = CancelToken::new();
+        let token = self.cancel.clone();
+        let (run, store) = (&self.trace.run, self.store.clone());
+        let invocation = self
+            .chat
+            .then(|| StageInvocation::new(run, TURN, "agent", Some("turn-0001"), store));
+        if let Some(invocation) = &invocation {
+            let id = &invocation.stage_run_id;
+            let active = json!(active_invocations(&*self.store));
+            assert_eq!(active, json!({id: {"stage": TURN, "stage_type": "agent"}}));
+        }
+        let id = invocation.as_ref().map(|value| value.stage_run_id.clone());
+        self.running = Some(tokio::spawn(async move {
+            g.cancel_token = Some(token);
+            let result = match invocation {
+                Some(invocation) => run_chat_stage(&node, &mut g, invocation).await,
+                None => run_stage(&node, &mut g).await,
+            };
+            (g, result)
+        }));
+        id
+    }
+    async fn until(&mut self, case: &str, marker: fn(&EventKind) -> bool) -> Event {
+        let events = self.bus.until(case, marker).await;
+        self.trace.events.extend(events);
+        self.trace.events.last().unwrap().clone()
+    }
+    fn trace(&mut self) -> Trace {
+        let active = active_invocations(&*self.store);
+        assert!(active.is_empty(), "invocations leaked");
+        self.trace.events.extend(self.bus.drain());
+        Trace::new(&self.trace.run, std::mem::take(&mut self.trace.events))
+    }
+    async fn finish(&mut self, case: &str, outcome: Outcome, kind: &str) -> Trace {
+        let mut task = self.running.take().unwrap();
+        if outcome == Cancel {
+            self.cancel.cancel();
+        }
+        let joined = within(10, case, &mut task).await;
+        let (g, result) = joined.unwrap_or_else(|error| panic!("{case}: task join: {error}"));
+        self.gremlin = Some(g);
+        assert_eq!(result.is_ok(), outcome == Success, "{case}: {result:?}");
+        if let Err(error) = result {
+            let expected = format!("scripted {kind} failure");
+            assert!(error.to_string().contains(&expected), "{case}: {error}");
+        }
+        self.trace()
+    }
+    // Aborting drops the task's gremlin, so the fixture cannot be reused.
+    async fn abort(mut self, case: &str) -> Trace {
+        let mut task = self.running.take().unwrap();
+        task.abort();
+        let error = within(10, case, &mut task)
+            .await
+            .err()
+            .expect("aborted task completed");
+        assert!(error.is_cancelled(), "{case}: {error}");
+        self.trace()
+    }
+    async fn assert_excluded(&mut self, prefix: CorrId) {
+        let mut exact = Subscription::new(prefix);
+        self.success().await;
+        assert!(exact.drain().is_empty());
+    }
+    async fn run(stage: StageSpec) -> (RunResult, Trace) {
+        Self::new(stage, false).await.dispatch().await
+    }
+    async fn success(&mut self) -> Trace {
+        let (result, trace) = self.dispatch().await;
+        result.unwrap();
+        trace
+    }
+    async fn dispatch(&mut self) -> (RunResult, Trace) {
+        let result = run_stage(&self.node, self.gremlin.as_mut().unwrap()).await;
+        (result, self.trace())
+    }
 }
-
-async fn chat_fixture(stage: StageSpec) -> (Sandbox, Gremlin, ExecutorStage, InteractiveHandle) {
-    let (sandbox, mut gremlin, node) = fixture(stage).await;
-    gremlin
-        .state
-        .patch(&[], &Map::from_iter([("kind".into(), json!("chat"))]));
-    let (sessions, handle) = InteractiveSessionFactory::for_chat();
-    handle.set_input_registry(gremlin.execution_inputs.clone());
-    gremlin.interactive_sessions = Some(sessions);
-    (sandbox, gremlin, node, handle)
-}
-
-async fn dispatch(
-    gremlin: &mut Gremlin,
-    node: &ExecutorStage,
-) -> (Result<(), super::RunError>, InvocationTrace) {
-    let mut bus = Subscription::for_run(gremlin);
-    let result = run_stage(node, gremlin).await;
-    assert_no_active_invocations(gremlin.state.store_ref());
-    (
-        result,
-        InvocationTrace::new(gremlin.id.to_string(), bus.drain()),
-    )
-}
-
-fn pipeline_sessions(gremlin: &mut Gremlin) -> InteractiveHandle {
-    let (sessions, handle) = InteractiveSessionFactory::for_pipeline();
-    gremlin.interactive_sessions = Some(sessions);
-    handle
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Success,
     Failure,
     Cancel,
-    Abort,
 }
-
-impl Outcome {
-    async fn finish<T>(
-        self,
-        case: &str,
-        mut task: tokio::task::JoinHandle<(T, Result<(), super::RunError>)>,
-        token: &CancelToken,
-        kind: &str,
-    ) -> Option<T> {
-        match self {
-            Self::Abort => task.abort(),
-            Self::Cancel => token.cancel(),
-            _ => {}
-        }
-        let result = within(10, case, &mut task).await;
-        if self == Self::Abort {
-            let error = result.err().expect("aborted task completed");
-            assert!(error.is_cancelled(), "{case}: {error}");
-            return None;
-        }
-        let (value, result) = result.unwrap_or_else(|error| panic!("{case}: task join: {error}"));
-        assert_eq!(result.is_ok(), self == Self::Success, "{case}: {result:?}");
-        if let Err(error) = result {
-            let expected = format!("scripted {kind} failure");
-            assert!(error.to_string().contains(&expected), "{case}: {error}");
-        }
-        Some(value)
-    }
-}
-
-fn cancel_token(gremlin: &mut Gremlin) -> Arc<CancelToken> {
-    let token = CancelToken::new();
-    gremlin.cancel_token = Some(token.clone());
-    token
-}
-
-async fn write_ready(gremlin: &Gremlin) {
-    gremlin
-        .state
-        .write_into_registry(&Uri::parse("artifact://ready").unwrap(), "ready")
-        .await
-        .unwrap();
-}
-
+use Outcome::*;
 fn active_invocations(store: &dyn state::StateStore) -> Map<String, Value> {
-    store
+    let value = store
         .read_field("active_invocations")
-        .expect("invocation bookkeeping must be persisted")
-        .as_object()
-        .expect("active_invocations must be a map")
-        .clone()
+        .expect("invocation bookkeeping must be persisted");
+    serde_json::from_value(value).expect("active_invocations must be a map")
 }
-
-fn assert_no_active_invocations(store: &dyn state::StateStore) {
-    assert_eq!(active_invocations(store), Map::new(), "invocations leaked");
-}
-
 fn active_boundaries(events: &[Event]) -> Map<String, Value> {
-    events
-        .iter()
-        .filter_map(|event| match event.kind() {
-            EventKind::StageBoundary {
-                stage_run_id,
-                stage,
-                stage_type,
-                active: true,
-                ..
-            } => Some((
-                stage_run_id.clone(),
-                json!({"stage": stage, "stage_type": stage_type}),
-            )),
-            _ => None,
-        })
-        .collect()
+    let mut active = Map::new();
+    for event in events.iter().filter(|e| is_active(e.kind())) {
+        let v = payload(event);
+        let value = json!({"stage": v["stage"], "stage_type": v["stage_type"]});
+        active.insert(v["stage_run_id"].as_str().unwrap().into(), value);
+    }
+    active
 }
-
-fn assert_active_boundaries(
-    case: &str,
-    store: &dyn state::StateStore,
-    events: &[Event],
-    count: usize,
-) {
-    let expected = active_boundaries(events);
-    assert_eq!(expected.len(), count, "{case}: count");
-    assert_eq!(active_invocations(store), expected, "{case}: active");
-}
-
-fn assert_terminal(event: &Event, parent: &str) {
-    let child = event.corr_id().run().unwrap();
-    assert_ne!(child, parent);
-    assert_eq!(event.corr_id(), &CorrId::new().with_run(child));
-    assert_kind(
-        event,
-        json!({"type": "run_completed", "id": child, "exit_code": 0}),
-    );
-}
-
-struct InvocationTrace {
+struct Trace {
     run: String,
     events: Vec<Event>,
 }
-
-impl InvocationTrace {
-    fn stream_marker(&self, pair: &[Event], expected: &str, is_stderr: bool) {
-        let lines = selected(&self.events, |event| {
-            matches!(event.kind(),
-        EventKind::ExecOutput { text, .. } if text.trim() == expected)
-        });
-        assert_eq!(lines.len(), 1, "{expected}: output count");
-        self.routed_between(pair, &lines[0]);
-        assert!(
-            matches!(lines[0].kind(), EventKind::ExecOutput { is_stderr: actual, .. } if *actual == is_stderr)
-        );
+impl Trace {
+    fn select(&self, predicate: impl Fn(&EventKind) -> bool) -> Vec<&Event> {
+        let matches = |event: &&Event| predicate(event.kind());
+        self.events.iter().filter(matches).collect()
     }
-
+    fn drain(&self, subscription: &mut Subscription) -> Self {
+        Self::new(&self.run, subscription.drain())
+    }
     fn new(run: impl Into<String>, events: Vec<Event>) -> Self {
         Self {
             run: run.into(),
             events,
         }
     }
-
-    fn boundaries(&self) -> Vec<Event> {
-        boundaries(&self.events)
-    }
-
     fn filtered(&self, predicate: impl Fn(&Event) -> bool) -> Self {
-        Self::new(self.run.clone(), selected(&self.events, predicate))
+        let mut events = self.events.clone();
+        events.retain(predicate);
+        Self::new(&self.run, events)
     }
-
-    fn pair(&self, events: &[Event], name: &str, kind: &str) {
-        let run = self.run.as_str();
-        assert_eq!(events.len(), 2, "{name}: pair count");
-        assert_eq!(events[0].corr_id(), events[1].corr_id(), "{name}: route");
-        self.ordered(name, &events[0], &events[1]);
+    fn pair(&self, events: &[&Event], name: &str, kind: &str) {
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].corr_id(), events[1].corr_id());
+        self.ordered(name, events[0], events[1]);
         for (event, active) in events.iter().zip([true, false]) {
-            let corr = event.corr_id();
-            let invocation = stage_run(event);
-            assert!(!invocation.is_empty(), "{name}: empty stage run");
-            let expected = json!({
-                "type": "stage_boundary", "id": run, "stage": name,
-                "stage_run_id": invocation, "stage_type": kind, "active": active
+            let id = stage_run(event);
+            assert!(!id.is_empty(), "{name}: empty stage run");
+            assert_kind!(event, {
+                "type": "stage_boundary", "id": self.run, "stage": name,
+                "stage_run_id": id, "stage_type": kind, "active": active
             });
-            assert_kind(event, expected);
-            let route = (corr.run(), corr.stage());
-            assert_eq!(route, (Some(run), Some(name)), "{name}");
+            let route = (event.corr_id().run(), event.corr_id().stage());
+            assert_eq!(route, (Some(self.run.as_str()), Some(name)), "{name}");
         }
     }
-
     fn ordered(&self, case: &str, first: &Event, last: &Event) {
         let events = &self.events;
-        assert!(
-            position(case, events, first) < position(case, events, last),
-            "{case}: event order: {events:?}"
-        );
+        let (first, last) = (position(case, events, first), position(case, events, last));
+        assert!(first < last, "{case}: event order: {events:?}");
     }
-
-    fn chat_output(&self, pair: &[Event], marker: &Event) {
-        let chunks = selected(&self.events, |event| chat_marker(event.kind()));
-        assert_eq!(chunks.len(), 1);
-        self.routed_between(pair, &chunks[0]);
-        self.routed_between(pair, marker);
-    }
-
-    fn routed_between(&self, pair: &[Event], event: &Event) {
+    fn routed_between(&self, pair: &[&Event], event: &Event) {
         assert_eq!(event.corr_id(), pair[0].corr_id());
         self.enclosed(pair, event);
     }
-
-    fn enclosed(&self, pair: &[Event], event: &Event) {
-        self.ordered("after start", &pair[0], event);
-        self.ordered("before end", event, &pair[1]);
+    fn enclosed(&self, pair: &[&Event], event: &Event) {
+        self.ordered("after start", pair[0], event);
+        self.ordered("before end", event, pair[1]);
     }
-
-    fn stage_pair(&self, name: &str, kind: &str) -> Vec<Event> {
-        let pair = self.boundaries();
-        self.pair(&pair, name, kind);
-        pair
+    fn stage_pair(&self, name: &str, kind: &str) -> Vec<&Event> {
+        self.pairs(&[(0, 1, name, kind)])
     }
-
-    fn pairs(&self, expected: &[(usize, usize, &str, &str)]) {
-        let events = self.boundaries();
-        for &(start, end, name, kind) in expected {
-            self.pair(&[events[start].clone(), events[end].clone()], name, kind);
+    fn pairs(&self, pairs: &[(usize, usize, &str, &str)]) -> Vec<&Event> {
+        let boundaries = self.select(is_boundary);
+        let count = pairs.iter().map(|pair| pair.1).max().unwrap() + 1;
+        assert_eq!(boundaries.len(), count, "boundary count");
+        for &(start, end, name, kind) in pairs {
+            self.pair(&[boundaries[start], boundaries[end]], name, kind);
         }
+        boundaries
     }
-
-    fn nested(&self, leaf: &str, kind: &str) -> Vec<Event> {
-        let events = self.boundaries();
-        assert_eq!(events.len(), 4, "{leaf}: nested boundary count: {events:?}");
-        self.pairs(&[(0, 3, "outer", "sequence"), (1, 2, leaf, kind)]);
-        events
+    fn nested(&self, leaf: &str, kind: &str) -> Vec<&Event> {
+        self.pairs(&[(0, 3, OUTER, "sequence"), (1, 2, leaf, kind)])
     }
-
-    fn exec_pair(&self, name: &str) {
-        self.envelopes(&self.stage_pair(name, "exec"));
-    }
-
-    fn envelopes(&self, pair: &[Event]) {
-        let events = &self.events;
-        let mut streams = [false; 2];
-        let mut logs = 0;
-        for event in events {
-            match event.kind() {
-                EventKind::ExecOutput {
-                    is_stderr, text, ..
-                } => {
-                    let index = usize::from(*is_stderr);
-                    streams[index] |= text.contains(["OUT_MARKER", "ERR_MARKER"][index]);
-                }
-                EventKind::LogLine { .. } => logs += 1,
-                _ => continue,
+    fn envelopes(&self, pair: &[&Event]) {
+        let (mut streams, mut logs) = ([false; 2], 0);
+        for event in self.select(is_content) {
+            let v = payload(event);
+            if let Some(stderr) = v["is_stderr"].as_bool() {
+                let i = usize::from(stderr);
+                streams[i] |= v["text"].as_str().unwrap().contains(STREAMS[i]);
+            } else {
+                logs += 1;
             }
             self.routed_between(pair, event);
         }
+        let events = &self.events;
         assert_eq!(streams, [true, true], "undrained streams: {events:?}");
         assert!(logs >= 2, "preparation and streaming logs");
     }
 }
-
-async fn dispatch_fixture(stage: StageSpec) -> (Result<(), super::RunError>, InvocationTrace) {
-    let (_sandbox, mut gremlin, node) = fixture(stage).await;
-    dispatch(&mut gremlin, &node).await
-}
-
-async fn dispatch_nested(stage: StageSpec, leaf: &str, kind: &str) -> Result<(), super::RunError> {
-    let (result, trace) = dispatch_fixture(sequence("outer", [stage])).await;
-    trace.nested(leaf, kind);
-    result
-}
-
-#[tokio::test]
-async fn exec_streams_and_logs_share_boundaries_on_success_and_failure() {
-    for rc in [0, 23] {
-        let (result, trace) = dispatch_fixture(streams("streams", "", rc)).await;
-        assert_eq!(result.is_ok(), rc == 0);
-        trace.exec_pair("streams");
-    }
-}
-
-fn guarded(name: &str, child: StageSpec) -> StageSpec {
-    SequenceBuilder::new(name)
-        .skip_if_exists("artifact://ready")
-        .stage(child)
-        .build()
-        .unwrap()
-}
-
 fn streams(name: &str, prefix: &str, rc: i32) -> StageSpec {
     exec(
         name,
         &format!("printf '{prefix}OUT_MARKER\\n'; printf '{prefix}ERR_MARKER\\n' >&2; exit {rc}"),
     )
 }
-
 fn sequence(name: &str, stages: impl IntoIterator<Item = StageSpec>) -> StageSpec {
-    stages
+    built!(stages
         .into_iter()
-        .fold(SequenceBuilder::new(name), |builder, stage| {
-            builder.stage(stage)
-        })
-        .build()
-        .unwrap()
+        .fold(Sequence::new(name), |builder, stage| builder.stage(stage)))
 }
-
-fn agent(name: &str, model: &str) -> StageSpec {
-    AgentBuilder::new(name)
-        .model(ModelURI::parse(model).unwrap())
-        .prompt("hi")
-        .build()
-        .unwrap()
+fn guarded(name: &str, leaf: &str) -> StageSpec {
+    built!(Sequence::new(name)
+        .skip_if_exists(READY)
+        .stage(exec(leaf, "exit 19")))
 }
-
-#[tokio::test]
-async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair() {
-    let stage = SequenceBuilder::new("repeat")
-        .max_iterations(2)
-        .stage(streams("leaf", "", 0))
-        .build()
-        .unwrap();
-    let (_sandbox, mut gremlin, node) = fixture(stage).await;
-    let [mut leaf, mut other] = stage_subscriptions(&gremlin, ["leaf", "absent"]);
-    let (result, events) = dispatch(&mut gremlin, &node).await;
-    result.unwrap();
-    let all = events.boundaries();
-    assert_eq!(all.len(), 6);
-    events.pairs(&[(0, 5, "repeat", "sequence")]);
-    let leaf_events = InvocationTrace::new(&events.run, leaf.drain());
-    let leaves = leaf_events.boundaries();
-    assert_eq!(leaves.len(), 4);
-    for pair in leaves.chunks(2) {
-        leaf_events.pair(pair, "leaf", "exec");
-        leaf_events
-            .filtered(|e| e.corr_id() == pair[0].corr_id())
-            .exec_pair("leaf");
-    }
-    assert_ne!(stage_run(&leaves[0]), stage_run(&leaves[2]));
-    let mut ids = HashSet::new();
-    for event in [&all[0], &leaves[0], &leaves[2]] {
-        assert!(ids.insert(stage_run(event)));
-    }
-    assert!(other.drain().is_empty());
-
-    // Subscribe to one exact stage run and dispatch the same leaf again: it must not leak.
-    assert_rerun_excluded(&mut gremlin, &node, leaves[0].corr_id().clone()).await;
-    // Captured live events use the same stage run prefix for both halves.
-    let selected =
-        leaf_events.filtered(|event| event.corr_id().matches_prefix(leaves[0].corr_id()));
-    selected.exec_pair("leaf");
+fn agent(name: &str, spec: &str) -> StageSpec {
+    built!(Agent::new(name)
+        .model(ModelURI::parse(spec).unwrap())
+        .prompt("hi"))
 }
-
-#[tokio::test]
-async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_route() {
-    let stage = sequence("outer", [sequence("inner", [exec("leaf", "true")])]);
-    let (_sandbox, mut gremlin, node) = fixture(stage).await;
-    let [mut leaf, mut outer] = stage_subscriptions(&gremlin, ["leaf", "outer"]);
-    let (result, events) = dispatch(&mut gremlin, &node).await;
-    result.unwrap();
-    let transitions = selected(&events.events, is_transition);
-    assert_eq!(transitions.len(), 1);
-    let transition = &transitions[0];
-    assert_kind(
-        transition,
-        json!({"type": "stage_transition", "id": gremlin.id.as_str(), "stage": "outer", "sub_stage": "leaf"}),
-    );
-    let leaf_events = leaf.drain();
-    let pair = boundaries(&leaf_events);
-    events.pair(&pair, "leaf", "exec");
-    events.routed_between(&pair, transition);
-    assert_eq!(selected(&leaf_events, is_transition).len(), 1);
-    assert!(!outer.drain().iter().any(is_transition));
-
-    // Exact invocation filtering must include the captured transition and exclude reruns.
-    let invocation_transitions = selected(&events.events, |event| {
-        event.corr_id().matches_prefix(transition.corr_id()) && is_transition(event)
-    });
-    assert_eq!(invocation_transitions.len(), 1);
-    assert_eq!(invocation_transitions[0].corr_id(), transition.corr_id());
-    assert_eq!(
-        position(
-            "filtered transition",
-            &events.events,
-            &invocation_transitions[0]
-        ),
-        position("transition", &events.events, transition)
-    );
-    assert_rerun_excluded(&mut gremlin, &node, transition.corr_id().clone()).await;
-}
-
-#[tokio::test]
-async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
-    let stage = guarded("skip", exec("must-not-run", "exit 19"));
-    let (_sandbox, mut gremlin, node) = fixture(stage).await;
-    write_ready(&gremlin).await;
-    let (result, events) = dispatch(&mut gremlin, &node).await;
-    result.unwrap();
-    events.stage_pair("skip", "sequence");
-}
-
-#[tokio::test]
-async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
-    // Leaves have no skip guard; the smallest supported guard is a sequence.
-    let guarded = guarded("guarded", exec("skipped", "exit 19"));
-    let stage = sequence("outer", [guarded, exec("sibling", "true")]);
-    let (_sandbox, mut gremlin, node) = fixture(stage).await;
-    write_ready(&gremlin).await;
-    let [mut skipped, mut sibling] = stage_subscriptions(&gremlin, ["skipped", "sibling"]);
-    let (result, events) = dispatch(&mut gremlin, &node).await;
-    result.unwrap();
-    assert_eq!(events.boundaries().len(), 6);
-    events.pairs(&[
-        (0, 5, "outer", "sequence"),
-        (1, 2, "guarded", "sequence"),
-        (3, 4, "sibling", "exec"),
-    ]);
-    assert!(boundaries(&skipped.drain()).is_empty());
-    InvocationTrace::new(&events.run, sibling.drain()).stage_pair("sibling", "exec");
-}
-
-#[tokio::test]
-async fn exec_and_preparation_failures_close_leaf_and_enclosing_sequence() {
-    for child in [
-        exec("bad", "exit 23"),
-        ExecBuilder::new("bad")
-            .cmd("cat {missing}")
-            .interpolate("missing", "artifact://missing")
-            .build()
-            .unwrap(),
-        AgentBuilder::new("bad")
-            .prompt("read {missing}")
-            .interpolate("missing", "artifact://missing")
-            .build()
-            .unwrap(),
-    ] {
-        let kind = if matches!(child, StageSpec::Exec { .. }) {
-            "exec"
-        } else {
-            "agent"
-        };
-        assert!(dispatch_nested(child, "bad", kind).await.is_err());
-    }
-}
-
-fn emit(params: &RunParams, kind: EventKind) {
-    crate::events::emit_corr_event(params.output_corr_id.as_ref().unwrap(), kind);
-}
-
-async fn backend_case(name: &str, outcome: Outcome, readonly: bool) {
-    let (spec, _) = invocation_backend(outcome, readonly, false);
-    let (_sandbox, mut gremlin, node) = fixture(sequence("outer", [agent("agent", &spec)])).await;
-    let token = cancel_token(&mut gremlin);
-    let interactive = pipeline_sessions(&mut gremlin);
-    let id = gremlin.id.to_string();
-    let mut bus = Subscription::for_run(&gremlin);
-    let store = gremlin.state.store_handle();
-    let task = tokio::spawn(async move { ((), run_stage(&node, &mut gremlin).await) });
-    let mut events = bus.until("backend dispatch", backend_marker).await;
-    let marker = events.last().unwrap().clone();
-    if matches!(outcome, Outcome::Cancel | Outcome::Abort) {
-        assert_active_boundaries(name, store.as_ref(), &events, 2);
-        let target = interactive.target();
-        assert_eq!(
-            (target.accepts_commands(), target.stage_run_id()),
-            (!readonly, events.last().unwrap().corr_id().stage_run_id()),
-            "{name}: target"
-        );
-    }
-    outcome.finish(name, task, &token, "backend").await;
-    assert_no_active_invocations(store.as_ref());
-    events.extend(bus.drain());
-    let trace = InvocationTrace::new(id, events);
-    let boundaries = trace.nested("agent", "agent");
-    trace.routed_between(&boundaries[1..3], &marker);
-}
-
-#[tokio::test]
-async fn backend_invocation_outcome_cases() {
-    backend_case("backend failure", Outcome::Failure, false).await;
-    backend_case("cancellation", Outcome::Cancel, false).await;
-    backend_case("task abort", Outcome::Abort, false).await;
-    backend_case("readonly native backend", Outcome::Cancel, true).await;
-}
-
-fn invocation_backend(
-    outcome: Outcome,
-    readonly: bool,
-    chat: bool,
-) -> (String, Arc<tokio::sync::Notify>) {
-    let release = Arc::new(tokio::sync::Notify::new());
+fn backend(name: &str, outcome: Outcome, readonly: bool, chat: bool) -> (StageSpec, Arc<Notify>) {
+    let release = Arc::new(Notify::new());
     let spec = format!("model://anthropic/invocation-{}", state::token_hex(8));
     let backend = ChatBackend {
         release: chat.then(|| release.clone()),
@@ -579,15 +360,13 @@ fn invocation_backend(
         readonly,
     };
     install_test_backend(&spec, Arc::new(backend));
-    (spec, release)
+    (agent(name, &spec), release)
 }
-
 struct ChatBackend {
-    release: Option<Arc<tokio::sync::Notify>>,
+    release: Option<Arc<Notify>>,
     outcome: Outcome,
     readonly: bool,
 }
-
 #[async_trait::async_trait]
 impl Backend for ChatBackend {
     async fn run(
@@ -595,51 +374,39 @@ impl Backend for ChatBackend {
         params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
-        assert_eq!(interactive.accepts_commands(), !self.readonly);
+        let commands = interactive.accepts_commands();
+        assert_eq!(commands, !self.readonly);
         let session = interactive.snapshot();
-        assert_eq!(session.accepts_commands(), interactive.accepts_commands());
+        assert_eq!(session.accepts_commands(), commands);
         let (kind, line) = match &self.release {
-            Some(_) => (
-                "chat",
-                format!("chat backend session: {}", session.stage_run_id().unwrap()),
-            ),
+            Some(_) => {
+                let id = session.stage_run_id().unwrap();
+                ("chat", format!("chat backend session: {id}"))
+            }
             None => ("backend", "backend entered".into()),
         };
-        emit(
-            &params,
-            EventKind::LogLine {
-                id: params.gremlin_id.clone().unwrap(),
-                line,
-            },
-        );
+        let emit =
+            |kind| crate::events::emit_corr_event(params.output_corr_id.as_ref().unwrap(), kind);
+        emit(LogLine {
+            id: params.gremlin_id.clone().unwrap(),
+            line,
+        });
         if let Some(release) = &self.release {
-            emit(
-                &params,
-                EventKind::StreamChunk {
-                    text: "CHAT_MARKER".into(),
-                },
-            );
+            emit(StreamChunk {
+                text: "CHAT_MARKER".into(),
+            });
             release.notified().await;
         }
-        if matches!(self.outcome, Outcome::Cancel | Outcome::Abort) {
+        if self.outcome == Cancel {
             params.cancel_token.as_ref().unwrap().cancelled().await;
         }
-        if self.outcome != Outcome::Success {
-            return Err(ClientError::Runtime {
+        if self.outcome != Success {
+            return Err(Runtime {
                 message: format!("scripted {kind} failure"),
             });
         }
-        Ok(CompletedRun {
-            exit_code: 0,
-            text_result: Some("chat output".into()),
-            summary: None,
-            events: None,
-            cost_usd: None,
-            token_usage: None,
-            conversation: None,
-        })
+        Ok(serde_json::from_value(json!({"exit_code": 0, "text_result": "chat output"})).unwrap())
     }
-
     fn model(&self) -> &str {
         "invocation-chat-test"
     }
@@ -647,290 +414,350 @@ impl Backend for ChatBackend {
         !self.readonly
     }
 }
-
+#[tokio::test]
+async fn exec_streams_and_logs_share_boundaries_on_success_and_failure() {
+    for rc in [0, 23] {
+        let (result, trace) = Fixture::run(streams("streams", "", rc)).await;
+        assert_eq!(result.is_ok(), rc == 0);
+        trace.envelopes(&trace.stage_pair("streams", "exec"));
+    }
+}
+#[tokio::test]
+async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair() {
+    let stage = built!(Sequence::new("repeat")
+        .max_iterations(2)
+        .stage(streams("leaf", "", 0)));
+    let mut fx = Fixture::new(stage, false).await;
+    let [mut leaf, mut other] = fx.subscriptions(["leaf", "absent"]);
+    let events = fx.success().await;
+    let all = events.pairs(&[(0, 5, "repeat", "sequence")]);
+    let leaf_events = events.drain(&mut leaf);
+    let leaves = leaf_events.select(is_boundary);
+    assert_eq!(leaves.len(), 4);
+    for pair in leaves.chunks(2) {
+        leaf_events.pair(pair, "leaf", "exec");
+        let invocation = leaf_events.filtered(|e| e.corr_id() == pair[0].corr_id());
+        invocation.envelopes(&invocation.stage_pair("leaf", "exec"));
+    }
+    assert_ne!(stage_run(leaves[0]), stage_run(leaves[2]));
+    let mut ids = HashSet::new();
+    for event in [all[0], leaves[0], leaves[2]] {
+        assert!(ids.insert(stage_run(event).to_owned()));
+    }
+    assert!(other.drain().is_empty());
+    // Subscribe to one exact stage run and dispatch the same leaf again: it must not leak.
+    fx.assert_excluded(leaves[0].corr_id().clone()).await;
+    // Captured live events use the same stage run prefix for both halves.
+    let exact = leaf_events.filtered(|e| e.corr_id().matches_prefix(leaves[0].corr_id()));
+    exact.envelopes(&exact.stage_pair("leaf", "exec"));
+}
+#[tokio::test]
+async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_route() {
+    let stage = sequence(OUTER, [sequence("inner", [exec("leaf", "true")])]);
+    let mut fx = Fixture::new(stage, false).await;
+    let [mut leaf, mut outer] = fx.subscriptions(["leaf", OUTER]);
+    let events = fx.success().await;
+    let transition = single(&events.select(is_transition));
+    assert_kind!(transition, {
+        "type": "stage_transition", "id": &fx.trace.run, "stage": OUTER, "sub_stage": "leaf"
+    });
+    let leaf_events = events.drain(&mut leaf);
+    let pair = leaf_events.stage_pair("leaf", "exec");
+    events.routed_between(&pair, transition);
+    assert_eq!(leaf_events.select(is_transition).len(), 1);
+    let outer_events = events.drain(&mut outer);
+    assert!(outer_events.select(is_transition).is_empty());
+    // Exact invocation filtering must include the captured transition and exclude reruns.
+    let exact_trace = events.filtered(|e| e.corr_id().matches_prefix(transition.corr_id()));
+    let exact = single(&exact_trace.select(is_transition));
+    assert_eq!(exact.corr_id(), transition.corr_id());
+    let locate = |label, event| position(label, &events.events, event);
+    assert_eq!(
+        locate("filtered transition", exact),
+        locate("transition", transition)
+    );
+    fx.assert_excluded(transition.corr_id().clone()).await;
+}
+#[tokio::test]
+async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
+    let mut fx = Fixture::with_ready(guarded("skip", "must-not-run")).await;
+    fx.success().await.stage_pair("skip", "sequence");
+}
+#[tokio::test]
+async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
+    // Leaves have no skip guard; the smallest supported guard is a sequence.
+    let stages = [guarded("guarded", "skipped"), exec("sibling", "true")];
+    let mut fx = Fixture::with_ready(sequence(OUTER, stages)).await;
+    let [mut skipped, mut sibling] = fx.subscriptions(["skipped", "sibling"]);
+    let events = fx.success().await;
+    events.pairs(&[
+        (0, 5, OUTER, "sequence"),
+        (1, 2, "guarded", "sequence"),
+        (3, 4, "sibling", "exec"),
+    ]);
+    assert!(events.drain(&mut skipped).select(is_boundary).is_empty());
+    events.drain(&mut sibling).stage_pair("sibling", "exec");
+}
+#[tokio::test]
+async fn exec_and_preparation_failures_close_leaf_and_enclosing_sequence() {
+    let missing_exec = built!(Exec::new("bad")
+        .cmd("cat {missing}")
+        .interpolate("missing", "artifact://missing"));
+    let agent = built!(Agent::new("bad")
+        .prompt("read {missing}")
+        .interpolate("missing", "artifact://missing"));
+    for (child, kind) in [
+        (exec("bad", "exit 23"), "exec"),
+        (missing_exec, "exec"),
+        (agent, "agent"),
+    ] {
+        assert!(Fixture::nested(child, "bad", kind).await.is_err());
+    }
+}
+#[tokio::test]
+async fn backend_invocation_outcome_cases() {
+    for (case, outcome, readonly) in [
+        ("backend failure", Some(Failure), false),
+        ("cancellation", Some(Cancel), false),
+        ("task abort", None, false),
+        ("readonly native backend", Some(Cancel), true),
+    ] {
+        let (stage, _) = backend("agent", outcome.unwrap_or(Cancel), readonly, false);
+        let mut fx = Fixture::new(sequence(OUTER, [stage]), false).await;
+        let interactive = fx.pipeline_sessions();
+        fx.spawn();
+        let marker = fx.until("backend dispatch", backend_marker).await;
+        if matches!(outcome, Some(Cancel) | None) {
+            fx.assert_active(case, 2);
+            let target = interactive.target();
+            let expected = (!readonly, marker.corr_id().stage_run_id());
+            assert_eq!(
+                (target.accepts_commands(), target.stage_run_id()),
+                expected,
+                "{case}: target"
+            );
+        }
+        let trace = match outcome {
+            Some(outcome) => fx.finish(case, outcome, "backend").await,
+            None => fx.abort(case).await,
+        };
+        trace.routed_between(&trace.nested("agent", "agent")[1..3], &marker);
+    }
+}
 #[tokio::test]
 async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cancellation() {
     let mut releases = Vec::new();
-    let stages =
-        [("first", Outcome::Success), ("second", Outcome::Cancel)].map(|(name, outcome)| {
-            let (spec, release) = invocation_backend(outcome, false, true);
-            releases.push(release);
-            agent(name, &spec)
-        });
-    let (_sandbox, mut gremlin, node) = fixture(sequence("outer", stages)).await;
-    gremlin
-        .state
-        .patch(&[], &Map::from_iter([("status".into(), json!("running"))]));
-    let token = cancel_token(&mut gremlin);
-    pipeline_sessions(&mut gremlin);
-    let observer = Gremlin::from(gremlin.id.as_str()).unwrap();
+    let stages = [("first", Success), ("second", Cancel)].map(|(name, outcome)| {
+        let (stage, release) = backend(name, outcome, false, true);
+        releases.push(release);
+        stage
+    });
+    let mut fx = Fixture::new(sequence(OUTER, stages), false).await;
+    fx.pipeline_sessions();
+    patch(fx.gremlin.as_mut().unwrap(), "status", "running");
+    let observer = Gremlin::from(&fx.trace.run).unwrap();
     assert!(observer.active_invocations().is_empty());
-    let mut bus = Subscription::for_run(&gremlin);
-    let task = tokio::spawn(async move { ((), run_stage(&node, &mut gremlin).await) });
-    let mut events = Vec::new();
-    let mut previous_leaf = None;
+    fx.spawn();
+    let mut previous_id = None;
     for (index, name) in ["first", "second"].into_iter().enumerate() {
-        events.extend(bus.until("pipeline dispatch", chat_marker).await);
+        fx.until("pipeline dispatch", chat_marker).await;
+        let events = &fx.trace.events;
         let active = observer.active_invocations();
-        let expected: Map<_, _> = active_boundaries(&events)
-            .into_iter()
-            .filter(|(_, entry)| entry["stage"] == "outer" || entry["stage"] == name)
-            .collect();
-        let actual = Map::from_iter(active.iter().map(|entry| {
-            (
-                entry.stage_run_id.clone(),
-                json!({"stage": entry.stage, "stage_type": entry.stage_type}),
-            )
-        }));
+        let mut expected = active_boundaries(events);
+        expected.retain(|_, entry| entry["stage"] == OUTER || entry["stage"] == name);
+        let entries = active.iter().map(|a| {
+            let value = json!({"stage": a.stage, "stage_type": a.stage_type});
+            (a.stage_run_id.clone(), value)
+        });
+        let actual = Map::from_iter(entries);
         assert_eq!(active.len(), 2, "sequence and current leaf");
         assert_eq!(actual, expected);
         let leaf_id = stage_run(events.last().unwrap()).to_owned();
-        if let Some(previous) = &previous_leaf {
+        if let Some(previous) = &previous_id {
             assert_ne!(previous, &leaf_id);
             assert!(active.iter().all(|entry| &entry.stage_run_id != previous));
             assert!(events.iter().any(|event| matches!(event.kind(),
-                EventKind::StageBoundary { stage_run_id, active: false, .. }
-                    if stage_run_id == previous)));
+                StageBoundary { stage_run_id, active: false, .. } if stage_run_id == previous)));
         }
-        previous_leaf = Some(leaf_id);
+        previous_id = Some(leaf_id);
         releases[index].notify_one();
     }
-    Outcome::Cancel
-        .finish("cancelled pipeline", task, &token, "chat")
-        .await;
+    fx.finish("cancelled pipeline", Cancel, "chat").await;
     assert!(observer.active_invocations().is_empty());
-    assert_no_active_invocations(observer.state.store_ref());
+    assert!(active_invocations(observer.state.store_ref()).is_empty());
 }
-
-fn queued_chat_input(
-    handle: &InteractiveHandle,
-    id: &str,
-    stage_run_id: &str,
-    target: &DebugTarget,
-) -> (InputSender, Vec<Receipt>) {
-    let (identity, sender) = handle
-        .resolve_input(id, stage_run_id, Some("chat-0001"))
-        .expect("exact invocation must resolve to its input sender");
-    assert_eq!(identity.run_id, id);
-    assert_eq!(identity.stage_name, "chat-0001");
-    assert_eq!(identity.stage_run_id, stage_run_id);
-    assert_eq!(
-        (sender.nonce(), sender.is_closed()),
-        (Some(target.nonce()), false)
-    );
-    let receipts = (0..INPUT_CAPACITY)
-        .map(|i| sender.try_send(format!("input-{i}"), "hi".into()).unwrap())
-        .collect();
-    assert_eq!(
-        sender.try_send("overflow".into(), "hi".into()).unwrap_err(),
-        InputRejected::Full
-    );
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    let registry = RunRegistry::new(shutdown);
-    for (first, second) in [
-        (&identity.stage_run_id[..], stage_run_id),
-        (stage_run_id, &identity.stage_run_id[..]),
-    ] {
-        let claim = registry.claim_controller(id, first).unwrap();
-        assert!(matches!(
-            registry.claim_controller(id, second),
-            Err("controller_busy")
-        ));
-        drop(claim);
-    }
-    (sender, receipts)
-}
-
 #[tokio::test]
 async fn chat_input_and_output_use_invocation_identity() {
-    // Repeat the same turn name, including on failure, to catch identity reuse.
-    for outcome in [
-        Outcome::Success,
-        Outcome::Failure,
-        Outcome::Cancel,
-        Outcome::Abort,
-    ] {
-        chat_invocation_case(outcome).await;
+    for outcome in [Some(Success), Some(Failure), Some(Cancel), None] {
+        let mode = &match outcome {
+            Some(outcome) => format!("{outcome:?}"),
+            None => "Abort".to_owned(),
+        };
+        let (stage, release) = backend(TURN, outcome.unwrap_or(Cancel), false, true);
+        let fx = Fixture::new(stage, true).await;
+        let handle = fx.handle.as_ref().unwrap().clone();
+        let mut fixture = Some(fx);
+        let mut invocation_ids = HashSet::new();
+        for _ in 0..2 {
+            let Some(mut fx) = fixture.take() else {
+                break;
+            };
+            let invocation = fx.spawn();
+            let marker = fx.until("chat backend dispatch", chat_session).await;
+            let leaf_id = stage_run(&marker);
+            assert_eq!(Some(leaf_id), invocation.as_deref());
+            fx.assert_active(mode, 1);
+            let target = handle.target();
+            let execution_end = target.end_signal();
+            assert_eq!(target.stage_run_id(), Some(leaf_id));
+            let session_line = format!("chat backend session: {leaf_id}");
+            assert_eq!(payload(&marker)["line"], session_line);
+            let id = fx.trace.run.as_str();
+            let (identity, sender) = handle
+                .resolve_input(id, leaf_id, Some(TURN))
+                .expect("exact leaf_id must resolve to its input sender");
+            assert_eq!(identity.run_id, id);
+            assert_eq!(identity.stage_name, TURN);
+            assert_eq!(identity.stage_run_id, leaf_id);
+            let sender_state = (sender.nonce(), sender.is_closed());
+            assert_eq!(sender_state, (Some(target.nonce()), false));
+            let receipts: Vec<_> = (0..INPUT_CAPACITY)
+                .map(|i| sender.try_send(format!("input-{i}"), "hi".into()).unwrap())
+                .collect();
+            let overflow = sender.try_send("overflow".into(), "hi".into());
+            assert!(matches!(overflow, Err(InputRejected::Full)));
+            let (shutdown, _) = tokio::sync::watch::channel(false);
+            let registry = RunRegistry::new(shutdown);
+            for (first, second) in [
+                (&identity.stage_run_id[..], leaf_id),
+                (leaf_id, &identity.stage_run_id[..]),
+            ] {
+                let claim = registry.claim_controller(id, first).unwrap();
+                let conflict = registry.claim_controller(id, second);
+                assert!(matches!(conflict, Err("controller_busy")));
+                drop(claim);
+            }
+            release.notify_one();
+            let trace = match outcome {
+                Some(outcome) => {
+                    let trace = fx.finish(mode, outcome, "chat").await;
+                    fixture = Some(fx);
+                    trace
+                }
+                None => fx.abort(mode).await,
+            };
+            let pair = trace.stage_pair(TURN, "agent");
+            assert!(invocation_ids.insert(stage_run(pair[0]).to_owned()));
+            trace.routed_between(&pair, single(&trace.select(chat_marker)));
+            trace.routed_between(&pair, &marker);
+            assert!(execution_end.is_ended());
+            assert!(sender.is_closed());
+            for receipt in receipts {
+                assert_eq!(receipt.await.unwrap(), Delivery::NotDelivered);
+            }
+            assert!(handle.resolve_input(&trace.run, leaf_id, None).is_none());
+            assert_eq!(target.stage_run_id(), Some(leaf_id));
+        }
     }
 }
-
-async fn chat_invocation_case(outcome: Outcome) {
-    let mode = &format!("{outcome:?}");
-    let (spec, release) = invocation_backend(outcome, false, true);
-    let (_sandbox, mut gremlin, node, handle) = chat_fixture(agent("chat-0001", &spec)).await;
-    let id = gremlin.id.to_string();
-    let mut bus = Subscription::for_run(&gremlin);
-    let store = gremlin.state.store_handle();
-    let node = Arc::new(node);
-    let mut invocation_ids = HashSet::new();
-    for _ in 0..2 {
-        let token = cancel_token(&mut gremlin);
-        let stage = node.clone();
-        let invocation = super::stage_boundary::StageInvocation::new(
-            &id,
-            "chat-0001",
-            "agent",
-            Some("turn-0001"),
-            store.clone(),
-        );
-        let invocation_id = invocation.stage_run_id.clone();
-        assert_eq!(
-            to_value(active_invocations(store.as_ref())).unwrap(),
-            json!({invocation_id.clone(): {"stage": "chat-0001", "stage_type": "agent"}})
-        );
-        let task = tokio::spawn(async move {
-            let result = super::run::run_chat_stage(&stage, &mut gremlin, invocation).await;
-            (gremlin, result)
-        });
-        let mut events = bus.until("chat backend dispatch", chat_session).await;
-        let marker = events.last().unwrap().clone();
-        let stage_run_id = stage_run(&marker);
-        assert_eq!(stage_run_id, invocation_id);
-        assert_active_boundaries(mode, store.as_ref(), &events, 1);
-        let target = handle.target();
-        let execution_end = target.end_signal();
-        assert_eq!(target.stage_run_id(), Some(stage_run_id));
-        assert!(matches!(marker.kind(), EventKind::LogLine { line, .. }
-            if line == &format!("chat backend session: {stage_run_id}")));
-        let (sender, receipts) = queued_chat_input(&handle, &id, stage_run_id, &target);
-        release.notify_one();
-        let recovered = outcome.finish(mode, task, &token, "chat").await;
-        assert_no_active_invocations(store.as_ref());
-        events.extend(bus.drain());
-        let trace = InvocationTrace::new(&id, events);
-        let pair = trace.stage_pair("chat-0001", "agent");
-        assert!(invocation_ids.insert(stage_run(&pair[0]).to_owned()));
-        trace.chat_output(&pair, &marker);
-        assert!(execution_end.is_ended());
-        assert!(sender.is_closed());
-        for receipt in receipts {
-            assert_eq!(receipt.await.unwrap(), Delivery::NotDelivered);
-        }
-        assert!(handle.resolve_input(&id, stage_run_id, None).is_none());
-        assert_eq!(target.stage_run_id(), Some(stage_run_id));
-        if let Some(g) = recovered {
-            gremlin = g;
-        } else {
-            break;
-        }
-    }
-}
-
 #[tokio::test]
 async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
-    let (spec, _release) = invocation_backend(Outcome::Success, false, true);
-    let (_sandbox, mut gremlin, node, handle) = chat_fixture(agent("chat-0001", &spec)).await;
+    let (stage, _release) = backend(TURN, Success, false, true);
+    let mut fx = Fixture::new(stage, true).await;
+    let handle = fx.handle.as_ref().unwrap().clone();
+    let gremlin = fx.gremlin.as_mut().unwrap();
     let target = gremlin
         .prepare_interactive_target_with_commands(true)
         .unwrap();
     let prepared_id = target.stage_run_id().unwrap().to_owned();
     let execution_end = target.end_signal();
     assert!(!execution_end.is_ended());
-    let id = gremlin.id.to_string();
-    let (result, events) = within(
-        10,
-        "incompatible identity must fail before backend dispatch",
-        dispatch(&mut gremlin, &node),
-    )
-    .await;
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("interactive session identity disagrees with stage invocation"));
-    let pair = events.stage_pair("chat-0001", "agent");
-    let invocation_id = stage_run(&pair[0]);
+    let context = "incompatible identity must fail before backend dispatch";
+    let (result, events) = within(10, context, fx.dispatch()).await;
+    let expected = "interactive session identity disagrees with stage invocation";
+    assert_contains(result.unwrap_err(), expected);
+    let pair = events.stage_pair(TURN, "agent");
+    let invocation_id = stage_run(pair[0]);
     assert_ne!(invocation_id, prepared_id);
-    assert!(!events.events.iter().any(|event| chat_session(event.kind())));
-    assert!(!events.events.iter().any(|event| chat_marker(event.kind())));
+    assert!(events.select(chat_session).is_empty());
+    assert!(events.select(chat_marker).is_empty());
     assert!(execution_end.is_ended());
-    assert!(handle.resolve_input(&id, &prepared_id, None).is_none());
-    assert!(handle.resolve_input(&id, invocation_id, None).is_none());
+    for invocation in [&prepared_id, invocation_id] {
+        let run = &fx.trace.run;
+        assert!(handle.resolve_input(run, invocation, None).is_none());
+    }
     assert!(handle.target().end_signal().is_ended());
 }
-
 #[tokio::test]
 async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() {
     // A valid model URI whose command cannot be parsed fails during backend construction.
-    let stage = sequence("outer", [agent("bad", "cmd/\"")]);
-    let (_sandbox, mut gremlin, node) = fixture(stage).await;
-    let interactive = pipeline_sessions(&mut gremlin);
+    let mut fx = Fixture::new(sequence(OUTER, [agent("bad", "cmd/\"")]), false).await;
+    let interactive = fx.pipeline_sessions();
     let before = interactive.target();
     assert_eq!(before.stage_run_id(), None);
-    let (result, events) = dispatch(&mut gremlin, &node).await;
-    let error = result.unwrap_err();
-    assert!(
-        error.to_string().contains("failed to parse command"),
-        "{error}"
-    );
+    let (result, trace) = fx.dispatch().await;
+    trace.nested("bad", "agent");
+    assert_contains(result.unwrap_err(), "failed to parse command");
     let after = interactive.target();
     assert_eq!(after.stage_run_id(), None);
     assert_eq!(after.nonce(), before.nonce());
     assert!(!after.accepts_commands());
-    events.nested("bad", "agent");
 }
-
 #[tokio::test]
 async fn missing_output_bail_closes_leaf_and_enclosing_sequence() {
-    let writer = AgentBuilder::new("writer")
+    let writer = built!(Agent::new("writer")
         .model(ModelURI::parse("cmd/true").unwrap())
-        .output(
-            "out",
-            crate::builders::artifacts::output("artifact://out.md"),
-        )
-        .prompt("write {out}")
-        .build()
-        .unwrap();
-    assert!(matches!(
-        dispatch_nested(writer, "writer", "agent").await,
-        Err(super::RunError::Bail { .. })
-    ));
+        .output("out", output("artifact://out.md"))
+        .prompt("write {out}"));
+    let result = Fixture::nested(writer, "writer", "agent").await;
+    assert!(matches!(result, Err(super::RunError::Bail { .. })));
 }
-
 #[tokio::test]
 async fn parallel_children_have_own_run_identities_visible_to_parent_subscription() {
-    let stage = ["left", "right"]
-        .into_iter()
-        .fold(ParallelBuilder::new("fanout"), |builder, name| {
-            builder.stage(streams(name, &format!("{}_", name.to_uppercase()), 0))
-        })
-        .build()
-        .unwrap();
-    let (result, all) = within(20, "parallel dispatch", dispatch_fixture(stage)).await;
+    let stage = built!(Parallel::new("fanout")
+        .stage(streams("left", "LEFT_", 0))
+        .stage(streams("right", "RIGHT_", 0)));
+    let (result, all) = within(20, "parallel dispatch", Fixture::run(stage)).await;
     let id = &all.run;
     result.unwrap();
-    let terminals = selected(&all.events, |event| {
-        matches!(event.kind(), EventKind::RunCompleted { .. })
-    });
+    let terminals = all.select(|kind| matches!(kind, RunCompleted { .. }));
     assert_eq!(terminals.len(), 2, "parent terminal count");
-    for event in &terminals {
-        assert_terminal(event, id);
-    }
-    let events = all.boundaries();
+    let events = all.select(is_boundary);
     assert_eq!(events.len(), 6, "parent boundary count");
-    let parent = selected(&events, |e| e.corr_id().run() == Some(id.as_str()));
+    let mut parent = events.clone();
+    parent.retain(|event| event.corr_id().run() == Some(id.as_str()));
     all.pair(&parent, "fanout", "parallel");
     let mut child_runs = HashSet::new();
     for name in ["left", "right"] {
-        let child = selected(&events, |e| e.corr_id().stage() == Some(name));
+        let mut child = events.clone();
+        child.retain(|event| event.corr_id().stage() == Some(name));
         let run = child[0].corr_id().run().unwrap();
         assert_ne!(run, id.as_str());
         assert!(child_runs.insert(run.to_owned()));
         let terminal = terminals
             .iter()
-            .find(|event| event.corr_id().run() == Some(run))
+            .find(|e| e.corr_id().run() == Some(run))
             .unwrap();
-        all.ordered(name, &child[1], terminal);
-        assert!(CorrId::new()
-            .with_run(run)
-            .matches_prefix(&CorrId::new().with_run(id)));
-        let child_trace = InvocationTrace::new(run, all.events.clone());
+        assert_eq!(terminal.corr_id(), &CorrId::new().with_run(run));
+        assert_kind!(terminal, {"type": "run_completed", "id": run, "exit_code": 0});
+        all.ordered(name, child[1], terminal);
+        let prefix = CorrId::new().with_run(id);
+        assert!(CorrId::new().with_run(run).matches_prefix(&prefix));
+        let child_trace = Trace::new(run, all.events.clone());
         child_trace.pair(&child, name, "exec");
         child_trace
             .filtered(|e| e.corr_id() == child[0].corr_id())
             .envelopes(&child);
         let marker = name.to_uppercase();
-        for (is_stderr, suffix) in [(false, "OUT_MARKER"), (true, "ERR_MARKER")] {
-            all.stream_marker(&child, &format!("{marker}_{suffix}"), is_stderr);
+        for (is_stderr, suffix) in [false, true].into_iter().zip(STREAMS) {
+            let expected = format!("{marker}_{suffix}");
+            let outputs = all
+                .select(|kind| matches!(kind, ExecOutput { text, .. } if text.trim() == expected));
+            let output = single(&outputs);
+            all.routed_between(&child, output);
+            assert_eq!(payload(output)["is_stderr"], is_stderr);
         }
-        all.enclosed(&parent, &child[0]);
-        all.enclosed(&parent, &child[1]);
+        all.enclosed(&parent, child[0]);
+        all.enclosed(&parent, child[1]);
     }
 }

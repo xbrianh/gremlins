@@ -1730,44 +1730,37 @@ mod interrupted_tests;
 mod tests {
     use super::*;
     use crate::clients::agent::scripted::{
-        named_mock, PendingTransport, Scripted, ScriptedModel, Step,
+        bash_call, done_call, finished_turn, named_mock, read_call, reply_turn,
+        request_tool_results, run_context, scripted_turn, task_call, task_selector, write_call,
+        ContextProbe, LoopFixture, PendingTransport, Scripted, ScriptedModel,
     };
     use crate::clients::conversation::ConversationStub;
     use crate::clients::format::{assistant_tool_message, key_arg};
     use crate::clients::interactive::InteractiveSessionFactory;
+    use crate::conversation::new_blank_conversation;
     use http::StatusCode;
     use rig_core::completion::message::AssistantContent;
-    use rig_core::completion::message::{Reasoning, ToolFunction, ToolResultContent, UserContent};
+    use rig_core::completion::message::{Reasoning, ToolFunction, UserContent};
     use rig_core::operation::Completion;
     use rig_core::test_utils::MockStreamEvent;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::events::{subscribe_run, ReceiverHalf, Recv};
 
-    fn request_tool_results(request: &CompletionRequest) -> Vec<String> {
-        let contents = request
-            .chat_history
-            .iter()
-            .filter_map(|m| user_content(m.as_ref()));
-        contents
-            .flatten()
-            .filter_map(|content| {
-                let UserContent::ToolResult(result) = content else {
-                    return None;
-                };
-                Some(
-                    result
-                        .content
-                        .iter()
-                        .filter_map(|c| match c {
-                            ToolResultContent::Text(text) => Some(text.text.as_str()),
-                            _ => None,
-                        })
-                        .collect(),
-                )
-            })
-            .collect()
+    use crate::test_support::{assert_contains, drain_events, within, ToolProcess};
+
+    #[track_caller]
+    fn assert_equals<A, E>(
+        actual: impl IntoIterator<Item = A>,
+        expected: impl IntoIterator<Item = E>,
+    ) where
+        A: std::fmt::Debug + PartialEq<E>,
+        E: std::fmt::Debug,
+    {
+        assert_eq!(
+            actual.into_iter().collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
     }
 
     fn captured_content(event: &serde_json::Value) -> &str {
@@ -1802,97 +1795,7 @@ mod tests {
         );
     }
 
-    #[track_caller]
-    fn assert_contains(actual: impl std::fmt::Display, expected: &str) {
-        assert!(
-            actual.to_string().contains(expected),
-            "expected {expected:?} in {actual}"
-        );
-    }
-
-    #[track_caller]
-    fn assert_equals<A, E>(
-        actual: impl IntoIterator<Item = A>,
-        expected: impl IntoIterator<Item = E>,
-    ) where
-        A: std::fmt::Debug + PartialEq<E>,
-        E: std::fmt::Debug,
-    {
-        assert_eq!(
-            actual.into_iter().collect::<Vec<_>>(),
-            expected.into_iter().collect::<Vec<_>>()
-        );
-    }
-
-    fn scripted_turn(events: impl IntoIterator<Item = MockStreamEvent>) -> Vec<MockStreamEvent> {
-        events
-            .into_iter()
-            .chain([MockStreamEvent::final_response_with_default_usage()])
-            .collect()
-    }
-
-    fn task_call(id: &str, kind: &str, prompt: &str) -> MockStreamEvent {
-        MockStreamEvent::tool_call(id, "Task", serde_json::json!({"kind":kind,"prompt":prompt}))
-    }
-
-    fn bash_call(id: &str, command: &str) -> MockStreamEvent {
-        MockStreamEvent::tool_call(id, "Bash", serde_json::json!({"command": command}))
-    }
-
-    fn read_call(id: &str, path: impl AsRef<std::path::Path>) -> MockStreamEvent {
-        MockStreamEvent::tool_call(id, "Read", serde_json::json!({"file_path": path.as_ref()}))
-    }
-
-    fn write_call(id: &str, path: impl AsRef<std::path::Path>, content: &str) -> MockStreamEvent {
-        MockStreamEvent::tool_call(
-            id,
-            "Write",
-            serde_json::json!({"file_path":path.as_ref(), "content":content}),
-        )
-    }
-
-    fn reply_turn(text: &str, summary: &str) -> Vec<MockStreamEvent> {
-        scripted_turn([MockStreamEvent::text(text), done_call("done1", summary)])
-    }
-
-    fn finished_turn(id: &str, summary: &str) -> Vec<MockStreamEvent> {
-        scripted_turn([done_call(id, summary)])
-    }
-
-    fn done_call(id: &str, summary: &str) -> MockStreamEvent {
-        MockStreamEvent::tool_call(id, "Done", serde_json::json!({"summary": summary}))
-    }
-
-    fn run_context(
-        cwd: Option<std::path::PathBuf>,
-        raw_path: Option<std::path::PathBuf>,
-    ) -> RunContext {
-        let mut ctx = test_ctx(cwd, raw_path);
-        set_idle_timeout(&mut ctx, 5.0);
-        ctx
-    }
-
-    /// Runs with a fresh cancellation token, default loop options, and an unattached session.
-    pub(super) async fn run_test_loop(
-        model: rig_core::driver::DynModel<Completion>,
-        prompt: &str,
-        ctx: RunContext,
-    ) -> Result<CompletedRun, ClientError> {
-        run_agent_loop(
-            model,
-            prompt,
-            ctx,
-            CancelToken::new(),
-            loop_opts(None),
-            InteractiveSession::unattached(),
-        )
-        .await
-    }
-
-    fn set_idle_timeout(ctx: &mut RunContext, seconds: f64) {
-        ctx.idle_timeout = seconds;
-        ctx.params.idle_timeout = Some(seconds);
-    }
+    pub(super) use crate::clients::agent::scripted::run_test_loop;
 
     use crate::test_support::drain_log_lines as drain_bus_log;
 
@@ -2249,9 +2152,8 @@ mod tests {
             .collect();
         token.cancel();
         for handle in handles {
-            tokio::time::timeout(Duration::from_secs(1), handle)
+            within(1, "cancelled waiter must wake", handle)
                 .await
-                .unwrap()
                 .unwrap();
         }
         assert!(token.is_cancelled());
@@ -2284,7 +2186,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn loop_idle_timeout_exhausts_timeout_retries() {
         let mut fixture = LoopFixture::new();
-        set_idle_timeout(&mut fixture.ctx, 0.05);
+        fixture.idle_timeout(0.05);
         let model = rig_core::driver::Model::new(
             rig_core::test_utils::MockScript::default(),
             PendingTransport,
@@ -2298,20 +2200,13 @@ mod tests {
     #[tokio::test]
     async fn loop_mid_tool_cancel_returns_runtime_without_waiting_for_tool() {
         let fixture = LoopFixture::new();
-        let marker = fixture.path.join("started");
-        let pidfile = fixture.path.join("pid");
+        let process = ToolProcess::new(&fixture.path);
 
-        // Record the PID and signal startup, then hang until join_all is dropped.
-        // Pure Bash avoids child processes leaking GNU Make jobserver pipes.
         let model = Scripted::new([scripted_turn([MockStreamEvent::tool_call(
             "c1",
             "Bash",
             serde_json::json!({
-                "command": format!(
-                    "echo $$ > {}; touch {}; while true; do :; done",
-                    pidfile.display(),
-                    marker.display()
-                ),
+                "command": process.command(),
                 "timeout": 3600
             }),
         )])])
@@ -2320,177 +2215,31 @@ mod tests {
         let handle = fixture.spawn_cancellable(model, "go", cancel.clone());
 
         // Wait until the Bash child has started so the loop is in Phase 2.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !marker.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("Bash tool should start");
-
-        let pid: u32 = std::fs::read_to_string(&pidfile)
-            .expect("pidfile should exist")
-            .trim()
-            .parse()
-            .expect("pidfile should hold a valid pid");
+        let pid = process.started().await;
 
         cancel.cancel();
 
         // Cancellation must not wait for the 3600s tool future.
-        let result = within_deadline(handle, "cancel must unblock the agent loop promptly")
+        let result = within(5, "cancel must unblock the agent loop promptly", handle)
             .await
             .unwrap();
-        assert!(
-            matches!(result, Err(ClientError::Cancelled)),
-            "expected Cancelled, got: {result:?}"
-        );
+        assert_cancelled(result, "expected Cancelled");
 
         // Dropping join_all must kill and reap the Bash child.
-        let reaped = tokio::time::timeout(Duration::from_secs(5), async {
-            while process_alive(pid) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        if reaped.is_err() {
-            // Best-effort cleanup on failure.
-            let _ = std::process::Command::new("kill")
-                .arg(pid.to_string())
-                .status();
-        }
+        process.assert_reaped(pid).await;
+    }
+
+    #[track_caller]
+    fn assert_file(path: &std::path::Path, expected: &str) {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[track_caller]
+    fn assert_cancelled(result: Result<CompletedRun, ClientError>, reason: &str) {
         assert!(
-            !process_alive(pid),
-            "Bash child pid {pid} should have been killed by the dropped tool future"
+            matches!(result, Err(ClientError::Cancelled)),
+            "{reason}: {result:?}"
         );
-    }
-
-    /// Returns true if a process with the given pid exists on this host.
-    fn process_alive(pid: u32) -> bool {
-        std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-
-    /// Keeps the workspace alive through execution and request inspection.
-    struct LoopFixture {
-        _sandbox: tempfile::TempDir,
-        pub path: std::path::PathBuf,
-        ctx: RunContext,
-        model: ScriptedModel,
-    }
-
-    impl LoopFixture {
-        fn new() -> Self {
-            let sandbox = tempfile::tempdir().unwrap();
-            let path = sandbox.path().to_path_buf();
-            Self {
-                ctx: run_context(Some(path.clone()), None),
-                _sandbox: sandbox,
-                path,
-                model: named_mock("mock", []),
-            }
-        }
-
-        fn file(&self, name: &str, content: &str) -> std::path::PathBuf {
-            let path = self.path.join(name);
-            std::fs::write(&path, content).unwrap();
-            path
-        }
-
-        fn artifacts(&mut self, paths: Vec<std::path::PathBuf>, budget: usize) {
-            self.ctx.expected_artifact_paths = paths;
-            self.ctx.reminder_budget = budget;
-            self.ctx.completion_nudge_budget = 0;
-        }
-
-        async fn finish_tools(
-            &mut self,
-            prompt: &str,
-            calls: impl IntoIterator<Item = MockStreamEvent>,
-            text: &str,
-        ) -> CompletedRun {
-            self.run(prompt, [scripted_turn(calls), reply_turn(text, "done")])
-                .await
-        }
-
-        async fn finish(&self, prompt: &str) -> CompletedRun {
-            self.run_with_opts(prompt, loop_opts(None)).await
-        }
-
-        async fn reply(&mut self, prompt: &str, text: &str, summary: &str) -> CompletedRun {
-            self.run(prompt, [reply_turn(text, summary)]).await
-        }
-
-        fn script_tools(&mut self, calls: impl IntoIterator<Item = MockStreamEvent>, text: &str) {
-            self.script([scripted_turn(calls), reply_turn(text, "done")]);
-        }
-
-        fn script(&mut self, turns: impl IntoIterator<Item = Vec<MockStreamEvent>>) {
-            let turns = turns
-                .into_iter()
-                .map(|events| {
-                    if events.is_empty() {
-                        vec![Step::Wait {
-                            started: Arc::new(tokio::sync::Notify::new()),
-                            release: Arc::new(tokio::sync::Notify::new()),
-                        }]
-                    } else {
-                        vec![Step::Events(events)]
-                    }
-                })
-                .collect::<Vec<_>>();
-            self.model = ScriptedModel::from_steps("mock", turns);
-        }
-
-        async fn run_with_opts(&self, prompt: &str, opts: LoopOpts<'_>) -> CompletedRun {
-            run_agent_loop(
-                self.model.clone().erase(),
-                prompt,
-                self.ctx.clone(),
-                CancelToken::new(),
-                opts,
-                InteractiveSession::unattached(),
-            )
-            .await
-            .unwrap()
-        }
-
-        async fn run(
-            &mut self,
-            prompt: &str,
-            turns: impl IntoIterator<Item = Vec<MockStreamEvent>>,
-        ) -> CompletedRun {
-            self.script(turns);
-            self.finish(prompt).await
-        }
-
-        fn spawn_cancellable(
-            &self,
-            model: DynModel<Completion>,
-            prompt: &'static str,
-            cancel: Arc<CancelToken>,
-        ) -> tokio::task::JoinHandle<Result<CompletedRun, ClientError>> {
-            tokio::spawn(run_agent_loop(
-                model,
-                prompt,
-                self.ctx.clone(),
-                cancel,
-                loop_opts(None),
-                InteractiveSession::unattached(),
-            ))
-        }
-
-        fn spawn(
-            &self,
-            prompt: &'static str,
-        ) -> tokio::task::JoinHandle<Result<CompletedRun, ClientError>> {
-            self.spawn_cancellable(self.model.clone().erase(), prompt, CancelToken::new())
-        }
     }
 
     #[tokio::test]
@@ -2502,7 +2251,7 @@ mod tests {
             .await;
         assert_eq!(result.exit_code, 0);
         assert_text(&result, "wrote it");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        assert_file(&target, "hello");
         let events = result.events.unwrap();
         assert!(!captured_kind(&events, "tool_use").is_empty());
         assert!(!captured_kind(&events, "tool_result").is_empty());
@@ -2637,64 +2386,6 @@ mod tests {
             "tool call must survive into the replay");
     }
 
-    /// Retry 429s in place, preserving history and counting only completed turns.
-    #[tokio::test(start_paused = true)]
-    async fn loop_429_retries_same_turn_without_losing_history() {
-        let fixture = retry_after_read(|dir| {
-            vec![
-                MockStreamEvent::text("partial"),
-                write_call("w1", dir.join("side.txt"), "x"),
-                MockStreamEvent::error("http://429: slow down"),
-            ]
-        })
-        .await;
-        // Discard partial text and tools from the aborted 429 turn.
-        assert!(
-            !fixture.path.join("side.txt").exists(),
-            "aborted turn's Write must not have executed"
-        );
-
-        // The final retry must retain turn 0's Read result.
-        fixture.assert_request_text(2, "x.txt");
-    }
-
-    /// Fail encode once with a retryable request error, then delegate to MockScript.
-    #[derive(Clone)]
-    struct FailingOnceWire {
-        inner: rig_core::test_utils::MockScript,
-        failed: Arc<AtomicBool>,
-    }
-
-    impl rig_core::wire::Wire for FailingOnceWire {
-        type Op = Completion;
-        type Payload = CompletionRequest;
-        type Frame = rig_core::test_utils::MockFrame;
-        type Event = rig_core::test_utils::MockFrame;
-        type Reassembler = rig_core::test_utils::MockDocument;
-        type Decoder<'id> = rig_core::test_utils::MockDecoder<'id>;
-
-        fn describe(&self) -> rig_core::wire::Descriptor<'_> {
-            self.inner.describe()
-        }
-
-        fn encode(
-            &self,
-            request: rig_core::wire::Request<Self>,
-            mode: rig_core::wire::Mode,
-        ) -> Result<Self::Payload, rig_core::error::EncodeError> {
-            if !self.failed.swap(true, Ordering::SeqCst) {
-                return Err(rig_core::error::EncodeError::request(
-                    "transient encode failure",
-                ));
-            }
-            self.inner.encode(request, mode)
-        }
-
-        fn decoder<'id>(&self) -> Self::Decoder<'id> {
-            self.inner.decoder()
-        }
-    }
-
     /// Stream-open errors must retry in place, distinct from mid-stream failures.
     #[tokio::test(start_paused = true)]
     async fn loop_immediate_stream_error_retries_same_turn() {
@@ -2702,10 +2393,9 @@ mod tests {
         let transport = Scripted::new([finished_turn("done1", "done")]);
         let requests = transport.clone();
         let model = rig_core::driver::Model::new(
-            FailingOnceWire {
-                inner: rig_core::test_utils::MockScript::default(),
-                failed: Arc::new(AtomicBool::new(false)),
-            },
+            super::super::scripted::ReportedFailureWire::failing_once(Arc::new(AtomicBool::new(
+                true,
+            ))),
             transport,
         )
         .erase();
@@ -2747,17 +2437,16 @@ mod tests {
         );
         // Headless producers are independent of whichever interactive target is current.
         let mut fixture = LoopFixture::new();
-        fixture.ctx = test_ctx(None, None);
+        fixture.configure(|ctx| *ctx = test_ctx(None, None));
         fixture.script([
             vec![E::text("before retry"), E::error("http://429: slow down")],
             scripted_turn([E::text("after retry"), done_call("done", "done")]),
         ]);
-        fixture.ctx.params.gremlin_id = Some(run);
-        fixture.ctx.params.output_corr_id = Some(route.clone());
-        assert_eq!(
-            fixture.ctx.params.clone().output_corr_id,
-            Some(route.clone())
-        );
+        fixture.configure(|ctx| {
+            ctx.params.gremlin_id = Some(run);
+            ctx.params.output_corr_id = Some(route.clone());
+            assert_eq!(ctx.params.clone().output_corr_id, Some(route.clone()));
+        });
         let handle = fixture.spawn("finish");
         let mut saw_retry = false;
         while !saw_retry {
@@ -2774,7 +2463,7 @@ mod tests {
         assert_eq!(fixture.model.requests().len(), 2);
         let mut saw_usage = false;
         let mut saw_text = false;
-        while let Ok(event) = rx.try_recv() {
+        for event in drain_events(&mut rx) {
             assert_eq!(event.corr_id(), &route);
             saw_usage |= matches!(event.kind(), EventKind::TokenUsage { .. });
             saw_text |= matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("after retry"));
@@ -2812,17 +2501,7 @@ mod tests {
                     .reasoning_tokens(5),
             ),
         ]]);
-        fixture.ctx = test_ctx(None, None);
-        fixture.ctx.params.gremlin_id = Some(run);
-        fixture.ctx.params.usage_baseline = Some(UsageStats {
-            prompt_tokens: Some(1000),
-            completion_tokens: Some(2000),
-            cached_input_tokens: Some(3000),
-            cache_creation_input_tokens: Some(4000),
-            reasoning_tokens: Some(5000),
-            turns: 7,
-        });
-        assert_eq!(fixture.ctx.params.clone().usage_baseline.unwrap().turns, 7);
+        fixture.baseline(&run);
         let completed = fixture.finish("finish").await;
         assert_text(&completed, "final prose");
         assert_summary(&completed, "separate summary");
@@ -2832,8 +2511,12 @@ mod tests {
             usage_tokens(&local),
             [Some(100), Some(20), Some(30), Some(40), Some(5)],
         );
+        assert_baseline_events(&mut rx, &local);
+    }
+
+    fn assert_baseline_events(rx: &mut ReceiverHalf<EventKind>, local: &UsageStats) {
         let mut seen = [false; 3];
-        while let Ok(event) = rx.try_recv() {
+        for event in drain_events(rx) {
             let usage = match event.kind() {
                 EventKind::Done {
                     text,
@@ -2865,7 +2548,7 @@ mod tests {
             assert_eq!(usage.turns, 8);
             assert_equals(
                 usage_tokens(usage),
-                usage_tokens(&local)
+                usage_tokens(local)
                     .into_iter()
                     .zip([1000, 2000, 3000, 4000, 5000])
                     .map(|(local, baseline)| Some(baseline + local.unwrap_or(0))),
@@ -2897,7 +2580,7 @@ mod tests {
     async fn cancel_during_backoff(events: Vec<MockStreamEvent>, timeout: f64) {
         let mut fixture = LoopFixture::new();
         fixture.script([events]);
-        set_idle_timeout(&mut fixture.ctx, timeout);
+        fixture.idle_timeout(timeout);
         let cancel = CancelToken::new();
         let handle =
             fixture.spawn_cancellable(fixture.model.clone().erase(), "boom", cancel.clone());
@@ -2905,16 +2588,19 @@ mod tests {
         cancel.cancel();
         tokio::time::advance(Duration::from_millis(500)).await;
         let result = handle.await.unwrap();
-        assert!(
-            matches!(result, Err(ClientError::Cancelled)),
-            "expected cancellation, got: {result:?}"
-        );
+        assert_cancelled(result, "expected cancellation");
     }
 
     /// Cancellation must interrupt the turn-level backoff.
     #[tokio::test(start_paused = true)]
     async fn loop_429_backoff_observes_cancellation() {
         cancel_during_backoff(vec![MockStreamEvent::error("http://429: slow down")], 5.0).await;
+    }
+
+    /// Cancellation must interrupt the timeout backoff.
+    #[tokio::test(start_paused = true)]
+    async fn loop_timeout_backoff_observes_cancellation() {
+        cancel_during_backoff(vec![], 0.1).await;
     }
 
     /// Exhausted 429 retries must surface as RetryExhausted, not a transient error.
@@ -2939,7 +2625,7 @@ mod tests {
             failed,
             reply_turn("recovered", "done"),
         ]);
-        set_idle_timeout(&mut fixture.ctx, 0.1);
+        fixture.idle_timeout(0.1);
         let handle = fixture.spawn("read then finish");
         let result = advance_loop(handle, 5).await.unwrap();
         assert_text(&result, "recovered");
@@ -2948,16 +2634,28 @@ mod tests {
         fixture
     }
 
+    /// Retry 429s in place, preserving history and counting only completed turns.
+    #[tokio::test(start_paused = true)]
+    async fn loop_429_retries_same_turn_without_losing_history() {
+        let fixture = retry_after_read(|dir| {
+            vec![
+                MockStreamEvent::text("partial"),
+                write_call("w1", dir.join("side.txt"), "x"),
+                MockStreamEvent::error("http://429: slow down"),
+            ]
+        })
+        .await;
+        assert!(
+            !fixture.path.join("side.txt").exists(),
+            "aborted turn's Write must not have executed"
+        );
+        fixture.assert_request_text(2, "x.txt");
+    }
+
     /// Timeout retries preserve history and count only completed turns.
     #[tokio::test(start_paused = true)]
     async fn loop_timeout_retries_same_turn_without_losing_history() {
         retry_after_read(|_| vec![]).await;
-    }
-
-    /// Cancellation must interrupt the timeout backoff.
-    #[tokio::test(start_paused = true)]
-    async fn loop_timeout_backoff_observes_cancellation() {
-        cancel_during_backoff(vec![], 0.1).await;
     }
 
     #[tokio::test]
@@ -2965,9 +2663,7 @@ mod tests {
         assert_done_response("here is my full answer", "answered the question").await;
     }
 
-    /// When the model calls `Done(summary)` without streaming any text, the
-    /// summary still becomes the response (existing fallback preserved), and
-    /// is also carried as the distinct summary field.
+    /// Without streamed text, the summary is the response fallback and distinct summary.
     #[tokio::test]
     async fn loop_done_summary_fallback_when_no_streamed_text() {
         assert_done_response("", "did the thing").await;
@@ -3016,10 +2712,9 @@ mod tests {
     #[tokio::test]
     async fn loop_writes_audit_jsonl() {
         let mut fixture = LoopFixture::new();
-        fixture.ctx = run_context(
-            Some(fixture.path.clone()),
-            Some(fixture.path.join("run.jsonl")),
-        );
+        let path = fixture.path.clone();
+        fixture
+            .configure(|ctx| *ctx = run_context(Some(path.clone()), Some(path.join("run.jsonl"))));
         let target = fixture.path.join("out.txt");
         fixture
             .finish_tools("write", [write_call("c1", &target, "x")], "ok")
@@ -3065,7 +2760,7 @@ mod tests {
             "OK"
         );
         assert_tool_fields(&events, "tool_result", "tool_use_id", &["r1", "w1", "b1"]);
-        assert_eq!(std::fs::read_to_string(&write_file).unwrap(), "mixed");
+        assert_file(&write_file, "mixed");
     }
 
     fn assert_result_contents(events: &[serde_json::Value], expected: &[&str]) {
@@ -3089,7 +2784,6 @@ mod tests {
 
     #[tokio::test]
     async fn loop_no_system_preamble_injected() {
-        // With no system_prompt set, the harness must not inject a preamble.
         let fixture = preamble_scenario(None).await;
         for req in fixture.model.requests() {
             assert!(
@@ -3106,7 +2800,7 @@ mod tests {
 
     async fn preamble_scenario(prompt: Option<&str>) -> LoopFixture {
         let mut fixture = LoopFixture::new();
-        fixture.ctx.params.system_prompt = prompt.map(str::to_owned);
+        fixture.configure(|ctx| ctx.params.system_prompt = prompt.map(str::to_owned));
         assert_text(&fixture.reply("hi", "ok", "done").await, "ok");
         assert!(!fixture.model.requests().is_empty());
         fixture
@@ -3117,7 +2811,6 @@ mod tests {
         let mut fixture = LoopFixture::new();
         let target = fixture.path.join("expected.md");
         fixture.artifacts(vec![target.clone()], 1);
-
         let turns = [
             reply_turn("here is the content", "done"),
             scripted_turn([write_call("c1", &target, "written after reminder")]),
@@ -3125,10 +2818,7 @@ mod tests {
         ];
         let result = fixture.run("write", turns).await;
         assert_text(&result, "done");
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            "written after reminder"
-        );
+        assert_file(&target, "written after reminder");
     }
 
     #[tokio::test]
@@ -3136,11 +2826,9 @@ mod tests {
         let mut fixture = LoopFixture::new();
         let target = fixture.path.join("never-written.md");
         fixture.artifacts(vec![target.clone()], 1);
-
         let result = fixture
             .run("write", ["first try", "still no write"].map(text_turn))
             .await;
-        // Returns normally — file is still missing (Python verify_produced catches it).
         assert_text(&result, "still no write");
         assert!(!target.exists());
     }
@@ -3148,17 +2836,12 @@ mod tests {
     #[tokio::test]
     async fn completion_nudge_then_done() {
         let mut fixture = LoopFixture::new();
-        fixture.ctx.completion_nudge_budget = 1;
-
-        let result = fixture
-            .run(
-                "do it",
-                [
-                    text_turn("thinking..."),
-                    reply_turn("all done", "completed task"),
-                ],
-            )
-            .await;
+        fixture.nudge_budget(1);
+        let turns = [
+            text_turn("thinking..."),
+            reply_turn("all done", "completed task"),
+        ];
+        let result = fixture.run("do it", turns).await;
         assert_text(&result, "all done");
         assert_eq!(fixture.model.requests().len(), 2);
         let events = result.events.unwrap();
@@ -3186,7 +2869,7 @@ mod tests {
             reply_turn("done", "done after fix"),
         ];
         let result = fixture.run("write", turns).await;
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        assert_file(&target, "hello");
         assert_text(&result, "done");
         let events = result.events.unwrap();
         assert!(
@@ -3218,66 +2901,45 @@ mod tests {
     impl LoopFixture {
         async fn check_stage_calls(
             &mut self,
-            budget: usize,
-            paths: Vec<std::path::PathBuf>,
+            stage: (usize, Vec<std::path::PathBuf>, Vec<DoneVerdict>),
             turns: impl IntoIterator<Item = Vec<MockStreamEvent>>,
             requests: Option<usize>,
-            expected_calls: usize,
             reason: &str,
-        ) {
-            let (mut check, calls) =
-                counting_check((0..expected_calls).map(|_| DoneVerdict::Accept).collect());
-            check.outputs = paths.into_iter().map(native_output).collect();
+        ) -> CompletedRun {
+            let (budget, paths, verdicts) = stage;
+            let expected_calls = verdicts.len();
+            let (check, calls) = counting_check(paths, verdicts);
             self.assess(budget, check);
-            self.run("go", turns).await;
+            let run = self.run("go", turns).await;
             if let Some(count) = requests {
                 self.assert_request_count(count, reason);
             }
             assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{reason}");
-        }
-    }
-
-    fn native_output(path: std::path::PathBuf) -> DoneOutput {
-        DoneOutput {
-            key: "k".into(),
-            uri: "artifact://k".into(),
-            path,
+            run
         }
     }
 
     async fn rejected_done(
-        turns: impl IntoIterator<Item = Vec<MockStreamEvent>>,
+        rejected: impl IntoIterator<Item = Vec<MockStreamEvent>>,
+        final_id: &str,
         requests: Option<usize>,
         reason: &str,
     ) {
+        let turns = rejected.into_iter().chain([done_turn(final_id)]);
+        let stage = (0, vec![], vec![DoneVerdict::Accept]);
         LoopFixture::new()
-            .check_stage_calls(0, vec![], turns, requests, 1, reason)
+            .check_stage_calls(stage, turns, requests, reason)
             .await;
-    }
-
-    #[tokio::test]
-    async fn mixed_done_does_not_invoke_stage_check() {
-        let _env = crate::test_support::EnvGuard::lock();
-        let sandbox = tempfile::tempdir().unwrap();
-        let target = sandbox.path().join("w.txt");
-        rejected_done(
-            [
-                scripted_turn([write_call("c1", &target, "x"), done_call("d1", "all done")]),
-                done_turn("d2"),
-            ],
-            None,
-            "mixed Done is not assessed",
-        )
-        .await;
     }
 
     #[tokio::test]
     async fn duplicate_done_is_rejected_before_stage_check() {
         rejected_done(
-            [
-                scripted_turn([done_call("d1", "all done"), done_call("d2", "all done")]),
-                done_turn("solo"),
-            ],
+            [scripted_turn([
+                done_call("d1", "all done"),
+                done_call("d2", "all done"),
+            ])],
+            "solo",
             Some(2),
             "duplicate Done must retry",
         )
@@ -3290,217 +2952,15 @@ mod tests {
             [
                 scripted_turn([task_call("t1", "Scout", "look")]),
                 reply_turn("found", "all done"),
-                done_turn("outer"),
             ],
+            "outer",
             None,
             "only the outer Done is assessed",
         )
         .await;
     }
 
-    #[tokio::test]
-    async fn text_only_reminds_for_required_only_and_never_calls_check() {
-        let mut fixture = LoopFixture::new();
-        for (paths, texts, reason) in [
-            (
-                vec![fixture.path.join("required.md")],
-                &["a", "b"][..],
-                "one artifact reminder",
-            ),
-            (vec![], &["a"][..], "no reminder for optional-only"),
-        ] {
-            fixture
-                .check_stage_calls(
-                    1,
-                    paths,
-                    texts.iter().map(|text| text_turn(text)),
-                    Some(texts.len()),
-                    0,
-                    reason,
-                )
-                .await;
-        }
-    }
-
-    #[tokio::test]
-    async fn sibling_same_named_file_does_not_satisfy_and_nothing_is_created() {
-        let mut fixture = LoopFixture::new();
-        let mine = fixture.path.join("mine");
-        let sibling = fixture.path.join("sibling");
-        std::fs::create_dir_all(&mine).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        std::fs::write(sibling.join("out.txt"), "other").unwrap();
-        fixture.ctx.params.cwd = Some(mine.clone());
-        fixture
-            .check_stage_calls(
-                1,
-                vec![mine.join("out.txt")],
-                [done_turn("d1"), done_turn("d2")],
-                Some(2),
-                0,
-                "first Done was sent back",
-            )
-            .await;
-        assert!(
-            !mine.join("out.txt").exists(),
-            "presence check creates nothing"
-        );
-        assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn stage_without_outputs_or_function_completes_on_first_done() {
-        let mut fixture = LoopFixture::assessed(3, assessment(None));
-        fixture.run("go", [done_turn("d")]).await;
-        fixture.assert_request_count(1, "stage completes on first Done");
-    }
-
-    /// A single message can request at most the Task fan-out cap; the excess
-    /// short-circuit instead of spawning more child loops.
-    #[tokio::test]
-    async fn task_calls_are_capped_per_message() {
-        let mut fixture = LoopFixture::new();
-
-        let cap = tools::max_per_message("Task").expect("Task must be capped");
-        let over = cap + 1;
-        let turn = scripted_turn(
-            (0..over).map(|i| task_call(&format!("c{i}"), "Scout", &format!("p{i}"))),
-        );
-        // Each permitted Task runs a nested loop, so script enough text turns
-        // for all of them plus the outer loop's wrap-up turn.
-        let mut turns = vec![turn];
-        turns.extend((0..over + 1).map(|_| reply_turn("ok", "done")));
-        fixture.run("fan out", turns).await;
-
-        let reqs = fixture.model.requests();
-        // The outer loop's second request carries every Task result.
-        let results = request_tool_results(reqs.last().unwrap());
-        assert_eq!(results.len(), over, "every call must get a result");
-        let rejected = results.iter().filter(|r| r.contains("at most")).count();
-        assert_eq!(rejected, 1, "only the call past the cap is rejected");
-    }
-
-    /// A `task-models` entry matching the task's `kind` must swap in the
-    /// model the factory builds, and nothing else about the Task call changes.
-    #[tokio::test]
-    async fn task_models_override_selects_the_task_model() {
-        let mut fixture = LoopFixture::new();
-        // The overridden model is the one that actually answers the task.
-        let child = scout_model();
-        let selected = task_model(&child, None, None);
-        let factory: super::super::task::TaskModelFactory =
-            crate::clients::agent::task_models::sync_factory(move |spec: &str| {
-                assert_eq!(spec, "openai/mini", "factory receives the matched spec");
-                Ok(selected.clone())
-            });
-
-        fixture.ctx.params.task_models = Some(
-            super::super::task::TaskModelSelector::new(
-                HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
-                factory,
-            )
-            .expect("a configured task-models map yields a selector"),
-        );
-        fixture.script_task("look around");
-        fixture.finish("go").await;
-
-        // The overridden model ran the task and its reply came back verbatim.
-        assert!(
-            !child.requests().is_empty(),
-            "the task-models model must be the one that ran the Task"
-        );
-        let reqs = fixture.model.requests();
-        let results = request_tool_results(reqs.last().unwrap());
-        let task_result = first_matching!(results, text if text.contains("scout result") => text,
-            "task result must reach the parent history");
-        assert_contains(task_result, "# Scout");
-    }
-
-    use super::super::{task::TaskModel, task_models::TaskModelSelector};
-    use crate::clients::{backend::Backend, compaction::ResolvedRequestContext};
-
-    // Observe the context consumed by real render_turn auto-compaction.
-    struct ContextProbe {
-        provider: &'static str,
-        seen: Arc<std::sync::Mutex<Vec<ResolvedRequestContext>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::clients::backend::Backend for ContextProbe {
-        async fn run(
-            &self,
-            _: crate::clients::backend::RunParams,
-            _: InteractiveSession,
-        ) -> Result<crate::clients::protocol::CompletedRun, ClientError> {
-            unreachable!("compaction observer must not run a model")
-        }
-        fn model(&self) -> &str {
-            "mock"
-        }
-        fn name(&self) -> &'static str {
-            self.provider
-        }
-        fn supports_compaction(&self) -> bool {
-            true
-        }
-        async fn compact(
-            &self,
-            messages: &[Message],
-            context: &ResolvedRequestContext,
-            _: Option<&str>,
-        ) -> Result<Option<crate::clients::protocol::CompactionResult>, ClientError> {
-            assert!(!messages.is_empty());
-            assert_eq!(context.provider, self.provider);
-            // A phase may compact repeatedly as tool turns accumulate. Keep
-            // its first observation, but never merge parent/child/parent phases.
-            let mut seen = self.seen.lock().unwrap();
-            let attribution = context.usage_attribution.as_ref().unwrap();
-            if seen.last().is_none_or(|last| {
-                last.usage_attribution.as_ref().unwrap().agent_id != attribution.agent_id
-            }) {
-                seen.push(context.clone());
-            }
-            Ok(Some(crate::clients::protocol::CompactionResult {
-                block: Some(crate::clients::protocol::CompactionBlock {
-                    content: "summary".into(),
-                    signature: "test-signature".into(),
-                    encrypted_content: None,
-                    tool_changes: None,
-                }),
-                input_tokens: Some(1),
-                output_tokens: Some(1),
-            }))
-        }
-    }
-
-    fn task_model(
-        child: &ScriptedModel,
-        backend: Option<Arc<dyn Backend>>,
-        max_tokens: Option<u64>,
-    ) -> TaskModel {
-        TaskModel {
-            model: child.clone().erase(),
-            backend,
-            temperature: None,
-            max_tokens,
-            extra: None,
-            preserve_reasoning: None,
-        }
-    }
-
-    fn task_selector(
-        kind: crate::task_kind::TaskKind,
-        child: &ScriptedModel,
-        backend: Option<Arc<dyn Backend>>,
-        max_tokens: Option<u64>,
-    ) -> Option<TaskModelSelector> {
-        use super::super::task_models::{sync_factory, TaskModelSelector};
-        let selected = task_model(child, backend, max_tokens);
-        TaskModelSelector::new(
-            HashMap::from([(kind, "test/model".into())]),
-            sync_factory(move |_| Ok(selected.clone())),
-        )
-    }
+    use crate::clients::backend::Backend;
 
     #[tokio::test(flavor = "current_thread")]
     async fn task_child_request_context_uses_selected_backend() {
@@ -3564,15 +3024,17 @@ mod tests {
             // Seed positive usage too: history alone does not trigger compaction.
             conv.record_turn("seed reply", &[], &[], Some(1), None);
             conv.set_next_prompt("go");
-            fixture.ctx.params.task_models = task_selector(
+            fixture.task_models(task_selector(
                 if mapped { kind } else { TaskKind::Scout },
                 &child,
                 Some(backend("child")),
                 None,
-            );
-            fixture.ctx.params.prepopulated_conversation = conv.clone_box();
-            fixture.ctx.prepopulated_conversation = Box::new(conv);
-            fixture.run_with_opts("go", loop_opts(None)).await;
+            ));
+            fixture.configure(|ctx| {
+                ctx.params.prepopulated_conversation = conv.clone_box();
+                ctx.prepopulated_conversation = Box::new(conv);
+            });
+            fixture.finish("go").await;
             let contexts = seen.lock().unwrap();
             assert_eq!(contexts.len(), 3, "parent, child, parent for {kind}");
             assert_eq!(contexts[0].provider, "parent");
@@ -3582,27 +3044,6 @@ mod tests {
     }
 
     // ── max_tokens propagation tests ─────────────────────────────────
-
-    #[tokio::test]
-    async fn max_tokens_set_on_every_turn() {
-        let mut fixture = LoopFixture::new();
-        fixture.script_tools([read_call("c1", "/dev/null")], "done");
-        fixture.run_with_opts("go", token_opts(Some(8192))).await;
-        assert_request_field(&fixture.model, |r| r.max_tokens, Some(8192));
-    }
-
-    /// When `LoopOpts.max_tokens` is `None`, the `CompletionRequest`
-    /// must leave `max_tokens` unset.
-    #[tokio::test]
-    async fn max_tokens_none_leaves_field_unset() {
-        let mut fixture = LoopFixture::new();
-        fixture.run("go", [reply_turn("ok", "done")]).await;
-        assert_request_field(&fixture.model, |r| r.max_tokens, None);
-    }
-
-    fn scout_model() -> ScriptedModel {
-        named_mock("scout", [reply_turn("scout result", "scout result")])
-    }
 
     fn done_turn(id: &str) -> Vec<MockStreamEvent> {
         finished_turn(id, "all done")
@@ -3633,12 +3074,276 @@ mod tests {
         [fixture.model, child]
     }
 
-    /// When `max_tokens` is set, it propagates through the Task runner
-    /// to every nested agent loop turn.
+    async fn run_history_loop(prefix: &str, conversation: Box<dyn Conversation>) -> CompletedRun {
+        let mut fixture = LoopFixture::new().identified(prefix);
+        fixture.conversation(conversation);
+        fixture.reply("go", "finished", "implemented the fix").await
+    }
+
+    #[track_caller]
+    fn assert_text(run: &CompletedRun, expected: &str) {
+        assert_eq!(run.text_result.as_deref(), Some(expected));
+    }
+
+    #[track_caller]
+    fn assert_summary(run: &CompletedRun, expected: &str) {
+        assert_eq!(run.summary.as_deref(), Some(expected));
+    }
+
+    fn text_turn(text: &str) -> Vec<MockStreamEvent> {
+        scripted_turn([MockStreamEvent::text(text)])
+    }
+
+    fn done_history(run: &CompletedRun) -> Vec<Message> {
+        let messages = run
+            .conversation
+            .as_ref()
+            .expect("Done run must return conversation")
+            .messages();
+        let user = |m| user_content(m).is_some();
+        assert!(!messages.windows(2).any(|p| user(&p[0]) && user(&p[1])));
+        messages
+    }
+
+    fn user_content(message: &Message) -> Option<&[UserContent]> {
+        match message {
+            Message::User { content } => Some(content.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn ledger_text(content: &UserContent) -> Option<&str> {
+        match content {
+            UserContent::Text(text) if text.text.starts_with("[turn ") => Some(&text.text),
+            _ => None,
+        }
+    }
+
+    #[track_caller]
+    fn assert_done_ledger(run: &CompletedRun, summary: &str) {
+        let messages = done_history(run);
+        let entries = messages.iter().filter_map(user_content).flatten();
+        assert!(entries
+            .filter_map(ledger_text)
+            .any(|text| text.contains(summary)));
+    }
+
+    fn is_tool_result(content: &UserContent) -> bool {
+        matches!(content, UserContent::ToolResult(_))
+    }
+
+    fn done_positions(messages: &[Message]) -> Vec<usize> {
+        let positions: Vec<_> = messages.iter().enumerate().filter_map(|(index, message)| {
+            matches!(message, Message::Assistant(msg) if msg.content.iter().any(
+                |content| matches!(content, AssistantContent::ToolCall(call) if call.function.name == "Done")
+            )).then_some(index)
+        }).collect();
+        assert!(!positions.is_empty(), "missing Done tool_use");
+        positions
+    }
+
+    // ── native done assessment ────────────────────────────────────────────
+
+    fn assessment(check: Option<DoneCheck>) -> DoneAssessment {
+        DoneAssessment {
+            outputs: vec![],
+            check,
+            artifact: None,
+        }
+    }
+
+    fn counting_check(
+        paths: Vec<std::path::PathBuf>,
+        verdicts: Vec<DoneVerdict>,
+    ) -> (DoneAssessment, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let verdicts = std::sync::Mutex::new(verdicts.into_iter());
+        let check = DoneCheck::new(move |ctx| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(ctx.summary, "all done");
+            let verdict = verdicts.lock().unwrap().next().expect(
+                "done check invoked unexpectedly (no verdicts scripted or all verdicts consumed)",
+            );
+            async move { verdict }
+        });
+        let mut assessment = assessment(Some(check));
+        assessment.outputs = paths
+            .into_iter()
+            .map(|path| DoneOutput {
+                key: "k".into(),
+                uri: "artifact://k".into(),
+                path,
+            })
+            .collect();
+        (assessment, calls)
+    }
+
+    async fn assessed_run(budget: usize, diagnostic: &str) -> LoopFixture {
+        let mut verdicts = vec![DoneVerdict::Retry(diagnostic.into())];
+        verdicts.extend((0..budget).map(|_| DoneVerdict::Accept));
+        let turns = (0..verdicts.len()).map(|i| done_turn(&format!("d{i}")));
+        let mut fixture = LoopFixture::new();
+        let stage = (budget, vec![], verdicts);
+        let run = fixture
+            .check_stage_calls(stage, turns, None, "scripted verdicts consumed")
+            .await;
+        assert_summary(&run, "all done");
+        fixture
+    }
+
+    fn drain_kinds(rx: &mut ReceiverHalf<EventKind>) -> Vec<EventKind> {
+        crate::test_support::drain_events(rx)
+            .into_iter()
+            .map(|event| event.into_kind())
+            .collect()
+    }
+
+    fn assert_no_done_event(rx: &mut ReceiverHalf<EventKind>) {
+        let events = drain_kinds(rx);
+        assert!(events.iter().all(|e| !matches!(e, EventKind::Done { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, EventKind::PromptRequest { .. })));
+    }
+
+    #[tokio::test]
+    async fn mixed_done_does_not_invoke_stage_check() {
+        let _env = crate::test_support::EnvGuard::lock();
+        let sandbox = tempfile::tempdir().unwrap();
+        let target = sandbox.path().join("w.txt");
+        let turn = scripted_turn([write_call("c1", &target, "x"), done_call("d1", "all done")]);
+        rejected_done([turn], "d2", None, "mixed Done is not assessed").await;
+    }
+
+    #[tokio::test]
+    async fn text_only_reminds_for_required_only_and_never_calls_check() {
+        let mut fixture = LoopFixture::new();
+        for required in [true, false] {
+            let paths = required
+                .then(|| fixture.path.join("required.md"))
+                .into_iter()
+                .collect();
+            let texts = if required { vec!["a", "b"] } else { vec!["a"] };
+            let requests = Some(texts.len());
+            fixture
+                .check_stage_calls(
+                    (1, paths, vec![]),
+                    texts.into_iter().map(text_turn),
+                    requests,
+                    "remind for required outputs only; never assess text",
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_same_named_file_does_not_satisfy_and_nothing_is_created() {
+        let mut fixture = LoopFixture::new();
+        let mine = fixture.path.join("mine");
+        let sibling = fixture.path.join("sibling");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("out.txt"), "other").unwrap();
+        fixture.configure(|ctx| ctx.params.cwd = Some(mine.clone()));
+        let stage = (1, vec![mine.join("out.txt")], vec![]);
+        let turns = [done_turn("d1"), done_turn("d2")];
+        fixture
+            .check_stage_calls(stage, turns, Some(2), "first Done was sent back")
+            .await;
+        assert!(
+            !mine.join("out.txt").exists(),
+            "presence check creates nothing"
+        );
+        assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stage_without_outputs_or_function_completes_on_first_done() {
+        let mut fixture = LoopFixture::assessed(3, assessment(None));
+        fixture.run("go", [done_turn("d")]).await;
+        fixture.assert_request_count(1, "stage completes on first Done");
+    }
+
+    /// A single message can request at most the Task fan-out cap; the excess
+    /// short-circuit instead of spawning more child loops.
+    #[tokio::test]
+    async fn task_calls_are_capped_per_message() {
+        let mut fixture = LoopFixture::new();
+
+        let cap = tools::max_per_message("Task").expect("Task must be capped");
+        let over = cap + 1;
+        let turn = scripted_turn(
+            (0..over).map(|i| task_call(&format!("c{i}"), "Scout", &format!("p{i}"))),
+        );
+        // Each permitted Task runs a nested loop, so script enough text turns
+        // for all of them plus the outer loop's wrap-up turn.
+        let mut turns = vec![turn];
+        turns.extend((0..over + 1).map(|_| reply_turn("ok", "done")));
+        fixture.run("fan out", turns).await;
+
+        let reqs = fixture.model.requests();
+        // The outer loop's second request carries every Task result.
+        let results = request_tool_results(reqs.last().unwrap());
+        assert_eq!(results.len(), over, "every call must get a result");
+        let rejected = results.iter().filter(|r| r.contains("at most")).count();
+        assert_eq!(rejected, 1, "only the call past the cap is rejected");
+    }
+
+    #[tokio::test]
+    async fn task_models_override_selects_the_task_model() {
+        let mut fixture = LoopFixture::new();
+        let child = named_mock("scout", [reply_turn("scout result", "scout result")]);
+        let selected = super::super::scripted::task_model(&child, None, None);
+        fixture.task_models(super::super::task_models::TaskModelSelector::new(
+            std::collections::HashMap::from([(
+                crate::task_kind::TaskKind::Scout,
+                "openai/mini".to_string(),
+            )]),
+            super::super::task_models::sync_factory(move |spec| {
+                assert_eq!(spec, "openai/mini", "factory receives the matched spec");
+                Ok(selected.clone())
+            }),
+        ));
+        fixture.script_task("look around");
+        fixture.finish("go").await;
+        assert!(
+            !child.requests().is_empty(),
+            "the task-models model must be the one that ran the Task"
+        );
+        let reqs = fixture.model.requests();
+        let results = request_tool_results(reqs.last().unwrap());
+        let task_result = first_matching!(results, text if text.contains("scout result") => text,
+            "task result must reach the parent history");
+        assert_contains(task_result, "# Scout");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_set_on_every_turn() {
+        let mut fixture = LoopFixture::new();
+        fixture.script_tools([read_call("c1", "/dev/null")], "done");
+        fixture.run_with_opts("go", token_opts(Some(8192))).await;
+        assert_request_field(&fixture.model, |r| r.max_tokens, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn max_tokens_none_leaves_field_unset() {
+        let mut fixture = LoopFixture::new();
+        fixture.run("go", [reply_turn("ok", "done")]).await;
+        assert_request_field(&fixture.model, |r| r.max_tokens, None);
+    }
+
     #[tokio::test]
     async fn max_tokens_propagates_to_nested_task() {
         for model in task_request_models(Some(8192)).await {
             assert_request_field(&model, |r| r.max_tokens, Some(8192));
+        }
+    }
+
+    #[tokio::test]
+    async fn temperature_is_never_set() {
+        for model in task_request_models(None).await {
+            assert_request_field(&model, |r| r.temperature, None);
         }
     }
 
@@ -3691,21 +3396,11 @@ mod tests {
             "parent ToolResult id must stay unprefixed");
     }
 
-    /// Regression: the agent loop must never inject a `temperature` field on
-    /// its own. No `LoopOpts` knob exists for it, so every request — parent
-    /// loop and nested Task alike — must leave `temperature` unset.
-    #[tokio::test]
-    async fn temperature_is_never_set() {
-        for model in task_request_models(None).await {
-            assert_request_field(&model, |r| r.temperature, None);
-        }
-    }
-
     #[tokio::test]
     async fn session_chat_defers_done_but_returns_finalized_run() {
         let (_guard, mut rx) = subscribe_run("deferred-session-chat-done");
         let mut fixture = LoopFixture::new().identified("deferred-session-chat-done");
-        fixture.ctx.params.defer_done = true;
+        fixture.configure(|ctx| ctx.params.defer_done = true);
         let result = fixture.reply("hello", "finished", "saved").await;
         assert_text(&result, "finished");
         assert_summary(&result, "saved");
@@ -3718,82 +3413,13 @@ mod tests {
     /// tool-execution path, so the completion handler must itself emit the
     /// `tool: Done <summary>` log line and record the Done action-ledger entry
     /// in the returned history. Both are asserted here at the loop level.
-    async fn run_history_loop(prefix: &str, conversation: Box<dyn Conversation>) -> CompletedRun {
-        let mut fixture = LoopFixture::new().identified(prefix);
-        fixture.ctx.prepopulated_conversation = conversation;
-        fixture.reply("go", "finished", "implemented the fix").await
-    }
-
     #[tokio::test]
     async fn loop_done_emits_log_and_ledger() {
-        let (_log_subscription, mut log_rx) = subscribe_run("done_test");
-        let result = run_history_loop("done_test", Box::new(ConversationStub::new("hi"))).await;
-
-        // The Done summary must reach the `tool:` log line.
-        let logs = drain_bus_log(&mut log_rx);
-        assert_contains(logs.join("\n"), "tool: Done implemented the fix");
-
-        // The Done action ledger must be persisted in the returned history.
-        let messages = done_history(&result);
-        let entries = messages.iter().filter_map(user_content).flatten();
-        let ledger = entries.filter_map(ledger_text);
-        let ledger = ledger.collect::<Vec<_>>().join("\n");
-        assert_contains(ledger, "Done implemented the fix");
-    }
-
-    fn assert_text(run: &CompletedRun, expected: &str) {
-        assert_eq!(run.text_result.as_deref(), Some(expected));
-    }
-
-    fn assert_summary(run: &CompletedRun, expected: &str) {
-        assert_eq!(run.summary.as_deref(), Some(expected));
-    }
-
-    fn text_turn(text: &str) -> Vec<MockStreamEvent> {
-        scripted_turn([MockStreamEvent::text(text)])
-    }
-
-    fn done_history(run: &CompletedRun) -> Vec<Message> {
-        let messages = run
-            .conversation
-            .as_ref()
-            .expect("Done run must return conversation")
-            .messages();
-        assert_alternating_users(&messages);
-        messages
-    }
-
-    fn user_content(message: &Message) -> Option<&[UserContent]> {
-        match message {
-            Message::User { content } => Some(content.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn ledger_text(content: &UserContent) -> Option<&str> {
-        match content {
-            UserContent::Text(text) if text.text.starts_with("[turn ") => Some(&text.text),
-            _ => None,
-        }
-    }
-
-    fn is_tool_result(content: &UserContent) -> bool {
-        matches!(content, UserContent::ToolResult(_))
-    }
-
-    fn done_positions(messages: &[Message]) -> Vec<usize> {
-        let positions: Vec<_> = messages.iter().enumerate().filter_map(|(index, message)| {
-            matches!(message, Message::Assistant(msg) if msg.content.iter().any(
-                |content| matches!(content, AssistantContent::ToolCall(call) if call.function.name == "Done")
-            )).then_some(index)
-        }).collect();
-        assert!(!positions.is_empty(), "missing Done tool_use");
-        positions
-    }
-
-    fn assert_alternating_users(messages: &[Message]) {
-        let user = |m| user_content(m).is_some();
-        assert!(!messages.windows(2).any(|p| user(&p[0]) && user(&p[1])));
+        let (_subscription, mut rx) = subscribe_run("done_test");
+        let run = run_history_loop("done_test", Box::new(ConversationStub::new("hi"))).await;
+        let logs = drain_bus_log(&mut rx).join("\n");
+        assert_contains(logs, "tool: Done implemented the fix");
+        assert_done_ledger(&run, "Done implemented the fix");
     }
 
     /// The Done completion path must never produce two consecutive `Message::User`
@@ -3843,99 +3469,10 @@ mod tests {
     async fn loop_done_artifact_reminder_exhausted_no_consecutive_user_messages() {
         let mut fixture = LoopFixture::new();
         fixture.artifacts(vec![fixture.path.join("missing")], 0);
-        // Guard the shipped prompt-commit invariant, not the test stub.
-        fixture.ctx.prepopulated_conversation =
-            crate::conversation::new_blank_conversation("hi", false, None);
+        fixture.conversation(new_blank_conversation("hi", false, None));
         let result = fixture.reply("write", "no write", "no artifact").await;
-
-        // No consecutive User messages.
-        let messages = done_history(&result);
-
-        // The artifact-exhausted path must not duplicate the user prompt /
-        // assistant message pair in the persisted history.
-        // Count how many times the Done tool_use appears.
-        let done_count = done_positions(&messages).len();
-        assert_eq!(done_count, 1, "artifact-exhausted Done must appear once");
-    }
-
-    // ── native done assessment ────────────────────────────────────────────
-
-    impl LoopFixture {
-        fn identified(mut self, id: &str) -> Self {
-            self.ctx.params.gremlin_id = Some(id.into());
-            self
-        }
-
-        fn assert_request_count(&self, expected: usize, reason: &str) {
-            assert_eq!(self.model.requests().len(), expected, "{reason}");
-        }
-
-        fn assert_request_text(&self, index: usize, text: &str) {
-            assert_contains(
-                format!("{:?}", self.model.requests()[index].chat_history),
-                text,
-            );
-        }
-
-        fn script_task(&mut self, prompt: &str) {
-            self.script([
-                scripted_turn([task_call("t1", "Scout", prompt)]),
-                finished_turn("d1", "outer done"),
-            ]);
-        }
-
-        fn select_scout(&mut self, max_tokens: Option<u64>) -> ScriptedModel {
-            let child = scout_model();
-            self.ctx.params.task_models =
-                task_selector(crate::task_kind::TaskKind::Scout, &child, None, max_tokens);
-            child
-        }
-
-        fn assessed(reminder_budget: usize, check: DoneAssessment) -> Self {
-            let mut fixture = Self::new();
-            fixture.assess(reminder_budget, check);
-            fixture
-        }
-
-        fn assess(&mut self, reminder_budget: usize, check: DoneAssessment) {
-            self.ctx.params.done = Some(check);
-            self.ctx.reminder_budget = reminder_budget;
-            self.ctx.completion_nudge_budget = 0;
-        }
-    }
-
-    fn assessment(check: Option<DoneCheck>) -> DoneAssessment {
-        DoneAssessment {
-            outputs: vec![],
-            check,
-            artifact: None,
-        }
-    }
-
-    fn counting_check(verdicts: Vec<DoneVerdict>) -> (DoneAssessment, Arc<AtomicUsize>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        let verdicts = std::sync::Mutex::new(verdicts.into_iter());
-        let check = DoneCheck::new(move |ctx| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(ctx.summary, "all done");
-            let verdict = verdicts.lock().unwrap().next().expect("verdict scripted");
-            async move { verdict }
-        });
-        (assessment(Some(check)), calls)
-    }
-
-    async fn assessed_run(budget: usize, diagnostic: &str) -> LoopFixture {
-        let mut verdicts = vec![DoneVerdict::Retry(diagnostic.into())];
-        verdicts.extend((0..budget).map(|_| DoneVerdict::Accept));
-        let count = verdicts.len();
-        let (check, calls) = counting_check(verdicts);
-        let mut fixture = LoopFixture::assessed(budget, check);
-        let turns = (0..count).map(|i| done_turn(&format!("d{i}")));
-        let run = fixture.run("go", turns).await;
-        assert_eq!(calls.load(Ordering::SeqCst), count);
-        assert_summary(&run, "all done");
-        fixture
+        let count = done_positions(&done_history(&result)).len();
+        assert_eq!(count, 1, "artifact-exhausted Done must appear once");
     }
 
     #[tokio::test]
@@ -3950,24 +3487,9 @@ mod tests {
         assessed_run(0, "nope").await;
     }
 
-    fn drain_kinds(rx: &mut ReceiverHalf<EventKind>) -> Vec<EventKind> {
-        crate::test_support::drain_events(rx)
-            .into_iter()
-            .map(|event| event.into_kind())
-            .collect()
-    }
-
-    fn assert_no_done_event(rx: &mut ReceiverHalf<EventKind>) {
-        let events = drain_kinds(rx);
-        assert!(events.iter().all(|e| !matches!(e, EventKind::Done { .. })));
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, EventKind::PromptRequest { .. })));
-    }
-
     #[tokio::test]
     async fn done_check_error_fails_run_even_at_zero_budget() {
-        let (check, _) = counting_check(vec![DoneVerdict::Error("boom".into())]);
+        let (check, _) = counting_check(vec![], vec![DoneVerdict::Error("boom".into())]);
         let (_subscription, mut rx) = subscribe_run("done-error-at-zero");
         let mut fixture = LoopFixture::assessed(0, check).identified("done-error-at-zero");
         fixture.script([done_turn("d1")]);
@@ -3975,12 +3497,6 @@ mod tests {
         assert_contains(err, "boom");
         fixture.assert_request_count(1, "assessment errors stop the run");
         assert_no_done_event(&mut rx);
-    }
-
-    async fn within_deadline<T>(future: impl std::future::Future<Output = T>, reason: &str) -> T {
-        tokio::time::timeout(Duration::from_secs(5), future)
-            .await
-            .expect(reason)
     }
 
     #[tokio::test]
@@ -4005,16 +3521,16 @@ mod tests {
         fixture.script([done_turn("d1"), done_turn("d2")]);
         let cancel = CancelToken::new();
         let run = fixture.spawn_cancellable(fixture.model.clone().erase(), "go", cancel.clone());
-        let signal = within_deadline(entered_rx, "assessor never entered")
+        let signal = within(5, "assessor never entered", entered_rx)
             .await
             .unwrap();
         cancel.cancel();
-        let result = within_deadline(run, "agent did not stop after cancellation")
+        let result = within(5, "agent did not stop after cancellation", run)
             .await
             .unwrap();
-        assert!(matches!(result, Err(ClientError::Cancelled)));
+        assert_cancelled(result, "assessor cancellation must win");
         assert!(signal.is_cancelled());
-        assert!(within_deadline(dropped_rx, "assessor future not dropped")
+        assert!(within(5, "assessor future not dropped", dropped_rx)
             .await
             .is_err());
         assert_no_done_event(&mut rx);
@@ -4025,8 +3541,7 @@ mod tests {
     async fn text_only_turn_never_calls_done_check() {
         let mut fixture = LoopFixture::new();
         let required = fixture.path.join("required.md");
-        let (mut check, calls) = counting_check(vec![DoneVerdict::Accept]);
-        check.outputs = vec![native_output(required.clone())];
+        let (check, calls) = counting_check(vec![required.clone()], vec![DoneVerdict::Accept]);
         fixture.assess(1, check);
         let run = fixture
             .run("go", ["no tools", "still no tools"].map(text_turn))

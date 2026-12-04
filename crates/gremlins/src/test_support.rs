@@ -23,6 +23,16 @@ use crate::config;
 mod events;
 pub(crate) use events::{drain_events, drain_log_lines, position, within, Subscription};
 
+pub(crate) use events::tool_process::ToolProcess;
+
+#[track_caller]
+pub(crate) fn assert_contains(actual: impl std::fmt::Display, expected: &str) {
+    assert!(
+        actual.to_string().contains(expected),
+        "expected {expected:?} in {actual}"
+    );
+}
+
 /// Environment variables the path resolvers read directly.
 const OVERRIDES: &[&str] = &[
     "GREMLINS_SANDBOX_ROOT",
