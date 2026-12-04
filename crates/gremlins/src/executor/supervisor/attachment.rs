@@ -277,13 +277,12 @@ fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) 
     let corr = dispatch.corr_id();
     corr.matches_prefix(filter)
         && match dispatch.kind() {
-            // Child logs already arrive through the parent's log relay.
+            // Run lifecycle belongs only to the exact watched run.
             EventKind::RunStarted { .. }
             | EventKind::RunCompleted { .. }
             | EventKind::RunFailed { .. }
             | EventKind::RunStopped {}
-            | EventKind::RunRemoved {}
-            | EventKind::LogLine { .. } => corr.run() == filter.run(),
+            | EventKind::RunRemoved {} => corr.run() == filter.run(),
             _ => true,
         }
 }

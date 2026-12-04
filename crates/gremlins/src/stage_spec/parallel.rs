@@ -85,12 +85,17 @@ pub struct ParallelGroup {
     pub join: Option<JoinSpec>,
 }
 
-/// Validate the resolved child names of a parallel group: each must be a legal
-/// `child_id` component, and no two may collide.
+/// Validate the group and resolved child names as nonempty ASCII alphanumeric,
+/// `-` or `_` components. Child names must also be unique.
 ///
-/// This runs *after* name-filling, because a raw
-/// `parallel:` entry may omit its `name` and inherit one from its `type`.
+/// Group names are components of dot-separated hierarchical run IDs, so they
+/// must obey the same grammar as child IDs. Call after filling child names.
 pub fn validate_child_names(group_name: &str, names: &[String]) -> Result<(), String> {
+    if !is_valid_child_id(group_name) {
+        return Err(format!(
+            "parallel group name {group_name:?} must be a nonempty component containing only ASCII letters, digits, '-' or '_'"
+        ));
+    }
     let mut seen: HashSet<&str> = HashSet::new();
     for child in names {
         if !seen.insert(child.as_str()) {
@@ -131,6 +136,25 @@ mod tests {
     fn validate_child_names_accepts_clean_names() {
         let names = vec!["shard-1".to_string(), "shard_2".to_string()];
         assert!(validate_child_names("g", &names).is_ok());
+    }
+
+    #[test]
+    fn validate_child_names_rejects_invalid_group_names() {
+        for name in [
+            "", "a.b", "a:b", "a/b", "a\\b", ".", "..", "a b", "a\n", "café",
+        ] {
+            let err = validate_child_names(name, &["child".to_string()]).unwrap_err();
+            assert!(err.contains("parallel group name"), "{name:?}: {err}");
+            assert!(err.contains("nonempty component"), "{name:?}: {err}");
+            assert!(validate_child_names(name, &[]).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn validate_child_names_accepts_component_group_names() {
+        for name in ["a", "Z09", "group-1_A", "-", "_"] {
+            assert!(validate_child_names(name, &["child".to_string()]).is_ok());
+        }
     }
 
     #[test]

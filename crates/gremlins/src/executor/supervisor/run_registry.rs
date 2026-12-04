@@ -23,8 +23,8 @@ use crate::executor::state;
 use crate::executor::str_field;
 
 use super::lifecycle::reap_client_for;
+use super::lifecycle::LogWriter;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
-use super::lifecycle::{LogRelay, LogWriter};
 #[cfg(test)]
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
@@ -411,7 +411,7 @@ impl RunRegistry {
     ) -> String {
         let id = gremlin.id.to_string();
         let corr_id = CorrId::new().with_run(&id);
-        let common = launch_common(self, &mut gremlin, None);
+        let common = launch_common(self, &mut gremlin);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         gremlin.cancel_token = Some(Arc::clone(&cancel));
 
@@ -460,14 +460,10 @@ impl RunRegistry {
     }
 
     /// Launch a child gremlin for the parallel executor.
-    pub(crate) async fn launch_child(
-        self: &Arc<Self>,
-        mut gremlin: Gremlin,
-        relay: Option<LogRelay>,
-    ) -> LaunchResult {
+    pub(crate) async fn launch_child(self: &Arc<Self>, mut gremlin: Gremlin) -> LaunchResult {
         let id = gremlin.id.to_string();
         let corr_id = CorrId::new().with_run(&id);
-        let common = launch_common(self, &mut gremlin, relay);
+        let common = launch_common(self, &mut gremlin);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         let definition_name = definition_name_from_tree(&common.store.state_tree());
 
@@ -529,7 +525,7 @@ impl RunRegistry {
         cancel: Arc<CancelToken>,
     ) -> Gremlin {
         let corr_id = CorrId::new().with_run(&id);
-        let common = launch_common(self, &mut gremlin, None);
+        let common = launch_common(self, &mut gremlin);
 
         let old = self.runs.write().await.remove(&id);
         if let Some(mut old) = old {
@@ -683,13 +679,9 @@ struct LaunchCommon {
     log_sub: Option<Subscriber<EventKind>>,
 }
 
-fn launch_common(
-    registry: &Arc<RunRegistry>,
-    gremlin: &mut Gremlin,
-    relay: Option<LogRelay>,
-) -> LaunchCommon {
+fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCommon {
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
-    let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin, relay);
+    let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin);
     let store = gremlin.state.store_handle();
     let accounting = Arc::clone(&gremlin.accounting);
     let cancel = gremlin.cancel_token.clone();

@@ -750,7 +750,7 @@ mod tests {
         }
 
         fn persist(&self, id: &str, stage_run_id: &str) {
-            let dir = gremlins::config::state_root().join(format!("{}-0001", id.replace(':', "=")));
+            let dir = gremlins::config::state_root().join(format!("{id}-0001"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("state.json"),
@@ -773,9 +773,9 @@ mod tests {
     async fn persisted_run_without_frames_is_seeded_once_and_does_not_read_child() {
         let sandbox = Sandbox::new();
         sandbox.persist("parent", "parent-invocation");
-        sandbox.persist("parent:child", "child-invocation");
+        sandbox.persist("parent.child", "child-invocation");
         assert_eq!(
-            gremlins::executor::gremlin::Gremlin::from("parent:child")
+            gremlins::executor::gremlin::Gremlin::from("parent.child")
                 .unwrap()
                 .active_invocations()
                 .len(),

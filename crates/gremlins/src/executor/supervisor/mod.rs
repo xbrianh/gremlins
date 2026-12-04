@@ -57,7 +57,6 @@ pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::Sessio
 
 // Items consumed by mod.rs itself.
 pub(crate) use self::chat::base_process_env;
-pub(crate) use self::lifecycle::LogRelay;
 pub(crate) use self::ops::{
     handle_artifact, handle_create_session, handle_launch, handle_model, handle_resume, handle_rm,
     handle_snapshot, handle_status, handle_stop, stop_session_chat_gremlin,

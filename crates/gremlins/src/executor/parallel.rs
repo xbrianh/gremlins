@@ -33,10 +33,9 @@ use crate::executor::state::{BlobMode, StateStore};
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
 
-/// The registry URI marking `child_name` as done under `scope`.
-fn done_uri(scope: &str, child_name: &str) -> String {
-    format!("artifact://{scope}/done/{child_name}")
-}
+mod identity;
+
+use identity::{child_id, done_uri, resolve_try};
 
 /// Build a human-readable failure reason for a child that exited non-zero.
 ///
@@ -182,6 +181,10 @@ pub(crate) async fn run_parallel(
         return Ok(());
     }
 
+    // Done-marker scopes stay unchanged. Identity also tracks the stage attempt:
+    // a fresh attempt may share markers, but must not reuse a failed child's id.
+    let ordinal = resolve_try(gremlin.state.store_ref(), &usage_scope, &scope, group_name)?;
+
     // --- Concurrency bound ---
     let semaphore: Option<Arc<tokio::sync::Semaphore>> = max_concurrent
         .filter(|&n| n > 0)
@@ -215,7 +218,7 @@ pub(crate) async fn run_parallel(
             continue;
         }
 
-        let child_id = format!("{}:{}", gremlin.id.as_str(), child_name);
+        let child_id = child_id(gremlin.id.as_str(), group_name, ordinal, &child_name);
         let parent_id = gremlin.id.to_string();
         let group_name_owned = group_name.to_string();
 
@@ -280,14 +283,10 @@ pub(crate) async fn run_parallel(
 
         // Launch the child via the supervisor — it becomes a first-class
         // gremlin visible in `gremlins ls`.
-        let relay = Some(supervisor::LogRelay::new(
-            gremlin.id.to_string(),
-            format!("[parallel:{}/{}] ", group_name, child_name),
-        ));
         let LaunchResult {
             state_rx,
             gremlin_rx,
-        } = registry.launch_child(child_gremlin, relay).await;
+        } = registry.launch_child(child_gremlin).await;
 
         launched.push(LaunchedChild {
             child_name,
@@ -833,6 +832,59 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn parallel_identity_distinguishes_paths_and_fresh_attempts() {
+        let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("bad", "exit 1")])]).await;
+        let set_attempt = |gremlin: &mut Gremlin, attempt: &str| {
+            gremlin.state.patch(
+                &[],
+                &[("attempt".into(), serde_json::json!(attempt))]
+                    .into_iter()
+                    .collect(),
+            );
+        };
+        set_attempt(&mut gremlin, "group-abcd");
+        for (path, ordinal) in [("left", 1), ("right", 2)] {
+            assert!(run_parallel(&stage, &mut gremlin, path, path, None, None)
+                .await
+                .is_err());
+            let id = child_id(gremlin.id.as_str(), "group", ordinal, "bad");
+            assert!(StateData::open(&id).is_ok(), "missing {id}");
+        }
+        let first_dir = StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad"))
+            .unwrap()
+            .state_dir();
+        // Revisiting the earlier path resumes its own ordinal, not the latest one.
+        set_attempt(&mut gremlin, "group-abcd-resume-1234-resume-5678");
+        assert!(
+            run_parallel(&stage, &mut gremlin, "left", "left", None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            gremlin.state.read_field("parallel_tries").unwrap()["left/group"]["ordinal"],
+            1
+        );
+        assert_eq!(
+            StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad"))
+                .unwrap()
+                .state_dir(),
+            first_dir
+        );
+        // A fresh attempt gets a new id even though its marker scope is unchanged.
+        let old = gremlin.state.read_field("parallel_tries").unwrap()["left/group"].clone();
+        set_attempt(&mut gremlin, "group-ef01");
+        assert!(
+            run_parallel(&stage, &mut gremlin, "left", "left", None, None)
+                .await
+                .is_err()
+        );
+        let new = gremlin.state.read_field("parallel_tries").unwrap()["left/group"].clone();
+        assert_eq!(old["scope"], new["scope"]);
+        assert_eq!(new["ordinal"], 3);
+        assert!(StateData::open(&child_id(gremlin.id.as_str(), "group", 3, "bad")).is_ok());
+    }
+
     // --- Empty group ---
 
     #[tokio::test]
@@ -1057,28 +1109,159 @@ mod tests {
         );
     }
 
-    // --- Parent log relay ---
+    // --- Descendant log routing ---
 
-    async fn relay_lines(
+    #[tokio::test]
+    async fn registry_parallel_logs_preserve_child_and_nested_dispatch_records() {
+        use crate::builders::composite::SequenceBuilder;
+        use crate::events::{
+            emit_corr_event_with_context, init_bus, CorrId, EventContext, EventKind, Recv,
+            SubscriberRegistration,
+        };
+        use crate::log_record::LogRecord;
+
+        let parent = format!("log-parallel-{}", state::token_hex(8));
+        let child = format!("{parent}.fanout.1.child");
+        let grandchild = format!("{child}.inner.1.grandchild");
+        let gates = tempfile::tempdir().unwrap();
+        let child_gate = gates.path().join("child");
+        let grandchild_gate = gates.path().join("grandchild");
+        let gated = |name: &str, path: &std::path::Path, code| {
+            exec(
+                name,
+                &format!(
+                    "while [ ! -f '{}' ]; do sleep 0.01; done; exit {code}",
+                    path.display()
+                ),
+            )
+        };
+        // Failure keeps both descendant stores available after real fan-in cleanup.
+        let inner = ParallelBuilder::new("inner")
+            .stage(gated("grandchild", &grandchild_gate, 1))
+            .build()
+            .unwrap();
+        let branch = SequenceBuilder::new("child")
+            .stage(gated("emit", &child_gate, 0))
+            .stage(inner)
+            .build()
+            .unwrap();
+        let fanout = ParallelBuilder::new("fanout")
+            .stage(branch)
+            .build()
+            .unwrap();
+        let (_sandbox, gremlin) = GremlinBuilder::new([fanout]).id(&parent).build();
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let (observer, mut rx) = init_bus()
+            .subscribe(SubscriberRegistration::lossless(
+                CorrId::new().with_run(&parent),
+            ))
+            .unwrap();
+        let mut launched = registry.launch_child(gremlin).await;
+        let ids = [&child, &grandchild];
+        let paths = [&child_gate, &grandchild_gate];
+        let mut injected = [false; 2];
+        let mut originals = Vec::new();
+        within(10, "nested parallel fixture emission", async {
+            while !injected.iter().all(|done| *done) {
+                let Recv::Event(event) = rx.recv().await else { panic!("bus closed") };
+                for level in 0..2 {
+                    if !injected[level]
+                        && event.corr_id().run() == Some(ids[level].as_str())
+                        && matches!(event.kind(), EventKind::LogLine { line } if line == "exec: preparing")
+                    {
+                        let corr = event.corr_id().clone().with_turn_token(format!("fixture-turn-{level}"));
+                        assert!(corr.stage_run_id().is_some());
+                        for payload in [
+                            EventKind::LogLine { line: format!("fixture-{level}: first\nsecond\n") },
+                            EventKind::StreamChunk { text: format!("fixture-{level}: stream\nchunk\n") },
+                        ] {
+                            emit_corr_event_with_context(&corr, EventContext {
+                                model: Some(format!("fixture-model-{level}")),
+                                task_kind: Some(format!("fixture-task-{level}")),
+                            }, payload);
+                        }
+                        injected[level] = true;
+                        std::fs::write(paths[level], "go").unwrap();
+                    }
+                }
+                originals.push(event);
+            }
+        }).await;
+        within(10, "registry parent completion", async {
+            while launched.state_rx.borrow().status == "running" {
+                launched.state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
+        assert_eq!(launched.state_rx.borrow().status, "stopped");
+        let _finished = launched.gremlin_rx.await.unwrap();
+        drop(observer);
+        while let Recv::Event(event) = rx.recv().await {
+            originals.push(event);
+        }
+        let fixture_event = |kind: &EventKind| match kind {
+            EventKind::LogLine { line } => line.starts_with("fixture-"),
+            EventKind::StreamChunk { text } => text.starts_with("fixture-"),
+            _ => false,
+        };
+        let originals: Vec<_> = originals
+            .iter()
+            .filter(|event| fixture_event(event.kind()))
+            .collect();
+        assert_eq!(originals.len(), 4, "no synthetic parent relays");
+        for (level, id) in [&parent, &child, &grandchild].into_iter().enumerate() {
+            let store = StateData::open(id).unwrap();
+            let mut content = String::new();
+            store
+                .open_blob(state::RUN_LOG_BLOB, state::BlobMode::Read)
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert!(!content.contains("[parallel:"), "relay prefix in {id}");
+            let records: Vec<_> = content
+                .lines()
+                .map(|line| LogRecord::decode(line).unwrap())
+                .filter(|record| fixture_event(&record.event))
+                .map(|record| serde_json::to_value(record).unwrap())
+                .collect();
+            let expected: Vec<_> = originals
+                .iter()
+                .filter(|event| level < 2 || event.corr_id().run() == Some(grandchild.as_str()))
+                .map(|event| {
+                    serde_json::from_str::<serde_json::Value>(&LogRecord::encode(event).unwrap())
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(records.len(), if level < 2 { 4 } else { 2 });
+            // Full equality checks timestamp, sequence, CorrId, context and multiline payload.
+            assert_eq!(records, expected, "dispatch metadata changed in {id}");
+        }
+    }
+
+    async fn descendant_lines(
         rx: &mut crate::events::ReceiverHalf<crate::events::EventKind>,
         run: &str,
         prefixes: &[&str],
     ) -> Vec<String> {
-        within(10, "expected parent relay lines", async {
+        within(10, "expected descendant log lines", async {
             let mut lines = Vec::new();
             loop {
                 let crate::events::Recv::Event(event) = rx.recv().await else {
-                    panic!("parent relay bus closed");
+                    panic!("descendant log bus closed");
                 };
                 if let crate::events::EventKind::LogLine { line } = event.kind() {
-                    if event.corr_id().run() == Some(run) {
-                        lines.push(line.clone());
+                    if event
+                        .corr_id()
+                        .run()
+                        .is_some_and(|id| id.starts_with(&format!("{run}.")))
+                    {
+                        lines.push(format!("{} {line}", event.corr_id().run().unwrap()));
                     }
                 }
                 if prefixes.iter().all(|prefix| {
                     lines
                         .iter()
-                        .any(|line| line.starts_with(prefix) && line.contains("exec: running"))
+                        .any(|line| line.contains(prefix) && line.contains("exec: running"))
                 }) {
                     return lines;
                 }
@@ -1088,7 +1271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_logs_are_relayed_into_parent_log_with_prefix() {
+    async fn child_logs_keep_descendant_identity_without_relay() {
         let stages = vec![ParallelBuilder::new("group")
             .error_policy(crate::definition::ErrorPolicy::All)
             .stage(exec("a", "true"))
@@ -1103,21 +1286,21 @@ mod tests {
         // `run_parallel` still cleans up successful children (child `a`).
         let _ = run_group(&stage, &mut gremlin).await;
 
-        let lines = relay_lines(
+        let lines = descendant_lines(
             &mut parent_log_rx,
             gremlin.id.as_str(),
-            &["[parallel:group/a] ", "[parallel:group/bad] "],
+            &[".group.1.a ", ".group.1.bad "],
         )
         .await;
 
         // The successful child `a` is cleaned up after fan-in, so its own log
-        // is gone; its lines must still reach the parent channel, prefixed.
+        // is gone; its events still retain the original descendant identity.
         assert!(
-            lines.iter().any(|l| l.starts_with("[parallel:group/a] ")),
+            lines.iter().any(|l| l.contains(".group.1.a ")),
             "parent log should receive successful child `a`'s lines: {lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("[parallel:group/bad] ")),
+            lines.iter().any(|l| l.contains(".group.1.bad ")),
             "parent log should receive failing child `bad`'s lines: {lines:?}"
         );
     }
@@ -1136,19 +1319,14 @@ mod tests {
         let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_err(), "expected failing child, got Ok");
 
-        let lines = relay_lines(
-            &mut parent_log_rx,
-            gremlin.id.as_str(),
-            &["[parallel:group/bad] "],
-        )
-        .await;
+        let lines =
+            descendant_lines(&mut parent_log_rx, gremlin.id.as_str(), &[".group.1.bad "]).await;
 
-        // Find the relayed lines for the failing child and confirm each
-        // payload is the raw, un-timestamped part (not the child's stamped
-        // line), and that the child's own log text reaches the parent.
+        // Descendant events preserve the raw, un-timestamped payload.
+        // Routing adds no synthetic parent events or payload prefixes.
         let relayed: Vec<&str> = lines
             .iter()
-            .filter_map(|l| l.strip_prefix("[parallel:group/bad] "))
+            .filter_map(|l| l.split_once(".group.1.bad ").map(|(_, payload)| payload))
             .collect();
         assert!(
             !relayed.is_empty(),
@@ -1167,7 +1345,8 @@ mod tests {
 
         // Failed children keep their state for forensics; their own log file
         // must stay unprefixed and timestamped.
-        let child_state = StateData::open("gr-test:bad").unwrap();
+        let child_state =
+            StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad")).unwrap();
         let mut child_log = String::new();
         child_state
             .open_blob("log", state::BlobMode::Read)

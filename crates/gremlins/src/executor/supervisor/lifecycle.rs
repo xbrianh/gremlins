@@ -14,30 +14,12 @@ use crate::events::{
     SubscriberRegistration,
 };
 
-/// Best-effort relay of a child's log into the parent's event bus.
-#[derive(Clone)]
-pub(crate) struct LogRelay {
-    parent_corr: CorrId,
-    prefix: String,
-}
-
-impl LogRelay {
-    pub(crate) fn new(parent_id: String, prefix: String) -> Self {
-        let parent_corr = CorrId::new().with_run(&parent_id);
-        Self {
-            parent_corr,
-            prefix,
-        }
-    }
-}
-
 /// Set up log and interactive channels on a gremlin. Returns the
 /// interactive handle, owned log writer, and the log-writer bus subscriber
 /// (so the caller can unsubscribe when the run finishes).
 #[allow(clippy::type_complexity)]
 pub(crate) fn setup_gremlin_channels(
     gremlin: &mut Gremlin,
-    relay: Option<LogRelay>,
 ) -> (InteractiveHandle, LogWriter, Subscriber<EventKind>) {
     let (sessions, interactive_handle) = if gremlin.state.read_str("kind") == "chat" {
         InteractiveSessionFactory::for_chat()
@@ -52,15 +34,14 @@ pub(crate) fn setup_gremlin_channels(
     let store = gremlin.state.store_handle();
     let run_id = gremlin.id.to_string();
 
-    // Subscribe to the bus with a run-scoped prefix so the log writer
-    // only receives events for this gremlin.
+    // The run prefix includes descendants; persist their original records too.
     let (log_sub, log_rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
             CorrId::new().with_run(&run_id),
         ))
         .expect("lossless subscription cannot fail");
 
-    let log_writer = spawn_log_writer(log_rx, store, relay, run_id);
+    let log_writer = spawn_log_writer(log_rx, store, run_id);
     (interactive_handle, log_writer, log_sub)
 }
 
@@ -131,7 +112,6 @@ impl LogWriter {
 fn spawn_log_writer(
     mut log_rx: ReceiverHalf<EventKind>,
     store: Arc<dyn state::StateStore + Send + Sync>,
-    relay: Option<LogRelay>,
     run_id: String,
 ) -> LogWriter {
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -172,18 +152,6 @@ fn spawn_log_writer(
                             let Some(record) = crate::log_record::LogRecord::for_run(&dispatch, &run_id) else {
                                 continue;
                             };
-                            if let (Some(relay), EventKind::LogLine { line }) =
-                                (&relay, &record.event)
-                            {
-                                for part in line.split('\n') {
-                                    emit_corr_event(
-                                        &relay.parent_corr,
-                                        EventKind::LogLine {
-                                            line: format!("{}{}", relay.prefix, part),
-                                        },
-                                    );
-                                }
-                            }
                             if writer.is_some() {
                                 match record.encode_line() {
                                     Ok(line) => {

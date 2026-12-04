@@ -178,7 +178,7 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
 }
 
 #[tokio::test]
-async fn writer_records_all_events_with_dispatch_metadata_and_exact_run_ownership() {
+async fn writer_records_all_events_with_dispatch_metadata_and_dot_descendants() {
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
     use std::io::Read;
@@ -199,9 +199,9 @@ async fn writer_records_all_events_with_dispatch_metadata_and_exact_run_ownershi
     let (observer, mut observed) = init_bus()
         .subscribe(SubscriberRegistration::lossless(run_corr))
         .unwrap();
-    let writer = spawn_log_writer(rx, store.clone(), None, id.clone());
+    let writer = spawn_log_writer(rx, store.clone(), id.clone());
     let fixtures = event_fixtures(&id);
-    let expected_count = fixtures.iter().filter(|(_, persisted)| *persisted).count();
+    let expected_count = fixtures.iter().filter(|(_, persisted)| *persisted).count() + 2;
     for (event, _) in fixtures {
         emit_corr_event_with_context(
             &corr,
@@ -212,17 +212,17 @@ async fn writer_records_all_events_with_dispatch_metadata_and_exact_run_ownershi
             event,
         );
     }
-    // Descendant events must still be excluded by exact CorrId run ownership.
+    // DOT descendants persist with their original ownership.
     emit_corr_event(
-        &CorrId::new().with_run(format!("{id}:child")),
+        &CorrId::new().with_run(format!("{id}.child")),
         EventKind::LogLine {
-            line: "descendant must be absent".into(),
+            line: "descendant log".into(),
         },
     );
     emit_corr_event(
-        &CorrId::new().with_run(format!("{id}:child")),
+        &CorrId::new().with_run(format!("{id}.child")),
         EventKind::StreamChunk {
-            text: "descendant stream must be absent".into(),
+            text: "descendant stream".into(),
         },
     );
     drop(sub);
@@ -276,67 +276,95 @@ async fn writer_records_all_events_with_dispatch_metadata_and_exact_run_ownershi
         1
     );
     assert!(!content.contains("private prompt"));
-    assert!(!content.contains("descendant"));
+    assert!(content.contains("descendant log"));
+    assert!(content.contains("descendant stream"));
 }
 
 #[tokio::test]
-async fn relay_preserves_parent_run_only_identity() {
-    let parent_id = format!("relay-parent-{}", state::token_hex(8));
-    let child_id = format!("{parent_id}:child");
-    let parent_corr = CorrId::new().with_run(&parent_id);
-    let store = Arc::new(
-        state::FileSystemStateStore::create(&child_id, &Default::default(), true).unwrap(),
-    );
-    let (parent_sub, mut parent_rx) = init_bus()
-        .subscribe(SubscriberRegistration::lossless(parent_corr.clone()))
-        .unwrap();
-    let (child_sub, child_rx) = init_bus()
+async fn independent_writers_persist_self_and_dot_descendants_once_without_relay() {
+    use crate::events::{emit_corr_event_with_context, EventContext};
+    use crate::log_record::LogRecord;
+    use std::io::Read;
+
+    let parent_id = format!("log-tree-{}", state::token_hex(8));
+    let child_id = format!("{parent_id}.child");
+    let grandchild_id = format!("{child_id}.grandchild");
+    let ids = [parent_id, child_id, grandchild_id];
+    let (observer, mut observed) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
-            CorrId::new().with_run(&child_id),
+            CorrId::new().with_run(&ids[0]),
         ))
         .unwrap();
-    let relay = LogRelay::new(parent_id.clone(), "[parallel:group/child] ".into());
-    let writer = spawn_log_writer(child_rx, store, Some(relay), child_id.clone());
-    emit_corr_event(
-        &CorrId::new().with_run(&child_id),
-        EventKind::LogLine {
-            line: "first\nsecond".into(),
-        },
-    );
-    emit_corr_event(
-        &CorrId::new().with_run(&child_id),
-        EventKind::StreamChunk {
-            text: "not relayed".into(),
-        },
-    );
-    drop(child_sub);
-    writer.close().await;
-    drop(parent_sub);
+    let mut writers = Vec::new();
+    for id in &ids {
+        let store =
+            Arc::new(state::FileSystemStateStore::create(id, &Default::default(), true).unwrap());
+        let (sub, rx) = init_bus()
+            .subscribe(SubscriberRegistration::lossless(CorrId::new().with_run(id)))
+            .unwrap();
+        let writer = spawn_log_writer(rx, store.clone(), id.clone());
+        writers.push((sub, writer, store));
+    }
 
-    let mut lines = Vec::new();
-    let mut original_child_events = 0;
-    while let Recv::Event(event) = parent_rx.recv().await {
-        if event.corr_id().run() == Some(child_id.as_str()) {
-            original_child_events += 1;
-            continue;
-        }
-        assert_eq!(event.corr_id(), &parent_corr);
-        match event.kind() {
-            EventKind::LogLine { line } => {
-                assert_eq!(event.corr_id().run(), Some(parent_id.as_str()));
-                lines.push(line.clone());
-            }
-            other => panic!("unexpected parent-owned relay: {other:?}"),
+    for (level, id) in ids.iter().enumerate() {
+        let corr = CorrId::new()
+            .with_run(id)
+            .with_stage(format!("stage-{level}"))
+            .with_stage_run_id(format!("stage-instance-{level}"))
+            .with_turn_token(format!("turn-{level}"))
+            .with_stage_type("agent");
+        for event in [
+            EventKind::LogLine {
+                line: format!("{id}: first\nsecond\n"),
+            },
+            EventKind::StreamChunk {
+                text: format!("{id}: stream\nchunk\n"),
+            },
+        ] {
+            emit_corr_event_with_context(
+                &corr,
+                EventContext {
+                    model: Some(format!("model-{level}")),
+                    task_kind: Some(format!("task-{level}")),
+                },
+                event,
+            );
         }
     }
-    assert_eq!(original_child_events, 2);
-    assert_eq!(
-        lines,
-        vec![
-            "[parallel:group/child] first",
-            "[parallel:group/child] second"
-        ]
-    );
+
+    let mut stores = Vec::new();
+    for (sub, writer, store) in writers {
+        drop(sub);
+        writer.close().await;
+        stores.push(store);
+    }
+    drop(observer);
+    let mut originals = Vec::new();
+    while let Recv::Event(event) = observed.recv().await {
+        originals.push(event);
+    }
+    assert_eq!(originals.len(), 6, "writers must not emit synthetic relays");
+
+    for (level, store) in stores.iter().enumerate() {
+        let mut content = String::new();
+        store
+            .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        let expected: Vec<_> = originals
+            .iter()
+            .filter(|event| {
+                ids[level..]
+                    .iter()
+                    .any(|id| event.corr_id().run() == Some(id.as_str()))
+            })
+            .map(|event| LogRecord::encode(event).unwrap())
+            .collect();
+        let actual: Vec<_> = content.lines().collect();
+        assert_eq!(actual.len(), 2 * (ids.len() - level));
+        assert_eq!(actual, expected, "wrong records for {}", ids[level]);
+    }
 }
 
 #[tokio::test]
@@ -349,7 +377,7 @@ async fn log_writer_close_drains_and_joins() {
             CorrId::new().with_run(&id),
         ))
         .unwrap();
-    let writer = spawn_log_writer(rx, store.clone(), None, id.clone());
+    let writer = spawn_log_writer(rx, store.clone(), id.clone());
     let finished = writer.task.abort_handle();
     for n in 0..100 {
         emit_corr_event(

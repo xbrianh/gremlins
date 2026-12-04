@@ -97,8 +97,8 @@ async fn child_context(explicit: bool) {
     );
     let (registry, _shutdown) = spawn_test_actor().await;
     let parent_id = launch(&registry, &path, None).await;
-    let child_id = format!("{parent_id}:branch");
-    let sibling_id = format!("{parent_id}:sibling");
+    let child_id = format!("{parent_id}.fanout.1.branch");
+    let sibling_id = format!("{parent_id}.fanout.1.sibling");
     let parent_dir = Gremlin::from(&parent_id).unwrap().state.state_dir();
     let sibling_dir = Gremlin::from(&sibling_id).unwrap().state.state_dir();
     let child_dir = Gremlin::from(&child_id).unwrap().state.state_dir();

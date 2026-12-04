@@ -1516,6 +1516,28 @@ model-profiles:
     }
 
     #[test]
+    fn parallel_definition_validates_group_names() {
+        for name in ["", "a.b", "a:b", "a/b", "a\\b", "a b", "café", "Group_1-A"] {
+            let value = serde_json::json!({
+                "name": name,
+                "type": "parallel",
+                "body": [{
+                    "name": "child",
+                    "type": "exec",
+                    "options": {"cmds": ["true"]}
+                }]
+            });
+            let result = stage_from_json(value.as_object().unwrap(), None, None);
+            if name == "Group_1-A" {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("parallel group name"), "{name:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
     fn parallel_to_json_round_trip_minimal() {
         let stage = ParallelBuilder::new("par")
             .stage(ExecBuilder::new("a").cmd("true").build().unwrap())

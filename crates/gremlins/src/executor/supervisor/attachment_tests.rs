@@ -130,7 +130,7 @@ async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
         for unrelated in [
             untyped.clone().with_stage("other"),
             untyped.clone().with_stage_run_id("two"),
-            untyped.clone().with_run("running-watch:child"),
+            untyped.clone().with_run("running-watch.child"),
         ] {
             fixture.chunk(&unrelated, "unknown");
             let event = receive(&mut rx, "chunk").await;
@@ -271,7 +271,7 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
     let writer = SharedWriter::new(server_write);
     let mut reader = BufReader::new(client);
 
-    for run in ["watch-b", "watch-a:child"] {
+    for run in ["watch-b", "watch-ab"] {
         let corr = CorrId::new().with_run(run);
         for kind in [
             EventKind::LogLine {
@@ -328,6 +328,83 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
 }
 
 #[tokio::test]
+async fn watch_dot_descendants_route_multiline_logs_and_chunks_without_ending_parent() {
+    let runs = ["dot-watch", "dot-watch.child", "dot-watch.child.grandchild"];
+    for (selected, selected_run) in runs.iter().enumerate() {
+        let filter = CorrId::new().with_run(*selected_run);
+        let fixture = WatchFixture::new(filter.clone());
+        let (_sub, mut rx) = fixture.subscribe(32);
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (_server_read, server_write) = server.into_split();
+        let writer = SharedWriter::new(server_write);
+        let mut reader = BufReader::new(client);
+
+        for run in runs.iter().skip(selected + 1) {
+            let corr = CorrId::new().with_run(*run);
+            for kind in [
+                EventKind::RunStarted {
+                    definition: "test".into(),
+                    stage: "build".into(),
+                },
+                EventKind::RunCompleted { exit_code: 0 },
+                EventKind::RunFailed {
+                    exit_code: 1,
+                    error: None,
+                },
+                EventKind::RunStopped {},
+                EventKind::RunRemoved {},
+            ] {
+                let dispatch = DispatchEvent::new(corr.clone(), kind.clone());
+                assert!(!watch_accepts(&dispatch, &filter));
+                assert!(watch_frame(&dispatch, &filter).is_none());
+                assert_eq!(watch_effect(&dispatch, &filter), WatchEffect::None);
+                assert!(!forward_watch(&writer, &filter, Recv::Event(dispatch))
+                    .await
+                    .unwrap());
+                fixture.emit(&corr, kind);
+            }
+        }
+
+        for (index, run) in runs.iter().enumerate() {
+            let corr = CorrId::new().with_run(*run);
+            let line = format!("{run} first line\n{run} second line\n");
+            for kind in [
+                EventKind::LogLine { line: line.clone() },
+                EventKind::StreamChunk { text: line.clone() },
+            ] {
+                let dispatch = DispatchEvent::new(corr.clone(), kind.clone());
+                assert_eq!(watch_accepts(&dispatch, &filter), index >= selected);
+                assert_eq!(watch_frame(&dispatch, &filter).is_some(), index >= selected);
+                fixture.emit(&corr, kind);
+            }
+        }
+        for run in runs.iter().skip(selected) {
+            for (kind, field) in [("log_line", "line"), ("stream_chunk", "text")] {
+                let dispatch = receive(&mut rx, kind).await;
+                assert!(!forward_watch(&writer, &filter, Recv::Event(dispatch))
+                    .await
+                    .unwrap());
+                let frame = read_watch_frame(&mut reader).await;
+                assert_eq!(frame["type"], kind);
+                assert_eq!(frame["run_id"], *run);
+                assert_eq!(
+                    frame[field],
+                    format!("{run} first line\n{run} second line\n")
+                );
+            }
+        }
+        fixture.emit(&filter, EventKind::RunCompleted { exit_code: 0 });
+        let completion = receive(&mut rx, "exact completion").await;
+        assert!(forward_watch(&writer, &filter, Recv::Event(completion))
+            .await
+            .unwrap());
+        let frame = read_watch_frame(&mut reader).await;
+        assert_eq!(frame["type"], "run_completed");
+        assert_eq!(frame["run_id"], *selected_run);
+    }
+}
+
+#[tokio::test]
 async fn watch_terminal_identity_and_restart_rules() {
     let fixture = WatchFixture::new(CorrId::new());
     let (_sub, mut rx) = fixture.subscribe_lossless();
@@ -347,14 +424,14 @@ async fn watch_terminal_identity_and_restart_rules() {
         ),
         (
             "child",
-            ("parent:child", "build", "chosen"),
-            ("parent:child", "build", "chosen"),
+            ("parent.child", "build", "chosen"),
+            ("parent.child", "build", "chosen"),
             WatchEffect::InvocationClosed,
         ),
         (
             "childish_other_invocation",
-            ("parent:childish", "build", "other"),
-            ("parent:childish", "build", "chosen"),
+            ("parent.childish", "build", "other"),
+            ("parent.childish", "build", "chosen"),
             WatchEffect::None,
         ),
         (
@@ -371,7 +448,7 @@ async fn watch_terminal_identity_and_restart_rules() {
         ),
         (
             "child_payload_parent",
-            ("parent:child", "build", "chosen"),
+            ("parent.child", "build", "chosen"),
             ("parent", "build", "chosen"),
             WatchEffect::None,
         ),
@@ -422,7 +499,7 @@ async fn watch_terminal_identity_and_restart_rules() {
     for (corr_run, matches) in [
         ("parent", true),
         ("foreign", false),
-        ("parent:child", false),
+        ("parent.child", false),
     ] {
         for kind in [
             EventKind::RunStarted {

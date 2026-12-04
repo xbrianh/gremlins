@@ -136,14 +136,23 @@ impl CorrId {
         self.attempt
     }
 
+    /// Whether `run` equals `ancestor` or extends it at a dot boundary.
+    ///
+    /// Colons and backslashes are opaque characters in these raw run values,
+    /// not hierarchy separators. No normalization or validation is performed.
+    pub fn run_is_self_or_descendant(run: &str, ancestor: &str) -> bool {
+        run.strip_prefix(ancestor)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }
+
     /// Segment-aware prefix match.
     ///
     /// Every field set on `prefix` must match the corresponding field on
     /// `self`. A `None` field in `prefix` matches any value.
     ///
-    /// **Run** uses component-wise ancestor matching on colon-delimited
-    /// hierarchy levels: `r:parent` matches `r:parent:child` and
-    /// `r:parent:child:grand`. All other fields, including the opaque
+    /// **Run** uses ancestor matching only at dot boundaries:
+    /// run `parent` matches `parent.child` and `parent.child.grand`, but not
+    /// `parent:child`. All other fields, including the opaque
     /// **stage-run id**, remain exact-match: `r:ab` does *not* match `r:abc`.
     pub fn matches_prefix(&self, prefix: &CorrId) -> bool {
         self.tagged_segments().zip(prefix.tagged_segments()).all(
@@ -411,27 +420,14 @@ fn escape_segment(value: &str) -> String {
     escaped
 }
 
-/// Check whether `prefix_run` is an ancestor of `event_run` in the
-/// colon-delimited hierarchy. A `None` prefix matches anything.
-///
-/// ```text
-/// prefix: "parent"       → matches "parent", "parent:child", "parent:child:grand"
-/// prefix: "parent:child" → matches "parent:child", "parent:child:grand"
-/// prefix: "parent:child:grand" → matches only "parent:child:grand"
-/// ```
-///
-/// Matching operates on the unescaped run value. A literal colon that was
-/// escaped in the CorrId string form (e.g. `r:parent\:child`) is
-/// indistinguishable from a hierarchy separator at match time: the prefix
-/// `r:parent` matches the run value `parent:child` as an ancestor.
+/// Check for equality or ancestry at a dot boundary in the run value.
+/// A `None` prefix matches anything. Colons are opaque value characters,
+/// not ancestry separators; tagged syntax and escaping do not affect this.
 fn run_matches_ancestor(prefix_run: Option<&str>, event_run: Option<&str>) -> bool {
     match (prefix_run, event_run) {
         (None, _) => true,
         (Some(_), None) => false,
-        (Some(prefix), Some(event)) => {
-            let mut ev = event.split(':');
-            prefix.split(':').all(|p| ev.next() == Some(p))
-        }
+        (Some(prefix), Some(event)) => CorrId::run_is_self_or_descendant(event, prefix),
     }
 }
 
@@ -518,6 +514,26 @@ mod tests {
             .with_turn(3)
             .with_tool("call_0")
             .with_attempt(1)
+    }
+
+    #[test]
+    fn run_helper_dot_boundary_semantics() {
+        for (run, ancestor, expected) in [
+            ("", "", true),
+            ("child", "", false),
+            (".child", "", true),
+            ("parent.", "parent", true),
+            ("parent..child", "parent", true),
+            ("parent.child", "parent.", false),
+            (r"parent\child.grand", r"parent\child", true),
+            ("雪.child", "雪", true),
+        ] {
+            assert_eq!(
+                CorrId::run_is_self_or_descendant(run, ancestor),
+                expected,
+                "run={run:?}, ancestor={ancestor:?}"
+            );
+        }
     }
 
     #[test]
@@ -733,7 +749,7 @@ mod tests {
         assert!(!event.matches_prefix(&prefix.clone().with_stage("other")));
         assert!(!event.matches_prefix(&prefix.clone().with_stage_run_id("A")));
         assert!(!event.matches_prefix(&prefix.clone().with_turn_token("A")));
-        let child = event.with_run("parent:child");
+        let child = event.with_run("parent.child");
         assert!(child.matches_prefix(&prefix.clone().with_run("parent")));
         assert!(!child.matches_prefix(&prefix.with_run("par")));
     }
@@ -801,16 +817,50 @@ mod tests {
     }
 
     #[test]
+    fn dot_run_ancestors_match_at_component_boundaries() {
+        for (prefix, event, expected) in [
+            ("parent", "parent", true),
+            ("parent", "parent.child", true),
+            ("parent", "parent.child.grand", true),
+            ("parent.child", "parent.child", true),
+            ("parent.child", "parent.child.grand", true),
+            ("parent.child", "parent", false),
+            ("parent.child", "parent.sibling", false),
+            ("parent", "parentish.child", false),
+            ("parent.child", "parent.children", false),
+            ("parent.child", "parent.childish.grand", false),
+            ("parent", "other.parent.child", false),
+            ("parent", "parent:child", false),
+            ("parent", "parent:child.grand", false),
+            ("parent:child", "parent:child", true),
+            ("parent:child", "parent:child:grand", false),
+            ("parent:child", "parent:childish", false),
+            ("parent.child", "parent.child:grand", false),
+            ("parent:child", "parent:child.grand", true),
+            ("parent.child", "parent:child.grand", false),
+            ("parent:child", "parent.child:grand", false),
+        ] {
+            assert_eq!(
+                CorrId::new()
+                    .with_run(event)
+                    .matches_prefix(&CorrId::new().with_run(prefix)),
+                expected,
+                "prefix {prefix:?}, event {event:?}",
+            );
+        }
+    }
+
+    #[test]
     fn run_ancestor_matches_self_and_descendants() {
-        // "parent" matches "parent", "parent:child", "parent:child:grand"
+        // "parent" matches "parent", "parent.child", "parent.child.grand"
         let prefix = CorrId::new().with_run("parent");
 
         assert!(CorrId::new().with_run("parent").matches_prefix(&prefix));
         assert!(CorrId::new()
-            .with_run("parent:child")
+            .with_run("parent.child")
             .matches_prefix(&prefix));
         assert!(CorrId::new()
-            .with_run("parent:child:grand")
+            .with_run("parent.child.grand")
             .matches_prefix(&prefix));
 
         // Does NOT match a different run
@@ -821,33 +871,33 @@ mod tests {
 
     #[test]
     fn run_ancestor_nested_prefix_matches_descendants_only() {
-        // "parent:child" matches "parent:child" and "parent:child:grand"
-        let prefix = CorrId::new().with_run("parent:child");
+        // "parent.child" matches "parent.child" and "parent.child.grand"
+        let prefix = CorrId::new().with_run("parent.child");
 
         assert!(CorrId::new()
-            .with_run("parent:child")
+            .with_run("parent.child")
             .matches_prefix(&prefix));
         assert!(CorrId::new()
-            .with_run("parent:child:grand")
+            .with_run("parent.child.grand")
             .matches_prefix(&prefix));
 
         // Does NOT match parent or sibling
         assert!(!CorrId::new().with_run("parent").matches_prefix(&prefix));
         assert!(!CorrId::new()
-            .with_run("parent:sibling")
+            .with_run("parent.sibling")
             .matches_prefix(&prefix));
     }
 
     #[test]
     fn run_ancestor_exact_leaf_matches_self_only() {
-        // "parent:child:grand" matches only itself
-        let prefix = CorrId::new().with_run("parent:child:grand");
+        // "parent.child.grand" matches only itself among these fixtures
+        let prefix = CorrId::new().with_run("parent.child.grand");
 
         assert!(CorrId::new()
-            .with_run("parent:child:grand")
+            .with_run("parent.child.grand")
             .matches_prefix(&prefix));
         assert!(!CorrId::new()
-            .with_run("parent:child")
+            .with_run("parent.child")
             .matches_prefix(&prefix));
         assert!(!CorrId::new().with_run("parent").matches_prefix(&prefix));
     }
@@ -858,7 +908,7 @@ mod tests {
         let prefix = CorrId::new().with_run("parent").with_stage("build");
 
         let child_event = CorrId::new()
-            .with_run("parent:child-a")
+            .with_run("parent.child-a")
             .with_stage("build")
             .with_turn(1);
 
@@ -866,30 +916,28 @@ mod tests {
 
         // Stage mismatch still fails
         assert!(!CorrId::new()
-            .with_run("parent:child-a")
+            .with_run("parent.child-a")
             .with_stage("test")
             .matches_prefix(&prefix));
     }
 
     #[test]
-    fn escaped_colon_is_indistinguishable_from_hierarchy_separator() {
-        // r:parent\:child — the \: is a literal colon in the run value, not a hierarchy separator
-        let corr_id: CorrId = "r:parent\\:child:s:build".parse().unwrap();
+    fn escaped_colon_is_literal_not_a_hierarchy_separator() {
+        let encoded = "r:parent\\:child:s:build";
+        let corr_id: CorrId = encoded.parse().unwrap();
         assert_eq!(corr_id.run(), Some("parent:child"));
         assert_eq!(corr_id.stage(), Some("build"));
 
-        // The run value "parent:child" has a literal colon. Because matching
-        // operates on the *unescaped* string value (escape information is not
-        // threaded through `run_matches_ancestor`), a literal colon is
-        // indistinguishable from a hierarchy separator here: the escaped run
-        // "parent:child" IS matched by the prefix "parent".
         let prefix = CorrId::new().with_run("parent:child");
         assert!(corr_id.matches_prefix(&prefix));
+        assert!(!corr_id.matches_prefix(&CorrId::new().with_run("parent")));
 
-        // A prefix run of "parent" matches the run value "parent:child" as an
-        // ancestor. This is the documented behavior of ancestor matching.
-        let parent_prefix = CorrId::new().with_run("parent");
-        assert!(corr_id.matches_prefix(&parent_prefix));
+        assert!(!CorrId::new()
+            .with_run("parent:child:grand")
+            .matches_prefix(&prefix));
+        assert!(CorrId::new()
+            .with_run("parent:child.grand")
+            .matches_prefix(&prefix));
     }
 
     #[test]

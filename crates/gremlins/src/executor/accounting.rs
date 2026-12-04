@@ -376,7 +376,7 @@ mod tests {
     async fn collector_is_shared_by_exact_run_until_last_owner_drops() {
         let (_dir, store) = seed(json!({}));
         let store = Arc::new(store);
-        let run = "accounting-owned:child";
+        let run = "accounting-owned.child";
         let first = AccountingCollector::start(run, store.clone()).unwrap();
         let second = AccountingCollector::start(run, store.clone()).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
@@ -850,17 +850,17 @@ mod tests {
         // A child run is not part of the exact run's accounting.
         let (prefix_subscriber, mut prefix_receiver) =
             crate::events::subscribe_run("accounting-interleaving");
-        let foreign = record("accounting-interleaving:child", "left", "foreign", 100);
+        let foreign = record("accounting-interleaving.child", "left", "foreign", 100);
         emit_corr_event(
             &foreign.corr_id,
             EventKind::ModelCallUsage {
                 usage: foreign.usage,
             },
         );
-        // The bus delivers colon descendants; accounting must reject exact-ID mismatch.
+        // The bus delivers dot descendants; accounting must reject exact-ID mismatch.
         assert_eq!(
             prefix_receiver.try_recv().unwrap().corr_id().run(),
-            Some("accounting-interleaving:child")
+            Some("accounting-interleaving.child")
         );
         drop(prefix_subscriber);
         collector.flush().await.unwrap();

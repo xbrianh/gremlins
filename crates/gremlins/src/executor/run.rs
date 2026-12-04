@@ -627,7 +627,7 @@ mod tests {
     use crate::builders::exec::ExecBuilder;
 
     use crate::definition::{GremlinDefinition, StageSpec, StaticDefinition};
-    use crate::executor::state;
+    use crate::executor::state::{self, StateData};
     use crate::schemas::bootstrap::Bootstrap;
     use crate::test_support::{GitSandbox, Sandbox};
 
@@ -1553,6 +1553,65 @@ mod tests {
         parallel_is_dispatched_to_run_parallel => ([parallel([exec("a", "true")])], None);
     }
 
+    #[tokio::test]
+    async fn repeating_sequence_parallel_advances_try_for_each_scope() {
+        let fanout = ParallelBuilder::new("fanout")
+            .stage(exec("tick", "true"))
+            .build()
+            .unwrap();
+        let (_sandbox, mut gremlin) = sequence_fixture("poll", 2, [fanout]);
+        let (_sub, mut event_rx) = crate::events::subscribe_all();
+
+        dispatch_first(&mut gremlin).await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        let child_ids = parallel_child_starts(&events, gremlin.id.as_str(), "tick");
+        assert_eq!(
+            child_ids,
+            (1..=2)
+                .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id))
+                .collect::<Vec<_>>()
+        );
+        for iteration in 1..=2 {
+            let loop_scope = format!("1~poll~{iteration}");
+            let enclosing_scope = format!("{loop_scope}~{}", gremlin.state.read_str("attempt"));
+            let scope = stage_key(&enclosing_scope, &stage_key(&loop_scope, "fanout"));
+            assert!(
+                gremlin
+                    .state
+                    .is_registered(&format!("artifact://{scope}/done/tick"))
+                    .await
+            );
+            if iteration == 2 {
+                assert_eq!(
+                    gremlin.state.read_field("parallel_tries").unwrap(),
+                    serde_json::json!({"poll/fanout": {
+                        "scope": scope, "ordinal": 2, "group": "fanout",
+                        "attempt": gremlin.state.read_str("attempt").split("-resume-").next().unwrap()
+                    }})
+                );
+            }
+        }
+    }
+
+    fn parallel_child_starts(
+        events: &[DispatchEvent<EventKind>],
+        parent: &str,
+        stage: &str,
+    ) -> Vec<String> {
+        let prefix = format!("{parent}.");
+        events
+            .iter()
+            .filter(|event| {
+                matches!(event.kind(), EventKind::StageBoundary { active: true, .. })
+                    && event.corr_id().stage() == Some(stage)
+            })
+            .filter_map(|event| event.corr_id().run())
+            .filter(|run| run.starts_with(&prefix))
+            .map(str::to_owned)
+            .collect()
+    }
+
     // --- the run loop ---
 
     #[tokio::test]
@@ -1720,8 +1779,22 @@ mod tests {
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         let state_dir = gremlin.state.state_dir().to_path_buf();
 
+        let (_sub, mut event_rx) = crate::events::subscribe_all();
+
         // First run: group fails because "bad" exits non-zero.
         assert_stage_failed(gremlin.run(None).await, "bad");
+        let events = drain_events(&mut event_rx);
+        let bad_id = format!("{}.group.1.bad", gremlin.id);
+        assert_eq!(
+            parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
+            vec![bad_id.clone()]
+        );
+        assert_eq!(
+            parallel_child_starts(&events, gremlin.id.as_str(), "good"),
+            vec![format!("{}.group.1.good", gremlin.id)]
+        );
+        let bad_state_dir = StateData::open(&bad_id).unwrap().state_dir();
+        assert_eq!(read_state(&bad_state_dir)["exit_code"], 1);
         let state_after: Value = read_state(&state_dir);
         let first_attempt = state_after["attempt"].as_str().unwrap().to_string();
         assert!(
@@ -1732,6 +1805,13 @@ mod tests {
 
         // Verify the successful child "good" is marked done.
         let scope = stage_key("1", "group");
+        assert_eq!(
+            state_after["parallel_tries"],
+            serde_json::json!({"group": {
+                "scope": scope, "ordinal": 1, "group": "group",
+                "attempt": first_attempt.split("-resume-").next().unwrap()
+            }})
+        );
         let good_done_uri = format!("artifact://{scope}/done/good");
         assert!(
             gremlin.state.is_registered(&good_done_uri).await,
@@ -1754,8 +1834,18 @@ mod tests {
 
         // Resume: attempt is reused so "good" is skipped.
         assert_stage_failed(gremlin.run(Some("group")).await, "bad");
+        let events = drain_events(&mut event_rx);
+        assert_eq!(
+            parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
+            vec![bad_id.clone()]
+        );
+        assert!(parallel_child_starts(&events, gremlin.id.as_str(), "good").is_empty());
+        let resumed_bad_state_dir = StateData::open(&bad_id).unwrap().state_dir();
+        assert_eq!(resumed_bad_state_dir, bad_state_dir);
+        assert_eq!(read_state(&resumed_bad_state_dir)["exit_code"], 1);
 
         let state_final: Value = read_state(&state_dir);
+        assert_eq!(state_final["parallel_tries"], state_after["parallel_tries"]);
         let second_attempt = state_final["attempt"].as_str().unwrap();
         assert_eq!(
             second_attempt, first_attempt,
@@ -1767,6 +1857,32 @@ mod tests {
             gremlin.state.is_registered(&good_done_uri).await,
             "good child done marker should survive resume at {good_done_uri}"
         );
+
+        // Start a fresh stage attempt without changing the top-level marker scope.
+        gremlin.state.patch(
+            &[],
+            &[("attempt".into(), serde_json::json!(""))]
+                .into_iter()
+                .collect(),
+        );
+        assert_stage_failed(gremlin.run(Some("group")).await, "bad");
+        let events = drain_events(&mut event_rx);
+        let fresh_bad_id = format!("{}.group.2.bad", gremlin.id);
+        assert_eq!(
+            parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
+            vec![fresh_bad_id.clone()]
+        );
+        assert!(parallel_child_starts(&events, gremlin.id.as_str(), "good").is_empty());
+        assert_ne!(
+            StateData::open(&fresh_bad_id).unwrap().state_dir(),
+            bad_state_dir
+        );
+        let fresh = gremlin.state.read_field("parallel_tries").unwrap();
+        assert_eq!(
+            fresh["group"]["scope"],
+            state_after["parallel_tries"]["group"]["scope"]
+        );
+        assert_eq!(fresh["group"]["ordinal"], 2);
     }
 
     #[tokio::test]

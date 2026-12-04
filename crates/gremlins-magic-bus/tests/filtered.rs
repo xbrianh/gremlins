@@ -40,7 +40,9 @@ async fn filtered_live_only_keeps_selected_events_and_lifecycle_in_order() {
                 event("run", Some("selected"), Payload::Chunk),
                 event("other", None, Payload::Done),
                 event("run", None, Payload::Noise),
+                event("run.child", None, Payload::Done),
                 event("run:child", None, Payload::Done),
+                event("run:child.grand", None, Payload::Done),
             ]
         };
         for event in batch() {

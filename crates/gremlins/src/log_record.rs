@@ -56,14 +56,18 @@ impl<'a> From<&'a DispatchEvent<EventKind>> for LogRecordRef<'a> {
 }
 
 impl LogRecord {
-    /// Select events owned by this exact run. Descendant subscriptions are broader.
+    /// Select this run and its dot-delimited descendants without rewriting records.
     pub(crate) fn for_run<'a>(
         dispatch: &'a DispatchEvent<EventKind>,
         run_id: &str,
     ) -> Option<LogRecordRef<'a>> {
         // Explicit exclusion list: prompt dumps have their own sink.
         let excluded = matches!(dispatch.kind(), EventKind::PromptRequest { .. });
-        if dispatch.corr_id().run() != Some(run_id) || excluded {
+        let belongs = dispatch
+            .corr_id()
+            .run()
+            .is_some_and(|run| CorrId::run_is_self_or_descendant(run, run_id));
+        if !belongs || excluded {
             return None;
         }
         Some(LogRecordRef::from(dispatch))
@@ -119,9 +123,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn for_run_selects_exact_identity_and_preserves_dispatch_metadata() {
+    fn for_run_selects_descendants_and_preserves_dispatch_metadata() {
         for corr in [
             CorrId::new().with_run("parent"),
+            CorrId::new().with_run("parent.child"),
+            CorrId::new().with_run("parent.child.grandchild"),
             CorrId::new()
                 .with_run("parent")
                 .with_stage("stage")
@@ -130,7 +136,7 @@ mod tests {
             let dispatch = DispatchEvent::new(
                 corr.clone(),
                 EventKind::LogLine {
-                    line: "message".into(),
+                    line: "first\nsecond\n".into(),
                 },
             )
             .with_context(gremlins_magic_bus::EventContext {
@@ -146,7 +152,7 @@ mod tests {
             assert_eq!(record.model, Some("test-model"));
             assert_eq!(record.task_kind, Some("review"));
             assert!(matches!(record.event, EventKind::LogLine { line }
-                if line == "message"));
+                if line == "first\nsecond\n"));
         }
 
         for corr in [
@@ -158,6 +164,28 @@ mod tests {
         ] {
             let dispatch = DispatchEvent::new(corr, EventKind::RunStopped {});
             assert!(LogRecord::for_run(&dispatch, "parent").is_none());
+        }
+    }
+
+    #[test]
+    fn descendant_stream_chunks_keep_the_original_record() {
+        for run in ["parent", "parent.child", "parent.child.grandchild"] {
+            let dispatch = DispatchEvent::new(
+                CorrId::new().with_run(run).with_stage("stage"),
+                EventKind::StreamChunk {
+                    text: "first\nsecond\n".into(),
+                },
+            )
+            .with_context(gremlins_magic_bus::EventContext {
+                model: Some("test-model".into()),
+                task_kind: Some("review".into()),
+            });
+            let record = LogRecord::for_run(&dispatch, "parent").unwrap();
+            assert_eq!(
+                record.encode_line().unwrap(),
+                format!("{}\n", LogRecord::encode(&dispatch).unwrap())
+            );
+            assert!(std::ptr::eq(record.event, dispatch.kind()));
         }
     }
 
