@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::config;
 use crate::definition::{StageSpec, StaticDefinition};
-use crate::events::{emit_event, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::gremlin::{Gremlin, GremlinConfig};
 use crate::executor::state;
 
@@ -194,7 +194,10 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
 
     if stopped.is_some() {
         super::super::lifecycle::reap_client_for(id);
-        emit_event(EventKind::RunStopped { id: id.to_string() });
+        emit_corr_event(
+            &CorrId::new().with_run(id),
+            EventKind::RunStopped { id: id.to_string() },
+        );
         return ok_response(serde_json::json!({"id": id, "status": "stopping"}));
     }
 
@@ -738,7 +741,10 @@ pub(crate) async fn handle_rm(request: &Value, registry: &Arc<RunRegistry>) -> V
 
     gremlin.clean(purge).await;
 
-    emit_event(EventKind::RunRemoved { id: id.to_string() });
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::RunRemoved { id: id.to_string() },
+    );
 
     ok_response(serde_json::json!({"id": id, "removed": true}))
 }

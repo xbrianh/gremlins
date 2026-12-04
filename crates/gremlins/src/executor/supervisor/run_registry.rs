@@ -28,7 +28,7 @@ use super::lifecycle::{LogRelay, LogWriter};
 #[cfg(test)]
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
-use crate::events::{emit_event, EventKind, Subscriber};
+use crate::events::{emit_corr_event, CorrId, EventKind, Subscriber};
 
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
@@ -410,6 +410,7 @@ impl RunRegistry {
         notify_shutdown: bool,
     ) -> String {
         let id = gremlin.id.to_string();
+        let corr_id = CorrId::new().with_run(&id);
         let common = launch_common(self, &mut gremlin, None);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         gremlin.cancel_token = Some(Arc::clone(&cancel));
@@ -446,11 +447,14 @@ impl RunRegistry {
         )
         .await;
 
-        emit_event(EventKind::RunStarted {
-            id: id.clone(),
-            definition: definition_name,
-            stage: stage_label,
-        });
+        emit_corr_event(
+            &corr_id,
+            EventKind::RunStarted {
+                id: id.clone(),
+                definition: definition_name,
+                stage: stage_label,
+            },
+        );
 
         let _ = go_tx.send(());
         id
@@ -463,6 +467,7 @@ impl RunRegistry {
         relay: Option<LogRelay>,
     ) -> LaunchResult {
         let id = gremlin.id.to_string();
+        let corr_id = CorrId::new().with_run(&id);
         let common = launch_common(self, &mut gremlin, relay);
         let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         let definition_name = definition_name_from_tree(&common.store.state_tree());
@@ -502,11 +507,14 @@ impl RunRegistry {
             )
             .await;
 
-        emit_event(EventKind::RunStarted {
-            id: id.clone(),
-            definition: definition_name,
-            stage: "starting".to_string(),
-        });
+        emit_corr_event(
+            &corr_id,
+            EventKind::RunStarted {
+                id: id.clone(),
+                definition: definition_name,
+                stage: "starting".to_string(),
+            },
+        );
 
         let _ = go_tx.send(());
         LaunchResult {
@@ -522,6 +530,7 @@ impl RunRegistry {
         mut gremlin: Gremlin,
         cancel: Arc<CancelToken>,
     ) -> Gremlin {
+        let corr_id = CorrId::new().with_run(&id);
         let common = launch_common(self, &mut gremlin, None);
 
         let old = self.runs.write().await.remove(&id);
@@ -553,11 +562,14 @@ impl RunRegistry {
             );
         }
 
-        emit_event(EventKind::RunStarted {
-            id,
-            definition: "chat".to_string(),
-            stage: "chat".to_string(),
-        });
+        emit_corr_event(
+            &corr_id,
+            EventKind::RunStarted {
+                id,
+                definition: "chat".to_string(),
+                stage: "chat".to_string(),
+            },
+        );
 
         gremlin
     }
@@ -572,6 +584,7 @@ impl RunRegistry {
         result: i32,
         notify_shutdown: bool,
     ) {
+        let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
         let Some(handle) = runs.get_mut(&id) else {
             // A stop won the race; it already published the terminal state.
@@ -592,18 +605,19 @@ impl RunRegistry {
             if result == 0 { "done" } else { "stopped" },
         ));
 
-        if result == 0 {
-            emit_event(EventKind::RunCompleted {
+        let event = if result == 0 {
+            EventKind::RunCompleted {
                 id: id.clone(),
                 exit_code: 0,
-            });
+            }
         } else {
-            emit_event(EventKind::RunFailed {
+            EventKind::RunFailed {
                 id: id.clone(),
                 exit_code: result,
                 error: None,
-            });
-        }
+            }
+        };
+        emit_corr_event(&corr_id, event);
 
         if notify_shutdown {
             self.check_idle();
@@ -846,6 +860,87 @@ mod controller_claim_tests {
         assert_eq!(claims.claim("run", "stage").err(), Some("controller_busy"));
         drop(replacement);
         assert!(claims.claim("run", "stage").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_event_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn chat_launch_and_finish_preserve_run_identity_and_terminal_payload() {
+        for result in [0, 7, -1] {
+            let root = tempfile::tempdir().unwrap();
+            let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+            let gremlin = super::super::chat::create_chat_gremlin(
+                &format!("lifecycle-events-{result}"),
+                &model,
+                "helpful",
+                root.path(),
+                &HashMap::new(),
+            )
+            .unwrap();
+            let id = gremlin.id.to_string();
+            let corr_id = CorrId::new().with_run(&id);
+            let (subscription, mut events) = crate::events::subscribe_run(&id);
+            let (shutdown_tx, _) = watch::channel(false);
+            let registry = Arc::new(RunRegistry::new(shutdown_tx));
+            let _gremlin = registry
+                .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
+                .await;
+            registry
+                .handle_run_finished(id.clone(), result, false)
+                .await;
+
+            drop(subscription);
+            let mut started = 0;
+            let mut finished = 0;
+            while let crate::events::Recv::Event(event) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .expect("lifecycle event stream did not close")
+            {
+                // Check the terminal variant against the requested result, not just its exit code.
+                match event.kind() {
+                    EventKind::RunStarted {
+                        id: event_id,
+                        definition,
+                        stage,
+                    } => {
+                        assert_eq!(event.corr_id(), &corr_id);
+                        assert_eq!(event_id, &id);
+                        assert_eq!(definition, "chat");
+                        assert_eq!(stage, "chat");
+                        started += 1;
+                    }
+                    EventKind::RunCompleted {
+                        id: event_id,
+                        exit_code,
+                    } => {
+                        assert_eq!(event.corr_id(), &corr_id);
+                        assert_eq!(event_id, &id);
+                        assert_eq!(result, 0);
+                        assert_eq!(*exit_code, result);
+                        finished += 1;
+                    }
+                    EventKind::RunFailed {
+                        id: event_id,
+                        exit_code,
+                        error,
+                    } => {
+                        assert_eq!(event.corr_id(), &corr_id);
+                        assert_eq!(event_id, &id);
+                        assert_ne!(result, 0);
+                        assert_eq!(*exit_code, result);
+                        assert!(error.is_none());
+                        finished += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(started, 1);
+            assert_eq!(finished, 1);
+        }
     }
 }
 

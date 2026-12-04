@@ -280,10 +280,10 @@ pub(crate) async fn run_parallel(
 
         // Launch the child via the supervisor — it becomes a first-class
         // gremlin visible in `gremlins ls`.
-        let relay = Some(supervisor::LogRelay {
-            parent_id: gremlin.id.to_string(),
-            prefix: format!("[parallel:{}/{}] ", group_name, child_name),
-        });
+        let relay = Some(supervisor::LogRelay::new(
+            gremlin.id.to_string(),
+            format!("[parallel:{}/{}] ", group_name, child_name),
+        ));
         let LaunchResult {
             state_rx,
             gremlin_rx,

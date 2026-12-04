@@ -206,7 +206,7 @@ impl LoopState {
     /// subscriber) and the event bus (when a message prefix is set).
     ///
     /// When `message_prefix` is empty (naked runs / tests with no subscriber),
-    /// the `emit_event` call is skipped to avoid per-message allocation and
+    /// the `emit_corr_event` call is skipped to avoid per-message allocation and
     /// lock overhead on the hot path.
     pub(super) fn hook_log(&self, msg: &str) {
         log::info!("{msg}");

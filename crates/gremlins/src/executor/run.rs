@@ -21,7 +21,7 @@ use crate::executor::gremlin::GremlinConfig;
 use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::parallel::run_parallel;
 
-use crate::events::{emit_corr_event, emit_event, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, StageInvocation};
 use crate::executor::state;
 use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
@@ -412,6 +412,11 @@ async fn run_sequence(
 // ---------------------------------------------------------------------------
 
 impl Gremlin {
+    /// Construct a fresh run-only correlation envelope for the current scope.
+    fn run_corr_id(&self) -> CorrId {
+        CorrId::new().with_run(self.id.as_str())
+    }
+
     /// Drive every stage to the end, returning the exit code.
     /// `resume_from` names a stage to resume from (None = fresh start).
     pub async fn run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
@@ -423,16 +428,20 @@ impl Gremlin {
         self.state.store_handle().native_accounting(None)?;
         self.init_runtime(resume_from).await?;
 
+        let corr = self.run_corr_id();
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
             || (!is_fork && (!bootstrap.launch_cmds.is_empty() || !bootstrap.cli_out.is_empty()));
         if self.workdir.is_some() && resume_from.is_none() && has_bootstrap {
             if let Err(error) = run_definition_bootstrap(self, is_fork).await {
-                emit_event(EventKind::LogLine {
-                    id: self.id.to_string(),
-                    line: "bootstrap failed".to_string(),
-                });
+                emit_corr_event(
+                    &corr,
+                    EventKind::LogLine {
+                        id: self.id.to_string(),
+                        line: "bootstrap failed".to_string(),
+                    },
+                );
                 self.state.record_stage_error(
                     "other",
                     &truncate(&format!("bootstrap failed: {error}"), 200),
@@ -464,21 +473,27 @@ impl Gremlin {
 
             if let Some(ref ct) = self.cancel_token {
                 if ct.is_cancelled() {
-                    emit_event(EventKind::LogLine {
-                        id: self.id.to_string(),
-                        line: "cancelled".to_string(),
-                    });
+                    emit_corr_event(
+                        &corr,
+                        EventKind::LogLine {
+                            id: self.id.to_string(),
+                            line: "cancelled".to_string(),
+                        },
+                    );
                     self.finish(-1).await?;
                     return Ok(-1);
                 }
             }
 
             self.state.set_stage(stage.name(), None, "");
-            emit_event(EventKind::StageTransition {
-                id: self.id.to_string(),
-                stage: stage.name().to_string(),
-                sub_stage: None,
-            });
+            emit_corr_event(
+                &corr,
+                EventKind::StageTransition {
+                    id: self.id.to_string(),
+                    stage: stage.name().to_string(),
+                    sub_stage: None,
+                },
+            );
 
             let existing_attempt = self.state.read_str("attempt");
             let attempt = if existing_attempt.starts_with(&format!("{}-", stage.name())) {
@@ -502,10 +517,13 @@ impl Gremlin {
             match stage_result {
                 Ok(()) => {}
                 Err(RunError::Bail { reason }) => {
-                    emit_event(EventKind::Bail {
-                        id: self.id.to_string(),
-                        reason: reason.clone(),
-                    });
+                    emit_corr_event(
+                        &corr,
+                        EventKind::Bail {
+                            id: self.id.to_string(),
+                            reason: reason.clone(),
+                        },
+                    );
                     self.state
                         .record_stage_error("other", &truncate(&reason, 200));
                     exit_code = 1;
@@ -532,6 +550,7 @@ impl Gremlin {
 
     /// Reap clients, fold subprocess cost into total, write terminal state.
     async fn finish(&mut self, exit_code: i32) -> Result<(), RunError> {
+        let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
         let exit_code = if let Err(error) = &accounting_result {
             self.state
@@ -541,10 +560,13 @@ impl Gremlin {
             exit_code
         };
         let msg = format!("finished (exit_code={exit_code})");
-        emit_event(EventKind::LogLine {
-            id: self.id.to_string(),
-            line: msg,
-        });
+        emit_corr_event(
+            &corr,
+            EventKind::LogLine {
+                id: self.id.to_string(),
+                line: msg,
+            },
+        );
         self.client.reap_all(self.id.as_str());
         let mut total = self.client.total_cost_usd().unwrap_or(0.0);
         let subprocess = self
@@ -582,13 +604,16 @@ impl Gremlin {
                     .unwrap_or(0) as usize,
             };
             let cost_usd = tree.get("total_cost_usd").and_then(|v| v.as_f64());
-            emit_event(EventKind::TokenUsage {
-                id: self.id.to_string(),
-                usage,
-                cost_usd,
-                last_prompt_tokens: None,
-                last_cached_input_tokens: None,
-            });
+            emit_corr_event(
+                &corr,
+                EventKind::TokenUsage {
+                    id: self.id.to_string(),
+                    usage,
+                    cost_usd,
+                    last_prompt_tokens: None,
+                    last_cached_input_tokens: None,
+                },
+            );
         }
         if !self.is_daemon_run {
             self.state.write_terminal_state(exit_code);

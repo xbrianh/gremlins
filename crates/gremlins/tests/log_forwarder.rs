@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use gremlins::events::{emit_event, start_log_forwarder, EventKind};
+use gremlins::events::{emit_corr_event, start_log_forwarder, CorrId, EventKind};
 
 const MARKER: &str = "log-forwarder-single-record";
 const BARRIER: &str = "log-forwarder-processing-barrier";
@@ -43,10 +43,13 @@ fn outside_runtime_call_can_retry_and_forward_only_once() {
         start_log_forwarder();
         start_log_forwarder();
         for line in [MARKER, BARRIER] {
-            emit_event(EventKind::LogLine {
-                id: String::new(),
-                line: line.into(),
-            });
+            emit_corr_event(
+                &CorrId::new(),
+                EventKind::LogLine {
+                    id: String::new(),
+                    line: line.into(),
+                },
+            );
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

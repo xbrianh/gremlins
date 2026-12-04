@@ -10,14 +10,27 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
 
 use crate::events::{
-    emit_event, init_bus, CorrId, EventKind, ReceiverHalf, Recv, Subscriber, SubscriberRegistration,
+    emit_corr_event, init_bus, CorrId, EventKind, ReceiverHalf, Recv, Subscriber,
+    SubscriberRegistration,
 };
 
 /// Best-effort relay of a child's log into the parent's event bus.
 #[derive(Clone)]
 pub(crate) struct LogRelay {
-    pub parent_id: String,
-    pub prefix: String,
+    parent_id: String,
+    parent_corr: CorrId,
+    prefix: String,
+}
+
+impl LogRelay {
+    pub(crate) fn new(parent_id: String, prefix: String) -> Self {
+        let parent_corr = CorrId::new().with_run(&parent_id);
+        Self {
+            parent_id,
+            parent_corr,
+            prefix,
+        }
+    }
 }
 
 /// Set up log and interactive channels on a gremlin. Returns the
@@ -95,10 +108,13 @@ pub(crate) async fn run_gremlin_task(
 pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandle, detail: &str) {
     store.record_stage_error("other", detail);
     log::error!("gremlin {id}: {detail}");
-    emit_event(EventKind::LogLine {
-        id: id.to_string(),
-        line: format!("error: {detail}"),
-    });
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::LogLine {
+            id: id.to_string(),
+            line: format!("error: {detail}"),
+        },
+    );
 }
 
 pub(crate) struct LogWriter {
@@ -179,10 +195,13 @@ fn spawn_log_writer(
                                 use std::fmt::Write;
                                 let _ = writeln!(stamped, "{ts} {part}");
                                 if let Some(relay) = &relay {
-                                    emit_event(EventKind::LogLine {
-                                        id: relay.parent_id.clone(),
-                                        line: format!("{}{}", relay.prefix, part),
-                                    });
+                                    emit_corr_event(
+                                        &relay.parent_corr,
+                                        EventKind::LogLine {
+                                            id: relay.parent_id.clone(),
+                                            line: format!("{}{}", relay.prefix, part),
+                                        },
+                                    );
                                 }
                             }
                             if writer.is_some() {
@@ -228,6 +247,53 @@ mod tests {
     use state::StateStore;
 
     #[tokio::test]
+    async fn relay_preserves_parent_run_only_identity() {
+        let parent_id = format!("relay-parent-{}", state::token_hex(8));
+        let child_id = format!("{parent_id}:child");
+        let parent_corr = CorrId::new().with_run(&parent_id);
+        let store = Arc::new(
+            state::FileSystemStateStore::create(&child_id, &Default::default(), true).unwrap(),
+        );
+        let (parent_sub, mut parent_rx) = init_bus()
+            .subscribe(SubscriberRegistration::lossless(parent_corr.clone()))
+            .unwrap();
+        let (child_sub, child_rx) = init_bus()
+            .subscribe(SubscriberRegistration::lossless(
+                CorrId::new().with_run(&child_id),
+            ))
+            .unwrap();
+        let relay = LogRelay::new(parent_id.clone(), "[parallel:group/child] ".into());
+        let writer = spawn_log_writer(child_rx, store, Some(relay), child_id.clone());
+        emit_corr_event(
+            &CorrId::new().with_run(&child_id),
+            EventKind::LogLine {
+                id: child_id,
+                line: "first\nsecond".into(),
+            },
+        );
+        drop(child_sub);
+        writer.close().await;
+        drop(parent_sub);
+
+        let mut lines = Vec::new();
+        while let Recv::Event(event) = parent_rx.recv().await {
+            if let EventKind::LogLine { id, line } = event.kind() {
+                if id == &parent_id {
+                    assert_eq!(event.corr_id(), &parent_corr);
+                    lines.push(line.clone());
+                }
+            }
+        }
+        assert_eq!(
+            lines,
+            vec![
+                "[parallel:group/child] first",
+                "[parallel:group/child] second"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn log_writer_close_drains_and_joins() {
         let id = format!("log-close-{}", state::token_hex(8));
         let store =
@@ -240,10 +306,13 @@ mod tests {
         let writer = spawn_log_writer(rx, store.clone(), None, id.clone());
         let finished = writer.task.abort_handle();
         for n in 0..100 {
-            emit_event(EventKind::LogLine {
-                id: id.clone(),
-                line: format!("line {n}"),
-            });
+            emit_corr_event(
+                &CorrId::new().with_run(&id),
+                EventKind::LogLine {
+                    id: id.clone(),
+                    line: format!("line {n}"),
+                },
+            );
         }
         drop(sub);
         writer.close().await;

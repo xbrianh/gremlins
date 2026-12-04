@@ -86,7 +86,7 @@ pub(crate) async fn run_exec(
     prepared.env = gremlin.env.clone();
     prepared.base_env = gremlin.runtime_config.base_process_env.clone();
     prepared.gremlin_id = Some(gremlin.id.to_string());
-    prepared.output_corr_id = Some(invocation.corr_id());
+    prepared.output_corr_id = invocation.corr_id();
 
     if !prepared.cmds.is_empty() {
         log::info!(

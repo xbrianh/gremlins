@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::clients::cancel::CancelToken;
+use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::socket;
 
@@ -1273,7 +1274,10 @@ async fn complete_chat_retirement(job: ChatRetirement, registry: &Arc<RunRegistr
         // the terminal state; the reap below must not race a still-live handle.
         if registry.stop_run(id).await.is_some() {
             lifecycle::reap_client_for(id);
-            crate::events::emit_event(crate::events::EventKind::RunStopped { id: id.to_string() });
+            emit_corr_event(
+                &CorrId::new().with_run(id),
+                EventKind::RunStopped { id: id.to_string() },
+            );
         } else {
             // Absence can mean completion is still closing its writers, not an orphan.
             lifecycle::reap_client_for(id);

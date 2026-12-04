@@ -1161,15 +1161,21 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
             super::error_response("unknown op: \"log\"")
         );
         let barrier_id = format!("gr-log-barrier-{}", crate::executor::state::token_hex(8));
-        crate::events::emit_event(crate::events::EventKind::LogLine {
-            id: barrier_id.clone(),
-            line: "must not stream".into(),
-        });
-        crate::events::emit_event(crate::events::EventKind::StageTransition {
-            id: barrier_id.clone(),
-            stage: "work".into(),
-            sub_stage: None,
-        });
+        crate::events::emit_corr_event(
+            &crate::events::CorrId::new().with_run(&barrier_id),
+            crate::events::EventKind::LogLine {
+                id: barrier_id.clone(),
+                line: "must not stream".into(),
+            },
+        );
+        crate::events::emit_corr_event(
+            &crate::events::CorrId::new().with_run(&barrier_id),
+            crate::events::EventKind::StageTransition {
+                id: barrier_id.clone(),
+                stage: "work".into(),
+                sub_stage: None,
+            },
+        );
         socket::write_json_line(&mut write, &serde_json::json!({"op":"version"}))
             .await
             .unwrap();
@@ -1194,7 +1200,7 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
 
 #[tokio::test]
 async fn session_socket_forwards_lifecycle_but_not_log_lines() {
-    use crate::events::{emit_event, EventKind};
+    use crate::events::{emit_corr_event, CorrId, EventKind};
     use crate::executor::socket;
     use tokio::io::BufReader;
 
@@ -1217,15 +1223,21 @@ async fn session_socket_forwards_lifecycle_but_not_log_lines() {
         "gr-session-log-filter-{}",
         crate::executor::state::token_hex(8)
     );
-    emit_event(EventKind::LogLine {
-        id: id.clone(),
-        line: "not a socket frame".into(),
-    });
-    emit_event(EventKind::StageTransition {
-        id: id.clone(),
-        stage: "work".into(),
-        sub_stage: None,
-    });
+    emit_corr_event(
+        &CorrId::new().with_run(&id),
+        EventKind::LogLine {
+            id: id.clone(),
+            line: "not a socket frame".into(),
+        },
+    );
+    emit_corr_event(
+        &CorrId::new().with_run(&id),
+        EventKind::StageTransition {
+            id: id.clone(),
+            stage: "work".into(),
+            sub_stage: None,
+        },
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();

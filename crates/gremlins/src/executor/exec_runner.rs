@@ -6,7 +6,7 @@ use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ProcResult, ShellResult};
 use crate::definition::Exec;
-use crate::events::{emit_corr_event, emit_event, CorrId};
+use crate::events::{emit_corr_event, CorrId};
 use crate::executor::state::{self, StateStore};
 use crate::executor::state::{BlobMode, StateData};
 use crate::executor::vars;
@@ -132,15 +132,18 @@ pub struct ExecPrepared {
     /// Gremlin ID for routing ExecOutput events to the per-gremlin bus subscriber
     /// and LogLine events to the per-gremlin log writer.
     pub gremlin_id: Option<String>,
-    /// Invocation envelope for output and operational events.
-    pub output_corr_id: Option<CorrId>,
+    /// Required invocation envelope for output and operational events.
+    /// Callers must replace `prepare_exec`'s placeholder with the active
+    /// invocation's correlation ID before calling `run_shell`.
+    pub output_corr_id: CorrId,
 }
 
 /// Phase 1: resolve interpolation, compute bind paths, substitute commands.
 /// Content interpolation entries are resolved against `main_state`;
 /// filepath entries and bind paths are resolved against `local_state`.
-/// Returns a fully-prepared struct that can be passed to `run_shell` and
-/// `commit_exec` without further registry mutation.
+/// Returns a prepared struct requiring no further registry mutation.
+/// Before calling `run_shell`, the caller must replace `output_corr_id`'s
+/// placeholder with the active invocation's correlation ID.
 pub async fn prepare_exec(
     exec: &Exec,
     main_state: &dyn StateStore,
@@ -263,7 +266,7 @@ pub async fn prepare_exec(
         base_env: HashMap::new(),
         substitution_env,
         gremlin_id: None,
-        output_corr_id: None,
+        output_corr_id: CorrId::new(),
     })
 }
 
@@ -324,11 +327,7 @@ pub async fn run_shell(
                     text: ev.text,
                     ts,
                 };
-                if let Some(corr_id) = &output_corr_id {
-                    emit_corr_event(corr_id, event);
-                } else {
-                    emit_event(event);
-                }
+                emit_corr_event(&output_corr_id, event);
             }
         });
         (Some(tx), Some(task))
@@ -401,11 +400,7 @@ pub fn process_shell_result(
                 raw_output_str.len(),
             ),
         };
-        if let Some(corr_id) = &prepared.output_corr_id {
-            emit_corr_event(corr_id, event);
-        } else {
-            emit_event(event);
-        }
+        emit_corr_event(&prepared.output_corr_id, event);
     }
 
     // A non-zero exit is always an error.
@@ -592,7 +587,7 @@ mod tests {
             base_env: HashMap::new(),
             substitution_env,
             gremlin_id: None,
-            output_corr_id: None,
+            output_corr_id: CorrId::new(),
         };
 
         let state = StateData::with_state_dir(&state_dir);
@@ -622,7 +617,7 @@ mod tests {
             base_env: HashMap::new(),
             substitution_env: HashMap::new(),
             gremlin_id: None,
-            output_corr_id: None,
+            output_corr_id: CorrId::new(),
         }
     }
 
@@ -652,7 +647,7 @@ mod tests {
             .with_run(&id)
             .with_stage("drain")
             .with_stage_run_id("drain-execution");
-        prepared.output_corr_id = Some(route.clone());
+        prepared.output_corr_id = route.clone();
         let state = StateData::with_state_dir(tmp.path());
         let result = run_shell(&prepared, &state).await;
         if rc == 0 {
@@ -663,14 +658,18 @@ mod tests {
 
         // Model the caller's immediate stage-close/terminal emissions without
         // yielding to the bridge: all real process output must already be queued.
-        emit_event(EventKind::StageBoundary {
-            id: id.clone(),
-            stage_run_id: "drain-execution".into(),
-            stage: prepared.name.clone(),
-            stage_type: "exec".into(),
-            active: false,
-        });
-        emit_event(EventKind::RunCompleted { id, exit_code: rc });
+        let run_corr_id = CorrId::new().with_run(&id);
+        emit_corr_event(
+            &run_corr_id,
+            EventKind::StageBoundary {
+                id: id.clone(),
+                stage_run_id: "drain-execution".into(),
+                stage: prepared.name.clone(),
+                stage_type: "exec".into(),
+                active: false,
+            },
+        );
+        emit_corr_event(&run_corr_id, EventKind::RunCompleted { id, exit_code: rc });
 
         assert!(!tmp
             .path()

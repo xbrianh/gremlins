@@ -6,8 +6,8 @@ mod log_forwarder;
 mod stats;
 
 pub use concrete::{
-    emit_corr_event, emit_corr_event_async, emit_event, emit_run_event_async, init_bus,
-    subscribe_all, subscribe_run, subscribe_run_backpressured, subscribe_run_lag_tolerant,
+    emit_corr_event, emit_corr_event_async, init_bus, subscribe_all, subscribe_run,
+    subscribe_run_backpressured, subscribe_run_lag_tolerant,
 };
 pub use event_kind::EventKind;
 pub(crate) use gremlins_magic_bus::DispatchEvent;
