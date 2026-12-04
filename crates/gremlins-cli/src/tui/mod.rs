@@ -2338,50 +2338,27 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     }
                 }
                 match event {
-                    gremlins::events::EventKind::RunStarted { id, definition, stage } => {
-                        log::info!("[run started] {id} ({definition}) stage={stage}");
-                        app.on_run_started(id, definition, stage);
-                        // Invalidate any in-flight ls snapshot so a stale
-                        // response cannot later prune this newly started run
-                        // (the snapshot predates the daemon event).
-                        status_generation = status_generation.wrapping_add(1);
+                    // These events carry no run identity. Keep diagnostics,
+                    // but do not infer a run or mutate run/watch state.
+                    gremlins::events::EventKind::RunStarted { definition, stage } => {
+                        log::info!("[run started] ({definition}) stage={stage}");
                     }
-                    gremlins::events::EventKind::RunCompleted { id, exit_code } => {
-                        log::info!("[run completed] {id} (exit {exit_code})");
-                        if app.watch_following.as_deref() == Some(id.as_str()) {
-                            app.watch_follow_error = None;
-                        }
-                        app.on_run_completed(id);
+                    gremlins::events::EventKind::RunCompleted { exit_code } => {
+                        log::info!("[run completed] (exit {exit_code})");
                     }
-                    gremlins::events::EventKind::RunFailed { id, exit_code, error } => {
+                    gremlins::events::EventKind::RunFailed { exit_code, error } => {
                         let err_detail = error.as_deref().unwrap_or("");
                         if err_detail.is_empty() {
-                            log::info!("[run failed] {id} (exit {exit_code})");
+                            log::info!("[run failed] (exit {exit_code})");
                         } else {
-                            log::info!("[run failed] {id} (exit {exit_code}): {err_detail}");
+                            log::info!("[run failed] (exit {exit_code}): {err_detail}");
                         }
-                        if app.watch_following.as_deref() == Some(id.as_str()) {
-                            app.watch_follow_error = None;
-                        }
-                        app.on_run_failed(id);
                     }
-                    gremlins::events::EventKind::RunStopped { id } => {
-                        log::info!("[run stopped] {id}");
-                        if app.watch_following.as_deref() == Some(id.as_str()) {
-                            app.watch_follow_error = None;
-                        }
-                        app.on_run_stopped(id);
+                    gremlins::events::EventKind::RunStopped {} => {
+                        log::info!("[run stopped]");
                     }
-                    gremlins::events::EventKind::RunRemoved { id } => {
-                        log::info!("[run removed] {id}");
-                        if app.watch_following.as_deref() == Some(id.as_str()) {
-                            close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
-                        }
-                        app.on_run_removed(&id);
-                        // Invalidate any in-flight ls snapshot so a stale
-                        // response cannot resurrect this run after it was
-                        // already removed from active_runs.
-                        status_generation = status_generation.wrapping_add(1);
+                    gremlins::events::EventKind::RunRemoved {} => {
+                        log::info!("[run removed]");
                     }
                     gremlins::events::EventKind::StageTransition { id, stage, sub_stage } => {
                         log::info!("[{id}] stage → {stage}, sub_stage={:?}", sub_stage);

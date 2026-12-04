@@ -39,16 +39,17 @@ fn child_chain(parent: &str) -> String {
     extend_chain(parent, &next_segment())
 }
 
-/// Log prefix of a task: `<base>[task.<seg>[.<seg>…]] `, one 4-hex-digit
+/// Log prefix of a task: `[task.<seg>[.<seg>…]] `, one 4-hex-digit
 /// segment per nesting level.
-fn task_prefix(base: &str, chain: &str) -> String {
-    format!("{base}[task.{chain}] ")
+fn task_prefix(chain: &str) -> String {
+    format!("[task.{chain}] ")
 }
 
 /// Build a task runner closure. Called once per backend before the agent loop.
 /// The returned closure captures the model, tool filter, cancel token,
-/// context prefix, and the original `AgentLoopRuntime` — everything needed to run
-/// a nested agent loop.
+/// and the original `AgentLoopRuntime` — everything needed to run
+/// a nested agent loop. Task log prefixes come only from the generated id chain;
+/// structured event context carries the selected model identity.
 ///
 /// `task_model_selector` carries the `task-models` configuration, so each
 /// invocation resolves its own model from its own `kind`. `None` means
@@ -66,8 +67,6 @@ pub(crate) fn make_task_runner(
     tool_filter: Option<Vec<String>>,
     cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
-    prefix: String,
-    parent_model_name: String,
     idle_timeout: f64,
     max_turns: usize,
     completion_nudge_budget: usize,
@@ -82,8 +81,6 @@ pub(crate) fn make_task_runner(
         tool_filter,
         cancel,
         ctx,
-        prefix,
-        parent_model_name,
         idle_timeout,
         max_turns,
         0,
@@ -103,8 +100,6 @@ fn make_task_runner_at_depth(
     tool_filter: Option<Vec<String>>,
     cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
-    prefix: String,
-    _parent_model_name: String,
     idle_timeout: f64,
     max_turns: usize,
     depth: u32,
@@ -130,7 +125,6 @@ fn make_task_runner_at_depth(
             // cache is keyed to the parent prompt and would short-circuit
             // discovery in a task whose context is entirely different.
             child_ctx.path_context = PathContext::default();
-            let prefix = prefix.clone();
             let id_chain = id_chain.clone();
             let extra = extra.clone();
             let parent_id = parent_id.clone();
@@ -186,33 +180,22 @@ fn make_task_runner_at_depth(
                 let child_preserve_reasoning = selected
                     .preserve_reasoning
                     .unwrap_or(preserve_reasoning_in_history);
-                // Keep the display fallback separate from structured model identity.
-                let model_name = selected_model.id().unwrap_or("?").to_string();
                 child_ctx.route.context = EventContext {
                     model: selected_model.id().map(str::to_owned),
                     task_kind: Some(kind.to_string()),
                 };
 
                 let new_chain = child_chain(&id_chain);
-                // Build the child prefix: [model_name] goes after the stage
-                // bracket and before the task-chain segment, e.g.
-                //   [stage][gpt-4o][task.a3f1]
-                let child_prefix =
-                    task_prefix(&format!("{}[{model_name}]", prefix.trim_end()), &new_chain);
+                let child_prefix = task_prefix(&new_chain);
 
                 // Inject a child runner one level deeper so a nested task can
                 // recurse again, bounded by MAX_DEPTH along this call chain.
-                // Pass the original `prefix` (not `child_prefix`) so prefixes don't
-                // stack across nesting levels — each level appends its own id
-                // segment to the chain instead.
                 child_ctx.task_fn = Some(make_task_runner_at_depth(
                     selected_model.clone(),
                     task_model_selector.clone(),
                     tool_filter.clone(),
                     cancel.clone(),
                     child_ctx.clone(),
-                    prefix.clone(),
-                    model_name.clone(),
                     idle_timeout,
                     max_turns,
                     depth + 1,
@@ -339,10 +322,7 @@ mod tests {
         assert_eq!(extend_chain("a.b", "c"), "a.b.c");
         assert_eq!(child_chain("a.b").split('.').count(), 3);
         assert!(child_chain("a").starts_with("a."));
-        assert_eq!(
-            task_prefix("[base] ", "a3f1.b72e"),
-            "[base] [task.a3f1.b72e] "
-        );
+        assert_eq!(task_prefix("a3f1.b72e"), "[task.a3f1.b72e] ");
     }
 
     #[test]
@@ -570,7 +550,7 @@ mod tests {
             task_fn: None,
             audit_lock: None,
             id_prefix: String::new(),
-            message_prefix: String::new(),
+            event_payload_id: String::new(),
             route: EventRoute::new(CorrId::new().with_run("task-test"), EventContext::default()),
             discovered_skills: None,
             path_context: crate::clients::path_context::PathContext::default(),
@@ -606,7 +586,7 @@ mod tests {
 
         crate::events::init_bus();
         let mut ctx = depth_test_ctx();
-        ctx.message_prefix = "task-runner-payload".into();
+        ctx.event_payload_id = "task-runner-payload".into();
         let run = format!("test.task-runner.{task_kind}.{alternate_model}");
         ctx.route.corr_id = CorrId::new()
             .with_run(&run)
@@ -618,7 +598,6 @@ mod tests {
             task_kind: Some("parent-kind".into()),
         };
         let corr_id = ctx.route.corr_id.clone();
-        let payload_id = ctx.message_prefix.clone();
         // Run-only subscriptions would hide progress routed to the wrong stage/execution.
         let (_sub, mut rx) = crate::events::init_bus()
             .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
@@ -681,8 +660,6 @@ mod tests {
             None,
             cancel,
             ctx,
-            String::new(),
-            "model".into(),
             5.0,
             10,
             0,
@@ -741,8 +718,7 @@ mod tests {
                         "duplicate tool result"
                     );
                 }
-                EventKind::LogLine { id, .. } => {
-                    assert_eq!(id, payload_id);
+                EventKind::LogLine { .. } => {
                     saw_log = true;
                 }
                 _ => {}
@@ -885,20 +861,7 @@ mod tests {
         let model = inner.clone().erase();
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model,
-            None,
-            None,
-            cancel,
-            ctx,
-            String::new(),
-            "model".into(),
-            5.0,
-            10,
-            0,
-            None,
-            None,
-            None,
-            false,
+            model, None, None, cancel, ctx, 5.0, 10, 0, None, None, None, false,
         );
 
         let output = runner(
@@ -958,8 +921,6 @@ mod tests {
             None,
             cancel,
             ctx,
-            String::new(),
-            "model".into(),
             5.0,
             10,
             0,
@@ -1071,8 +1032,6 @@ mod tests {
             None,
             cancel,
             ctx,
-            String::new(),
-            "parent".into(),
             5.0,
             10,
             0,
@@ -1194,7 +1153,7 @@ mod tests {
         crate::events::init_bus();
         let run = format!("test.task-recursive.{pinned_fallback}.{grandchild_kind}");
         let mut ctx = depth_test_ctx();
-        ctx.message_prefix = "recursive-task-payload".into();
+        ctx.event_payload_id = "recursive-task-payload".into();
         ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage_run_id("recursive-execution")
@@ -1210,8 +1169,6 @@ mod tests {
             None,
             crate::clients::cancel::CancelToken::new(),
             ctx,
-            String::new(),
-            "stage".into(),
             5.0,
             10,
             0,
@@ -1368,8 +1325,6 @@ mod tests {
             None,
             cancel,
             ctx,
-            String::new(),
-            "parent".into(),
             5.0,
             10,
             0,
@@ -1416,8 +1371,6 @@ mod tests {
             None,
             cancel,
             ctx,
-            String::new(),
-            "model".into(),
             0.2,
             10,
             MAX_DEPTH,
@@ -1462,20 +1415,7 @@ mod tests {
         .erase();
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model,
-            None,
-            None,
-            cancel,
-            ctx,
-            String::new(),
-            "model".into(),
-            5.0,
-            10,
-            0,
-            None,
-            None,
-            None,
-            false,
+            model, None, None, cancel, ctx, 5.0, 10, 0, None, None, None, false,
         );
 
         let handle = tokio::spawn(runner(
@@ -1518,8 +1458,6 @@ mod tests {
             None,
             cancel,
             ctx,
-            String::new(),
-            "model".into(),
             5.0,
             10,
             0,
@@ -1579,20 +1517,7 @@ mod tests {
         .erase();
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model,
-            None,
-            None,
-            cancel,
-            ctx,
-            String::new(),
-            "model".into(),
-            0.2,
-            10,
-            0,
-            None,
-            None,
-            None,
-            false,
+            model, None, None, cancel, ctx, 0.2, 10, 0, None, None, None, false,
         );
 
         // Ten concurrent siblings at depth 0 — none should be rejected as
@@ -1624,17 +1549,14 @@ mod tests {
         use super::*;
         use crate::events::{EventKind, ReceiverHalf, Subscriber};
 
-        /// Filter token for format tests — used to tell which log lines
-        /// belong to this runner. Passed as both the runner's prefix (its trailing
-        /// space is trimmed during model-name insertion) and as a substring filter
-        /// in [`task_prefixes`].
+        /// Base for isolated test run routes.
         const TEST_BASE: &str = "[task-test]";
 
         /// `[task.<chain>]` of every begin line this test's runner logged.
         fn task_prefixes(lines: &[String]) -> Vec<String> {
             lines
                 .iter()
-                .filter(|l| l.contains(TEST_BASE) && l.contains("task: begin"))
+                .filter(|l| l.contains("task: begin"))
                 .map(|l| {
                     let chain = l.split_once("[task.").expect("begin line carries an id").1;
                     format!("[task.{}]", chain.split_once(']').unwrap().0)
@@ -1679,8 +1601,7 @@ mod tests {
             ]
         }
 
-        /// Per-test unique message prefix so parallel tests don't capture each
-        /// other's bus log lines. Keeps `TEST_BASE` as a substring for filtering.
+        /// Per-test unique run route isolates captured bus log lines.
         fn unique_prefix() -> String {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             format!("{TEST_BASE}{}", SEQ.fetch_add(1, Ordering::Relaxed))
@@ -1695,7 +1616,7 @@ mod tests {
         ) {
             let mut ctx = depth_test_ctx();
             let prefix = unique_prefix();
-            ctx.message_prefix = prefix.clone();
+            ctx.event_payload_id = prefix.clone();
             ctx.route.corr_id = CorrId::new().with_run(&prefix);
             let (subscription, log_rx) = crate::events::subscribe_run(&prefix);
             let runner = make_task_runner(
@@ -1704,8 +1625,6 @@ mod tests {
                 None,
                 crate::clients::cancel::CancelToken::new(),
                 ctx,
-                TEST_BASE.to_string(),
-                "model".into(),
                 5.0,
                 10,
                 0,
@@ -1755,7 +1674,7 @@ mod tests {
         /// The child runner the parent injects is what a nested call runs, so
         /// its prefix must carry the parent's segment as lineage.
         #[test]
-        fn nested_task_prefix_appends_to_the_parent_chain() {
+        fn nested_task_prefix_is_only_the_task_chain() {
             let (runner, _guard, mut log_rx) =
                 runner_with_turns(vec![turn_task_call(), turn_text("leaf"), turn_text("done")]);
             block_on(runner(
@@ -1766,8 +1685,22 @@ mod tests {
                 String::new(),
             ));
             let lines = drain_log(&mut log_rx);
-            let segments = segments_of(&task_prefixes(&lines));
+            let prefixes = task_prefixes(&lines);
+            let segments = segments_of(&prefixes);
             assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
+            for (line, prefix) in lines
+                .iter()
+                .filter(|line| line.contains("task: begin"))
+                .zip(&prefixes)
+            {
+                assert!(
+                    line.starts_with(&format!("{prefix} task: begin")),
+                    "{line:?}"
+                );
+                assert!(!line.contains(TEST_BASE), "{line:?}");
+                assert!(!line.contains("[stage]"), "{line:?}");
+                assert!(!line.contains("[model]"), "{line:?}");
+            }
             let (parent, child) = (&segments[0], &segments[1]);
             assert_eq!(
                 child.split('.').count(),
@@ -1837,7 +1770,7 @@ mod tests {
                 task_fn: None,
                 audit_lock: None,
                 id_prefix: String::new(),
-                message_prefix: String::new(),
+                event_payload_id: String::new(),
                 route: EventRoute::new(
                     CorrId::new().with_run("task-test"),
                     EventContext::default(),
@@ -2111,8 +2044,6 @@ mod tests {
                 None,
                 cancel.clone(),
                 ctx.clone(),
-                "[task]".to_string(),
-                "child-mdl".to_string(),
                 5.0,
                 10,
                 0, // depth 0 for the runner that *becomes* depth 1 when called
@@ -2292,7 +2223,7 @@ mod tests {
             let run_id = "raw_stream_live_event_test";
 
             let mut ctx = task_ctx(dir.path().to_path_buf(), None);
-            ctx.message_prefix = run_id.to_string();
+            ctx.event_payload_id = run_id.to_string();
             ctx.route.corr_id = CorrId::new().with_run(run_id);
 
             let collected = Arc::new(std::sync::Mutex::new(Vec::<crate::events::EventKind>::new()));

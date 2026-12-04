@@ -93,8 +93,9 @@ pub(super) struct LoopState {
     pub(super) reminder_budget: usize,
     pub(super) completion_nudge_budget: usize,
     pub(super) single_turn: bool,
-    /// Run-scoped id for direct bus emission of log lines and stream events.
-    pub(super) message_prefix: String,
+    /// Structured event payload id, independent of `route.corr_id` routing.
+    /// A nonempty value also enables live output.
+    pub(super) event_payload_id: String,
     pub(super) route: EventRoute,
 }
 
@@ -163,7 +164,7 @@ impl LoopState {
         interactive: InteractiveSession,
         max_turns: usize,
         preserve_reasoning_in_history: bool,
-        message_prefix: &str,
+        event_payload_id: &str,
         route: EventRoute,
     ) -> Self {
         let mut conv = prepopulated_conversation;
@@ -199,22 +200,21 @@ impl LoopState {
             reminder_budget,
             completion_nudge_budget,
             single_turn,
-            message_prefix: message_prefix.to_string(),
+            event_payload_id: event_payload_id.to_string(),
             route,
         }
     }
 
     /// Emit a log line to both `log::info!` (handled by the `log` crate
-    /// subscriber) and the event bus (when a message prefix is set).
+    /// subscriber) and the event bus (when an event payload id is set).
     ///
-    /// When `message_prefix` is empty (naked runs / tests with no subscriber),
+    /// When `event_payload_id` is empty (naked runs / tests with no subscriber),
     /// the route emission is skipped to avoid per-message allocation and
     /// lock overhead on the hot path.
     pub(super) fn hook_log(&self, msg: &str) {
         log::info!("{msg}");
-        if !self.message_prefix.is_empty() {
+        if !self.event_payload_id.is_empty() {
             self.route.emit(EventKind::LogLine {
-                id: self.message_prefix.clone(),
                 line: msg.to_string(),
             });
         }
@@ -254,7 +254,7 @@ impl LoopState {
         // parent run's id and would otherwise duplicate the parent's dumps).
         if !nested {
             self.route.emit(EventKind::PromptRequest {
-                id: self.message_prefix.clone(),
+                id: self.event_payload_id.clone(),
                 json: serde_json::to_string_pretty(&builder).unwrap_or_default(),
             });
         }
@@ -599,7 +599,7 @@ impl LoopState {
                 cancel,
                 &mut *self.conv,
                 &mut self.interactive,
-                &self.message_prefix,
+                &self.event_payload_id,
                 &self.route,
                 step,
             )
@@ -620,7 +620,7 @@ impl LoopState {
                 cancel,
                 &mut *self.conv,
                 &mut self.interactive,
-                &self.message_prefix,
+                &self.event_payload_id,
                 &self.route,
                 std::mem::take(&mut self.pending_inbox_step),
             )
@@ -924,17 +924,6 @@ pub(crate) async fn run_agent_loop(
     let raw_path = ctx.params.raw_path.clone();
     let capture_events = ctx.params.capture_events;
     let idle_timeout = ctx.idle_timeout;
-    let model_name = ctx
-        .params
-        .model
-        .clone()
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "model".into());
-
-    // Insert model name after the stage bracket so every agent-loop line
-    // identifies which model produced it: [stage][model] …
-    let prefix = format!("{}[{model_name}] ", ctx.prefix.trim_end());
-
     let cwd_display = cwd
         .as_ref()
         .map(|p| p.display().to_string())
@@ -950,10 +939,10 @@ pub(crate) async fn run_agent_loop(
         cwd_display,
         trunc(reasoning_effort.unwrap_or("default"), 50)
     );
-    log::info!("{prefix}{log_line}");
+    log::info!("{log_line}");
 
     if cwd.is_none() {
-        log::info!("{prefix}warning: no cwd set for worktree enforcement");
+        log::info!("warning: no cwd set for worktree enforcement");
     }
 
     let mut raw = raw_path
@@ -991,8 +980,8 @@ pub(crate) async fn run_agent_loop(
         }
         tools::SandboxMode::Roots(allowed_roots)
     };
-    // Run-scoped id for direct bus emission. Empty for naked runs/tests.
-    let message_prefix = ctx.params.gremlin_id.clone().unwrap_or_default();
+    // Payload identity also enables live output; routing uses the event route.
+    let event_payload_id = ctx.params.gremlin_id.clone().unwrap_or_default();
     let mut tool_ctx = AgentLoopRuntime {
         cwd: cwd.clone(),
         extra_env,
@@ -1003,7 +992,7 @@ pub(crate) async fn run_agent_loop(
         task_fn: None,
         audit_lock: Some(Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
-        message_prefix: message_prefix.clone(),
+        event_payload_id: event_payload_id.clone(),
         route: EventRoute::new(
             ctx.params.output_corr_id.clone(),
             EventContext {
@@ -1028,8 +1017,6 @@ pub(crate) async fn run_agent_loop(
         opts.tool_filter.map(|f| f.to_vec()),
         cancel.clone(),
         tool_ctx.clone(),
-        ctx.prefix.clone(),
-        model_name.clone(),
         idle_timeout,
         max_turns,
         ctx.completion_nudge_budget,
@@ -1041,7 +1028,7 @@ pub(crate) async fn run_agent_loop(
     tool_ctx.task_fn = Some(runner);
 
     // Live output is routed by run id, independently of operator commands.
-    let wants_events = !message_prefix.is_empty();
+    let wants_events = !event_payload_id.is_empty();
     let done = ctx
         .params
         .done
@@ -1057,7 +1044,7 @@ pub(crate) async fn run_agent_loop(
         &tool_defs,
         &cancel,
         &opts,
-        &prefix,
+        "",
         max_turns,
         idle_timeout,
         &mut raw,
@@ -1192,8 +1179,8 @@ pub(crate) async fn run_agent_loop_nested(
     let mut captured: Option<Vec<serde_json::Value>> = None;
     let mut nested_tool_ctx = tool_ctx.clone();
     nested_tool_ctx.discovered_skills = None;
-    // Nested loops keep the parent's stream (so their `ToolResult` events reach
-    // the parent TUI) via the same `message_prefix`.
+    // Nested loops keep the parent's event route (so their `ToolResult` events
+    // reach the parent TUI) and id for structured event payloads.
     // Prefix this task's tool call IDs with its chain so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
@@ -1202,11 +1189,10 @@ pub(crate) async fn run_agent_loop_nested(
     } else {
         format!("{id_chain}.")
     };
-    let wants_events = !nested_tool_ctx.message_prefix.is_empty();
+    let wants_events = !nested_tool_ctx.event_payload_id.is_empty();
     log::info!("{prefix}task: begin (max_turns={max_turns})");
-    if !nested_tool_ctx.message_prefix.is_empty() {
+    if !nested_tool_ctx.event_payload_id.is_empty() {
         nested_tool_ctx.route.emit(EventKind::LogLine {
-            id: nested_tool_ctx.message_prefix.clone(),
             line: format!("{prefix}task: begin (max_turns={max_turns})"),
         });
     }
@@ -1239,9 +1225,8 @@ pub(crate) async fn run_agent_loop_nested(
     )
     .await;
     log::info!("{prefix}task: end");
-    if !nested_tool_ctx.message_prefix.is_empty() {
+    if !nested_tool_ctx.event_payload_id.is_empty() {
         nested_tool_ctx.route.emit(EventKind::LogLine {
-            id: nested_tool_ctx.message_prefix.clone(),
             line: format!("{prefix}task: end"),
         });
     }
@@ -1315,7 +1300,7 @@ pub(crate) async fn run_agent_loop_core(
         interactive,
         max_turns,
         opts.preserve_reasoning_in_history,
-        &tool_ctx.message_prefix,
+        &tool_ctx.event_payload_id,
         tool_ctx.route.clone(),
     );
     // Model selection owns attribution; the loop and its tools share it unchanged.
@@ -1408,7 +1393,7 @@ pub(crate) async fn run_agent_loop_core(
                 .map(|ts| (ts.prompt_tokens, ts.cached_input_tokens))
                 .unwrap_or((None, None));
             state.route.emit(EventKind::TokenUsage {
-                id: state.message_prefix.clone(),
+                id: state.event_payload_id.clone(),
                 usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
                 cost_usd: None,
                 last_prompt_tokens: last_prompt,
@@ -1683,7 +1668,6 @@ pub(crate) fn test_ctx(
             prepopulated_conversation: conv.clone(),
             ..crate::clients::backend::RunParams::empty(CorrId::new().with_run("agent-loop-test"))
         },
-        prefix: "[t] ".into(),
         idle_timeout: 0.05,
         expected_artifact_paths: vec![],
         reminder_budget: 0,
@@ -1704,7 +1688,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         task_fn: None,
         audit_lock: Some(std::sync::Arc::new(std::sync::Mutex::new(()))),
         id_prefix: String::new(),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         route: EventRoute::new(
             CorrId::new().with_run("agent-loop-tool-test"),
             EventContext::default(),
@@ -2420,6 +2404,32 @@ mod tests {
         assert_contains(format!("{:?}", recorded[0].chat_history), "finish");
 
         assert_turns(&result, 1, "turn_num must exclude the retried attempt");
+    }
+
+    #[tokio::test]
+    async fn agent_logs_omit_stage_and_model_prefixes() {
+        let run = format!("prefix-cleanup-{}", uuid::Uuid::new_v4());
+        let (_subscription, mut rx) = subscribe_run(&run);
+        let mut fixture = LoopFixture::new();
+        fixture.model = ScriptedModel::from_turns("m1", [reply_turn("hello", "done")]);
+        fixture.configure(|ctx| {
+            ctx.params.label = "impl".into();
+            ctx.params.model = Some("m1".into());
+            ctx.params.gremlin_id = Some(run.clone());
+            ctx.params.output_corr_id = CorrId::new().with_run(&run);
+        });
+        let result = fixture.finish("finish").await;
+        assert_text(&result, "hello");
+        let mut lines = Vec::new();
+        for event in drain_events(&mut rx) {
+            if let EventKind::LogLine { line } = event.kind() {
+                assert_eq!(event.context().model.as_deref(), Some("m1"));
+                assert!(!line.contains("[impl]"), "{line}");
+                assert!(!line.contains("[m1]"), "{line}");
+                lines.push(line.clone());
+            }
+        }
+        assert!(lines.iter().any(|line| line.contains("hello")), "{lines:?}");
     }
 
     #[tokio::test(start_paused = true)]

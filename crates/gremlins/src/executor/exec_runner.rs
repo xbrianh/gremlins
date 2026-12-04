@@ -394,9 +394,8 @@ pub fn process_shell_result(
     {
         use crate::events::EventKind;
         let event = EventKind::LogLine {
-            id: prepared.gremlin_id.clone().unwrap_or_default(),
             line: format!(
-                "exec {name}: done rc={shell_rc} output_len={}",
+                "exec: done rc={shell_rc} output_len={}",
                 raw_output_str.len(),
             ),
         };
@@ -669,7 +668,7 @@ mod tests {
                 active: false,
             },
         );
-        emit_corr_event(&run_corr_id, EventKind::RunCompleted { id, exit_code: rc });
+        emit_corr_event(&run_corr_id, EventKind::RunCompleted { exit_code: rc });
 
         assert!(!tmp
             .path()

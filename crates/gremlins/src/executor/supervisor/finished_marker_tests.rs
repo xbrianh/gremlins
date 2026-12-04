@@ -150,7 +150,6 @@ impl GremlinDefinition for WritingDefinition {
             emit_corr_event(
                 &CorrId::new().with_run(&self.id),
                 EventKind::LogLine {
-                    id: self.id.clone(),
                     line: format!("accepted-{i}"),
                 },
             );
@@ -219,7 +218,7 @@ async fn race(stop: bool) {
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
             .filter_map(|record| match record.event {
-                EventKind::LogLine { line, .. } => Some(line),
+                EventKind::LogLine { line } => Some(line),
                 _ => None,
             })
             .collect();

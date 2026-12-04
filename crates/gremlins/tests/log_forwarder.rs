@@ -45,10 +45,7 @@ fn outside_runtime_call_can_retry_and_forward_only_once() {
         for line in [MARKER, BARRIER] {
             emit_corr_event(
                 &CorrId::new().with_run("log-forwarder-test"),
-                EventKind::LogLine {
-                    id: String::new(),
-                    line: line.into(),
-                },
+                EventKind::LogLine { line: line.into() },
             );
         }
         tokio::time::timeout(Duration::from_secs(5), async {

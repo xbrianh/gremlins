@@ -181,12 +181,14 @@ pub(crate) fn drain_log_lines(rx: &mut ReceiverHalf<EventKind>) -> Vec<String> {
 fn position_distinguishes_payloads_with_identical_envelopes() {
     let first = DispatchEvent::new(
         CorrId::new().with_run("same-envelope"),
-        EventKind::RunStopped { id: "first".into() },
+        EventKind::LogLine {
+            line: "first".into(),
+        },
     );
     let second = DispatchEvent::with_timestamp(
         first.corr_id().clone(),
-        EventKind::RunStopped {
-            id: "second".into(),
+        EventKind::LogLine {
+            line: "second".into(),
         },
         first.ts(),
     );

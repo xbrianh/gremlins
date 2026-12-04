@@ -91,7 +91,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
         task_fn: None,
         audit_lock: None,
         id_prefix: String::new(),
-        message_prefix: "test.".to_string(),
+        event_payload_id: "test.".to_string(),
         discovered_skills: None,
         path_context: crate::clients::path_context::PathContext::default(),
         root_raw_stream_path: None,
@@ -103,7 +103,7 @@ async fn emit_output_prefixes_the_tool_call_id() {
     let dir = tmp();
     let mut c = ctx(&dir);
     c.id_prefix = "a3f1.".to_string();
-    c.message_prefix = "test.prefix".to_string();
+    c.event_payload_id = "test.prefix".to_string();
     c.route.corr_id = CorrId::new().with_run("test.prefix");
 
     let (_sub, mut rx) = subscribe_run("test.prefix");
@@ -138,7 +138,7 @@ async fn emit_output_prefixes_the_tool_call_id() {
 async fn emit_output_without_prefix_keeps_the_raw_id() {
     let dir = tmp();
     let mut c = ctx(&dir);
-    c.message_prefix = "test.no-prefix".to_string();
+    c.event_payload_id = "test.no-prefix".to_string();
     c.route.corr_id = CorrId::new().with_run("test.no-prefix");
 
     let (_sub, mut rx) = subscribe_run("test.no-prefix");
@@ -176,7 +176,7 @@ async fn next_tool_event(rx: &mut ReceiverHalf<EventKind>) -> DispatchEvent<Even
 #[tokio::test]
 async fn tool_output_nested_clone_preserves_execution_attribution() {
     let mut parent = ctx(&tmp());
-    parent.message_prefix = "payload-only".into();
+    parent.event_payload_id = "payload-only".into();
     parent.route.corr_id = CorrId::new()
         .with_run("test.tools.nested-correlation")
         .with_stage("agent")
@@ -215,7 +215,7 @@ async fn tool_output_nested_clone_preserves_execution_attribution() {
 #[tokio::test]
 async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
     let mut c = ctx(&tmp());
-    c.message_prefix = "skill-payload-id".into();
+    c.event_payload_id = "skill-payload-id".into();
     c.id_prefix = "task.child.".into();
     c.route.corr_id = CorrId::new()
         .with_run("test.tools.skill-correlation")
@@ -454,7 +454,7 @@ async fn bash_echo_and_env() {
 async fn bash_streaming_emits_completed_lines_and_final_flush() {
     let dir = tmp();
     let mut c = ctx(&dir);
-    c.message_prefix = "test.bash".to_string();
+    c.event_payload_id = "test.bash".to_string();
     c.route.corr_id = CorrId::new().with_run("test.bash");
 
     let (_sub, mut rx) = subscribe_run("test.bash");
@@ -584,7 +584,7 @@ async fn bash_invoke_respects_cwd() {
     let marker = "gremlins-cwd-test-marker";
     std::fs::write(dir.join(marker), "ok").unwrap();
     let c = AgentLoopRuntime {
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"command": "pwd; ls"}).to_string();
@@ -610,7 +610,7 @@ async fn bash_invoke_cwd_none_uses_project_root() {
     std::env::set_var("GREMLINS_PROJECT_ROOT", dir.to_str().unwrap());
     let c = AgentLoopRuntime {
         cwd: None,
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let expected = canonicalize_or_ancestor(&dir);
@@ -634,7 +634,7 @@ async fn bash_invoke_cwd_none_diverges_from_process_cwd() {
     std::env::set_var("GREMLINS_PROJECT_ROOT", project.to_str().unwrap());
     let c = AgentLoopRuntime {
         cwd: None,
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&project)
     };
     let expected = canonicalize_or_ancestor(&project);
@@ -1066,7 +1066,7 @@ async fn mischief_invoke_blocked_in_headless() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "Mischief", &c, "{}").await;
@@ -1083,7 +1083,7 @@ async fn websearch_invoke_blocked_in_headless() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let out = invoke(
@@ -1106,7 +1106,7 @@ async fn websearch_invoke_blocked_in_headless_no_filter() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: None,
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let out = invoke(
@@ -1129,7 +1129,7 @@ async fn websearch_invoke_blocked_in_headless_explicit_allowlist() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "WebSearch".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let out = invoke(
@@ -1152,7 +1152,7 @@ async fn mischief_invoke_allowed_when_skills_available() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         discovered_skills: Some(Arc::new(vec![])),
         ..ctx(&dir)
     };
@@ -1292,7 +1292,7 @@ async fn load_skill_invoke_blocked_in_headless() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
@@ -1309,7 +1309,7 @@ async fn load_skill_invoke_allowed_when_skills_available() {
     let dir = tmp();
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         discovered_skills: Some(Arc::new(vec![])),
         ..ctx(&dir)
     };
@@ -2118,7 +2118,7 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
     let target = dir.join("must-not-exist.txt");
     let c = AgentLoopRuntime {
         allowed_tools: Some(vec!["Read".into()]),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let write_args =
@@ -3057,7 +3057,7 @@ fn edit_scope_end_line_without_start_accepted() {
 async fn task_no_callback_returns_error() {
     let dir = tmp();
     let c = AgentLoopRuntime {
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "do something"}).to_string();
@@ -3076,7 +3076,7 @@ async fn task_callback_called_when_set() {
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "do something"}).to_string();
@@ -3093,7 +3093,7 @@ async fn task_empty_prompt_returns_error() {
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": ""}).to_string();
@@ -3117,7 +3117,7 @@ async fn task_unknown_kind_rejected_before_callback() {
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Bogus", "prompt": "go"}).to_string();
@@ -3137,7 +3137,7 @@ async fn task_result_is_headered_with_kind() {
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "go"}).to_string();
@@ -3575,7 +3575,7 @@ async fn invoke_does_not_cap_task() {
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(&dir)
     };
     let args = serde_json::json!({"kind": "Scout", "prompt": "go"}).to_string();
@@ -3596,7 +3596,7 @@ async fn invoke_does_not_cap_task() {
 fn allow_all_ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {
         sandbox: SandboxMode::AllowAll,
-        message_prefix: String::new(),
+        event_payload_id: String::new(),
         ..ctx(cwd)
     }
 }

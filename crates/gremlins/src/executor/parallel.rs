@@ -1070,15 +1070,15 @@ mod tests {
                 let crate::events::Recv::Event(event) = rx.recv().await else {
                     panic!("parent relay bus closed");
                 };
-                if let crate::events::EventKind::LogLine { id, line } = event.kind() {
-                    if id == run {
+                if let crate::events::EventKind::LogLine { line } = event.kind() {
+                    if event.corr_id().run() == Some(run) {
                         lines.push(line.clone());
                     }
                 }
                 if prefixes.iter().all(|prefix| {
-                    lines.iter().any(|line| {
-                        line.starts_with(prefix) && line.contains("streaming output started")
-                    })
+                    lines
+                        .iter()
+                        .any(|line| line.starts_with(prefix) && line.contains("exec: running"))
                 }) {
                     return lines;
                 }
@@ -1155,9 +1155,7 @@ mod tests {
             "parent log should relay `bad`'s line: {lines:?}"
         );
         assert!(
-            relayed
-                .iter()
-                .any(|p| p.contains("streaming output started")),
+            relayed.iter().any(|p| p.contains("exec: running")),
             "relayed payload should include the raw child part: {relayed:?}"
         );
         for payload in &relayed {
@@ -1177,7 +1175,7 @@ mod tests {
             .read_to_string(&mut child_log)
             .unwrap();
         assert!(
-            child_log.contains("streaming output started"),
+            child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"
         );
         assert!(

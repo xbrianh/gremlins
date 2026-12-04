@@ -17,7 +17,7 @@ use crate::clients::client::ModelURI;
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::config;
 use crate::definition::ExecutorStage;
-use crate::events::{emit_corr_event, EventKind, Subscriber};
+use crate::events::{emit_corr_event, EventContext, EventKind, EventRoute, Subscriber};
 use crate::executor::agent_runner::{
     agent_commit_err, agent_prepare_err, commit_agent, prepare_agent,
 };
@@ -610,19 +610,16 @@ pub(crate) async fn run_agent(
         .model
         .clone()
         .unwrap_or_else(|| client.model().to_string());
-    let effective_model: &str = &effective_model;
-    let msg = format!(
-        "[{name}][{model}] agent: preparing",
-        name = agent.name,
-        model = effective_model,
-    );
-    emit_corr_event(
-        &corr_id,
-        EventKind::LogLine {
-            id: gremlin.id.to_string(),
-            line: msg,
+    let route = EventRoute::new(
+        corr_id.clone(),
+        EventContext {
+            model: Some(effective_model),
+            task_kind: None,
         },
     );
+    route.emit(EventKind::LogLine {
+        line: "agent: preparing".into(),
+    });
 
     log::debug!(
         "agent stage '{}' (gremlin={}): invoking client.run (model={})",
@@ -699,18 +696,12 @@ pub(crate) async fn run_agent(
             }
         };
 
-        emit_corr_event(
-            &corr_id,
-            EventKind::LogLine {
-                id: gremlin.id.to_string(),
-                line: format!(
-                    "[{name}][{model}] agent: completed (turns={turns})",
-                    name = prepared.name,
-                    model = effective_model,
-                    turns = completed.token_usage.as_ref().map(|u| u.turns).unwrap_or(0)
-                ),
-            },
-        );
+        route.emit(EventKind::LogLine {
+            line: format!(
+                "agent: completed (turns={turns})",
+                turns = completed.token_usage.as_ref().map(|u| u.turns).unwrap_or(0)
+            ),
+        });
 
         if let Some(usage) = completed.token_usage.as_ref().filter(|_| !is_native) {
             record_cmd_usage(gremlin, &stage_path, is_chat, usage);
@@ -1158,6 +1149,42 @@ mod tests {
             matches!(ledger, Err(state::StateError::Io(ref e))
             if e.kind() == std::io::ErrorKind::NotFound),
             "{name}: expected no usage ledger"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_lifecycle_logs_use_model_context_without_text_prefixes() {
+        let mut fixture = RunFixture::with_state(true, json!({}));
+        fixture.backend(
+            "cmd/lifecycle-log-context",
+            usage_backend(UsageMode::Command(true), CmdOutcome::Success),
+        );
+        let expected_model = fixture.gremlin.client.model().to_string();
+        let (node, invocation) = fixture.stage(1, CHAT_A).await;
+        within(
+            15,
+            "agent lifecycle logs",
+            fixture.execute(&node, &invocation, ""),
+        )
+        .await
+        .unwrap();
+
+        let events = fixture.rx.drain();
+        let logs: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.kind() {
+                EventKind::LogLine { line } => {
+                    Some((line.as_str(), event.context().model.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            logs,
+            [
+                ("agent: preparing", Some(expected_model.as_str())),
+                ("agent: completed (turns=2)", Some(expected_model.as_str())),
+            ]
         );
     }
 

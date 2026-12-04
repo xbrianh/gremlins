@@ -194,10 +194,7 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
 
     if stopped.is_some() {
         super::super::lifecycle::reap_client_for(id);
-        emit_corr_event(
-            &CorrId::new().with_run(id),
-            EventKind::RunStopped { id: id.to_string() },
-        );
+        emit_corr_event(&CorrId::new().with_run(id), EventKind::RunStopped {});
         return ok_response(serde_json::json!({"id": id, "status": "stopping"}));
     }
 
@@ -741,10 +738,7 @@ pub(crate) async fn handle_rm(request: &Value, registry: &Arc<RunRegistry>) -> V
 
     gremlin.clean(purge).await;
 
-    emit_corr_event(
-        &CorrId::new().with_run(id),
-        EventKind::RunRemoved { id: id.to_string() },
-    );
+    emit_corr_event(&CorrId::new().with_run(id), EventKind::RunRemoved {});
 
     ok_response(serde_json::json!({"id": id, "removed": true}))
 }

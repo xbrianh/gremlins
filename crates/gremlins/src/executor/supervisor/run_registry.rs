@@ -450,7 +450,6 @@ impl RunRegistry {
         emit_corr_event(
             &corr_id,
             EventKind::RunStarted {
-                id: id.clone(),
                 definition: definition_name,
                 stage: stage_label,
             },
@@ -510,7 +509,6 @@ impl RunRegistry {
         emit_corr_event(
             &corr_id,
             EventKind::RunStarted {
-                id: id.clone(),
                 definition: definition_name,
                 stage: "starting".to_string(),
             },
@@ -565,7 +563,6 @@ impl RunRegistry {
         emit_corr_event(
             &corr_id,
             EventKind::RunStarted {
-                id,
                 definition: "chat".to_string(),
                 stage: "chat".to_string(),
             },
@@ -606,13 +603,9 @@ impl RunRegistry {
         ));
 
         let event = if result == 0 {
-            EventKind::RunCompleted {
-                id: id.clone(),
-                exit_code: 0,
-            }
+            EventKind::RunCompleted { exit_code: 0 }
         } else {
             EventKind::RunFailed {
-                id: id.clone(),
                 exit_code: result,
                 error: None,
             }
@@ -903,34 +896,20 @@ mod lifecycle_event_tests {
                 assert_eq!(event.context(), &crate::events::EventContext::default());
                 // Check the terminal variant against the requested result, not just its exit code.
                 match event.kind() {
-                    EventKind::RunStarted {
-                        id: event_id,
-                        definition,
-                        stage,
-                    } => {
+                    EventKind::RunStarted { definition, stage } => {
                         assert_eq!(event.corr_id(), &corr_id);
-                        assert_eq!(event_id, &id);
                         assert_eq!(definition, "chat");
                         assert_eq!(stage, "chat");
                         started += 1;
                     }
-                    EventKind::RunCompleted {
-                        id: event_id,
-                        exit_code,
-                    } => {
+                    EventKind::RunCompleted { exit_code } => {
                         assert_eq!(event.corr_id(), &corr_id);
-                        assert_eq!(event_id, &id);
                         assert_eq!(result, 0);
                         assert_eq!(*exit_code, result);
                         finished += 1;
                     }
-                    EventKind::RunFailed {
-                        id: event_id,
-                        exit_code,
-                        error,
-                    } => {
+                    EventKind::RunFailed { exit_code, error } => {
                         assert_eq!(event.corr_id(), &corr_id);
-                        assert_eq!(event_id, &id);
                         assert_ne!(result, 0);
                         assert_eq!(*exit_code, result);
                         assert!(error.is_none());

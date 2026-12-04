@@ -375,7 +375,6 @@ pub(crate) async fn run_naked(
 
     let ctx = RunContext {
         params,
-        prefix: String::new(),
         idle_timeout: crate::config::stream_idle_timeout(),
         expected_artifact_paths: vec![],
         reminder_budget: 0,

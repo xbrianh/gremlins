@@ -465,22 +465,27 @@ fn subscription_terminal_matches_run_and_scope() {
         foreign[key] = value;
         assert!(!subscription_terminal(&exact, &foreign), "{foreign}");
     }
-    for kind in [
-        "run_completed",
-        "run_failed",
-        "run_stopped",
-        "run_removed",
-        "ended",
-    ] {
-        assert!(subscription_terminal(
-            &exact,
-            &json!({"type":kind,"id":"r"})
-        ));
-        assert!(!subscription_terminal(
-            &exact,
-            &json!({"type":kind,"id":"other"})
-        ));
+    for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
+        for request in [&run, &stage, &exact, &invocation] {
+            assert!(subscription_terminal(
+                request,
+                &json!({"type":kind, "run_id":"r"})
+            ));
+            assert!(!subscription_terminal(
+                request,
+                &json!({"type":kind, "run_id":"other"})
+            ));
+            assert!(!subscription_terminal(request, &json!({"type":kind})));
+        }
     }
+    assert!(subscription_terminal(
+        &exact,
+        &json!({"type":"ended","id":"r"})
+    ));
+    assert!(!subscription_terminal(
+        &exact,
+        &json!({"type":"ended","id":"other"})
+    ));
     for key in ["correlation_turn", "turn", "chat_turn"] {
         let mut ended = json!({"type":"ended", "id":"r"});
         ended[key] = json!("turn");

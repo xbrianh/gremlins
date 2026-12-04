@@ -41,14 +41,8 @@ pub(crate) async fn run_exec(
     let _attempt = gremlin.state.read_str("attempt");
     let loop_iter = gremlin.loop_iter.clone();
 
-    let msg = format!("[{}] exec: preparing", exec.name);
-    emit_corr_event(
-        &invocation.corr_id(),
-        EventKind::LogLine {
-            id: gremlin.id.to_string(),
-            line: msg,
-        },
-    );
+    let msg = "exec: preparing".to_string();
+    emit_corr_event(&invocation.corr_id(), EventKind::LogLine { line: msg });
 
     // Compute checkout keys from outputs_map + filepath interpolation map.
     let checkout_keys = collect_checkout_keys(
@@ -94,12 +88,10 @@ pub(crate) async fn run_exec(
             prepared.name,
             prepared.cmds.len()
         );
-        let exec_id = gremlin.id.to_string();
         emit_corr_event(
             &invocation.corr_id(),
             EventKind::LogLine {
-                id: exec_id.clone(),
-                line: format!("exec {}: streaming output started", prepared.name),
+                line: format!("exec: running {} command(s)", prepared.cmds.len()),
             },
         );
         // `run_shell` runs the commands and hands the result to

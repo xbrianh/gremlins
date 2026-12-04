@@ -40,11 +40,7 @@ mod attribution_tests {
     }
 
     #[cfg(unix)]
-    async fn next_log(
-        events: &mut ReceiverHalf<EventKind>,
-        route: &EventRoute,
-        run_id: &str,
-    ) -> String {
+    async fn next_log(events: &mut ReceiverHalf<EventKind>, route: &EventRoute) -> String {
         let event = match tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("cmd log was not emitted")
@@ -55,10 +51,7 @@ mod attribution_tests {
         assert_eq!(event.corr_id(), &route.corr_id);
         assert_eq!(event.context(), &route.context);
         match event.kind() {
-            EventKind::LogLine { id, line } => {
-                assert_eq!(id, run_id);
-                line.clone()
-            }
+            EventKind::LogLine { line } => line.clone(),
             other => panic!("expected cmd log, got {other:?}"),
         }
     }
@@ -110,12 +103,43 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(&raw_events, captured);
-        assert!(next_log(&mut events, &route, run_id)
-            .await
-            .contains("using client"));
-        assert!(next_log(&mut events, &route, run_id)
-            .await
-            .contains("cost=0.5"));
+        assert!(next_log(&mut events, &route).await.contains("using client"));
+        assert!(next_log(&mut events, &route).await.contains("cost=0.5"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage_label_is_not_prefixed_to_cmd_logs() {
+        use crate::clients::interactive::InteractiveSessionFactory;
+
+        let run_id = "cmd.no-label-prefix";
+        let (_subscription, mut events) = crate::events::subscribe_run(run_id);
+        let (_dir, backend) = scripted_backend(
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}'
+"#,
+        );
+        let (mut factory, _handle) = InteractiveSessionFactory::for_chat();
+        let session = factory.next_session_with_commands(false, None).unwrap();
+        let corr_id = CorrId::new()
+            .with_run(run_id)
+            .with_stage("implement")
+            .with_stage_run_id("cmd-labeled-invocation")
+            .with_attempt(1);
+        let mut params = RunParams::empty(corr_id.clone());
+        params.gremlin_id = Some(run_id.into());
+        params.label = "implement".into();
+        let route = EventRoute::new(
+            corr_id,
+            EventContext {
+                model: Some("sh".into()),
+                task_kind: None,
+            },
+        );
+
+        backend.run(params, session).await.unwrap();
+
+        assert_eq!(next_log(&mut events, &route).await, "text: hello");
     }
 }
 
@@ -139,7 +163,6 @@ struct CmdContext {
     cwd: Option<PathBuf>,
     idle_timeout: f64,
     extra_env: Option<HashMap<String, String>>,
-    prefix: String,
     artifact_dir: Option<PathBuf>,
     gremlin_id: String,
     route: EventRoute,
@@ -270,7 +293,6 @@ impl CmdBackend {
 
     async fn read_stream_json(
         child: &mut Child,
-        prefix: &str,
         raw_path: Option<&PathBuf>,
         capture_events: bool,
         idle_timeout: f64,
@@ -341,7 +363,7 @@ impl CmdBackend {
                 if let Some(ref mut evts) = events {
                     evts.push(evt.clone());
                 }
-                stream_json::emit_event(prefix, &evt, on_log);
+                stream_json::emit_event(&evt, on_log);
             }
         }
 
@@ -419,56 +441,26 @@ impl CmdBackend {
     async fn attempt(
         &self,
         prompt: &str,
-        ctx: &mut CmdContext,
+        ctx: &CmdContext,
     ) -> Result<CompletedRun, ClientError> {
-        let gremlin_id = ctx.gremlin_id.clone();
-        let (
-            model,
-            cwd,
-            extra_env,
-            prefix,
-            raw_path,
-            capture_events,
-            idle_timeout,
-            artifact_dir,
-            route,
-        ) = {
-            (
-                ctx.model.clone(),
-                ctx.cwd.clone(),
-                ctx.extra_env.clone(),
-                ctx.prefix.clone(),
-                ctx.raw_path.clone(),
-                ctx.capture_events,
-                ctx.idle_timeout,
-                ctx.artifact_dir.clone(),
-                ctx.route.clone(),
-            )
-        };
-
-        let argv = self.build_argv(model.as_deref(), artifact_dir.as_ref());
+        let argv = self.build_argv(ctx.model.as_deref(), ctx.artifact_dir.as_ref());
         let mut child = self
-            .spawn(&argv, prompt, cwd.as_ref(), extra_env.as_ref())
+            .spawn(&argv, prompt, ctx.cwd.as_ref(), ctx.extra_env.as_ref())
             .await?;
         let pid = child.id();
         if let Some(pid) = pid {
-            self.track_pid(&gremlin_id, pid);
+            self.track_pid(&ctx.gremlin_id, pid);
         }
 
         let result = if self.stream_json {
-            let gid = gremlin_id.to_string();
-            let on_log: &(dyn Fn(String) + Send + Sync) = &move |msg: String| {
-                route.emit(EventKind::LogLine {
-                    id: gid.clone(),
-                    line: msg,
-                });
+            let on_log: &(dyn Fn(String) + Send + Sync) = &|msg: String| {
+                ctx.route.emit(EventKind::LogLine { line: msg });
             };
             let (state, events, timed_out) = Self::read_stream_json(
                 &mut child,
-                &prefix,
-                raw_path.as_ref(),
-                capture_events,
-                idle_timeout,
+                ctx.raw_path.as_ref(),
+                ctx.capture_events,
+                ctx.idle_timeout,
                 Some(on_log),
             )
             .await?;
@@ -478,7 +470,7 @@ impl CmdBackend {
             })?;
 
             if let Some(pid) = pid {
-                self.untrack_pid(&gremlin_id, pid);
+                self.untrack_pid(&ctx.gremlin_id, pid);
             }
 
             if timed_out {
@@ -509,9 +501,9 @@ impl CmdBackend {
         } else {
             let (text, timed_out) = Self::read_plain(
                 &mut child,
-                raw_path.as_ref(),
+                ctx.raw_path.as_ref(),
                 self.footer_re.as_ref(),
-                idle_timeout,
+                ctx.idle_timeout,
             )
             .await?;
 
@@ -520,7 +512,7 @@ impl CmdBackend {
             })?;
 
             if let Some(pid) = pid {
-                self.untrack_pid(&gremlin_id, pid);
+                self.untrack_pid(&ctx.gremlin_id, pid);
             }
 
             if timed_out {
@@ -561,20 +553,14 @@ impl Backend for CmdBackend {
         let idle_timeout = params
             .idle_timeout
             .unwrap_or_else(crate::config::stream_idle_timeout);
-        let prefix = if params.label.is_empty() {
-            String::new()
-        } else {
-            format!("[{}] ", params.label)
-        };
 
-        let mut context = CmdContext {
+        let context = CmdContext {
             model: params.model.clone(),
             raw_path: params.raw_path.clone(),
             capture_events: params.capture_events,
             cwd: params.cwd.clone(),
             idle_timeout,
             extra_env: params.extra_env.clone(),
-            prefix,
             artifact_dir: params.artifact_dir.clone(),
             gremlin_id: params.gremlin_id.clone().unwrap_or_default(),
             route: EventRoute::new(
@@ -585,7 +571,7 @@ impl Backend for CmdBackend {
                 },
             ),
         };
-        let result = self.attempt(&effective_prompt, &mut context).await;
+        let result = self.attempt(&effective_prompt, &context).await;
 
         match result {
             Ok(r) => {

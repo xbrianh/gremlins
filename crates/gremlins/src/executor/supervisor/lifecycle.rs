@@ -17,7 +17,6 @@ use crate::events::{
 /// Best-effort relay of a child's log into the parent's event bus.
 #[derive(Clone)]
 pub(crate) struct LogRelay {
-    parent_id: String,
     parent_corr: CorrId,
     prefix: String,
 }
@@ -26,7 +25,6 @@ impl LogRelay {
     pub(crate) fn new(parent_id: String, prefix: String) -> Self {
         let parent_corr = CorrId::new().with_run(&parent_id);
         Self {
-            parent_id,
             parent_corr,
             prefix,
         }
@@ -111,7 +109,6 @@ pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandl
     emit_corr_event(
         &CorrId::new().with_run(id),
         EventKind::LogLine {
-            id: id.to_string(),
             line: format!("error: {detail}"),
         },
     );
@@ -175,14 +172,13 @@ fn spawn_log_writer(
                             let Some(record) = crate::log_record::LogRecord::for_run(&dispatch, &run_id) else {
                                 continue;
                             };
-                            if let (Some(relay), EventKind::LogLine { line, .. }) =
+                            if let (Some(relay), EventKind::LogLine { line }) =
                                 (&relay, &record.event)
                             {
                                 for part in line.split('\n') {
                                     emit_corr_event(
                                         &relay.parent_corr,
                                         EventKind::LogLine {
-                                            id: relay.parent_id.clone(),
                                             line: format!("{}{}", relay.prefix, part),
                                         },
                                     );

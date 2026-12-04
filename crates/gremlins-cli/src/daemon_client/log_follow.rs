@@ -170,10 +170,7 @@ mod tests {
     }
 
     fn log(line: &str) -> String {
-        record(EventKind::LogLine {
-            id: "gr-follow-test".into(),
-            line: line.into(),
-        })
+        record(EventKind::LogLine { line: line.into() })
     }
 
     fn text(line: &str) -> String {

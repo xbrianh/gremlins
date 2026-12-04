@@ -130,7 +130,6 @@ mod tests {
             let dispatch = DispatchEvent::new(
                 corr.clone(),
                 EventKind::LogLine {
-                    id: "different-payload-id".into(),
                     line: "message".into(),
                 },
             )
@@ -146,10 +145,8 @@ mod tests {
             assert!(std::ptr::eq(record.corr_id, dispatch.corr_id()));
             assert_eq!(record.model, Some("test-model"));
             assert_eq!(record.task_kind, Some("review"));
-            assert!(
-                matches!(record.event, EventKind::LogLine { ref id, ref line }
-                if id == "different-payload-id" && line == "message")
-            );
+            assert!(matches!(record.event, EventKind::LogLine { line }
+                if line == "message"));
         }
 
         for corr in [
@@ -159,12 +156,7 @@ mod tests {
             CorrId::new().with_run("foreign"),
             CorrId::new(),
         ] {
-            let dispatch = DispatchEvent::new(
-                corr,
-                EventKind::RunStopped {
-                    id: "parent".into(),
-                },
-            );
+            let dispatch = DispatchEvent::new(corr, EventKind::RunStopped {});
             assert!(LogRecord::for_run(&dispatch, "parent").is_none());
         }
     }
@@ -192,10 +184,7 @@ mod tests {
         let text = "quotes: \" slash: \\ newline:\nCR:\r tab:\t Unicode: λ";
         let dispatch = DispatchEvent::new(
             CorrId::new().with_run("record-test").with_stage("stage"),
-            EventKind::LogLine {
-                id: "payload-id".into(),
-                line: text.into(),
-            },
+            EventKind::LogLine { line: text.into() },
         )
         .with_context(gremlins_magic_bus::EventContext {
             model: Some("model\nname".into()),
@@ -217,7 +206,7 @@ mod tests {
                 "corr_id": dispatch.corr_id().to_string(),
                 "model": "model\nname",
                 "task_kind": "review",
-                "event": { "type": "log_line", "id": "payload-id", "line": text }
+                "event": { "type": "log_line", "line": text }
             })
         );
         let decoded = LogRecord::decode(&line).unwrap();
@@ -266,10 +255,7 @@ mod tests {
             ),
             ("\r", vec!["\r"]),
         ] {
-            record.event = EventKind::LogLine {
-                id: "record-test".into(),
-                line: text.into(),
-            };
+            record.event = EventKind::LogLine { line: text.into() };
             let expected: Vec<String> =
                 parts.iter().map(|part| format!("{stamp} {part}")).collect();
             assert_eq!(record.render_text(), expected, "input: {text:?}");

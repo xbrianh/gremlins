@@ -1164,7 +1164,6 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
         crate::events::emit_corr_event(
             &crate::events::CorrId::new().with_run(&barrier_id),
             crate::events::EventKind::LogLine {
-                id: barrier_id.clone(),
                 line: "must not stream".into(),
             },
         );
@@ -1226,7 +1225,6 @@ async fn session_socket_forwards_lifecycle_but_not_log_lines() {
     emit_corr_event(
         &CorrId::new().with_run(&id),
         EventKind::LogLine {
-            id: id.clone(),
             line: "not a socket frame".into(),
         },
     );

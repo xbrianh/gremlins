@@ -65,13 +65,7 @@ mod tests {
     use super::*;
 
     fn log_event(line: &str) -> DispatchEvent<EventKind> {
-        DispatchEvent::new(
-            CorrId::new(),
-            EventKind::LogLine {
-                id: String::new(),
-                line: line.into(),
-            },
-        )
+        DispatchEvent::new(CorrId::new(), EventKind::LogLine { line: line.into() })
     }
 
     #[test]

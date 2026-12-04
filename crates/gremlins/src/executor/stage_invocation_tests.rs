@@ -386,10 +386,7 @@ impl Backend for ChatBackend {
             None => ("backend", "backend entered".into()),
         };
         let emit = |kind| crate::events::emit_corr_event(&params.output_corr_id, kind);
-        emit(LogLine {
-            id: params.gremlin_id.clone().unwrap(),
-            line,
-        });
+        emit(LogLine { line });
         if let Some(release) = &self.release {
             emit(StreamChunk {
                 text: "CHAT_MARKER".into(),
@@ -738,7 +735,7 @@ async fn parallel_children_have_own_run_identities_visible_to_parent_subscriptio
             .find(|e| e.corr_id().run() == Some(run))
             .unwrap();
         assert_eq!(terminal.corr_id(), &CorrId::new().with_run(run));
-        assert_kind!(terminal, {"type": "run_completed", "id": run, "exit_code": 0});
+        assert_kind!(terminal, {"type": "run_completed", "exit_code": 0});
         all.ordered(name, child[1], terminal);
         let prefix = CorrId::new().with_run(id);
         assert!(CorrId::new().with_run(run).matches_prefix(&prefix));

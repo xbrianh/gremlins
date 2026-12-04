@@ -262,6 +262,72 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
 }
 
 #[tokio::test]
+async fn watch_a_routes_logs_and_completion_by_correlation_only() {
+    let a = CorrId::new().with_run("watch-a");
+    let fixture = WatchFixture::new(a.clone());
+    let (_sub, mut rx) = fixture.subscribe(16);
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let (_server_read, server_write) = server.into_split();
+    let writer = SharedWriter::new(server_write);
+    let mut reader = BufReader::new(client);
+
+    for run in ["watch-b", "watch-a:child"] {
+        let corr = CorrId::new().with_run(run);
+        for kind in [
+            EventKind::LogLine {
+                line: format!("{run} log"),
+            },
+            EventKind::RunStarted {
+                definition: "test".into(),
+                stage: "build".into(),
+            },
+            EventKind::RunCompleted { exit_code: 0 },
+            EventKind::RunFailed {
+                exit_code: 1,
+                error: None,
+            },
+            EventKind::RunStopped {},
+            EventKind::RunRemoved {},
+        ] {
+            let dispatch = DispatchEvent::new(corr.clone(), kind.clone());
+            assert!(!watch_accepts(&dispatch, &a), "{run}: {kind:?}");
+            assert!(watch_frame(&dispatch, &a).is_none(), "{run}: {kind:?}");
+            assert!(!forward_watch(&writer, &a, Recv::Event(dispatch))
+                .await
+                .unwrap());
+            fixture.emit(&corr, kind);
+        }
+    }
+    fixture.emit(
+        &a,
+        EventKind::LogLine {
+            line: "A log".into(),
+        },
+    );
+    fixture.emit(&a, EventKind::RunCompleted { exit_code: 0 });
+
+    let log = receive(&mut rx, "A log").await;
+    assert_eq!(log.corr_id().run(), Some("watch-a"));
+    assert!(watch_accepts(&log, &a));
+    assert!(!forward_watch(&writer, &a, Recv::Event(log)).await.unwrap());
+    assert_eq!(
+        read_watch_frame(&mut reader).await,
+        serde_json::json!({"type": "log_line", "line": "A log", "run_id": "watch-a"})
+    );
+
+    let completion = receive(&mut rx, "A completion").await;
+    assert_eq!(completion.corr_id().run(), Some("watch-a"));
+    assert!(watch_accepts(&completion, &a));
+    assert!(forward_watch(&writer, &a, Recv::Event(completion))
+        .await
+        .unwrap());
+    assert_eq!(
+        read_watch_frame(&mut reader).await,
+        serde_json::json!({"type": "run_completed", "exit_code": 0, "run_id": "watch-a"})
+    );
+}
+
+#[tokio::test]
 async fn watch_terminal_identity_and_restart_rules() {
     let fixture = WatchFixture::new(CorrId::new());
     let (_sub, mut rx) = fixture.subscribe_lossless();
@@ -353,29 +419,19 @@ async fn watch_terminal_identity_and_restart_rules() {
         assert_eq!(watch_effect(&dispatch, &exact), expected, "{name}");
         assert_eq!(watch_effect(&dispatch, &stage), WatchEffect::None, "{name}");
     }
-    for (corr_run, payload_run, matches) in [
-        ("parent", "parent", true),
-        ("foreign", "parent", false),
-        ("parent", "foreign", false),
-        ("parent:child", "parent:child", false),
-        ("parent:child", "parent", false),
-        ("parent", "parent:child", false),
+    for (corr_run, matches) in [
+        ("parent", true),
+        ("foreign", false),
+        ("parent:child", false),
     ] {
         for kind in [
             EventKind::RunStarted {
-                id: payload_run.into(),
                 definition: "test".into(),
                 stage: "build".into(),
             },
-            EventKind::RunStopped {
-                id: payload_run.into(),
-            },
-            EventKind::RunCompleted {
-                id: payload_run.into(),
-                exit_code: 0,
-            },
+            EventKind::RunStopped {},
+            EventKind::RunCompleted { exit_code: 0 },
             EventKind::RunFailed {
-                id: payload_run.into(),
                 exit_code: 1,
                 error: None,
             },
@@ -393,6 +449,11 @@ async fn watch_terminal_identity_and_restart_rules() {
             };
             for filter in [&exact, &stage] {
                 assert_eq!(watch_effect(&dispatch, filter), expected);
+            }
+            if matches {
+                let frame = watch_frame(&dispatch, &CorrId::new().with_run("parent")).unwrap();
+                assert_eq!(frame["run_id"], "parent");
+                assert!(frame.get("id").is_none());
             }
         }
     }

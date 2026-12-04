@@ -7,7 +7,6 @@ use crate::clients::tools::tool_specs::ToolMode;
 #[derive(Clone)]
 pub(crate) struct RunContext {
     pub(crate) params: RunParams,
-    pub(crate) prefix: String,
     pub(crate) idle_timeout: f64,
     pub(crate) expected_artifact_paths: Vec<PathBuf>,
     pub(crate) reminder_budget: usize,
@@ -20,14 +19,8 @@ impl RunContext {
         let idle_timeout = params
             .idle_timeout
             .unwrap_or_else(crate::config::stream_idle_timeout);
-        let prefix = if params.label.is_empty() {
-            String::new()
-        } else {
-            format!("[{}] ", params.label)
-        };
         Self {
             idle_timeout,
-            prefix,
             expected_artifact_paths: params.expected_artifact_paths.clone(),
             reminder_budget: crate::config::artifact_reminder_budget(),
             completion_nudge_budget: crate::config::completion_nudge_budget(),

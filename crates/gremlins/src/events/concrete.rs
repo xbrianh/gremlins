@@ -135,7 +135,6 @@ mod tests {
     #[should_panic(expected = "emitted events require a run CorrId")]
     fn route_preserves_run_identity_assertion() {
         EventRoute::new(CorrId::new(), EventContext::default()).emit(EventKind::LogLine {
-            id: String::new(),
             line: String::new(),
         });
     }
@@ -153,7 +152,6 @@ mod tests {
             task_kind: Some("implement".into()),
         };
         let kind = || EventKind::LogLine {
-            id: corr_id.run().unwrap().into(),
             line: "context test".into(),
         };
         let route = EventRoute::new(corr_id.clone(), context.clone());
@@ -182,8 +180,7 @@ mod tests {
             assert_eq!(event.corr_id(), &corr_id);
             assert_eq!(event.context(), &expected);
             match event.kind() {
-                EventKind::LogLine { id, line } => {
-                    assert_eq!(id, corr_id.run().unwrap());
+                EventKind::LogLine { line } => {
                     assert_eq!(line, "context test");
                 }
                 other => panic!("expected LogLine, got {other:?}"),

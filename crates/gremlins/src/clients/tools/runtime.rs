@@ -95,8 +95,9 @@ pub(crate) struct AgentLoopRuntime {
     /// loop sets its own task-chain prefix to keep IDs unique. Empty at the top
     /// level, so top-level IDs are unchanged.
     pub(crate) id_prefix: String,
-    /// Run-scoped payload id (gremlin_id). Empty in tests / naked runs.
-    pub(crate) message_prefix: String,
+    /// Structured event payload id (gremlin_id), independent of `route.corr_id` routing.
+    /// A nonempty value also enables live output. Empty in tests / naked runs.
+    pub(crate) event_payload_id: String,
     /// Event attribution, independent of payload and nested tool-call IDs.
     pub(crate) route: EventRoute,
     /// Discovered skills for this session. Session-bound so concurrent chat

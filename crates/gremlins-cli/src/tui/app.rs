@@ -317,6 +317,7 @@ impl App {
 
     /// Update state when a run starts. If a placeholder was already inserted
     /// by an early `TokenUsage` event, merge into it instead of overwriting.
+    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_started(&mut self, id: String, definition: String, stage: String) {
         use std::collections::hash_map::Entry;
         match self.active_runs.entry(id) {
@@ -352,21 +353,19 @@ impl App {
     }
 
     /// Update state when a run completes.
+    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_completed(&mut self, id: String) {
         self.update_run_status(&id, "done");
     }
 
     /// Update state when a run fails.
+    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_failed(&mut self, id: String) {
         self.update_run_status(&id, "failed");
     }
 
-    /// Update state when a run is stopped.
-    pub fn on_run_stopped(&mut self, id: String) {
-        self.update_run_status(&id, "stopped");
-    }
-
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
+    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_removed(&mut self, id: &str) {
         self.active_runs.remove(id);
         self.live_executions

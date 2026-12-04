@@ -47,11 +47,7 @@ pub(crate) struct StreamState {
 /// Emit a stream-json event to stderr (via `log`).
 /// When `on_log` is provided, it is also called with each formatted log line.
 /// The caller owns bus emission and captures the producer's stage run identity.
-pub(crate) fn emit_event(
-    prefix: &str,
-    evt: &Value,
-    on_log: Option<&(dyn Fn(String) + Send + Sync)>,
-) {
+pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(String) + Send + Sync)>) {
     use super::format::trunc;
 
     let log_info = |msg: String| {
@@ -72,12 +68,8 @@ pub(crate) fn emit_event(
     match evt_type {
         "system" => {
             if evt.get("subtype").and_then(|v| v.as_str()) == Some("init") {
-                let model = evt.get("model").and_then(|v| v.as_str()).unwrap_or("?");
                 let cwd = evt.get("cwd").and_then(|v| v.as_str()).unwrap_or("?");
-                let msg = format!(
-                    "{}using client model={} cwd={} reasoning_effort={}",
-                    prefix, model, cwd, "default"
-                );
+                let msg = format!("using client cwd={cwd} reasoning_effort=default");
                 log_info(msg);
             }
         }
@@ -91,18 +83,18 @@ pub(crate) fn emit_event(
                     match c.get("type").and_then(|v| v.as_str()) {
                         Some("text") => {
                             let text = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            let msg = format!("{}text: {}", prefix, trunc(text, 200));
+                            let msg = format!("text: {}", trunc(text, 200));
                             log_info(msg);
                         }
                         Some("thinking") => {
                             let thinking = c.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
-                            let msg = format!("{}think: {}", prefix, trunc(thinking, 200));
+                            let msg = format!("think: {}", trunc(thinking, 200));
                             log_info(msg);
                         }
                         Some("tool_use") => {
                             let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                             let arg = tool_arg(c);
-                            let msg = format!("{}tool: {} {}", prefix, name, trunc(&arg, 200));
+                            let msg = format!("tool: {} {}", name, trunc(&arg, 200));
                             log_info(msg);
                         }
                         _ => {}
@@ -121,10 +113,10 @@ pub(crate) fn emit_event(
                         let is_error = c.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                         let body = tool_result_body(c.get("content").unwrap_or(&Value::Null));
                         if is_error {
-                            let msg = format!("{}result ERROR: {}", prefix, trunc(&body, 200));
+                            let msg = format!("result ERROR: {}", trunc(&body, 200));
                             log_warn(msg);
                         } else {
-                            let msg = format!("{}result: {}", prefix, trunc(&body, 200));
+                            let msg = format!("result: {}", trunc(&body, 200));
                             log_info(msg);
                         }
                     }
@@ -142,7 +134,7 @@ pub(crate) fn emit_event(
                 .get("num_turns")
                 .and_then(|v| v.as_i64())
                 .map_or("?".to_string(), |t| t.to_string());
-            let msg = format!("{prefix}final: subtype={subtype} turns={turns} cost={cost_str}");
+            let msg = format!("final: subtype={subtype} turns={turns} cost={cost_str}");
             log_info(msg);
         }
         _ => {}
@@ -201,17 +193,17 @@ mod tests {
             ]}}),
             serde_json::json!({"type": "result", "subtype": "success", "num_turns": 1, "total_cost_usd": 0.5}),
         ] {
-            emit_event("[run] ", &evt, Some(&on_log));
+            emit_event(&evt, Some(&on_log));
         }
         assert_eq!(
             *lines.lock().unwrap(),
             [
-                "[run] using client model=model cwd=/work reasoning_effort=default",
-                "[run] text: hello",
-                "[run] think: consider",
-                "[run] tool: Read file.rs",
-                "[run] result ERROR: failed",
-                "[run] final: subtype=success turns=1 cost=0.5",
+                "using client cwd=/work reasoning_effort=default",
+                "text: hello",
+                "think: consider",
+                "tool: Read file.rs",
+                "result ERROR: failed",
+                "final: subtype=success turns=1 cost=0.5",
             ]
         );
     }

@@ -35,17 +35,13 @@ enum RunEvent {
         sub_stage: Option<String>,
     },
     RunCompleted {
-        id: String,
         exit_code: i32,
     },
     RunFailed {
-        id: String,
         exit_code: i32,
         error: Option<String>,
     },
-    RunStopped {
-        id: String,
-    },
+    RunStopped {},
     Lagged {
         skipped: u64,
     },
@@ -76,20 +72,14 @@ impl RunEvent {
                 stage: stage.clone(),
                 sub_stage: sub_stage.clone(),
             }),
-            EventKind::RunCompleted { id, exit_code } => Some(Self::RunCompleted {
-                id: id.clone(),
+            EventKind::RunCompleted { exit_code } => Some(Self::RunCompleted {
                 exit_code: *exit_code,
             }),
-            EventKind::RunFailed {
-                id,
-                exit_code,
-                error,
-            } => Some(Self::RunFailed {
-                id: id.clone(),
+            EventKind::RunFailed { exit_code, error } => Some(Self::RunFailed {
                 exit_code: *exit_code,
                 error: error.clone(),
             }),
-            EventKind::RunStopped { id } => Some(Self::RunStopped { id: id.clone() }),
+            EventKind::RunStopped {} => Some(Self::RunStopped {}),
             _ => None,
         }
     }
@@ -127,15 +117,9 @@ enum WatchEffect {
 fn watch_parent_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEffect {
     let corr = dispatch.corr_id();
     match dispatch.kind() {
-        EventKind::RunStarted { id, .. }
-            if corr.run() == filter.run() && filter.run() == Some(id.as_str()) =>
-        {
-            WatchEffect::RunStarted
-        }
-        EventKind::RunCompleted { id, .. }
-        | EventKind::RunFailed { id, .. }
-        | EventKind::RunStopped { id }
-            if corr.run() == filter.run() && filter.run() == Some(id.as_str()) =>
+        EventKind::RunStarted { .. } if corr.run() == filter.run() => WatchEffect::RunStarted,
+        EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } | EventKind::RunStopped {}
+            if corr.run() == filter.run() =>
         {
             WatchEffect::RunEnded
         }
@@ -245,7 +229,7 @@ fn watch_filter(request: &Value) -> Result<CorrId, String> {
 
 fn watch_frame(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> Option<Value> {
     let corr = dispatch.corr_id();
-    if !corr.matches_prefix(filter) {
+    if !watch_selector_matches(dispatch, filter) {
         return None;
     }
     // A matching watch selector always includes a run.
@@ -289,8 +273,23 @@ fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &CorrId) {
     }
 }
 
+fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
+    let corr = dispatch.corr_id();
+    corr.matches_prefix(filter)
+        && match dispatch.kind() {
+            // Child logs already arrive through the parent's log relay.
+            EventKind::RunStarted { .. }
+            | EventKind::RunCompleted { .. }
+            | EventKind::RunFailed { .. }
+            | EventKind::RunStopped {}
+            | EventKind::RunRemoved {}
+            | EventKind::LogLine { .. } => corr.run() == filter.run(),
+            _ => true,
+        }
+}
+
 fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
-    dispatch.corr_id().matches_prefix(filter)
+    watch_selector_matches(dispatch, filter)
         || matches!(
             watch_parent_effect(dispatch, filter),
             WatchEffect::RunStarted | WatchEffect::RunEnded
@@ -376,26 +375,26 @@ async fn stream_watch(
     }
 }
 
-/// Returns `true` when `kind` carries an id matching `target`.
+/// Returns `true` when `kind` has no run id or carries one matching `target`.
 /// Every `EventKind` variant must appear in one arm — nothing falls through.
 fn event_run_id_matches(kind: &EventKind, target: &str) -> bool {
     match kind {
-        EventKind::RunStarted { id, .. }
-        | EventKind::RunCompleted { id, .. }
-        | EventKind::RunFailed { id, .. }
-        | EventKind::RunStopped { id }
-        | EventKind::RunRemoved { id }
-        | EventKind::TokenUsage { id, .. }
+        EventKind::TokenUsage { id, .. }
         | EventKind::StageTransition { id, .. }
         | EventKind::Bail { id, .. }
-        | EventKind::LogLine { id, .. }
         | EventKind::StageBoundary { id, .. }
         | EventKind::ExecOutput { id, .. }
         | EventKind::SkillLoaded { id, .. }
         | EventKind::OperatorMessage { id, .. }
         | EventKind::PromptRequest { id, .. } => id == target,
         // Variants that carry no per-run id: match everything.
-        EventKind::ModelCallUsage { .. }
+        EventKind::RunStarted { .. }
+        | EventKind::RunCompleted { .. }
+        | EventKind::RunFailed { .. }
+        | EventKind::RunStopped {}
+        | EventKind::RunRemoved {}
+        | EventKind::LogLine { .. }
+        | EventKind::ModelCallUsage { .. }
         | EventKind::TurnStarted { .. }
         | EventKind::StreamChunk { .. }
         | EventKind::ReasoningChunk { .. }

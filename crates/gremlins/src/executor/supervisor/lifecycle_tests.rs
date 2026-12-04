@@ -17,21 +17,16 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
     };
     let events = vec![
         RunStarted {
-            id: id.clone(),
             definition: "test".into(),
             stage: "plan".into(),
         },
-        RunCompleted {
-            id: id.clone(),
-            exit_code: 0,
-        },
+        RunCompleted { exit_code: 0 },
         RunFailed {
-            id: id.clone(),
             exit_code: 1,
             error: Some("failed".into()),
         },
-        RunStopped { id: id.clone() },
-        RunRemoved { id: id.clone() },
+        RunStopped {},
+        RunRemoved {},
         TokenUsage {
             id: id.clone(),
             usage: usage(),
@@ -44,9 +39,7 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
             stage: "execute".into(),
             sub_stage: Some("tool".into()),
         },
-        // The payload id deliberately differs: ownership comes from CorrId.
         LogLine {
-            id: "payload-not-run".into(),
             line: "first\nsecond\n".into(),
         },
         Bail {
@@ -155,8 +148,8 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
                 RunStarted { .. }
                 | RunCompleted { .. }
                 | RunFailed { .. }
-                | RunStopped { .. }
-                | RunRemoved { .. }
+                | RunStopped {}
+                | RunRemoved {}
                 | TokenUsage { .. }
                 | StageTransition { .. }
                 | LogLine { .. }
@@ -219,11 +212,10 @@ async fn writer_records_all_events_with_dispatch_metadata_and_exact_run_ownershi
             event,
         );
     }
-    // A descendant with this run's payload id must still be excluded.
+    // Descendant events must still be excluded by exact CorrId run ownership.
     emit_corr_event(
         &CorrId::new().with_run(format!("{id}:child")),
         EventKind::LogLine {
-            id: id.clone(),
             line: "descendant must be absent".into(),
         },
     );
@@ -278,7 +270,7 @@ async fn writer_records_all_events_with_dispatch_metadata_and_exact_run_ownershi
         records
             .iter()
             .filter(|record| matches!(&record.event,
-                EventKind::LogLine { line, .. } if line == "first\nsecond\n"
+                EventKind::LogLine { line } if line == "first\nsecond\n"
             ))
             .count(),
         1
@@ -308,7 +300,6 @@ async fn relay_preserves_parent_run_only_identity() {
     emit_corr_event(
         &CorrId::new().with_run(&child_id),
         EventKind::LogLine {
-            id: child_id.clone(),
             line: "first\nsecond".into(),
         },
     );
@@ -331,8 +322,8 @@ async fn relay_preserves_parent_run_only_identity() {
         }
         assert_eq!(event.corr_id(), &parent_corr);
         match event.kind() {
-            EventKind::LogLine { id, line } => {
-                assert_eq!(id, &parent_id);
+            EventKind::LogLine { line } => {
+                assert_eq!(event.corr_id().run(), Some(parent_id.as_str()));
                 lines.push(line.clone());
             }
             other => panic!("unexpected parent-owned relay: {other:?}"),
@@ -364,7 +355,6 @@ async fn log_writer_close_drains_and_joins() {
         emit_corr_event(
             &CorrId::new().with_run(&id),
             EventKind::LogLine {
-                id: id.clone(),
                 line: format!("line {n}"),
             },
         );
@@ -383,7 +373,7 @@ async fn log_writer_close_drains_and_joins() {
     for (n, line) in content.lines().enumerate() {
         let record = crate::log_record::LogRecord::decode(line).unwrap();
         match record.event {
-            EventKind::LogLine { line, .. } => assert_eq!(line, format!("line {n}")),
+            EventKind::LogLine { line } => assert_eq!(line, format!("line {n}")),
             other => panic!("unexpected record: {other:?}"),
         }
     }

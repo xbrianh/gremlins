@@ -17,24 +17,19 @@ use super::stats::{ModelCallUsage, TurnStats, UsageStats};
 pub enum EventKind {
     // ── From DaemonEvent ──────────────────────────────────────────────
     #[serde(rename = "run_started")]
-    RunStarted {
-        id: String,
-        definition: String,
-        stage: String,
-    },
+    RunStarted { definition: String, stage: String },
     #[serde(rename = "run_completed")]
-    RunCompleted { id: String, exit_code: i32 },
+    RunCompleted { exit_code: i32 },
     #[serde(rename = "run_failed")]
     RunFailed {
-        id: String,
         exit_code: i32,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
     #[serde(rename = "run_stopped")]
-    RunStopped { id: String },
+    RunStopped {},
     #[serde(rename = "run_removed")]
-    RunRemoved { id: String },
+    RunRemoved {},
     #[serde(rename = "token_usage")]
     TokenUsage {
         id: String,
@@ -55,7 +50,7 @@ pub enum EventKind {
         sub_stage: Option<String>,
     },
     #[serde(rename = "log_line")]
-    LogLine { id: String, line: String },
+    LogLine { line: String },
     #[serde(rename = "bail")]
     Bail { id: String, reason: String },
 
@@ -248,6 +243,22 @@ mod tests {
             assert_eq!(serde_json::to_value(&event).unwrap(), wire);
             assert!(event.is_stream_event());
             assert_eq!(event.is_chat_event(), chat);
+        }
+    }
+
+    #[test]
+    fn lifecycle_and_log_line_round_trip_without_payload_id() {
+        for wire in [
+            serde_json::json!({"type": "run_completed", "exit_code": 0}),
+            serde_json::json!({"type": "run_stopped"}),
+            serde_json::json!({"type": "log_line", "line": "hello"}),
+        ] {
+            let event: EventKind = serde_json::from_value(wire.clone()).unwrap();
+            let encoded = serde_json::to_value(&event).unwrap();
+            assert!(encoded.get("id").is_none());
+            assert_eq!(encoded, wire);
+            let decoded: EventKind = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
         }
     }
 
