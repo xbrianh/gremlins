@@ -1,7 +1,5 @@
 //! Tests for the supervisor module.
 
-mod attachment;
-mod paused_chat;
 mod resume_context;
 mod resume_dispatch;
 mod resume_history;
@@ -14,23 +12,17 @@ use super::{
     handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
 };
 use crate::clients::client::{Client, ModelURI};
-use crate::clients::protocol::UsageStats;
-use crate::executor::gremlin::Gremlin;
-use crate::executor::socket;
+use crate::events::UsageStats;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
-use gremlins_magic_bus::connection::SharedWriter;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use super::session_task::SessionTaskHandle;
-
-mod log_isolation;
 
 fn model(spec: &str) -> ModelURI {
     ModelURI::parse(spec).unwrap()
@@ -72,16 +64,6 @@ async fn create_session(registry: &TestRegistry) -> (String, SessionTaskHandle) 
 /// Tear a session down and wait for the drain to finish.
 async fn teardown_session(session_task: &SessionTaskHandle) {
     session_task.teardown(true).await;
-}
-
-/// Whether the registry still has a live run-map entry for `id`.
-async fn contains_run(registry: &TestRegistry, id: &str) -> bool {
-    registry.contains_run(id).await
-}
-
-/// Whether the session task is still alive.
-async fn session_exists(session_task: &SessionTaskHandle) -> bool {
-    session_task.is_alive()
 }
 
 #[tokio::test]
@@ -188,93 +170,6 @@ fn parallel_runtime_keys_classifies_markers_relative_to_target() {
     assert!(!at_last.is_rerun("artifact://1/group/done/child-a"));
     assert!(!at_last.is_rerun("artifact://child-a/report.md"));
     assert!(!at_last.is_rerun("artifact://project/README.md"));
-}
-
-async fn read_until_type(
-    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
-    event_type: &str,
-) -> Value {
-    read_until_type_inner(reader, event_type)
-        .await
-        .unwrap_or_else(|e| panic!("waiting for {event_type}: {e}"))
-}
-
-async fn read_until_type_inner(
-    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
-    event_type: &str,
-) -> Result<Value, String> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let line = socket::read_json_line(reader)
-                .await
-                .map_err(|e| e.to_string())?;
-            let Some(line) = line else {
-                return Err("chat event stream closed".to_string());
-            };
-            if line.get("type").and_then(|v| v.as_str()) == Some(event_type) {
-                return Ok(line);
-            }
-        }
-    })
-    .await
-    .map_err(|_| "timed out".to_string())?
-}
-
-/// Wait until the chat gremlin has been re-inserted after its turn, then
-/// extract a value through the provided closure.
-async fn wait_for_chat_gremlin_actor<T>(
-    session_task: &SessionTaskHandle,
-    id: &str,
-    extract: impl Fn(&Gremlin) -> T,
-) -> T {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let keys = session_task.get_chat_gremlin_keys().await;
-            if keys.iter().any(|k| k == id) {
-                // Take, inspect, re-insert.
-                if let Some(gremlin) = session_task.take_gremlin(id).await {
-                    let val = extract(&gremlin);
-                    session_task.reinsert_gremlin(id, gremlin).await;
-                    return val;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for chat gremlin {id} to re-insert"))
-}
-
-/// Create a Sandbox with project/ and state/ directories pre-created.
-fn sandbox_dirs(config: Option<&str>) -> (Sandbox, PathBuf, PathBuf) {
-    let sandbox = Sandbox::with_config(config);
-    let project_root = sandbox.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let state_root = sandbox.path().join("state");
-    std::fs::create_dir_all(&state_root).unwrap();
-    (sandbox, project_root, state_root)
-}
-
-/// Create a UnixStream pair and a session task, returning
-/// (writer, reader, server_read, session_id, session_task).
-async fn chat_pair_actor(
-    registry: &TestRegistry,
-) -> (
-    SharedWriter,
-    tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
-    tokio::net::unix::OwnedReadHalf,
-    String,
-    SessionTaskHandle,
-) {
-    let (server, client) = tokio::net::UnixStream::pair().unwrap();
-    let (server_read, server_write) = server.into_split();
-    let writer = SharedWriter::new(server_write);
-    let (client_read, _client_write) = client.into_split();
-    let reader = tokio::io::BufReader::new(client_read);
-
-    let (session_id, session_task) = create_session(registry).await;
-
-    (writer, reader, server_read, session_id, session_task)
 }
 
 #[test]
@@ -580,7 +475,7 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
     );
     let id = resp["id"].as_str().unwrap().to_string();
     let _ = actor_tx.stop_run(&id).await;
-    super::lifecycle::terminate_and_reap(&id);
+    super::lifecycle::reap_client_for(&id);
 
     // A relative `filepath` value that exists nowhere under `project_root`
     // must fail validation with the existing error; the daemon cwd is not
@@ -849,143 +744,6 @@ async fn handle_artifact_returns_error_for_unbound_artifact() {
 }
 
 #[tokio::test]
-async fn chat_turn_refreshes_env_and_falls_back_to_base_snapshot() {
-    let (_sandbox, project_root, _state_root) =
-        sandbox_dirs(Some(r#"{"default-model": "cmd/echo"}"#));
-
-    // `run_supervisor` captures this at daemon startup; establish the
-    // same snapshot here so the absent-field fallback can be asserted.
-    let base_env = super::base_process_env().clone();
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    let chat = |turn: &str, env: Option<serde_json::Value>| {
-        let mut req = serde_json::json!({
-            "op": "chat",
-            "text": "hello",
-            "turn": turn,
-            "project_root": project_root.to_string_lossy(),
-        });
-        if let Some(env) = env {
-            req["env"] = env;
-        }
-        req
-    };
-
-    // First contact: the request env seeds the newly created gremlin.
-    super::handle_chat(
-        &chat(
-            "1",
-            Some(serde_json::json!({"GREMLINS_CHAT_ENV_TEST": "first"})),
-        ),
-        &writer,
-        &actor_tx,
-        &session_task,
-    )
-    .await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    let id = ack["id"].as_str().unwrap().to_string();
-    {
-        let env = wait_for_chat_gremlin_actor(&session_task, &id, |g| g.env.clone()).await;
-        assert_eq!(
-            env.get("GREMLINS_CHAT_ENV_TEST").map(String::as_str),
-            Some("first")
-        );
-    }
-
-    // Reuse: a later turn's request env replaces the captured env.
-    super::handle_chat(
-        &chat(
-            "2",
-            Some(serde_json::json!({"GREMLINS_CHAT_ENV_TEST": "second"})),
-        ),
-        &writer,
-        &actor_tx,
-        &session_task,
-    )
-    .await;
-    read_until_type(&mut reader, "ok").await;
-    {
-        let env = wait_for_chat_gremlin_actor(&session_task, &id, |g| g.env.clone()).await;
-        assert_eq!(
-            env.get("GREMLINS_CHAT_ENV_TEST").map(String::as_str),
-            Some("second")
-        );
-    }
-
-    // Absent env: fall back to the daemon's base process snapshot.
-    super::handle_chat(&chat("3", None), &writer, &actor_tx, &session_task).await;
-    read_until_type(&mut reader, "ok").await;
-    {
-        let env = wait_for_chat_gremlin_actor(&session_task, &id, |g| g.env.clone()).await;
-        assert_eq!(
-            env, base_env,
-            "absent env must fall back to the daemon base process snapshot"
-        );
-    }
-
-    teardown_session(&session_task).await;
-
-    assert!(
-        !session_exists(&session_task).await,
-        "teardown must close the session task"
-    );
-    assert!(
-        !contains_run(&actor_tx, &id).await,
-        "teardown must remove the chat gremlin from the run map"
-    );
-}
-
-#[tokio::test]
-async fn chat_reuse_rebuilds_client_after_model_change() {
-    let (_sandbox, project_root, _state_root) =
-        sandbox_dirs(Some(r#"{"default-model": "cmd/echo"}"#));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    let chat = |turn: &str| {
-        serde_json::json!({
-            "op": "chat",
-            "text": "hello",
-            "turn": turn,
-            "project_root": project_root.to_string_lossy(),
-        })
-    };
-
-    // First turn seeds the chat gremlin with the default model.
-    super::handle_chat(&chat("1"), &writer, &actor_tx, &session_task).await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    let id = ack["id"].as_str().unwrap().to_string();
-    let before = wait_for_chat_gremlin_actor(&session_task, &id, |g| g.client.clone()).await;
-    assert_eq!(before, Client::parse("cmd/echo").unwrap());
-    assert_eq!(
-        wait_for_chat_gremlin_actor(&session_task, &id, |g| g.state.read_str("model")).await,
-        "cmd/echo"
-    );
-
-    // Change the model override; the reused gremlin must pick up the new
-    // client handle on the next turn without being recreated.
-    let set = handle_model(&serde_json::json!({ "op": "model", "model": "cmd/true" })).await;
-    assert_eq!(set["model"], "cmd/true");
-    assert_eq!(set["source"], "tui.json");
-
-    super::handle_chat(&chat("2"), &writer, &actor_tx, &session_task).await;
-    read_until_type(&mut reader, "ok").await;
-    let after = wait_for_chat_gremlin_actor(&session_task, &id, |g| g.client.clone()).await;
-    assert_eq!(after, Client::parse("cmd/true").unwrap());
-    assert_eq!(
-        wait_for_chat_gremlin_actor(&session_task, &id, |g| g.state.read_str("model")).await,
-        "cmd/true"
-    );
-
-    teardown_session(&session_task).await;
-}
-
-#[tokio::test]
 async fn chat_model_reports_null_when_no_gremlin_exists() {
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let (_session_id, session_task) = create_session(&actor_tx).await;
@@ -994,288 +752,6 @@ async fn chat_model_reports_null_when_no_gremlin_exists() {
 
     assert_eq!(resp["type"], "ok");
     assert!(resp["model"].is_null());
-}
-
-#[tokio::test]
-async fn chat_model_is_session_scoped_and_reads_parked_gremlin() {
-    let (_sandbox, project_root, _state_root) =
-        sandbox_dirs(Some(r#"{"default-model": "cmd/echo"}"#));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_a, session_task_a) =
-        chat_pair_actor(&actor_tx).await;
-    let (_session_b, session_task_b) = create_session(&actor_tx).await;
-
-    super::handle_chat(
-        &serde_json::json!({
-            "op": "chat",
-            "text": "hello",
-            "turn": "1",
-            "project_root": project_root.to_string_lossy(),
-        }),
-        &writer,
-        &actor_tx,
-        &session_task_a,
-    )
-    .await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    let id = ack["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        wait_for_chat_gremlin_actor(&session_task_a, &id, |g| g.state.read_str("model")).await,
-        "cmd/echo"
-    );
-
-    let resp_a = handle_chat_model(&serde_json::json!({}), &session_task_a).await;
-    assert_eq!(resp_a["model"], "cmd/echo");
-
-    // A session with no gremlin of its own must not observe session A's
-    // model; the lookup is scoped to the requesting session.
-    let resp_b = handle_chat_model(&serde_json::json!({}), &session_task_b).await;
-    assert_eq!(resp_b["type"], "ok");
-    assert!(resp_b["model"].is_null());
-
-    teardown_session(&session_task_a).await;
-    teardown_session(&session_task_b).await;
-}
-
-#[tokio::test]
-async fn chat_model_reports_null_when_model_field_is_empty() {
-    let (_sandbox, project_root, _state_root) =
-        sandbox_dirs(Some(r#"{"default-model": "cmd/echo"}"#));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    super::handle_chat(
-        &serde_json::json!({
-            "op": "chat",
-            "text": "hello",
-            "turn": "1",
-            "project_root": project_root.to_string_lossy(),
-        }),
-        &writer,
-        &actor_tx,
-        &session_task,
-    )
-    .await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    let id = ack["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        wait_for_chat_gremlin_actor(&session_task, &id, |g| g.state.read_str("model")).await,
-        "cmd/echo"
-    );
-
-    // Take the parked gremlin, blank its model field, and re-insert it.
-    let gremlin = session_task.take_gremlin(&id).await.unwrap();
-    let fields = serde_json::json!({ "model": "" })
-        .as_object()
-        .unwrap()
-        .clone();
-    gremlin.state.patch(&[], &fields);
-    session_task.reinsert_gremlin(&id, gremlin).await;
-
-    let resp = handle_chat_model(&serde_json::json!({}), &session_task).await;
-    assert_eq!(resp["type"], "ok");
-    assert!(resp["model"].is_null());
-
-    teardown_session(&session_task).await;
-}
-
-#[tokio::test]
-async fn chat_model_falls_back_to_run_map_while_turn_is_in_flight() {
-    let (_sandbox, project_root, _state_root) =
-        sandbox_dirs(Some(r#"{"default-model": "cmd/echo"}"#));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    super::handle_chat(
-        &serde_json::json!({
-            "op": "chat",
-            "text": "hello",
-            "turn": "1",
-            "project_root": project_root.to_string_lossy(),
-        }),
-        &writer,
-        &actor_tx,
-        &session_task,
-    )
-    .await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    let id = ack["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        wait_for_chat_gremlin_actor(&session_task, &id, |g| g.state.read_str("model")).await,
-        "cmd/echo"
-    );
-
-    // Simulate an in-flight turn: the gremlin leaves `chat_gremlins` but
-    // its id remains on `current_turn`, and the run map still carries the
-    // same store (a cloned Arc, so it survives the dropped `Gremlin`).
-    let _gremlin = session_task.take_gremlin(&id).await.unwrap();
-
-    let (done_tx, done_rx) = watch::channel(false);
-    let done_tx = Arc::new(done_tx);
-    let turn = super::CurrentTurn {
-        id: id.clone(),
-        turn: Some("1".to_string()),
-        cancel: super::CancelToken::new(),
-        done: done_rx,
-        hard: Arc::new(AtomicBool::new(false)),
-    };
-    session_task.set_current_turn(turn).await;
-
-    let resp = handle_chat_model(&serde_json::json!({}), &session_task).await;
-    assert_eq!(resp["model"], "cmd/echo");
-
-    // Publish turn completion so teardown does not block waiting on the
-    // simulated in-flight turn's `done` watch.
-    let _ = done_tx.send(true);
-    teardown_session(&session_task).await;
-}
-
-#[tokio::test]
-async fn chat_stage_model_wins_over_default_model_by_stage() {
-    let (_sandbox, project_root, _state_root) = sandbox_dirs(Some(
-        r#"default-model: "cmd/default"
-default-model-by-stage:
-  chat: cmd/echo
-"#,
-    ));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    let set = handle_model(&serde_json::json!({ "op": "model", "model": "cmd/true" })).await;
-    assert_eq!(set["model"], "cmd/true");
-    assert_eq!(set["source"], "tui.json");
-
-    super::handle_chat(
-        &serde_json::json!({
-            "op": "chat",
-            "text": "hello",
-            "turn": "1",
-            "project_root": project_root.to_string_lossy(),
-        }),
-        &writer,
-        &actor_tx,
-        &session_task,
-    )
-    .await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    let id = ack["id"].as_str().unwrap().to_string();
-
-    // The chat gremlin's definition carries the TUI-resolved model.
-    // Chat definitions are never serialized as YAML, so we verify
-    // through the state store.  The `model` field is patched by
-    // handle_chat from the same `chat_model` value that set_pending
-    // passes to next_stage, so this verifies both the state.json
-    // entry and the stage's effective model (which is never the
-    // default-model-by-stage fallback).
-    let store = actor_tx.get_run_store(&id).await.unwrap();
-    let state = store.read_str("model");
-    assert_eq!(
-        state, "cmd/true",
-        "chat definition must carry the TUI-resolved model, not the default-model-by-stage entry"
-    );
-
-    teardown_session(&session_task).await;
-}
-
-#[tokio::test]
-async fn chat_resolves_profile_default_model() {
-    let (_sandbox, project_root, _state_root) = sandbox_dirs(Some(
-        r#"default-model: "profile/fast"
-model-profiles:
-  fast:
-    model: cmd/echo
-"#,
-    ));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    let request = serde_json::json!({
-        "op": "chat",
-        "text": "hello",
-        "turn": "1",
-        "project_root": project_root.to_string_lossy(),
-    });
-
-    super::handle_chat(&request, &writer, &actor_tx, &session_task).await;
-    let ack = read_until_type(&mut reader, "ok").await;
-    assert_eq!(ack["status"], "streaming");
-    assert!(!ack["id"].as_str().unwrap().is_empty());
-
-    teardown_session(&session_task).await;
-}
-
-#[tokio::test]
-async fn chat_reports_error_on_unknown_profile() {
-    let (_sandbox, project_root, _state_root) = sandbox_dirs(Some(
-        r#"default-model: "profile/nope"
-model-profiles:
-  fast:
-    model: cmd/echo
-"#,
-    ));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    let request = serde_json::json!({
-        "op": "chat",
-        "text": "hello",
-        "turn": "1",
-        "project_root": project_root.to_string_lossy(),
-    });
-
-    super::handle_chat(&request, &writer, &actor_tx, &session_task).await;
-    let err = read_until_type(&mut reader, "error").await;
-    assert!(
-        err["message"]
-            .as_str()
-            .unwrap()
-            .contains("unknown model profile"),
-        "expected unknown profile error, got: {err}"
-    );
-
-    teardown_session(&session_task).await;
-}
-
-#[tokio::test]
-async fn chat_reports_error_on_empty_profile_model() {
-    let (_sandbox, project_root, _state_root) = sandbox_dirs(Some(
-        r#"default-model: "profile/empty"
-model-profiles:
-  empty:
-    model: ""
-"#,
-    ));
-
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (writer, mut reader, _server_read, _session_id, session_task) =
-        chat_pair_actor(&actor_tx).await;
-
-    let request = serde_json::json!({
-        "op": "chat",
-        "text": "hello",
-        "turn": "1",
-        "project_root": project_root.to_string_lossy(),
-    });
-
-    super::handle_chat(&request, &writer, &actor_tx, &session_task).await;
-    let err = read_until_type(&mut reader, "error").await;
-    assert!(
-        err["message"].as_str().unwrap().contains("has no model"),
-        "expected empty profile client error, got: {err}"
-    );
-
-    teardown_session(&session_task).await;
 }
 
 #[tokio::test]
@@ -1406,167 +882,6 @@ fn create_chat_gremlin_seeds_environment() {
     );
 }
 
-/// The debug socket attaches after the first chat loop has finished. It
-/// keeps its handle while the next loop starts and acknowledges the pause.
-#[tokio::test]
-async fn debug_connection_injects_into_the_next_chat_loop_without_reconnecting() {
-    use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
-    use rig_core::completion::Message;
-    use rig_core::message::UserContent;
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as Event};
-    use serde_json::json;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (registry, _) = spawn_test_actor().await;
-    let id = "chat-debug-rotation";
-    let gremlin = create_chat_gremlin(
-        id,
-        &model("cmd/echo"),
-        "helpful",
-        tmp.path(),
-        &HashMap::new(),
-    )
-    .unwrap();
-    let mut gremlin = registry
-        .register_chat_gremlin(id.into(), gremlin, super::CancelToken::new())
-        .await;
-    let model = MockCompletionModel::from_stream_turns(["first", "second"].map(|summary| {
-        [
-            Event::tool_call("done", "Done", json!({"summary": summary})),
-            Event::final_response_with_default_usage(),
-        ]
-    }));
-    let run_turn = |session| {
-        let mut ctx = test_ctx(Some(tmp.path().to_owned()), None);
-        ctx.params.gremlin_id = Some(id.into());
-        run_agent_loop(
-            model.clone().erase(),
-            "hi",
-            ctx,
-            super::CancelToken::new(),
-            loop_opts(None),
-            session,
-        )
-    };
-    gremlin.state.set_stage("chat-0001", None, "");
-    let first = run_turn(gremlin.next_interactive_session()).await.unwrap();
-    assert_eq!(first.text_result.as_deref(), Some("first"));
-
-    let (server, client) = tokio::net::UnixStream::pair().unwrap();
-    let (read, mut write) = client.into_split();
-    let mut read = tokio::io::BufReader::new(read);
-    let debug = tokio::spawn(super::handle_connection(
-        server,
-        registry.clone(),
-        Default::default(),
-    ));
-    socket::write_json_line(
-        &mut write,
-        &json!({"op":"attach", "scope":"conversation", "id":id}),
-    )
-    .await
-    .unwrap();
-    loop {
-        let status = read_until_type(&mut read, "status").await;
-        if status["stage"] == "waiting_for_ready" {
-            break;
-        }
-    }
-
-    // Start the second loop *after* the connection has acquired its handle
-    // and signalled pause. Only this loop can have emitted the observed Ready.
-    gremlin.state.set_stage("chat-0002", None, "");
-    let second = tokio::spawn(run_turn(gremlin.next_interactive_session()));
-    let ready = read_until_type(&mut read, "ready").await;
-    assert_eq!(ready["id"], id);
-    socket::write_json_line(&mut write, &json!({"op":"talk", "text":"use the new plan"}))
-        .await
-        .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), second)
-        .await
-        .expect("command never reached second loop")
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.text_result.as_deref(), Some("second"));
-    let done = read_until_type(&mut read, "done").await;
-    assert_eq!(done["text"], "second");
-    assert_eq!(done["usage"]["turns"], 1);
-    let requests = model.requests();
-    assert_eq!(requests.len(), 2);
-    let Some(user_msg) = requests[1].chat_history.last() else {
-        panic!("expected the corrected user prompt");
-    };
-    let Message::User { content } = user_msg.as_ref() else {
-        panic!("expected user message");
-    };
-    assert!(content.iter().any(
-        |block| matches!(block, UserContent::Text(t) if t.text.trim() == "[operator]: use the new plan")
-    ));
-    drop(write);
-    debug.await.unwrap();
-    registry.stop_run(id).await;
-}
-
-/// EOF on the actual main session socket must still drain session
-/// resources. Regression test for teardown being skipped after the
-/// reader marked the session closed.
-#[tokio::test]
-async fn main_socket_eof_still_tears_down_session() {
-    let sandbox = Sandbox::new();
-    let state_root = sandbox.path().join("state");
-    std::fs::create_dir_all(&state_root).unwrap();
-
-    // The registry's state root must match the sandbox so teardown unlinks
-    // the session socket from the right place.
-    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
-    let actor_tx = Arc::new(super::run_registry::RunRegistry::new(shutdown_tx));
-
-    let session_id = format!("sess-{}", crate::executor::state::token_hex(8));
-    let session_task = spawn_session_for(Arc::clone(&actor_tx), &state_root, &session_id);
-
-    let listener = socket::bind_session_socket(&state_root, &session_id).unwrap();
-    let client = socket::connect_session_socket(&state_root, &session_id)
-        .await
-        .unwrap();
-    let (server, _addr) = listener.accept().await.unwrap();
-    let (server_read, server_write) = server.into_split();
-    let writer = SharedWriter::new(server_write);
-
-    let registry_for_task = Arc::clone(&actor_tx);
-    let session_id_for_task = session_id.clone();
-    let session_task_for_task = session_task.clone();
-    let handle = tokio::spawn(async move {
-        super::handle_session_main(
-            server_read,
-            writer,
-            session_id_for_task,
-            registry_for_task,
-            session_task_for_task,
-        )
-        .await;
-    });
-
-    drop(client);
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !session_exists(&session_task).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("session was not torn down after main socket EOF"));
-
-    handle.await.unwrap();
-
-    assert!(
-        !socket::session_socket_path(&state_root, &session_id).exists(),
-        "session socket file must be unlinked on main socket EOF"
-    );
-}
-
 #[test]
 fn chat_payload_serializes_tool_output_chunk() {
     let value = super::chat_payload(
@@ -1660,54 +975,6 @@ async fn handle_compact_id_in_ids_but_not_gremlins_errors() {
 // ---------------------------------------------------------------------------
 // Registry invariant tests (replacing actor-guaranteed serialization)
 // ---------------------------------------------------------------------------
-
-/// `get_run_log_flush_and_subscribe` is atomic under one read guard:
-/// racing it against `stop_run` never produces a TOCTOU split where
-/// `stop_run` saw the run but the subscribe didn't (or vice versa under
-/// the same lock ordering).
-#[tokio::test]
-async fn registry_flush_subscribe_atomic_against_stop() {
-    let (registry, _shutdown) = spawn_test_actor().await;
-    let sandbox = Sandbox::new();
-    let project_root = sandbox.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-
-    let gremlin = create_chat_gremlin(
-        "flush-atomic",
-        &model("cmd/echo"),
-        "helpful",
-        &project_root,
-        &HashMap::new(),
-    )
-    .unwrap();
-    let id = gremlin.id.to_string();
-
-    registry
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
-        .await;
-
-    // Run many concurrent races.
-    for _ in 0..50 {
-        let (sub_result, stop_result) =
-            tokio::join!(registry.get_run_log_flush_and_subscribe(&id), async {
-                tokio::task::yield_now().await;
-                registry.stop_run(&id).await
-            },);
-        // Either the subscribe saw the run (Some) or stop removed it first
-        // (None). Both must not disagree about liveness.
-        match (&sub_result, &stop_result) {
-            (Some(_), Some(_)) => {} // Both saw the run: ok
-            (None, None) => {}       // Neither saw it: ok (stop won first)
-            (None, Some(_)) => {
-                panic!("TOCTOU: stop_run saw the run but flush_subscribe did not");
-            }
-            (Some(_), None) => {
-                // Subscribe saw it, stop didn't — benign: subscribe held the
-                // read lock first and stop's write lock waited.
-            }
-        }
-    }
-}
 
 /// Idle shutdown fires even when the runs lock is write-contended at the
 /// instant `connection_down` fires. The fallback task retries the read.
@@ -1840,4 +1107,142 @@ async fn artifact_exists_handler_validates_the_entire_request() {
         assert_eq!(result["type"], "error", "{invalid}: {result}");
         assert!(result.get("missing").is_none());
     }
+}
+
+#[tokio::test]
+async fn global_socket_rejects_removed_query_ops() {
+    use crate::executor::socket;
+    use tokio::io::BufReader;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (registry, _shutdown) = spawn_test_actor().await;
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
+        let (read, mut write) = client.into_split();
+        let mut read = BufReader::new(read);
+        for request in [
+            serde_json::json!({"op": "ls"}),
+            serde_json::json!({"op": "info", "id": "gr-x"}),
+            serde_json::json!({"op": "definition", "id": "gr-x"}),
+        ] {
+            let op = request["op"].as_str().unwrap();
+            socket::write_json_line(&mut write, &request).await.unwrap();
+            assert_eq!(
+                socket::read_json_line(&mut read).await.unwrap().unwrap(),
+                super::error_response(&format!("unknown op: {op:?}"))
+            );
+        }
+        drop(write);
+        drop(read);
+        connection.await.unwrap();
+    })
+    .await
+    .expect("removed query ops must return unknown op errors");
+}
+
+#[tokio::test]
+async fn global_socket_rejects_log_and_keeps_connection_open() {
+    use crate::executor::socket;
+    use tokio::io::BufReader;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (registry, _shutdown) = spawn_test_actor().await;
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
+        let (read, mut write) = client.into_split();
+        let mut read = BufReader::new(read);
+        socket::write_json_line(&mut write, &serde_json::json!({"op":"log", "id":"gr-log"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            socket::read_json_line(&mut read).await.unwrap().unwrap(),
+            super::error_response("unknown op: \"log\"")
+        );
+        let barrier_id = format!("gr-log-barrier-{}", crate::executor::state::token_hex(8));
+        crate::events::emit_event(crate::events::EventKind::LogLine {
+            id: barrier_id.clone(),
+            line: "must not stream".into(),
+        });
+        crate::events::emit_event(crate::events::EventKind::StageTransition {
+            id: barrier_id.clone(),
+            stage: "work".into(),
+            sub_stage: None,
+        });
+        socket::write_json_line(&mut write, &serde_json::json!({"op":"version"}))
+            .await
+            .unwrap();
+        let version_reply = super::ok_response(serde_json::json!({"version": crate::VERSION}));
+        let mut saw_version = false;
+        let mut saw_barrier = false;
+        while !saw_version || !saw_barrier {
+            let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
+            assert_ne!(frame["type"], "log_line", "log lines must not stream");
+            saw_version |= frame == version_reply;
+            saw_barrier |= frame["type"] == "stage_transition" && frame["id"] == barrier_id;
+        }
+        // The lifecycle frame proves the forwarder processed the preceding log
+        // event while the connection was open, regardless of reply ordering.
+        drop(write);
+        drop(read);
+        connection.await.unwrap();
+    })
+    .await
+    .expect("log rejection must keep the request loop running");
+}
+
+#[tokio::test]
+async fn session_socket_forwards_lifecycle_but_not_log_lines() {
+    use crate::events::{emit_event, EventKind};
+    use crate::executor::socket;
+    use tokio::io::BufReader;
+
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
+    let (read, mut write) = client.into_split();
+    let mut read = BufReader::new(read);
+    // A non-version request opens the event gate after its response.
+    socket::write_json_line(&mut write, &serde_json::json!({"op":"unknown"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        socket::read_json_line(&mut read).await.unwrap().unwrap()["type"],
+        "error"
+    );
+
+    let id = format!(
+        "gr-session-log-filter-{}",
+        crate::executor::state::token_hex(8)
+    );
+    emit_event(EventKind::LogLine {
+        id: id.clone(),
+        line: "not a socket frame".into(),
+    });
+    emit_event(EventKind::StageTransition {
+        id: id.clone(),
+        stage: "work".into(),
+        sub_stage: None,
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
+            if frame["id"] != id {
+                continue;
+            }
+            assert_ne!(frame["type"], "log_line");
+            if frame["type"] == "stage_transition" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("lifecycle event must be forwarded");
+    // The lifecycle event is an ordering barrier: the earlier log event
+    // would already have been received if the forwarder had sent it.
+    drop(write);
+    drop(read);
+    connection.await.unwrap();
 }

@@ -11,8 +11,8 @@ bounded(1) prompt queue.
 |---|---|
 | `mod.rs` | Chat request handling and gremlin lifecycle: `handle_chat` (the op handler), gremlin lifecycle (`create_chat_gremlin`, `reusable_chat_gremlin_id`, `spawn_fresh_chat_gremlin`), and env resolution (`base_process_env`, `resolve_chat_env`). |
 | `turn.rs` | Chat turn execution: the persistent `chat_gremlin_task` / `run_turn` loop, the shared `TurnRunner` terminal-path helper, and `handle_cancel_chat`. |
-| `../chat_handle.rs` | State-layer-neutral type shared by the actor and the turn loop: `ChatGremlinHandle` (prompt channel + persistent cancel token + finished flag). |
-| `payload.rs` | Leaf module shared by the request handler and the turn loop: the per-turn `PromptMsg` queue item plus the `chat_payload`, `usage_stats_from_state`, `add_usage_stats` helpers. |
+| `../chat_handle.rs` | State-layer-neutral type shared by the session task and the turn loop: `ChatGremlinHandle` (prompt channel + persistent cancel token + finished flag). |
+| `payload.rs` | Leaf module shared by the request handler and the turn loop: `chat_payload`, `usage_stats_from_state`, and `add_usage_stats` helpers. The per-turn `PromptMsg` queue item lives in `../prompt_msg.rs`. |
 
 ## Architecture
 
@@ -20,14 +20,20 @@ bounded(1) prompt queue.
 
 A session's chat gremlin is owned by a single long-lived task
 (`turn::spawn_chat_gremlin` → `chat_gremlin_task`). The session stores a
-`ChatGremlinHandle { id, prompt_tx, cancel, finished }` on its actor-owned
-`SessionState`:
+`ChatGremlinHandle { id, prompt_tx, cancel, finished }` in its task-owned
+`session_task.rs::SessionState`, accessed through `SessionTaskHandle`:
 
-- `handle_chat` builds a `PromptMsg` (raw text, repo context, model, system
-  prompt, project root, env, requested + discovered skills, and the connection
-  writer for this turn) and sends it onto the handle's bounded(1) `prompt_tx`.
-  A second prompt naturally blocks behind the in-flight turn, so turns
-  serialize with no extra locking.
+- Untargeted `handle_chat` accepts a new prompt only while the session is idle,
+  then builds a `PromptMsg` (raw text, repo context, model, system prompt,
+  project root, env, requested + discovered skills, and caller turn token) and
+  sends it onto the handle's bounded(1) `prompt_tx`. Busy sessions reject new
+  prompts; this queue is not a correction or execution-input handle.
+- Targeted `chat` uses `SessionTaskHandle::bind_input` in `../session_task.rs`,
+  which owns session authorization, exact inbox resolution, and session-tracked
+  controller claims. It shares the canonical supervisor claim with global
+  `session_task::bind_global` and session `input`. It cannot bypass a held
+  controller claim or fall back to a fresh prompt. Its nonce is an input
+  freshness check, not an attachment lease or display capability.
 - `chat_gremlin_task` loops one `PromptMsg` at a time (racing the persistent
   cancel token). Between turns the gremlin is *parked* in the session; `run_turn`
   takes it out at turn start and the `TurnRunner` re-parks it on every exit path.
@@ -40,11 +46,13 @@ A session's chat gremlin is owned by a single long-lived task
    task.
 2. `handle_chat` queues a `PromptMsg`; the task takes the gremlin out of the
    session, installs a **fresh per-turn child `CancelToken`**, and runs exactly
-   one `next_stage` → `run_stage` loop, streaming bus events to the connection.
+   one `next_stage` → `run_chat_stage` loop. The actual stage invocation binds
+   the caller token, stage name and fresh execution ID for input and native bus output.
 3. When the turn completes, cancels, or errors, `TurnRunner` runs the terminal
    path exactly once: re-park the gremlin, restore the run-map token to the
-   persistent one, clear `current_turn`, signal `done`, and write the terminal
-   event (`done` / `ended` / `error`).
+   persistent one, clear `current_turn`, signal `done`, and publish the terminal
+   event on the bus (`done` / `ended` / `error`). Request sockets carry only
+   acknowledgments; display readers never participate in terminal cleanup.
 
 ### Chat gremlin reuse
 
@@ -69,8 +77,8 @@ Two cancel tokens govern a chat gremlin:
 - A per-turn **child** token is installed on the run map for each turn (and held
   by `CurrentTurn`). Soft/hard cancel modes cancel that child token, which the
   turn's event loop races; soft marks `ChatDefinition::interrupted` and preserves
-  the per-turn artifact, hard clears both. If a debugger was attached, the
-  runner gives it the same terminal reason after the stage unwinds.
+  the per-turn artifact, hard clears both. Execution teardown revokes input;
+  terminal display remains on the event bus.
 
 ### Env resolution
 
@@ -87,10 +95,11 @@ process environment captured once at startup.
   through a `TurnRunner` method — don't re-insert, restore the run-map token, or
   signal done by hand.
 - **The persistent task is the only driver.** The gremlin is never driven
-  outside `chat_gremlin_task`; `handle_chat` only queues prompts.
+  outside `chat_gremlin_task`; untargeted `handle_chat` only queues idle prompts,
+  while targeted corrections go through exact execution input.
 - **Cancel is token-driven.** The active turn's token interrupts model streams,
-  tool batches, and debug command waits. Debugger disconnect resumes the run;
-  it does not cancel the chat turn.
+  tool batches, and execution-input waits. Dropping an input connection only
+  releases its controller claim; it neither resumes nor cancels the chat turn.
 
 ## Where to look for…
 

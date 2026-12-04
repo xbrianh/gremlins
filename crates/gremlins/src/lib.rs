@@ -7,7 +7,9 @@ pub mod config;
 pub(crate) mod conversation;
 pub mod core;
 pub mod definition;
+pub mod events;
 pub mod executor;
+pub use executor::state::GremlinBlobReader;
 pub use gremlins_landscape as landscape;
 pub use gremlins_magic_bus as magic_bus;
 pub mod model_uri;
@@ -22,3 +24,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(feature = "store-test-support")]
+#[doc(hidden)]
+pub mod store_test_support;

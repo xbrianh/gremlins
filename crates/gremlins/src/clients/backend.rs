@@ -1,3 +1,4 @@
+use crate::events::CorrId;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,10 @@ use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
 pub struct RunParams {
+    /// The executor publishes session chat Done only after committing outputs.
+    pub(crate) defer_done: bool,
+    /// Persisted chat usage added only to terminal/progress event totals.
+    pub(crate) usage_baseline: Option<super::protocol::UsageStats>,
     pub prompt: String,
     pub label: String,
     pub model: Option<String>,
@@ -31,6 +36,8 @@ pub struct RunParams {
     pub(crate) done: Option<crate::clients::agent::done_assess::DoneAssessment>,
     pub system_prompt: Option<String>,
     pub gremlin_id: Option<String>,
+    /// Immutable invocation route for output, independent of the live debugger target.
+    pub(crate) output_corr_id: Option<CorrId>,
     /// Base process environment for tool sandboxing.
     /// When set, replaces `std::env::vars()` as the base for bash tool env.
     pub base_env: Option<HashMap<String, String>>,
@@ -76,6 +83,8 @@ impl RunParams {
     /// default.
     pub(crate) fn empty() -> Self {
         Self {
+            defer_done: false,
+            usage_baseline: None,
             prompt: String::new(),
             label: String::new(),
             model: None,
@@ -91,6 +100,7 @@ impl RunParams {
             done: None,
             system_prompt: None,
             gremlin_id: None,
+            output_corr_id: None,
             base_env: None,
             allow_all: false,
             task_models: None,
@@ -106,6 +116,8 @@ impl RunParams {
 impl Clone for RunParams {
     fn clone(&self) -> Self {
         Self {
+            defer_done: self.defer_done,
+            usage_baseline: self.usage_baseline.clone(),
             prompt: self.prompt.clone(),
             label: self.label.clone(),
             model: self.model.clone(),
@@ -121,6 +133,7 @@ impl Clone for RunParams {
             done: self.done.clone(),
             system_prompt: self.system_prompt.clone(),
             gremlin_id: self.gremlin_id.clone(),
+            output_corr_id: self.output_corr_id.clone(),
             base_env: self.base_env.clone(),
             allow_all: self.allow_all,
             task_models: self.task_models.clone(),
@@ -163,17 +176,9 @@ pub trait Backend: Send + Sync {
         "unknown"
     }
 
-    /// Return the last `RunParams` that were used, for resume support.
-    fn last_run_params(&self) -> Result<RunParams, ClientError> {
-        Err(ClientError::Runtime {
-            message: "resume not supported".into(),
-        })
-    }
-
-    /// Resume a paused or timed-out run.
-    async fn resume(&self) -> Result<CompletedRun, ClientError> {
-        self.run(self.last_run_params()?, InteractiveSession::unattached())
-            .await
+    /// Whether a running execution can receive interactive commands.
+    fn accepts_commands(&self) -> bool {
+        true
     }
 
     /// Reap all child processes for a given gremlin ID.

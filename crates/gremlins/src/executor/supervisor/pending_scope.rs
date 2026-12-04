@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::executor::state::secure_token_hex;
+use crate::core::entropy::secure_token_hex;
 
 /// Deliberately vague: scope failures must not disclose filesystem details.
 const SCOPE_UNAVAILABLE: &str = "pending-output scope is unavailable";
@@ -28,7 +28,8 @@ struct Scope {
     outputs: HashMap<String, PathBuf>,
 }
 
-/// Shared table of live scopes, keyed by token.
+/// Cloneable capability for opening and querying the same live scope table.
+/// Clones share revocation; no run-registry access is required.
 #[derive(Clone, Default)]
 pub(crate) struct PendingScopes(Arc<Mutex<HashMap<String, Arc<Scope>>>>);
 
@@ -253,6 +254,56 @@ mod tests {
         assert_ne!(token_a, retry.token());
         assert!(scopes.missing("r", &token_a, &[uri()]).is_err());
         assert!(ask(&guard_b, "r").is_ok());
+    }
+
+    #[test]
+    fn registry_and_capability_share_scopes_and_revocation() {
+        use crate::executor::supervisor::run_registry::RunRegistry;
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let registry = RunRegistry::new(shutdown_tx);
+        let scopes = registry.pending_scopes();
+        let clone = scopes.clone();
+        let root = tempfile::tempdir().unwrap();
+        let guard = scopes
+            .open(
+                "run-a",
+                root.path().into(),
+                [(uri(), root.path().join("out"))],
+            )
+            .unwrap();
+        let token = guard.token().to_string();
+        assert_eq!(
+            registry
+                .missing_in_scope("run-a", &token, &[uri()])
+                .unwrap(),
+            [uri()]
+        );
+        assert!(registry
+            .missing_in_scope("run-b", &token, &[uri()])
+            .is_err());
+        assert!(clone.missing("run-b", &token, &[uri()]).is_err());
+        drop(guard);
+        assert!(registry
+            .missing_in_scope("run-a", &token, &[uri()])
+            .is_err());
+        assert!(clone.missing("run-a", &token, &[uri()]).is_err());
+
+        let guard = registry
+            .open_pending_scope(
+                "run-b",
+                root.path().into(),
+                [(uri(), root.path().join("out"))],
+            )
+            .unwrap();
+        assert_eq!(
+            clone.missing("run-b", guard.token(), &[uri()]).unwrap(),
+            [uri()]
+        );
+        assert!(clone.missing("run-a", guard.token(), &[uri()]).is_err());
+        let token = guard.token().to_string();
+        drop(guard);
+        assert!(scopes.missing("run-b", &token, &[uri()]).is_err());
     }
 
     #[test]

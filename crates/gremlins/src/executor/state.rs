@@ -27,6 +27,32 @@ mod publication_tests;
 mod resume;
 mod revision;
 
+/// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+pub(crate) const FINISHED_MARKER: &str = "finished";
+pub(crate) const RUN_LOG_BLOB: &str = "log";
+
+pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
+
+/// Apply an entry update in place; removals never create or repair a map.
+fn patch_map(data: &mut Map<String, Value>, key: &str, entry_id: &str, value: Option<Value>) {
+    match value {
+        Some(value) => {
+            let field = data.entry(key).or_insert_with(|| Value::Object(Map::new()));
+            if !field.is_object() {
+                *field = Value::Object(Map::new());
+            }
+            if let Some(entries) = field.as_object_mut() {
+                entries.insert(entry_id.into(), value);
+            }
+        }
+        None => {
+            if let Some(entries) = data.get_mut(key).and_then(Value::as_object_mut) {
+                entries.remove(entry_id);
+            }
+        }
+    }
+}
+
 type BackendResolver =
     dyn Fn(&str) -> Option<Result<Box<dyn StateStore + Send + Sync>, StateError>> + Send + Sync;
 
@@ -83,6 +109,23 @@ pub enum Collision {
 pub trait StateBlob: std::io::Read + std::io::Write + std::io::Seek + Send {}
 impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> StateBlob for T {}
 
+/// An owned, read-only handle to a generic state blob.
+///
+/// Dropping the reader closes the underlying handle.
+pub struct GremlinBlobReader(pub(crate) Box<dyn StateBlob>);
+
+impl std::io::Read for GremlinBlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Seek for GremlinBlobReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
 /// How to open a named blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobMode {
@@ -108,8 +151,6 @@ pub(crate) fn emit_stage_token_usage(
     stage_path: &str,
     usage: &HashMap<String, i64>,
 ) {
-    use std::io::Write;
-
     if usage.is_empty() {
         return;
     }
@@ -130,16 +171,319 @@ pub(crate) fn emit_stage_token_usage(
             return;
         }
     };
-    match store.open(TOKEN_USAGE_JSONL, BlobMode::Append) {
-        Ok(mut blob) => {
-            if let Err(e) = writeln!(blob, "{json}") {
-                log::warn!("emit_stage_token_usage: write error for {stage_path}: {e}");
+    if let Err(error) = store.append_stage_usage(&json) {
+        log::warn!("emit_stage_token_usage: append failed: {error}");
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct NativeJournal {
+    baseline: std::collections::BTreeMap<String, u64>,
+    legacy_rows: String,
+    records: Vec<super::accounting::UsageRecord>,
+    #[serde(skip)]
+    index: HashMap<String, usize>,
+    #[serde(skip)]
+    totals: std::collections::BTreeMap<String, u64>,
+    #[serde(skip)]
+    stages: std::collections::BTreeMap<
+        (String, String),
+        (String, std::collections::BTreeMap<String, u64>),
+    >,
+}
+
+impl NativeJournal {
+    fn index_record(
+        &mut self,
+        record: &super::accounting::UsageRecord,
+    ) -> Result<bool, StateError> {
+        use super::accounting::{add, counters};
+        if let Some(index) = self.index.get(&record.usage.request_id) {
+            if serde_json::to_value(&self.records[*index])? != serde_json::to_value(record)? {
+                return Err(StateError::Other(
+                    "conflicting duplicate native usage request".into(),
+                ));
             }
+            return Ok(false);
         }
-        Err(e) => {
-            log::warn!("emit_stage_token_usage: failed to open {TOKEN_USAGE_JSONL}: {e}");
+        let values = counters(record)?;
+        let key = (
+            record.corr_id.run().unwrap_or_default().into(),
+            record.corr_id.stage_run_id().unwrap_or_default().into(),
+        );
+        let stage = self
+            .stages
+            .entry(key)
+            .or_insert_with(|| (record.stage_path.clone(), Default::default()));
+        if stage.0 != record.stage_path {
+            return Err(StateError::Other("inconsistent native stage path".into()));
+        }
+        add(&mut stage.1, values.clone())?;
+        add(&mut self.totals, values)?;
+        self.index
+            .insert(record.usage.request_id.clone(), self.records.len());
+        self.records.push(record.clone());
+        Ok(true)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct NativeFileStamp {
+    len: u64,
+    inode: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn native_file_stamp(path: &Path) -> Result<Option<NativeFileStamp>, StateError> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(NativeFileStamp {
+            len: meta.len(),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+type NativeCache = HashMap<
+    PathBuf,
+    (
+        (Option<NativeFileStamp>, Option<NativeFileStamp>),
+        NativeJournal,
+    ),
+>;
+fn native_cache() -> &'static std::sync::Mutex<NativeCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<NativeCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
+    let _cleanup = RemoveOnDrop(tmp.clone());
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+
+// Called only while the state flock excludes all accounting writers.
+fn cleanup_accounting_temps(root: &Path) -> Result<(), StateError> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let owned = ["state.", "native_accounting.", "token_usage."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        let random = name.rsplit('.').nth(1).unwrap_or_default();
+        if owned
+            && name.ends_with(".tmp")
+            && random.len() == 24
+            && random.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            std::fs::remove_file(entry.path())?;
         }
     }
+    Ok(())
+}
+
+fn persist_native_accounting(
+    sf: &Path,
+    record: Option<&super::accounting::UsageRecord>,
+) -> Result<(), StateError> {
+    use super::accounting::add;
+    use std::collections::BTreeMap;
+    let _lock = acquire_lock(sf)?;
+    let mut state = read_json_map(sf)?;
+    let root = sf.parent().unwrap();
+    cleanup_accounting_temps(root)?;
+    let journal_path = root.join("native_accounting.json");
+    let rows_path = root.join(TOKEN_USAGE_JSONL);
+    let wal_path = root.join("native_accounting.jsonl");
+    let stamp = (
+        native_file_stamp(&journal_path)?,
+        native_file_stamp(&wal_path)?,
+    );
+    let wal_len = stamp.1.as_ref().map_or(0, |meta| meta.len);
+    let mut cache = native_cache().lock().unwrap();
+    let cached = cache
+        .remove(sf)
+        .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+        .map(|(_, journal)| journal);
+    drop(cache);
+    let numeric = |value: Option<&Value>| -> Result<BTreeMap<String, u64>, StateError> {
+        value
+            .map(|v| serde_json::from_value(v.clone()).map_err(StateError::from))
+            .unwrap_or_else(|| Ok(BTreeMap::new()))
+    };
+    let mut journal: NativeJournal = if let Some(journal) = cached {
+        journal
+    } else {
+        let mut journal: NativeJournal = match std::fs::read(&journal_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && record.is_none() => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => NativeJournal {
+                baseline: numeric(state.get("token_usage"))?,
+                legacy_rows: match std::fs::read_to_string(&rows_path) {
+                    Ok(rows) => rows,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(e.into()),
+                },
+                records: Vec::new(),
+                index: Default::default(),
+                totals: Default::default(),
+                stages: Default::default(),
+            },
+            Err(e) => return Err(e.into()),
+        };
+        let records = std::mem::take(&mut journal.records);
+        for record in records {
+            journal.index_record(&record)?;
+        }
+        if wal_len > 0 {
+            let bytes = std::fs::read(&wal_path)?;
+            let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            for line in bytes[..complete]
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+            {
+                journal.index_record(&serde_json::from_slice(line)?)?;
+            }
+            if complete < bytes.len() {
+                let wal = std::fs::OpenOptions::new().write(true).open(&wal_path)?;
+                wal.set_len(complete as u64)?;
+                wal.sync_all()?;
+            }
+        }
+        journal
+    };
+    // Only journal-owned identities are projections. Imported native rows remain
+    // baseline data, even when their stage path or invocation ID matches locally.
+    match std::fs::read_to_string(&rows_path) {
+        Ok(rows) => {
+            let mut legacy = String::new();
+            for line in rows.split_inclusive('\n') {
+                let native = serde_json::from_str::<Value>(line).ok().is_some_and(|row| {
+                    let run = row.get("run_id").and_then(Value::as_str);
+                    let execution = row.get("stage_run_id").and_then(Value::as_str);
+                    run.is_some()
+                        && execution.is_some()
+                        && (journal.stages.contains_key(&(
+                            run.unwrap().to_owned(),
+                            execution.unwrap().to_owned(),
+                        )) || record.is_some_and(|record| {
+                            record.corr_id.run() == run
+                                && record.corr_id.stage_run_id() == execution
+                        }))
+                });
+                if !native {
+                    legacy.push_str(line);
+                }
+            }
+            journal.legacy_rows = legacy;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // The marker is committed with the summary. Subtract only what was actually
+    // projected, preserving legacy command counters added between executions.
+    if let Some(marker) = state.get("native_accounting_projected") {
+        let mut baseline = numeric(state.get("token_usage"))?;
+        for (key, value) in numeric(Some(marker))? {
+            let entry = baseline.entry(key.clone()).or_default();
+            *entry = entry.checked_sub(value).ok_or_else(|| {
+                StateError::Other("native usage projection exceeds summary".into())
+            })?;
+            if *entry == 0 && !journal.baseline.contains_key(&key) {
+                baseline.remove(&key);
+            }
+        }
+        journal.baseline = baseline;
+    }
+    let initial = !journal_path.exists();
+    if let Some(record) = record {
+        if record.usage.request_id.is_empty()
+            || record.corr_id.run().is_none()
+            || record.corr_id.stage_run_id().is_none()
+        {
+            return Err(StateError::Other(
+                "native usage requires run, stage_run_id and request_id".into(),
+            ));
+        }
+        // Establish the imported baseline before the first append can commit.
+        if initial {
+            durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
+        }
+        if journal.index_record(record)? {
+            use std::io::Write;
+            let mut wal = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&wal_path)?;
+            let mut bytes = serde_json::to_vec(record)?;
+            bytes.push(b'\n');
+            wal.write_all(&bytes)?;
+            wal.sync_all()?;
+            File::open(root)?.sync_all()?;
+        }
+    }
+    let native = journal.totals.clone();
+    let stages = &journal.stages;
+    let mut total = journal.baseline.clone();
+    add(&mut total, native.clone())?;
+    let mut rows = journal.legacy_rows.clone();
+    if !rows.is_empty() && !rows.ends_with('\n') {
+        rows.push('\n');
+    }
+    for ((run, execution), (path, usage)) in stages {
+        let mut row = serde_json::to_value(usage)?.as_object().unwrap().clone();
+        row.insert("stage".into(), Value::String(path.replace('/', ".")));
+        row.insert("run_id".into(), Value::String(run.clone()));
+        row.insert("stage_run_id".into(), Value::String(execution.clone()));
+        rows.push_str(&serde_json::to_string(&row)?);
+        rows.push('\n');
+    }
+    // Journal first: either derived write can fail; the next call recomputes both.
+    // The append log is authoritative between barriers. JSON remains a compatible
+    // checkpoint for existing readers and imported pre-WAL journals.
+    if record.is_none() || initial {
+        durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
+    }
+    durable_replace(&rows_path, rows.as_bytes())?;
+    state.insert("token_usage".into(), serde_json::to_value(total)?);
+    state.insert(
+        "native_accounting_projected".into(),
+        serde_json::to_value(native)?,
+    );
+    durable_replace(sf, &serde_json::to_vec(&state)?)?;
+    let stamp = (
+        native_file_stamp(&journal_path)?,
+        native_file_stamp(&wal_path)?,
+    );
+    // Bound process-local acceleration; eviction only costs a journal replay.
+    let mut cache = native_cache().lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(sf.to_path_buf(), (stamp, journal));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -278,17 +622,85 @@ pub trait StateStore: Send + Sync + Debug {
 
     fn patch(&self, delete: &[String], fields: &Map<String, Value>);
 
+    /// Atomically update one map entry, preserving sibling entries and empty objects.
+    /// Inserts replace missing or malformed maps; removals leave them untouched.
+    /// Backends must serialize the entire update with other state mutations.
+    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
+
+    /// Record a child attempt without replacing sibling attempts.
+    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
+        if !attempt.is_empty() {
+            self.patch_map_entry("parallel_attempts", child_key, Some(Value::from(attempt)));
+        }
+    }
+
     /// Write a bail record with first-writer-wins semantics.
     fn record_stage_error(&self, class: &str, detail: &str);
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
 
+    /// Reject unsupported explicit native execution before dispatch.
+    fn validate_native_accounting(&self) -> Result<(), StateError> {
+        Err(StateError::Other(
+            "native accounting unsupported by this store".into(),
+        ))
+    }
+
+    /// Recovery is harmless for legacy/custom stores with no native journal.
+    fn native_accounting(
+        &self,
+        record: Option<&super::accounting::UsageRecord>,
+    ) -> Result<(), StateError> {
+        if record.is_none() {
+            Ok(())
+        } else {
+            Err(StateError::Other(
+                "native accounting persistence unsupported by this store".into(),
+            ))
+        }
+    }
+
+    /// Append one pre-serialized stage row, serialized with native projections.
+    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
+        use std::io::Write;
+        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
+        Ok(())
+    }
+
+    /// Durable outer-agent conversational totals for this exact run.
+    fn outer_conversational_usage(
+        &self,
+        run_id: &str,
+    ) -> Result<crate::events::UsageStats, StateError> {
+        use super::accounting::{add, counters};
+        self.native_accounting(None)?;
+        let mut total = std::collections::BTreeMap::new();
+        if self.exists("native_accounting.json") {
+            let journal: NativeJournal =
+                serde_json::from_reader(self.open("native_accounting.json", BlobMode::Read)?)?;
+            for record in journal.records {
+                // Unknown legacy kinds are conversational. New producers mark compaction explicitly.
+                if record.corr_id.run() == Some(run_id)
+                    && record.usage.agent_id.is_empty()
+                    && record.usage.request_kind != "compaction"
+                {
+                    add(&mut total, counters(&record)?)?;
+                }
+            }
+        }
+        let mut value = serde_json::to_value(total)?;
+        value
+            .as_object_mut()
+            .unwrap()
+            .entry("turns")
+            .or_insert(Value::from(0));
+        Ok(serde_json::from_value(value)?)
+    }
+
     /// Create the `finished` marker and patch terminal fields.
     fn write_terminal_state(&self, exit_code: i32);
 
     fn add_subprocess_cost(&self, amount: f64);
-
-    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str);
 
     // --- artifact registry ---
 
@@ -1417,6 +1829,16 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
+    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
+        let sf = self.state_file();
+        if !sf.exists() {
+            return;
+        }
+        let _ = locked_update(&sf, |data| {
+            patch_map(data, key, entry_id, value);
+        });
+    }
+
     fn record_stage_error(&self, class: &str, detail: &str) {
         let sf = self.state_file();
         if !sf.exists() || class.is_empty() {
@@ -1433,6 +1855,24 @@ impl StateStore for FileSystemStateStore {
             "ts": now_iso(),
         });
         write_bail_atomically(self.root.path(), &bail_path, &attempt, &payload);
+    }
+
+    fn validate_native_accounting(&self) -> Result<(), StateError> {
+        Ok(())
+    }
+
+    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
+        use std::io::Write;
+        let _lock = acquire_lock(&self.state_file())?;
+        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
+        Ok(())
+    }
+
+    fn native_accounting(
+        &self,
+        record: Option<&super::accounting::UsageRecord>,
+    ) -> Result<(), StateError> {
+        persist_native_accounting(&self.state_file(), record)
     }
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>) {
@@ -1500,25 +1940,7 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
-    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
-        let sf = self.state_file();
-        if !sf.exists() || attempt.is_empty() {
-            return;
-        }
-        let child_key = child_key.to_string();
-        let attempt = attempt.to_string();
-        let _ = locked_update(&sf, move |data| {
-            let mut pa = data
-                .get("parallel_attempts")
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            pa.insert(child_key, Value::String(attempt));
-            data.insert("parallel_attempts".into(), Value::Object(pa));
-        });
-    }
-
     fn write_terminal_state(&self, exit_code: i32) {
-        let _ = File::create(self.root.path().join("finished"));
         let mut fields = Map::new();
         fields.insert(
             "status".into(),
@@ -1526,7 +1948,8 @@ impl StateStore for FileSystemStateStore {
         );
         fields.insert("ended_at".into(), Value::String(now_stamp()));
         fields.insert("exit_code".into(), Value::from(exit_code));
-        self.patch(&[], &fields);
+        self.patch(&[ACTIVE_INVOCATIONS.into()], &fields);
+        let _ = File::create(self.root.path().join(FINISHED_MARKER));
     }
 
     // --- artifact methods ---
@@ -1790,12 +2213,12 @@ impl StateStore for FileSystemStateStore {
 
         // Carry the log forward so that `gremlins log` and `gremlins debug`
         // see the full history across `--stage` resumes.
-        if self.exists("log") {
-            let mut src = self.open("log", BlobMode::Read)?;
+        if self.exists(RUN_LOG_BLOB) {
+            let mut src = self.open(RUN_LOG_BLOB, BlobMode::Read)?;
             let mut bytes = Vec::new();
             use std::io::Read;
             src.read_to_end(&mut bytes)?;
-            let mut dst = child_store.open("log", BlobMode::Write)?;
+            let mut dst = child_store.open(RUN_LOG_BLOB, BlobMode::Write)?;
             use std::io::Write;
             dst.write_all(&bytes)?;
         }
@@ -1820,12 +2243,15 @@ impl StateStore for FileSystemStateStore {
         }
         // Import a legacy snapshot against parent provenance before merging any
         // child attempt/model fields. Only the unpublished child is mutated.
-        child_store.write_state(expected)?;
+        let mut parent_snapshot = expected.clone();
+        parent_snapshot.remove(ACTIVE_INVOCATIONS);
+        child_store.write_state(&parent_snapshot)?;
         if !expected.contains_key("definition_revision") && child_store.exists("definition.json") {
             child_store.publish_resume(&Map::new(), None)?;
         }
         let inherited = child_store.state_tree();
         let mut child_state = rewind_state.clone();
+        child_state.remove(ACTIVE_INVOCATIONS);
         for field in ["definition_revision", "definition_history"] {
             if let Some(value) = inherited.get(field) {
                 child_state.insert(field.into(), value.clone());
@@ -2086,11 +2512,15 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn stage_error(&self) -> Option<Map<String, Value>>);
     delegate!(inner, fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String>);
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
+    delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
+    delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
+    delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
+    delegate!(inner, fn outer_conversational_usage(&self, run_id: &str) -> Result<crate::events::UsageStats, StateError>);
+    delegate!(inner, fn native_accounting(&self, record: Option<&super::accounting::UsageRecord>) -> Result<(), StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
     delegate!(inner, fn add_subprocess_cost(&self, amount: f64));
-    delegate!(inner, fn patch_parallel_attempt(&self, child_key: &str, attempt: &str));
 
     // --- artifact methods: check key, then delegate ---
 
@@ -2386,8 +2816,8 @@ impl StateData {
         }
     }
 
-    /// Set the gremlin's current stage identity for `ls`, `info`, and stage-stream
-    /// routing.
+    /// Set the gremlin's current stage identity for `ls`, `info`, and watch
+    /// history selection.
     ///
     /// `leaf_name` is the name of the active leaf stage (agent or exec).
     /// `display_stage` is the human-readable enclosing composite name (or empty
@@ -2467,13 +2897,7 @@ fn rand_hex(n_bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Unpredictable hex token from the OS entropy source; fails rather than
-/// falling back to a guessable value.
-pub fn secure_token_hex(n_bytes: usize) -> std::io::Result<String> {
-    let mut buf = vec![0u8; n_bytes];
-    File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
+pub use crate::core::entropy::secure_token_hex;
 
 pub fn token_hex(n_bytes: usize) -> String {
     rand_hex(n_bytes)
@@ -2975,6 +3399,18 @@ mod tests {
     use super::*;
     use crate::test_support::with_sandbox;
 
+    // Intentionally generic backend key.
+    const TEST_MAP: &str = "test_map";
+
+    fn seeded_attempt(sandbox: &crate::test_support::Sandbox) -> (PathBuf, StateData) {
+        let path = seed(sandbox, "gr-test");
+        let data = StateData::open("gr-test").unwrap();
+        let mut fields = Map::new();
+        fields.insert("attempt".into(), Value::String("a1".into()));
+        data.patch(&[], &fields);
+        (path, data)
+    }
+
     fn seed(sandbox: &crate::test_support::Sandbox, gremlin_id: &str) -> PathBuf {
         let state_dir = sandbox
             .path()
@@ -3132,11 +3568,7 @@ mod tests {
     #[test]
     fn patch_merges_and_deletes() {
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
             let mut fields = Map::new();
             fields.insert("stage".into(), Value::String("review".into()));
             d.patch(&["sub_stage".into()], &fields);
@@ -3245,11 +3677,7 @@ mod tests {
         // Many threads race to write the same bail file; exactly one payload
         // must win and no temporary files may be left behind.
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
 
             let handles: Vec<_> = (0..16)
                 .map(|i| {
@@ -3290,11 +3718,7 @@ mod tests {
     #[test]
     fn stage_error_keeps_non_string_values() {
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
             let state_dir = sf.parent().unwrap();
             std::fs::write(
                 state_dir.join("bail_a1.json"),
@@ -3346,21 +3770,174 @@ mod tests {
     }
 
     #[test]
+    fn map_entries_without_state_are_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        store.patch_map_entry(TEST_MAP, "id", Some(Value::from(1)));
+        store.patch_map_entry(TEST_MAP, "id", None);
+        assert!(!store.state_file().exists());
+    }
+
+    #[test]
+    fn map_entries_concurrent_updates() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
+            store.patch_map_entry(
+                TEST_MAP,
+                "parent",
+                Some(serde_json::json!({"stage": "pipeline", "stage_type": "sequence"})),
+            );
+            std::thread::scope(|scope| {
+                for i in 0..24 {
+                    let store = &store;
+                    scope.spawn(move || {
+                        store.patch_map_entry(
+                            TEST_MAP,
+                            &format!("child-{i}"),
+                            Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                        )
+                    });
+                }
+            });
+            assert_eq!(
+                store
+                    .read_field(TEST_MAP)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                25
+            );
+            std::thread::scope(|scope| {
+                for i in 0..24 {
+                    let store = &store;
+                    scope.spawn(move || {
+                        if i % 2 == 0 {
+                            store.patch_map_entry(TEST_MAP, &format!("child-{i}"), None);
+                        } else {
+                            store.patch_map_entry(
+                                TEST_MAP,
+                                &format!("nested-{i}"),
+                                Some(serde_json::json!({"stage": "test", "stage_type": "exec"})),
+                            );
+                        }
+                    });
+                }
+            });
+            let active = store.read_field(TEST_MAP).unwrap();
+            assert_eq!(active.as_object().unwrap().len(), 25);
+            for i in 0..24 {
+                assert_eq!(active.get(format!("child-{i}")).is_some(), i % 2 != 0);
+                assert_eq!(active.get(format!("nested-{i}")).is_some(), i % 2 != 0);
+            }
+            assert_eq!(
+                active["parent"],
+                serde_json::json!({"stage": "pipeline", "stage_type": "sequence"})
+            );
+            assert_eq!(store.read_str("stage"), "implement");
+            store.patch(&[TEST_MAP.into()], &Map::new());
+            assert!(store.read_field(TEST_MAP).is_none());
+        });
+    }
+
+    #[test]
+    fn map_entries_repair_malformed_maps() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
+            for malformed in [
+                Value::Null,
+                Value::Bool(true),
+                serde_json::json!([]),
+                Value::from("bad"),
+            ] {
+                store.patch(&[], &Map::from_iter([(TEST_MAP.into(), malformed.clone())]));
+                store.patch_map_entry(
+                    TEST_MAP,
+                    "id",
+                    Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                );
+                assert_eq!(
+                    store.read_field(TEST_MAP).unwrap(),
+                    serde_json::json!({
+                        "id": {"stage": "build", "stage_type": "agent"}
+                    })
+                );
+                store.patch(&[], &Map::from_iter([(TEST_MAP.into(), malformed.clone())]));
+                store.patch_map_entry(TEST_MAP, "missing", None);
+                assert_eq!(read_state_json(Some(&sf)).get(TEST_MAP), Some(&malformed));
+            }
+        });
+    }
+
+    #[test]
+    fn removing_missing_map_entry_preserves_map() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let store = FileSystemStateStore::from_path(sf.parent().unwrap().to_path_buf());
+            store.patch_map_entry(TEST_MAP, "missing", None);
+            assert!(store.read_field(TEST_MAP).is_none());
+
+            store.patch_map_entry(
+                TEST_MAP,
+                "id",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
+            let active = store.read_field(TEST_MAP);
+            store.patch_map_entry(TEST_MAP, "missing", None);
+            assert_eq!(store.read_field(TEST_MAP), active);
+            store.patch_map_entry(TEST_MAP, "id", None);
+            assert_eq!(store.read_field(TEST_MAP), Some(serde_json::json!({})));
+        });
+    }
+
+    #[test]
     fn terminal_state_touches_finished_and_patches() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
             let d = StateData::open("gr-test").unwrap();
+            d.store_ref().patch_map_entry(
+                ACTIVE_INVOCATIONS,
+                "running",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
             d.write_terminal_state(0);
+            assert!(d.read_field(ACTIVE_INVOCATIONS).is_none());
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("finished").exists());
             let raw = read_state_json(Some(&sf));
             assert_eq!(raw.get("status").unwrap(), "done");
             assert_eq!(raw.get("exit_code").unwrap(), 0);
 
+            d.store_ref().patch_map_entry(
+                ACTIVE_INVOCATIONS,
+                "running",
+                Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+            );
             d.write_terminal_state(3);
+            assert!(d.read_field(ACTIVE_INVOCATIONS).is_none());
             let raw = read_state_json(Some(&sf));
             assert_eq!(raw.get("status").unwrap(), "stopped");
             assert_eq!(raw.get("exit_code").unwrap(), 3);
+        });
+    }
+
+    #[test]
+    fn finished_marker_is_last_write() {
+        with_sandbox(None, |sandbox| {
+            let sf = seed(sandbox, "gr-test");
+            let d = StateData::open("gr-test").unwrap();
+            d.write_terminal_state(0);
+            let finished = sf.parent().unwrap().join("finished");
+            assert!(
+                std::fs::metadata(&sf).unwrap().modified().unwrap()
+                    <= std::fs::metadata(finished).unwrap().modified().unwrap()
+            );
+            let raw = read_state_json(Some(&sf));
+            assert_eq!(raw["status"], "done");
+            assert_eq!(raw["exit_code"], 0);
+            assert!(raw["ended_at"].is_string());
         });
     }
 
@@ -3430,11 +4007,7 @@ mod tests {
     #[test]
     fn clear_stage_error_removes_bail_file() {
         with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            let mut fields = Map::new();
-            fields.insert("attempt".into(), Value::String("a1".into()));
-            d.patch(&[], &fields);
+            let (sf, d) = seeded_attempt(sandbox);
             d.record_stage_error("other", "boom");
             let state_dir = sf.parent().unwrap();
             assert!(state_dir.join("bail_a1.json").exists());
@@ -3538,6 +4111,15 @@ mod tests {
         let artifact_dir = tmp.path().join("artifacts");
         std::fs::create_dir_all(&artifact_dir).unwrap();
         (tmp, artifact_dir)
+    }
+
+    fn directory_entries(parent: &Path) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
     }
 
     async fn write_file(store: &FileSystemStateStore, name: &str, content: &str) -> String {
@@ -3802,63 +4384,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_join_registry_identity() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "k1", "v").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let count = store.join(&other, Collision::Error, None).await.unwrap();
-        assert_eq!(count, 1);
-        // The key is registered and its content is accessible.
-        assert!(store.is_registered("artifact://k1").await);
-        assert_eq!(store.content("artifact://k1", None).await.unwrap(), "v");
-    }
-
-    #[tokio::test]
-    async fn test_join_registry_with_prefix() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "child", "v").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let count = store
-            .join(&other, Collision::Error, Some("parent"))
-            .await
-            .unwrap();
-        // Both the prefixed key and the original key are registered.
-        assert!(count >= 1);
-        assert!(store.is_registered("artifact://parent/child").await);
-        assert!(store.is_registered("artifact://child").await);
-    }
-
-    #[tokio::test]
-    async fn test_join_registry_with_file_copy() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (tmp2, other_dir) = setup_registry();
-        let _ = &tmp2;
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        let src_file = write_file(&other, "note.txt", "hello").await;
-        assert!(Path::new(&src_file).exists());
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        let count = store.join(&other, Collision::Error, None).await.unwrap();
-        assert_eq!(count, 1);
-        let stored = store.data_uri("artifact://note.txt").await.unwrap();
-        let p = PathBuf::from(stored);
-        assert!(p.exists());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello");
+    async fn test_join_registry_cases() {
+        let cases = [
+            ("identity", "k1", "v", None),
+            ("with_prefix", "child", "v", Some("parent")),
+            ("with_file_copy", "note.txt", "hello", None),
+        ];
+        for (name, key, value, prefix) in cases {
+            let (_tmp, artifact_dir) = setup_registry();
+            let (_other_tmp, other_dir) = setup_registry();
+            let other = FileSystemStateStore::from_path(other_dir.parent().unwrap().to_path_buf());
+            let src_file = write_file(&other, key, value).await;
+            assert!(Path::new(&src_file).exists(), "{name}: source file");
+            let store =
+                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
+            let count = store.join(&other, Collision::Error, prefix).await.unwrap();
+            if let Some(prefix) = prefix {
+                assert!(count >= 1, "{name}: count");
+                assert!(
+                    store
+                        .is_registered(&format!("artifact://{prefix}/{key}"))
+                        .await,
+                    "{name}: prefixed key"
+                );
+            } else {
+                assert_eq!(count, 1, "{name}: count");
+            }
+            let uri = format!("artifact://{key}");
+            assert!(store.is_registered(&uri).await, "{name}: original key");
+            assert_eq!(
+                store.content(&uri, None).await.unwrap(),
+                value,
+                "{name}: content"
+            );
+            let p = PathBuf::from(store.data_uri(&uri).await.unwrap());
+            assert!(p.exists(), "{name}: destination file");
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                value,
+                "{name}: copied content"
+            );
+        }
     }
 
     // --- join: dangling-reference regression test ---
@@ -3888,158 +4454,200 @@ mod tests {
     // --- join: collision mode tests ---
 
     #[tokio::test]
-    async fn test_join_collision_error() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "dup", "from-other").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        // Pre-register the same key in the destination.
-        write_file(&store, "dup", "existing").await;
-
-        let err = store
-            .join(&other, Collision::Error, None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("duplicate artifact"));
-    }
-
-    #[tokio::test]
-    async fn test_join_collision_ignore() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let (_, other_dir) = setup_registry();
-
-        let other_state_dir = other_dir.parent().unwrap_or(&other_dir).to_path_buf();
-        let other = FileSystemStateStore::from_path(other_state_dir);
-        write_file(&other, "dup", "from-other").await;
-
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "dup", "existing").await;
-
-        let count = store.join(&other, Collision::Ignore, None).await.unwrap();
-        // The duplicate key was skipped.
-        assert_eq!(count, 0);
-        // The existing value is preserved.
-        let content = store.content("artifact://dup", None).await.unwrap();
-        assert_eq!(content, "existing");
+    async fn test_join_collision_cases() {
+        let cases = [("error", Collision::Error), ("ignore", Collision::Ignore)];
+        for (name, collision) in cases {
+            let (_tmp, artifact_dir) = setup_registry();
+            let (_other_tmp, other_dir) = setup_registry();
+            let other = FileSystemStateStore::from_path(other_dir.parent().unwrap().to_path_buf());
+            write_file(&other, "dup", "from-other").await;
+            let store =
+                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
+            write_file(&store, "dup", "existing").await;
+            let result = store.join(&other, collision, None).await;
+            match collision {
+                Collision::Error => assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("duplicate artifact"),
+                    "{name}: duplicate error"
+                ),
+                Collision::Ignore => {
+                    assert_eq!(result.unwrap(), 0, "{name}: duplicate skipped");
+                    assert_eq!(
+                        store.content("artifact://dup", None).await.unwrap(),
+                        "existing",
+                        "{name}: existing content"
+                    );
+                }
+            }
+        }
     }
 
     // --- checkout tests ---
 
     #[tokio::test]
-    async fn test_filesystem_checkout_subset() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "a", "content-a").await;
-        write_file(&store, "b", "content-b").await;
-        write_file(&store, "c", "content-c").await;
-
-        let Checkout {
-            store: localized,
-            artifact_dir: _,
-        } = store
-            .checkout_registry(&["artifact://a".to_string(), "artifact://c".to_string()])
-            .await
-            .unwrap();
-
-        assert!(localized.is_registered("artifact://a").await);
-        assert!(!localized.is_registered("artifact://b").await);
-        assert!(localized.is_registered("artifact://c").await);
-
-        assert_eq!(
-            localized.content("artifact://a", None).await.unwrap(),
-            "content-a"
-        );
-        assert_eq!(
-            localized.content("artifact://c", None).await.unwrap(),
-            "content-c"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_filesystem_checkout_empty_keys() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "a", "content-a").await;
-
-        let Checkout {
-            store: localized,
-            artifact_dir: _,
-        } = store.checkout_registry(&[]).await.unwrap();
-        assert!(localized.keys().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_filesystem_checkout_isolated_directory() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "secret", "classified").await;
-
-        let Checkout {
-            store: _localized,
-            artifact_dir,
-        } = store
-            .checkout_registry(&["artifact://secret".to_string()])
-            .await
-            .unwrap();
-
-        // The checkout lives in a different directory from the source.
-        assert_ne!(artifact_dir, store.artifact_dir());
-        assert!(!artifact_dir.starts_with(store.artifact_dir()));
+    async fn test_filesystem_checkout_cases() {
+        let cases = [
+            (
+                "subset",
+                vec![("a", "content-a"), ("b", "content-b"), ("c", "content-c")],
+                vec!["a", "c"],
+            ),
+            ("empty_keys", vec![("a", "content-a")], vec![]),
+            (
+                "isolated_directory",
+                vec![("secret", "classified")],
+                vec!["secret"],
+            ),
+        ];
+        for (name, files, selected) in cases {
+            let (_tmp, artifact_dir) = setup_registry();
+            let store =
+                FileSystemStateStore::from_path(artifact_dir.parent().unwrap().to_path_buf());
+            for (key, value) in &files {
+                write_file(&store, key, value).await;
+            }
+            let keys: Vec<_> = selected
+                .iter()
+                .map(|key| format!("artifact://{key}"))
+                .collect();
+            let Checkout {
+                store: localized,
+                artifact_dir,
+            } = store.checkout_registry(&keys).await.unwrap();
+            for (key, value) in files {
+                let uri = format!("artifact://{key}");
+                assert_eq!(
+                    localized.is_registered(&uri).await,
+                    selected.contains(&key),
+                    "{name}: registration {key}"
+                );
+                if selected.contains(&key) {
+                    assert_eq!(
+                        localized.content(&uri, None).await.unwrap(),
+                        value,
+                        "{name}: content {key}"
+                    );
+                }
+            }
+            if selected.is_empty() {
+                assert!(localized.keys().await.is_empty(), "{name}: empty checkout");
+            }
+            assert_ne!(
+                artifact_dir,
+                store.artifact_dir(),
+                "{name}: different directory"
+            );
+            assert!(
+                !artifact_dir.starts_with(store.artifact_dir()),
+                "{name}: isolated directory"
+            );
+        }
     }
 
     // --- artifact_dir tests ---
 
     #[test]
-    fn fork_to_stage_creates_next_attempt_with_preserved_keys() {
-        with_sandbox(None, |sandbox| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let mut initial = Map::new();
-                initial.insert("id".into(), Value::String("gr-fork".into()));
-                initial.insert("stage".into(), Value::String("build".into()));
-                initial.insert("status".into(), Value::String("stopped".into()));
-                let store = FileSystemStateStore::create("gr-fork", &initial, false).unwrap();
+    fn fork_to_stage_success_cases() {
+        let cases = [
+            ("preserved_keys", "gr-fork", "build", "review"),
+            ("non_hyphenated_id", "mygremlin", "first", "second"),
+        ];
+        for (name, id, initial_stage, target_stage) in cases {
+            with_sandbox(None, |sandbox| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let mut initial = Map::new();
+                    initial.insert("id".into(), Value::String(id.into()));
+                    initial.insert("stage".into(), Value::String(initial_stage.into()));
+                    initial.insert("status".into(), Value::String("stopped".into()));
+                    let store = FileSystemStateStore::create(id, &initial, false).unwrap();
 
-                let uri_a = Uri::new("artifact".into(), "a".into());
-                let uri_b = Uri::new("artifact".into(), "b".into());
-                store.write_into_registry(&uri_a, "A").await.unwrap();
-                store.write_into_registry(&uri_b, "B").await.unwrap();
+                    if name == "preserved_keys" {
+                        store.patch_map_entry(
+                            ACTIVE_INVOCATIONS,
+                            "parent",
+                            Some(serde_json::json!({"stage": "build", "stage_type": "agent"})),
+                        );
+                        let ordinary = store.fork("gr-child").await.unwrap();
+                        assert!(
+                            ordinary.read_field(ACTIVE_INVOCATIONS).is_none(),
+                            "{name}: ordinary fork invocations"
+                        );
+                    }
 
-                let mut rewind = Map::new();
-                rewind.insert("id".into(), Value::String("gr-fork".into()));
-                rewind.insert("stage".into(), Value::String("review".into()));
-                rewind.insert("status".into(), Value::Null);
+                    let uri_a = Uri::new("artifact".into(), "a".into());
+                    let uri_b = Uri::new("artifact".into(), "b".into());
+                    store.write_into_registry(&uri_a, "A").await.unwrap();
+                    store.write_into_registry(&uri_b, "B").await.unwrap();
 
-                let forked = store
-                    .fork_to_stage(&["artifact://a".to_string()], &rewind)
-                    .await
-                    .unwrap();
+                    let mut rewind = Map::new();
+                    rewind.insert("id".into(), Value::String(id.into()));
+                    rewind.insert("stage".into(), Value::String(target_stage.into()));
+                    rewind.insert("status".into(), Value::Null);
+                    if name == "preserved_keys" {
+                        rewind.insert(
+                            ACTIVE_INVOCATIONS.into(),
+                            store.read_field(ACTIVE_INVOCATIONS).unwrap(),
+                        );
+                    }
 
-                let fs = forked
-                    .as_any()
-                    .unwrap()
-                    .downcast_ref::<FileSystemStateStore>()
-                    .unwrap();
-                assert!(fs.root_dir().to_string_lossy().ends_with("gr-fork-0002"));
-                assert_eq!(fs.read_str("stage"), "review");
-                assert!(fs.read_field("status").is_none());
-                assert!(fs.read_field("parallel_attempts").is_none());
-                assert_eq!(fs.keys().await, vec!["artifact://a".to_string()]);
-                assert_eq!(fs.content("artifact://a", None).await.unwrap(), "A");
-                assert!(!fs.is_registered("artifact://b").await);
+                    let forked = store
+                        .fork_to_stage(&["artifact://a".to_string()], &rewind)
+                        .await
+                        .unwrap();
 
-                let _ = sandbox;
+                    let fs = forked
+                        .as_any()
+                        .unwrap()
+                        .downcast_ref::<FileSystemStateStore>()
+                        .unwrap();
+                    let expected = format!("{id}-0002");
+                    assert!(
+                        fs.root_dir().to_string_lossy().ends_with(&expected),
+                        "{name}: next attempt"
+                    );
+                    assert_eq!(fs.read_str("stage"), target_stage, "{name}: stage");
+                    assert!(fs.read_field("status").is_none(), "{name}: status");
+                    assert!(
+                        fs.read_field("parallel_attempts").is_none(),
+                        "{name}: parallel attempts"
+                    );
+                    assert!(
+                        fs.read_field(ACTIVE_INVOCATIONS).is_none(),
+                        "{name}: child invocations"
+                    );
+                    assert_eq!(
+                        store.read_field(ACTIVE_INVOCATIONS).is_some(),
+                        name == "preserved_keys",
+                        "{name}: parent invocations"
+                    );
+                    assert_eq!(
+                        fs.keys().await,
+                        vec!["artifact://a".to_string()],
+                        "{name}: keys"
+                    );
+                    assert_eq!(
+                        fs.content("artifact://a", None).await.unwrap(),
+                        "A",
+                        "{name}: content"
+                    );
+                    assert!(
+                        !fs.is_registered("artifact://b").await,
+                        "{name}: excluded key"
+                    );
+                    let reopened = FileSystemStateStore::open(id).unwrap();
+                    assert!(
+                        reopened.root_dir().to_string_lossy().ends_with(&expected),
+                        "{name}: latest attempt"
+                    );
+
+                    let _ = sandbox;
+                });
             });
-        });
+        }
     }
 
     #[test]
@@ -4137,14 +4745,7 @@ mod tests {
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
-                let entries = || {
-                    let mut paths: Vec<_> = std::fs::read_dir(store.root_dir().parent().unwrap())
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .collect();
-                    paths.sort();
-                    paths
-                };
+                let entries = || directory_entries(store.root_dir().parent().unwrap());
                 let before = entries();
                 let mut rewind = initial.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
@@ -4191,14 +4792,7 @@ mod tests {
                 // Fail while carrying the log, after the replacement was written.
                 std::fs::create_dir(store.root_dir().join("log")).unwrap();
                 let parent = store.root_dir().parent().unwrap();
-                let entries = || {
-                    let mut paths: Vec<_> = std::fs::read_dir(parent)
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .collect();
-                    paths.sort();
-                    paths
-                };
+                let entries = || directory_entries(parent);
                 let before = entries();
                 assert!(store
                     .fork_to_stage_with_definition(&[], &initial, Some(b"replacement"))
@@ -4232,20 +4826,17 @@ mod tests {
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
                 let registry_before = std::fs::read(store.registry_path()).unwrap();
-                let entries = || {
-                    let mut paths: Vec<_> = std::fs::read_dir(parent_dir.parent().unwrap())
-                        .unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .collect();
-                    paths.sort();
-                    paths
-                };
+                let entries = || directory_entries(parent_dir.parent().unwrap());
                 let before = entries();
                 let mut rewind = initial.clone();
                 rewind.insert("stage".into(), Value::String("review".into()));
                 let keys = ["artifact://kept".to_string()];
 
-                for definition in [None, Some(b"replacement".as_slice())] {
+                let cases = [
+                    ("legacy", None),
+                    ("replacement", Some(b"replacement".as_slice())),
+                ];
+                for (name, definition) in cases {
                     let result = if definition.is_none() {
                         store.fork_to_stage(&keys, &rewind).await
                     } else {
@@ -4255,77 +4846,36 @@ mod tests {
                     };
                     let error = result.unwrap_err();
                     let error = error.downcast_ref::<std::io::Error>().unwrap();
-                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-                    assert!(error.to_string().contains("exhausted at 9999"));
-                    assert!(!attempt_dir_path(id, 10000).exists());
-                    assert_eq!(entries(), before);
-                    assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+                    assert!(error.to_string().contains("exhausted at 9999"), "{name}");
+                    assert!(!attempt_dir_path(id, 10000).exists(), "{name}");
+                    assert_eq!(entries(), before, "{name}");
+                    assert_eq!(
+                        std::fs::read(store.state_file()).unwrap(),
+                        state_before,
+                        "{name}"
+                    );
                     assert_eq!(
                         std::fs::read(store.registry_path()).unwrap(),
-                        registry_before
+                        registry_before,
+                        "{name}"
                     );
                     assert_eq!(
                         std::fs::read(parent_dir.join("definition.json")).unwrap(),
-                        b"original"
+                        b"original",
+                        "{name}"
                     );
                     assert_eq!(
                         store.content("artifact://kept", None).await.unwrap(),
-                        "preserved"
+                        "preserved",
+                        "{name}"
                     );
                     assert_eq!(
                         FileSystemStateStore::open(id).unwrap().root_dir(),
-                        parent_dir
+                        parent_dir,
+                        "{name}"
                     );
                 }
-            });
-        });
-    }
-
-    #[test]
-    fn fork_to_stage_works_with_non_hyphenated_id() {
-        with_sandbox(None, |sandbox| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                // Gremlin ids like "mygremlin" (no internal hyphen) were
-                // previously rejected by strip_attempt_suffix's `base.contains('-')`
-                // guard, causing fork_to_stage to create a malformed directory.
-                let mut initial = Map::new();
-                initial.insert("id".into(), Value::String("mygremlin".into()));
-                initial.insert("stage".into(), Value::String("first".into()));
-                initial.insert("status".into(), Value::String("stopped".into()));
-                let store = FileSystemStateStore::create("mygremlin", &initial, false).unwrap();
-
-                let uri_a = Uri::new("artifact".into(), "a".into());
-                store.write_into_registry(&uri_a, "A").await.unwrap();
-
-                let mut rewind = Map::new();
-                rewind.insert("id".into(), Value::String("mygremlin".into()));
-                rewind.insert("stage".into(), Value::String("second".into()));
-                rewind.insert("status".into(), Value::Null);
-
-                let forked = store
-                    .fork_to_stage(&["artifact://a".to_string()], &rewind)
-                    .await
-                    .unwrap();
-
-                let fs = forked
-                    .as_any()
-                    .unwrap()
-                    .downcast_ref::<FileSystemStateStore>()
-                    .unwrap();
-                // Should create mygremlin-0002, not mygremlin-0001-0001.
-                assert!(fs.root_dir().to_string_lossy().ends_with("mygremlin-0002"));
-                assert_eq!(fs.read_str("stage"), "second");
-                assert_eq!(fs.keys().await, vec!["artifact://a".to_string()]);
-
-                // Verify open finds the latest attempt.
-                let reopened = FileSystemStateStore::open("mygremlin").unwrap();
-                assert!(reopened
-                    .root_dir()
-                    .to_string_lossy()
-                    .ends_with("mygremlin-0002"));
-
-                let _ = sandbox;
             });
         });
     }
@@ -4339,10 +4889,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_default_checkout_unsupported() {
+    async fn test_stub_store_operations() {
         // Use a minimal struct that only implements StateStore to
         // verify the default checkout stub.
-        struct StubStore;
+        #[derive(Default)]
+        struct StubStore(std::sync::Mutex<Map<String, Value>>);
         impl Debug for StubStore {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("StubStore")
@@ -4371,8 +4922,8 @@ mod tests {
             fn read_str(&self, _field: &str) -> String {
                 unimplemented!()
             }
-            fn read_field(&self, _field: &str) -> Option<Value> {
-                unimplemented!()
+            fn read_field(&self, field: &str) -> Option<Value> {
+                self.0.lock().unwrap().get(field).cloned()
             }
             fn get_field(&self, _field: &str) -> Option<Value> {
                 unimplemented!()
@@ -4385,8 +4936,15 @@ mod tests {
                         .clone(),
                 )
             }
-            fn patch(&self, _delete: &[String], _fields: &Map<String, Value>) {
-                unimplemented!()
+            fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
+                let mut data = self.0.lock().unwrap();
+                for key in delete {
+                    data.remove(key);
+                }
+                data.extend(fields.clone());
+            }
+            fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
+                patch_map(&mut self.0.lock().unwrap(), key, entry_id, value);
             }
             fn record_stage_error(&self, _class: &str, _detail: &str) {
                 unimplemented!()
@@ -4398,9 +4956,6 @@ mod tests {
                 unimplemented!()
             }
             fn add_subprocess_cost(&self, _amount: f64) {
-                unimplemented!()
-            }
-            fn patch_parallel_attempt(&self, _child_key: &str, _attempt: &str) {
                 unimplemented!()
             }
             async fn data_uri(&self, _key: &str) -> Result<String, MissingArtifact> {
@@ -4447,7 +5002,30 @@ mod tests {
             }
         }
 
-        let store = StubStore;
+        let store = StubStore::default();
+        store.patch_map_entry("map", "missing", None);
+        assert!(store.read_field("map").is_none());
+        for malformed in [
+            Value::Null,
+            Value::Bool(true),
+            serde_json::json!([]),
+            Value::from("bad"),
+        ] {
+            store.patch(&[], &Map::from_iter([("map".into(), malformed.clone())]));
+            store.patch_map_entry("map", "missing", None);
+            assert_eq!(store.read_field("map"), Some(malformed));
+            store.patch_map_entry("map", "a", Some(Value::from(1)));
+            store.patch_map_entry("map", "b", Some(Value::Null));
+            store.patch_map_entry("map", "a", Some(Value::from(2)));
+            assert_eq!(
+                store.read_field("map"),
+                Some(serde_json::json!({"a": 2, "b": null}))
+            );
+            store.patch_map_entry("map", "missing", None);
+            store.patch_map_entry("map", "a", None);
+            store.patch_map_entry("map", "b", None);
+            assert_eq!(store.read_field("map"), Some(serde_json::json!({})));
+        }
         assert_eq!(
             store.stage_error_for_attempt("current").unwrap().unwrap()["detail"],
             "structured bail"
@@ -4462,7 +5040,8 @@ mod tests {
             .contains("unsupported"));
         assert!(store.initialize_definition(b"snapshot").is_err());
         assert!(store.clear_finished().is_err());
-        let opened = StateData::open_with("virtual-only", |_| Ok(Box::new(StubStore))).unwrap();
+        let opened =
+            StateData::open_with("virtual-only", |_| Ok(Box::new(StubStore::default()))).unwrap();
         assert_eq!(opened.gremlin_id.as_deref(), Some("virtual-only"));
         assert!(opened.store_handle().as_any().is_none());
         let result = store.checkout_registry(&["key".to_string()]).await;
@@ -4470,5 +5049,56 @@ mod tests {
             Err(e) => assert!(e.to_string().contains("not supported")),
             Ok(_checkout) => panic!("expected error"),
         }
+    }
+}
+
+#[cfg(test)]
+mod native_storage_tests {
+    use super::*;
+
+    #[test]
+    fn accounting_cleanup_only_removes_owned_random_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir
+            .path()
+            .join("native_accounting.0123456789abcdef01234567.tmp");
+        let unrelated = dir.path().join("notes.0123456789abcdef01234567.tmp");
+        std::fs::write(&orphan, "partial").unwrap();
+        std::fs::write(&unrelated, "keep").unwrap();
+        cleanup_accounting_temps(dir.path()).unwrap();
+        assert!(!orphan.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn recovery_cleans_orphan_temps_without_creating_accounting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        std::fs::write(&state, b"{\"cmd\":\"keep\"}").unwrap();
+        for prefix in ["state", "native_accounting", "token_usage"] {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{prefix}.0123456789abcdef01234567.tmp")),
+                b"interrupted",
+            )
+            .unwrap();
+        }
+        let unrelated = dir.path().join("state.manual.tmp");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        persist_native_accounting(&state, None).unwrap();
+        assert_eq!(std::fs::read(&state).unwrap(), b"{\"cmd\":\"keep\"}");
+        assert!(unrelated.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert!(!dir.path().join("native_accounting.json").exists());
+        assert!(!dir.path().join(TOKEN_USAGE_JSONL).exists());
+    }
+
+    #[test]
+    fn failed_replace_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("native_accounting.json");
+        std::fs::create_dir(&target).unwrap();
+        assert!(durable_replace(&target, b"{}").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

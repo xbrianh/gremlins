@@ -81,6 +81,116 @@ mod tests {
     }
 
     #[test]
+    fn chat_system_prompt_documents_exact_input_only_debug() {
+        let prompt = chat_system_prompt();
+        let normalized = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "printf '%s\\n' 'message' | gremlins debug SOURCE INVOCATION",
+            "Do not substitute the requested parent run, a stage name, a run prefix, or an inferred current stage",
+            "Do not guess IDs",
+            "Debug is input-only: it does not stream output, create an output subscription, or discover targets",
+            "Read output separately with `watch`",
+            "First attach exact watch in a separate terminal/process:",
+            "gremlins watch SOURCE --stage-run-id INVOCATION",
+            "Wait for its `watched` acknowledgment before sending input.",
+            "Then send the message once from another terminal/process:",
+            "If debug rejects an unsupported backend or ended invocation, report the exact rejection",
+            "Never retry against a replacement invocation or launch a replacement execution to deliver the message",
+            "Each plain text line sends a message; it does not implicitly resume execution",
+            "`/pause` to pause, `/step` to advance one step",
+            "`/continue` to explicitly resume",
+            "`/quit [reason]` bails with an optional reason",
+            "`/exit` or EOF closes local input only; neither resumes nor bails",
+            "debug waits for the final receipt for submitted input",
+            "A `queued` receipt means accepted into the queue, not delivered to the agent",
+            "CLI stdin commands, not agent tools or TUI slash commands",
+        ] {
+            assert!(
+                normalized.contains(required),
+                "chat prompt must document the debug contract: {required}"
+            );
+        }
+        let watch_position = normalized
+            .find("gremlins watch SOURCE --stage-run-id INVOCATION")
+            .unwrap();
+        let ready_position = normalized
+            .find("Wait for its `watched` acknowledgment before sending input.")
+            .unwrap();
+        let send_position = normalized
+            .find("Then send the message once from another terminal/process:")
+            .unwrap();
+        let debug_position = normalized
+            .find("printf '%s\\n' 'message' | gremlins debug SOURCE INVOCATION")
+            .unwrap();
+        assert!(watch_position < ready_position);
+        assert!(ready_position < send_position);
+        assert!(send_position < debug_position);
+        for obsolete in [
+            "gremlins debug <id>",
+            "| `/debug <id>` | `gremlins debug <id>` |",
+        ] {
+            assert!(
+                !prompt.contains(obsolete),
+                "chat prompt must not advertise obsolete debug behavior: {obsolete}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_system_prompt_documents_read_only_watch_and_target_discovery() {
+        let prompt = chat_system_prompt();
+        let normalized = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation",
+            "Use Bash, not TUI slash commands, to inspect a run and discover invocation IDs",
+            "gremlins info RUN",
+            "`watch` emits JSONL",
+            "It is live and read-only, opens no TUI, acquires no input lease, and accepts no input commands",
+            "`--stage NAME` filters by stage name and `--stage-run-id ID` by exact invocation; these filters can be combined",
+            "`watch` follows live output only; it shows nothing that happened before it attached",
+            "Actual frames include `watched`, `run_started`, `stage_boundary`, `stage_transition`, `stream_chunk`, `reasoning_chunk`, `tool_output_chunk`, `tool_result`, `exec_output`, and `run_completed`, `run_failed`, `run_stopped`",
+            "Display/lifecycle frames describe output and identity, not input readiness or a writable capability",
+            "Event frames carry `run_id`, with `stage_run_id` and stage metadata when available",
+            "A `stage_boundary` has `stage`, `stage_type`, and `active`",
+            "Live lag emits `lagged` with `skipped`",
+            "Discover targets from `gremlins info RUN`, not watch output",
+            "`active_invocations` entries contain `stage_run_id`, `stage`, and `stage_type`",
+            "Choose an entry with `stage_type: \"agent\"`",
+            "Use `RUN` as `SOURCE` and that entry's `stage_run_id` as `INVOCATION`",
+            "`info` lists only that run's own invocations, not child-run invocations",
+            "Use `gremlins log RUN` for history",
+            "Transport notices `reconnecting` and `reconnected` describe lost connections",
+            "Stage type is only a hint: it does not guarantee a writable backend or continued liveness",
+            "If `active_invocations` has no suitable target, report that limitation; do not infer a target from watch output or guess an invocation",
+        ] {
+            assert!(
+                normalized.contains(required),
+                "chat prompt must document watch observation and target discovery: {required}"
+            );
+        }
+        for obsolete in [
+            "--snapshot",
+            "Event frames carry `sequence`",
+            "replay_checkpoint",
+            "replay",
+            "history_gap",
+            "history_incomplete",
+            "checkpoint",
+            "through_sequence",
+            "evicted_through_sequence",
+            "Optional bounded read",
+            "Choose a `stage_boundary`",
+            "Use that frame's exact `run_id`",
+            "no later `active: false` boundary",
+        ] {
+            assert!(
+                !normalized.contains(obsolete),
+                "chat prompt must not advertise obsolete watch/target discovery behavior: {obsolete}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_preamble_wraps_context() {
         let context = "Environment:\nOS: macos\nShell: /bin/zsh";
         let preamble = build_chat_preamble(context, "");
@@ -165,7 +275,9 @@ mod tests {
             "/resume",
             "/log",
             "/watch",
-            "/debug",
+            "/skills",
+            "/skill",
+            "/compact",
             "/model",
             "/chat",
             "/clear",
@@ -189,7 +301,10 @@ mod tests {
             ("/stop <id>", "`gremlins stop <id>`"),
             ("/resume <id>", "`gremlins resume <id>`"),
             ("/log <id>", "`gremlins log <id>`"),
-            ("/debug <id>", "`gremlins debug <id>`"),
+            (
+                "/watch",
+                "`gremlins watch RUN` for read-only JSONL observation, not the TUI table",
+            ),
         ] {
             assert!(
                 prompt.contains(&format!("| `{cmd}` | {cli} |")),
@@ -199,8 +314,8 @@ mod tests {
 
         for row in [
             "| `/artifact <id> --list` / `/artifact <id> <uri>` | none — TUI-only |",
-            "| `/watch` | none — TUI-only |",
             "| `/model` | none — TUI-only |",
+            "| `/compact` | none — TUI-only |",
             "| `/chat` | none — TUI-only |",
             "| `/clear` / `/new` | none — TUI-only |",
             "| `/help` | none — TUI-only |",
@@ -219,9 +334,60 @@ mod tests {
             prompt.contains("`Ctrl+O`") && prompt.contains("j/k/arrow keys"),
             "must document watch selection and live-log toggling"
         );
+        let esc = prompt
+            .lines()
+            .find(|line| line.starts_with("- `Esc` —"))
+            .expect("must document the Esc keybinding");
         assert!(
-            prompt.contains("`Esc`") && prompt.contains("cancel an in-flight chat turn"),
-            "must document Esc's clear/cancel behavior"
+            esc.contains("in `/watch`, close an open live log first, then return to chat"),
+            "Esc must dismiss watch layers in order"
         );
+        assert!(
+            esc.contains("in chat, dismiss a correction draft without interrupting its execution"),
+            "Esc must dismiss the correction draft without cancelling or interrupting execution"
+        );
+        let ctrl_c = prompt
+            .lines()
+            .find(|line| line.starts_with("- `Ctrl+C` —"))
+            .expect("must document the session chat interrupt keybinding");
+        assert!(
+            ctrl_c.contains("during an active session chat turn, soft interrupt first and hard cancel on a repeat within one second"),
+            "session chat interruption must be soft first, escalating to hard cancel only on a timely repeat"
+        );
+        let interaction = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "Watch Enter is the only selection path; it observes bus output without pausing execution or opening an input connection",
+            "A run row opens aggregate output, and an invocation row selects that concrete invocation in the shared chat scene",
+            "Highlight movement and inline log toggles do not select conversations",
+            "The session chat run row is available before its first turn; select it to return to session chat",
+            "Native input binds lazily on submission; command receipts report delivery separately from bus output",
+            "Selection is not input authority",
+            "Selected-execution controls are `/pause` to pause, `/step` or `/continue` to single-step one turn",
+            "bare `/resume-execution` or `/quit` to resume autonomously",
+            "`/quit <reason>` or `/bail <reason>` bails the selected execution",
+            "CLI `/continue` resumes autonomously and CLI `/quit [reason]` always bails",
+            "Switching conversations through Watch Enter releases local input without sending execution controls; it neither resumes nor cancels execution",
+            "Session chat keeps streaming in the background while another conversation is selected",
+            "Composer drafts and cursor positions are preserved per conversation target",
+            "`/exit` is not a TUI command; return via the session chat row in Watch.",
+        ] {
+            assert!(
+                interaction.contains(required),
+                "chat prompt must document passive selection and exact input: {required}"
+            );
+        }
+        for obsolete in [
+            "interactive_ready",
+            "input_ready",
+            "debug_ready",
+            "attachment_ready",
+            "ordinary text corrects the same execution and resumes it",
+            "display/output events",
+        ] {
+            assert!(
+                !interaction.contains(obsolete),
+                "chat prompt must not advertise obsolete readiness/display behavior: {obsolete}"
+            );
+        }
     }
 }

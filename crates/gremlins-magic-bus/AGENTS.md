@@ -1,25 +1,24 @@
 # gremlins-magic-bus — agent orientation
 
-`gremlins-magic-bus` is a domain-agnostic fan-out event registry. It routes
+`gremlins-magic-bus` is a domain-agnostic, stateless live fan-out event registry.
+It routes
 `DispatchEvent<P>` values to subscribers based on segment-aware `CorrId` prefix
 matching, using the delivery primitive implied by each subscriber's
 `DeliveryPolicy`.
 
-The gremlins layer instantiates it as `Bus<EventKind>` in
-`concrete.rs` and exposes it through `emit_event(EventKind)` / `subscribe_all()`.
-The bus core stays unaware of any payload beyond the concrete `EventKind`
-(`event_kind.rs`), which lives here so the executor and client layers can share
-it without depending on each other.
+Domain payloads and global wiring live in `gremlins::events`, which instantiates
+`Bus<EventKind>` and exposes emitters and subscription helpers. This crate knows
+only generic payloads; it owns no domain events, global singleton, log forwarding,
+token accounting, or socket helpers.
 
 ## Design principles
 
 These principles govern every use of the bus in the gremlins codebase:
 
-1. **The bus is a global singleton.** One `Bus<EventKind>` per process,
-   initialized once in `concrete.rs::init_bus()`. There is never a second
-   instance and the bus is never reset. Callers reference it through the
-   free functions in `concrete.rs` (`emit_event`, `subscribe_all`, etc.),
-   never by holding a reference to the `Bus` itself.
+1. **The core is generic; global policy belongs to the application.** Independent
+   `Bus<P>` instances are supported. Gremlins uses one process-wide
+   `Bus<EventKind>` through `gremlins::events` free functions. Its `init_bus()`
+   only constructs the bus; starting background consumers is explicit.
 
 2. **Messages are sent at their point of origin.** No aggregation on the
    sender side. No closures, no re-emit, no message handling logic. The
@@ -43,15 +42,18 @@ These principles govern every use of the bus in the gremlins codebase:
    wraps emit calls in a helper that batches them, and never inspects the
    event after emitting it.
 
-3. **All aggregation is performed on the receiver side.** Subscribers
+3. **Consumer-specific aggregation is performed on the receiver side.** Subscribers
    join, filter, buffer, and fold events according to their own needs.
    The sender should never batch, debounce, or collect events for a
    specific consumer — that is the subscriber's responsibility.
 
-   For example, the chat supervisor subscribes per-run with
-   `subscribe_run_backpressured` and independently drains stream chunks,
-   tool results, turn completions, and Done events into its own forwarding
-   loop. The agent loop has no knowledge that a chat subscriber exists.
+   Internal event consumers subscribe and drain events independently of
+   viewer watches. `subscribe_run_backpressured` provides bounded delivery
+   for internal consumers; it is not a chat-supervisor front-end forwarding
+   contract. Each viewer watch uses independent lag-tolerant delivery: a
+   stalled viewer lags rather than backpressuring the producer. Front-end
+   delivery is not guaranteed lossless. The agent loop has no knowledge
+   that a viewer exists.
 
 These principles drove the streaming refactor in #2273 (the
 `gremlins-magic-bus` crate extraction). Before the refactor, the agent
@@ -64,24 +66,19 @@ is emitted at its origin and the chat layer subscribes independently.
 | File | Contents |
 |---|---|
 | `lib.rs` | Module declarations and the crate's public re-exports |
-| `bus.rs` | `Bus<P>` — the fan-out registry, `subscribe` / `unsubscribe` / `emit` / `emit_async` |
-| `concrete.rs` | The global `Bus<EventKind>`: `init_bus`, `subscribe_all`, `subscribe_run`, `subscribe_run_lag_tolerant`, `subscribe_run_backpressured`, `emit_event`, `emit_run_event_async` |
-| `connection.rs` | `SharedWriter`, `BusSubGuard`, `ConnectionGuard` |
+| `bus.rs` | `Bus<P>` — live fan-out registry, subscription filtering, and serialized routing |
 | `corr_id.rs` | `CorrId` — segment-aware correlation id, prefix matching, tagged string form + parser |
 | `event.rs` | `DispatchEvent<P>` and `Timestamp` — the typed envelope |
-| `event_kind.rs` | `EventKind` — the concrete payload the gremlins layer publishes |
 | `policy.rs` | `DeliveryPolicy` and `SubscriberRegistration` — delivery semantics |
 | `receiver.rs` | `ReceiverHalf<P>`, `Recv<P>`, `TryRecvError` — the half a subscriber polls |
-| `socket.rs` | Unix-domain socket + daemon lock helpers (`GremlinsDaemonLock`, `bind_socket`, `connect_socket`, JSON-line read/write) |
-| `stats.rs` | `UsageStats`, `TurnStats`, `add_opt` — token accounting |
 | `subscriber.rs` | `Subscriber<P>` handle and `SubscriberMailbox<P>` — producer side + channel construction |
 
 Public surface (re-exported from `lib.rs`): `Bus`, `CorrId`, `ParseCorrIdError`,
-`DispatchEvent`, `Timestamp`, `EventKind`, `DeliveryPolicy`,
-`SubscriberRegistration`, `ReceiverHalf`, `Recv`, `TryRecvError`, `Subscriber`,
-`SubscriberError`, `SubscriberMailbox`, `BusSubGuard`, `ConnectionGuard`,
-`SharedWriter`, `UsageStats`, `TurnStats`, `add_opt`, the concrete emitter
-functions, and the `socket` module.
+`DispatchEvent`, `Timestamp`, `DeliveryPolicy`, `SubscriberRegistration`,
+`ReceiverHalf`, `Recv`, `TryRecvError`, `Subscriber`, and `SubscriberError`.
+Connection helpers (`SharedWriter`, `ConnectionGuard`) live in
+`gremlins::executor::supervisor::connection`; Unix-domain socket and daemon-lock
+helpers live in `gremlins::executor::socket`, not this crate.
 
 ## Key concepts
 
@@ -96,11 +93,24 @@ run -> stage -> turn -> tool -> attempt
 - Every field is optional; the empty `CorrId::new()` matches everything.
 - Prefix matching is **segment-aware, not string-based**: `r:ab` must not match
   `r:abc`. A `None` prefix field is a wildcard for that segment only.
-- The tagged string form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>`,
+- Run filters retain colon-component ancestor matching: run `parent` matches
+  `parent:child`, but not `parentish`. Other fields match exactly.
+- `with_stage_run_id(impl Into<String>)` sets an optional opaque stage-run id;
+  `stage_run_id() -> Option<&str>` borrows it. Colons have no hierarchy meaning
+  in stage-run ids. An omitted stage-run filter is a wildcard, including for
+  legacy events without a stage-run id. A set filter requires an exact value.
+  This field is routing metadata only; the bus does not attribute events at
+  registration or dequeue time.
+- Stage-type metadata semantics are canonical in
+  [`corr_id.rs`, “Stage type”](src/corr_id.rs). Keep that documentation authoritative
+  rather than duplicating the contract here or in other bus modules.
+- The tagged string form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`,
+  in that fixed order, with stage type last. Legacy forms without `y` are unchanged,
   with missing segments omitted. String values may contain `:` and `\`, escaped
   as `\:` and `\\` on render, so `to_string().parse::<CorrId>()` always
   round-trips. String segments must be non-empty.
-- `with_run`/`with_stage`/`with_tool` panic on empty values; `try_parse` rejects
+- String builders (`with_run`, `with_stage`, `with_tool`, `with_stage_run_id`,
+  `with_turn_token`, `with_stage_type`) panic on empty values; `try_parse` rejects
   them with `ParseCorrIdError::EmptyValue`.
 
 ### Delivery policies
@@ -118,31 +128,53 @@ Bounded and lag-tolerant channels require a non-zero capacity
 
 ### Emit vs emit_async
 
-- `Bus::emit` is synchronous and never blocks. It holds the registry read lock
-  and does only `try_send`-style work under it. This is the path for
-  log-shaped records.
-- `Bus::emit_async` collects matching mailboxes under the read lock, **releases
-  the lock before any `.await`**, and delivers concurrently via `join_all` so a
-  slow backpressured subscriber cannot head-of-line block the others.
+- The bus routes events only to current subscribers. Late subscribers receive
+  only subsequent emissions; consumer-owned folded state is separate from the bus.
+- Both emission paths serialize routing and nonbackpressured mailbox enqueue
+  under one state mutex. `emit` uses nonblocking sends and drops bounded delivery
+  when capacity is unavailable.
+- `emit_async` delivers lossless/broadcast mailboxes under the mutex, first-polls
+  bounded capacity reservations there, then awaits pending reservations concurrently
+  outside the mutex. Slow bounded consumers cannot delay other policies.
+- Reservations enter Tokio's FIFO capacity queue in emission order. Bounded
+  delivery is not an exact emission-order contract: with multiple available permits,
+  task scheduling can reorder the eventual sends. Cancellation drops pending bounded
+  delivery, and direct subscriber sends bypass the bus ordering contract.
+  Lossless/broadcast bus delivery follows emission order under the mutex
+  (broadcast may report skipped entries on overflow).
+- `subscribe_filtered(registration, predicate)` routes events matching both the
+  correlation prefix and predicate. The predicate runs under the state mutex;
+  it must be cheap, nonblocking, and must not re-enter the bus. Direct subscriber
+  sends bypass this filter.
+- Global emitters in `gremlins::events` may initialize the application bus,
+  but never start background tasks.
+
+## Display and input boundary
+
+- The bus carries display and lifecycle events, not execution input or controller
+  ownership. `StageBoundary` identifies an invocation and its active lifetime.
+  For stage-type semantics, see the canonical “Stage type” section in
+  [`corr_id.rs`](src/corr_id.rs).
+- Passive `watch` consumes this output. Exact input is resolved separately by
+  `gremlins::executor::supervisor::input`, which claims the live execution inbox;
+  bus subscription does not authorize input.
 
 ## Invariants
 
-- **Don't block under the read lock.** Registration is rare, emission is hot.
-  The registry is `RwLock<Vec<(CorrId, SubscriberMailbox<P>)>>`; keep anything
-  that can wait (async sends, allocations in the hot path) out of the read
-  guard.
-- **Poison panics are intentional.** `.expect("subscriber registry poisoned")`
-  is used deliberately: a poisoned registry means a subscriber panicked while
-  holding the write lock, and silently continuing would corrupt routing.
+- **No I/O or awaits under the state mutex.** Subscription registration, routing,
+  filtering, nonblocking enqueue, and the first poll of bounded capacity
+  reservations happen under that lock. Capacity waits happen after unlocking.
+- **Poison panics are intentional.** `.expect("bus state poisoned")` prevents
+  silently continuing after a panic during subscription or routing updates.
 - **Segment matching is exact.** Never replace `matches_prefix` with
   `str::starts_with` — that reintroduces the `r:ab` matching `r:abc` bug the
   segment parser exists to prevent.
 - **Round-trip is a contract.** `CorrId`'s display/parse pair must survive
   `:` and `\` in string segments. Any change to the tag set or escaping must be
   accompanied by round-trip tests.
-- **`ConnectionGuard<M>` does not require `Clone`.** It moves the down message
-  out on drop so callers with non-`Clone` messages (e.g. `ActorMsg`, which
-  carries `oneshot::Sender`) can use it.
+- **Dropping a `Subscriber` unregisters it.** Its weak reference makes drop safe
+  even after the bus is gone. Explicit `Bus::unsubscribe` followed by drop is
+  idempotent; already in-flight bounded deliveries may still complete.
 
 ## Usage pattern
 
@@ -168,20 +200,24 @@ match rx.recv().await {
 }
 ```
 
-A subscriber's receiver observes `Recv::Closed` after `unsubscribe` once
-in-flight deliveries drain, so subscriber tasks can close their log blob or
-connection and exit cleanly.
+Keep `subscriber` alive while receiving. Dropping it unregisters the subscription;
+explicit `bus.unsubscribe(&subscriber)` also removes it. After sender handles and
+in-flight deliveries are released, the receiver drains buffered events and observes
+`Recv::Closed`, so consumers can finish cleanly.
 
 ## How it's wired into gremlins
 
-See `crates/gremlins/src/executor/supervisor/mod.rs`:
+Global wiring lives in `gremlins::events` (`crates/gremlins/src/events/concrete.rs`):
 
-- `init_bus()` — one-time construction plus a lag-tolerant subscriber that
-  routes every `LogLine` event through the `log` crate, so call sites only need
-  `emit_event(EventKind::LogLine { … })`.
+- `init_bus()` — one-time construction only; no background tasks.
+- `start_log_forwarder()` — explicitly starts the lag-tolerant `LogLine` → `log`
+  consumer once per process. Production calls belong only in daemon supervisor
+  startup (`supervisor/mod.rs::run_supervisor`) and `drag`'s `run`. Start it inside
+  a Tokio runtime that lives for the process lifetime. Calls outside a runtime
+  warn without consuming initialization, allowing a later in-runtime retry.
 - `emit_event(EventKind)` — maps run-bearing event kinds onto a run-scoped
   `CorrId::new().with_run(id)` so per-gremlin subscribers see only their own
-  run; other kinds use the empty `CorrId` and reach everyone.
+  run; other kinds use the empty `CorrId` and reach only wildcard-compatible filters.
 - `subscribe_all()` — the connection-forwarder subscription.
 
 ## Where to look
@@ -190,6 +226,6 @@ See `crates/gremlins/src/executor/supervisor/mod.rs`:
 |---|---|
 | Add a new delivery semantics | `policy.rs` + `subscriber.rs::SubscriberMailbox` |
 | Change how events are matched | `corr_id.rs::matches_prefix` |
-| Add a field to a correlation id | `corr_id.rs` (FIELD_TAGS, struct, builder, parser, Display) |
-| Add an event variant | `event_kind.rs::EventKind` |
-| Change global bus wiring | `concrete.rs::init_bus`, `subscribe_all`, `emit_event` |
+| Add a field to a correlation id | `corr_id.rs` (struct, builders/accessors, FIELD_SEGMENTS tag/accessor table, parser) |
+| Add an event variant | `gremlins::events::EventKind` (`crates/gremlins/src/events/event_kind.rs`) |
+| Change global bus wiring | `crates/gremlins/src/events/concrete.rs` (`init_bus`, `start_log_forwarder`, subscriptions, emitters) |

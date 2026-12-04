@@ -5,27 +5,26 @@
 //! dispatches socket requests to the appropriate handlers, which reach the
 //! registry directly instead of through an actor mailbox.
 
-#[cfg(any(test, feature = "artifact-test-support"))]
-mod artifact_test_support;
-#[cfg(any(test, feature = "artifact-test-support"))]
-#[doc(hidden)]
-pub use artifact_test_support::ArtifactTestSupervisor;
-
 pub(crate) mod attachment;
 pub(crate) mod chat;
 pub(crate) mod chat_handle;
 pub(crate) mod chat_system_prompt;
-pub(crate) mod debug;
+mod connection;
+pub(crate) mod input;
+mod input_rules;
+mod input_wire;
 pub(crate) mod lifecycle;
-pub(crate) mod log_handler;
 pub(crate) mod ops;
 pub(crate) mod pending_scope;
 pub(crate) mod prompt_msg;
+mod rpc;
 pub(crate) mod run_registry;
 pub(crate) mod session;
 pub(crate) mod session_task;
-pub(crate) mod state_view;
+mod store;
 
+#[cfg(test)]
+mod finished_marker_tests;
 #[cfg(test)]
 mod test_provider;
 #[cfg(test)]
@@ -40,9 +39,9 @@ use tokio::io::BufReader;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
+pub(crate) use self::rpc::ReplyWriter as SharedWriter;
+use crate::events::{init_bus, subscribe_all, Recv};
 use crate::executor::socket::{self, GremlinsDaemonLock};
-use gremlins_magic_bus::connection::SharedWriter;
-use gremlins_magic_bus::{init_bus, subscribe_all};
 
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
@@ -59,20 +58,20 @@ pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::Sessio
 // Items consumed by mod.rs itself.
 pub(crate) use self::chat::base_process_env;
 pub(crate) use self::lifecycle::LogRelay;
-pub(crate) use self::log_handler::handle_log;
 pub(crate) use self::ops::{
-    handle_artifact, handle_create_session, handle_info, handle_launch, handle_ls, handle_model,
-    handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
-    stop_session_chat_gremlin,
+    handle_artifact, handle_create_session, handle_launch, handle_model, handle_resume, handle_rm,
+    handle_snapshot, handle_status, handle_stop, stop_session_chat_gremlin,
 };
 pub(crate) use self::run_registry::LaunchResult;
 #[allow(unused_imports)]
 pub(crate) use self::session::handle_session_main;
 
 // Items needed by tests (referenced as `super::TypeName` in tests.rs).
+#[cfg(test)]
+pub(crate) use self::chat::chat_payload;
 #[allow(unused_imports)]
 pub(crate) use self::chat::{
-    chat_payload, create_chat_gremlin, handle_chat, resolve_chat_env, reusable_chat_gremlin_id,
+    create_chat_gremlin, handle_chat, resolve_chat_env, reusable_chat_gremlin_id,
 };
 #[allow(unused_imports)]
 pub(crate) use self::ops::resolve_filepath_source_values;
@@ -117,6 +116,7 @@ async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     init_bus();
+    crate::events::start_log_forwarder();
     // Capture the base environment once at daemon startup. This is the
     // snapshot chat requests without an explicit `env` field fall back to.
     let _ = base_process_env();
@@ -138,7 +138,7 @@ async fn accept_loop(
                         tokio::spawn(async move {
                             let _guard = {
                                 let registry = Arc::clone(&registry);
-                                gremlins_magic_bus::connection::ConnectionGuard::new(
+                                connection::ConnectionGuard::new(
                                     {
                                         let registry = Arc::clone(&registry);
                                         move || registry.connection_up()
@@ -179,6 +179,7 @@ async fn handle_connection(
 ) {
     let (read_half, write_half) = stream.into_split();
     let writer = SharedWriter::new(write_half);
+    let _read_guard = writer.read_lifetime_guard();
     let mut reader = BufReader::new(read_half);
     log::debug!("supervisor: handle_connection started, entering read loop");
 
@@ -204,13 +205,17 @@ async fn handle_connection(
                 event = event_rx.recv(), if enabled => event,
             };
             match event {
-                gremlins_magic_bus::Recv::Event(dispatch) => {
+                Recv::Event(dispatch) => {
                     let kind = dispatch.kind();
                     // Stream events belong to per-run/session subscribers
                     // (chat, debug). Forwarding them through the global
                     // control socket duplicates chat output and lets
                     // unrelated runs' stream events leak into other sessions.
-                    if kind.is_stream_event() {
+                    // Log content is read from the run's store via
+                    // Gremlin::open_log(), not the session socket.
+                    if kind.is_stream_event()
+                        || matches!(kind, crate::events::EventKind::LogLine { .. })
+                    {
                         continue;
                     }
                     let value = serde_json::to_value(kind).unwrap_or(serde_json::Value::Null);
@@ -218,7 +223,7 @@ async fn handle_connection(
                         break;
                     }
                 }
-                gremlins_magic_bus::Recv::Lagged(skipped) => {
+                Recv::Lagged(skipped) => {
                     let payload = serde_json::json!({
                         "type": "event_lagged",
                         "skipped": skipped,
@@ -227,18 +232,18 @@ async fn handle_connection(
                         break;
                     }
                 }
-                gremlins_magic_bus::Recv::Closed => break,
+                Recv::Closed => break,
             }
         }
     });
 
-    let log_request = loop {
+    loop {
         let request = match socket::read_json_line(&mut reader).await {
             Ok(Some(v)) => v,
-            Ok(None) => break None,
+            Ok(None) => break,
             Err(e) => {
                 log::warn!("supervisor: read error: {e}");
-                break None;
+                break;
             }
         };
 
@@ -249,27 +254,48 @@ async fn handle_connection(
             .to_string();
         log::debug!("supervisor: received op={op:?}");
 
-        if op == "log" {
-            // The run-scoped log handler takes over after global forwarding stops.
-            break Some((request, reader));
+        if op == "attach" {
+            let _ = writer
+                .for_request(&request)
+                .write_json_line(&error_response(
+                    "attach is retired; use watch or exact execution input",
+                ))
+                .await;
+            break;
         }
 
-        if op == "attach" {
+        if op == "watch" || op == "input" {
             // Stop the global event-forwarding task before handing
             // off to the scoped attachment handler.  If a prior
             // request already opened the event gate, unrelated
             // runs' broadcasts can interleave with the per-run
             // attachment protocol.  Unsubscribe, drop the gate,
-            // and await the forwarder's completion — same
-            // teardown as the log handoff below.
+            // and await the forwarder's completion.
             drop(events_enabled_tx);
             event_handle.abort();
-            init_bus().unsubscribe(&event_sub);
+            drop(event_sub);
             let _ = event_handle.await;
-            attachment::handle_attach(&request, &registry, reader, &writer).await;
+            if op == "input" {
+                input::handle_input(
+                    &request,
+                    &registry,
+                    None,
+                    reader,
+                    &writer.for_request(&request),
+                )
+                .await;
+            } else {
+                attachment::handle_watch(
+                    &request,
+                    &registry,
+                    reader,
+                    &writer.for_request(&request),
+                )
+                .await;
+            }
             // The loop-scope teardown was already performed above;
-            // return directly so we don't try to abort the already-
-            // consumed event handle again.
+            // return directly: both event_sub and event_handle were consumed,
+            // so this path must not reach the disconnect cleanup below.
             return;
         }
 
@@ -282,20 +308,13 @@ async fn handle_connection(
         if op != "version" {
             let _ = events_enabled_tx.send(true);
         }
-    };
+    }
 
-    // On log handoff, finish the current frame but never start a queued one.
-    // On disconnect there is no next writer, so don't wait for a blocked write.
+    // On disconnect, don't wait for a blocked write.
     drop(events_enabled_tx);
-    if log_request.is_none() {
-        event_handle.abort();
-    }
-    init_bus().unsubscribe(&event_sub);
+    event_handle.abort();
+    drop(event_sub);
     let _ = event_handle.await;
-
-    if let Some((request, reader)) = log_request {
-        handle_log(&request, &registry, reader, &writer).await;
-    }
 
     // After this connection drops the `ConnectionGuard` will fire a
     // `connection_down`, which triggers idle-shutdown inside the registry.
@@ -312,6 +331,7 @@ pub(crate) async fn dispatch_op(
     writer: &SharedWriter,
     sessions: &SessionRegistry,
 ) {
+    let writer = writer.for_request(request);
     let resp = match op {
         "version" => ok_response(serde_json::json!({"version": crate::VERSION})),
         "launch" => handle_launch(request, registry).await,
@@ -323,10 +343,8 @@ pub(crate) async fn dispatch_op(
             handle_stop(request, registry).await
         }
         "resume" => handle_resume(request, registry).await,
-        "ls" => handle_ls(request, registry).await,
         "rm" => handle_rm(request, registry).await,
         "status" => handle_status(request, registry).await,
-        "info" => handle_info(request, registry).await,
         "artifact" => handle_artifact(request, registry).await,
         "snapshot" => handle_snapshot(request, registry).await,
         "model" => handle_model(request).await,

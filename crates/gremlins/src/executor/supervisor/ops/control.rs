@@ -9,11 +9,9 @@ use serde_json::Value;
 
 use crate::config;
 use crate::definition::{StageSpec, StaticDefinition};
+use crate::events::{emit_event, EventKind};
 use crate::executor::gremlin::{Gremlin, GremlinConfig};
 use crate::executor::state;
-
-use gremlins_magic_bus::emit_event;
-use gremlins_magic_bus::EventKind;
 
 use super::super::run_registry::RunRegistry;
 use super::super::session_task::SessionTaskHandle;
@@ -195,7 +193,8 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
     let stopped = registry.stop_run(id).await;
 
     if stopped.is_some() {
-        super::super::lifecycle::terminate_and_reap(id);
+        super::super::lifecycle::reap_client_for(id);
+        emit_event(EventKind::RunStopped { id: id.to_string() });
         return ok_response(serde_json::json!({"id": id, "status": "stopping"}));
     }
 

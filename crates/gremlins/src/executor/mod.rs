@@ -6,6 +6,10 @@
 //! owns the sequential run loop that walks a definition's stages and drives each
 //! one through its guard, scope, and bail bookkeeping.
 
+#[cfg(test)]
+#[path = "accounting_support_tests.rs"]
+pub(crate) mod accounting_test_support;
+
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -18,11 +22,6 @@ pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
-}
-
-/// Read a field or return `Value::Null` when it is absent or not a string.
-pub(crate) fn null_field(tree: &Map<String, Value>, key: &str) -> Value {
-    tree.get(key).cloned().unwrap_or(Value::Null)
 }
 
 /// Why a gremlin run failed.
@@ -73,19 +72,59 @@ pub enum RunError {
     State(#[from] StateError),
 }
 
-mod active_leaf;
+impl RunError {
+    pub(crate) fn artifact_resolution(
+        error: crate::artifacts::resolve::ResolveError,
+        stage: &str,
+    ) -> Self {
+        match error {
+            crate::artifacts::resolve::ResolveError::MissingArtifact(key) => Self::Bail {
+                reason: format!("artifact not bound: {key:?}"),
+            },
+            other => Self::stage_failed(stage, other),
+        }
+    }
+
+    pub(crate) fn client_run(error: ClientError, stage: &str) -> Self {
+        match error {
+            ClientError::Bail { reason } => Self::Bail { reason },
+            ClientError::Cancelled => Self::Cancelled,
+            other => Self::stage_failed(stage, other),
+        }
+    }
+
+    pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> Self {
+        Self::StageFailed {
+            stage: stage.to_string(),
+            message: error.to_string(),
+        }
+    }
+}
+
+pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
+    RunError::stage_failed(stage, error)
+}
+
+pub mod accounting;
 pub mod agent_runner;
-pub mod blob_io;
 pub mod bootstrap;
+pub(crate) mod chat_conversation;
 pub(crate) mod dsl_done;
 pub mod exec_runner;
 pub mod gremlin;
+pub(crate) mod model_resolution;
 pub mod parallel;
 pub mod run;
 pub mod run_agent;
 pub mod run_exec;
 pub mod socket;
-pub mod stage_stream;
+pub(crate) mod stage_boundary;
+#[cfg(test)]
+mod stage_invocation_tests;
 pub mod state;
 pub mod supervisor;
 pub mod vars;
+
+#[cfg(test)]
+#[path = "test_harness_tests.rs"]
+pub(crate) mod test_harness;

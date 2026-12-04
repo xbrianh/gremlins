@@ -221,9 +221,7 @@ mod tests {
 
     // ── helpers ───────────────────────────────────────────────────────
 
-    fn test_dyn_http() -> DynHttpClient {
-        DynHttpClient::new(rig_reqwest::shared())
-    }
+    use crate::clients::test_helpers::test_dyn_http;
 
     fn bind_ephemeral() -> (std::net::TcpListener, u16) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

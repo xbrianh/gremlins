@@ -79,8 +79,6 @@ working correctly instead.
   prompt to surface `Landscape` as the primary discovery tool.
 - **Done tool usage**: `Done` signals turn completion. If the log shows turns ending without
   `Done` (e.g. plain text responses), the model is wasting a turn boundary. Flag this.
-- **Task tool usage**: `Task` delegates work to sub-agents. If the log shows a single agent doing
-  all the work without delegating, suggest breaking the prompt into parallel `Task` calls.
 - **Redundant reads**: If the same file is read across multiple consecutive turns, the model may
   not be retaining context. Suggest prompt guidance to help the model track its own findings across
   turns — for example, instructing it to note observations explicitly in its prose so they survive

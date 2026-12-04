@@ -3,11 +3,11 @@
 The supervisor is the single-instance daemon that owns the global run map,
 the socket accept loop, and all op dispatch. It runs as `gremlins serve` and
 is spawned by the CLI for every command that needs a daemon (`launch`, `stop`,
-`resume`, `ls`, etc.).
+`resume`, etc.).
 
 The module was split from a monolithic `supervisor.rs` during the
 `break-executor` refactor. `mod.rs` remains the hub: it holds the accept loop,
-`dispatch_op`, shared helpers (`SharedWriter`, `ok_response`/`error_response`),
+`dispatch_op`, shared helpers (`ok_response`/`error_response`),
 and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 `CurrentTurn` in `chat/mod.rs`.
 
@@ -16,13 +16,17 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | File | Role |
 |---|---|
 | `mod.rs` | Hub: module declarations, accept loop (`run_supervisor`, `handle_connection`), `dispatch_op`, `ok_response`/`error_response`, and all pub(crate) re-exports. |
-| (bus crate) | The global event bus (`Bus<EventKind>`), `init_bus`, `subscribe_all`/`subscribe_run`, `emit_event`, `SharedWriter`, `BusSubGuard`, and `ConnectionGuard` live in the `gremlins-magic-bus` crate (`concrete.rs`, `connection.rs`). |
-| `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, `reap_client_for`, `terminate_and_reap`, and `LogRelay`. |
+| (event bus) | `gremlins-magic-bus` supplies generic `Bus<P>` primitives. `gremlins::events` owns `EventKind`, the global `Bus<EventKind>`, `init_bus`, `start_log_forwarder`, subscription helpers, emitters, and usage stats. |
+| `connection.rs` | Supervisor-local `SharedWriter` socket writes and closure-based `ConnectionGuard` connection accounting. |
+| `rpc.rs` | `ReplyWriter`: request-local reply correlation over `connection.rs`'s `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
+| `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, `reap_client_for`, and `LogRelay`. |
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
-| `log_handler.rs` | Streaming log handler (`handle_log`) and `LogSource` enum. |
-| `attachment.rs` | Attachment handler (`handle_attach`): `run`-scope stage-boundary follow and `conversation`-scope observe/control. The only op that pins a pause and injects operator text. |
-| `debug.rs` | Shared attachment helpers: `check_agent_stage` (agent-leaf validation) and `send_debug_status` (progress frames). |
-| `session.rs` | Client session IO layer: `SessionOp` enum, `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Session state lives in `actor.rs`; this module only talks to it via `ActorMsg`. |
+| `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
+| `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
+| `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
+| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
+| `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
+| `store.rs` | Canonical live-first `resolve_store_for_id` for persisted readers and query handlers, plus committed `read_definition`; requires existing disk state and preserves wire errors. |
 | `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
 | `ops/` | Socket op handlers. See `ops/AGENTS.md`. |
@@ -33,28 +37,32 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 ### Daemon lifecycle
 
 1. `gremlins serve` calls `run_supervisor`, which binds the Unix-domain
-   socket, initializes the event bus and connection counter, and enters the
-   accept loop.
+   socket, initializes the event bus and connection counter, explicitly calls
+   `gremlins::events::start_log_forwarder`, and enters the accept loop.
 2. Each connection spawns `handle_connection`, which reads JSON-line
    requests, dispatches via `dispatch_op`, and writes JSON-line responses.
 3. Session-bearing connections (`handle_session_main`) additionally spawn
-   the session listener and dispatcher for sideline sockets (log, attach,
-   chat).
+   the session listener and dispatcher for sideline sockets (log, watch,
+   input).
 
 ### Run map
 
-The global `RUN_MAP` (`HashMap<String, RunHandle>`) is the single source of
-truth for running gremlins. Each `RunHandle` carries:
+The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`
+and is the single source of truth for running gremlins. It also owns the
+connection counter, per-id locks, chat-id sequence, and pending-output scopes.
+Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- A log `broadcast::Sender<String>` for streaming logs
-- An `InteractiveHandle` for attach/command injection
+- An owned log writer for persisted log completion
+- An `InteractiveHandle` for observation and exact execution inbox lookup
 - The gremlin's `StateStore`
-- A bus `Subscriber<EventKind>` for lifecycle events
+- A bus `Subscriber<EventKind>` for the lossless log writer
 
-`RunHandle::finish` removes the entry, publishes the terminal `RunState`,
-and emits the terminal `DaemonEvent`.
+`RunRegistry::handle_run_finished` removes the entry, publishes the terminal
+`RunState`, emits the terminal bus event, and releases the log subscription.
+If a stop already removed the entry, completion is a no-op; stop paths own
+that terminal publication and cleanup.
 
 ### Op dispatch
 
@@ -66,38 +74,70 @@ and emits the terminal `DaemonEvent`.
 | `stop` | `handle_stop` | `ops/control.rs` |
 | `resume` | `handle_resume` | `ops/control.rs` |
 | `rm` | `handle_rm` | `ops/control.rs` |
-| `ls` | `handle_ls` | `ops/query.rs` |
 | `status` | `handle_status` | `ops/query.rs` |
-| `info` | `handle_info` | `ops/query.rs` |
 | `artifact` | `handle_artifact` | `ops/query.rs` |
 | `snapshot` | `handle_snapshot` | `ops/query.rs` |
 | `model` | `handle_model` | `ops/model.rs` |
 | `chat_model` | `handle_chat_model` | `ops/model.rs` |
 | `compact` | `handle_compact` | `ops/model.rs` |
-| `log` | `handle_log` | `log_handler.rs` |
-| `attach` | `handle_attach` | `attachment.rs` |
+| `watch` | `handle_watch` | `attachment.rs` (connection handoff) |
+| `input` | `handle_input` | `input.rs` (connection handoff) |
+| `attach` | Rejected as retired on global and session sockets | `mod.rs`, `session.rs` |
 | `chat` | `handle_chat` | `chat/mod.rs` |
 | `create_session` | `handle_create_session` | `ops/mod.rs` |
 | `session_stop` | `handle_session_stop` | `ops/control.rs` |
+| `replace_chat` | `SessionTaskHandle::replace_chat` (session main socket only) | `session.rs`, `session_task.rs` |
+
+`replace_chat` replies `{ "type": "ok", "chat_run_id": "chat-…" }` after
+retiring the old chat. It preserves the session id, main socket, listener and
+auxiliary sockets. Retirement cancels the persistent chat task, waits for the
+turn's done signal, removes/stops/reaps old run ids, then reserves a new id
+without creating a run. Closed/torn-down sessions reject replacement.
+
+### Live-only passive watch
+
+- `watch` uses a dedicated connection: `watched` comes before live frames.
+  It does not load prior output or persisted tails.
+- Delivery is lag-tolerant: explicit `lagged` records report gaps without
+  backpressuring producers.
+- History comes from the run's StateStore blobs, not watch. Operational log
+  follow reads through `Gremlin::open_log()`.
 
 ## Key invariants
 
-- **`RUN_MAP` is the only authority on liveness.** A gremlin is "live" iff
+- **`RunRegistry` is the only authority on liveness.** A gremlin is "live" iff
   it has an entry in the map. `StateView` checks the map first, then falls
   back to persisted state.
-- **`RunHandle::finish` must always be called.** Every exit path — success,
-  bail, error — must call `finish` so the map entry is cleaned, the terminal
-  state is broadcast, and bus subscribers are notified.
+- **Run completion must reach registry cleanup.** Every normal task exit
+  reaches `RunRegistry::handle_run_finished`; stop paths remove and reap
+  the run themselves. Both paths publish terminal state and release log
+  subscriptions.
 - **Session sockets are per-session.** Each TUI session gets a dedicated
-  Unix socket (`<session_id>.sock`) for sideline channels (log, attach,
-  chat). The session id uses a `sess-` prefix to never collide with gremlin
+  Unix socket (`<session_id>.sock`) for sideline channels (log, watch,
+  input). The session id uses a `sess-` prefix to never collide with gremlin
   ids.
 - **Chat gremlins are session-scoped.** A session owns its chat
-  gremlins (in the actor's `SessionState`); they are parked in
+  gremlins (in `session_task.rs::SessionState`); they are parked in
   `chat_gremlins` between turns. A turn
   removes its gremlin while running and re-inserts it when done.
-- **The event bus is global.** `init_bus` creates a single `Bus<EventKind>`
-  on first access. Subscribers filter by run id via `subscribe_run`.
+- **Display is not input authority.** Bus display/lifecycle frames carry identity
+  and descriptive `stage_type`, never a writable capability. Agent type does not
+  guarantee backend input support or continued liveness.
+- **Control is exclusive per exact execution.** `session_task::bind_global` and
+  `SessionTaskHandle::bind_input` resolve the live inbox and claim canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
+  global/session input and targeted chat receive `controller_busy`. The claim's
+  release/drop only releases ownership; session closure also releases its claims.
+  A bound `detach` releases the claim immediately: `detached` acknowledges release,
+  and the socket remains open to deliver outstanding final receipts. Neither
+  detach nor disconnect sends resume or other controls.
+- **Input commands are explicit.** A bound connection accepts only `message`,
+  `pause`, `step`, `resume`, and `bail`; it cannot retarget a successor execution.
+  Chat input requires the trusted owning session, not a request-supplied session id.
+- **The domain event bus is global.** `gremlins::events::init_bus` constructs a
+  single `Bus<EventKind>` on first access without starting background tasks.
+  Subscribers filter by run id via `subscribe_run`. `start_log_forwarder` is
+  explicit; production callers are only daemon supervisor startup and `drag::run`.
+  The generic `gremlins-magic-bus` crate has no singleton policy.
 
 ## Where to look for…
 
@@ -105,9 +145,9 @@ and emits the terminal `DaemonEvent`.
 |---|---|
 | Add a new op handler | Add a function in the appropriate `ops/` sub-module, wire it in `dispatch_op` (`mod.rs`). |
 | Change child launch/stop | `run_registry.rs::RunRegistry::launch_child` / `stop_and_reap` |
-| Change the event bus | `gremlins_magic_bus::concrete` (`init_bus`, `subscribe_run`, `emit_event`) |
-| Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `actor.rs::SessionState` |
-| Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `chat/payload.rs::PromptMsg` |
-| Understand the interactive attach flow | `attachment.rs::handle_conversation_attach` |
+| Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, `start_log_forwarder`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
+| Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
+| Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |
+| Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input`, `run_registry.rs::ControllerClaim` |
 | Read gremlin state for a query | `state_view.rs::state_view_for_id` |
 | Change socket/lock protocol | `supervisor` delegates to `crate::executor::socket` |

@@ -1,4 +1,7 @@
-Decide whether the current checkout implements the original plan. This is an acceptance decision, not a general code review.
+Answer two questions about the current checkout:
+
+1. Is the work described in the plan substantially present?
+2. Does the change add behavior the plan did not ask for?
 
 <plan>
 {plan}
@@ -8,10 +11,16 @@ Decide whether the current checkout implements the original plan. This is an acc
 {previous_verdict}
 </previous_verdict>
 
-On the first attempt, check the plan's requirements. On retries, first check each previous blocker against the current code. Close it if the original requirement is met, even if the implementer used a different fix. The previous verdict is context, not an extension of the plan. Raise a new blocker only if you can show which original requirement is still violated and why the difference matters. Once the plan's requirements are met, stop.
+Look only far enough to recognize the planned deliverables. An equivalent implementation counts. Use a previous verdict only to locate unfinished work from the original plan; ignore any review feedback it contains.
 
-Inspect the implementation and the tests the plan requires. A missing test blocks only if the plan requires that coverage. Judge what the tests exercise and assert; do not run checks or request verification evidence. Optional hardening, speculative edge cases, and implementation preferences are not your responsibility.
+For the second question, read the whole change since the base commit `{diff_base}`, committed and uncommitted: `git diff {diff_base}` (plus `git status` for untracked files). Ignore anything at or before `{diff_base}`. List each user-visible behavior, command, option, public API, key binding, config setting, file or document it adds or changes. Each one must be named or clearly required by the plan. Code that only serves a planned item counts as planned: helpers, refactors the plan asked for, tests of planned behavior, and docs the plan asked to update. These count as unrequested:
 
-Your only writable file is `{verdict}`. Do not create, edit, or delete any other file, directly or indirectly.
+- A feature, command, option, key binding or setting the plan does not mention.
+- A change to existing behavior the plan does not ask for, or one its limits say to keep.
+- A fallback, compatibility path or extra mode the plan does not call for.
+- A new file the plan does not ask for, such as a report, audit or notes file.
+- Tests or test helpers for behavior the plan does not change, or rewrites of existing tests it does not require.
 
-If there are no remaining blockers, write exactly `COMPLETE`. Otherwise write `RETRY` on the first line. Below it, give the next implementer a standalone list of remaining blockers. For each: identify the original plan requirement, cite the code or required test, and describe a concrete case where actual behavior or coverage falls short of the expected result. State what must become true, not how to fix it unless the plan requires a particular approach. Omit closed blockers and nonblocking suggestions.
+Default to `COMPLETE`. Use `RETRY` when a substantial deliverable explicitly called for by the plan is clearly absent, or when the change contains unrequested work as defined above. If in doubt whether a planned deliverable is present, choose `COMPLETE`. If in doubt whether something was requested, check whether the plan needs it to work; if it doesn't, it is unrequested. Apart from this scope check, you are checking presence, not correctness: do not assess quality, investigate or report bugs, look for missing tests, evaluate coverage, or run checks.
+
+Write only to `{verdict}`. For approval, write exactly `COMPLETE`. Otherwise write `RETRY` on the first line. Below it, briefly name what is absent and, for each unrequested item, where it is and that it must be removed or reverted. Include no other feedback.

@@ -5,12 +5,14 @@
 //! [`CorrId`] prefix matching, using the delivery primitive implied by each
 //! subscriber's [`DeliveryPolicy`].
 //!
-//! Registration is rare (gremlin launch / connection open); emission is the
-//! hot path, so the registry is a `RwLock<Vec<_>>` with only `try_send`-style
-//! work performed under the read lock.
+//! Registration, routing, and nonblocking delivery share one mutex.
+//! Bounded channel capacity waits happen after unlocking. See the canonical [stage-type documentation](crate::corr_id#stage-type)
+//! for correlation metadata semantics.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use futures::future::join_all;
 
@@ -21,8 +23,53 @@ use crate::{
 
 /// A fan-out registry keyed by correlation-id prefixes.
 pub struct Bus<P> {
-    subscribers: RwLock<Vec<(u64, CorrId, SubscriberMailbox<P>)>>,
+    state: Arc<Mutex<BusState<P>>>,
     next_id: AtomicU64,
+}
+
+type EventPredicate<P> = Box<dyn Fn(&DispatchEvent<P>) -> bool + Send + Sync>;
+
+struct Subscription<P> {
+    id: u64,
+    prefix: CorrId,
+    mailbox: SubscriberMailbox<P>,
+    predicate: EventPredicate<P>,
+}
+
+impl<P> Subscription<P> {
+    fn matches(&self, event: &DispatchEvent<P>) -> bool {
+        event.corr_id().matches_prefix(&self.prefix) && (self.predicate)(event)
+    }
+}
+
+struct BusState<P> {
+    subscribers: Vec<Subscription<P>>,
+}
+
+impl<P> BusState<P> {
+    // Return ownership so filters and mailboxes are destroyed after unlocking.
+    fn remove(&mut self, id: u64) -> Option<Subscription<P>> {
+        let index = self.subscribers.iter().position(|entry| entry.id == id)?;
+        Some(self.subscribers.remove(index))
+    }
+}
+
+/// A non-owning link used only to unregister a subscriber on drop.
+#[derive(Debug)]
+pub(crate) struct RegistryLink<P> {
+    state: Weak<Mutex<BusState<P>>>,
+}
+
+impl<P> RegistryLink<P> {
+    pub(crate) fn unregister(&self, id: u64) {
+        if let Some(state) = self.state.upgrade() {
+            let removed = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(id);
+            drop(removed);
+        }
+    }
 }
 
 impl<P: Clone + Send + 'static> Default for Bus<P> {
@@ -32,81 +79,127 @@ impl<P: Clone + Send + 'static> Default for Bus<P> {
 }
 
 impl<P: Clone + Send + 'static> Bus<P> {
+    /// Construct a live-only fan-out registry. Late subscribers receive no replay.
     pub fn new() -> Self {
         Self {
-            subscribers: RwLock::new(Vec::new()),
+            state: Arc::new(Mutex::new(BusState {
+                subscribers: Vec::new(),
+            })),
             next_id: AtomicU64::new(1),
         }
     }
 
     /// Register a subscriber and receive its receiver half.
+    /// Keep the subscriber handle alive while receiving; dropping it unregisters it.
     pub fn subscribe(
         &self,
         registration: SubscriberRegistration,
+    ) -> Result<(Subscriber<P>, ReceiverHalf<P>), SubscriberError> {
+        self.subscribe_filtered(registration, |_| true)
+    }
+
+    /// Register one mailbox for events matching both the prefix and predicate.
+    ///
+    /// The predicate runs under the bus state mutex during live routing.
+    /// It must be cheap, nonblocking, and must not re-enter the bus. Direct
+    /// `Subscriber::send` calls bypass this filter.
+    pub fn subscribe_filtered(
+        &self,
+        registration: SubscriberRegistration,
+        predicate: impl Fn(&DispatchEvent<P>) -> bool + Send + Sync + 'static,
     ) -> Result<(Subscriber<P>, ReceiverHalf<P>), SubscriberError> {
         let prefix = registration.prefix().clone();
         let policy = registration.policy();
         let (mailbox, receiver) = SubscriberMailbox::for_policy(policy)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let subscriber = Subscriber::new(id, prefix.clone(), mailbox.clone());
+        let subscriber = Subscriber::new(
+            id,
+            prefix.clone(),
+            mailbox.clone(),
+            Some(RegistryLink {
+                state: Arc::downgrade(&self.state),
+            }),
+        );
 
-        self.subscribers
-            .write()
-            .expect("subscriber registry poisoned")
-            .push((id, prefix, mailbox));
+        self.state
+            .lock()
+            .expect("bus state poisoned")
+            .subscribers
+            .push(Subscription {
+                id,
+                prefix,
+                mailbox,
+                predicate: Box::new(predicate),
+            });
 
         Ok((subscriber, receiver))
     }
 
     /// Remove a subscriber by its handle. Idempotent (no-op if already gone).
     ///
-    /// After unsubscription the subscriber's receiver will eventually observe
-    /// `Closed` once in-flight deliveries drain; the subscriber task can then
-    /// close its log blob or connection and exit cleanly.
+    /// This stops bus routing. The handle still supports direct sends; drop it
+    /// to close the receiver once buffered and in-flight deliveries drain.
     pub fn unsubscribe(&self, subscriber: &Subscriber<P>) {
         let id = subscriber.id();
-        self.subscribers
-            .write()
-            .expect("subscriber registry poisoned")
-            .retain(|(entry_id, _, _)| *entry_id != id);
+        let removed = self.state.lock().expect("bus state poisoned").remove(id);
+        drop(removed);
     }
 
     /// Fan out synchronously. Never blocks; backpressured subscribers drop
     /// events when full. This is the path for log-shaped records.
     pub fn emit(&self, event: DispatchEvent<P>) {
-        let subscribers = self
-            .subscribers
-            .read()
-            .expect("subscriber registry poisoned");
-
-        for (_id, prefix, mailbox) in subscribers.iter() {
-            if event.corr_id().matches_prefix(prefix) {
-                mailbox.try_send(event.clone());
+        let state = self.state.lock().expect("bus state poisoned");
+        for subscription in &state.subscribers {
+            if subscription.matches(&event) {
+                subscription.mailbox.try_send(event.clone());
             }
         }
     }
 
     /// Fan out asynchronously, awaiting capacity on backpressured subscribers.
     ///
-    /// Matching subscribers are collected under the read lock, then the lock
-    /// is released before any `.await`. Delivery to the matching subscribers
-    /// happens concurrently, so a slow backpressured subscriber cannot
-    /// head-of-line block the others.
+    /// Nonbackpressured delivery happens under the state mutex. Bounded
+    /// capacity reservations are first polled under that same mutex to enter
+    /// Tokio's FIFO waiter queue in emission order, then awaited concurrently.
+    /// FIFO reservations prevent capacity-wait overtaking, but concurrently
+    /// resumed tasks can send out of order when multiple permits are available.
+    /// Cancellation can drop pending bounded deliveries.
+    /// Direct `Subscriber::send` calls bypass this bus ordering contract.
     pub async fn emit_async(&self, event: DispatchEvent<P>) {
-        let matching: Vec<SubscriberMailbox<P>> = {
-            let subscribers = self
-                .subscribers
-                .read()
-                .expect("subscriber registry poisoned");
-
-            subscribers
-                .iter()
-                .filter(|(_, prefix, _)| event.corr_id().matches_prefix(prefix))
-                .map(|(_, _, mailbox)| mailbox.clone())
-                .collect()
+        let pending = {
+            let state = self.state.lock().expect("bus state poisoned");
+            let mut pending = Vec::new();
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            for subscription in &state.subscribers {
+                if !subscription.matches(&event) {
+                    continue;
+                }
+                let mailbox = &subscription.mailbox;
+                if let SubscriberMailbox::Backpressured(tx) = mailbox {
+                    let mut reservation = Box::pin(tx.clone().reserve_owned());
+                    match reservation.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok(permit)) => {
+                            permit.send(event.clone());
+                        }
+                        Poll::Ready(Err(_)) => {}
+                        Poll::Pending => pending.push(reservation),
+                    }
+                } else {
+                    mailbox.try_send(event.clone());
+                }
+            }
+            pending
         };
-
-        join_all(matching.iter().map(|mailbox| mailbox.send(event.clone()))).await;
+        join_all(pending.into_iter().map(|reservation| {
+            let event = event.clone();
+            async move {
+                if let Ok(permit) = reservation.await {
+                    permit.send(event);
+                }
+            }
+        }))
+        .await;
     }
 }
 
@@ -118,15 +211,173 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     struct Payload(u64);
 
+    fn assert_same(actual: &DispatchEvent<Payload>, expected: &DispatchEvent<Payload>) {
+        assert_eq!(actual.corr_id(), expected.corr_id());
+        assert_eq!(actual.kind(), expected.kind());
+        assert_eq!(actual.ts().monotonic(), expected.ts().monotonic());
+        assert_eq!(actual.ts().wall(), expected.ts().wall());
+    }
+
+    #[tokio::test]
+    async fn producer_stage_type_survives_live_prefix_routing() {
+        let bus = Bus::new();
+        let base = CorrId::new()
+            .with_run("parent:child")
+            .with_stage("build")
+            .with_stage_run_id("exec");
+        // Ordinary payloads need no invocation boundaries. Metadata is per event:
+        // a later event with the same identity must not inherit a stage type.
+        let events = [
+            DispatchEvent::new(base.clone().with_stage_type("shell"), Payload(0)),
+            DispatchEvent::new(base.clone().with_stage_type("other"), Payload(0)),
+            DispatchEvent::new(base, Payload(0)),
+        ];
+        let prefix = CorrId::new().with_run("parent").with_stage("build");
+        let (_all_subscriber, mut all) = bus
+            .subscribe(SubscriberRegistration::lossless(prefix.clone()))
+            .unwrap();
+        let (_shell_subscriber, mut shell) = bus
+            .subscribe(SubscriberRegistration::lossless(
+                prefix.with_stage_type("shell"),
+            ))
+            .unwrap();
+        for asynchronous in [false, true] {
+            for event in &events {
+                if asynchronous {
+                    bus.emit_async(event.clone()).await;
+                } else {
+                    bus.emit(event.clone());
+                }
+            }
+            for expected in &events {
+                assert_same(&all.try_recv().unwrap(), expected);
+            }
+            assert_same(&shell.try_recv().unwrap(), &events[0]);
+            assert!(matches!(all.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(shell.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_subscription_no_replay_preserves_envelopes_and_filter_scope() {
+        for lag_tolerant in [false, true] {
+            let bus = Bus::new();
+            let base = CorrId::new()
+                .with_run("parent")
+                .with_stage("build")
+                .with_stage_run_id("exec");
+            let ids = [
+                base.clone(),
+                CorrId::new()
+                    .with_run("parent:child")
+                    .with_stage("build")
+                    .with_stage_run_id("exec"),
+                base.clone().with_run("parentish"),
+                base.clone().with_stage("test"),
+                base.clone().with_stage_run_id("exec:child"),
+                CorrId::new(),
+            ];
+            let events: Vec<_> = ids
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| DispatchEvent::new(id, Payload(i as u64)))
+                .collect();
+            for (i, event) in events.iter().enumerate() {
+                if i % 2 == 0 {
+                    bus.emit(event.clone());
+                } else {
+                    bus.emit_async(event.clone()).await;
+                }
+            }
+            let registration = if lag_tolerant {
+                SubscriberRegistration::lag_tolerant(base, 32)
+            } else {
+                SubscriberRegistration::lossless(base)
+            };
+            let (_subscriber, mut rx) = bus.subscribe(registration.clone()).unwrap();
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            for asynchronous in [false, true] {
+                for event in &events {
+                    if asynchronous {
+                        bus.emit_async(event.clone()).await;
+                    } else {
+                        bus.emit(event.clone());
+                    }
+                }
+                // Only the first two match: parent and parent:child share the exact
+                // build/exec stage identity. parentish is not a run descendant;
+                // test and exec:child differ from the exact stage/stage-run filters,
+                // and the unscoped event has no matching run.
+                for expected in &events[..2] {
+                    assert_same(&rx.try_recv().unwrap(), expected);
+                }
+                assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            }
+            let (_late_subscriber, mut late) = bus.subscribe(registration).unwrap();
+            assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_bounded_send_does_not_delay_live_or_replay_to_late_subscribers() {
+        for lag_tolerant in [false, true] {
+            let bus = Bus::new();
+            let id = CorrId::new().with_run("X");
+            let (_bounded_subscriber, mut bounded) = bus
+                .subscribe(SubscriberRegistration::backpressured(id.clone(), 1))
+                .unwrap();
+            let registration = if lag_tolerant {
+                SubscriberRegistration::lag_tolerant(id.clone(), 32)
+            } else {
+                SubscriberRegistration::lossless(id.clone())
+            };
+            let (_live_subscriber, mut live) = bus.subscribe(registration.clone()).unwrap();
+            let events: Vec<_> = (0..4)
+                .map(|i| DispatchEvent::new(id.clone(), Payload(i)))
+                .collect();
+            bus.emit(events[0].clone());
+            let mut pending = Box::pin(bus.emit_async(events[1].clone()));
+            assert!(matches!(futures::poll!(&mut pending), Poll::Pending));
+            // Nonbounded delivery finishes on the first poll, before capacity is freed.
+            for expected in &events[..2] {
+                assert_same(&live.try_recv().unwrap(), expected);
+            }
+            assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
+            let (_future_subscriber, mut future) = bus.subscribe(registration.clone()).unwrap();
+            assert!(matches!(future.try_recv(), Err(TryRecvError::Empty)));
+            bus.emit(events[2].clone());
+            let mut later = Box::pin(bus.emit_async(events[3].clone()));
+            assert!(matches!(futures::poll!(&mut later), Poll::Pending));
+            for expected in &events[2..] {
+                assert_same(&live.try_recv().unwrap(), expected);
+                assert_same(&future.try_recv().unwrap(), expected);
+            }
+            assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(future.try_recv(), Err(TryRecvError::Empty)));
+            assert_same(&bounded.try_recv().unwrap(), &events[0]);
+            pending.await;
+            let delivered = bounded.try_recv().unwrap();
+            assert_same(&delivered, &events[1]);
+            later.await;
+            assert_same(&bounded.try_recv().unwrap(), &events[3]);
+            // The synchronous send while full was dropped; pending sends kept FIFO order.
+            assert!(matches!(bounded.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(live.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(future.try_recv(), Err(TryRecvError::Empty)));
+            let (_late_subscriber, mut late) = bus.subscribe(registration).unwrap();
+            assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
     #[tokio::test]
     async fn emits_only_to_matching_prefixes() {
         let bus: Bus<Payload> = Bus::new();
-        let (_, mut rx_a) = bus
+        let (_subscriber_a, mut rx_a) = bus
             .subscribe(SubscriberRegistration::lossless(
                 CorrId::new().with_run("X").with_stage("a"),
             ))
             .expect("lossless subscription cannot fail");
-        let (_, mut rx_b) = bus
+        let (_subscriber_b, mut rx_b) = bus
             .subscribe(SubscriberRegistration::lossless(
                 CorrId::new().with_run("X").with_stage("b"),
             ))
@@ -149,9 +400,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage_run_filters_route_exactly_without_changing_run_filters() {
+        for asynchronous in [false, true] {
+            let bus: Bus<Payload> = Bus::new();
+            let prefixes = [
+                CorrId::new(),
+                CorrId::new().with_run("parent"),
+                CorrId::new().with_stage_run_id("exec"),
+                CorrId::new().with_run("parent").with_stage_run_id("exec"),
+                CorrId::new().with_run("other").with_stage_run_id("exec"),
+            ];
+            let mut subscriptions: Vec<_> = prefixes
+                .into_iter()
+                .map(|prefix| {
+                    bus.subscribe(SubscriberRegistration::lossless(prefix))
+                        .unwrap()
+                })
+                .collect();
+            let base = CorrId::new().with_run("parent:child").with_stage("build");
+            let events = [
+                base.clone().with_stage_run_id("exec"),
+                base.clone().with_stage_run_id("exec:child"),
+                base.clone().with_stage_run_id("exec-longer"),
+                base.clone().with_stage_run_id("other"),
+                base,
+            ];
+            for (index, corr_id) in events.into_iter().enumerate() {
+                let event = DispatchEvent::new(corr_id, Payload(index as u64));
+                if asynchronous {
+                    bus.emit_async(event).await;
+                } else {
+                    bus.emit(event);
+                }
+            }
+            let expected: &[&[u64]] = &[&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4], &[0], &[0], &[]];
+            for ((_, rx), expected) in subscriptions.iter_mut().zip(expected) {
+                for value in *expected {
+                    assert_eq!(rx.try_recv().unwrap().kind(), &Payload(*value));
+                }
+                assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn emit_async_delivers_to_lossless_subscribers() {
         let bus: Bus<Payload> = Bus::new();
-        let (_, mut rx) = bus
+        let (_subscriber, mut rx) = bus
             .subscribe(SubscriberRegistration::lossless(
                 CorrId::new().with_run("X"),
             ))
@@ -172,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn lag_tolerant_receivers_report_lagged_events() {
         let bus: Bus<Payload> = Bus::new();
-        let (_, mut rx) = bus
+        let (_subscriber, mut rx) = bus
             .subscribe(SubscriberRegistration::lag_tolerant(CorrId::new(), 1))
             .expect("lag-tolerant subscription cannot fail");
 
@@ -195,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn sync_emit_drops_when_backpressured_full() {
         let bus: Bus<Payload> = Bus::new();
-        let (_, mut rx) = bus
+        let (_subscriber, mut rx) = bus
             .subscribe(SubscriberRegistration::backpressured(
                 CorrId::new().with_run("X"),
                 1,
@@ -218,7 +513,7 @@ mod tests {
     #[tokio::test]
     async fn emit_async_awaits_backpressure_capacity() {
         let bus: Bus<Payload> = Bus::new();
-        let (_, mut rx) = bus
+        let (_subscriber, mut rx) = bus
             .subscribe(SubscriberRegistration::backpressured(
                 CorrId::new().with_run("X"),
                 1,

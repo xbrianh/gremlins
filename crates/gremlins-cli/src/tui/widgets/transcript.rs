@@ -1,0 +1,1048 @@
+mod response;
+
+use super::lines::*;
+use super::StreamingWidget;
+use super::{LiveAreaWidget, RenderContext};
+use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height, LineBuffer};
+use crate::tui::markdown;
+use crate::tui::motif;
+#[cfg(test)]
+use crate::tui::motif::glyph;
+use crate::tui::theme::DEFAULT_THEME;
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget, Wrap},
+};
+use response::ResponseStream;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// The transcript: a single styled FIFO plus the current turn's draft state.
+///
+/// The FIFO is the only overflow producer in the widget model. The live
+/// tool-output bands are nested [`StreamingWidget`] children laid out inside
+/// the height the outer engine allocates to the transcript; the transcript
+/// paints top-to-bottom the pre-tool FIFO head, FIFO tool-call events, live
+/// tool output, then the streaming-response tail. The FIFO head drains into
+/// terminal scrollback when the combined content exceeds the region's height.
+/// The live reasoning stream is owned by the typed scene as a top-level
+/// bottom band. At turn finish only its title line is committed through
+/// [`Self::commit_reasoning_title`]; the reasoning body is display-only and
+/// cleared with the live band.
+pub struct TranscriptWidget {
+    /// The single styled FIFO — the only transcript content that overflows.
+    scrollable: LineBuffer,
+    /// The current turn's ephemeral live tool-output streams, keyed by
+    /// tool-call id. A stream is created lazily on its first output chunk and
+    /// removed when its tool commits.
+    tools: BTreeMap<String, StreamingWidget>,
+    /// Formatted tool call (`format_tool_call` output) for each live stream.
+    tool_calls_by_id: HashMap<String, String>,
+    /// Tool-call ids already committed to the FIFO, guaranteeing exactly-once
+    /// representation even if a duplicate completion event arrives.
+    committed_tool_ids: HashSet<String>,
+    /// Formatted tool calls from `TurnComplete` still awaiting their result.
+    /// ToolResult events remove entries as they commit; anything left when
+    /// the turn finishes is reconciled so a dropped completion event cannot
+    /// silently lose a tool's permanent entry.
+    pending_tool_calls: Vec<String>,
+    /// Committed formatted tool calls that have not yet been matched against
+    /// a `TurnComplete` entry. Counts make duplicate identical calls safe:
+    /// when a later `TurnComplete` arrives it consumes these before adding a
+    /// new pending entry.
+    committed_unmatched: HashMap<String, usize>,
+    /// Current response text and rendering state.
+    response: ResponseStream,
+    /// FIFO index where the current turn starts (the pinned boundary).
+    turn_start: Option<usize>,
+    /// FIFO index where the response region starts.
+    response_start: Option<usize>,
+    /// FIFO index where the rendered prompt ends (one past the last prompt
+    /// line). When the response boundary has been clamped by overflow this
+    /// stays behind as a lower bound so tool lines can never be inserted
+    /// into the prompt region.
+    prompt_end: usize,
+    /// FIFO index of the turn separator rule (regenerated at `finalize`
+    /// width so the glint rule spans the full content width).
+    separator_index: Option<usize>,
+    /// Last-known content width (from `finalize`), used to size rules when
+    /// the response region is rebuilt outside a finalize pass.
+    last_width: u16,
+    /// Cached wrapped desired height `(width, height)` for the FIFO,
+    /// invalidated whenever the FIFO, accumulator, or width changes.
+    desired_cache: Cell<Option<(u16, u16)>>,
+}
+
+impl TranscriptWidget {
+    /// Shared row cap for the live streaming bands and their committed
+    /// tails: reasoning band height, live tool slot height, and committed
+    /// reasoning/tool tail length.
+    pub(crate) const STREAM_MAX_ROWS: u16 = 5;
+
+    pub fn new() -> Self {
+        Self {
+            scrollable: LineBuffer::new(),
+            tools: BTreeMap::new(),
+            tool_calls_by_id: HashMap::new(),
+            committed_tool_ids: HashSet::new(),
+            pending_tool_calls: Vec::new(),
+            committed_unmatched: HashMap::new(),
+            response: ResponseStream::default(),
+            turn_start: None,
+            response_start: None,
+            prompt_end: 0,
+            separator_index: None,
+            last_width: 40,
+            desired_cache: Cell::new(None),
+        }
+    }
+
+    /// Invalidate the cached desired height after any content mutation.
+    fn invalidate_desired_cache(&self) {
+        self.desired_cache.set(None);
+    }
+
+    /// Append live tool output (may be a partial chunk) to the stream for
+    /// the given tool-call id, creating the stream lazily on first use.
+    ///
+    /// On first chunk for a new tool, the response accumulator is sealed
+    /// into the FIFO so model text that arrived before this tool call
+    /// appears before the tool's `◆` line in the final transcript.
+    pub fn push_tool_output_chunk(&mut self, id: &str, call: &str, text: &str) {
+        if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
+            return;
+        }
+        // Seal the response accumulator on first chunk so text that
+        // arrived before this tool call appears before the tool's ◆ line.
+        if !self.tools.contains_key(id) {
+            self.seal_response();
+        }
+        let stream = self
+            .tools
+            .entry(id.to_string())
+            .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
+        if !call.is_empty() {
+            stream.set_title(call);
+        }
+        stream.push_text(text);
+        self.tool_calls_by_id
+            .insert(id.to_string(), call.to_string());
+    }
+
+    /// Push live progress from a running Task tool (Scout/Implement/Fork)
+    /// into a transcript slot keyed by the parent tool-call id. Creates or
+    /// updates a [`StreamingWidget`] that renders its title even when the
+    /// body is empty (like the reasoning band) and retains its tail for the
+    /// eventual [`commit_tool_result`](Self::commit_tool_result) commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_task_progress(
+        &mut self,
+        parent_id: &str,
+        kind: &str,
+        call: &str,
+        reasoning: &str,
+        text: &str,
+        stats: Option<&serde_json::Value>,
+        total: Option<&serde_json::Value>,
+    ) {
+        if parent_id.is_empty() || self.committed_tool_ids.contains(parent_id) {
+            return;
+        }
+        // Seal the response accumulator on first push so response text that
+        // arrived before this task slot appears before it in the transcript.
+        if !self.tools.contains_key(parent_id) {
+            self.seal_response();
+        }
+        let stream = self.tools.entry(parent_id.to_string()).or_insert_with(|| {
+            // Same configuration as a tool stream but renders its title
+            // live so the task kind + token stats are always visible.
+            StreamingWidget::tool(Self::STREAM_MAX_ROWS).render_title_when_empty()
+        });
+        // Title: kind prefix + formatted call, plus compact token stats when present.
+        let stats_title = crate::presentation::usage_title_part(stats, total);
+        let base = if kind.is_empty() {
+            call.to_string()
+        } else if call.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind}: {call}")
+        };
+        let title = if stats.is_none() {
+            base
+        } else {
+            format!("{base}  {stats_title}")
+        };
+        stream.set_title(&title);
+        if !reasoning.is_empty() {
+            stream.push_text(reasoning);
+        }
+        if !text.is_empty() {
+            stream.push_text(text);
+        }
+        self.tool_calls_by_id
+            .insert(parent_id.to_string(), call.to_string());
+    }
+
+    /// Reconcile an authoritative result with potentially incomplete live output.
+    /// Nonempty output replaces chunk history; an empty result preserves it.
+    /// Keep the live title (including Task progress stats) when available.
+    pub fn reconcile_tool_result(&mut self, id: &str, call: &str, output: &str) {
+        if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
+            return;
+        }
+        if !output.is_empty() {
+            if !self.tools.contains_key(id) {
+                self.seal_response();
+            }
+            let title = self
+                .tools
+                .get(id)
+                .and_then(StreamingWidget::title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(call)
+                .to_string();
+            let mut stream = StreamingWidget::tool(Self::STREAM_MAX_ROWS);
+            stream.set_title(&title);
+            stream.push_text(output);
+            self.tools.insert(id.to_string(), stream);
+        }
+        self.commit_tool_result(id, call);
+    }
+
+    /// Commit a finished tool call into the transcript's permanent tool
+    /// segment. Every tool — streaming or not — creates (or reuses) a
+    /// [`StreamingWidget`] and commits via [`commit_tool_stream_block`]
+    /// so the `◆` title-plus-tail block is uniform. Non-streaming tools
+    /// with an empty body commit a title-only block. Each tool commits at
+    /// most once, even if a completion event is repeated.
+    pub fn commit_tool_result(&mut self, id: &str, call: &str) {
+        if id.is_empty() && call.is_empty() {
+            return;
+        }
+        if self.committed_tool_ids.contains(id) {
+            return;
+        }
+        if !id.is_empty() {
+            self.committed_tool_ids.insert(id.to_string());
+        }
+        self.note_committed_call(call);
+
+        let stream = if let Some(stream) = self.tools.remove(id) {
+            self.tool_calls_by_id.remove(id);
+            stream
+        } else if !call.is_empty() {
+            // Non-streaming tool: seal the accumulator so text that
+            // arrived before this tool call appears before the ◆ block.
+            self.seal_response();
+            Self::title_only_tool(call)
+        } else {
+            return;
+        };
+        self.commit_tool_stream_block(stream);
+    }
+
+    /// Seed the current turn's tool-call list for end-of-turn reconciliation.
+    /// Every tool participates uniformly. Later `TurnComplete` events merge
+    /// into the existing list, consuming any already-committed result first
+    /// so exactly-once holds regardless of whether the result or the
+    /// completion event arrived first.
+    pub fn reconcile_tool_calls(&mut self, calls: &[String]) {
+        for call in calls {
+            if let Some(count) = self.committed_unmatched.get_mut(call) {
+                if *count > 0 {
+                    *count -= 1;
+                    continue;
+                }
+            }
+            self.pending_tool_calls.push(call.clone());
+        }
+        self.committed_unmatched.retain(|_, count| *count > 0);
+    }
+
+    /// Clear every live tool stream at a turn boundary.
+    pub fn clear_tool_output(&mut self) {
+        self.clear_live_tools();
+    }
+
+    fn clear_live_tools(&mut self) {
+        for stream in self.tools.values_mut() {
+            stream.clear();
+        }
+        self.tools.clear();
+        self.tool_calls_by_id.clear();
+    }
+
+    fn clear_tool_state(&mut self) {
+        self.clear_live_tools();
+        self.committed_tool_ids.clear();
+        self.pending_tool_calls.clear();
+        self.committed_unmatched.clear();
+    }
+
+    /// Account for a committed tool result in the reconciliation multiset.
+    ///
+    /// If a `TurnComplete` already seeded this formatted call, consume that
+    /// pending entry. Otherwise remember it so a later `TurnComplete` does
+    /// not re-add an already-committed tool as pending.
+    fn note_committed_call(&mut self, call: &str) {
+        if let Some(pos) = self.pending_tool_calls.iter().position(|c| c == call) {
+            self.pending_tool_calls.remove(pos);
+        } else if !call.is_empty() {
+            *self
+                .committed_unmatched
+                .entry(call.to_string())
+                .or_insert(0) += 1;
+        }
+    }
+
+    /// Commit any tool calls still pending when the turn finishes. ToolResult
+    /// events normally commit each call as it completes; this safety net keeps
+    /// a bounded-event-channel drop from silently losing a permanent entry.
+    fn reconcile_pending_tools(&mut self) {
+        let pending = std::mem::take(&mut self.pending_tool_calls);
+        for call in pending {
+            let stream_id = self.tools.iter().find_map(|(stream_id, _)| {
+                self.tool_calls_by_id
+                    .get(stream_id)
+                    .is_some_and(|stream_call| stream_call == &call)
+                    .then_some(stream_id.clone())
+            });
+            if let Some(stream_id) = stream_id {
+                let stream = self.tools.remove(&stream_id).unwrap();
+                self.committed_tool_ids.insert(stream_id.clone());
+                self.tool_calls_by_id.remove(&stream_id);
+                self.commit_tool_stream_block(stream);
+            } else if !call.is_empty() {
+                self.seal_response();
+                self.commit_tool_stream_block(Self::title_only_tool(&call));
+            }
+        }
+    }
+
+    /// Build a committed tool-stream block: flush the trailing partial,
+    /// prepend the stream's own title row (matching the live header exactly),
+    /// then append the retained tail capped at the shared stream row count.
+    /// Tool streams commit their title even when the body is empty; every
+    /// other stream collapses entirely when empty so it never emits a stray
+    /// header. Retained logical lines are expanded into pre-wrapped physical
+    /// rows at the FIFO's inner body width before insertion.
+    fn commit_stream_block(&mut self, mut stream: StreamingWidget) -> Vec<Line<'static>> {
+        stream.flush();
+        let rendered = stream.commit_lines();
+        let title = stream.title_line();
+        if rendered.is_empty() && (title.is_none() || !stream.retain_title_when_empty) {
+            return Vec::new();
+        }
+
+        let mut block: Vec<Line<'static>> = Vec::new();
+        if let Some(title) = title {
+            block.push(title);
+        }
+        let width = self.last_width.saturating_sub(1);
+        let body_width = width.saturating_sub(stream.body_indent);
+        if body_width > 0 {
+            let window = tail_window(&rendered, body_width, Self::STREAM_MAX_ROWS as usize);
+            block.extend(Self::expand_stream_tail(
+                &rendered[window.start..],
+                width,
+                stream.body_indent,
+            ));
+        }
+        block
+    }
+
+    /// Expand retained logical stream lines into pre-wrapped physical rows.
+    ///
+    /// Each logical line is wrapped at the FIFO's inner body width by
+    /// ratatui's `Paragraph::wrap(Wrap { trim: false })` path, then every
+    /// physical row is prefixed with the same body gutter the live renderer
+    /// reserves. All physical rows of the selected logical lines are kept;
+    /// `tail_window` alone enforces the `STREAM_MAX_ROWS` budget when it
+    /// chooses the logical tail.
+    fn expand_stream_tail(
+        lines: &[Line<'static>],
+        fifo_width: u16,
+        body_indent: u16,
+    ) -> Vec<Line<'static>> {
+        let body_width = fifo_width.saturating_sub(body_indent);
+        if body_width == 0 || lines.is_empty() {
+            return Vec::new();
+        }
+
+        let mut rows = Vec::new();
+        for line in lines {
+            let line_rows = line_wrapped_height(line, body_width);
+            if line_rows == 0 {
+                continue;
+            }
+            let render_area = Rect::new(0, 0, body_width, line_rows as u16);
+            let mut render_buf = Buffer::empty(render_area);
+            Paragraph::new(vec![line.clone()])
+                .wrap(Wrap { trim: false })
+                .render(render_area, &mut render_buf);
+            for y in 0..line_rows {
+                rows.push(Self::indent_rendered_row(
+                    &render_buf,
+                    y as u16,
+                    body_width,
+                    body_indent,
+                ));
+            }
+        }
+
+        rows
+    }
+
+    /// Rebuild one physical row rendered into `render_buf`, reserving the
+    /// left body gutter and keeping the row's ratatui-wrapped styling.
+    fn indent_rendered_row(
+        render_buf: &Buffer,
+        y: u16,
+        body_width: u16,
+        body_indent: u16,
+    ) -> Line<'static> {
+        let mut spans = Vec::new();
+        if body_indent > 0 {
+            spans.push(Span::raw(" ".repeat(body_indent as usize)));
+        }
+
+        // Drop trailing cells that `Buffer::empty` left untouched (empty
+        // cells carry `Color::Reset` and no modifiers) so short committed
+        // lines do not carry a full-width pad of blank cells. The stream
+        // stylers always set a non-reset foreground, so reset foreground is
+        // unambiguously an unpainted cell for this path.
+        let mut end = body_width;
+        while end > 0 {
+            let cell = &render_buf[(end - 1, y)];
+            if cell.symbol() == " "
+                && cell.fg == Color::Reset
+                && cell.bg == Color::Reset
+                && cell.modifier.is_empty()
+            {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+
+        for x in 0..end {
+            let cell = &render_buf[(x, y)];
+            if cell.symbol().is_empty() {
+                continue;
+            }
+            spans.push(Span::styled(cell.symbol().to_string(), cell.style()));
+        }
+        Line::from(spans)
+    }
+
+    /// Commit a finished tool stream as title + retained tail above the
+    /// streaming response region.
+    fn commit_tool_stream_block(&mut self, stream: StreamingWidget) {
+        let block = self.commit_stream_block(stream);
+        self.insert_tool_lines(block);
+    }
+
+    /// Create a title-only [`StreamingWidget`] for a tool that produced no
+    /// body output (e.g. Read, Edit, Write, Glob, Grep).
+    fn title_only_tool(call: &str) -> StreamingWidget {
+        let mut stream = StreamingWidget::tool(Self::STREAM_MAX_ROWS);
+        stream.set_title(call);
+        stream.flush();
+        stream
+    }
+
+    /// Seal the response accumulator: rebuild any accumulated model text
+    /// into the FIFO, clear the accumulator, and advance `response_start`
+    /// past the committed lines so subsequent tool blocks appear below the
+    /// text that arrived before them.
+    fn seal_response(&mut self) {
+        if self.response.is_empty() {
+            return;
+        }
+        self.response.mark_dirty();
+        self.rebuild_response();
+        self.response.take_for_seal();
+        self.response_start = Some(self.scrollable.len());
+        self.response.reset_drained_lines();
+    }
+
+    /// Commit the reasoning stream's title line as the final FIFO line of
+    /// the finished turn.
+    ///
+    /// The stream's body is intentionally discarded: live reasoning is
+    /// display-only and never enters the transcript FIFO or terminal
+    /// scrollback. Call this only after [`Self::finish_turn`] has rebuilt
+    /// the response and reconciled pending tool results, so no later
+    /// pipeline step can truncate or reorder the title.
+    pub fn commit_reasoning_title(&mut self, stream: StreamingWidget) {
+        let Some(title) = stream.title_line() else {
+            return;
+        };
+        self.invalidate_desired_cache();
+        self.scrollable.push(title);
+    }
+
+    /// Insert tool lines above the streaming response region, even when an
+    /// observed execution has no operator prompt or pinned turn boundary.
+    fn insert_tool_lines(&mut self, lines: Vec<Line<'static>>) {
+        if lines.is_empty() {
+            return;
+        }
+        self.invalidate_desired_cache();
+        let idx = self
+            .response_start
+            .unwrap_or(self.scrollable.len())
+            .max(self.prompt_end);
+        let mut inserted = 0usize;
+        for line in lines {
+            self.scrollable.insert(idx + inserted, line);
+            inserted += 1;
+        }
+        self.response_start = Some(idx + inserted);
+    }
+
+    /// Append a system message. When a turn is active, the message is
+    /// inserted before the pinned turn; otherwise it is appended with
+    /// blank-line padding from the previous entry.
+    pub fn push_transcript_line(&mut self, line: String) {
+        self.invalidate_desired_cache();
+        let styled = Line::from(Span::styled(line, Style::default().fg(DEFAULT_THEME.text)));
+        self.push_styled_line(styled);
+    }
+
+    /// Push a pre-styled line into the FIFO with the same insertion logic
+    /// as `push_transcript_line`.
+    pub fn push_styled_line(&mut self, styled: Line<'static>) {
+        self.push_styled_block(vec![styled]);
+    }
+
+    /// Append a block of pre-styled lines with the same insertion logic as
+    /// `push_styled_line`, but applying the blank-line padding exactly once
+    /// before the first line of the block. Lines within the block are
+    /// appended contiguously (no blank lines between them), and the blank
+    /// separator inserted during an active turn is placed after the block.
+    pub fn push_styled_block(&mut self, block: Vec<Line<'static>>) {
+        self.invalidate_desired_cache();
+        if block.is_empty() {
+            return;
+        }
+        match self.turn_start {
+            Some(t) => {
+                let mut inserted = 0usize;
+                for styled in block {
+                    self.scrollable.insert(t + inserted, styled);
+                    inserted += 1;
+                }
+                if t > 0 {
+                    self.scrollable.insert(t + inserted, Line::from(""));
+                    inserted += 1;
+                }
+                self.turn_start = Some(t + inserted);
+                self.prompt_end += inserted;
+                if let Some(r) = &mut self.response_start {
+                    *r += inserted;
+                }
+            }
+            // Observed streams can have a response without an operator prompt.
+            // Keep system notices outside the region replaced by response rebuilds.
+            None if self.response_start.is_some() => self.insert_tool_lines(block),
+            None => {
+                if !self.scrollable.is_empty() {
+                    self.scrollable.push(Line::from(""));
+                    self.scrollable.push(Line::from(""));
+                }
+                for styled in block {
+                    self.scrollable.push(styled);
+                }
+            }
+        }
+    }
+
+    /// Insert a tool-call line into the active turn, directly above the
+    /// streaming response region. Tool lines stack contiguously (no blank-line
+    /// padding) and must survive response rebuilds and reconciliations, so
+    /// they are inserted at the response-boundary marker, clamped to be no
+    /// earlier than the end of the rendered prompt, and that marker is
+    /// advanced past the inserted line.
+    ///
+    /// Outside a turn (degenerate — tool calls only arrive during a turn) the
+    /// line is appended as ordinary styled scrollback content.
+    /// Insert a single bare tool-call line into the active turn.
+    #[cfg(test)]
+    pub fn push_tool_line(&mut self, name: &str) {
+        let line = tool_chrome_line(&format!("{} ", glyph::DIAMOND), name);
+        self.invalidate_desired_cache();
+        match self.turn_start {
+            Some(_) => self.insert_tool_lines(vec![line]),
+            None => {
+                self.push_styled_line(line);
+            }
+        }
+    }
+
+    /// Append a block of system messages with the default body text style,
+    /// forwarding to [`push_styled_block`](Self::push_styled_block).
+    pub fn push_transcript_block(&mut self, block: Vec<String>) {
+        let styled = block
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, Style::default().fg(DEFAULT_THEME.text))))
+            .collect();
+        self.push_styled_block(styled);
+    }
+
+    /// Start a new turn with the given prompt: push a separator rule and the
+    /// markdown-rendered prompt, then pin the turn start. Any reasoning from
+    /// the previous turn is cleared before the new turn begins.
+    pub fn submit_prompt(&mut self, prompt: String) {
+        self.invalidate_desired_cache();
+        self.clear_tool_state();
+        let mut sep_index = None;
+        if !self.scrollable.is_empty() {
+            // Placeholder width; regenerated at `finalize` with the real
+            // content width.
+            self.scrollable.push(Line::from(Span::styled(
+                "─".repeat(40),
+                Style::default().fg(DEFAULT_THEME.separator),
+            )));
+            sep_index = Some(self.scrollable.len() - 1);
+        }
+        // Pin the turn at the first prompt line, so the leading separator
+        // (which belongs to the *previous* turn) may still overflow.
+        let start = self.scrollable.len();
+        // The prompt prefix (▍ + » ) adds 3 cells; subtract those plus
+        // the transcript's 1-cell outer margin so thematic breaks and
+        // fenced-code borders never exceed the inner content width.
+        for line in render_prompt(&prompt, self.last_width.saturating_sub(4)) {
+            self.scrollable.push(line);
+        }
+        self.turn_start = Some(start);
+        self.prompt_end = self.scrollable.len();
+        self.separator_index = sep_index;
+        self.response_start = None;
+        self.response.reset();
+    }
+
+    /// Append streaming response text.
+    pub fn push_response(&mut self, text: &str) {
+        self.invalidate_desired_cache();
+        if self.response_start.is_none() {
+            self.response_start = Some(self.scrollable.len());
+        }
+        self.response.push(text);
+    }
+
+    /// Append one execution-output line record, restoring its newline.
+    /// Empty records remain visible blank rows; stderr retains its buffer prefix.
+    pub fn push_exec_output_record(&mut self, text: &str, is_stderr: bool) {
+        self.response.set_literal();
+        let prefix = if is_stderr { "stderr: " } else { "" };
+        self.push_response(&format!("{prefix}{text}\n"));
+    }
+
+    /// Replace the entire response text.
+    pub fn replace_response(&mut self, text: &str) {
+        self.invalidate_desired_cache();
+        if self.response_start.is_none() {
+            self.response_start = Some(self.scrollable.len());
+        }
+        self.response.replace(text);
+    }
+
+    /// Whether the streaming response is empty.
+    pub fn response_is_empty(&self) -> bool {
+        self.response.is_empty()
+    }
+
+    /// Borrow the raw response accumulator.
+    #[cfg(test)]
+    pub fn response_accumulator(&self) -> &str {
+        self.response.text()
+    }
+
+    /// Reconcile the streamed response against authoritative full text.
+    pub fn reconcile_response(&mut self, text: &str) {
+        if self.response.reconcile(text) {
+            self.invalidate_desired_cache();
+            if self.response_start.is_none() {
+                self.response_start = Some(self.scrollable.len());
+            }
+        }
+    }
+
+    /// Whether a current turn is active (pinned).
+    pub fn has_current_turn(&self) -> bool {
+        self.turn_start.is_some()
+    }
+
+    /// Unpin the current turn and clear its draft state. Pending tool results
+    /// are reconciled and the dirty response region is rebuilt; reasoning is
+    /// committed separately by the scene after this call returns so its title
+    /// becomes the final FIFO line of the turn.
+    pub fn finish_turn(&mut self) {
+        self.reconcile_pending_tools();
+        self.rebuild_response();
+        self.invalidate_desired_cache();
+        self.clear_tool_state();
+        self.turn_start = None;
+        self.response_start = None;
+        self.prompt_end = 0;
+        self.separator_index = None;
+        self.response.reset();
+    }
+
+    /// Discard the current turn: truncate the FIFO back to the turn start
+    /// and clear the draft state.
+    pub fn clear_current_turn(&mut self) {
+        self.invalidate_desired_cache();
+        self.clear_tool_state();
+        if let Some(t) = self.turn_start {
+            self.scrollable.truncate(t);
+            // The separator rule before the turn (pushed by `submit_prompt`)
+            // is left behind by the truncation; drop it so Esc leaves no
+            // stray rule.
+            if t > 0 && self.scrollable.len() == t {
+                if let Some(last) = self.scrollable.visible_lines().last() {
+                    if is_separator_rule(last) {
+                        self.scrollable.truncate(t - 1);
+                    }
+                }
+            }
+        }
+        self.turn_start = None;
+        self.response_start = None;
+        self.prompt_end = 0;
+        self.separator_index = None;
+        self.response.reset();
+    }
+
+    /// Clear the scrollable FIFO.
+    pub fn clear_scrollable(&mut self) {
+        self.invalidate_desired_cache();
+        self.clear_tool_state();
+        self.scrollable.clear();
+        self.turn_start = None;
+        self.response_start = None;
+        self.prompt_end = 0;
+        self.separator_index = None;
+        self.response.reset();
+    }
+
+    /// Re-render the response region into the FIFO if dirty.
+    fn rebuild_response(&mut self) {
+        if !self.response.is_dirty() {
+            return;
+        }
+        self.invalidate_desired_cache();
+        self.response.mark_clean();
+        let start = self.response_start.unwrap_or(self.scrollable.len());
+        self.scrollable.truncate(start);
+        // Re-render the full accumulator so appended chunks merge into the
+        // retained response instead of replacing it, but skip the leading
+        // lines already committed to scrollback by overflow.
+        let style = Style::default().fg(DEFAULT_THEME.text);
+        let lines = if self.response.is_literal() {
+            // Every restored newline terminates a record, not an extra row.
+            // Unlike `lines()`, splitting on '\n' also preserves literal CRs.
+            self.response
+                .text()
+                .split_terminator('\n')
+                .map(|record| Line::from(Span::styled(record.to_owned(), style)))
+                .collect()
+        } else {
+            markdown::render(
+                self.response.text(),
+                style,
+                self.last_width.saturating_sub(1),
+            )
+        };
+        for line in lines.into_iter().skip(self.response.drained_lines()) {
+            self.scrollable.push(line);
+        }
+    }
+
+    /// Regenerate the turn separator at the current content width.
+    fn rebuild_separator(&mut self, width: u16) {
+        let Some(idx) = self.separator_index else {
+            return;
+        };
+        let rule = motif::glint_rule(width.saturating_sub(1));
+        if idx < self.scrollable.len() {
+            self.scrollable.remove(idx);
+            self.scrollable.insert(idx, rule);
+        }
+    }
+
+    /// Wrapped height of the full FIFO at the given width. Measurement
+    /// happens on finalized content, so no prediction of a dirty response
+    /// region is needed. The transcript paints with a one-cell left margin,
+    /// so measurement uses `width - 1`.
+    fn fifo_desired_height(&self, width: u16) -> u16 {
+        if let Some((w, h)) = self.desired_cache.get() {
+            if w == width {
+                return h;
+            }
+        }
+        let h = (self.scrollable.wrapped_height(width).min(u16::MAX as usize)) as u16;
+        self.desired_cache.set(Some((width, h)));
+        h
+    }
+
+    /// Wrapped height of the composite transcript: the FIFO plus every live
+    /// tool stream's desired height (each child caps itself at its row cap).
+    fn desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        let inner = width.saturating_sub(1);
+        let fifo = self.fifo_desired_height(inner);
+        fifo.saturating_add(self.tools_desired_height(inner, ctx))
+    }
+
+    fn tools_desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        self.tools.values().fold(0u16, |acc, stream| {
+            acc.saturating_add(stream.desired_height(width, ctx))
+        })
+    }
+
+    fn tools_min_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        self.tools.values().fold(0u16, |acc, stream| {
+            acc.saturating_add(stream.min_height(width, ctx))
+        })
+    }
+
+    /// Drain the head of the transcript FIFO that does not fit in
+    /// `available_rows`. Live tool streams are allocated first with a flat
+    /// sum of their desired heights, then the FIFO is drained
+    /// unconditionally: an in-progress turn overflows into terminal
+    /// scrollback exactly like completed history. Tool output is never
+    /// returned as overflow. The tool budget is capped at one row below
+    /// `available_rows` to guarantee at least one FIFO row survives.
+    pub fn take_overflow(
+        &mut self,
+        available_rows: u16,
+        width: u16,
+        ctx: &RenderContext,
+    ) -> Vec<Line<'static>> {
+        self.invalidate_desired_cache();
+        let inner = width.saturating_sub(1);
+        let tool_budget = available_rows.saturating_sub(1);
+        let tool_rows = self
+            .tools
+            .values()
+            .fold(0u16, |acc, stream| {
+                acc.saturating_add(stream.desired_height(inner, ctx))
+            })
+            .min(tool_budget);
+        let fifo_rows = available_rows.saturating_sub(tool_rows);
+        let (_overflow_rows, overflow_lines): (_, Vec<_>) =
+            split_overflow(&self.scrollable, fifo_rows, inner);
+        if overflow_lines.is_empty() {
+            return Vec::new();
+        }
+
+        let drained = overflow_lines.len();
+        // Count the drained lines that belonged to the response region so a
+        // later rebuild skips them instead of emitting them to scrollback a
+        // second time.
+        let response_start_old = self.response_start.unwrap_or(self.scrollable.len());
+        self.response
+            .add_drained_lines(drained.saturating_sub(response_start_old));
+        self.scrollable.drain_head(drained);
+        if let Some(t) = &mut self.turn_start {
+            *t = t.saturating_sub(drained);
+        }
+        if let Some(r) = &mut self.response_start {
+            *r = r.saturating_sub(drained);
+        }
+        self.prompt_end = self.prompt_end.saturating_sub(drained);
+        if let Some(s) = &mut self.separator_index {
+            if *s < drained {
+                // The separator was drained; drop the index so a later
+                // `finalize` cannot overwrite a real transcript line.
+                self.separator_index = None;
+            } else {
+                *s -= drained;
+            }
+        }
+        overflow_lines
+    }
+}
+
+impl Default for TranscriptWidget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether a line is the turn separator rule (a single span of rule glyphs).
+fn is_separator_rule(line: &Line<'static>) -> bool {
+    line.spans.len() == 1
+        && !line.spans[0].content.is_empty()
+        && line.spans[0]
+            .content
+            .chars()
+            .all(|c| c == '─' || c == '═' || c == '◆')
+}
+
+/// Render a prompt as markdown with a two-tone `» ` chevron on the first
+/// line and continuation lines indented. `rule_width` is the content width
+/// used to size any thematic breaks or fenced-code borders in the prompt.
+fn render_prompt(prompt: &str, rule_width: u16) -> Vec<Line<'static>> {
+    let marker_style = Style::default()
+        .fg(DEFAULT_THEME.prompt_marker)
+        .bg(DEFAULT_THEME.prompt_bg);
+    let text_style = Style::default()
+        .fg(DEFAULT_THEME.prompt_text)
+        .bg(DEFAULT_THEME.prompt_bg)
+        .add_modifier(Modifier::BOLD);
+    let margin_style = Style::default()
+        .fg(DEFAULT_THEME.prompt_margin)
+        .bg(DEFAULT_THEME.prompt_bg);
+
+    // Render the prompt once, as a single markdown document. A bare newline
+    // is preserved as a hard line break (the prompt is what the user typed),
+    // blank lines remain paragraph separators, and multi-line constructs such
+    // as fenced code blocks still parse as one unit.
+    let rendered = markdown::render_preserving_breaks(prompt, text_style, rule_width);
+    if rendered.is_empty() {
+        // Empty and whitespace-only prompts still show the first-line marker.
+        return vec![Line::from(vec![
+            Span::styled("▍", margin_style),
+            Span::styled("» ", marker_style),
+        ])];
+    }
+
+    let mut out = Vec::with_capacity(rendered.len());
+    for (index, line) in rendered.into_iter().enumerate() {
+        let mut spans = Vec::with_capacity(line.spans.len() + 2);
+        if index == 0 {
+            spans.push(Span::styled("▍", margin_style));
+            spans.push(Span::styled("» ", marker_style));
+        } else {
+            spans.push(Span::styled(" ", margin_style));
+            spans.push(Span::styled("  ", marker_style));
+        }
+        spans.extend(line.spans);
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+impl LiveAreaWidget for TranscriptWidget {
+    #[cfg(feature = "telemetry")]
+    fn name(&self) -> &'static str {
+        "transcript"
+    }
+
+    fn size_priority(&self) -> i32 {
+        self.tools
+            .values()
+            .map(|stream| stream.size_priority())
+            .fold(10, |acc, p| acc.min(p))
+    }
+
+    fn overflow_priority(&self) -> i32 {
+        self.tools
+            .values()
+            .map(|stream| stream.overflow_priority())
+            .fold(0, |acc, p| acc.min(p))
+    }
+
+    fn min_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        let inner = width.saturating_sub(1);
+        1u16.saturating_add(self.tools_min_height(inner, ctx))
+    }
+
+    fn flexible(&self, _ctx: &RenderContext) -> bool {
+        true
+    }
+
+    fn desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        self.desired_height(width, ctx)
+    }
+
+    fn max_height(&self, _width: u16, _ctx: &RenderContext) -> u16 {
+        u16::MAX
+    }
+
+    fn finalize(&mut self, width: u16) {
+        self.last_width = width;
+        self.rebuild_separator(width);
+        self.rebuild_response();
+        let inner = width.saturating_sub(1);
+        for stream in self.tools.values_mut() {
+            stream.finalize(inner);
+        }
+    }
+
+    fn take_overflow(
+        &mut self,
+        available_rows: u16,
+        width: u16,
+        ctx: &RenderContext,
+    ) -> Vec<Line<'static>> {
+        self.take_overflow(available_rows, width, ctx)
+    }
+
+    fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+        // Clear the region first so a shorter frame cannot leave stale cells
+        // from a previous, taller transcript.
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buf[(area.x + x, area.y + y)].reset();
+            }
+        }
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        // One-cell left margin: all bands paint inside the same inner rect so
+        // live tool output aligns with prompt and response.
+        let inner = Rect::new(
+            area.x + 1,
+            area.y,
+            area.width.saturating_sub(1),
+            area.height,
+        );
+        let width = inner.width;
+        if width == 0 {
+            return;
+        }
+
+        // Keep at least one FIFO row so the prompt is never hidden mid-turn.
+        let tool_budget = area.height.saturating_sub(1);
+        let tool_rows = self.tools_desired_height(width, ctx).min(tool_budget);
+        let fifo_budget = area.height.saturating_sub(tool_rows);
+
+        let lines = self.scrollable.visible_lines();
+        let fifo_h = if lines.is_empty() || fifo_budget == 0 {
+            0
+        } else {
+            (wrapped_height(lines, width).min(fifo_budget as usize)) as u16
+        };
+        if fifo_h > 0 {
+            let fifo_area = Rect::new(inner.x, inner.y, width, fifo_h);
+            render_wrapped_tail(lines, fifo_area, buf, fifo_h as usize);
+        }
+
+        let mut y = inner.y + fifo_h;
+        for stream in self.tools.values_mut() {
+            if y >= inner.y + area.height {
+                break;
+            }
+            let stream_rows = stream.desired_height(width, ctx);
+            if stream_rows == 0 {
+                continue;
+            }
+            let remaining = area.height.saturating_sub(y.saturating_sub(inner.y));
+            let stream_rows = stream_rows.min(remaining);
+            let tool_area = Rect::new(inner.x, y, width, stream_rows);
+            LiveAreaWidget::render(stream, tool_area, buf, ctx);
+            y += stream_rows;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "transcript_tests.rs"]
+mod tests;

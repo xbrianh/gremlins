@@ -1,3 +1,9 @@
+#[derive(Debug)]
+pub enum StoreQuery {
+    List,
+    Info { id: String },
+}
+
 /// Result of executing a slash command.
 #[derive(Debug)]
 pub enum CommandResult {
@@ -12,23 +18,17 @@ pub enum CommandResult {
         op: String,
         payload: serde_json::Value,
     },
+    /// Query local persisted state (handled by the event loop).
+    StoreQuery(StoreQuery),
+    /// Follow a run log directly from its persisted state.
+    FollowLog { id: String },
     /// Enter the full-screen gremlins watch table.
     ShowRuns,
-    /// Enter the full-screen interactive debug session.
-    Debug(String),
     /// Activate a skill by name. The TUI event loop adds it to the in-memory
     /// active set and includes it in the next chat request.
     ActivateSkill(String),
     /// List discovered skills grouped by source.
     ListSkills,
-    /// Switch the conversation target back to the home chat.
-    AttachHome,
-    /// Attach to a stage execution: switch the conversation target to the
-    /// given run's current or named stage.
-    AttachStage {
-        run_id: String,
-        stage: Option<String>,
-    },
 }
 
 /// Parse `input` (minus the leading `/`) and dispatch.
@@ -55,10 +55,7 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "new" => Some(CommandResult::RestartChat),
         "quit" => Some(CommandResult::Quit),
         "help" => Some(CommandResult::Lines(help_text())),
-        "ls" => Some(CommandResult::SocketOp {
-            op: "ls".to_string(),
-            payload: serde_json::json!({"op": "ls"}),
-        }),
+        "ls" => Some(CommandResult::StoreQuery(StoreQuery::List)),
         "launch" => {
             let definition = args.first().copied().unwrap_or("");
             if definition.is_empty() {
@@ -94,10 +91,9 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                     "usage: /info <id>".to_string(),
                 ]));
             }
-            Some(CommandResult::SocketOp {
-                op: "info".to_string(),
-                payload: serde_json::json!({"op": "info", "id": id}),
-            })
+            Some(CommandResult::StoreQuery(StoreQuery::Info {
+                id: id.to_string(),
+            }))
         }
         "artifact" => {
             let id = args.first().copied().unwrap_or("");
@@ -200,29 +196,16 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
                     "usage: /log <id>".to_string(),
                 ]));
             }
-            Some(CommandResult::SocketOp {
-                op: "log".to_string(),
-                payload: serde_json::json!({"op": "log", "id": id, "follow": true}),
-            })
+            Some(CommandResult::FollowLog { id: id.to_owned() })
         }
         "watch" => {
             if args.is_empty() {
                 Some(CommandResult::ShowRuns)
             } else {
                 Some(CommandResult::Lines(vec![
-                    "usage: /watch — select a running gremlin with Up/Down and press Ctrl+O to open or close its live log".to_string(),
+                    "usage: /watch — Up/Down move; Enter selects its chat (the only selection path); Ctrl+W or Ctrl+O toggles its live log".to_string(),
                 ]))
             }
-        }
-        "debug" => {
-            let id = args.first().copied().unwrap_or("");
-            if id.is_empty() {
-                return Some(CommandResult::Lines(vec![
-                    "> /debug".to_string(),
-                    "usage: /debug <id>".to_string(),
-                ]));
-            }
-            Some(CommandResult::Debug(id.to_string()))
         }
         "model" => {
             if args.is_empty() {
@@ -258,16 +241,6 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
             op: "compact".to_string(),
             payload: serde_json::json!({"op": "compact"}),
         }),
-        "attach" => match args.first().copied() {
-            None | Some("home") => Some(CommandResult::AttachHome),
-            Some(id) => {
-                let stage = args.get(1).copied().map(String::from);
-                Some(CommandResult::AttachStage {
-                    run_id: id.to_string(),
-                    stage,
-                })
-            }
-        },
         _ => Some(CommandResult::Lines(vec![format!(
             "unknown command: /{cmd} — type /help for available commands"
         )])),
@@ -313,26 +286,35 @@ fn help_text() -> Vec<String> {
         "  /artifact <id> <uri> [--json-path <path>] — show artifact content".to_string(),
         "  /stop <id>       — stop a gremlin".to_string(),
         "  /resume <id>     — resume a gremlin".to_string(),
-        "  /log <id>        — show gremlin log".to_string(),
-        "  /watch           — show running gremlins; ↑/↓ select, Ctrl+O toggles live log"
+        "  /log <id>        — tail and follow until the run ends".to_string(),
+        "  /watch           — show runs; ↑/↓ move, Enter selects chat, Ctrl+W/Ctrl+O toggles log"
             .to_string(),
-        "  /debug <id>      — open a full-screen interactive debug session".to_string(),
         "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
             .to_string(),
         "  /skills          — list available operator skills".to_string(),
         "  /skill <name>    — activate a skill for the chat session".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
-        "  /attach [id] [stage] — attach to a stage execution; /attach home to return to chat"
-            .to_string(),
         "  /chat            — chat is always active (type directly)".to_string(),
-        "  /clear, /new     — restart chat".to_string(),
+        "selected conversation:".to_string(),
+        "  Watch Enter is the only selection path; it observes a concrete invocation without pausing.".to_string(),
+        "  Bus selection does not pause or open input; an exact agent invocation enables the composer.".to_string(),
+        "  Native input binds lazily on submission; receipts report delivery separately from bus output.".to_string(),
+        "  Ordinary text corrects the exact agent execution; exec stages are read-only.".to_string(),
+        "  /pause           — pause the selected execution.".to_string(),
+        "  /step, /continue — single-step the selected execution (one turn).".to_string(),
+        "  /resume-execution — resume the selected execution autonomously (bare command only).".to_string(),
+        "  /quit            — resume the selected execution autonomously.".to_string(),
+        "  /quit <reason>   — bail the selected execution with a reason.".to_string(),
+        "  /bail <reason>   — alias for /quit <reason>.".to_string(),
+        "  Explicit run controls: /stop <id>, /resume <id> (watch: s/r).".to_string(),
+        "  /clear, /new     — restart only the selected session chat".to_string(),
         "  /help            — show this help".to_string(),
-        "  /quit            — exit".to_string(),
+        "  /quit            — outside a selected execution, exit the TUI".to_string(),
         "".to_string(),
         "chat auto-compaction is disabled (GREMLINS_COMPACTION_THRESHOLD_TOKENS=18446744073709551615);".to_string(),
         "  set GREMLINS_COMPACTION_THRESHOLD_TOKENS=<tokens> to enable it".to_string(),
         "keybindings:".to_string(),
-        "  Ctrl+C           — clear / cancel; repeat within 1s to exit".to_string(),
+        "  Ctrl+C           — active session chat: soft interrupt, repeat within 1s hard cancels; otherwise repeat to exit".to_string(),
         "  Ctrl+D (empty)   — exit".to_string(),
         "  Ctrl+L           — redraw screen".to_string(),
         "  Ctrl+W           — enter the watch screen; in /watch: toggle the selected gremlin's live log"
@@ -340,11 +322,13 @@ fn help_text() -> Vec<String> {
         "  Ctrl+O           — in /watch: open or close the selected gremlin's live log"
             .to_string(),
         "  j/k/Up/Down      — in /watch: move the gremlin selection".to_string(),
-        "  Enter             — in /watch: open the selected gremlin's chat"
+        "  Enter            — start an idle session chat turn, or send a correction to the selected execution".to_string(),
+        "  Esc              — dismiss a correction draft without interrupting its turn".to_string(),
+        "  Enter             — in /watch: observe the selected gremlin's chat without pausing"
             .to_string(),
         "  s                 — in /watch: stop the selected gremlin".to_string(),
         "  r                 — in /watch: resume the selected gremlin".to_string(),
-        "  Esc              — in /watch: close the live log first, then return to chat; otherwise clear/cancel"
+        "  Esc              — in /watch: close the live log first, then return to chat; otherwise dismiss draft"
             .to_string(),
         "  Ctrl+G           — open external editor".to_string(),
         "  Tab              — complete filepaths (Shift+Tab cycles back)".to_string(),
@@ -359,6 +343,40 @@ mod tests {
 
     /// Drift check with the chat system prompt's TUI self-knowledge section.
     /// `/help` and the agent prompt must enumerate the same command names.
+    #[test]
+    fn log_starts_local_follow() {
+        assert!(matches!(
+            dispatch("/log run-123"),
+            Some(CommandResult::FollowLog { id }) if id == "run-123"
+        ));
+    }
+
+    #[test]
+    fn ls_builds_local_store_query() {
+        assert!(matches!(
+            dispatch("/ls"),
+            Some(CommandResult::StoreQuery(StoreQuery::List))
+        ));
+    }
+
+    #[test]
+    fn info_with_id_builds_local_store_query() {
+        assert!(matches!(
+            dispatch("/info gr-x"),
+            Some(CommandResult::StoreQuery(StoreQuery::Info { id })) if id == "gr-x"
+        ));
+    }
+
+    #[test]
+    fn info_without_id_prints_usage() {
+        match dispatch("/info") {
+            Some(CommandResult::Lines(lines)) => {
+                assert_eq!(lines, vec!["> /info", "usage: /info <id>"]);
+            }
+            other => panic!("expected usage lines, got {other:?}"),
+        }
+    }
+
     #[test]
     fn help_text_lists_all_tui_slash_commands() {
         let commands: Vec<String> = help_text()
@@ -376,17 +394,20 @@ mod tests {
             "/resume",
             "/log",
             "/watch",
-            "/debug",
             "/model",
             "/skills",
             "/skill",
             "/compact",
-            "/attach",
             "/chat",
             "/clear",
             "/new",
             "/help",
             "/quit",
+            "/continue",
+            "/pause",
+            "/step",
+            "/resume-execution",
+            "/bail",
         ];
 
         for cmd in help_names {
@@ -398,10 +419,46 @@ mod tests {
     }
 
     #[test]
+    fn help_text_distinguishes_selected_controls_from_session_chat_and_run_controls() {
+        let text = help_text().join("\n");
+        assert!(!text.contains("session_chat"));
+        for expected in [
+            "/step, /continue — single-step the selected execution (one turn)",
+            "/pause           — pause the selected execution",
+            "/resume-execution — resume the selected execution autonomously (bare command only)",
+            "/quit            — resume the selected execution autonomously",
+            "/quit <reason>   — bail the selected execution with a reason",
+            "/bail <reason>   — alias for /quit <reason>",
+            "/quit            — outside a selected execution, exit the TUI",
+            "Explicit run controls: /stop <id>, /resume <id> (watch: s/r)",
+            "/clear, /new     — restart only the selected session chat",
+            "active session chat:",
+            "idle session chat turn",
+        ] {
+            assert!(text.contains(expected), "/help must explain {expected}");
+        }
+    }
+
+    #[test]
     fn help_text_editor_hint_describes_real_external_editor() {
         let text = help_text().join("\n");
         assert!(text.contains("Ctrl+G") && text.contains("external editor"));
         assert!(!text.contains("(stub)"));
+    }
+
+    #[test]
+    fn help_describes_bus_selection_and_lazy_input() {
+        let text = help_text().join("\n");
+        for expected in [
+            "concrete invocation",
+            "exact agent invocation enables the composer",
+            "binds lazily",
+            "receipts",
+            "Watch Enter is the only selection path",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        assert!(!text.contains("pause-on-entry"));
     }
 
     fn artifact_socket_op(input: &str) -> Option<(String, serde_json::Value)> {

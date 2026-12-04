@@ -10,6 +10,7 @@ use crate::artifacts::uri::Uri;
 use crate::definition::Agent;
 use crate::executor::state::StateStore;
 use crate::executor::vars;
+use crate::executor::RunError;
 
 /// Hidden, programmatic-only option key that disables tool-path sandboxing for
 /// a stage's agent loop. Not part of `FRAMEWORK_KEYS`, not documented in any
@@ -81,6 +82,27 @@ pub enum AgentError {
     },
     #[error("agent {name}: {detail}")]
     Generic { name: String, detail: String },
+}
+
+pub(crate) fn agent_prepare_err(error: AgentError, name: &str) -> RunError {
+    match error {
+        AgentError::Resolve {
+            source: ResolveError::MissingArtifact(key),
+            ..
+        } => RunError::Bail {
+            reason: format!("artifact not bound: {key:?}"),
+        },
+        other => RunError::stage_failed(name, other),
+    }
+}
+
+pub(crate) fn agent_commit_err(error: AgentError, name: &str) -> RunError {
+    match error {
+        AgentError::MissingArtifact { .. } => RunError::Bail {
+            reason: error.to_string(),
+        },
+        other => RunError::stage_failed(name, other),
+    }
 }
 
 impl From<ResolveError> for AgentError {
@@ -213,7 +235,7 @@ pub async fn prepare_agent(
 
     let done_check = agent
         .options
-        .get(crate::executor::dsl_done::DONE_CHECK_KEY)
+        .get(crate::stage_spec::constants::DONE_CHECK_KEY)
         .and_then(|v| v.as_str())
         .filter(|c| !c.trim().is_empty())
         .map(|raw| {
@@ -989,7 +1011,7 @@ mod tests {
             name: "test".to_string(),
             prompts: vec![],
             options: HashMap::from([(
-                crate::executor::dsl_done::DONE_CHECK_KEY.to_string(),
+                crate::stage_spec::constants::DONE_CHECK_KEY.to_string(),
                 serde_json::json!(command),
             )]),
             interpolation_map: HashMap::new(),

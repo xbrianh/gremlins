@@ -9,24 +9,26 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use tokio::sync::{mpsc, oneshot, watch, RwLock};
+use tokio::sync::{oneshot, watch, RwLock};
 
 use serde_json::{Map, Value};
 
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
+use crate::executor::accounting::AccountingCollector;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::state;
 use crate::executor::str_field;
 
 use super::lifecycle::reap_client_for;
-use super::lifecycle::LogRelay;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
-use super::pending_scope::{PendingScopeGuard, PendingScopes};
-use gremlins_magic_bus::{emit_event, init_bus, subscribe_run};
-use gremlins_magic_bus::{EventKind, ReceiverHalf, Subscriber};
+use super::lifecycle::{LogRelay, LogWriter};
+#[cfg(test)]
+use super::pending_scope::PendingScopeGuard;
+use super::pending_scope::PendingScopes;
+use crate::events::{emit_event, EventKind, Subscriber};
 
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
@@ -34,22 +36,21 @@ pub(crate) struct RunHandle {
     pub cancel: Arc<CancelToken>,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub aborted: Arc<AtomicBool>,
+    pub accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
+    producer_done: Vec<oneshot::Receiver<()>>,
     #[allow(dead_code)]
     pub state_tx: watch::Sender<RunState>,
     /// Interactive handle (supervisor → agent loop).
     pub interactive: InteractiveHandle,
-    /// State store handle — stored so handle_status / handle_info / handle_ls
-    /// can read state directly for live gremlins whose state may be in a
+    /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::StateStore + Send + Sync>,
-    /// Flush barrier for the log writer: a follower that wants to read
-    /// persisted history can request a flush and wait for the ack before
-    /// opening the log blob, so that pre-subscription events are visible.
-    pub log_flush: Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
+    /// Owns the log writer so finish and stop paths can drain and join it.
+    pub log_writer: Option<LogWriter>,
     /// Bus subscriber for the run's lossless log-writer subscription.
     /// Held so finish and stop paths can unregister it, preventing the run's
     /// log task, blocking writer, and state store from living until daemon exit.
-    pub log_sub: Option<gremlins_magic_bus::Subscriber<EventKind>>,
+    pub log_sub: Option<Subscriber<EventKind>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -65,20 +66,9 @@ pub(crate) struct RunState {
 /// The state store handle a live run exposes to the query ops.
 pub(crate) type StoreHandle = Arc<dyn state::StateStore + Send + Sync>;
 
-/// Flush barrier for a run's log writer.
-pub(crate) type LogFlushHandle = mpsc::UnboundedSender<oneshot::Sender<()>>;
-
 /// What `stop_run` hands back when the id was live: the run's state
-/// broadcaster so the caller can finish `terminate_and_reap`.
+/// broadcaster so the caller can finish client cleanup.
 pub(crate) type StoppedRun = watch::Sender<RunState>;
-
-/// Result of `get_run_log_flush_and_subscribe`: flush handle, bus
-/// subscriber, and receiver for log follow.
-pub(crate) type FlushAndSubscribe = (
-    LogFlushHandle,
-    Subscriber<EventKind>,
-    ReceiverHalf<EventKind>,
-);
 
 // ── LaunchResult ──────────────────────────────────────────────────────
 
@@ -88,6 +78,49 @@ pub(crate) type FlushAndSubscribe = (
 pub(crate) struct LaunchResult {
     pub state_rx: watch::Receiver<RunState>,
     pub gremlin_rx: oneshot::Receiver<Gremlin>,
+}
+
+type ControllerOwners = Arc<Mutex<HashMap<(String, String), Arc<()>>>>;
+
+#[derive(Default)]
+struct ControllerClaims {
+    owners: ControllerOwners,
+}
+
+/// Exclusive controller ownership for one exact execution.
+pub(crate) struct ControllerClaim {
+    owners: ControllerOwners,
+    key: (String, String),
+    token: Arc<()>,
+}
+
+impl ControllerClaims {
+    fn claim(&self, run_id: &str, stage_run_id: &str) -> Result<ControllerClaim, &'static str> {
+        let key = (run_id.to_owned(), stage_run_id.to_owned());
+        let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+        if owners.contains_key(&key) {
+            return Err("controller_busy");
+        }
+        let token = Arc::new(());
+        owners.insert(key.clone(), token.clone());
+        Ok(ControllerClaim {
+            owners: self.owners.clone(),
+            key,
+            token,
+        })
+    }
+}
+
+impl Drop for ControllerClaim {
+    fn drop(&mut self) {
+        let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+        if owners
+            .get(&self.key)
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            owners.remove(&self.key);
+        }
+    }
 }
 
 // ── RunRegistry ─────────────────────────────────────────────────────────
@@ -107,6 +140,7 @@ pub(crate) struct RunRegistry {
     chat_seq: RwLock<usize>,
     /// Live pending-output scopes (in memory only, never serialized).
     pending_scopes: PendingScopes,
+    controller_claims: ControllerClaims,
 }
 
 /// Pure helper shared with `state_view`: extract a human-readable definition
@@ -133,14 +167,30 @@ impl RunRegistry {
             id_locks: RwLock::new(HashMap::new()),
             chat_seq: RwLock::new(0),
             pending_scopes: PendingScopes::default(),
+            controller_claims: ControllerClaims::default(),
         }
     }
 
-    /// Open a pending-output scope for one producer invocation of `run_id`.
+    pub(crate) fn claim_controller(
+        &self,
+        run_id: &str,
+        stage_run_id: &str,
+    ) -> Result<ControllerClaim, &'static str> {
+        self.controller_claims.claim(run_id, stage_run_id)
+    }
+
+    /// Shared pending-output capability, without access to run management.
+    pub(crate) fn pending_scopes(&self) -> PendingScopes {
+        self.pending_scopes.clone()
+    }
+
+    /// Test-only wrapper for opening a scope through the registry.
+    /// Production producers use the narrow `PendingScopes` capability.
     /// `checkout_root` and `outputs` must come from executor-side preparation,
     /// never from a socket request. Destinations are resolved paths beneath
     /// that checkout (not URI-derived paths). Keep the guard with the producer
     /// invocation; dropping it on any exit, including cancellation, revokes it.
+    #[cfg(test)]
     pub(crate) fn open_pending_scope(
         &self,
         run_id: &str,
@@ -236,29 +286,6 @@ impl RunRegistry {
         })
     }
 
-    /// Return the current execution nonce for a run, or `None` if the run
-    /// is not live.
-    pub(crate) async fn get_run_nonce(&self, id: &str) -> Option<u64> {
-        self.runs
-            .read()
-            .await
-            .get(id)
-            .map(|handle| handle.interactive.target().nonce())
-    }
-
-    /// Combined liveness check + bus subscribe under one lock guard.
-    pub(crate) async fn get_run_log_flush_and_subscribe(
-        &self,
-        id: &str,
-    ) -> Option<FlushAndSubscribe> {
-        self.runs.read().await.get(id).and_then(|handle| {
-            handle.log_flush.clone().map(|flush| {
-                let (sub, rx) = subscribe_run(id);
-                (flush, sub, rx)
-            })
-        })
-    }
-
     /// Swap a run's cancel token. Returns `true` if the id was live.
     pub(crate) async fn set_run_cancel(&self, id: &str, cancel: Arc<CancelToken>) -> bool {
         let mut runs = self.runs.write().await;
@@ -269,19 +296,6 @@ impl RunRegistry {
             }
             None => false,
         }
-    }
-
-    /// List live run ids and their stores atomically.
-    pub(crate) async fn list_run_stores_with_ids(
-        &self,
-    ) -> (Vec<String>, Vec<(String, StoreHandle)>) {
-        let runs = self.runs.read().await;
-        let ids: Vec<String> = runs.keys().cloned().collect();
-        let stores: Vec<(String, StoreHandle)> = runs
-            .iter()
-            .map(|(id, handle)| (id.clone(), handle.store.clone()))
-            .collect();
-        (ids, stores)
     }
 
     // ── Id locks ────────────────────────────────────────────────────────
@@ -301,7 +315,9 @@ impl RunRegistry {
 
     // ── Chat ids ────────────────────────────────────────────────────────
 
-    /// Reserve a `chat-{seq:04x}` id not present in the live run map.
+    /// Allocate a unique `chat-{seq:04x}` id not present in the live run map.
+    /// The monotonic sequence reserves identity only; no run or disk state is
+    /// created. Callers track session ownership through `chat_ids`.
     pub(crate) async fn reserve_chat_id(&self) -> String {
         loop {
             let candidate = {
@@ -316,23 +332,60 @@ impl RunRegistry {
         }
     }
 
+    /// Bind before spawning an externally owned chat stage. On false, do not
+    /// start it. Move the matching sender into the stage task, dropping it only
+    /// after production ends (including panic/abort), not during runner cleanup.
+    pub(crate) async fn bind_run_producer(&self, id: &str, done: oneshot::Receiver<()>) -> bool {
+        let mut runs = self.runs.write().await;
+        let Some(handle) = runs.get_mut(id) else {
+            return false;
+        };
+        handle.producer_done.retain_mut(|receiver| {
+            matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            )
+        });
+        handle.producer_done.push(done);
+        true
+    }
+
     // ── Stop ────────────────────────────────────────────────────────────
 
     /// Stop a run: remove from map, cancel/abort task, publish terminal state,
     /// release log subscription. Returns `None` when the id was not live.
     pub(crate) async fn stop_run(&self, id: &str) -> Option<StoppedRun> {
-        let mut runs = self.runs.write().await;
-        let handle = runs.remove(id)?;
-
-        handle.cancel.cancel();
-        if let Some(task) = &handle.task {
-            task.abort();
-        }
+        // Completion callbacks also acquire the map lock. Never join while holding it.
+        let mut handle = self.runs.write().await.remove(id)?;
         handle.aborted.store(true, Ordering::Relaxed);
-
+        handle.cancel.cancel();
+        if let Some(task) = handle.task.take() {
+            task.abort();
+            if let Err(error) = task.await {
+                if !error.is_cancelled() {
+                    super::lifecycle::record_run_error(id, &handle.store, &error.to_string());
+                }
+            }
+        }
+        // Chat stages have no registry-owned task. Unwind them before the cut.
+        for producer in handle.producer_done.drain(..) {
+            let _ = producer.await;
+        }
+        if let Some(collector) = handle.accounting.get() {
+            if let Err(error) = collector.flush().await {
+                super::lifecycle::record_run_error(
+                    id,
+                    &handle.store,
+                    &format!("accounting flush failed: {error}"),
+                );
+            }
+        }
+        handle.log_sub = None;
+        if let Some(writer) = handle.log_writer.take() {
+            writer.close().await;
+        }
+        handle.store.write_terminal_state(1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
-
-        release_log_sub(&handle);
 
         Some(handle.state_tx.clone())
     }
@@ -340,17 +393,7 @@ impl RunRegistry {
     /// Stop a child run and run the full reap path: terminal state, store write,
     /// and backend resource cleanup. A no-op when the id was not live.
     pub(crate) async fn stop_and_reap(self: &Arc<Self>, id: &str) {
-        let store = self.get_run_store(id).await;
-        if let Some(state_tx) = self.stop_run(id).await {
-            let _ = state_tx.send(RunState {
-                id: id.to_string(),
-                status: "stopped".to_string(),
-                stage: String::new(),
-                started_at: String::new(),
-            });
-            if let Some(store) = store {
-                store.write_terminal_state(1);
-            }
+        if self.stop_run(id).await.is_some() {
             reap_client_for(id);
         }
     }
@@ -396,7 +439,8 @@ impl RunRegistry {
             common.aborted,
             common.interactive,
             common.store,
-            common.log_flush,
+            common.accounting,
+            common.log_writer,
             common.log_sub,
             initial,
         )
@@ -451,7 +495,8 @@ impl RunRegistry {
                 common.aborted,
                 common.interactive,
                 common.store,
-                common.log_flush,
+                common.accounting,
+                common.log_writer,
                 common.log_sub,
                 initial,
             )
@@ -479,11 +524,15 @@ impl RunRegistry {
     ) -> Gremlin {
         let common = launch_common(self, &mut gremlin, None);
 
+        let old = self.runs.write().await.remove(&id);
+        if let Some(mut old) = old {
+            old.log_sub = None;
+            if let Some(writer) = old.log_writer.take() {
+                writer.close().await;
+            }
+        }
         {
             let mut runs = self.runs.write().await;
-            if let Some(old) = runs.remove(&id) {
-                release_log_sub(&old);
-            }
             insert_run_entry_inner(
                 &mut runs,
                 id.clone(),
@@ -492,7 +541,8 @@ impl RunRegistry {
                 common.aborted,
                 common.interactive,
                 common.store,
-                common.log_flush,
+                common.accounting,
+                common.log_writer,
                 common.log_sub,
                 RunState {
                     id: id.clone(),
@@ -514,8 +564,8 @@ impl RunRegistry {
 
     // ── Run completion (self-cleanup, called from spawned run tasks) ────
 
-    /// Handle a completed run: remove the map entry, publish the terminal state,
-    /// emit the event, release the log subscription, and check idle shutdown.
+    /// Drain logs and persist terminal state before removing the run, then
+    /// publish completion and check idle shutdown.
     pub(super) async fn handle_run_finished(
         self: &Arc<Self>,
         id: String,
@@ -523,11 +573,20 @@ impl RunRegistry {
         notify_shutdown: bool,
     ) {
         let mut runs = self.runs.write().await;
-        let Some(handle) = runs.remove(&id) else {
+        let Some(handle) = runs.get_mut(&id) else {
             // A stop won the race; it already published the terminal state.
             return;
         };
 
+        // Keep liveness and terminal persistence behind the same map lock.
+        // Observers must not resume a run while its completion writes are pending.
+        handle.log_sub = None;
+        if let Some(writer) = handle.log_writer.take() {
+            writer.close().await;
+        }
+        handle.store.write_terminal_state(result);
+        let handle = runs.remove(&id).expect("completed run remains registered");
+        drop(runs);
         let _ = handle.state_tx.send(terminal_state(
             &id,
             if result == 0 { "done" } else { "stopped" },
@@ -546,10 +605,7 @@ impl RunRegistry {
             });
         }
 
-        release_log_sub(&handle);
-
         if notify_shutdown {
-            drop(runs);
             self.check_idle();
         }
     }
@@ -586,7 +642,8 @@ impl RunRegistry {
         aborted: Arc<AtomicBool>,
         interactive: InteractiveHandle,
         store: StoreHandle,
-        log_flush: Option<LogFlushHandle>,
+        accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
+        log_writer: Option<LogWriter>,
         log_sub: Option<Subscriber<EventKind>>,
         initial_state: RunState,
     ) -> watch::Receiver<RunState> {
@@ -599,7 +656,8 @@ impl RunRegistry {
             aborted,
             interactive,
             store,
-            log_flush,
+            accounting,
+            log_writer,
             log_sub,
             initial_state,
         )
@@ -613,7 +671,8 @@ struct LaunchCommon {
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     store: StoreHandle,
-    log_flush: Option<LogFlushHandle>,
+    accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
+    log_writer: Option<LogWriter>,
     log_sub: Option<Subscriber<EventKind>>,
 }
 
@@ -623,8 +682,9 @@ fn launch_common(
     relay: Option<LogRelay>,
 ) -> LaunchCommon {
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
-    let (interactive, log_flush, log_sub) = setup_gremlin_channels(gremlin, relay);
+    let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin, relay);
     let store = gremlin.state.store_handle();
+    let accounting = Arc::clone(&gremlin.accounting);
     let cancel = gremlin.cancel_token.clone();
     let aborted = Arc::new(AtomicBool::new(false));
     LaunchCommon {
@@ -632,7 +692,8 @@ fn launch_common(
         aborted,
         interactive,
         store,
-        log_flush: Some(log_flush),
+        accounting,
+        log_writer: Some(log_writer),
         log_sub: Some(log_sub),
     }
 }
@@ -695,7 +756,8 @@ fn insert_run_entry_inner(
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     store: StoreHandle,
-    log_flush: Option<LogFlushHandle>,
+    accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
+    log_writer: Option<LogWriter>,
     log_sub: Option<Subscriber<EventKind>>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
@@ -709,15 +771,182 @@ fn insert_run_entry_inner(
             state_tx,
             interactive,
             store,
-            log_flush,
+            accounting,
+            producer_done: Vec::new(),
+            log_writer,
             log_sub,
         },
     );
     state_rx
 }
 
-fn release_log_sub(handle: &RunHandle) {
-    if let Some(ref sub) = handle.log_sub {
-        init_bus().unsubscribe(sub);
+#[cfg(test)]
+mod controller_claim_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn simultaneous_claims_have_exactly_one_winner() {
+        let (tx, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(tx));
+        let start = Arc::new(Barrier::new(16));
+        let finish = Arc::new(Barrier::new(16));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let registry = registry.clone();
+                let start = start.clone();
+                let finish = finish.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let claim = registry.claim_controller("run", "stage");
+                    let won = claim.is_ok();
+                    if !won {
+                        assert_eq!(claim.err(), Some("controller_busy"));
+                    }
+                    finish.wait();
+                    won
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .filter_map(|w| w.join().ok())
+                .filter(|won| *won)
+                .count(),
+            1
+        );
+        assert!(registry.claim_controller("run", "stage").is_ok());
+    }
+
+    #[test]
+    fn claims_are_exact_and_release_on_unwind() {
+        let claims = ControllerClaims::default();
+        let first = claims.claim("run", "stage").unwrap();
+        let successor = claims.claim("run", "next").unwrap();
+        let other_run = claims.claim("other", "stage").unwrap();
+        assert!(claims.claim("run", "stage").is_err());
+        drop(first);
+        assert!(claims.claim("run", "stage").is_ok());
+        drop((successor, other_run));
+        let _ = std::panic::catch_unwind(|| {
+            let _claim = claims.claim("run", "stage").unwrap();
+            panic!("cancel controller");
+        });
+        assert!(claims.claim("run", "stage").is_ok());
+    }
+
+    #[test]
+    fn stale_guard_cannot_release_replacement() {
+        let claims = ControllerClaims::default();
+        let stale = claims.claim("run", "stage").unwrap();
+        claims.owners.lock().unwrap().remove(&stale.key);
+        let replacement = claims.claim("run", "stage").unwrap();
+        drop(stale);
+        assert_eq!(claims.claim("run", "stage").err(), Some("controller_busy"));
+        drop(replacement);
+        assert!(claims.claim("run", "stage").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod accounting_barrier_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_waits_for_external_chat_producer_without_holding_registry_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::chat::create_chat_gremlin(
+            "accounting-chat-barrier",
+            &model,
+            "helpful",
+            root.path(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let id = gremlin.id.to_string();
+        let cancel = CancelToken::new();
+        let _gremlin = registry
+            .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
+            .await;
+        let mut state = registry
+            .runs
+            .read()
+            .await
+            .get(&id)
+            .unwrap()
+            .state_tx
+            .subscribe();
+        let (done_tx, done_rx) = oneshot::channel();
+        assert!(registry.bind_run_producer(&id, done_rx).await);
+        let stopping = {
+            let registry = registry.clone();
+            let id = id.clone();
+            tokio::spawn(async move { registry.stop_run(&id).await })
+        };
+        cancel.cancelled().await;
+        assert!(!stopping.is_finished());
+        assert_eq!(state.borrow().status, "running");
+        // Also proves stop released its map lock before awaiting the producer.
+        assert!(!registry.contains_run(&id).await);
+        let (_, late_rx) = oneshot::channel();
+        assert!(!registry.bind_run_producer(&id, late_rx).await);
+        drop(done_tx); // panic/abort releases the barrier by sender destruction.
+        tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
+            .await
+            .unwrap()
+            .unwrap();
+        state.changed().await.unwrap();
+        assert_eq!(state.borrow().status, "stopped");
+    }
+
+    #[tokio::test]
+    async fn stop_joins_producer_before_publishing_terminal() {
+        struct OnDrop(Arc<AtomicBool>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::chat::create_chat_gremlin(
+            "accounting-stop-barrier",
+            &model,
+            "helpful",
+            root.path(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let id = gremlin.id.to_string();
+        let _gremlin = registry
+            .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
+            .await;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = OnDrop(dropped.clone());
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let mut state = {
+            let mut runs = registry.runs.write().await;
+            let handle = runs.get_mut(&id).unwrap();
+            handle.task = Some(task);
+            handle.state_tx.subscribe()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), registry.stop_run(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        state.changed().await.unwrap();
+        assert_eq!(state.borrow().status, "stopped");
+        assert!(!registry.contains_run(&id).await);
     }
 }

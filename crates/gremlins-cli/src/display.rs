@@ -1,8 +1,50 @@
 //! Shared table-rendering helpers: display-width-aware truncation and
 //! terminal-width-aware LAUNCH-column clamping used by both the CLI
-//! (`print_table`) and the TUI (`format_ls_response`).
+//! (`print_table`) and the TUI (`store_queries::format_listings`).
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub(crate) const LAUNCH_COL: usize = 5;
+pub(crate) const COL_GAP: usize = 2;
+
+#[derive(Clone, Copy)]
+pub(crate) enum FinalColumn {
+    Pad,
+    Verbatim,
+}
+
+/// Compute widths and clamp LAUNCH once, then render one line at a time.
+pub(crate) fn render_table<'a>(
+    headers: &'a [&'a str],
+    rows: &'a mut [Vec<String>],
+    term_width: Option<usize>,
+    final_column: FinalColumn,
+) -> impl Iterator<Item = String> + 'a {
+    let mut widths = compute_display_widths(headers, rows);
+    clamp_launch_column(&mut widths, rows, LAUNCH_COL, COL_GAP, term_width);
+    let gap = " ".repeat(COL_GAP);
+    let last = widths.len().saturating_sub(1);
+    let render_row = move |cells: Vec<&str>| {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                if i == last && matches!(final_column, FinalColumn::Verbatim) {
+                    (*cell).to_owned()
+                } else {
+                    pad_to_display_width(cell, widths.get(i).copied().unwrap_or(0))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(&gap)
+    };
+    std::iter::once(headers.to_vec())
+        .chain(
+            rows.iter()
+                .map(|row| row.iter().map(String::as_str).collect()),
+        )
+        .map(render_row)
+}
 
 /// Display width of the Unicode ellipsis character (`…`, U+2026).
 pub(crate) const ELLIPSIS_DISPLAY_WIDTH: usize = 1;
@@ -169,6 +211,77 @@ pub(crate) fn clamp_launch_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_preserves_verbatim_final_cells_and_empty_cell_separator() {
+        let mut rows = vec![
+            vec!["界".into(), "x \t".into()],
+            vec!["a".into(), String::new()],
+            vec!["b".into(), "long".into()],
+        ];
+        let mut lines = render_table(&["ID", "END "], &mut rows, None, FinalColumn::Verbatim);
+        assert_eq!(lines.next().as_deref(), Some("ID  END "));
+        assert_eq!(lines.next().as_deref(), Some("界  x \t"));
+        assert_eq!(lines.next().as_deref(), Some("a   "));
+        assert_eq!(lines.next().as_deref(), Some("b   long"));
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn renderer_aligns_unicode_and_pads_final_column() {
+        let mut rows = vec![
+            vec!["界".into(), "x".into()],
+            vec!["a".into(), "long".into()],
+        ];
+        assert_eq!(
+            render_table(&["ID", "END"], &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
+            vec!["ID  END ", "界  x   ", "a   long"]
+        );
+    }
+
+    #[test]
+    fn renderer_renders_headers_without_rows() {
+        assert_eq!(
+            render_table(&["ID", "END"], &mut [], Some(80), FinalColumn::Pad).collect::<Vec<_>>(),
+            vec!["ID  END"]
+        );
+    }
+
+    #[test]
+    fn renderer_clamps_launch_and_preserves_other_columns() {
+        let headers = ["A", "B", "C", "D", "E", "LAUNCH", "Z"];
+        let mut rows = vec![vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+            "abcdefghi".into(),
+            "z".into(),
+        ]];
+        assert_eq!(
+            render_table(&headers, &mut rows, Some(25), FinalColumn::Pad).collect::<Vec<_>>(),
+            vec!["A  B  C  D  E  LAUNCH   Z", "a  b  c  d  e  abcdef…  z"]
+        );
+        assert_eq!(rows[0][LAUNCH_COL], "abcdef…");
+    }
+
+    #[test]
+    fn renderer_does_not_clamp_without_terminal_width() {
+        let headers = ["A", "B", "C", "D", "E", "LAUNCH"];
+        let mut rows = vec![vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into(),
+            "abcdefghi".into(),
+        ]];
+        assert_eq!(
+            render_table(&headers, &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
+            vec!["A  B  C  D  E  LAUNCH   ", "a  b  c  d  e  abcdefghi"]
+        );
+    }
 
     // ── pad_to_display_width ──
 

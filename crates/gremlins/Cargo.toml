@@ -10,12 +10,12 @@ crate-type = ["rlib"]
 [features]
 # Internal endpoint routing for CLI acceptance tests.
 copilot-test-support = []
-# In-process supervisor fixture for scoped artifact CLI acceptance tests.
-artifact-test-support = []
+# Persisted fixtures for cross-crate store-query tests.
+store-test-support = []
 
 [dependencies]
 libc = "0.2"
-tokio = { version = "1", features = ["process", "time", "rt", "sync", "io-util", "macros"] }
+tokio = { version = "1", features = ["process", "time", "rt", "sync", "io-util", "macros", "net"] }
 shlex = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +34,7 @@ bytes = "1"
 azure_identity = { version = "=1.1.0-beta.1", default-features = false, features = ["tokio", "reqwest_rustls"] }
 azure_core = "1.2.0-beta.1"
 thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
 log = { version = "0.4", features = ["std"] }
 dirs = "6"
 tempfile = "3"

@@ -1,0 +1,245 @@
+//! Read-only presentation state shared by the screen and its widgets.
+
+use std::collections::HashMap;
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Identifies a conversation target in the TUI.
+///
+/// The session chat is an aggregate run; `/clear` replaces its run identity.
+/// An invocation is pinned by run id, stage, and stage-run id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// An aggregate run conversation, distinct from any invocation.
+    Run { run_id: String },
+    /// A pinned invocation, never a replacement with the same stage name.
+    Invocation {
+        run_id: String,
+        stage: String,
+        stage_run_id: String,
+    },
+}
+
+impl Target {
+    /// Short label for display in the info bar.
+    #[allow(dead_code)] // Retained as part of the app-facing Target interface.
+    pub fn label(&self) -> String {
+        match self {
+            Target::Run { run_id } => run_id.clone(),
+            Target::Invocation {
+                run_id,
+                stage,
+                stage_run_id,
+            } => format!("{run_id}:{stage}:{stage_run_id}"),
+        }
+    }
+}
+
+/// One lifecycle-confirmed stage invocation. Keys are opaque watch selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveExecution {
+    pub run_id: String,
+    pub stage: String,
+    pub stage_type: String,
+    pub stage_run_id: String,
+}
+
+impl LiveExecution {
+    pub fn target(&self) -> Target {
+        Target::Invocation {
+            run_id: self.run_id.clone(),
+            stage: self.stage.clone(),
+            stage_run_id: self.stage_run_id.clone(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        format!(
+            "invocation:{}",
+            serde_json::json!([self.run_id, self.stage, self.stage_run_id])
+        )
+    }
+}
+
+/// Daemon-derived run presentation data shared by the app and runs view.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveRun {
+    pub status: String,
+    pub stage: String,
+    pub sub_stage: String,
+    pub definition: String,
+    pub project: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub turns: Option<usize>,
+    pub cost_usd: Option<f64>,
+    pub last_prompt_tokens: Option<u64>,
+    pub last_cached_input_tokens: Option<u64>,
+}
+
+impl ActiveRun {
+    pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
+        self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
+        self.reasoning_tokens = usage.reasoning_tokens.or(self.reasoning_tokens);
+        self.cached_input_tokens = usage.cached_input_tokens.or(self.cached_input_tokens);
+        self.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .or(self.cache_creation_input_tokens);
+        self.turns = usage
+            .turns
+            .and_then(|turns| usize::try_from(turns).ok())
+            .or(self.turns);
+        self.cost_usd = usage.cost_usd.or(self.cost_usd);
+    }
+
+    pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
+        self.prompt_tokens = None;
+        self.completion_tokens = None;
+        self.reasoning_tokens = None;
+        self.cached_input_tokens = None;
+        self.cache_creation_input_tokens = None;
+        self.turns = Some(0);
+        // Intentionally retain cost when the snapshot omits it, as on_token_usage does.
+        self.merge_usage(usage);
+    }
+
+    pub fn new(status: impl Into<String>) -> Self {
+        Self {
+            status: status.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationStatus {
+    Idle,
+    ReadOnly,
+    Running,
+    Paused,
+    Ended,
+}
+
+impl ConversationStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::ReadOnly => "read-only",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+/// Stable identifiers and optional human-readable conversation descriptions.
+#[derive(Default)]
+pub struct ConversationIdentity {
+    pub run_id: String,
+    pub definition: Option<String>,
+    pub stage: Option<String>,
+    pub stage_run_id: Option<String>,
+}
+
+impl ConversationIdentity {
+    fn label_with(&self, fitted_definition: &str, fitted_stage: &str) -> String {
+        let mut label = String::from("Gremlin: ");
+        if !fitted_definition.is_empty() {
+            label.push_str(fitted_definition);
+            label.push_str(" · ");
+        }
+        label.push_str(&self.run_id);
+        if !fitted_stage.is_empty() || self.stage_run_id.is_some() {
+            label.push_str(" / ");
+            label.push_str(fitted_stage);
+            if let Some(id) = &self.stage_run_id {
+                if !fitted_stage.is_empty() {
+                    label.push_str(" · ");
+                }
+                label.push_str(id);
+            }
+        }
+        label
+    }
+
+    /// Sacrifice descriptions before allowing the terminal to clip stable IDs.
+    pub(super) fn fitted_label(&self, width: usize) -> String {
+        fn prefixes(text: &str) -> Vec<(usize, usize)> {
+            let mut columns = 0;
+            text.grapheme_indices(true)
+                .map(|(start, grapheme)| {
+                    columns += grapheme.width();
+                    (start + grapheme.len(), columns)
+                })
+                .collect()
+        }
+
+        fn columns(prefixes: &[(usize, usize)]) -> usize {
+            prefixes.last().map_or(0, |&(_, width)| width + 3)
+        }
+
+        let definition = self.definition.as_deref().unwrap_or("").trim();
+        let stage = self.stage.as_deref().unwrap_or("").trim();
+        let mut definition_prefixes = prefixes(definition);
+        let mut stage_prefixes = prefixes(stage);
+        let fixed_width = self.label_with("", "").width();
+
+        while fixed_width + columns(&definition_prefixes) + columns(&stage_prefixes) > width {
+            if definition_prefixes.is_empty() && stage_prefixes.is_empty() {
+                break;
+            }
+            if stage_prefixes.is_empty()
+                || (!definition_prefixes.is_empty()
+                    && columns(&definition_prefixes) >= columns(&stage_prefixes))
+            {
+                definition_prefixes.pop();
+            } else {
+                stage_prefixes.pop();
+            }
+        }
+
+        let definition_end = definition_prefixes.last().map_or(0, |&(end, _)| end);
+        let stage_end = stage_prefixes.last().map_or(0, |&(end, _)| end);
+        self.label_with(
+            definition[..definition_end].trim_end(),
+            stage[..stage_end].trim_end(),
+        )
+    }
+}
+
+/// Shared read-only state handed to widget measurement and rendering.
+pub struct RenderContext<'a> {
+    pub input: &'a str,
+    pub cursor: usize,
+    pub following_log: Option<&'a str>,
+    pub gremlin_count: &'a str,
+    /// Whether the daemon run table contains a running gremlin.
+    /// Computed by the screen without allocating a display collection.
+    pub has_running_runs: bool,
+    pub project_name: &'a str,
+    pub chat_model: Option<&'a str>,
+    pub identity: ConversationIdentity,
+    pub watch_screen: bool,
+    pub target_is_session_chat: bool,
+    pub chat_run_id: Option<&'a str>,
+    pub conversation_status: ConversationStatus,
+    pub active_runs: &'a HashMap<String, ActiveRun>,
+    pub watch_ids: Vec<String>,
+    pub live_executions: &'a HashMap<String, LiveExecution>,
+    pub watch_selection: Option<&'a str>,
+    pub watch_following: Option<&'a str>,
+    pub watch_follow_error: Option<&'a str>,
+    pub completion_preview: Option<&'a str>,
+    pub history_search: Option<HistorySearchRender<'a>>,
+}
+
+/// Precomputed reverse history search state, independent of its state machine.
+pub struct HistorySearchRender<'a> {
+    pub failed: bool,
+    pub match_text: Option<&'a str>,
+}

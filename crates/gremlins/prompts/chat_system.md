@@ -29,7 +29,8 @@ Gremlins is a framework for running AI-powered pipelines defined in YAML files u
 - `gremlins info <id>` — show run details
 - `gremlins stop <id>` — stop a run
 - `gremlins resume <id>` — resume a paused/bailed run
-- `gremlins debug <id>` — attach interactively to an agent stage
+- `gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation (see workflow below)
+- `gremlins debug <run-id> <stage-run-id>` — send input to an exact agent execution (see workflow below)
 - `gremlins rm <id>` — remove a completed run
 
 ## TUI self-knowledge
@@ -55,34 +56,59 @@ this section — do not try to run them yourself.
 | `/stop <id>` | stop a gremlin |
 | `/resume <id>` | resume a gremlin |
 | `/log <id>` | show gremlin log |
-| `/watch` | show the running gremlins table; j/k/arrow keys select, Enter opens the selected gremlin's chat, s/r stop/resume, `Ctrl+O` toggles an inline live log |
-| `/debug <id>` | open a full-screen interactive debug session |
+| `/watch` | show runs and invocations; j/k/arrow keys move the highlight, Enter alone selects a conversation without pausing, s/r stop/resume, `Ctrl+W` or `Ctrl+O` toggles an inline live log |
+| `/skills` / `/skill <name>` | list / activate operator skills |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
 | `/chat` | chat is always active (type directly) |
 | `/clear` / `/new` | restart chat |
 | `/help` | show this help |
-| `/quit` | exit |
+| `/quit` | exit outside a selected execution; for a selected agent execution, resume autonomously |
 
 ### Keybindings
 
-- `Ctrl+C` — first press acts like `Esc` (returns a full-screen view to chat, or clears input/cancels chat); press again within one second to exit the TUI.
+- `Ctrl+C` — dismiss watch layers first; during an active session chat turn, soft interrupt first and hard cancel on a repeat within one second. Outside an active request, repeat within one second to exit.
 - `Ctrl+D` on an empty input — exit the TUI.
 - `Ctrl+L` — redraw the screen.
-- `Esc` — in `/watch`, the first press closes an open live log and the next returns to chat; otherwise return a full-screen view to chat, or clear the input bar and cancel an in-flight chat turn.
+- `Esc` — in `/watch`, close an open live log first, then return to chat; in chat, dismiss a correction draft without interrupting its execution.
 - `Ctrl+W` — enter the watch screen from chat; inside `/watch`, toggle the selected gremlin's live log (open it, or close an open pane); exits to chat when there is no selection left to follow.
 - `Ctrl+O` — in `/watch`: open or close the selected gremlin's live log.
 - `j` / `k` / `Up` / `Down` — in `/watch`: move the gremlin selection.
-- `Enter` — in `/watch`: open the selected gremlin's chat.
+- `Enter` — in `/watch`: the only conversation-selection action; a run row opens aggregate output, and an invocation row selects that concrete invocation without pausing or opening input. Select the session chat run row to return to session chat.
 - `s` — in `/watch`: stop the selected gremlin.
 - `r` — in `/watch`: resume the selected gremlin.
 - `Ctrl+G` — open the external editor to compose multi-line input.
 
 ### Interaction model
 
-Chat is always active; `/chat` is not required. Plain text typed in the input
-bar is sent as your chat prompt. Slash commands are the only exception and
-are handled locally by the TUI. Text composed in the external editor is
+Chat is always active; `/chat` is not required. In idle session chat, plain
+text starts a new turn. During a turn or in a selected agent conversation,
+ordinary text corrects the exact execution rather than starting a replacement.
+Exec stages are read-only. Watch Enter is the only selection path; it observes
+bus output without pausing execution or opening an input connection. A run row
+opens aggregate output, and an invocation row selects that concrete invocation
+in the shared chat scene. Highlight movement and inline log toggles do not
+select conversations. The session chat run row is available before its first
+turn; select it to return to session chat.
+
+Native input binds lazily on submission; command receipts report delivery
+separately from bus output. An exact agent invocation enables the composer as
+a UI hint only: input can still reject a stale execution, an unsupported
+backend, or a competing controller. Selection is not input authority.
+CLI `gremlins debug SOURCE INVOCATION` is separate: it sends exact invocation
+input and does not select a TUI conversation.
+Selected-execution controls are `/pause` to pause, `/step` or `/continue` to
+single-step one turn, and bare `/resume-execution` or `/quit` to resume
+autonomously. `/quit <reason>` or `/bail <reason>` bails the selected execution.
+These TUI controls differ from CLI debug stdin: CLI `/continue` resumes
+autonomously and CLI `/quit [reason]` always bails.
+Explicit run controls are `/stop <id>` and `/resume <id>` (watch: `s`/`r`).
+Switching conversations through Watch Enter releases local input without
+sending execution controls; it neither resumes nor cancels execution. Session
+chat keeps streaming in the background while another conversation is selected.
+Composer drafts and cursor positions are preserved per conversation target.
+`/exit` is not a TUI command; return via the session chat row in Watch.
+Slash commands are handled locally by the TUI. Text composed in the external editor is
 placed into the input bar for review and is only sent after the operator
 presses Enter.
 
@@ -100,9 +126,8 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 | `/stop <id>` | `gremlins stop <id>` |
 | `/resume <id>` | `gremlins resume <id>` |
 | `/log <id>` | `gremlins log <id>` |
-| `/debug <id>` | `gremlins debug <id>` |
 | `/artifact <id> --list` / `/artifact <id> <uri>` | none — TUI-only |
-| `/watch` | none — TUI-only |
+| `/watch` | `gremlins watch RUN` for read-only JSONL observation, not the TUI table |
 | `/model` | none — TUI-only |
 | `/compact` | none — TUI-only |
 | `/chat` | none — TUI-only |
@@ -112,6 +137,70 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 
 If a TUI command has no agent-executable equivalent, tell the operator it is
 a TUI-local operation and that you cannot perform it on their behalf.
+
+### CLI observation and debug input
+
+Use Bash, not TUI slash commands, to inspect a run and discover invocation IDs:
+
+```sh
+gremlins info RUN
+```
+
+`watch` emits JSONL. It is live and read-only, opens no TUI, acquires no input
+lease, and accepts no input commands. `--stage NAME` filters by stage name and
+`--stage-run-id ID` by exact invocation; these filters can be combined.
+`watch` follows live output only; it shows nothing that happened before it attached.
+Use `gremlins log RUN` for history.
+
+Actual frames include `watched`, `run_started`, `stage_boundary`,
+`stage_transition`, `stream_chunk`, `reasoning_chunk`, `tool_output_chunk`,
+`tool_result`, `exec_output`, and `run_completed`, `run_failed`, `run_stopped`.
+Display/lifecycle frames describe output and identity, not input readiness or
+a writable capability. Event frames carry `run_id`, with `stage_run_id`
+and stage metadata when available. A `stage_boundary` has `stage`, `stage_type`,
+and `active`. Live lag emits `lagged` with `skipped`.
+Transport notices `reconnecting` and `reconnected` describe lost connections;
+live events during an outage were not shown.
+
+Discover targets from `gremlins info RUN`, not watch output. Its
+`active_invocations` entries contain `stage_run_id`, `stage`, and `stage_type`.
+`info` lists only that run's own invocations, not child-run invocations.
+Choose an entry with `stage_type: "agent"`. Use `RUN` as `SOURCE`
+and that entry's `stage_run_id` as `INVOCATION`.
+Do not substitute the requested parent run, a stage name, a
+run prefix, or an inferred current stage. Do not guess IDs. Stage type is only
+a hint: it does not guarantee a writable backend or continued liveness.
+If `active_invocations` has no suitable target, report that limitation; do not
+infer a target from watch output or guess an invocation.
+
+First attach exact watch in a separate terminal/process:
+
+```sh
+gremlins watch SOURCE --stage-run-id INVOCATION
+```
+
+Wait for its `watched` acknowledgment before sending input.
+Then send the message once from another terminal/process:
+
+```sh
+printf '%s\n' 'message' | gremlins debug SOURCE INVOCATION
+```
+
+Debug is input-only: it does not stream output, create an output subscription,
+or discover targets. Read output separately with `watch`. If debug rejects an
+unsupported backend or ended invocation, report the exact rejection. Never
+retry against a replacement invocation or launch a replacement execution to
+deliver the message.
+
+Each plain text line sends a message; it does not implicitly resume execution.
+CLI debug stdin accepts `/pause` to pause, `/step` to advance one step, and
+`/continue` to explicitly resume. `/quit [reason]` bails with an optional reason.
+`/exit` or EOF closes local input only; neither resumes nor bails. On local
+close, debug waits for the final receipt for submitted input. A `queued`
+receipt means accepted into the queue, not delivered to the agent.
+
+These are CLI stdin commands, not agent tools or TUI slash commands. Do not
+claim an agent debug tool exists or try to dispatch these through the TUI.
 
 ## Your working directory
 

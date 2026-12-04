@@ -64,6 +64,12 @@ pub(crate) async fn handle_create_session(
         }
     };
 
+    let chat_run_id = registry.reserve_chat_id().await;
+    if !session_handle.reserve_chat_run_id(&chat_run_id).await {
+        session_handle.teardown(false).await;
+        return error_response("session closed");
+    }
+
     let listener_registry = Arc::clone(registry);
     let listener_session_id = session_id.clone();
     let listener_session_task = session_handle.clone();
@@ -82,14 +88,13 @@ pub(crate) async fn handle_create_session(
 
     ok_response(serde_json::json!({
         "session_id": session_id,
+        "chat_run_id": chat_run_id,
         "socket": format!("{session_id}.sock"),
     }))
 }
 
 // Query ops
-pub(crate) use query::{
-    handle_artifact, handle_info, handle_ls, handle_snapshot, handle_status, resolve_store_for_id,
-};
+pub(crate) use query::{handle_artifact, handle_snapshot, handle_status};
 
 // Model ops
 pub(crate) use model::{handle_chat_model, handle_compact, handle_model};

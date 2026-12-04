@@ -20,13 +20,14 @@ semantics. Keep those seams intact.
 | `gremlin.rs` | `Gremlin` handle. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
 | `state.rs` | `state.json` I/O, flock-guarded atomic updates, `StateData`, and the artifact registry. `StateStore` is the unified storage seam; `FileSystemStateStore` is the real implementation. |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
-| `active_leaf.rs` | Resolves the active leaf kind from one run-state snapshot, using the enclosing sequence path for static definitions and generated turn names for chat. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `RunState` channels, applies `ErrorPolicy`, merges artifacts, and cleans up children. |
-| `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop, `RunHandle`/`RunState`, and op dispatch. See `supervisor/AGENTS.md` for the full sub-module map. |
+| `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
 | `agent_runner.rs` | Agent leaf execution: `prepare_agent` (resolve everything without touching the client) and `commit_agent` (verify outputs were produced). |
-| `run_agent.rs` | Agent stage runner: `resolve_task_models`, `run_agent`, chat conversation persistence (`messages_from_conversation`, `persist_chat_conversation_turn`, `read_chat_conversation`, `append_chat_conversation_turn`, `persist_compacted_conversation`), and tool-call accounting. |
+| `run_agent.rs` | Agent stage runner: `resolve_task_models`, `run_agent`, and tool-call accounting. |
+| `chat_conversation.rs` | Chat turn serialization, persistence, history reads, and compaction storage through `StateStore`. |
+| `model_resolution.rs` | Stage model precedence and client resolution, using runtime configuration and state inputs. |
 | `run_exec.rs` | Exec stage runner: thin wrapper around `prepare_exec` + `run_shell` + `commit_exec` from `exec_runner`. |
-| `stage_stream.rs` | Stage stream protocol: `StageStreamKind` classification, live + replay serving (`serve_stage_stream_loop`), `agent_stream_lines`/`exec_stream_line` formatting, and `ReplayDedupe` for resume tail replay. |
+| `stage_boundary.rs` | `StageInvocation` guard: assigns exact invocation identity, emits a starting `StageBoundary` before content, and closes it on drop (including cancellation). `stage_type` is descriptive, not input authority. |
 | `socket.rs` | Unix-domain socket + daemon lock helpers. Lives in `executor::socket`. The socket lives at `$state_root/executor.sock`. |
 | `exec_runner.rs` | Exec leaf execution: `prepare_exec`, `run_shell`, and `commit_exec`. Owns `ExecPrepared` and `ExecError`. |
 | `bootstrap.rs` | Worktree bootstrap: `bootstrap.cmds`, `bootstrap.launch_cmds`, and `bootstrap.cli_out`, plus the small `gremlins:bind_artifact(...)` DSL. |
@@ -50,6 +51,14 @@ and environment resolution are deferred to `Gremlin::init_runtime`,
 which `Gremlin::run` calls first. A caller that only wants to read
 metadata or `clean` never pays for the runtime.
 
+Clients inspect a persisted run through typed accessors on
+`Gremlin::from(id)`, not a store handle or private blob names. Operational log
+readers use `open_log()`, `is_finished()` and `exit_code()`. The owned generic
+`GremlinBlobReader` exposes only `Read + Seek`; there are no per-blob reader
+methods on `StateData` or `StateStore`. Keep run semantics on `Gremlin` and
+storage operations generic. Completion follows the finished-marker guarantee
+below, not bus events or inferred status.
+
 ### Stage dispatch
 
 `run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,
@@ -57,11 +66,18 @@ metadata or `clean` never pays for the runtime.
 `run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) and
 `skip_if_exists` guards are sequence-level concerns, not leaf concerns.
 
-Client resolution order lives in `run.rs::resolve_model_spec`:
-1. stage's own `model:`; 2. enclosing composite's explicit model;
-3. selected default profile's `model-by-stage` (exact → longest prefix);
-4. `default-model-by-stage` runtime config (exact → longest prefix);
-5. definition `default_model`.
+Client resolution lives in the narrow `model_resolution.rs::resolve_client_with_context`
+helper (using `resolve_model_spec`); `Gremlin::resolve_client` in `gremlin.rs`
+adapts the live executor to those inputs. A resolved model selection is the fast
+path, even for a pinned stage: it uses `model_stage_path` from state, falling
+back to the stage name when that path is empty. Without a resolved selection,
+the fallback order is:
+
+1. Stage's own `model:`.
+2. Enclosing composite's explicit model.
+3. Selected default profile's `model-by-stage` (exact → longest prefix).
+4. `default-model-by-stage` runtime config (exact → longest prefix).
+5. Definition `default_model`.
 
 ### State and artifacts
 
@@ -70,6 +86,8 @@ under an advisory flock; reads are lock-free snapshot reads because every
 mutation is rename-atomic. `StateStore` merges state I/O and the artifact
 registry into one backend seam, so tests can substitute an in-memory or
 scoped store.
+
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
 
 The registry is URI-based (`artifact://scope/key`). `is_registered_uri`
 accepts both a bare key and its `artifact://` form because pipelines
@@ -82,15 +100,27 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 
 ### Supervisor
 
-The supervisor owns the accept loop and the global `RUN_MAP`. Each live
+The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-log broadcast, interactive handle, state store). `launch_child` registers
-a run and spawns its task; `RunHandle::finish` removes it, publishes the
-terminal `RunState`, and emits the terminal `DaemonEvent`.
+interactive handle, state store, owned log writer and bus subscription).
+`RunRegistry::launch_child` registers a run and spawns its task;
+`handle_run_finished` removes it, publishes the terminal `RunState`, emits
+the terminal bus event, and releases the log subscription. Stop paths
+perform their own terminal cleanup.
 
 The lock protocol serializes daemon startup: parent CLI acquires
 `executor.lock`, dups the fd, and spawns `gremlins serve <fd>`; the child
 reconstructs the lock from the inherited fd (`crate::executor::socket`).
+
+### Live-only watch and operational logs
+
+- Passive `watch` displays only live bus events. Delivery is lag-tolerant with
+  explicit `lagged` records and never backpressures producers.
+- Operational `log` follow reads only through `Gremlin::open_log()` and stops
+  through `Gremlin::is_finished()`. Its byte follower has no bus subscription.
+  The run-owned `LogWriter` remains a bus subscriber; session sockets explicitly
+  exclude `LogLine` without changing bus classification. Watch does not load
+  prior output or fall back to persisted tails.
 
 ## Key invariants
 
@@ -126,14 +156,14 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 | You want to … | Look at |
 |---|---|
 | Change the run loop / stage sequencing | `run.rs::Gremlin::run`, `run_stage_scoped`, `run_sequence` |
-| Change model selection | `run.rs::resolve_model_spec` |
+| Change model selection | `model_resolution.rs::resolve_model_spec` |
 | Add or change storage/registry behavior | `state.rs::StateStore` trait + `FileSystemStateStore` |
 | Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
 | Understand forking | `gremlin.rs::Gremlin::fork`, `parallel.rs::run_parallel` |
 | Change parallel error policy / merging | `parallel.rs` — `run_parallel`, `merge_child_artifacts`, `aggregate_child_costs` |
 | Add a supervisor op | `supervisor/ops/` — `control.rs` (launch/stop/resume/rm), `model.rs` (model/chat_model/compact), `query.rs` (ls/status/info/artifact/snapshot). Wire new ops through `dispatch_op` in `supervisor/mod.rs`. |
-| Add or change stage streaming / replay | `stage_stream.rs` — `serve_stage_stream_loop`, `ReplayDedupe`, `agent_stream_lines` |
+| Add or change live stage display / input | `stage_boundary.rs` (boundary producer), `supervisor/attachment.rs` (live-only passive watch), and `supervisor/input.rs` (separate exact execution input) |
 | Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |
 | Add or change exec stage execution | `run_exec.rs` + `exec_runner.rs` |
 | Change the daemon socket/lock protocol | `executor::socket::GremlinsDaemonLock`, `bind_socket`, `connect_socket` |

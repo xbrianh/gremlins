@@ -5,6 +5,7 @@ use regex::Regex;
 use thiserror::Error;
 
 use crate::executor::state::{MissingArtifact, StateStore};
+use crate::executor::vars;
 
 /// Check whether a raw interpolation value is a `content("...")` expression.
 pub(crate) fn is_content_interpolation(raw: &str) -> bool {
@@ -170,6 +171,39 @@ pub async fn resolve_interpolation_map(
     Ok(result)
 }
 
+/// Resolve content interpolation and collect artifact checkout keys from
+/// an outputs map and interpolation map. Shared by agent and exec paths.
+pub(crate) async fn collect_checkout_keys(
+    store: &dyn StateStore,
+    interpolation_map: &HashMap<String, String>,
+    outputs_map: &HashMap<String, String>,
+    options: &HashMap<String, serde_json::Value>,
+    loop_iter: &str,
+    framework_subs: &HashMap<String, String>,
+) -> Result<Vec<String>, ResolveError> {
+    let str_opts = vars::string_options(options);
+    let (content_map, filepath_map) = split_interpolation_map(interpolation_map);
+    let content_interpolated = resolve_interpolation_map(store, &content_map, loop_iter).await?;
+
+    let mut uri_subs = content_interpolated;
+    uri_subs.extend(framework_subs.clone());
+
+    let mut keys: Vec<String> = Vec::new();
+    for raw in outputs_map.values().chain(filepath_map.values()) {
+        let resolved = vars::substitute_vars(raw, &str_opts, &uri_subs, framework_subs);
+        let resolved = resolved.split('?').next().unwrap_or("");
+        let resolved = if loop_iter.is_empty() {
+            resolved.to_string()
+        } else {
+            resolved.replace("{loop_iter}", loop_iter)
+        };
+        if resolved.starts_with("artifact://") {
+            keys.push(resolved);
+        }
+    }
+    Ok(keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +231,27 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("unexpected error: {e}"),
         }
+    }
+
+    #[tokio::test]
+    async fn checkout_keys_preserve_resolution_errors() {
+        let (_tmp, store) = setup_registry();
+        let interpolation = HashMap::from([(
+            "input".to_string(),
+            r#"content("artifact://missing")"#.to_string(),
+        )]);
+        let result = collect_checkout_keys(
+            &store,
+            &interpolation,
+            &HashMap::new(),
+            &HashMap::new(),
+            "",
+            &HashMap::new(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ResolveError::MissingArtifact(key)) if key == "artifact://missing")
+        );
     }
 
     #[tokio::test]

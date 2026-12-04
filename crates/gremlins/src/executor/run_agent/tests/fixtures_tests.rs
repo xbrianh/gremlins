@@ -1,0 +1,289 @@
+use super::*;
+use crate::clients::{
+    conversation::Conversation, execution_input::InputRegistry, protocol::UsageStats,
+};
+
+fn captured_error() -> ClientError {
+    ClientError::Runtime {
+        message: CAPTURED.into(),
+    }
+}
+
+async fn render_conversation(params: &mut RunParams) -> Vec<Message> {
+    let conversation = &mut params.prepopulated_conversation;
+    conversation.set_next_prompt(&params.prompt);
+    let system = params.system_prompt.clone();
+    let script = conversation.render_turn(false, system).await.unwrap();
+    let mut messages = script.messages;
+    messages.push(script.next_user_prompt);
+    messages
+}
+
+fn emit_usage(params: &RunParams, usage: UsageStats) {
+    emit_corr_event(
+        params.output_corr_id.as_ref().unwrap(),
+        EventKind::TokenUsage {
+            id: params.gremlin_id.clone().unwrap(),
+            last_prompt_tokens: usage.prompt_tokens,
+            last_cached_input_tokens: usage.cached_input_tokens,
+            usage,
+            cost_usd: None,
+        },
+    );
+}
+
+fn completed(text: &str, usage: Option<UsageStats>) -> CompletedRun {
+    serde_json::from_value(json!({
+        "exit_code": 0, "text_result": text, "token_usage": usage
+    }))
+    .unwrap()
+}
+
+pub(super) enum UsageMode {
+    Command(bool),
+    Native(Option<InputRegistry>),
+    Reported,
+    Capture,
+}
+
+pub(super) struct UsageBackend {
+    mode: UsageMode,
+    outcome: CmdOutcome,
+    pub(super) baselines: Mutex<Vec<u64>>,
+    pub(super) locals: Mutex<Vec<u64>>,
+    pub(super) captured: Mutex<Option<RunParams>>,
+}
+
+impl UsageBackend {
+    pub(super) fn new(mode: UsageMode, outcome: CmdOutcome) -> Self {
+        Self {
+            mode,
+            outcome,
+            baselines: Mutex::default(),
+            locals: Mutex::default(),
+            captured: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for UsageBackend {
+    async fn run(
+        &self,
+        mut params: RunParams,
+        interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        if matches!(self.mode, UsageMode::Capture) {
+            *self.captured.lock().unwrap() = Some(params);
+            return Err(captured_error());
+        }
+        if let UsageMode::Native(inputs) = &self.mode {
+            let inputs = inputs.as_ref();
+            use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
+            use crate::clients::agent::task::TaskModelSelector;
+            use rig_core::completion::Usage;
+            use rig_core::test_utils::MockStreamEvent as E;
+            assert!(params.defer_done, "executor owns native completion");
+            record_tokens(&self.baselines, params.usage_baseline.as_ref());
+            let first_turn = self.locals.lock().unwrap().is_empty();
+            let correction = inputs.filter(|_| first_turn).map(|inputs| {
+                let corr = params.output_corr_id.as_ref().unwrap();
+                let run = corr.run().unwrap();
+                let invocation = corr.stage_run_id().unwrap();
+                let (_, sender) = inputs
+                    .resolve(run, invocation, corr.stage())
+                    .expect("correction is pinned to this invocation A");
+                sender
+                    .try_send("correction-A".into(), SESSION_CHAT_CORRECTION.into())
+                    .unwrap()
+            });
+            if !first_turn && inputs.is_some() {
+                assert_correction_once(params.prepopulated_conversation.as_ref());
+            }
+            let stream = |tokens, tool, args| {
+                vec![
+                    E::tool_call(if tool == "Task" { "task" } else { "done" }, tool, args),
+                    E::final_response(Usage::new().input_tokens(tokens)),
+                ]
+            };
+            let done = |tokens| stream(tokens, "Done", json!({"summary": "finished"}));
+            let mut turns = vec![done(if first_turn { 50 } else { 20 })];
+            if first_turn {
+                let args = json!({"kind": "Scout", "prompt": "inspect"});
+                turns.insert(0, stream(100, "Task", args));
+            }
+            let model = Scripted::new(turns).erase("native-loop-test");
+            let child = Scripted::new([done(30)]).erase("native-loop-child");
+            use crate::clients::agent::task_models::sync_factory;
+            let factory = sync_factory(move |_| Ok(task_model(child.clone())));
+            let prompt = params.prompt.clone();
+            let mut ctx = test_ctx(params.cwd.clone(), None);
+            ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
+            ctx.params = params;
+            ctx.idle_timeout = 5.0;
+            let models = [(TaskKind::Scout, "test/child".into())].into();
+            ctx.params.task_models = TaskModelSelector::new(models, factory);
+            let result = run_agent_loop(
+                model,
+                &prompt,
+                ctx,
+                crate::clients::CancelToken::new(),
+                loop_opts(None),
+                interactive,
+            )
+            .await?;
+            if let Some(receipt) = correction {
+                use crate::clients::execution_input::Delivery::Delivered;
+                assert_eq!(receipt.await.unwrap(), Delivered);
+                assert_correction_once(result.conversation.as_deref().unwrap());
+            }
+            let tokens = result.token_usage.as_ref().unwrap().prompt_tokens.unwrap();
+            self.locals.lock().unwrap().push(tokens);
+            return Ok(result);
+        }
+        let succeeds = matches!(self.outcome, CmdOutcome::Success);
+        match self.mode {
+            UsageMode::Command(true) => {
+                let snapshots = [cmd_usage(1, 5, 2, 1), cmd_usage(2, 11, 7, 3)];
+                for usage in snapshots.into_iter().skip(usize::from(succeeds)) {
+                    emit_usage(&params, usage);
+                }
+            }
+            UsageMode::Reported => {
+                record_tokens(&self.baselines, params.usage_baseline.as_ref());
+                let corr = params.output_corr_id.as_ref().unwrap();
+                // Live snapshots may be corrected or include Task usage. Only the
+                // final request record is durable, as with the native stream guard.
+                emit_usage(&params, prompt_usage(4));
+                for (request, tokens, agent) in [("outer", 6, ""), ("task", 100, "[task.test]")] {
+                    let usage = prompt_usage(tokens);
+                    emit_usage(&params, usage.clone());
+                    emit_corr_event(
+                        corr,
+                        EventKind::ModelCallUsage {
+                            usage: serde_json::from_value(json!({
+                                "request_id": format!("{}-{request}", corr.stage_run_id().unwrap()),
+                                "provider": "anthropic", "model": self.model(),
+                                "agent_id": agent,
+                                "reported": true, "completed": succeeds, "raw": {}, "usage": usage
+                            }))
+                            .unwrap(),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+        let command = matches!(self.mode, UsageMode::Command(_));
+        if !succeeds {
+            return Err(match self.outcome {
+                CmdOutcome::Cancelled => ClientError::Cancelled,
+                _ if command => ClientError::Runtime {
+                    message: "command failed after partial usage".into(),
+                },
+                _ => captured_error(),
+            });
+        }
+        if command {
+            return Ok(completed("cmd usage reply", Some(cmd_usage(2, 11, 7, 3))));
+        }
+        render_conversation(&mut params).await;
+        let conversation = &mut params.prepopulated_conversation;
+        conversation.finalize(1, "session_chat reply", &[], None);
+        Ok(CompletedRun {
+            conversation: Some(params.prepopulated_conversation),
+            ..completed("session_chat reply", Some(prompt_usage(6)))
+        })
+    }
+
+    fn model(&self) -> &str {
+        "usage-test"
+    }
+
+    fn name(&self) -> &'static str {
+        match self.mode {
+            UsageMode::Command(_) => "cmd",
+            _ => "unknown",
+        }
+    }
+}
+
+pub(super) const SESSION_CHAT_CORRECTION: &str = "Use the corrected cobalt lighthouse coordinates.";
+
+fn record_tokens(target: &Mutex<Vec<u64>>, usage: Option<&UsageStats>) {
+    let tokens = usage.and_then(|u| u.prompt_tokens).unwrap_or(0);
+    target.lock().unwrap().push(tokens);
+}
+
+fn assert_correction_once(conversation: &dyn Conversation) {
+    let history = serde_json::to_string(&conversation.messages()).unwrap();
+    assert_eq!(history.matches(SESSION_CHAT_CORRECTION).count(), 1);
+}
+
+#[derive(Default)]
+pub(super) struct ChatCancellationBackend {
+    pub(super) requests: Mutex<Vec<(String, Vec<Message>)>>,
+    pub(super) started: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Backend for ChatCancellationBackend {
+    async fn run(
+        &self,
+        mut params: RunParams,
+        _interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        assert!(
+            params.defer_done,
+            "session_chat completion belongs to executor"
+        );
+        let messages = render_conversation(&mut params).await;
+        let request = (params.prompt.clone(), messages);
+        self.requests.lock().unwrap().push(request);
+        let conversation = &mut params.prepopulated_conversation;
+        if params.label == "chat-0001" {
+            conversation.set_preserve_reasoning(true);
+            let text = "A: the cobalt lighthouse is recorded";
+            use rig_core::completion::message::{AssistantContent, Reasoning};
+            let signed =
+                AssistantContent::Reasoning(Reasoning::new("A: distinctive private reasoning"))
+                    .with_native(json!({
+                        "type": "thinking", "thinking": "A: distinctive private reasoning",
+                        "signature": "A-signed-reasoning-do-not-change"
+                    }));
+            let AssistantContent::Reasoning(reasoning) = signed else {
+                unreachable!()
+            };
+            conversation.finalize(1, text, &[reasoning], None);
+            return Ok(CompletedRun {
+                conversation: Some(params.prepopulated_conversation),
+                ..completed(text, None)
+            });
+        }
+        Err(if let Some(cancel_token) = &params.cancel_token {
+            self.started.notify_one();
+            cancel_token.cancelled().await;
+            ClientError::Cancelled
+        } else {
+            captured_error()
+        })
+    }
+
+    fn model(&self) -> &str {
+        ""
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CmdOutcome {
+    Success,
+    Failure,
+    Cancelled,
+}
+
+fn cmd_usage(turns: usize, prompt: u64, completion: u64, reasoning: u64) -> UsageStats {
+    usage_baseline_from_state(Some(&json!({
+        "turns": turns, "prompt_tokens": prompt, "completion_tokens": completion,
+        "cached_input_tokens": 0, "reasoning_tokens": reasoning
+    })))
+}

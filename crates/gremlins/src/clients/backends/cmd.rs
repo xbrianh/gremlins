@@ -18,8 +18,164 @@ use crate::clients::interactive::InteractiveSession;
 use crate::clients::params::ResolvedParams;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::stream_json::{self, StreamState};
-use gremlins_magic_bus::EventKind;
-use gremlins_magic_bus::emit_event;
+use crate::events::{emit_corr_event, CorrId, EventKind};
+
+fn producer_corr_id(
+    output_corr_id: Option<&CorrId>,
+    run_id: &str,
+    stage_run_id: Option<&str>,
+) -> CorrId {
+    if let Some(corr_id) = output_corr_id {
+        return corr_id.clone();
+    }
+    let mut corr_id = CorrId::new();
+    if !run_id.is_empty() {
+        corr_id = corr_id.with_run(run_id);
+    }
+    if let Some(stage_run_id) = stage_run_id {
+        corr_id = corr_id.with_stage_run_id(stage_run_id);
+    }
+    corr_id
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+    #[cfg(unix)]
+    use crate::events::{ReceiverHalf, Recv};
+
+    #[test]
+    fn producer_identity_cases() {
+        for (case, run, execution, expected_run, expected_execution) in [
+            (
+                "producer_identity_keeps_run_and_execution_separate",
+                "parent:child",
+                Some("opaque:execution"),
+                Some("parent:child"),
+                Some("opaque:execution"),
+            ),
+            ("missing_identity_run_only", "run", None, Some("run"), None),
+            ("missing_identity_empty", "", None, None, None),
+            (
+                "missing_identity_execution_only",
+                "",
+                Some("execution"),
+                None,
+                Some("execution"),
+            ),
+        ] {
+            let corr = producer_corr_id(None, run, execution);
+            assert_eq!(corr.run(), expected_run, "{case}");
+            assert_eq!(corr.stage_run_id(), expected_execution, "{case}");
+            if run == "parent:child" {
+                let payload = EventKind::LogLine {
+                    id: corr.run().unwrap().to_owned(),
+                    line: "hello".into(),
+                };
+                let EventKind::LogLine { id, .. } = payload else {
+                    unreachable!();
+                };
+                assert_eq!(id, "parent:child", "{case}");
+            } else if run.is_empty() && execution.is_none() {
+                assert_eq!(corr, CorrId::new(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_route_is_not_reconstructed_from_current_identity() {
+        let route = CorrId::new()
+            .with_run("pipeline")
+            .with_stage("implement")
+            .with_stage_run_id("stage-execution")
+            .with_attempt(2);
+        assert_eq!(
+            producer_corr_id(Some(&route), "other-run", Some("current-target")),
+            route
+        );
+    }
+
+    #[cfg(unix)]
+    fn scripted_backend(script: &str) -> (tempfile::TempDir, CmdBackend) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sh");
+        std::fs::write(&path, script).unwrap();
+        let backend = CmdBackend::new(&format!(
+            "/bin/sh '{}' --output-format stream-json",
+            path.display()
+        ))
+        .unwrap();
+        (dir, backend)
+    }
+
+    #[cfg(unix)]
+    async fn next_log(
+        events: &mut ReceiverHalf<EventKind>,
+        route: &CorrId,
+        run_id: &str,
+    ) -> String {
+        let event = match tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("cmd log was not emitted")
+        {
+            Recv::Event(event) => event,
+            other => panic!("expected event, got {other:?}"),
+        };
+        assert_eq!(event.corr_id(), route);
+        match event.kind() {
+            EventKind::LogLine { id, line } => {
+                assert_eq!(id, run_id);
+                line.clone()
+            }
+            other => panic!("expected cmd log, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonpipeline_logs_keep_snapshot_execution_in_actual_envelopes() {
+        use crate::clients::interactive::InteractiveSessionFactory;
+
+        let run_id = "cmd.nonpipeline-route";
+        let (_subscription, mut events) = crate::events::subscribe_run(run_id);
+        let (dir, backend) = scripted_backend(
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"unused-session","model":"fake","cwd":"/tmp"}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0.5}'
+"#,
+        );
+        let (mut factory, _handle) = InteractiveSessionFactory::for_chat();
+        let session = factory.next_session_with_commands(false, None).unwrap();
+        let route = CorrId::new()
+            .with_run(run_id)
+            .with_stage_run_id(session.snapshot().stage_run_id().unwrap());
+        let mut params = RunParams::empty();
+        params.gremlin_id = Some(run_id.into());
+        params.capture_events = true;
+        let raw_path = dir.path().join("raw.jsonl");
+        params.raw_path = Some(raw_path.clone());
+        let completed = backend.run(params, session).await.unwrap();
+        assert_eq!(completed.cost_usd, Some(0.5));
+        let captured = completed.events.as_ref().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0]["subtype"], "init");
+        assert_eq!(captured[0]["session_id"], "unused-session");
+        let raw = std::fs::read_to_string(raw_path).unwrap();
+        let raw_events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(&raw_events, captured);
+        assert!(next_log(&mut events, &route, run_id)
+            .await
+            .contains("using client"));
+        assert!(next_log(&mut events, &route, run_id)
+            .await
+            .contains("cost=0.5"));
+    }
+
+
+}
 
 fn footer_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -31,29 +187,20 @@ pub struct CmdBackend {
     stream_json: bool,
     footer_re: Option<Regex>,
     pids: Mutex<HashMap<String, Vec<u32>>>,
-    /// Per-gremlin retry context, keyed by gremlin_id so parallel children
-    /// don't overwrite each other's prompt/session when a timeout occurs.
-    ctx: Mutex<HashMap<String, CmdContext>>,
-    /// The gremlin_id most recently passed to `run`, used by `resume`
-    /// to look up the right context.
-    last_gremlin_id: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
 struct CmdContext {
-    prompt: String,
-    label: String,
     model: Option<String>,
     raw_path: Option<PathBuf>,
     capture_events: bool,
-    on_timeout_prompt: Option<String>,
     cwd: Option<PathBuf>,
     idle_timeout: f64,
     extra_env: Option<HashMap<String, String>>,
     prefix: String,
-    last_session_id: Option<String>,
     artifact_dir: Option<PathBuf>,
     gremlin_id: String,
+    corr_id: CorrId,
 }
 
 impl CmdBackend {
@@ -90,8 +237,6 @@ impl CmdBackend {
             stream_json,
             footer_re,
             pids: Mutex::new(HashMap::new()),
-            ctx: Mutex::new(HashMap::new()),
-            last_gremlin_id: Mutex::new(None),
         })
     }
 
@@ -112,23 +257,12 @@ impl CmdBackend {
         }
     }
 
-    fn build_argv(
-        &self,
-        model: Option<&str>,
-        session_id: Option<&str>,
-        artifact_dir: Option<&PathBuf>,
-    ) -> Vec<String> {
+    fn build_argv(&self, model: Option<&str>, artifact_dir: Option<&PathBuf>) -> Vec<String> {
         let mut argv = self.command.clone();
         if let Some(m) = model {
             if !argv.iter().any(|a| a == "--model") {
                 argv.push("--model".into());
                 argv.push(m.into());
-            }
-        }
-        if let Some(sid) = session_id {
-            if !argv.iter().any(|a| a == "--resume") {
-                argv.push("--resume".into());
-                argv.push(sid.into());
             }
         }
         if let Some(dir) = artifact_dir {
@@ -199,15 +333,7 @@ impl CmdBackend {
         capture_events: bool,
         idle_timeout: f64,
         on_log: Option<&(dyn Fn(String) + Send + Sync)>,
-    ) -> Result<
-        (
-            StreamState,
-            Option<Vec<serde_json::Value>>,
-            bool,
-            Option<String>,
-        ),
-        ClientError,
-    > {
+    ) -> Result<(StreamState, Option<Vec<serde_json::Value>>, bool), ClientError> {
         let stdout = child.stdout.take().ok_or_else(|| ClientError::Runtime {
             message: "no stdout".into(),
         })?;
@@ -219,7 +345,6 @@ impl CmdBackend {
             None
         };
         let mut timed_out = false;
-        let mut session_id: Option<String> = None;
         let mut raw = raw_path
             .map(|p| {
                 std::fs::OpenOptions::new()
@@ -270,14 +395,6 @@ impl CmdBackend {
             }
 
             if let Some(evt) = stream_json::decode_line(line_bytes) {
-                if evt.get("type").and_then(|v| v.as_str()) == Some("system")
-                    && evt.get("subtype").and_then(|v| v.as_str()) == Some("init")
-                {
-                    session_id = evt
-                        .get("session_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                }
                 stream_json::extract_state(&evt, &mut state);
                 if let Some(ref mut evts) = events {
                     evts.push(evt.clone());
@@ -286,7 +403,7 @@ impl CmdBackend {
             }
         }
 
-        Ok((state, events, timed_out, session_id))
+        Ok((state, events, timed_out))
     }
 
     async fn read_plain(
@@ -360,16 +477,20 @@ impl CmdBackend {
     async fn attempt(
         &self,
         prompt: &str,
-        session_id: Option<&str>,
-        gremlin_id: &str,
+        ctx: &mut CmdContext,
     ) -> Result<CompletedRun, ClientError> {
-        let (model, cwd, extra_env, prefix, raw_path, capture_events, idle_timeout, artifact_dir) = {
-            let ctx_guard = self.ctx.lock().unwrap();
-            let ctx = ctx_guard
-                .get(gremlin_id)
-                .ok_or_else(|| ClientError::Runtime {
-                    message: format!("attempt() called before run() for gremlin {gremlin_id}"),
-                })?;
+        let gremlin_id = ctx.gremlin_id.clone();
+        let (
+            model,
+            cwd,
+            extra_env,
+            prefix,
+            raw_path,
+            capture_events,
+            idle_timeout,
+            artifact_dir,
+            corr_id,
+        ) = {
             (
                 ctx.model.clone(),
                 ctx.cwd.clone(),
@@ -379,27 +500,31 @@ impl CmdBackend {
                 ctx.capture_events,
                 ctx.idle_timeout,
                 ctx.artifact_dir.clone(),
+                ctx.corr_id.clone(),
             )
         };
 
-        let argv = self.build_argv(model.as_deref(), session_id, artifact_dir.as_ref());
+        let argv = self.build_argv(model.as_deref(), artifact_dir.as_ref());
         let mut child = self
             .spawn(&argv, prompt, cwd.as_ref(), extra_env.as_ref())
             .await?;
         let pid = child.id();
         if let Some(pid) = pid {
-            self.track_pid(gremlin_id, pid);
+            self.track_pid(&gremlin_id, pid);
         }
 
         let result = if self.stream_json {
             let gid = gremlin_id.to_string();
             let on_log: &(dyn Fn(String) + Send + Sync) = &move |msg: String| {
-                emit_event(EventKind::LogLine {
-                    id: gid.clone(),
-                    line: msg,
-                });
+                emit_corr_event(
+                    &corr_id,
+                    EventKind::LogLine {
+                        id: gid.clone(),
+                        line: msg,
+                    },
+                );
             };
-            let (state, events, timed_out, sid) = Self::read_stream_json(
+            let (state, events, timed_out) = Self::read_stream_json(
                 &mut child,
                 &prefix,
                 raw_path.as_ref(),
@@ -409,20 +534,12 @@ impl CmdBackend {
             )
             .await?;
 
-            if let Some(ref sid) = sid {
-                if let Ok(mut ctx) = self.ctx.lock() {
-                    if let Some(c) = ctx.get_mut(gremlin_id) {
-                        c.last_session_id = Some(sid.clone());
-                    }
-                }
-            }
-
             let status = child.wait().await.map_err(|e| ClientError::Runtime {
                 message: format!("wait error: {e}"),
             })?;
 
             if let Some(pid) = pid {
-                self.untrack_pid(gremlin_id, pid);
+                self.untrack_pid(&gremlin_id, pid);
             }
 
             if timed_out {
@@ -464,7 +581,7 @@ impl CmdBackend {
             })?;
 
             if let Some(pid) = pid {
-                self.untrack_pid(gremlin_id, pid);
+                self.untrack_pid(&gremlin_id, pid);
             }
 
             if timed_out {
@@ -493,7 +610,7 @@ impl Backend for CmdBackend {
     async fn run(
         &self,
         params: RunParams,
-        _interactive: InteractiveSession,
+        interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
         // Concatenation of harness system prompt and definition user content —
         // this is the single string bound for the child process's stdin.
@@ -512,30 +629,25 @@ impl Backend for CmdBackend {
         };
 
         let gremlin_id = params.gremlin_id.clone().unwrap_or_default();
-        {
-            let mut ctx = self.ctx.lock().unwrap();
-            ctx.insert(
-                gremlin_id.clone(),
-                CmdContext {
-                    prompt: effective_prompt.clone(),
-                    label: params.label.clone(),
-                    model: params.model.clone(),
-                    raw_path: params.raw_path.clone(),
-                    capture_events: params.capture_events,
-                    on_timeout_prompt: params.on_timeout_prompt.clone(),
-                    cwd: params.cwd.clone(),
-                    idle_timeout,
-                    extra_env: params.extra_env.clone(),
-                    prefix: prefix.clone(),
-                    last_session_id: None,
-                    artifact_dir: params.artifact_dir.clone(),
-                    gremlin_id: gremlin_id.clone(),
-                },
-            );
-            *self.last_gremlin_id.lock().unwrap() = Some(gremlin_id.clone());
-        }
-
-        let result = self.attempt(&effective_prompt, None, &gremlin_id).await;
+        let snapshot = interactive.snapshot();
+        let corr_id = producer_corr_id(
+            params.output_corr_id.as_ref(),
+            &gremlin_id,
+            snapshot.stage_run_id(),
+        );
+        let mut context = CmdContext {
+            model: params.model.clone(),
+            raw_path: params.raw_path.clone(),
+            capture_events: params.capture_events,
+            cwd: params.cwd.clone(),
+            idle_timeout,
+            extra_env: params.extra_env.clone(),
+            prefix: prefix.clone(),
+            artifact_dir: params.artifact_dir.clone(),
+            gremlin_id: gremlin_id.clone(),
+            corr_id: corr_id.clone(),
+        };
+        let result = self.attempt(&effective_prompt, &mut context).await;
 
         match result {
             Ok(r) => {
@@ -553,65 +665,8 @@ impl Backend for CmdBackend {
         }
     }
 
-    fn last_run_params(&self) -> Result<RunParams, ClientError> {
-        // CmdBackend uses its own resume() path with per-gremlin context
-        // tracked via self.ctx / self.last_gremlin_id, not via a single
-        // last_ctx field.  The default resume() is overridden below.
-        Err(ClientError::Runtime {
-            message: "CmdBackend does not expose last_run_params; use resume()".into(),
-        })
-    }
-
-    async fn resume(&self) -> Result<CompletedRun, ClientError> {
-        let (prompt, on_timeout_prompt, _prefix, last_session_id, gremlin_id) = {
-            let gid = self.last_gremlin_id.lock().unwrap();
-            let gid = gid.as_ref().ok_or_else(|| ClientError::Runtime {
-                message: "resume() called before run()".into(),
-            })?;
-            let ctx = self.ctx.lock().unwrap();
-            let ctx = ctx.get(gid).ok_or_else(|| ClientError::Runtime {
-                message: format!("resume(): no context for gremlin {gid}"),
-            })?;
-            (
-                ctx.prompt.clone(),
-                ctx.on_timeout_prompt.clone(),
-                ctx.prefix.clone(),
-                ctx.last_session_id.clone(),
-                ctx.gremlin_id.clone(),
-            )
-        };
-
-        let active_prompt = prompt.clone();
-
-        let p = if on_timeout_prompt.is_some() {
-            on_timeout_prompt.clone().unwrap()
-        } else {
-            active_prompt
-        };
-        let result = self.attempt(&p, last_session_id.as_deref(), &gremlin_id).await;
-
-        match result {
-            Ok(r) => {
-                if r.exit_code != 0 {
-                    let label = {
-                        let gid = self.last_gremlin_id.lock().unwrap();
-                        let gid_opt = gid.as_ref();
-                        let ctx = self.ctx.lock().unwrap();
-                        gid_opt
-                            .and_then(|gid| ctx.get(gid.as_str()))
-                            .map_or("?".to_string(), |c| c.label.clone())
-                    };
-                    return Err(ClientError::Runtime {
-                        message: format!(
-                            "{} (label={}) exited {}",
-                            self.command[0], label, r.exit_code
-                        ),
-                    });
-                }
-                Ok(r)
-            }
-            Err(e) => Err(e),
-        }
+    fn accepts_commands(&self) -> bool {
+        false
     }
 
     fn reap_all(&self, gremlin_id: &str) {

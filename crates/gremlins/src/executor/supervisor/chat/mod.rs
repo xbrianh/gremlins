@@ -20,7 +20,7 @@ mod turn_runner;
 // helpers as `super::chat::{add_usage_stats, usage_stats_from_state}`.
 pub(crate) use self::payload::PromptMsg;
 pub(crate) use super::chat_handle::ChatGremlinHandle;
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use payload::{add_usage_stats, chat_payload, usage_stats_from_state};
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
@@ -32,16 +32,16 @@ use std::sync::{Arc, OnceLock};
 use serde_json::{Map, Value};
 
 use crate::clients::client::{Client as ModelClient, ModelURI};
-use crate::clients::interactive::InteractiveCommand;
 use crate::config;
 use crate::definition::ChatDefinition;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::state;
 
+use super::input_rules;
+use super::rpc::ReplyWriter as SharedWriter;
 use super::run_registry::RunRegistry;
 use super::session_task::SessionTaskHandle;
 use super::{error_response, ok_response};
-use gremlins_magic_bus::connection::SharedWriter;
 use tokio::sync::watch;
 
 use crate::clients::cancel::CancelToken;
@@ -92,14 +92,16 @@ pub(crate) async fn handle_chat(
 ) {
     log::debug!("handle_chat: received chat request");
 
+    if let Err(message) = input_rules::chat_preflight(request) {
+        let _ = writer
+            .write_json_line(&input_rules::error(request, &message))
+            .await;
+        return;
+    }
+
     // The daemon owns the conversation; the session owns the gremlin. The
     // front-end never sends a gremlin id — it only addresses the session.
     let text = request.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    if text.is_empty() {
-        let resp = error_response("missing 'text' field");
-        let _ = writer.write_json_line(&resp).await;
-        return;
-    }
     // Optional repository-context snapshot captured by the TUI. Kept separate
     // from `text` and appended to the system prompt as low-trust metadata.
     let context = request
@@ -145,128 +147,15 @@ pub(crate) async fn handle_chat(
     //
     // When `target` is present the operator wants to correct a specific
     // in-flight execution without starting a new turn. The message goes
-    // through the run's InteractiveHandle directly — never through the
+    // through the exact execution's input inbox — never through the
     // session's persistent chat-gremlin task queue.
-    if let Some(target_obj) = request.get("target").and_then(|v| v.as_object()) {
-        let target_id = target_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let target_nonce = target_obj
-            .get("nonce")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-
-        if target_id.is_empty() {
-            let resp = error_response("target.id is required");
-            let _ = writer.write_json_line(&resp).await;
-            return;
-        }
-        // Nonces start at 1; 0 means the field was missing or the client
-        // is holding a stale (unknown-run) nonce from a failed lookup.
-        if target_nonce == 0 {
-            let resp = error_response("target.nonce is required");
-            let _ = writer.write_json_line(&resp).await;
-            return;
-        }
-
-        // ── Session ownership check ───────────────────────────────────
-        // The session socket provides transport isolation, but also verify
-        // that a chat gremlin target belongs to THIS session — not a
-        // different session's home chat. Pipeline (non-chat) runs are
-        // global and pass through; the nonce guards against stale targets.
-        {
-            let chat_ids = session_task.get_chat_ids().await;
-            if !chat_ids.is_empty() && !chat_ids.iter().any(|id| id == target_id) {
-                // The target is not one of our chat gremlins. If the
-                // registry store records `kind: "chat"`, this is another
-                // session's chat gremlin — reject.
-                if let Some(store) = registry.get_run_store(target_id).await {
-                    if store.read_str("kind") == "chat" {
-                        let resp = error_response(&format!(
-                            "target {}: not owned by this session",
-                            target_id
-                        ));
-                        let _ = writer.write_json_line(&resp).await;
-                        return;
-                    }
-                }
-                // Not a chat gremlin (or not in the registry at all —
-                // the resolve below will surface that). Allow pipeline
-                // runs through.
-            }
-        }
-
-        // Resolve the interactive handle. `attach()` validates the nonce
-        // atomically, so we only need a single coarse liveness gate here.
-        let Some((interactive, _, _)) = registry.get_run_interactive(target_id).await else {
-            let resp = error_response(&format!("gremlin {} is not running", target_id));
-            let _ = writer.write_json_line(&resp).await;
-            return;
-        };
-
-        let debug_target = interactive.target();
-        if debug_target.nonce() != target_nonce {
-            let resp = error_response("execution has been replaced; target is stale");
-            let _ = writer.write_json_line(&resp).await;
-            return;
-        }
-
-        // `attach()` checks the nonce under the slot lock, closing the
-        // TOCTOU window between the coarse check above and actual
-        // attachment.
-        let attachment = match debug_target.attach() {
-            Ok(a) => a,
-            Err(msg) => {
-                let resp = error_response(msg);
-                let _ = writer.write_json_line(&resp).await;
-                return;
-            }
-        };
-
-        // Spawn a task that holds the attachment, waits for Ready, and
-        // delivers the message. The session dispatcher remains responsive
-        // and does not wait for the agent to process the command.
-        let correction_text = text.to_string();
-        let target_id_for_log = target_id.to_string();
-        let writer_for_error = writer.clone();
-        tokio::spawn(async move {
-            // Wait for the agent to accept the pause.
-            let mut attachment = attachment;
-            if (&mut attachment.ready).await.is_err() {
-                log::warn!(
-                    "correction for {}: agent exited before accepting pause",
-                    target_id_for_log
-                );
-                return; // Attachment drop resets the pause slot.
-            }
-            // Deliver the correction without amending the system prompt.
-            if let Err(e) = attachment.try_send(InteractiveCommand::Message(correction_text)) {
-                log::warn!("correction for {}: send failed ({})", target_id_for_log, e);
-                // Notify the owner that the correction was dropped.
-                let payload = serde_json::json!({
-                    "type": "correction_dropped",
-                    "id": target_id_for_log,
-                    "reason": format!("command channel closed: {}", e),
-                });
-                let _ = writer_for_error.write_json_line(&payload).await;
-            }
-            // Let the attachment drop naturally — it resets the pause slot
-            // for the next debugger. The agent has already consumed the
-            // command from its inbox.
-        });
-
-        // Acknowledge immediately: the correction is queued for the agent,
-        // not parked behind the chat-gremlin prompt channel. The spawned
-        // task reports delivery success/failure asynchronously.
-        let resp = ok_response(serde_json::json!({
-            "id": target_id,
-            "status": "queued",
-            "nonce": target_nonce,
-        }));
-        let _ = writer.write_json_line(&resp).await;
+    if request.get("target").is_some() {
+        super::input::handle_correction(request, session_task, writer).await;
         return;
     }
 
     // ── Concurrent submission check ─────────────────────────────────
-    // Fast-path advisory check: reject a second home chat prompt while a
+    // Fast-path advisory check: reject a second session chat prompt while a
     // turn is still in-flight. The real atomic gate is `SetCurrentTurn`
     // inside `run_turn`, which runs under the session task's single
     // dispatcher — two concurrent submissions cannot both pass that
@@ -382,7 +271,6 @@ pub(crate) async fn handle_chat(
         env,
         requested_skills,
         all_skills,
-        writer: writer.clone(),
     };
     if !handle.send(prompt).await {
         session_task.set_chat_handle(None).await;
@@ -391,17 +279,9 @@ pub(crate) async fn handle_chat(
         return;
     }
 
-    // 6. Acknowledge the request so the TUI's `send_request` completes. Chat
-    //    events themselves are unsolicited lines written by the task above and
-    //    classified separately by the client read loop. Include the current
-    //    execution nonce so the client can target a correction. Omit `nonce`
-    //    when the run is not yet registered (a transient startup window) —
-    //    the client must not conflate a missing lookup with a legitimate
-    //    nonce of 0.
-    let ack = match registry.get_run_nonce(&handle.id).await {
-        Some(nonce) => serde_json::json!({"id": handle.id, "status": "streaming", "nonce": nonce}),
-        None => serde_json::json!({"id": handle.id, "status": "streaming"}),
-    };
+    // Acknowledge enqueue only. The bus carries output correlated with this
+    // caller's token; an execution identity exists only when its stage starts.
+    let ack = serde_json::json!({"chat_run_id": handle.id, "enqueued": true, "turn": turn, "req_id": request.get("req_id")});
     let _ = writer.write_json_line(&ok_response(ack)).await;
 }
 
@@ -409,7 +289,7 @@ pub(crate) async fn handle_chat(
 ///
 /// The decision is a flat early-return chain:
 /// 1. If the session holds a live handle whose task is running and whose id
-///    matches a parked gremlin, return it.
+///    matches a parked gremlin or the setup handoff, return it.
 /// 2. If a parked gremlin id exists but the handle is stale (task exited),
 ///    re-drive the parked gremlin under the same id.
 /// 3. Otherwise reserve a fresh id and spawn a brand-new chat gremlin task.
@@ -417,7 +297,7 @@ pub(crate) async fn handle_chat(
 /// On failure returns the already-formatted error response (the caller
 /// is responsible for writing it).
 #[allow(clippy::too_many_arguments)]
-async fn resolve_chat_handle(
+pub(super) async fn resolve_chat_handle(
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
     chat_model: &ModelURI,
@@ -497,9 +377,15 @@ async fn spawn_fresh_chat_gremlin(
     project_root: &Path,
     env: &HashMap<String, String>,
 ) -> Result<ChatGremlinHandle, Value> {
-    let id = registry.reserve_chat_id().await;
+    let chat_run_id = session_task.get_chat_run_id().await;
+    let id = match &chat_run_id {
+        Some(id) => id.clone(),
+        None => registry.reserve_chat_id().await,
+    };
+    // Parking commits the reservation atomically; every setup failure leaves
+    // the advertised identity owned by the session until retry or teardown.
     let gremlin = create_chat_gremlin(&id, chat_model, system_prompt, project_root, env)
-        .map_err(|e| error_response(&e))?;
+        .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
     }
@@ -510,8 +396,8 @@ async fn spawn_fresh_chat_gremlin(
     Ok(handle)
 }
 
-/// Return the session's parked chat gremlin id, waiting for an in-flight
-/// turn to re-insert.
+/// Return the session's reusable session chat, waiting for an installed turn to
+/// re-park or retaining the live task's identity during setup.
 pub(crate) async fn reusable_chat_gremlin_id(session_task: &SessionTaskHandle) -> Option<String> {
     loop {
         // Parked gremlin wins; otherwise look at the in-flight turn.
@@ -536,10 +422,19 @@ pub(crate) async fn reusable_chat_gremlin_id(session_task: &SessionTaskHandle) -
                 return ids.into_iter().next();
             }
             None => {
-                // A gremlin may have been parked between the two lookups.
-                // Recheck before giving up.
-                let ids = session_task.get_chat_gremlin_keys().await;
-                return ids.into_iter().next();
+                // The persistent task may own the gremlin during setup,
+                // before CurrentTurn is installed. Its live handle still owns
+                // the session chat; queue on it rather than creating a replacement.
+                if let Some(handle) = session_task.get_chat_handle().await {
+                    if !handle.is_finished() {
+                        return Some(handle.id);
+                    }
+                }
+                return session_task
+                    .get_chat_gremlin_keys()
+                    .await
+                    .into_iter()
+                    .next();
             }
         };
 
@@ -633,6 +528,9 @@ pub(crate) fn create_chat_gremlin(
         runtime_config,
         cancel_token: None,
         interactive_sessions: None,
+        is_daemon_run: false,
+        execution_inputs: Default::default(),
+        accounting: Arc::new(std::sync::OnceLock::new()),
         clean_cmds: Vec::new(),
         enclosing_task_models: None,
         enclosing_model: None,

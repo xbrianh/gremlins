@@ -130,6 +130,109 @@ cargo build
 | `make rust-clippy` | `cargo clippy --all-targets -- -D warnings` |
 | `make check` | rust-fmt-check + rust-clippy |
 
+## TUI selected conversation
+
+In `/watch`, move with `j`/`k` or the arrow keys and press `Enter` to
+select a conversation. Watch Enter is the only selection path: a run row
+opens aggregate run output, and an invocation row selects that concrete
+invocation. Selection does not pause execution or open input. Select the
+session chat run row to return to session chat; it is available even before
+its first turn. The CLI `gremlins debug` command below is separate: it sends
+exact invocation input, not TUI selection.
+
+Ordinary text in the selected chat corrects the **same execution** through exact
+input; it does not implicitly resume, launch a replacement, or start a separate
+chat turn. Explicit run
+controls remain `/stop <id>` and `/resume <id>` (or `s`/`r` in watch).
+Switch conversations through Watch Enter; composer drafts and cursor positions
+are preserved per target. Leaving releases local input, not the execution:
+it neither resumes nor cancels it. Session chat continues streaming in the
+background while another conversation is selected. `/exit` is not a TUI
+command; return through the session chat row in Watch.
+
+An exact agent invocation enables the composer as a UI hint. Input binds lazily
+on submission and can still reject stale targets, unsupported backends, or a
+competing controller. Exec stages are read-only.
+
+The inline watch log pane remains separate: `Ctrl+W` (or `Ctrl+O`) toggles it
+inside `/watch`; `Ctrl+W` from chat enters watch. `Esc` closes the pane first,
+then returns to chat.
+
+## CLI observation and debug input
+
+Use Bash to inspect a run and discover concrete invocation IDs:
+
+```sh
+gremlins info RUN
+gremlins watch RUN --snapshot
+```
+
+`watch` emits JSONL, not a TUI. It is live and read-only: it takes no input
+lease and accepts no input commands. `--stage NAME` filters by stage name;
+`--stage-run-id ID` filters by exact invocation (the filters can be combined).
+Without `--snapshot`, watch follows live output. With `--snapshot`, it replays
+retained history and exits at `replay_checkpoint`, even while the run stays live.
+
+The stream starts with `watched`. Retained event frames include `run_started`,
+`stage_boundary`, `stage_transition`, display/output events, and run lifecycle
+frames `run_completed`, `run_failed`, and `run_stopped`. Events carry `sequence`
+and `run_id`, plus `stage_run_id` and stage metadata when available. A
+`stage_boundary` carries `stage`, `stage_type`, and `active`.
+`history_gap` with reason `history_incomplete` and a checkpoint with
+`complete: false` mean replay is incomplete, **not that the run or stage is
+empty**. Check `through_sequence` and `evicted_through_sequence`; live lag is
+reported as `lagged` with `skipped`. Do not treat retained replay as a full transcript.
+
+For input, choose a `stage_boundary` with `active: true` and
+`stage_type: "agent"`, whose invocation is not known to have ended (for example,
+a later boundary with `active: false`). Copy that frame's exact `run_id` as
+`SOURCE` and `stage_run_id` as `INVOCATION`; do not substitute the requested
+parent run, a stage name, a run prefix, or an inferred current stage.
+`stage_type` is descriptive metadata, not a writable capability, input
+authorization, or guarantee of backend support or continued liveness. There is no
+writable display flag: only an exact live input bind can establish input support.
+
+```sh
+printf '%s\n' 'message' | gremlins debug SOURCE INVOCATION
+gremlins watch SOURCE --stage-run-id INVOCATION
+# Optional bounded read:
+gremlins watch SOURCE --stage-run-id INVOCATION --snapshot
+```
+
+Debug is input-only: it does not stream agent output or create an output
+subscription. Read output separately with `watch` as above. If input is rejected
+because the backend is unsupported or the invocation has ended, report the exact
+rejection. Never retry against a replacement invocation or launch a replacement
+execution to deliver the message.
+
+Each plain text line sends a message; it does not implicitly resume execution.
+The debug input commands are:
+
+| Input | Effect |
+|---|---|
+| `/pause` | Pause execution |
+| `/step` | Advance one step |
+| `/continue` | Explicitly resume execution |
+| `/quit [reason]` | Bail, with an optional reason |
+| `/exit` or EOF | Close local input only; do not resume or bail |
+
+On local close, debug waits for the final receipt for submitted input. A
+`queued` receipt means accepted into the queue, not delivered to the agent.
+These commands belong to CLI debug stdin, not agent tools or TUI slash commands.
+
+Input binding takes the supervisor's exclusive controller claim for that exact
+invocation. Competing input or targeted chat receives `controller_busy`; watchers
+never contend. Closing input releases only that claim, without resuming or
+cancelling the execution. A paused invocation stays paused. Targeted chat shares
+the same inbox and short-lived claim; untargeted session chat is a new prompt only
+while idle, and is rejected while a turn is in progress.
+
+The old daemon wire `attach` operation is rejected on both global and verified
+session auxiliary sockets. Watch selection does not restore legacy debugger
+attachment. See the
+[protocol reference](docs/attachment-protocol.md) and
+[code-size/ownership audit](docs/plan11-code-audit.md).
+
 ## CLI subcommands
 
 Invoked as `gremlins <subcommand>`. The authoritative list and per-subcommand
@@ -144,6 +247,9 @@ description lives in the CLI dispatch table.
 | `rm` | Delete a gremlin's state directory and worktree |
 | `close` | Mark a gremlin as closed (hidden from default view) |
 | `log` | Tail the gremlin's log file |
+| `info <run>` | Show run details |
+| `watch <run> [--stage NAME] [--stage-run-id ID] [--snapshot]` | Read-only JSONL observation; snapshot exits at replay checkpoint |
+| `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
 | `ack` | Acknowledge a gremlin waiting for human input |
 | `skip` | Skip a gremlin waiting for human input |
 | `queue` | Manage the gremlin launch queue |

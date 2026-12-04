@@ -1,150 +1,19 @@
-//! Query and state-inspection op handlers: ls, status, info.
-//! Also `snapshot` (publishes an immutable definition revision) and `artifact` (reads + the
-//! `put` write path), which are query-like in that they inspect terminal
-//! gremlins rather than driving lifecycle transitions.
+//! Status inspection, artifact reads and writes, and immutable definition snapshots.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{self, FileSystemStateStore};
-use crate::executor::str_field;
+use crate::executor::gremlin::{Gremlin, GremlinStatus};
+use crate::executor::state;
+use crate::executor::state::FileSystemStateStore;
 
 use super::super::run_registry::RunRegistry;
-use super::super::state_view::state_view_for_id;
+use super::super::store::resolve_store_for_id;
 use super::super::{error_response, ok_response, valid_id};
-
-// ---------------------------------------------------------------------------
-// ls
-// ---------------------------------------------------------------------------
-
-fn extract_token_cost_fields(tree: &Map<String, Value>) -> serde_json::Map<String, Value> {
-    let mut fields = serde_json::Map::new();
-    if let Some(tu) = tree.get("token_usage").and_then(|v| v.as_object()) {
-        if let Some(v) = tu.get("prompt_tokens").and_then(|v| v.as_u64()) {
-            fields.insert("prompt_tokens".into(), v.into());
-        }
-        if let Some(v) = tu.get("completion_tokens").and_then(|v| v.as_u64()) {
-            fields.insert("completion_tokens".into(), v.into());
-        }
-        if let Some(v) = tu.get("reasoning_tokens").and_then(|v| v.as_u64()) {
-            fields.insert("reasoning_tokens".into(), v.into());
-        }
-        if let Some(v) = tu.get("cached_input_tokens").and_then(|v| v.as_u64()) {
-            fields.insert("cached_input_tokens".into(), v.into());
-        }
-        if let Some(v) = tu
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-        {
-            fields.insert("cache_creation_input_tokens".into(), v.into());
-        }
-        if let Some(v) = tu.get("turns").and_then(|v| v.as_u64()) {
-            fields.insert("turns".into(), v.into());
-        }
-    }
-    if let Some(v) = tree.get("total_cost_usd").and_then(|v| v.as_f64()) {
-        fields.insert("cost_usd".into(), v.into());
-    }
-    fields
-}
-
-pub(crate) async fn handle_ls(_request: &Value, registry: &Arc<RunRegistry>) -> Value {
-    let mut rows: Vec<Value> = Vec::new();
-
-    let (ids, pairs) = registry.list_run_stores_with_ids().await;
-    let live_ids: std::collections::HashSet<String> = ids.into_iter().collect();
-    {
-        for (id, store) in &pairs {
-            let tree = store.state_tree();
-            let stage = str_field(&tree, "stage");
-            let started_at = str_field(&tree, "started_at");
-            let project = str_field(&tree, "project_root");
-            let launch = tree
-                .get("metadata")
-                .and_then(|v| v.get("cli"))
-                .and_then(|v| v.get("launch_cmd"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let mut row = serde_json::json!({
-                "id": id,
-                "status": "running",
-                "stage": stage,
-                "started_at": started_at,
-                "project": project,
-                "launch": launch,
-            });
-            if let Some(obj) = row.as_object_mut() {
-                obj.extend(extract_token_cost_fields(&tree));
-            }
-            rows.push(row);
-        }
-    }
-
-    for (id, state_json_path) in state::list_state_dirs() {
-        if live_ids.contains(&id) {
-            continue;
-        }
-        if state_json_path.with_file_name("closed").exists() {
-            continue;
-        }
-        let raw = state::read_state_json(Some(&state_json_path));
-        if raw.is_empty() {
-            continue;
-        }
-        let status = raw
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let stage = str_field(&raw, "stage");
-        let started_at = str_field(&raw, "started_at");
-        let project = str_field(&raw, "project_root");
-        let launch = raw
-            .get("metadata")
-            .and_then(|v| v.get("cli"))
-            .and_then(|v| v.get("launch_cmd"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let display_status = if status == "running" {
-            "orphan".to_string()
-        } else {
-            status
-        };
-
-        let mut row = serde_json::json!({
-            "id": id,
-            "status": display_status,
-            "stage": stage,
-            "started_at": started_at,
-            "project": project,
-            "launch": launch,
-        });
-        if let Some(obj) = row.as_object_mut() {
-            obj.extend(extract_token_cost_fields(&raw));
-        }
-        rows.push(row);
-    }
-
-    rows.sort_by(|a, b| {
-        a["started_at"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["started_at"].as_str().unwrap_or(""))
-    });
-    ok_response(serde_json::json!({"gremlins": rows}))
-}
-
-// ---------------------------------------------------------------------------
-// status
-// ---------------------------------------------------------------------------
 
 pub(crate) async fn handle_status(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
@@ -157,31 +26,96 @@ pub(crate) async fn handle_status(request: &Value, registry: &Arc<RunRegistry>) 
     }
 }
 
-// ---------------------------------------------------------------------------
-// info
-// ---------------------------------------------------------------------------
-
-pub(crate) async fn handle_info(request: &Value, registry: &Arc<RunRegistry>) -> Value {
-    let id = match valid_id(request) {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-    let view = match state_view_for_id(id, registry).await {
-        Ok(view) => view,
-        Err(resp) => return resp,
-    };
-    let mut map = view.common_json();
-    map.insert(
-        "log_file".to_string(),
-        Value::String(view.state_dir.join("log").to_string_lossy().to_string()),
-    );
-    map.insert("bail_info".to_string(), view.bail_info.clone());
-    ok_response(Value::Object(map))
+async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<GremlinStatus, Value> {
+    if let Some(store) = registry.get_run_store(id).await {
+        let tree = store.state_tree();
+        if tree.is_empty() {
+            return Err(error_response(&format!("gremlin {id}: state is empty")));
+        }
+        return Ok(GremlinStatus::live(
+            id,
+            &tree,
+            live_state_dir(&store, id),
+            store.stage_error(),
+        ));
+    }
+    let gremlin = Gremlin::from(id).map_err(|e| error_response(&format!("gremlin {id}: {e}")))?;
+    Ok(gremlin.status_view())
 }
 
-// ---------------------------------------------------------------------------
-// artifact
-// ---------------------------------------------------------------------------
+fn live_state_dir(store: &Arc<dyn state::StateStore + Send + Sync>, id: &str) -> PathBuf {
+    store
+        .as_any()
+        .and_then(|a| a.downcast_ref::<FileSystemStateStore>())
+        .map(|fs| fs.root_dir().to_path_buf())
+        .unwrap_or_else(|| config::state_root().join(format!("{id}-0001")))
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::test_support::Sandbox;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn registry_view_keeps_running_even_when_persisted_status_is_terminal() {
+        let _sandbox = Sandbox::new();
+        let id = "gr-live-view";
+        let initial = json!({"id": id, "status": "succeeded", "exit_code": 0});
+        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        let state_dir = store.root_dir().to_path_buf();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let _gremlin = registry
+            .register_chat_gremlin(
+                id.to_owned(),
+                Gremlin::from(id).unwrap(),
+                crate::clients::cancel::CancelToken::new(),
+            )
+            .await;
+        let view = state_view_for_id(id, &registry).await.unwrap();
+        assert_eq!(view.status, "running");
+        assert_eq!(view.exit_code(), Some(0));
+        assert_eq!(view.common_json()["exit_code"], 0);
+        assert_eq!(view.state_dir, state_dir);
+        let persisted = Gremlin::from(id).unwrap().status_view();
+        assert_eq!(persisted.status, "succeeded");
+        assert_eq!(persisted.exit_code(), Some(0));
+        registry.handle_run_finished(id.to_owned(), 0, false).await;
+        let resolved = state_view_for_id(id, &registry).await.unwrap();
+        assert_eq!(resolved.status, "done");
+    }
+
+    #[tokio::test]
+    async fn status_reports_dead_persisted_process_as_orphan_unless_tracked() {
+        let _sandbox = Sandbox::new();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let id = "gr-dead-view";
+        let initial = json!({"id": id, "status": "running", "pid": pid});
+        let store = FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let request = json!({"id": id});
+        let response = handle_status(&request, &registry).await;
+        assert_eq!(response["status"], "orphan");
+        let _gremlin = registry
+            .register_chat_gremlin(
+                id.to_owned(),
+                Gremlin::from(id).unwrap(),
+                crate::clients::cancel::CancelToken::new(),
+            )
+            .await;
+        let response = handle_status(&request, &registry).await;
+        assert_eq!(response["status"], "running");
+        assert_eq!(state::StateStore::state_tree(&store)["status"], "running");
+        registry.handle_run_finished(id.to_owned(), 0, false).await;
+    }
+}
 
 pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
@@ -332,10 +266,6 @@ async fn handle_artifact_exists(id: &str, request: &Value, registry: &Arc<RunReg
 #[path = "snapshot_tests.rs"]
 mod snapshot_tests;
 
-// ---------------------------------------------------------------------------
-// snapshot
-// ---------------------------------------------------------------------------
-
 pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
         Ok(id) => id,
@@ -409,24 +339,4 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
         "definition_path": definition_path.display().to_string(),
         "bytes": bytes.len(),
     }))
-}
-
-pub(crate) async fn resolve_store_for_id(
-    id: &str,
-    registry: &Arc<RunRegistry>,
-) -> Result<Arc<dyn state::StateStore + Send + Sync>, Value> {
-    if let Some(store) = registry.get_run_store(id).await {
-        return Ok(store);
-    }
-    let state_store = match FileSystemStateStore::open(id) {
-        Ok(store) => store,
-        Err(_) => return Err(error_response(&format!("unknown gremlin {id:?}"))),
-    };
-    let state_dir = state_store.root_dir().to_path_buf();
-    if !state_dir.join("state.json").is_file() {
-        return Err(error_response(&format!("unknown gremlin {id:?}")));
-    }
-    state::StateData::open(id)
-        .map(|sd| sd.store_handle())
-        .map_err(|e| error_response(&format!("gremlin {id}: {e}")))
 }

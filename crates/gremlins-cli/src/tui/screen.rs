@@ -15,7 +15,7 @@
 //! visible frame. The closure paints the visible tail into `curr` —
 //! the overflow content was already committed separately.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
 
 use crossterm::{
@@ -31,20 +31,21 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-use crate::tui::app::App;
+use crate::presentation::{REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
 use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
+use crate::tui::render_context::{ActiveRun, LiveExecution, RenderContext, Target};
 use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::{
-    layout_widgets, render_wrapped_tail, DebugWidget, HistorySearchRender, InfoBarWidget,
-    InputBarWidget, LiveAreaWidget, RenderContext, StreamingWidget, TranscriptWidget,
+    layout_widgets, render_wrapped_tail, InfoBarWidget, InputBarWidget, LiveAreaWidget,
+    StreamingWidget, TranscriptWidget,
 };
-use crate::tui::{REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
 
 /// Approximate number of rows reserved at the bottom of the screen for the
 /// input and info bars before the first layout pass runs. The real value is
 /// tracked each frame from the live widget stack.
 const INITIAL_RESERVED_ROWS: u16 = 2;
+const ENDED_INVOCATIONS_PER_SELECTOR: usize = 64;
 
 /// A fresh reasoning band: the shared reasoning stream configured with the
 /// transcript's one-cell left inset so its title and body align with the
@@ -57,7 +58,7 @@ pub(crate) fn new_reasoning_band() -> StreamingWidget {
 /// The typed widget owner.
 ///
 /// Chat widgets live in concrete fields, and full-screen bodies live behind
-/// [`ScreenView`]. [`LiveArea::compose`] takes the scene out temporarily,
+/// [`ScreenView`]. Screen composition takes the scene out temporarily,
 /// erases each field to `&mut dyn LiveAreaWidget` for the recursive layout
 /// engine, then puts it back. The renderer only calls trait methods.
 struct Scene {
@@ -83,28 +84,23 @@ impl Default for Scene {
 /// Full-screen view bodies, typed by the screen they belong to.
 enum ScreenView {
     Runs(RunsView),
-    Debug(DebugWidget),
 }
 
-/// Per-target render state: the transcript, reasoning band, and input draft
+/// Per-target render state: the transcript and reasoning band
 /// that belong to one conversation target. Swapped in/out of the active
 /// [`Scene`] when the selected target changes.
-pub(crate) struct RenderTargetState {
+struct RenderTargetState {
     transcript: TranscriptWidget,
     reasoning: StreamingWidget,
-    input: crate::tui::input_buffer::InputBuffer,
-    input_cursor: usize,
     active_request: bool,
     chat_model: Option<String>,
 }
 
 impl RenderTargetState {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             transcript: TranscriptWidget::new(),
             reasoning: new_reasoning_band(),
-            input: crate::tui::input_buffer::InputBuffer::new(),
-            input_cursor: 0,
             active_request: false,
             chat_model: None,
         }
@@ -142,9 +138,11 @@ pub struct LiveArea<B: Backend = CrosstermBackend<Stdout>> {
     reserved_rows: u16,
     /// Per-target render state. The active target's widgets are in `scene`;
     /// all other targets are stored here.
-    target_states: std::collections::HashMap<crate::tui::app::Target, RenderTargetState>,
+    target_states: std::collections::HashMap<Target, RenderTargetState>,
     /// The target whose widgets are currently loaded into `scene`.
-    active_target: crate::tui::app::Target,
+    active_target: Option<Target>,
+    /// Aggregate selectors own independent invocation widgets, in first-seen order.
+    invocation_states: std::collections::HashMap<Target, Vec<(Target, RenderTargetState)>>,
 }
 
 impl<B: Backend> LiveArea<B> {
@@ -154,8 +152,7 @@ impl<B: Backend> LiveArea<B> {
     /// allocated for the given dimensions.
     pub fn with_backend(backend: B, cols: u16, rows: u16) -> Self {
         let area = Rect::new(0, 0, cols, rows);
-        let mut target_states = std::collections::HashMap::new();
-        target_states.insert(crate::tui::app::Target::Home, RenderTargetState::new());
+        let target_states = std::collections::HashMap::new();
         Self {
             backend,
             curr: Buffer::empty(area),
@@ -168,7 +165,8 @@ impl<B: Backend> LiveArea<B> {
             last_screen_was_chat: true,
             reserved_rows: INITIAL_RESERVED_ROWS,
             target_states,
-            active_target: crate::tui::app::Target::Home,
+            active_target: None,
+            invocation_states: Default::default(),
         }
     }
 
@@ -340,118 +338,6 @@ impl<B: Backend> LiveArea<B> {
         self.rows.saturating_sub(self.reserved_rows)
     }
 
-    /// Compose and paint the active screen.
-    ///
-    /// Chat composes the three chat widgets (transcript, input, info) with
-    /// terminal-scrollback overflow. Any other [`Screen`] composes just the
-    /// full-screen view body; chat widgets are occluded and no overflow is
-    /// committed.
-    pub fn compose(&mut self, app: &App) -> io::Result<()> {
-        let chat = app.screen.is_chat();
-
-        // When returning from a full-screen view, clear the visible frame
-        // first. Chat widgets paint only their own sub-rects, so any gaps
-        // left unpainted would otherwise retain runs/log/debug text.
-        if chat && !self.last_screen_was_chat {
-            self.clear_visible()?;
-        }
-        self.last_screen_was_chat = chat;
-
-        // Take the typed scene out temporarily so the concrete fields can be
-        // erased into `&mut dyn LiveAreaWidget` without borrowing through
-        // `self`, then put it back once the frame is finished.
-        let mut scene = std::mem::take(&mut self.scene);
-        let result = if chat {
-            self.compose_chat(&mut scene, app)
-        } else {
-            self.compose_screen_view(&mut scene, app)
-        };
-        self.scene = scene;
-        result
-    }
-
-    fn render_context<'a>(&self, app: &'a App, gremlin_count: &'a str) -> RenderContext<'a> {
-        RenderContext {
-            input: app.input.text(),
-            cursor: app.input_cursor,
-            following_log: app.following_log.as_deref(),
-            gremlin_count,
-            project_name: app.project_name_str(),
-            chat_model: app.chat_model.as_deref(),
-            target_label: app.selected_target.label(),
-            target_is_home: app.selected_target.is_home(),
-            active_runs: &app.active_runs,
-            watch_selection: app.watch_selection.as_deref(),
-            watch_following: app.watch_following.as_deref(),
-            watch_follow_error: app.watch_follow_error.as_deref(),
-            completion_preview: app.completion_preview_suffix(),
-            history_search: app
-                .history_search
-                .as_ref()
-                .map(|search| HistorySearchRender {
-                    failed: search.is_failed(),
-                    match_text: app.search_match_text(),
-                }),
-        }
-    }
-
-    /// Compose the ordered chat stack: transcript, reasoning, input bar,
-    /// info bar. The transcript absorbs leftover rows; the reasoning band is
-    /// fixed-height and collapses to zero when idle, pinning it directly
-    /// above the input and info bars.
-    fn compose_chat(&mut self, scene: &mut Scene, app: &App) -> io::Result<()> {
-        let gremlin_count = app.gremlin_count_str();
-        let ctx = self.render_context(app, &gremlin_count);
-        let width = self.cols;
-        let mut widgets: Vec<&mut dyn LiveAreaWidget> = vec![
-            &mut scene.transcript,
-            &mut scene.reasoning,
-            &mut scene.input_bar,
-            &mut scene.info_bar,
-        ];
-        let layout = layout_widgets(widgets.as_mut_slice(), width, self.rows, &ctx);
-        self.reserved_rows = layout
-            .heights
-            .get(2)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(layout.heights.get(3).copied().unwrap_or(0));
-        self.finish_compose(
-            widgets.as_mut_slice(),
-            &layout.heights,
-            layout.overflow,
-            &ctx,
-            true,
-        )
-    }
-
-    /// Compose the active full-screen view body. The chat scene is occluded
-    /// and no overflow is committed.
-    fn compose_screen_view(&mut self, scene: &mut Scene, app: &App) -> io::Result<()> {
-        let gremlin_count = app.gremlin_count_str();
-        let ctx = self.render_context(app, &gremlin_count);
-        let width = self.cols;
-        // The `ScreenView` invariant is maintained by the paired
-        // `app.show_*` / `live_area.show_*` calls in `mod.rs`. If those ever
-        // desync, fall back to composing chat instead of panicking in raw
-        // mode (a missed pairing in a future edit must not take the
-        // terminal down).
-        let mut widget: &mut dyn LiveAreaWidget = match scene.screen_view.as_mut() {
-            Some(view) => match view {
-                ScreenView::Runs(w) => w,
-                ScreenView::Debug(w) => w,
-            },
-            None => {
-                log::warn!("compose_screen_view without an active screen view; composing chat");
-                return self.compose_chat(scene, app);
-            }
-        };
-        let widgets = std::slice::from_mut(&mut widget);
-        let layout = layout_widgets(&mut *widgets, width, self.rows, &ctx);
-        self.reserved_rows = 0;
-        self.finish_compose(&mut *widgets, &layout.heights, layout.overflow, &ctx, false)
-    }
-
     /// Paint the widgets whose layout has already been resolved and commit
     /// terminal scrollback overflow when `chat_layout` is true.
     fn finish_compose(
@@ -482,16 +368,129 @@ impl<B: Backend> LiveArea<B> {
         self.draw(|_| {})
     }
 
+    /// Bind an uninitialized renderer without replacing its current widgets.
+    pub(super) fn bind_target(&mut self, target: &Target) {
+        self.active_target.get_or_insert_with(|| target.clone());
+    }
+
+    pub(super) fn is_active_target(&self, target: &Target) -> bool {
+        self.active_target.as_ref() == Some(target)
+    }
+
+    pub(super) fn sync_target_state(&mut self, active_request: bool, chat_model: Option<String>) {
+        let target = self
+            .active_target
+            .as_ref()
+            .expect("target bound before sync");
+        let state = self.target_states.entry(target.clone()).or_default();
+        state.active_request = active_request;
+        state.chat_model = chat_model;
+    }
+
+    pub(super) fn target_state(&self) -> Option<(bool, Option<String>)> {
+        let state = self.target_states.get(self.active_target.as_ref()?)?;
+        Some((state.active_request, state.chat_model.clone()))
+    }
+
+    /// Compose the bound target using application-independent render data.
+    pub(super) fn compose_context(&mut self, ctx: &RenderContext) -> io::Result<()> {
+        self.prune_invocation_states(ctx.live_executions);
+        let chat = !ctx.watch_screen;
+        if chat && !self.last_screen_was_chat {
+            self.clear_visible()?;
+        }
+        self.last_screen_was_chat = chat;
+        let mut scene = std::mem::take(&mut self.scene);
+        let result = if chat {
+            self.compose_chat(&mut scene, ctx)
+        } else {
+            self.compose_screen_view(&mut scene, ctx)
+        };
+        self.scene = scene;
+        result
+    }
+
+    fn prune_invocation_states(&mut self, live_executions: &HashMap<String, LiveExecution>) {
+        if self
+            .invocation_states
+            .values()
+            .all(|states| states.len() <= ENDED_INVOCATIONS_PER_SELECTOR)
+        {
+            return;
+        }
+        let live: std::collections::HashSet<_> = live_executions
+            .values()
+            .map(|execution| execution.target())
+            .collect();
+        for states in self.invocation_states.values_mut() {
+            let protected = |target: &Target, state: &RenderTargetState| {
+                live.contains(target) || state.transcript.has_current_turn()
+            };
+            let ended = states
+                .iter()
+                .filter(|(target, state)| !protected(target, state))
+                .count();
+            let mut excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
+            // Exact target state and drafts remain independent of aggregate history.
+            states.retain(|(target, state)| {
+                if excess > 0 && !protected(target, state) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn compose_chat(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
+        let target = self.active_target.clone().expect("bound during compose");
+        let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
+        let mut widgets: Vec<&mut dyn LiveAreaWidget> =
+            vec![&mut scene.transcript, &mut scene.reasoning];
+        for (_, state) in &mut invocations {
+            widgets.push(&mut state.transcript);
+            widgets.push(&mut state.reasoning);
+        }
+        widgets.push(&mut scene.input_bar);
+        widgets.push(&mut scene.info_bar);
+        let layout = layout_widgets(widgets.as_mut_slice(), self.cols, self.rows, ctx);
+        self.reserved_rows = layout
+            .heights
+            .get(widgets.len() - 2)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(layout.heights.last().copied().unwrap_or(0));
+        let result = self.finish_compose(
+            widgets.as_mut_slice(),
+            &layout.heights,
+            layout.overflow,
+            ctx,
+            true,
+        );
+        self.invocation_states.insert(target, invocations);
+        result
+    }
+
+    fn compose_screen_view(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
+        let widget: &mut dyn LiveAreaWidget = match scene.screen_view.as_mut() {
+            Some(ScreenView::Runs(widget)) => widget,
+            None => {
+                log::warn!("compose_screen_view without an active screen view; composing chat");
+                return self.compose_chat(scene, ctx);
+            }
+        };
+        let mut widgets: [&mut dyn LiveAreaWidget; 2] = [widget, &mut scene.info_bar];
+        let layout = layout_widgets(&mut widgets, self.cols, self.rows, ctx);
+        self.reserved_rows = layout.heights.last().copied().unwrap_or(0);
+        self.finish_compose(&mut widgets, &layout.heights, layout.overflow, ctx, false)
+    }
+
     // ── Full-screen view switch ──────────────────────────────
 
     /// Show the full-screen runs table.
     pub fn show_runs(&mut self) {
         self.scene.screen_view = Some(ScreenView::Runs(RunsView::new()));
-    }
-
-    /// Show the full-screen interactive debug session.
-    pub fn show_debug(&mut self, id: String) {
-        self.scene.screen_view = Some(ScreenView::Debug(DebugWidget::new(id)));
     }
 
     /// Drop the active full-screen view and return the renderer to chat.
@@ -501,22 +500,45 @@ impl<B: Backend> LiveArea<B> {
 
     // ── Conversation target switch ───────────────────────────────
 
+    /// Rename a conversation without selecting it or resetting its live widgets.
+    pub fn migrate_target(&mut self, old: &Target, new: Target) {
+        if old == &new {
+            return;
+        }
+        let mut state = self.target_states.remove(old).unwrap_or_default();
+        if self.active_target.as_ref() == Some(old) {
+            self.active_target = Some(new.clone());
+        } else if self.active_target.as_ref() == Some(&new) {
+            self.scene.transcript = std::mem::take(&mut state.transcript);
+            self.scene.reasoning = std::mem::replace(&mut state.reasoning, new_reasoning_band());
+            self.last_screen_was_chat = false;
+        }
+        self.target_states.insert(new.clone(), state);
+        self.invocation_states.remove(&new);
+        if let Some(states) = self.invocation_states.remove(old) {
+            self.invocation_states.insert(new, states);
+        }
+    }
+
     /// Switch the active conversation target, saving current widgets and
     /// loading the new target's state.
     ///
     /// Widgets are swapped rather than cloned, so no rendered content is
-    /// lost. Scalar fields (input, cursor, active-request, chat-model) stay
+    /// lost. Scalar fields (active-request, chat-model) stay
     /// in the per-target map entry; the caller is responsible for syncing
-    /// App-level state via [`sync_app_state`] before calling this method and
-    /// for restoring via [`copy_app_state_to`] afterwards.
-    pub fn switch_target(&mut self, new_target: crate::tui::app::Target) {
-        if new_target == self.active_target {
+    /// application state before calling this method and restoring it afterwards.
+    pub fn switch_target(&mut self, new_target: Target) {
+        let Some(active_target) = self.active_target.as_ref() else {
+            self.active_target = Some(new_target);
+            return;
+        };
+        if &new_target == active_target {
             return;
         }
 
         // Phase 1: save current scene widgets into the outgoing target's
         // map entry — the outgoing target is becoming inactive.
-        let outgoing_key = self.active_target.clone();
+        let outgoing_key = active_target.clone();
         {
             let outgoing = self.target_states.entry(outgoing_key).or_default();
             std::mem::swap(&mut self.scene.transcript, &mut outgoing.transcript);
@@ -530,7 +552,8 @@ impl<B: Backend> LiveArea<B> {
             std::mem::swap(&mut self.scene.reasoning, &mut incoming.reasoning);
         }
 
-        self.active_target = new_target;
+        self.active_target = Some(new_target);
+        self.last_screen_was_chat = false;
     }
 
     // ── Widget accessors ─────────────────────────────────────────
@@ -540,39 +563,19 @@ impl<B: Backend> LiveArea<B> {
     /// When `target` is the active target the live `App` field is authoritative;
     /// this only writes into the per-target map so the value is restored correctly
     /// on the next target switch.
-    pub fn set_target_active_request(&mut self, target: &crate::tui::app::Target, active: bool) {
+    pub fn set_target_active_request(&mut self, target: &Target, active: bool) {
         self.target_states
             .entry(target.clone())
             .or_default()
             .active_request = active;
     }
 
-    /// Sync App-level per-target state into the current target's stored state.
-    ///
-    /// Called before switching away from a target so the next time it's selected
-    /// the operator's draft, cursor position, and turn status are preserved.
-    pub fn sync_app_state(&mut self, app: &App) {
-        let state = self
-            .target_states
-            .entry(self.active_target.clone())
-            .or_default();
-        state.input = app.input.clone();
-        state.input_cursor = app.input_cursor;
-        state.active_request = app.active_request;
-        state.chat_model = app.chat_model.clone();
-    }
-
-    /// Copy the current target's stored state into App-level fields.
-    ///
-    /// Called after switching to a new target so the event loop and render
-    /// context operate on the correct transcript, draft, and status.
-    pub fn copy_app_state_to(&self, app: &mut App) {
-        if let Some(state) = self.target_states.get(&self.active_target) {
-            app.input = state.input.clone();
-            app.input_cursor = state.input_cursor;
-            app.active_request = state.active_request;
-            app.chat_model = state.chat_model.clone();
-        }
+    /// Store a model reply for restoration when `target` is selected.
+    pub fn set_target_chat_model(&mut self, target: &Target, model: Option<String>) {
+        self.target_states
+            .entry(target.clone())
+            .or_default()
+            .chat_model = model;
     }
 
     /// Run `f` against the transcript and reasoning widgets of `target`.
@@ -582,10 +585,14 @@ impl<B: Backend> LiveArea<B> {
     /// mutated, and swapped back — the visible scene is never touched.
     pub fn with_target_transcript(
         &mut self,
-        target: &crate::tui::app::Target,
+        target: &Target,
         f: impl FnOnce(&mut TranscriptWidget, &mut StreamingWidget),
     ) {
-        if *target == self.active_target {
+        if self
+            .active_target
+            .as_ref()
+            .is_none_or(|active| active == target)
+        {
             f(&mut self.scene.transcript, &mut self.scene.reasoning);
         } else {
             let entry = self.target_states.entry(target.clone()).or_default();
@@ -593,36 +600,43 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
+    /// Aggregate views reconcile each invocation independently, including tool IDs,
+    /// response completion, reasoning, and resets.
+    pub fn with_invocation_transcript(
+        &mut self,
+        target: &Target,
+        invocation: &Target,
+        f: impl FnOnce(&mut TranscriptWidget, &mut StreamingWidget),
+    ) {
+        if target == invocation {
+            self.with_target_transcript(target, f);
+            return;
+        }
+        let states = self.invocation_states.entry(target.clone()).or_default();
+        let index = states.iter().position(|(key, _)| key == invocation);
+        let index = index.unwrap_or_else(|| {
+            states.push((invocation.clone(), RenderTargetState::new()));
+            states.len() - 1
+        });
+        let state = &mut states[index].1;
+        f(&mut state.transcript, &mut state.reasoning);
+    }
+
     /// Whether the given target's transcript has an active (pinned) turn.
     ///
     /// When `target` is the active target the scene is checked directly;
     /// otherwise the stored state is consulted.
-    pub fn target_has_current_turn(&self, target: &crate::tui::app::Target) -> bool {
-        if *target == self.active_target {
+    pub fn target_has_current_turn(&self, target: &Target) -> bool {
+        if self
+            .active_target
+            .as_ref()
+            .is_none_or(|active| active == target)
+        {
             self.scene.transcript.has_current_turn()
         } else if let Some(state) = self.target_states.get(target) {
             state.transcript.has_current_turn()
         } else {
             false
-        }
-    }
-
-    /// Reset a target's full state — transcript, reasoning widget, input
-    /// buffer, cursor, and turn status — so a later execution of the same
-    /// stage starts with a clean slate.
-    pub fn reset_target_state(&mut self, target: &crate::tui::app::Target) {
-        if *target == self.active_target {
-            self.scene.transcript.clear_scrollable();
-            let fresh = new_reasoning_band();
-            self.scene.reasoning = fresh;
-        } else {
-            if let Some(state) = self.target_states.get_mut(target) {
-                state.transcript.clear_scrollable();
-                state.reasoning = new_reasoning_band();
-                state.input.clear();
-                state.input_cursor = 0;
-                state.active_request = false;
-            }
         }
     }
 
@@ -644,16 +658,9 @@ impl<B: Backend> LiveArea<B> {
         &mut self.scene.input_bar
     }
 
-    fn runs_view_mut(&mut self) -> Option<&mut RunsView> {
+    pub(crate) fn runs_view_mut(&mut self) -> Option<&mut RunsView> {
         match self.scene.screen_view.as_mut() {
             Some(ScreenView::Runs(w)) => Some(w),
-            _ => None,
-        }
-    }
-
-    fn debug_mut(&mut self) -> Option<&mut DebugWidget> {
-        match self.scene.screen_view.as_mut() {
-            Some(ScreenView::Debug(w)) => Some(w),
             _ => None,
         }
     }
@@ -895,53 +902,6 @@ impl<B: Backend> LiveArea<B> {
             w.clear_stream();
         }
     }
-
-    /// Append output to the full-screen debug view, if present.
-    pub fn push_debug_output(&mut self, line: String) {
-        if let Some(w) = self.debug_mut() {
-            w.push_output(line);
-        }
-    }
-
-    /// Borrow the debug prompt, if the debug view is present.
-    pub fn debug_prompt_mut(&mut self) -> Option<&mut String> {
-        self.debug_mut().map(|w| w.prompt_mut())
-    }
-
-    /// Take the debug prompt for submission, if the debug view is present.
-    pub fn take_debug_prompt(&mut self) -> Option<String> {
-        self.debug_mut().map(|w| w.take_prompt())
-    }
-
-    /// Whether the debug view is still connecting.
-    pub fn debug_connecting(&self) -> bool {
-        match self.scene.screen_view.as_ref() {
-            Some(ScreenView::Debug(w)) => w.connecting(),
-            _ => false,
-        }
-    }
-
-    /// Whether the debug view is still connected.
-    pub fn debug_connected(&self) -> bool {
-        match self.scene.screen_view.as_ref() {
-            Some(ScreenView::Debug(w)) => w.connected(),
-            _ => false,
-        }
-    }
-
-    /// Set the connected flag on the debug view.
-    pub fn set_debug_connected(&mut self, connected: bool) {
-        if let Some(w) = self.debug_mut() {
-            w.set_connected(connected);
-        }
-    }
-
-    /// Mark the debug view as connected.
-    pub fn mark_debug_ready(&mut self) {
-        if let Some(w) = self.debug_mut() {
-            w.mark_ready();
-        }
-    }
 }
 
 impl LiveArea<CrosstermBackend<Stdout>> {
@@ -1038,14 +998,27 @@ const WATCH_STREAM_MIN_BODY_ROWS: u16 = 3;
 /// per-frame mapping cost independent of how long the pane has been open.
 const WATCH_STREAM_MAX_LINES: usize = 2_000;
 
-/// Full-screen gremlins watch table with an optional inline stream pane.
-///
-/// The table shows all tracked gremlins — running first, then done/failed/
-/// stopped — and sorts each group by id so the selection is stable regardless
-/// of `HashMap` iteration order. When `watch_following` is set, the view owns
-/// an internal vertical split and paints a tail-anchored live-log pane for
-/// the followed id.
+type StreamInvocation = (String, String, String);
+
+fn stream_invocation(value: &serde_json::Value) -> Option<StreamInvocation> {
+    let field = |key: &str| value[key].as_str().filter(|s| !s.is_empty());
+    Some((
+        field("run_id")
+            .or_else(|| field("id"))
+            .unwrap_or("")
+            .to_owned(),
+        field("correlation_stage")
+            .or_else(|| field("stage"))
+            .unwrap_or("")
+            .to_owned(),
+        field("stage_run_id")?.to_owned(),
+    ))
+}
+
+/// Watch table in app-owned navigation order, with an optional inline stream.
 pub struct RunsView {
+    pub(crate) watch_pending: bool,
+    pub(crate) watch_execution: Option<LiveExecution>,
     stream_lines: VecDeque<String>,
     /// Kind of the most recent logical text/reasoning line, if any.
     stream_tail_kind: Option<String>,
@@ -1055,6 +1028,8 @@ pub struct RunsView {
     /// Agent response text accumulated since the last `stream_reset`; used to
     /// avoid re-displaying `Done.text` that was already streamed.
     streamed_agent_text: String,
+    stream_invocation: Option<StreamInvocation>,
+    invocation_agent_text: HashMap<Option<StreamInvocation>, String>,
 }
 
 /// Truncate a string to at most `max_width` terminal columns.
@@ -1089,9 +1064,32 @@ fn truncate_str(s: &str, max_width: usize) -> String {
     }
 }
 
-use super::format_cache_pct;
-use super::format_cost_usd;
-use super::format_token_count;
+use crate::presentation::Usage;
+
+fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
+    // Cache is per-turn; the other token counters are cumulative.
+    Usage {
+        prompt_tokens: run.prompt_tokens,
+        completion_tokens: run.completion_tokens,
+        reasoning_tokens: run.reasoning_tokens,
+        cached_input_tokens: run.last_cached_input_tokens,
+        cache_creation_input_tokens: run.cache_creation_input_tokens,
+        turns: run.turns.map(|n| n as u64),
+        cost_usd: run.cost_usd,
+    }
+    .cells(run.last_prompt_tokens)
+}
+
+fn run_status(run: &ActiveRun) -> String {
+    let glyph = match run.status.as_str() {
+        "running" => motif::glyph::RUNNING,
+        "done" => motif::glyph::DONE,
+        "failed" => motif::glyph::FAILED,
+        "stopped" => motif::glyph::STOPPED,
+        _ => motif::glyph::DONE,
+    };
+    format!("{glyph} {}", run.status)
+}
 
 /// Pad `s` with trailing spaces so its terminal display width equals
 /// `target`. When `s` is already wider than `target` it is returned
@@ -1110,16 +1108,8 @@ fn pad_to_display_width(s: &str, target: usize) -> String {
     out
 }
 
-/// Normalize a stage-stream JSON line (old envelope or new EventKind) to a
-/// canonical `kind` string for display routing.
+/// Classify native stream events and transport notices.
 pub(crate) fn classify_stream_value(value: &serde_json::Value) -> Option<String> {
-    // Old `stage_stream_line` envelope: "type" == "stage_stream_line",
-    // display kind lives in "kind".
-    if value.get("type").and_then(|v| v.as_str()) == Some("stage_stream_line") {
-        return value.get("kind").and_then(|v| v.as_str()).map(String::from);
-    }
-
-    // New EventKind: map serde "type" tag to canonical display kind.
     match value.get("type").and_then(|v| v.as_str()) {
         Some("stream_chunk") => Some("text".to_string()),
         Some("reasoning_chunk") => Some("reasoning".to_string()),
@@ -1140,8 +1130,19 @@ pub(crate) fn classify_stream_value(value: &serde_json::Value) -> Option<String>
                 Some("stdout".to_string())
             }
         }
-        Some("log_line") => Some("log".to_string()),
-        _ => value.get("kind").and_then(|v| v.as_str()).map(String::from),
+        Some(kind @ ("lagged" | "reconnecting" | "reconnected")) => Some(kind.to_string()),
+        _ => None,
+    }
+}
+
+fn stream_text_value(kind: &str, text: &str) -> serde_json::Value {
+    match kind {
+        "reasoning" => serde_json::json!({"type": "reasoning_chunk", "text": text}),
+        "stdout" | "stderr" => serde_json::json!({
+            "type": "exec_output", "id": "", "ts": "",
+            "is_stderr": kind == "stderr", "text": text
+        }),
+        _ => serde_json::json!({"type": "stream_chunk", "text": text}),
     }
 }
 
@@ -1161,7 +1162,7 @@ struct ColumnWidths {
 }
 
 impl ColumnWidths {
-    fn from_runs(runs: &[(&String, &crate::tui::app::ActiveRun)]) -> Self {
+    fn from_runs(runs: &[(&str, &ActiveRun)]) -> Self {
         let mut w = ColumnWidths {
             id: 2,          // "ID" header minimum
             status: 6,      // "STATUS" minimum
@@ -1176,27 +1177,11 @@ impl ColumnWidths {
             cost: 4,        // "COST" header
         };
         for (id, run) in runs {
-            let glyph = match run.status.as_str() {
-                "running" => motif::glyph::RUNNING,
-                "done" => motif::glyph::DONE,
-                "failed" => motif::glyph::FAILED,
-                "stopped" => motif::glyph::STOPPED,
-                _ => motif::glyph::DONE,
-            };
-            let raw_id = id.as_str();
-            let raw_status = format!("{glyph} {}", run.status);
+            let raw_id = *id;
+            let raw_status = run_status(run);
             let raw_stage = run.stage.as_str();
             let raw_def = run.definition.as_str();
-            let ti = format_token_count(run.prompt_tokens);
-            let to = format_token_count(run.completion_tokens);
-            let tr = format_token_count(run.reasoning_tokens);
-            let tc = format_cache_pct(run.last_prompt_tokens, run.last_cached_input_tokens);
-            let tn = format_token_count(run.cache_creation_input_tokens);
-            let tu = run
-                .turns
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let cd = format_cost_usd(run.cost_usd);
+            let [ti, to, tr, tc, tn, tu, cd] = run_usage_cells(run);
 
             // For text columns we measure display width, not byte length.
             w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
@@ -1273,10 +1258,14 @@ impl ColumnWidths {
 impl RunsView {
     pub fn new() -> Self {
         Self {
+            watch_pending: false,
+            watch_execution: None,
             stream_lines: VecDeque::new(),
             stream_tail_kind: None,
             stream_tail_open: false,
             streamed_agent_text: String::new(),
+            stream_invocation: None,
+            invocation_agent_text: HashMap::new(),
         }
     }
 
@@ -1288,6 +1277,7 @@ impl RunsView {
     pub fn push_stream_line(&mut self, line: String) {
         if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) {
             let kind = classify_stream_value(&obj);
+            self.select_stream_invocation(stream_invocation(&obj));
 
             match kind.as_deref() {
                 Some("text") => {
@@ -1309,16 +1299,11 @@ impl RunsView {
                     self.trim_stream_lines();
                     return;
                 }
-                Some("log") => {
-                    self.stream_tail_kind = None;
-                    self.stream_tail_open = false;
-                    self.stream_lines.push_back(line);
-                    self.trim_stream_lines();
-                    return;
-                }
                 Some("tool_output")
                 | Some("tool_result")
-                | Some("tool_call")
+                | Some("lagged")
+                | Some("reconnecting")
+                | Some("reconnected")
                 | Some("turn_complete")
                 | Some("stage_boundary") => {
                     self.stream_tail_kind = None;
@@ -1350,12 +1335,34 @@ impl RunsView {
         self.trim_stream_lines();
     }
 
+    fn select_stream_invocation(&mut self, invocation: Option<StreamInvocation>) {
+        if self.stream_invocation == invocation {
+            return;
+        }
+        self.invocation_agent_text.insert(
+            self.stream_invocation.take(),
+            std::mem::take(&mut self.streamed_agent_text),
+        );
+        self.streamed_agent_text = self
+            .invocation_agent_text
+            .remove(&invocation)
+            .unwrap_or_default();
+        self.stream_invocation = invocation;
+        // Only adjacent fragments may coalesce; never append across a sibling.
+        self.stream_tail_kind = None;
+        self.stream_tail_open = false;
+    }
+
     /// Clear the inline stream pane's log buffer.
     pub fn clear_stream(&mut self) {
+        self.watch_pending = false;
+        self.watch_execution = None;
         self.stream_lines.clear();
         self.stream_tail_kind = None;
         self.stream_tail_open = false;
         self.streamed_agent_text.clear();
+        self.stream_invocation = None;
+        self.invocation_agent_text.clear();
     }
 
     /// Emit text lines for a given kind, optionally coalescing adjacent
@@ -1411,7 +1418,7 @@ impl RunsView {
                     self.append_to_last_line(kind, part);
                 } else {
                     self.stream_lines
-                        .push_back(serde_json::json!({"kind": kind, "text": part}).to_string());
+                        .push_back(stream_text_value(kind, part).to_string());
                 }
 
                 self.stream_tail_kind = Some(kind.to_string());
@@ -1420,22 +1427,16 @@ impl RunsView {
                 self.stream_tail_kind = None;
                 self.stream_tail_open = false;
                 self.stream_lines
-                    .push_back(serde_json::json!({"kind": kind, "text": part}).to_string());
+                    .push_back(stream_text_value(kind, part).to_string());
             }
         }
     }
 
-    /// Append `text` to the last stream line when its kind matches.
-    ///
-    /// The inner kind check is load-bearing: the event arms for `log`,
-    /// `tool_call`, `turn_complete`, and `stage_boundary` do not reset
-    /// `stream_tail_kind` / `stream_tail_open`, so a stale tail may point
-    /// at a non-text entry.  Re-checking the last entry's actual kind
-    /// prevents coalescing text into e.g. a `log` line.
+    /// Append `text` only when the last native event has the matching kind.
     fn append_to_last_line(&mut self, kind: &str, text: &str) {
         if let Some(last) = self.stream_lines.back_mut() {
             if let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(last) {
-                if obj.get("kind").and_then(|v| v.as_str()) == Some(kind) {
+                if classify_stream_value(&obj).as_deref() == Some(kind) {
                     let combined = format!(
                         "{}{}",
                         obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1454,7 +1455,7 @@ impl RunsView {
         }
         // Fall through: push a new line.
         self.stream_lines
-            .push_back(serde_json::json!({"kind": kind, "text": text}).to_string());
+            .push_back(stream_text_value(kind, text).to_string());
     }
 
     fn push_done_line(&mut self, obj: &serde_json::Value, raw: String) {
@@ -1475,9 +1476,8 @@ impl RunsView {
         if !summary.is_empty() && summary != fallback {
             self.stream_tail_kind = None;
             self.stream_tail_open = false;
-            self.stream_lines.push_back(
-                serde_json::json!({ "kind": "done_summary", "text": summary }).to_string(),
-            );
+            self.stream_lines
+                .push_back(format!("── summary: {summary}"));
         }
 
         self.stream_tail_kind = None;
@@ -1495,23 +1495,7 @@ impl RunsView {
         }
     }
 
-    fn listed_runs<'a>(
-        ctx: &'a RenderContext,
-    ) -> Vec<(&'a String, &'a crate::tui::app::ActiveRun)> {
-        let mut runs: Vec<_> = ctx.active_runs.iter().collect();
-        runs.sort_by(|a, b| {
-            let running = |r: &(&String, &crate::tui::app::ActiveRun)| r.1.status != "running";
-            running(a).cmp(&running(b)).then_with(|| a.0.cmp(b.0))
-        });
-        runs
-    }
-
-    fn run_row(
-        id: &str,
-        run: &crate::tui::app::ActiveRun,
-        selected: bool,
-        w: &ColumnWidths,
-    ) -> Line<'static> {
+    fn run_row(id: &str, run: &ActiveRun, selected: bool, w: &ColumnWidths) -> Line<'static> {
         let style = if selected {
             Style::default()
                 .fg(DEFAULT_THEME.midnight)
@@ -1521,30 +1505,14 @@ impl RunsView {
             Style::default().fg(DEFAULT_THEME.text)
         };
 
-        let glyph = match run.status.as_str() {
-            "running" => motif::glyph::RUNNING,
-            "done" => motif::glyph::DONE,
-            "failed" => motif::glyph::FAILED,
-            "stopped" => motif::glyph::STOPPED,
-            _ => motif::glyph::DONE,
-        };
-
         let sel = if selected { "▶" } else { " " };
         let id_str = truncate_str(id, w.id);
-        let raw_status = format!("{glyph} {}", run.status);
+        let raw_status = run_status(run);
         let status_str = truncate_str(&raw_status, w.status);
         let stage_str = truncate_str(&run.stage, w.stage);
         let def_str = truncate_str(&run.definition, w.definition);
-        let tokens_in = format_token_count(run.prompt_tokens);
-        let tokens_out = format_token_count(run.completion_tokens);
-        let reasoning = format_token_count(run.reasoning_tokens);
-        let cache = format_cache_pct(run.last_prompt_tokens, run.last_cached_input_tokens);
-        let tokens_new = format_token_count(run.cache_creation_input_tokens);
-        let turns = run
-            .turns
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let cost = format_cost_usd(run.cost_usd);
+        let [tokens_in, tokens_out, reasoning, cache, tokens_new, turns, cost] =
+            run_usage_cells(run);
 
         // Build with display-width padding so Unicode stage/definition
         // names don't misalign subsequent columns.
@@ -1576,6 +1544,25 @@ impl RunsView {
         Line::from(Span::styled(text, style))
     }
 
+    fn invocation_row(invocation: &LiveExecution, selected: bool) -> Line<'static> {
+        let style = if selected {
+            Style::default()
+                .fg(DEFAULT_THEME.midnight)
+                .bg(DEFAULT_THEME.cursor)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DEFAULT_THEME.text)
+        };
+        let marker = if selected { "▶" } else { " " };
+        Line::from(Span::styled(
+            format!(
+                "{marker}   ↳ {} [{}] {}",
+                invocation.stage, invocation.stage_type, invocation.stage_run_id
+            ),
+            style,
+        ))
+    }
+
     fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         for y in 0..area.height {
             for x in 0..area.width {
@@ -1586,7 +1573,18 @@ impl RunsView {
             return;
         }
 
-        let runs = Self::listed_runs(ctx);
+        let mut reserved = ActiveRun::new("idle");
+        reserved.definition = "session chat".into();
+        let runs: Vec<_> = ctx
+            .watch_ids
+            .iter()
+            .filter_map(|id| {
+                ctx.active_runs
+                    .get(id)
+                    .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
+                    .map(|run| (id.as_str(), run))
+            })
+            .collect();
         let mut widths = ColumnWidths::from_runs(&runs);
         widths.clamp(area.width as usize);
 
@@ -1633,7 +1631,7 @@ impl RunsView {
         ];
         let header_wrapped = wrapped_height(&header_lines, area.width) as u16;
         let running = runs.iter().filter(|(_, r)| r.status == "running").count();
-        let total = ctx.active_runs.len();
+        let total = runs.len();
         let footer_line = Line::from(Span::styled(
             format!("  {running} running · {total} total"),
             Style::default()
@@ -1661,7 +1659,8 @@ impl RunsView {
             area.width,
             body_rows,
         );
-        if runs.is_empty() {
+        let rows = &ctx.watch_ids;
+        if rows.is_empty() {
             Paragraph::new(vec![Line::from(Span::styled(
                 "  no gremlins",
                 Style::default().fg(DEFAULT_THEME.subtle),
@@ -1674,44 +1673,48 @@ impl RunsView {
             // table body.
             let selected_idx = ctx
                 .watch_selection
-                .and_then(|selected| runs.iter().position(|(id, _)| (*id).as_str() == selected))
+                .and_then(|selected| rows.iter().position(|id| id == selected))
                 .unwrap_or(0);
-            let run_lines: Vec<Line<'static>> = runs
-                .iter()
-                .map(|(id, run)| {
-                    Self::run_row(
-                        (*id).as_str(),
-                        run,
-                        ctx.watch_selection == Some((*id).as_str()),
-                        &widths,
-                    )
-                })
-                .collect();
-
-            let mut prefix = Vec::with_capacity(run_lines.len() + 1);
-            prefix.push(0usize);
-            for line in &run_lines {
-                let next =
-                    prefix.last().copied().unwrap_or(0) + line_wrapped_height(line, area.width);
-                prefix.push(next);
-            }
-
+            let row_line = |id: &String| {
+                let selected = ctx.watch_selection == Some(id.as_str());
+                if let Some(invocation) = ctx.live_executions.get(id) {
+                    Self::invocation_row(invocation, selected)
+                } else if let Some(run) = ctx
+                    .active_runs
+                    .get(id)
+                    .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
+                {
+                    Self::run_row(id, run, selected, &widths)
+                } else {
+                    Line::default()
+                }
+            };
+            let selected_line = row_line(&rows[selected_idx]);
+            let mut height = line_wrapped_height(&selected_line, area.width);
             let visible_rows = body_rows as usize;
-            let mut start = 0usize;
-            while start < selected_idx && prefix[selected_idx + 1] - prefix[start] > visible_rows {
-                start += 1;
+            let mut lines = VecDeque::from([selected_line]);
+            // Find the earliest window containing the selection without
+            // formatting rows that cannot appear in this viewport.
+            for id in rows[..selected_idx].iter().rev() {
+                let line = row_line(id);
+                let rows = line_wrapped_height(&line, area.width);
+                if height + rows > visible_rows {
+                    break;
+                }
+                height += rows;
+                lines.push_front(line);
             }
-            let mut end = start;
-            while end < run_lines.len() && prefix[end + 1] - prefix[start] <= visible_rows {
-                end += 1;
-            }
-            // Always include at least the selected row, even if it wraps
-            // beyond the available body height.
-            if end == start && start < run_lines.len() {
-                end = start + 1;
+            for id in &rows[selected_idx + 1..] {
+                let line = row_line(id);
+                let rows = line_wrapped_height(&line, area.width);
+                if height + rows > visible_rows {
+                    break;
+                }
+                height += rows;
+                lines.push_back(line);
             }
 
-            Paragraph::new(run_lines[start..end].to_vec())
+            Paragraph::new(Vec::from(lines))
                 .wrap(Wrap { trim: false })
                 .render(body_area, buf);
         }
@@ -1749,6 +1752,8 @@ impl RunsView {
 
         let header_label = if stream_error.is_some() {
             "◆ stream error: "
+        } else if self.watch_pending {
+            "◆ connecting: "
         } else {
             "◆ following: "
         };
@@ -1805,7 +1810,7 @@ impl RunsView {
                     .fg(DEFAULT_THEME.danger)
                     .add_modifier(Modifier::BOLD),
             )));
-        } else if finished {
+        } else if finished && !self.watch_pending {
             footer_lines.push(Line::from(Span::styled(
                 "  ◆ stream finished",
                 Style::default()
@@ -1848,7 +1853,7 @@ impl RunsView {
             .stream_lines
             .iter()
             .map(|line| {
-                // Try to parse as a stage-stream JSON line
+                // Parse native stream JSON.
                 if let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) {
                     // Normalize: use the shared helper to get a canonical kind.
                     let kind = classify_stream_value(&obj);
@@ -1869,29 +1874,27 @@ impl RunsView {
                                 Style::default().fg(DEFAULT_THEME.text),
                             ))
                         }
-                        Some("log") => {
-                            // Operational-log fallback line — render the text
-                            // field, falling back to `line` for EventKind.
-                            let text = obj
-                                .get("text")
-                                .or(obj.get("line"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            Line::from(Span::styled(
-                                text.to_string(),
-                                Style::default().fg(DEFAULT_THEME.text),
-                            ))
-                        }
                         Some("lagged") => {
-                            let skipped = obj.get("skipped").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let skipped = obj.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
                             Line::from(Span::styled(
-                                format!("[skipped {skipped} lines]"),
+                                format!("[stream discontinuity: skipped {skipped} events]"),
                                 Style::default()
                                     .fg(DEFAULT_THEME.subtle)
                                     .add_modifier(Modifier::DIM),
                             ))
                         }
-                        Some("tool_output") | Some("tool_result") | Some("tool_call") => {
+                        Some("reconnecting") | Some("reconnected") => {
+                            let label = kind.as_deref().unwrap();
+                            let message = obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                            let text = format!("[{label}: {message}]");
+                            Line::from(Span::styled(
+                                text,
+                                Style::default()
+                                    .fg(DEFAULT_THEME.subtle)
+                                    .add_modifier(Modifier::DIM),
+                            ))
+                        }
+                        Some("tool_output") | Some("tool_result") => {
                             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
                             let text = obj
                                 .get("text")
@@ -1906,26 +1909,17 @@ impl RunsView {
                                 Style::default().fg(DEFAULT_THEME.subtle),
                             ))
                         }
-                        Some("done_summary") => {
-                            let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            Line::from(Span::styled(
-                                format!("── summary: {text}"),
-                                Style::default()
-                                    .fg(DEFAULT_THEME.chrome)
-                                    .add_modifier(Modifier::ITALIC),
-                            ))
-                        }
                         Some("turn_complete") => {
                             let stats = obj.get("stats");
                             let totals = obj.get("totals");
-                            let mut summary = crate::tui::usage_title_part(stats, totals);
+                            let mut summary = crate::presentation::usage_title_part(stats, totals);
                             if let Some(new) = stats
                                 .and_then(|s| s.get("cache_creation_input_tokens"))
                                 .and_then(|v| v.as_u64())
                             {
                                 summary.push_str(&format!(
                                     " · new {}",
-                                    crate::tui::compact_tokens(Some(new))
+                                    crate::presentation::compact_tokens(Some(new))
                                 ));
                             }
                             Line::from(Span::styled(
@@ -2072,10 +2066,15 @@ impl LiveAreaWidget for RunsView {
 mod tests {
     use super::*;
     use crate::tui::app::{ActiveRun, App, Screen};
+    use crate::tui::screen_app::{
+        compose, render_context, select_conversation, show_receipt, sync_app_state,
+    };
     use crate::tui::theme::DEFAULT_THEME;
     use ratatui::{backend::TestBackend, buffer::Buffer, style::Style, text::Line as TuiLine};
 
     /// Helper: write a single text line at a given row.
+    use crate::tui::app::Target;
+
     fn put_line(buf: &mut Buffer, y: u16, text: &str) {
         buf.set_string(0, y, text, Style::default());
     }
@@ -2128,8 +2127,561 @@ mod tests {
     }
 
     /// Create a LiveArea<TestBackend> with the given dimensions.
+    fn chat_test_area(cols: u16, rows: u16) -> (LiveArea<TestBackend>, App) {
+        let live = new_live(cols, rows);
+        let mut app = App::new();
+        app.project_name = "gremlins".to_string();
+        (live, app)
+    }
+
+    fn prompted_chat_test_area() -> (LiveArea<TestBackend>, App) {
+        let (mut live, app) = chat_test_area(80, 12);
+        live.submit_prompt("hi".to_string());
+        (live, app)
+    }
+
     fn new_live(cols: u16, rows: u16) -> LiveArea<TestBackend> {
         LiveArea::with_backend(TestBackend::new(cols, rows), cols, rows)
+    }
+
+    fn bottom_row(live: &LiveArea<TestBackend>) -> String {
+        let buf = live.backend().buffer();
+        (0..buf.area.width)
+            .map(|x| buf[(x, buf.area.height - 1)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn render_context_running_flag_tracks_daemon_run_status() {
+        let mut app = App::new();
+        assert!(!render_context(&app, "0").has_running_runs);
+
+        app.active_runs.insert("run".into(), ActiveRun::new("done"));
+        assert!(!render_context(&app, "1").has_running_runs);
+
+        app.active_runs.get_mut("run").unwrap().status = "running".into();
+        assert!(render_context(&app, "1").has_running_runs);
+
+        app.active_runs.get_mut("run").unwrap().status = "stopped".into();
+        assert!(!render_context(&app, "1").has_running_runs);
+    }
+
+    fn composed_text(live: &mut LiveArea<TestBackend>, app: &App) -> String {
+        compose(live, app, None).unwrap();
+        dump_buffer(live.backend().buffer())
+    }
+
+    #[test]
+    fn selected_identity_survives_missing_metadata_and_follow_failure() {
+        use crate::tui::app::Target;
+        let mut app = App::new();
+        app.migrate_chat_run_id("reserved-chat".into());
+        let mut live = new_live(160, 20);
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: chat · reserved-chat"));
+        for id in ["headless-a", "headless-b"] {
+            let mut run = ActiveRun::new("running");
+            run.definition = "same-definition".into();
+            app.active_runs.insert(id.into(), run);
+            select_conversation(&mut live, &mut app, Target::Run { run_id: id.into() });
+            compose(&mut live, &app, None).unwrap();
+            assert!(bottom_row(&live).starts_with(&format!("Gremlin: same-definition · {id}")));
+        }
+        for id in ["invocation-a", "invocation-b"] {
+            select_conversation(
+                &mut live,
+                &mut app,
+                Target::Invocation {
+                    run_id: "reserved-chat".into(),
+                    stage: "agent".into(),
+                    stage_run_id: id.into(),
+                },
+            );
+            compose(&mut live, &app, None).unwrap();
+            assert!(bottom_row(&live)
+                .starts_with(&format!("Gremlin: chat · reserved-chat / agent · {id}")));
+        }
+        select_conversation(
+            &mut live,
+            &mut app,
+            Target::Invocation {
+                run_id: "headless-b".into(),
+                stage: String::new(),
+                stage_run_id: "exact-b".into(),
+            },
+        );
+        app.active_runs.clear();
+        app.watch_follow_error = Some("failed follow".into());
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: headless-b / exact-b"));
+    }
+
+    #[test]
+    fn watch_identity_tracks_selection_not_inline_preview_and_replacements() {
+        use crate::tui::app::Target;
+        let mut app = App::new();
+        app.migrate_chat_run_id("chat-a".into());
+        let mut live = new_live(120, 24);
+        let mut run = ActiveRun::new("running");
+        run.definition = "pipeline".into();
+        app.active_runs.insert("run-b".into(), run);
+        compose(&mut live, &app, None).unwrap();
+        for commit in [false, true] {
+            app.show_runs();
+            live.show_runs();
+            app.watch_selection = Some("run-b".into());
+            app.watch_following = Some("run-b".into());
+            for _ in 0..100 {
+                live.push_watch_line("B_ONLY_PREVIEW".into());
+            }
+            compose(&mut live, &app, None).unwrap();
+            assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-a"));
+            assert!(dump_buffer(live.backend().buffer()).contains("B_ONLY_PREVIEW"));
+            assert!(!bottom_row(&live).contains("B_ONLY_PREVIEW"));
+            assert!(backend_scrollback(live.backend()).is_empty());
+            if commit {
+                let target = app.watch_target().unwrap();
+                select_conversation(&mut live, &mut app, target);
+            }
+            app.exit_screen();
+            live.exit_screen_view();
+            compose(&mut live, &app, None).unwrap();
+            let expected = if commit {
+                "Gremlin: pipeline · run-b"
+            } else {
+                "Gremlin: chat · chat-a"
+            };
+            assert!(bottom_row(&live).starts_with(expected));
+            assert!(!dump_buffer(live.backend().buffer()).contains("B_ONLY_PREVIEW"));
+        }
+        app.show_runs();
+        live.show_runs();
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: pipeline · run-b"));
+        app.migrate_chat_run_id("chat-new".into());
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: pipeline · run-b"));
+        select_conversation(
+            &mut live,
+            &mut app,
+            Target::Run {
+                run_id: "chat-new".into(),
+            },
+        );
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-new"));
+        app.migrate_chat_run_id("chat-newer".into());
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-newer"));
+        app.exit_screen();
+        live.exit_screen_view();
+        compose(&mut live, &app, None).unwrap();
+        assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-newer"));
+        assert!(backend_scrollback(live.backend()).is_empty());
+    }
+
+    #[test]
+    fn migrate_target_preserves_live_and_parked_conversation_state() {
+        use crate::tui::app::{ConversationStatus, Target};
+
+        for background in [false, true] {
+            let mut app = App::new();
+            let mut live = new_live(80, 24);
+            let old = app.session_chat_target();
+            let new = Target::Run {
+                run_id: "identified".into(),
+            };
+            let other = Target::Run {
+                run_id: "other".into(),
+            };
+            sync_app_state(&mut live, &app);
+            live.submit_prompt("prompt".into());
+            live.push_response("partial response");
+            live.set_reasoning_title("thinking");
+            live.push_reasoning_text("live reasoning");
+            identity_draft(&mut app, "next draft", 4);
+            app.active_request = true;
+            app.chat_model = Some("model".into());
+            app.set_conversation_status(old.clone(), ConversationStatus::Running);
+            if background {
+                select_conversation(&mut live, &mut app, other.clone());
+                identity_draft(&mut app, "other draft", 2);
+            }
+
+            sync_app_state(&mut live, &app);
+            live.migrate_target(&old, new.clone());
+            app.migrate_chat_run_id("identified".into());
+            assert!(!live.target_states.contains_key(&old));
+            assert_eq!(app.conversation_status(&new), ConversationStatus::Running);
+            if background {
+                assert_eq!(app.selected_target, other);
+                assert_eq!(app.input.text(), "other draft");
+                assert_eq!(app.input_cursor, 2);
+                assert!(!app.active_request);
+                select_conversation(&mut live, &mut app, new.clone());
+            }
+            assert_eq!(app.selected_target, new);
+            assert_eq!(live.active_target.as_ref(), Some(&new));
+            assert_eq!(app.input.text(), "next draft");
+            assert_eq!(app.input_cursor, 4);
+            assert!(app.active_request);
+            assert_eq!(app.chat_model.as_deref(), Some("model"));
+            assert_eq!(live.response_text(), "partial response");
+            assert!(live.has_current_turn());
+            assert_eq!(live.scene.reasoning.title(), Some("thinking"));
+            assert!(!live.scene.reasoning.is_empty());
+            live.migrate_target(&new, new.clone());
+            assert_eq!(live.response_text(), "partial response");
+        }
+    }
+
+    fn receipt_bus_output(live: &mut LiveArea<TestBackend>, target: &Target) {
+        live.with_target_transcript(target, |transcript, _| {
+            transcript.push_transcript_block(vec!["unique operator message".into()]);
+            transcript.push_response("unique model response");
+            transcript.finish_turn();
+        });
+    }
+
+    fn show_operator_receipt(live: &mut LiveArea<TestBackend>, app: &App, target: &Target) {
+        show_receipt(
+            live,
+            app,
+            crate::tui::app::Receipt {
+                target: target.clone(),
+                text: "unique operator message [execution run/original]".into(),
+                result: Ok(()),
+            },
+        );
+    }
+
+    #[test]
+    fn visible_non_session_chat_receipt_confirms_delivery_without_repeating_the_body() {
+        use crate::tui::app::Target;
+
+        for target in [
+            Target::Run {
+                run_id: "run".into(),
+            },
+            Target::Invocation {
+                run_id: "run".into(),
+                stage: "review".into(),
+                stage_run_id: "original".into(),
+            },
+        ] {
+            for bus_first in [true, false] {
+                let mut live = new_live(100, 24);
+                let mut app = App::new();
+                select_conversation(&mut live, &mut app, target.clone());
+                identity_draft(&mut app, "visible draft", 4);
+                if bus_first {
+                    receipt_bus_output(&mut live, &target);
+                }
+                show_operator_receipt(&mut live, &app, &target);
+                assert_eq!(app.input.text(), "visible draft");
+                assert_eq!(app.input_cursor, 4);
+                let rendered = composed_text(&mut live, &app);
+                assert_eq!(
+                    rendered.matches("correction delivered").count(),
+                    1,
+                    "{rendered}"
+                );
+                assert!(!rendered.contains("correction delivered:"), "{rendered}");
+                assert!(!rendered.contains("[execution"), "{rendered}");
+                if !bus_first {
+                    assert!(!rendered.contains("unique operator message"), "{rendered}");
+                    receipt_bus_output(&mut live, &target);
+                }
+                let rendered = composed_text(&mut live, &app);
+                for text in [
+                    "correction delivered",
+                    "unique operator message",
+                    "unique model response",
+                ] {
+                    assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+                }
+                let target = app.session_chat_target();
+                select_conversation(&mut live, &mut app, target);
+                compose(&mut live, &app, None).unwrap();
+                assert!(!dump_buffer(live.backend().buffer()).contains("correction delivered"));
+            }
+        }
+    }
+
+    #[test]
+    fn background_receipt_confirms_only_origin_without_repeating_bus_or_model_text() {
+        use crate::tui::app::Target;
+
+        for bus_first in [true, false] {
+            let mut live = new_live(100, 24);
+            let mut app = App::new();
+            let origin = Target::Invocation {
+                run_id: "run".into(),
+                stage: "review".into(),
+                stage_run_id: "original".into(),
+            };
+            let successor = Target::Invocation {
+                run_id: "run".into(),
+                stage: "review".into(),
+                stage_run_id: "successor".into(),
+            };
+            select_conversation(&mut live, &mut app, origin.clone());
+            app.replace_input("new originating draft");
+            app.reset_cursor_to_end();
+            select_conversation(&mut live, &mut app, successor.clone());
+            app.replace_input("successor draft");
+            app.reset_cursor_to_end();
+            if bus_first {
+                receipt_bus_output(&mut live, &origin);
+            }
+            show_operator_receipt(&mut live, &app, &origin);
+            if !bus_first {
+                receipt_bus_output(&mut live, &origin);
+            }
+            let visible = composed_text(&mut live, &app);
+            assert!(!visible.contains("correction delivered"));
+            assert!(!visible.contains("unique operator message"));
+            assert_eq!(app.input.text(), "successor draft");
+
+            let target = app.session_chat_target();
+            select_conversation(&mut live, &mut app, target);
+            compose(&mut live, &app, None).unwrap();
+            assert!(!dump_buffer(live.backend().buffer()).contains("correction delivered"));
+            select_conversation(&mut live, &mut app, origin);
+            assert_eq!(app.input.text(), "new originating draft");
+            let rendered = composed_text(&mut live, &app);
+            for text in [
+                "correction delivered",
+                "unique operator message",
+                "unique model response",
+            ] {
+                assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+            }
+            assert!(!rendered.contains("[execution"));
+            select_conversation(&mut live, &mut app, successor);
+            assert_eq!(app.input.text(), "successor draft");
+        }
+    }
+
+    #[test]
+    fn aggregate_retention_keeps_live_turns_and_exact_target_history() {
+        use crate::tui::app::{LiveExecution, Target};
+
+        let mut live = new_live(90, 20);
+        let mut app = App::new();
+        let selector = Target::Run {
+            run_id: "run".into(),
+        };
+        let invocation = |index: usize| Target::Invocation {
+            run_id: "run".into(),
+            stage: "review".into(),
+            stage_run_id: index.to_string(),
+        };
+        let execution = LiveExecution {
+            run_id: "run".into(),
+            stage: "review".into(),
+            stage_type: "exec".into(),
+            stage_run_id: "0".into(),
+        };
+        app.live_executions.insert(execution.key(), execution);
+        sync_app_state(&mut live, &app);
+        live.with_target_transcript(&invocation(2), |transcript, _| {
+            transcript.submit_prompt("exact draft".into());
+            transcript.push_response("exact transcript");
+        });
+        for index in 0..ENDED_INVOCATIONS_PER_SELECTOR + 5 {
+            live.with_invocation_transcript(&selector, &invocation(index), |transcript, _| {
+                if index == 1 {
+                    transcript.submit_prompt("in progress".into());
+                } else {
+                    transcript.push_transcript_line(format!("ended {index}"));
+                }
+            });
+        }
+        // Prune background aggregates even while the watch screen is visible.
+        app.show_runs();
+        live.show_runs();
+        compose(&mut live, &app, None).unwrap();
+        let states = &live.invocation_states[&selector];
+        assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR + 2);
+        assert!(states.iter().any(|(target, _)| *target == invocation(0)));
+        assert!(states.iter().any(|(target, _)| *target == invocation(1)));
+        assert!(!states.iter().any(|(target, _)| *target == invocation(2)));
+        assert_eq!(states[2].0, invocation(5));
+        assert!(live.target_has_current_turn(&invocation(2)));
+        live.with_target_transcript(&invocation(2), |transcript, _| {
+            assert_eq!(transcript.response_accumulator(), "exact transcript");
+        });
+
+        app.live_executions.clear();
+        live.with_invocation_transcript(&selector, &invocation(1), |transcript, _| {
+            transcript.finish_turn();
+        });
+        compose(&mut live, &app, None).unwrap();
+        let states = &live.invocation_states[&selector];
+        assert_eq!(states.len(), ENDED_INVOCATIONS_PER_SELECTOR);
+        assert_eq!(states[0].0, invocation(5));
+    }
+
+    #[test]
+    fn receipt_preserves_history_search_and_composer() {
+        use crate::daemon_client::Execution;
+        use crate::tui::app::ComposerAction;
+
+        for success in [true, false] {
+            let mut live = new_live(90, 20);
+            let mut app = App::new();
+            let session_chat = app.session_chat_target();
+            app.conversations.set_execution(
+                session_chat.clone(),
+                Some(Execution {
+                    run_id: "session_chat".into(),
+                    stage_run_id: "session_chat-turn".into(),
+                    nonce: 1,
+                }),
+            );
+            app.input.replace_all("session_chat correction");
+            app.input_cursor = 4;
+            let ComposerAction::Correction { id, .. } =
+                app.conversations.submit(&session_chat, &app.input)
+            else {
+                panic!("expected correction")
+            };
+            app.enter_search();
+            app.search_push_char('é');
+            let result = if success {
+                Ok(())
+            } else {
+                Err("failed".into())
+            };
+            let receipt = app.finish_delivery(id, result).unwrap();
+            show_receipt(&mut live, &app, receipt);
+
+            assert!(app.history_search.is_some());
+            assert_eq!(app.input.text(), "é");
+            assert_eq!(app.input_cursor, "é".len());
+            app.cancel_search();
+            assert_eq!(app.input.text(), "session_chat correction");
+            assert_eq!(app.input_cursor, 4);
+            let visible = composed_text(&mut live, &app);
+            let confirmation = if success {
+                "correction delivered: session_chat correction"
+            } else {
+                "correction: session_chat correction"
+            };
+            assert_eq!(visible.matches(confirmation).count(), 1, "{visible}");
+            assert_eq!(visible.contains("failed"), !success);
+        }
+    }
+
+    #[test]
+    fn background_receipt_preserves_composers_and_updates_only_its_transcript() {
+        use crate::daemon_client::Execution;
+        use crate::tui::app::{ComposerAction, Target};
+        for success in [true, false] {
+            let mut live = new_live(90, 20);
+            let mut app = App::new();
+            app.active_request = true;
+            let session_chat = app.session_chat_target();
+            app.conversations.set_execution(
+                session_chat.clone(),
+                Some(Execution {
+                    run_id: "session_chat".into(),
+                    stage_run_id: "session_chat-turn".into(),
+                    nonce: 1,
+                }),
+            );
+            app.replace_input("session_chat correction");
+            let ComposerAction::Correction { id, .. } =
+                app.conversations.submit(&session_chat, &app.input)
+            else {
+                panic!("expected correction")
+            };
+            let stage = Target::Invocation {
+                run_id: "pipeline".into(),
+                stage: "review".into(),
+                stage_run_id: "original".into(),
+            };
+            select_conversation(&mut live, &mut app, stage);
+            app.replace_input("stage draft");
+            let receipt = app.finish_delivery(
+                id,
+                if success {
+                    Ok(())
+                } else {
+                    Err("delivery uncertain".into())
+                },
+            );
+            show_receipt(&mut live, &app, receipt.unwrap());
+            assert_eq!(app.input.text(), "stage draft");
+            assert!(!app.active_request);
+            compose(&mut live, &app, None).unwrap();
+            assert!(!dump_buffer(live.backend().buffer()).contains("session_chat correction"));
+            let target = app.session_chat_target();
+            select_conversation(&mut live, &mut app, target);
+            assert!(app.active_request);
+            assert_eq!(app.input.text(), "session_chat correction");
+            assert!(app.finish_delivery(id, Ok(())).is_none()); // duplicate receipt is inert
+            let visible = composed_text(&mut live, &app);
+            if success {
+                assert_eq!(
+                    visible
+                        .matches("correction delivered: session_chat correction")
+                        .count(),
+                    1,
+                    "{visible}"
+                );
+            } else {
+                assert_eq!(
+                    visible
+                        .matches("correction: session_chat correction")
+                        .count(),
+                    1,
+                    "{visible}"
+                );
+            }
+            assert_eq!(visible.contains("delivery uncertain"), !success);
+        }
+    }
+
+    #[test]
+    fn target_transcripts_isolate_background_updates_across_switches() {
+        use crate::tui::app::Target;
+
+        let mut live = new_live(90, 24);
+        let mut app = App::new();
+        let stage = Target::Invocation {
+            run_id: "pipeline".into(),
+            stage: "review".into(),
+            stage_run_id: "original".into(),
+        };
+        live.submit_prompt("session_chat prompt".into());
+        live.replace_response("session_chat response");
+        select_conversation(&mut live, &mut app, stage.clone());
+        live.submit_prompt("stage prompt".into());
+        live.replace_response("stage response");
+
+        live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_transcript_block(vec!["session_chat background update".into()]);
+        });
+        let visible = composed_text(&mut live, &app);
+        assert!(visible.contains("stage response"));
+        assert!(!visible.contains("session_chat response"));
+        assert!(!visible.contains("session_chat background update"));
+
+        let target = app.session_chat_target();
+        select_conversation(&mut live, &mut app, target);
+        let visible = composed_text(&mut live, &app);
+        assert!(visible.contains("session_chat response"));
+        assert!(visible.contains("session_chat background update"));
+        assert!(!visible.contains("stage response"));
+
+        select_conversation(&mut live, &mut app, stage);
+        let visible = composed_text(&mut live, &app);
+        assert!(visible.contains("stage response"));
+        assert!(!visible.contains("session_chat background update"));
     }
 
     #[test]
@@ -2273,7 +2825,7 @@ mod tests {
             );
         }
 
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let scrollback = live.scrollback().join("\n");
         assert!(
@@ -2327,10 +2879,7 @@ mod tests {
     fn compose_in_progress_tall_response_overflows_and_tail_visible() {
         let cols: u16 = 40;
         let rows: u16 = 8;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         // Completed content before the turn.
         live_area.push_transcript_line("banner".to_string());
@@ -2344,7 +2893,7 @@ mod tests {
             .join("\n");
         live_area.replace_response(&body);
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // In-progress overflow now commits to terminal scrollback.
         assert!(
@@ -2376,10 +2925,7 @@ mod tests {
     fn compose_short_viewport_shows_fresh_prompt_not_oldest_line() {
         let cols: u16 = 40;
         let rows: u16 = 6;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         // A completed turn that pushes content beyond the viewport.
         for i in 0..12 {
@@ -2388,7 +2934,7 @@ mod tests {
         // Fresh prompt: the tail the user just submitted.
         live_area.submit_prompt("brand new prompt".to_string());
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         let combined = format!("{}\n\n{}", live_area.scrollback().join("\n"), visible);
@@ -2410,10 +2956,7 @@ mod tests {
     fn compose_tail_anchor_is_wrapping_aware() {
         let cols: u16 = 10;
         let rows: u16 = 6;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, mut app) = chat_test_area(cols, rows);
         // A non-empty input keeps the empty-state hint out of the input bar
         // so this test exercises transcript tail anchoring in isolation.
         app.input.replace_all("x");
@@ -2426,7 +2969,7 @@ mod tests {
         live_area.push_transcript_line("abcdefghijklmnopqrstuvwxyz".to_string());
         live_area.push_transcript_line("ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string());
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The wrapped tail of the newest line must be visible.
@@ -2445,10 +2988,7 @@ mod tests {
     fn compose_chat_response_visible_after_done() {
         let cols: u16 = 80;
         let rows: u16 = 24;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.push_transcript_line(
             "gremlins tui — type /help for commands — Ctrl+C clears/cancels (repeat within 1s to exit)"
@@ -2462,7 +3002,7 @@ mod tests {
         live_area.push_tool("Done");
         live_area.replace_response("Greeted the user; no task was requested yet.");
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // In a 24-row terminal, this content should not overflow.
         assert!(live_area.scrollback().is_empty());
@@ -2482,10 +3022,7 @@ mod tests {
     fn compose_multi_frame_streaming_response_visible_after_done() {
         let cols: u16 = 80;
         let rows: u16 = 24;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.push_transcript_line(
             "gremlins tui — type /help for commands — Ctrl+C clears/cancels (repeat within 1s to exit)"
@@ -2495,19 +3032,19 @@ mod tests {
         live_area.submit_prompt("hi".to_string());
         live_area.push_reasoning_text("thinking...");
         live_area.flush_reasoning();
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         live_area.push_reasoning_text("The user just said hi.");
         live_area.flush_reasoning();
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         live_area.push_reasoning_text("I should respond briefly.");
         live_area.flush_reasoning();
         live_area.push_tool("Done");
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         live_area.replace_response("Greeted the user; no task was requested yet.");
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -2522,20 +3059,13 @@ mod tests {
 
     #[test]
     fn compose_renders_prompt_reasoning_tool_response_in_order() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+        let (mut live_area, app) = prompted_chat_test_area();
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
         live_area.push_tool_output_chunk("t1", "Bash(command=\"run\")", "running a tool\n");
         live_area.replace_response("answer");
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
@@ -2552,7 +3082,7 @@ mod tests {
         else {
             unreachable!("checked above");
         };
-        let info = lines.iter().position(|l| l.contains("◆ GREMLINS")).unwrap();
+        let info = lines.iter().position(|l| l.contains("Gremlin:")).unwrap();
         let input = lines.iter().rposition(|l| l.contains("»")).unwrap();
         assert!(
             prompt < response
@@ -2566,19 +3096,12 @@ mod tests {
 
     #[test]
     fn compose_renders_prompt_reasoning_response_in_order() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+        let (mut live_area, app) = prompted_chat_test_area();
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
         live_area.replace_response("answer");
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
@@ -2592,7 +3115,7 @@ mod tests {
         let (Some(prompt), Some(reasoning), Some(response)) = (prompt, reasoning, response) else {
             unreachable!("checked above");
         };
-        let info = lines.iter().position(|l| l.contains("◆ GREMLINS")).unwrap();
+        let info = lines.iter().position(|l| l.contains("Gremlin:")).unwrap();
         let input = lines.iter().rposition(|l| l.contains("»")).unwrap();
         assert!(
             prompt < response
@@ -2604,174 +3127,14 @@ mod tests {
     }
 
     #[test]
-    fn finish_turn_commits_reasoning_title_only() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+    fn finish_turn_commits_reasoning_cases() {
+        let (mut live_area, app) = prompted_chat_test_area();
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        live_area.compose(&app).unwrap();
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("answer"),
-            "finished response should remain in the FIFO.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("◈ clanking"),
-            "finished reasoning title should be committed to the transcript.\nBuffer:\n{visible}"
-        );
-        assert!(
-            !visible.contains("    thinking"),
-            "finished reasoning body must be cleared, not committed.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn done_relabels_finished_reasoning_title_to_clawnked() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.set_reasoning_title("clanking · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%");
-        live_area.replace_response("answer");
-
-        live_area.relabel_reasoning_title();
-        live_area.finish_turn();
-        live_area.compose(&app).unwrap();
-
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("◈ clawnked · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%"),
-            "Done should commit the clawnked header with its stats and turn number intact.\nBuffer:\n{visible}"
-        );
-        assert!(
-            !visible.contains("◈ clanking · turn 2"),
-            "active clanking label must be replaced on the finished header.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches('◈').count(),
-            1,
-            "the clawnked header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-
-        live_area.compose(&app).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("◈ clanking"),
-            "first reasoning chunk should surface the clanking placeholder header.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("thinking"),
-            "first reasoning body should paint beside the placeholder header.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches('◈').count(),
-            1,
-            "the placeholder header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-
-        live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
-        live_area.compose(&app).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("◈ clanking · turn 1 · ↑100"),
-            "TurnComplete stats should replace the placeholder without losing the turn-number or clanking prefix.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches('◈').count(),
-            1,
-            "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn fresh_reasoning_after_stats_keeps_stats_title() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("first turn thinking\n");
-        live_area.flush_reasoning();
-        live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
-        live_area.compose(&app).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("clanking · turn 1 · ↑100"),
-            "TurnComplete stats should carry the turn-1 header.\nBuffer:\n{visible}"
-        );
-
-        // A new agent-loop iteration streams reasoning under the previous
-        // turn's stats header. The header stays sticky: the latest completed
-        // agent-loop turn's numbers remain visible until the next
-        // `TurnComplete` overwrites them.
-        live_area.push_reasoning_text("second turn thinking\n");
-        live_area.flush_reasoning();
-        live_area.compose(&app).unwrap();
-        let visible = dump_buffer(live_area.backend().buffer());
-        assert!(
-            visible.contains("clanking · turn 1 · ↑100"),
-            "the latest completed turn's stats title must persist over the next turn's reasoning.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("second turn thinking"),
-            "the next turn's reasoning body should be visible.\nBuffer:\n{visible}"
-        );
-        assert_eq!(
-            visible.matches('◈').count(),
-            1,
-            "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn finish_turn_commits_clanking_header_after_response() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
-        live_area.push_reasoning_text("thinking\n");
-        live_area.flush_reasoning();
-        live_area.replace_response("answer");
-        live_area.finish_turn();
-
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let prompt = lines.iter().position(|l| l.contains("▍» hi"));
@@ -2799,20 +3162,113 @@ mod tests {
     }
 
     #[test]
+    fn done_relabels_finished_reasoning_title_to_clawnked() {
+        let (mut live_area, app) = prompted_chat_test_area();
+        live_area.push_reasoning_text("thinking\n");
+        live_area.flush_reasoning();
+        live_area.set_reasoning_title("clanking · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%");
+        live_area.replace_response("answer");
+
+        live_area.relabel_reasoning_title();
+        live_area.finish_turn();
+        compose(&mut live_area, &app, None).unwrap();
+
+        let visible = dump_buffer(live_area.backend().buffer());
+        assert!(
+            visible.contains("◈ clawnked · turn 2 · ↑100 · ↓50 · ∴30 · cache 40%"),
+            "Done should commit the clawnked header with its stats and turn number intact.\nBuffer:\n{visible}"
+        );
+        assert!(
+            !visible.contains("◈ clanking · turn 2"),
+            "active clanking label must be replaced on the finished header.\nBuffer:\n{visible}"
+        );
+        assert_eq!(
+            visible.matches('◈').count(),
+            1,
+            "the clawnked header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+        );
+    }
+
+    #[test]
+    fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
+        let (mut live_area, app) = prompted_chat_test_area();
+        live_area.push_reasoning_text("thinking\n");
+        live_area.flush_reasoning();
+
+        compose(&mut live_area, &app, None).unwrap();
+        let visible = dump_buffer(live_area.backend().buffer());
+        assert!(
+            visible.contains("◈ clanking"),
+            "first reasoning chunk should surface the clanking placeholder header.\nBuffer:\n{visible}"
+        );
+        assert!(
+            visible.contains("thinking"),
+            "first reasoning body should paint beside the placeholder header.\nBuffer:\n{visible}"
+        );
+        assert_eq!(
+            visible.matches('◈').count(),
+            1,
+            "the placeholder header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+        );
+
+        live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
+        compose(&mut live_area, &app, None).unwrap();
+        let visible = dump_buffer(live_area.backend().buffer());
+        assert!(
+            visible.contains("◈ clanking · turn 1 · ↑100"),
+            "TurnComplete stats should replace the placeholder without losing the turn-number or clanking prefix.\nBuffer:\n{visible}"
+        );
+        assert_eq!(
+            visible.matches('◈').count(),
+            1,
+            "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+        );
+    }
+
+    #[test]
+    fn fresh_reasoning_after_stats_keeps_stats_title() {
+        let (mut live_area, app) = prompted_chat_test_area();
+        live_area.push_reasoning_text("first turn thinking\n");
+        live_area.flush_reasoning();
+        live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
+        compose(&mut live_area, &app, None).unwrap();
+        let visible = dump_buffer(live_area.backend().buffer());
+        assert!(
+            visible.contains("clanking · turn 1 · ↑100"),
+            "TurnComplete stats should carry the turn-1 header.\nBuffer:\n{visible}"
+        );
+
+        // A new agent-loop iteration streams reasoning under the previous
+        // turn's stats header. The header stays sticky: the latest completed
+        // agent-loop turn's numbers remain visible until the next
+        // `TurnComplete` overwrites them.
+        live_area.push_reasoning_text("second turn thinking\n");
+        live_area.flush_reasoning();
+        compose(&mut live_area, &app, None).unwrap();
+        let visible = dump_buffer(live_area.backend().buffer());
+        assert!(
+            visible.contains("clanking · turn 1 · ↑100"),
+            "the latest completed turn's stats title must persist over the next turn's reasoning.\nBuffer:\n{visible}"
+        );
+        assert!(
+            visible.contains("second turn thinking"),
+            "the next turn's reasoning body should be visible.\nBuffer:\n{visible}"
+        );
+        assert_eq!(
+            visible.matches('◈').count(),
+            1,
+            "the stats header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+        );
+    }
+
+    #[test]
     fn turn_without_reasoning_commits_clanking_stats_header_once() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+        let (mut live_area, app) = prompted_chat_test_area();
         live_area.set_reasoning_title("clanking · turn 1 · ↑10 · ↓5 · ∴3 · cache 40%");
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
         let visible = dump_buffer(live_area.backend().buffer());
         let lines: Vec<&str> = visible.lines().collect();
         let header = lines.iter().position(|l| l.contains("◈ clanking · turn 1"));
@@ -2835,19 +3291,12 @@ mod tests {
 
     #[test]
     fn clear_transcript_clears_embedded_reasoning() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+        let (mut live_area, app) = prompted_chat_test_area();
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
         live_area.clear_transcript();
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -2858,20 +3307,13 @@ mod tests {
 
     #[test]
     fn clear_current_turn_clears_embedded_reasoning_and_truncates_fifo() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+        let (mut live_area, app) = prompted_chat_test_area();
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
         live_area.replace_response("partial answer");
         live_area.clear_current_turn();
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -2888,10 +3330,7 @@ mod tests {
     fn overflow_commits_fifo_lines_only_never_reasoning() {
         let cols: u16 = 80;
         let rows: u16 = 8;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         // Enough FIFO content to force overflow while reasoning streams.
         for i in 0..6 {
@@ -2903,7 +3342,7 @@ mod tests {
         }
         live_area.replace_response("answer");
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let scrollback = live_area.scrollback().join("\n");
         assert!(
@@ -2926,10 +3365,7 @@ mod tests {
     fn short_reasoning_band_keeps_newest_lines() {
         let cols: u16 = 80;
         let rows: u16 = 6;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.submit_prompt("hi".to_string());
         // A title header plus more reasoning than the short band can show.
@@ -2941,7 +3377,7 @@ mod tests {
             live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
         }
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The reasoning band carries the live header, so with 4
@@ -2972,15 +3408,12 @@ mod tests {
     fn compose_short_viewport_reserves_bars_and_skips_overflow() {
         let cols: u16 = 80;
         let rows: u16 = 2;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
         live_area.push_transcript_line("some transcript line".to_string());
         live_area.submit_prompt("hi".to_string());
         live_area.replace_response("a response");
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // With zero content rows, nothing can scroll into the terminal.
         assert!(live_area.scrollback().is_empty());
@@ -2989,7 +3422,7 @@ mod tests {
         // The two fixed bars must still be rendered even when the content
         // area has zero height.
         assert!(
-            visible.contains("GREMLINS"),
+            visible.contains("Gremlin:"),
             "Info bar should be visible.\nBuffer:\n{visible}"
         );
         assert!(
@@ -3015,7 +3448,7 @@ mod tests {
 
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3036,7 +3469,7 @@ mod tests {
 
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
@@ -3079,7 +3512,7 @@ mod tests {
 
         app.screen = Screen::Runs;
         live.show_runs();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3094,7 +3527,7 @@ mod tests {
         // Esc returns to chat.
         assert!(app.exit_screen());
         live.exit_screen_view();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(
             visible.contains("a response"),
@@ -3108,40 +3541,15 @@ mod tests {
 
     #[test]
     fn watch_pane_shows_followed_stream_and_status() {
-        let mut live = new_live(80, 20);
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        app.active_runs.insert(
-            "g1".to_string(),
-            ActiveRun {
-                status: "running".to_string(),
-                stage: "build".to_string(),
-                sub_stage: String::new(),
-                definition: "def".to_string(),
-                project: "gremlins".to_string(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                reasoning_tokens: None,
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-                turns: None,
-                cost_usd: None,
-                last_prompt_tokens: None,
-                last_cached_input_tokens: None,
-            },
-        );
+        let (mut live, mut app) = setup_watch_test(80, 20, "running");
 
         live.push_transcript_line("chat seed line".to_string());
+        activate_watch_test(&mut live, &mut app);
 
-        app.screen = Screen::Runs;
-        app.watch_selection = Some("g1".to_string());
-        app.watch_following = Some("g1".to_string());
-        live.show_runs();
         live.push_watch_line("log one".to_string());
         live.push_watch_line("log two".to_string());
 
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3164,7 +3572,7 @@ mod tests {
         // Esc returns to chat.
         assert!(app.exit_screen());
         live.exit_screen_view();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(
             visible.contains("chat seed line"),
@@ -3177,107 +3585,152 @@ mod tests {
     }
 
     #[test]
-    fn watch_pane_keeps_tail_and_marks_finished_run() {
-        let mut live = new_live(80, 20);
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+    fn watch_pane_rendered_stream_cases() {
+        use gremlins::events::EventKind;
 
-        app.active_runs.insert(
-            "g1".to_string(),
-            ActiveRun {
-                status: "failed".to_string(),
-                stage: "build".to_string(),
-                sub_stage: String::new(),
-                definition: "def".to_string(),
-                project: "gremlins".to_string(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                reasoning_tokens: None,
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-                turns: None,
-                cost_usd: None,
-                last_prompt_tokens: None,
-                last_cached_input_tokens: None,
-            },
-        );
+        let cases = [
+            (
+                "keeps_tail_and_marks_finished_run",
+                80,
+                20,
+                "failed",
+                vec!["final terminal line".to_string()],
+                vec!["final terminal line", "stream finished"],
+                vec![],
+                None,
+            ),
+            (
+                "tail_accounts_for_wrapped_lines",
+                40,
+                10,
+                "running",
+                (0..4)
+                    .map(|i| format!("prior {i} long line wraps!"))
+                    .chain(["NEWEST_TAIL_END".to_string()])
+                    .collect(),
+                vec!["NEWEST"],
+                vec![],
+                None,
+            ),
+            (
+                "replays_native_tool_events",
+                90,
+                16,
+                "running",
+                [
+                    EventKind::ToolOutputChunk {
+                        id: "t1".into(),
+                        name: "Bash".into(),
+                        call: "Bash(command=ls)".into(),
+                        text: "partial output\nsecond line".into(),
+                    },
+                    EventKind::ToolResult {
+                        id: "t1".into(),
+                        name: "Bash".into(),
+                        call: "Bash(command=ls)".into(),
+                        output: "final output\nsecond line".into(),
+                    },
+                ]
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap())
+                .collect(),
+                vec!["◆ Bash partial output", "◆ Bash final output"],
+                vec!["second line", "tool_output_chunk"],
+                None,
+            ),
+            (
+                "suppresses_whitespace_only_entries",
+                50,
+                12,
+                "running",
+                vec![
+                    serde_json::json!({"type":"stream_chunk","text":"first visible\n"}).to_string(),
+                    serde_json::json!({"type":"stream_chunk","text":"   \n"}).to_string(),
+                    serde_json::json!({"type":"stream_chunk","text":"\t\t\n"}).to_string(),
+                    "  ".to_string(),
+                    serde_json::json!({"type":"done","text":"","summary":""}).to_string(),
+                    serde_json::json!({"type":"stream_chunk","text":"last visible"}).to_string(),
+                ],
+                vec!["first visible", "last visible", "── done"],
+                vec![],
+                Some(("first visible", "last visible", 2)),
+            ),
+            (
+                "coalesces_space_fragment_with_adjacent_text",
+                50,
+                12,
+                "running",
+                ["hello", " ", "world"]
+                    .iter()
+                    .map(|text| serde_json::json!({"type":"stream_chunk","text":text}).to_string())
+                    .collect(),
+                vec!["hello world"],
+                vec![],
+                None,
+            ),
+            (
+                "trailing_whitespace_only_does_not_scroll_visible_out",
+                40,
+                10,
+                "running",
+                (0..8)
+                    .map(|i| {
+                        serde_json::json!({"type":"stream_chunk","text":format!("line {i}\n")})
+                            .to_string()
+                    })
+                    .chain([
+                        serde_json::json!({"type":"stream_chunk","text":"ANCHOR_TAIL_LINE"})
+                            .to_string(),
+                    ])
+                    .chain((0..12).map(|_| "   ".to_string()))
+                    .collect(),
+                vec!["ANCHOR_TAIL_LINE"],
+                vec![],
+                None,
+            ),
+        ];
 
-        app.screen = Screen::Runs;
-        app.watch_selection = Some("g1".to_string());
-        app.watch_following = Some("g1".to_string());
-        live.show_runs();
-        live.push_watch_line("final terminal line".to_string());
-
-        live.compose(&app).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("final terminal line"),
-            "A non-running followed id must keep its rendered log tail.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("stream finished"),
-            "A non-running followed id must be marked finished.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
-    fn watch_pane_tail_accounts_for_wrapped_lines() {
-        let mut live = new_live(40, 10);
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        app.active_runs.insert(
-            "g1".to_string(),
-            ActiveRun {
-                status: "running".to_string(),
-                stage: "build".to_string(),
-                sub_stage: String::new(),
-                definition: "def".to_string(),
-                project: "gremlins".to_string(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                reasoning_tokens: None,
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-                turns: None,
-                cost_usd: None,
-                last_prompt_tokens: None,
-                last_cached_input_tokens: None,
-            },
-        );
-
-        app.screen = Screen::Runs;
-        app.watch_selection = Some("g1".to_string());
-        app.watch_following = Some("g1".to_string());
-        live.show_runs();
-
-        for i in 0..4 {
-            live.push_watch_line(format!("prior {i} long line wraps!"));
+        for (name, cols, rows, status, input, present, absent, max_gap) in cases {
+            let (mut live, mut app) = setup_watch_test(cols, rows, status);
+            activate_watch_test(&mut live, &mut app);
+            for line in input {
+                live.push_watch_line(line);
+            }
+            compose(&mut live, &app, None).unwrap();
+            let visible = dump_buffer(live.backend().buffer());
+            for text in present {
+                assert!(
+                    visible.contains(text),
+                    "{name}: missing {text:?}\n{visible}"
+                );
+            }
+            for text in absent {
+                assert!(
+                    !visible.contains(text),
+                    "{name}: unexpected {text:?}\n{visible}"
+                );
+            }
+            if let Some((first, last, max)) = max_gap {
+                let lines: Vec<&str> = visible.lines().collect();
+                let first_idx = lines.iter().position(|line| line.contains(first)).unwrap();
+                let last_idx = lines.iter().position(|line| line.contains(last)).unwrap();
+                let gap = last_idx.saturating_sub(first_idx);
+                assert!(gap <= max, "{name}: row gap {gap} exceeds {max}\n{visible}");
+            }
         }
-        live.push_watch_line("NEWEST_TAIL_END".to_string());
-
-        live.compose(&app).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("NEWEST"),
-            "The newest log line should remain visible after wrapping.\nBuffer:\n{visible}"
-        );
     }
 
     // ── Blank-entry suppression ────────────────────────────────────
 
-    /// Shared setup for watch-pane tests: creates a live area, an app with
-    /// one running gremlin, and activates the watch stream pane.
-    fn setup_watch_test(cols: u16, rows: u16) -> (LiveArea<TestBackend>, App) {
+    /// Creates a chat live area and an app with one gremlin with the given status.
+    fn setup_watch_test(cols: u16, rows: u16, status: &str) -> (LiveArea<TestBackend>, App) {
         let live = new_live(cols, rows);
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
         app.active_runs.insert(
             "g1".to_string(),
             ActiveRun {
-                status: "running".to_string(),
+                status: status.to_string(),
                 stage: "build".to_string(),
                 sub_stage: String::new(),
                 definition: "def".to_string(),
@@ -3293,148 +3746,74 @@ mod tests {
                 last_cached_input_tokens: None,
             },
         );
-        app.screen = Screen::Runs;
-        app.watch_selection = Some("g1".to_string());
-        app.watch_following = Some("g1".to_string());
         (live, app)
     }
 
-    #[test]
-    fn watch_pane_suppresses_whitespace_only_entries() {
-        let (mut live, app) = setup_watch_test(50, 12);
+    fn activate_watch_test(live: &mut LiveArea<TestBackend>, app: &mut App) {
+        app.screen = Screen::Runs;
+        app.watch_selection = Some("g1".to_string());
+        app.watch_following = Some("g1".to_string());
         live.show_runs();
-
-        // Push two visible messages separated by blank entries.
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":"first visible\n"})
-                .to_string(),
-        );
-        // Whitespace-only text line (spaces).
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":"   \n"})
-                .to_string(),
-        );
-        // Whitespace-only text line (tabs).
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":"\t\t\n"})
-                .to_string(),
-        );
-        // Blank operational log entry.
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"log","text":"  "}).to_string(),
-        );
-        // A done event — must still be visible.
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"done"}).to_string(),
-        );
-        // Second message.
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":"last visible"})
-                .to_string(),
-        );
-
-        live.compose(&app).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("first visible"),
-            "First message should be visible.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("last visible"),
-            "Last message should be visible.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("── done"),
-            "Done event should remain visible.\nBuffer:\n{visible}"
-        );
-        // The blank entries must not add gap rows between messages.
-        // The two text messages should occupy adjacent terminal rows.
-        let lines: Vec<&str> = visible.lines().collect();
-        let first_idx = lines
-            .iter()
-            .position(|l| l.contains("first visible"))
-            .unwrap();
-        let last_idx = lines
-            .iter()
-            .position(|l| l.contains("last visible"))
-            .unwrap();
-        // The done row may sit between them, so last should be at most
-        // one row away if done is in between, otherwise adjacent.
-        let gap = last_idx.saturating_sub(first_idx);
-        assert!(
-            gap <= 2,
-            "first and last visible should be at most 2 rows apart (with done between), got {gap}.\nBuffer:\n{visible}"
-        );
     }
 
     #[test]
-    fn watch_pane_coalesces_space_fragment_with_adjacent_text() {
-        // "hello", " ", "world" as separate fragments simulate
-        // streaming word-by-word via push_watch_line -> push_stream_line.
-        // Since the space fragment has no newline, the tail stays open
-        // and the three fragments coalesce into one stream line.
-        let (mut live, app) = setup_watch_test(50, 12);
-        live.show_runs();
-
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":"hello"})
-                .to_string(),
-        );
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":" "}).to_string(),
-        );
-        live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":"world"})
-                .to_string(),
-        );
-
-        live.compose(&app).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        // The filter suppresses blank-only entries. Coalescing merges
-        // "hello" + " " + "world" into one line, so "hello world" appears.
-        // Assert both words are present with no blank row between them.
-        assert!(
-            visible.contains("hello world"),
-            "Coalesced text should show 'hello world'.\nBuffer:\n{visible}"
-        );
+    fn watch_pane_notices_are_visible_and_break_text_coalescing() {
+        for (kind, message, label) in [
+            (
+                "reconnecting",
+                "retrying attachment",
+                "reconnecting: retrying attachment",
+            ),
+            (
+                "reconnected",
+                "attachment restored",
+                "reconnected: attachment restored",
+            ),
+        ] {
+            let notice = serde_json::json!({"type": kind, "skipped": 7, "message": message});
+            assert_eq!(classify_stream_value(&notice).as_deref(), Some(kind));
+            for text_kind in ["stream_chunk", "reasoning_chunk"] {
+                let (mut live, mut app) = setup_watch_test(90, 16, "running");
+                activate_watch_test(&mut live, &mut app);
+                live.push_watch_line(
+                    serde_json::json!({"type": text_kind, "text": "before"}).to_string(),
+                );
+                live.push_watch_line(notice.to_string());
+                live.push_watch_line(
+                    serde_json::json!({"type": text_kind, "text": "after"}).to_string(),
+                );
+                let view = live.runs_view_mut().unwrap();
+                assert_eq!(view.stream_lines.len(), 3, "{kind}: {text_kind}");
+                compose(&mut live, &app, None).unwrap();
+                let rendered = dump_buffer(live.backend().buffer());
+                assert!(rendered.contains(label), "{kind}: {rendered}");
+                assert!(!rendered.contains("\"type\""), "{kind}: {rendered}");
+                let before = rendered.find("before").unwrap();
+                let notice = rendered.find(label).unwrap();
+                let after = rendered.find("after").unwrap();
+                assert!(before < notice && notice < after, "{kind}: {rendered}");
+            }
+        }
     }
 
     #[test]
-    fn watch_pane_trailing_whitespace_only_does_not_scroll_visible_out() {
-        let (mut live, app) = setup_watch_test(40, 10);
-        live.show_runs();
-
-        // The stream pane body has 8 rows (10 - 2 header - 0 footer).
-        // Push body_rows visible lines so the anchor sits at the edge
-        // of the viewport, then trailing blanks would scroll it out
-        // without the filter but leave it visible with the filter.
-        for i in 0..8 {
-            live.push_watch_line(
-                serde_json::json!({"type":"stage_stream_line","kind":"text","text":format!("line {i}\n")}).to_string(),
-            );
-        }
-        let anchor = "ANCHOR_TAIL_LINE";
+    fn watch_pane_lagged_frame_marks_discontinuity_and_breaks_coalescing() {
+        let (mut live, mut app) = setup_watch_test(90, 16, "running");
+        activate_watch_test(&mut live, &mut app);
         live.push_watch_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"text","text":anchor}).to_string(),
+            serde_json::json!({"type":"stream_chunk","text":"before"}).to_string(),
         );
-        // Push enough trailing whitespace-only entries that, without
-        // the filter, the combined row count exceeds body_rows and the
-        // anchor scrolls out of the rendered tail.
-        for _ in 0..12 {
-            live.push_watch_line(
-                serde_json::json!({"type":"stage_stream_line","kind":"log","text":"   "})
-                    .to_string(),
-            );
-        }
-
-        live.compose(&app).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
+        live.push_watch_line(serde_json::json!({"type":"lagged","skipped":7}).to_string());
+        live.push_watch_line(serde_json::json!({"type":"stream_chunk","text":"after"}).to_string());
+        assert_eq!(
+            stream_texts(live.runs_view_mut().unwrap()),
+            vec!["before", "after"]
+        );
+        compose(&mut live, &app, None).unwrap();
+        let rendered = dump_buffer(live.backend().buffer());
         assert!(
-            visible.contains(anchor),
-            "Anchor line should remain visible — trailing blanks must not scroll it out.\nBuffer:\n{visible}"
+            rendered.contains("stream discontinuity: skipped 7 events"),
+            "{rendered}"
         );
     }
 
@@ -3442,10 +3821,11 @@ mod tests {
     fn empty_watch_table_renders_empty_state() {
         let mut live = new_live(40, 8);
         let mut app = App::new();
+        app.chat_run_id = None;
 
         app.screen = Screen::Runs;
         live.show_runs();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3455,44 +3835,145 @@ mod tests {
     }
 
     #[test]
-    fn watch_table_shows_finished_runs() {
-        let mut live = new_live(40, 8);
+    fn reserved_session_chat_renders_before_registration_without_duplicate_rows() {
+        let mut live = new_live(160, 20);
         let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let id = "reserved-session-chat";
+        app.set_chat_run_id(id.into());
+        app.show_runs();
+        live.show_runs();
+        app.watch_selection = Some(id.into());
+        compose(&mut live, &app, None).unwrap();
+        let visible = dump_buffer(live.backend().buffer());
+        assert!(visible.contains(id), "{visible}");
+        assert!(visible.contains("session chat"), "{visible}");
+        assert!(visible.contains("0 running · 1 total"), "{visible}");
+        assert!(!visible.contains("no gremlins"), "{visible}");
 
-        app.active_runs.insert(
-            "g1".to_string(),
-            ActiveRun {
-                status: "done".to_string(),
-                stage: "done".to_string(),
-                sub_stage: String::new(),
-                definition: "def".to_string(),
-                project: "gremlins".to_string(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                reasoning_tokens: None,
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-                turns: None,
-                cost_usd: None,
-                last_prompt_tokens: None,
-                last_cached_input_tokens: None,
+        app.active_runs.insert(id.into(), ActiveRun::new("running"));
+        compose(&mut live, &app, None).unwrap();
+        let visible = dump_buffer(live.backend().buffer());
+        assert_eq!(visible.matches(id).count(), 1, "{visible}");
+        assert!(visible.contains("1 running · 1 total"), "{visible}");
+    }
+
+    #[test]
+    fn watch_invocations_render_in_selection_order_with_full_identity() {
+        use crate::tui::app::LiveExecution;
+
+        let mut live = new_live(160, 20);
+        let mut app = App::new();
+        app.chat_run_id = None;
+        app.active_runs
+            .insert("runner".into(), ActiveRun::new("running"));
+        app.active_runs
+            .insert("finished".into(), ActiveRun::new("done"));
+        for (key, stage, kind, id) in [
+            (
+                "inv-a",
+                "build",
+                "agent",
+                "full-invocation-shared-prefix-0001",
+            ),
+            (
+                "inv-b",
+                "build",
+                "agent",
+                "full-invocation-shared-prefix-0002",
+            ),
+            ("inv-c", "test", "exec", "full-invocation-test-0003"),
+        ] {
+            app.live_executions.insert(
+                key.into(),
+                LiveExecution {
+                    run_id: "runner".into(),
+                    stage: stage.into(),
+                    stage_type: kind.into(),
+                    stage_run_id: id.into(),
+                },
+            );
+        }
+        app.live_executions.insert(
+            "orphan".into(),
+            LiveExecution {
+                run_id: "missing-parent".into(),
+                stage: "orphan-stage".into(),
+                stage_type: "exec".into(),
+                stage_run_id: "orphan-exact-id".into(),
             },
         );
-
         app.screen = Screen::Runs;
         live.show_runs();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
+        let visible = dump_buffer(live.backend().buffer());
+        let mut last = 0;
+        for key in app.watch_ids() {
+            let needle = app
+                .live_executions
+                .get(&key)
+                .map(|execution| execution.stage_run_id.as_str())
+                .unwrap_or(&key);
+            let offset = visible[last..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing or out-of-order {needle}:\n{visible}"));
+            last += offset + needle.len();
+        }
+        assert!(visible.contains("build [agent]"));
+        assert!(visible.contains("test [exec]"));
+        assert!(visible.contains("1 running · 2 total"));
+        assert!(visible.contains(motif::glyph::DONE), "{visible}");
 
+        app.watch_selection = Some("inv-b".into());
+        let mut live = new_live(160, 6);
+        live.show_runs();
+        compose(&mut live, &app, None).unwrap();
         let visible = dump_buffer(live.backend().buffer());
         assert!(
-            visible.contains("g1"),
-            "Finished runs must stay in the watch table.\nBuffer:\n{visible}"
+            visible.contains("▶   ↳ build [agent] full-invocation-shared-prefix-0002"),
+            "{visible}"
         );
-        assert!(
-            visible.contains(motif::glyph::DONE),
-            "A finished run should render its own status glyph.\nBuffer:\n{visible}"
+
+        app.live_executions.remove("inv-b");
+        app.ensure_watch_selection();
+        compose(&mut live, &app, None).unwrap();
+        let visible = dump_buffer(live.backend().buffer());
+        assert!(!visible.contains("full-invocation-shared-prefix-0002"));
+    }
+
+    #[test]
+    fn run_usage_cells_preserves_cumulative_counts_and_per_turn_cache() {
+        let mut run = ActiveRun {
+            status: "running".to_string(),
+            stage: String::new(),
+            sub_stage: String::new(),
+            definition: String::new(),
+            project: String::new(),
+            prompt_tokens: Some(10_000),
+            completion_tokens: Some(5_000),
+            reasoning_tokens: Some(500),
+            cached_input_tokens: Some(2_000),
+            cache_creation_input_tokens: Some(100),
+            turns: Some(1_000),
+            cost_usd: Some(0.42),
+            last_prompt_tokens: Some(1_000),
+            last_cached_input_tokens: Some(750),
+        };
+        assert_eq!(
+            run_usage_cells(&run),
+            ["10,000", "5,000", "500", "75%", "100", "1000", "$0.4200"]
         );
+        run.last_prompt_tokens = None;
+        assert_eq!(run_usage_cells(&run)[3], "-");
+        run.last_prompt_tokens = Some(1_000);
+        run.last_cached_input_tokens = None;
+        assert_eq!(run_usage_cells(&run)[3], "-");
+        run.prompt_tokens = None;
+        run.completion_tokens = None;
+        run.reasoning_tokens = None;
+        run.cache_creation_input_tokens = None;
+        run.turns = None;
+        run.cost_usd = None;
+        assert_eq!(run_usage_cells(&run), ["-"; 7]);
     }
 
     #[test]
@@ -3528,7 +4009,7 @@ mod tests {
 
         app.screen = Screen::Runs;
         live.show_runs();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3536,58 +4017,6 @@ mod tests {
             "CACHE column must show last-turn 75%, not cumulative 20%.
 Buffer:
 {visible}"
-        );
-    }
-
-    #[test]
-    fn debug_screen_occludes_chat_and_keeps_prompt() {
-        let mut live = new_live(80, 24);
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live.push_transcript_line("some transcript line".to_string());
-        live.submit_prompt("hi".to_string());
-        live.replace_response("a response");
-
-        app.screen = Screen::Debug {
-            id: "g1".to_string(),
-        };
-        live.show_debug("g1".to_string());
-        live.push_debug_output("connected to gremlin g1".to_string());
-        live.debug_prompt_mut().unwrap().push_str("hello");
-
-        live.compose(&app).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("debug: g1"),
-            "Debug header should be visible.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("connected to gremlin g1"),
-            "Debug output should be visible.\nBuffer:\n{visible}"
-        );
-        assert!(
-            visible.contains("hello"),
-            "Debug prompt should be visible.\nBuffer:\n{visible}"
-        );
-        assert!(
-            !visible.contains("a response"),
-            "Chat transcript must be occluded by the debug screen.\nBuffer:\n{visible}"
-        );
-
-        // Esc returns to chat and drops the view-local prompt.
-        assert!(app.exit_screen());
-        live.exit_screen_view();
-        live.compose(&app).unwrap();
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("a response"),
-            "Transcript should be restored after leaving debug.\nBuffer:\n{visible}"
-        );
-        assert!(
-            !visible.contains("debug: g1"),
-            "Debug view text must not survive the switch back to chat.\nBuffer:\n{visible}"
         );
     }
 
@@ -3601,23 +4030,7 @@ Buffer:
         live.push_watch_line("watch line two".to_string());
         live.clear_watch_stream();
 
-        // Full-screen debug view.
-        live.show_debug("g1".to_string());
-        assert!(live.debug_connecting());
-        assert!(!live.debug_connected());
-
-        live.push_debug_output("hello".to_string());
-        live.mark_debug_ready();
-        assert!(!live.debug_connecting());
-        assert!(live.debug_connected());
-
-        live.debug_prompt_mut().unwrap().push_str("abc");
-        assert_eq!(live.take_debug_prompt().as_deref(), Some("abc"));
-        assert_eq!(live.take_debug_prompt().as_deref(), Some(""));
-
-        live.set_debug_connected(false);
-        assert!(!live.debug_connected());
-        assert!(!live.debug_connecting());
+        assert!(live.runs_view_mut().unwrap().stream_lines.is_empty());
     }
 
     #[test]
@@ -3629,7 +4042,7 @@ Buffer:
         app.screen = Screen::Runs;
         live.show_runs();
 
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
         assert!(
@@ -3650,7 +4063,7 @@ Buffer:
 
         app.screen = Screen::Runs;
         live.show_runs();
-        live.compose(&app).unwrap();
+        compose(&mut live, &app, None).unwrap();
 
         assert!(
             live.scrollback().is_empty(),
@@ -3660,47 +4073,48 @@ Buffer:
     }
 
     #[test]
-    fn finish_response_appends_distinct_summary_once() {
-        let mut live = new_live(80, 24);
-        live.push_response("streamed response");
+    fn finish_response_cases() {
+        for (case, streamed, response, summary, expected) in [
+            (
+                "appends_distinct_summary_once",
+                Some("streamed response"),
+                "streamed response",
+                "answered the question",
+                "streamed response\n\nanswered the question",
+            ),
+            (
+                "fallback_does_not_duplicate_summary",
+                None,
+                "did the thing",
+                "did the thing",
+                "did the thing",
+            ),
+            (
+                "ignores_empty_summary",
+                Some("streamed response"),
+                "streamed response",
+                "",
+                "streamed response",
+            ),
+        ] {
+            let mut live = new_live(80, 24);
+            if let Some(streamed) = streamed {
+                live.push_response(streamed);
+            }
 
-        live.finish_response("streamed response", "answered the question");
+            // Without streamed text, the summary becomes the response body
+            // and must not be appended a second time.
+            live.finish_response(response, summary);
 
-        assert_eq!(
-            live.response_text(),
-            "streamed response\n\nanswered the question"
-        );
-    }
-
-    #[test]
-    fn finish_response_fallback_does_not_duplicate_summary() {
-        let mut live = new_live(80, 24);
-
-        // No streamed text: the summary becomes the response body, and must
-        // not be appended a second time.
-        live.finish_response("did the thing", "did the thing");
-
-        assert_eq!(live.response_text(), "did the thing");
-    }
-
-    #[test]
-    fn finish_response_ignores_empty_summary() {
-        let mut live = new_live(80, 24);
-        live.push_response("streamed response");
-
-        live.finish_response("streamed response", "");
-
-        assert_eq!(live.response_text(), "streamed response");
+            assert_eq!(live.response_text(), expected, "{case}");
+        }
     }
 
     #[test]
     fn reasoning_band_trims_to_five_rows() {
         let cols: u16 = 80;
         let rows: u16 = 24;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.submit_prompt("hi".to_string());
         // The bottom reasoning band caps at 5 rows; only the newest 5
@@ -3709,7 +4123,7 @@ Buffer:
             live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
         }
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         for i in 3..8 {
@@ -3728,14 +4142,7 @@ Buffer:
 
     #[test]
     fn response_wins_and_shrinks_reasoning_while_tools_stay_in_transcript() {
-        let cols: u16 = 80;
-        let rows: u16 = 12;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        live_area.submit_prompt("hi".to_string());
+        let (mut live_area, app) = prompted_chat_test_area();
         // Plenty of reasoning content and tool lines, then a tall response.
         for i in 0..10 {
             live_area.push_reasoning_text(&format!("reasoning line {i}\n"));
@@ -3749,7 +4156,7 @@ Buffer:
             .join("\n");
         live_area.replace_response(&body);
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The response must be present (it wins the contested space). The
@@ -3787,10 +4194,7 @@ Buffer:
     fn tool_lines_survive_turn_and_overflow_with_transcript() {
         let cols: u16 = 80;
         let rows: u16 = 8;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.submit_prompt("hi".to_string());
         for i in 0..12 {
@@ -3799,7 +4203,7 @@ Buffer:
         live_area.replace_response("answer");
         live_area.finish_turn();
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // Tool lines persist as transcript content and are visible or in
         // scrollback, between the prompt and the response.
@@ -3822,15 +4226,12 @@ Buffer:
     fn empty_reasoning_leaves_no_blank_gap() {
         let cols: u16 = 80;
         let rows: u16 = 6;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.submit_prompt("hi".to_string());
         live_area.replace_response("answer");
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         let visible = dump_buffer(live_area.backend().buffer());
         // The transcript content sits directly above the input/info bars with
@@ -3856,10 +4257,7 @@ Buffer:
     fn finish_turn_commits_tall_response_to_scrollback() {
         let cols: u16 = 40;
         let rows: u16 = 8;
-        let mut live_area = new_live(cols, rows);
-
-        let mut app = App::new();
-        app.project_name = "gremlins".to_string();
+        let (mut live_area, app) = chat_test_area(cols, rows);
 
         live_area.push_transcript_line("banner".to_string());
         live_area.submit_prompt("hi".to_string());
@@ -3881,7 +4279,7 @@ Buffer:
         live_area.finish_turn();
         live_area.push_transcript_line("42 tokens".to_string());
 
-        live_area.compose(&app).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
         // The tail (including the summary) must be present in the rendered
         // frame or the scrollback log, not dropped.
@@ -3930,8 +4328,8 @@ Buffer:
             .iter()
             .filter_map(|line| {
                 let obj = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                let kind = obj.get("kind")?.as_str()?;
-                match kind {
+                let kind = classify_stream_value(&obj)?;
+                match kind.as_str() {
                     "text" | "reasoning" | "stdout" | "stderr" => {
                         Some(obj.get("text")?.as_str()?.to_string())
                     }
@@ -3942,132 +4340,200 @@ Buffer:
     }
 
     #[test]
-    fn push_stream_line_exec_consecutive_newlines_drops_empty_parts() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            serde_json::json!({"type":"exec_output","is_stderr":false,"text":"a\n\nb"}).to_string(),
-        );
-        assert_eq!(v.stream_lines.len(), 2);
-        assert_eq!(stream_texts(&v), vec!["a", "b"]);
-        let obj = serde_json::from_str::<serde_json::Value>(&v.stream_lines[0]).unwrap();
-        assert_eq!(obj["kind"].as_str(), Some("stdout"));
+    fn push_stream_line_exec_cases() {
+        for (case, is_stderr, text, expected, first_kind) in [
+            (
+                "exec_consecutive_newlines_drops_empty_parts",
+                false,
+                "a\n\nb",
+                vec!["a", "b"],
+                Some("stdout"),
+            ),
+            (
+                "exec_trailing_newline_no_blank_extras",
+                false,
+                "a\n",
+                vec!["a"],
+                None,
+            ),
+            (
+                "exec_newline_only_produces_nothing",
+                false,
+                "\n\n",
+                vec![],
+                None,
+            ),
+            (
+                "stderr_filters_empty_like_stdout",
+                true,
+                "err\n\nout",
+                vec!["err", "out"],
+                None,
+            ),
+        ] {
+            let mut v = RunsView::new();
+            v.push_stream_line(
+                serde_json::json!({"type":"exec_output","is_stderr":is_stderr,"text":text})
+                    .to_string(),
+            );
+            assert_eq!(v.stream_lines.len(), expected.len(), "{case}");
+            assert_eq!(stream_texts(&v), expected, "{case}");
+            if let Some(kind) = first_kind {
+                let obj = serde_json::from_str::<serde_json::Value>(&v.stream_lines[0]).unwrap();
+                assert_eq!(classify_stream_value(&obj).as_deref(), Some(kind), "{case}");
+            }
+        }
     }
 
     #[test]
-    fn push_stream_line_exec_trailing_newline_no_blank_extras() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            serde_json::json!({"type":"exec_output","is_stderr":false,"text":"a\n"}).to_string(),
-        );
-        assert_eq!(v.stream_lines.len(), 1);
-        assert_eq!(stream_texts(&v), vec!["a"]);
+    fn push_stream_line_chunk_cases() {
+        for (case, kind, chunks, expected, raw_text) in [
+            (
+                "agent_text_newline_only_accumulates_raw_text",
+                "stream_chunk",
+                vec!["\n\n"],
+                vec![],
+                Some("\n\n"),
+            ),
+            (
+                "agent_chunks_coalesce_abc",
+                "stream_chunk",
+                vec!["a", "\n\n", "b", "c"],
+                vec!["a", "bc"],
+                Some("a\n\nbc"),
+            ),
+            (
+                "reasoning_newline_closes_tail",
+                "reasoning_chunk",
+                vec!["think\n", "more"],
+                vec!["think", "more"],
+                None,
+            ),
+        ] {
+            let mut v = RunsView::new();
+            for text in chunks {
+                v.push_stream_line(serde_json::json!({"type":kind,"text":text}).to_string());
+            }
+            assert_eq!(v.stream_lines.len(), expected.len(), "{case}");
+            assert_eq!(stream_texts(&v), expected, "{case}");
+            if let Some(raw_text) = raw_text {
+                // Preserve raw newlines even when no visible line is emitted.
+                assert_eq!(v.streamed_agent_text, raw_text, "{case}");
+            }
+        }
     }
 
     #[test]
-    fn push_stream_line_exec_newline_only_produces_nothing() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            serde_json::json!({"type":"exec_output","is_stderr":false,"text":"\n\n"}).to_string(),
-        );
-        assert_eq!(v.stream_lines.len(), 0);
+    fn push_stream_line_done_cases() {
+        for (case, streamed, text, summary) in [
+            (
+                "done_fallback_when_no_agent_text",
+                false,
+                "result without streaming",
+                "finished",
+            ),
+            (
+                "done_no_duplicate_when_already_streamed",
+                true,
+                "streamed result",
+                "did it",
+            ),
+        ] {
+            let mut v = RunsView::new();
+            if streamed {
+                v.push_stream_line(
+                    serde_json::json!({"type":"stream_chunk","text":text}).to_string(),
+                );
+            }
+            v.push_stream_line(
+                serde_json::json!({"type":"done","text":text,"summary":summary}).to_string(),
+            );
+            // One text line, the distinct summary, and the raw done line.
+            assert_eq!(v.stream_lines.len(), 3, "{case}");
+            assert_eq!(stream_texts(&v), vec![text], "{case}");
+            if streamed {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&v.stream_lines[0]).unwrap()["text"]
+                        .as_str(),
+                    Some(text),
+                    "{case}"
+                );
+            }
+            assert!(
+                v.stream_lines[1].contains("── summary:"),
+                "{case}: expected done_summary: {}",
+                v.stream_lines[1]
+            );
+        }
     }
 
-    #[test]
-    fn push_stream_line_agent_text_newline_only_accumulates_raw_text() {
-        let mut v = RunsView::new();
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"\n\n"}).to_string());
-        // No stream lines emitted — all parts are empty after splitting.
-        assert_eq!(v.stream_lines.len(), 0);
-        // Raw text accumulates so Done-dedup still works.
-        assert_eq!(v.streamed_agent_text, "\n\n");
-    }
-
-    #[test]
-    fn push_stream_line_agent_chunks_coalesce_abc() {
-        let mut v = RunsView::new();
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"a"}).to_string());
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"\n\n"}).to_string());
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"b"}).to_string());
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"c"}).to_string());
-
-        // Raw accumulated text preserves everything faithfully.
-        assert_eq!(v.streamed_agent_text, "a\n\nbc");
-
-        // stream_lines has exactly "a" and "bc" — no empty entries, and
-        // "bc" is coalesced from "b" + "c".
-        assert_eq!(stream_texts(&v), vec!["a", "bc"]);
-        assert_eq!(v.stream_lines.len(), 2);
-    }
-
-    #[test]
-    fn push_stream_line_reasoning_newline_closes_tail() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            serde_json::json!({"type":"reasoning_chunk","text":"think\n"}).to_string(),
-        );
-        // Tail was closed by the trailing newline — next fragment starts a
-        // new line rather than appending.
-        v.push_stream_line(serde_json::json!({"type":"reasoning_chunk","text":"more"}).to_string());
-
-        assert_eq!(v.stream_lines.len(), 2);
-        assert_eq!(stream_texts(&v), vec!["think", "more"]);
-    }
-
-    #[test]
-    fn push_stream_line_done_fallback_when_no_agent_text() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
+    fn push_invocation_stream(view: &mut RunsView, invocation: &str, kind: &str, text: &str) {
+        view.push_stream_line(
             serde_json::json!({
-                "type": "stage_stream_line",
-                "kind": "done",
-                "text": "result without streaming",
-                "summary": "finished"
+                "type": kind, "run_id": "run", "correlation_stage": "agent",
+                "stage_run_id": invocation, "text": text
             })
             .to_string(),
         );
-
-        // streamed_agent_text empty → fallback emits the done text as a
-        // visible text line.  summary differs → done_summary entry pushed.
-        // Plus the raw done line.
-        assert_eq!(v.stream_lines.len(), 3);
-        assert_eq!(stream_texts(&v), vec!["result without streaming"]);
-        assert!(
-            v.stream_lines[1].contains("\"done_summary\""),
-            "expected done_summary: {}",
-            v.stream_lines[1]
-        );
     }
 
     #[test]
-    fn push_stream_line_done_no_duplicate_when_already_streamed() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            serde_json::json!({"type":"stream_chunk","text":"streamed result"}).to_string(),
-        );
-
-        v.push_stream_line(
-            serde_json::json!({
-                "type": "stage_stream_line",
-                "kind": "done",
-                "text": "streamed result",
-                "summary": "did it"
-            })
-            .to_string(),
-        );
-
-        // streamed_agent_text is non-empty → fallback NOT re-emitted.
-        // summary differs → done_summary pushed.
-        // Plus the raw done line.
-        assert_eq!(v.stream_lines.len(), 3);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&v.stream_lines[0]).unwrap()["text"].as_str(),
-            Some("streamed result")
-        );
-        assert!(
-            v.stream_lines[1].contains("\"done_summary\""),
-            "expected done_summary: {}",
-            v.stream_lines[1]
-        );
+    fn push_stream_line_sibling_cases() {
+        for (case, frames, expected, reset) in [
+            (
+                "push_stream_line_sibling_done_only_keeps_its_answer",
+                vec![
+                    ("a", "stream_chunk", "A streamed"),
+                    ("b", "done", "B final"),
+                    ("a", "done", "A streamed"),
+                ],
+                vec!["A streamed", "B final"],
+                false,
+            ),
+            (
+                "push_stream_line_sibling_interleaving_never_joins_lines",
+                ["stream_chunk", "reasoning_chunk"]
+                    .into_iter()
+                    .flat_map(|kind| {
+                        [
+                            ("a", kind, "A1"),
+                            ("b", kind, "B1"),
+                            ("a", kind, "A2"),
+                            ("a", kind, "A3"),
+                            ("b", kind, "B2"),
+                        ]
+                    })
+                    .chain([("a", "done", "A1A2A3"), ("b", "done", "B1B2")])
+                    .collect(),
+                vec!["A1", "B1", "A2A3", "B2", "A1", "B1", "A2A3", "B2"],
+                false,
+            ),
+            (
+                "push_stream_line_sibling_reset_only_clears_its_own_reconciliation",
+                vec![
+                    ("a", "stream_chunk", "A"),
+                    ("b", "stream_chunk", "B"),
+                    ("a", "stream_reset", ""),
+                    ("b", "done", "B"),
+                    ("a", "done", "A final"),
+                ],
+                vec!["A", "B", "A final"],
+                true,
+            ),
+        ] {
+            let mut view = RunsView::new();
+            for (invocation, kind, text) in frames {
+                push_invocation_stream(&mut view, invocation, kind, text);
+            }
+            assert_eq!(stream_texts(&view), expected, "{case}");
+            if reset {
+                view.clear_stream();
+                assert!(view.invocation_agent_text.is_empty(), "{case}");
+                assert!(view.stream_invocation.is_none(), "{case}");
+                push_invocation_stream(&mut view, "b", "done", "B fresh");
+                assert_eq!(stream_texts(&view), vec!["B fresh"], "{case}");
+            }
+        }
     }
 
     #[test]
@@ -4078,9 +4544,7 @@ Buffer:
         );
         assert_eq!(v.streamed_agent_text, "some agent text");
 
-        v.push_stream_line(
-            serde_json::json!({"type":"stage_stream_line","kind":"stream_reset"}).to_string(),
-        );
+        v.push_stream_line(serde_json::json!({"type":"stream_reset"}).to_string());
         assert_eq!(v.streamed_agent_text, "");
 
         // The stream_reset line itself is retained in the buffer.
@@ -4088,14 +4552,18 @@ Buffer:
     }
 
     #[test]
-    fn push_stream_line_stderr_filters_empty_like_stdout() {
-        let mut v = RunsView::new();
-        v.push_stream_line(
-            serde_json::json!({"type":"exec_output","is_stderr":true,"text":"err\n\nout"})
-                .to_string(),
+    fn plain_line_interrupts_streamed_text() {
+        let mut view = RunsView::new();
+        view.push_stream_line(
+            serde_json::json!({"type":"stream_chunk","text":"before"}).to_string(),
         );
-        assert_eq!(v.stream_lines.len(), 2);
-        assert_eq!(stream_texts(&v), vec!["err", "out"]);
+        view.push_stream_line("plain diagnostic".to_string());
+        view.push_stream_line(
+            serde_json::json!({"type":"stream_chunk","text":"after\n"}).to_string(),
+        );
+        assert_eq!(view.stream_lines.len(), 3);
+        assert_eq!(view.stream_lines[1], "plain diagnostic");
+        assert_eq!(stream_texts(&view), vec!["before", "after"]);
     }
 
     #[test]
@@ -4107,23 +4575,10 @@ Buffer:
     }
 
     #[test]
-    fn push_stream_line_log_resets_tail_state() {
-        let mut v = RunsView::new();
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"hello"}).to_string());
-        assert!(v.stream_tail_open);
-
-        v.push_stream_line(
-            serde_json::json!({"type":"log_line","line":"system message"}).to_string(),
-        );
-        assert!(!v.stream_tail_open);
-        assert!(v.stream_tail_kind.is_none());
-    }
-
-    #[test]
     fn push_stream_line_clear_stream_resets_all_state() {
         let mut v = RunsView::new();
         v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"hello"}).to_string());
-        v.push_stream_line(serde_json::json!({"type":"log_line","line":"msg"}).to_string());
+        v.push_stream_line("msg".to_string());
         assert!(!v.stream_lines.is_empty());
         assert!(!v.streamed_agent_text.is_empty());
 
@@ -4138,126 +4593,74 @@ Buffer:
     // ── classify_stream_value tests ─────────────────────────────
 
     #[test]
-    fn classify_old_stage_stream_line_envelope() {
-        let v = serde_json::json!({
-            "type": "stage_stream_line",
-            "kind": "text",
-            "text": "hello",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("text"));
+    fn classify_event_kind_cases() {
+        for (case, value, expected) in [
+            (
+                "stream_chunk",
+                serde_json::json!({"type":"stream_chunk","text":"hello"}),
+                "text",
+            ),
+            (
+                "reasoning_chunk",
+                serde_json::json!({"type":"reasoning_chunk","text":"thinking"}),
+                "reasoning",
+            ),
+            (
+                "exec_output_stdout",
+                serde_json::json!({"type":"exec_output","is_stderr":false,"text":"out"}),
+                "stdout",
+            ),
+            (
+                "exec_output_stderr",
+                serde_json::json!({"type":"exec_output","is_stderr":true,"text":"err"}),
+                "stderr",
+            ),
+            (
+                "tool_output_chunk",
+                serde_json::json!({"type":"tool_output_chunk","id":"t1","name":"Bash","text":"output"}),
+                "tool_output",
+            ),
+            (
+                "tool_result",
+                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","output":"result"}),
+                "tool_result",
+            ),
+            (
+                "turn_complete",
+                serde_json::json!({"type":"turn_complete","turn":1}),
+                "turn_complete",
+            ),
+            (
+                "done",
+                serde_json::json!({"type":"done","text":"done"}),
+                "done",
+            ),
+            (
+                "stream_reset",
+                serde_json::json!({"type":"stream_reset"}),
+                "stream_reset",
+            ),
+            (
+                "stage_boundary",
+                serde_json::json!({"type":"stage_boundary","stage":"implement","stage_type":"agent","active":true}),
+                "stage_boundary",
+            ),
+        ] {
+            assert_eq!(
+                classify_stream_value(&value).as_deref(),
+                Some(expected),
+                "{case}"
+            );
+        }
     }
 
     #[test]
-    fn classify_event_kind_stream_chunk() {
-        let v = serde_json::json!({
-            "type": "stream_chunk",
-            "text": "hello",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("text"));
-    }
-
-    #[test]
-    fn classify_event_kind_reasoning_chunk() {
-        let v = serde_json::json!({
-            "type": "reasoning_chunk",
-            "text": "thinking",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("reasoning"));
-    }
-
-    #[test]
-    fn classify_event_kind_exec_output_stdout() {
-        let v = serde_json::json!({
-            "type": "exec_output",
-            "is_stderr": false,
-            "text": "out",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("stdout"));
-    }
-
-    #[test]
-    fn classify_event_kind_exec_output_stderr() {
-        let v = serde_json::json!({
-            "type": "exec_output",
-            "is_stderr": true,
-            "text": "err",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("stderr"));
-    }
-
-    #[test]
-    fn classify_event_kind_log_line() {
-        let v = serde_json::json!({
-            "type": "log_line",
-            "line": "some log",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("log"));
-    }
-
-    #[test]
-    fn classify_event_kind_tool_output_chunk() {
-        let v = serde_json::json!({
-            "type": "tool_output_chunk",
-            "id": "t1",
-            "name": "Bash",
-            "text": "output",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("tool_output"));
-    }
-
-    #[test]
-    fn classify_event_kind_tool_result() {
-        let v = serde_json::json!({
-            "type": "tool_result",
-            "id": "t1",
-            "name": "Bash",
-            "output": "result",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("tool_result"));
-    }
-
-    #[test]
-    fn classify_event_kind_turn_complete() {
-        let v = serde_json::json!({
-            "type": "turn_complete",
-            "turn": 1,
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("turn_complete"));
-    }
-
-    #[test]
-    fn classify_event_kind_done() {
-        let v = serde_json::json!({
-            "type": "done",
-            "text": "done",
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("done"));
-    }
-
-    #[test]
-    fn classify_event_kind_stream_reset() {
-        let v = serde_json::json!({"type": "stream_reset"});
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("stream_reset"));
-    }
-
-    #[test]
-    fn classify_event_kind_stage_boundary() {
-        let v = serde_json::json!({
-            "type": "stage_boundary",
-            "stage": "implement",
-            "stage_type": "agent",
-            "active": true,
-        });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("stage_boundary"));
-    }
-
-    #[test]
-    fn classify_unknown_type_falls_back_to_kind_field() {
+    fn classify_unknown_type_ignores_kind_field() {
         let v = serde_json::json!({
             "type": "something_new",
             "kind": "custom",
         });
-        assert_eq!(classify_stream_value(&v).as_deref(), Some("custom"));
+        assert_eq!(classify_stream_value(&v), None);
     }
 
     #[test]
@@ -4272,5 +4675,9 @@ Buffer:
     fn classify_non_json_object_returns_none() {
         let v = serde_json::json!("just a string");
         assert_eq!(classify_stream_value(&v), None);
+    }
+    fn identity_draft(app: &mut App, text: &str, cursor: usize) {
+        app.replace_input(text);
+        app.input_cursor = cursor;
     }
 }

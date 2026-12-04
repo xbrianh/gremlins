@@ -128,6 +128,9 @@ impl StateStore for MemoryStore {
         }
         data.state.extend(fields.clone());
     }
+    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
+        patch_map(&mut self.0.lock().unwrap().state, key, entry_id, value);
+    }
     fn clear_finished(&self) -> Result<(), String> {
         self.0.lock().unwrap().blobs.remove("finished");
         Ok(())
@@ -142,7 +145,6 @@ impl StateStore for MemoryStore {
     fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
     fn write_terminal_state(&self, _: i32) {}
     fn add_subprocess_cost(&self, _: f64) {}
-    fn patch_parallel_attempt(&self, _: &str, _: &str) {}
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         Err(MissingArtifact { key: key.into() })
     }

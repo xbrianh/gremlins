@@ -8,3 +8,7 @@ pub(crate) mod system_prompts;
 pub(crate) mod task;
 pub(crate) mod task_models;
 pub(crate) mod turn_flow;
+
+#[cfg(test)]
+#[path = "scripted_tests.rs"]
+pub(crate) mod scripted;

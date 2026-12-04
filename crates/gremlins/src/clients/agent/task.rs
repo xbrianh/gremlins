@@ -299,6 +299,7 @@ fn make_task_runner_at_depth(
 mod tests {
     use super::*;
     use crate::clients::conversation::ConversationStub;
+    use crate::events::{CorrId, Recv, SubscriberRegistration};
     use rig_core::completion::Message;
     use std::collections::{HashMap, HashSet};
 
@@ -567,6 +568,7 @@ mod tests {
             audit_lock: None,
             id_prefix: String::new(),
             message_prefix: String::new(),
+            corr_id: CorrId::new(),
             discovered_skills: None,
             path_context: crate::clients::path_context::PathContext::default(),
             root_raw_stream_path: None,
@@ -575,18 +577,81 @@ mod tests {
 
     #[tokio::test]
     async fn make_task_runner_invokes_and_sets_task_fn() {
-        let ctx = depth_test_ctx();
+        assert_task_bus_envelopes(TaskKind::Scout, false).await;
+    }
 
-        // Model that returns a single text response in one turn.
-        let model = rig_core::test_utils::MockCompletionModel::from_stream_turns([vec![
-            rig_core::test_utils::MockStreamEvent::text("nested reply"),
-            rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-        ]]);
+    #[tokio::test]
+    async fn fork_retains_invocation_bus_envelopes() {
+        assert_task_bus_envelopes(TaskKind::Fork, false).await;
+    }
 
+    #[tokio::test]
+    async fn alternate_model_retains_invocation_bus_envelopes() {
+        assert_task_bus_envelopes(TaskKind::Scout, true).await;
+    }
+
+    async fn assert_task_bus_envelopes(task_kind: TaskKind, alternate_model: bool) {
+        use crate::events::EventKind;
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        crate::events::init_bus();
+        let mut ctx = depth_test_ctx();
+        ctx.message_prefix = "task-runner-payload".into();
+        let run = format!("test.task-runner.{task_kind}.{alternate_model}");
+        ctx.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage("agent")
+            .with_attempt(7)
+            .with_stage_run_id("execution-original");
+        let corr_id = ctx.corr_id.clone();
+        let payload_id = ctx.message_prefix.clone();
+        // Run-only subscriptions would hide progress routed to the wrong stage/execution.
+        let (_sub, mut rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
+            .unwrap();
+        std::fs::write(ctx.cwd.as_ref().unwrap().join("input.txt"), "evidence").unwrap();
+
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "read-call",
+                    "Read",
+                    serde_json::json!({"file_path": "input.txt"}),
+                ),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::text("nested reply"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ]);
+
+        let unused_parent = MockCompletionModel::from_turns([]);
+        let selected = model.clone();
+        let selector = alternate_model.then(|| {
+            TaskModelSelector::new(
+                HashMap::from([(task_kind, "alternate/model".into())]),
+                crate::clients::agent::task_models::sync_factory(move |_| {
+                    Ok(TaskModel {
+                        model: selected.clone().erase(),
+                        backend: None,
+                        temperature: None,
+                        max_tokens: None,
+                        extra: None,
+                        preserve_reasoning: None,
+                    })
+                }),
+            )
+            .unwrap()
+        });
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model.clone().erase(),
-            None,
+            if alternate_model {
+                unused_parent.clone().erase()
+            } else {
+                model.clone().erase()
+            },
+            selector,
             None,
             cancel,
             ctx,
@@ -603,11 +668,11 @@ mod tests {
 
         // First invocation: depth 0 < 3, should succeed.
         let output = runner(
-            TaskKind::Scout,
+            task_kind,
             "first call".into(),
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
+            "parent-message".into(),
+            "task-call".into(),
         )
         .await;
         assert!(
@@ -615,6 +680,59 @@ mod tests {
             "depth 0 should not hit guard, got: {}",
             output.output
         );
+
+        assert!(output.output.contains("nested reply"));
+        let mut progress_chain = None;
+        let mut read_result_id = None;
+        let mut saw_log = false;
+        let mut saw_reply = false;
+        while let Ok(event) = rx.try_recv() {
+            match event.kind() {
+                EventKind::TaskProgress { .. }
+                | EventKind::ToolResult { .. }
+                | EventKind::LogLine { .. } => {
+                    assert_eq!(event.corr_id(), &corr_id);
+                    assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
+                }
+                _ => continue,
+            }
+            match event.into_kind() {
+                EventKind::TaskProgress {
+                    parent_id,
+                    chain,
+                    kind,
+                    call,
+                    text,
+                    ..
+                } => {
+                    assert_eq!(parent_id, "parent-message");
+                    assert_eq!(call, "task-call");
+                    assert_eq!(kind, task_kind.to_string());
+                    assert!(!chain.is_empty());
+                    if let Some(previous) = &progress_chain {
+                        assert_eq!(&chain, previous);
+                    }
+                    progress_chain = Some(chain);
+                    saw_reply |= text.contains("nested reply");
+                }
+                EventKind::ToolResult { id, .. } => {
+                    assert!(
+                        read_result_id.replace(id).is_none(),
+                        "duplicate tool result"
+                    );
+                }
+                EventKind::LogLine { id, .. } => {
+                    assert_eq!(id, payload_id);
+                    saw_log = true;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let chain = progress_chain.expect("nested model must emit TaskProgress");
+        assert_eq!(read_result_id, Some(format!("{chain}.read-call")));
+        assert!(saw_reply, "nested text must reach TaskProgress");
+        assert!(saw_log, "nested runner must emit logs");
+        assert!(unused_parent.requests().is_empty());
 
         // The task harness prompt must reach the model as a leading system message.
         for req in model.requests() {
@@ -876,6 +994,7 @@ mod tests {
 
         let done_turn = |id: &str, summary: &str| {
             vec![
+                MockStreamEvent::text(summary),
                 MockStreamEvent::tool_call(id, "Done", serde_json::json!({"summary": summary})),
                 MockStreamEvent::final_response_with_default_usage(),
             ]
@@ -944,12 +1063,25 @@ mod tests {
             selector
         };
         assert!(calls.lock().unwrap().is_empty(), "selection must be lazy");
+        crate::events::init_bus();
+        let run = format!("test.task-recursive.{pinned_fallback}.{grandchild_kind}");
+        let mut ctx = depth_test_ctx();
+        ctx.message_prefix = "recursive-task-payload".into();
+        ctx.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage_run_id("recursive-execution")
+            .with_stage("nested-agent")
+            .with_attempt(3);
+        let corr_id = ctx.corr_id.clone();
+        let (_sub, mut rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
+            .unwrap();
         let runner = make_task_runner(
             stage.clone().erase(),
             Some(selector),
             None,
             crate::clients::cancel::CancelToken::new(),
-            depth_test_ctx(),
+            ctx,
             String::new(),
             "stage".into(),
             5.0,
@@ -964,11 +1096,58 @@ mod tests {
             TaskKind::Scout,
             "mapped scout prompt sentinel".into(),
             Box::new(ConversationStub::new("")),
-            String::new(),
-            String::new(),
+            "outer-task-id".into(),
+            "outer-task-call".into(),
         )
         .await;
         assert_eq!(output.output, "scout result");
+        let mut chains = HashSet::new();
+        let mut nested_parent_ids = HashSet::new();
+        let mut nested_text_chains = HashSet::new();
+        let mut result_ids = HashSet::new();
+        while let Ok(event) = rx.try_recv() {
+            assert_eq!(event.corr_id(), &corr_id, "nested envelope: {event:?}");
+            match event.into_kind() {
+                crate::events::EventKind::TaskProgress {
+                    parent_id,
+                    chain,
+                    kind,
+                    call,
+                    text,
+                    ..
+                } => {
+                    if chain.contains('.') {
+                        assert_eq!(kind, grandchild_kind.to_string());
+                        let (parent_chain, _) = chain.rsplit_once('.').unwrap();
+                        assert_eq!(parent_id, format!("{parent_chain}.recursive-task"));
+                        if text.contains("grandchild result") {
+                            nested_text_chains.insert(chain.clone());
+                        }
+                        nested_parent_ids.insert(parent_id);
+                    } else {
+                        assert_eq!(kind, "Scout");
+                        assert_eq!(parent_id, "outer-task-id");
+                        assert_eq!(call, "outer-task-call");
+                    }
+                    chains.insert(chain);
+                }
+                crate::events::EventKind::ToolResult { id, .. } => {
+                    result_ids.insert(id);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(chains.len(), 2, "both levels must emit progress");
+        let parent_chain = chains.iter().find(|chain| !chain.contains('.')).unwrap();
+        let child_chain = chains.iter().find(|chain| chain.contains('.')).unwrap();
+        assert!(child_chain.starts_with(&format!("{parent_chain}.")));
+        assert_eq!(
+            nested_text_chains,
+            HashSet::from([child_chain.clone()]),
+            "grandchild text must reach the originating stage/execution with its task chain intact"
+        );
+        assert_eq!(nested_parent_ids.len(), 1);
+        assert!(result_ids.contains(&format!("{parent_chain}.recursive-task")));
         let expected_calls = if uses_stage {
             vec!["mapped/scout", "stage/model"]
         } else {
@@ -1315,7 +1494,7 @@ mod tests {
     /// for a `[task.<chain>]`-formatted `task: begin` line.
     mod capture {
         use super::*;
-        use gremlins_magic_bus::{connection::BusSubGuard, EventKind, ReceiverHalf};
+        use crate::events::{EventKind, ReceiverHalf, Subscriber};
 
         /// Filter token for format tests — used to tell which log lines
         /// belong to this runner. Passed as both the runner's prefix (its trailing
@@ -1381,12 +1560,16 @@ mod tests {
 
         fn runner_with_turns(
             turns: Vec<Vec<rig_core::test_utils::MockStreamEvent>>,
-        ) -> (tools::TaskFn, BusSubGuard, ReceiverHalf<EventKind>) {
+        ) -> (
+            tools::TaskFn,
+            Subscriber<EventKind>,
+            ReceiverHalf<EventKind>,
+        ) {
             let mut ctx = depth_test_ctx();
             let prefix = unique_prefix();
             ctx.message_prefix = prefix.clone();
-            let (sub, log_rx) = gremlins_magic_bus::subscribe_run(&prefix);
-            let guard = BusSubGuard::new(sub);
+            ctx.corr_id = CorrId::new().with_run(&prefix);
+            let (subscription, log_rx) = crate::events::subscribe_run(&prefix);
             let runner = make_task_runner(
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
                 None,
@@ -1403,7 +1586,7 @@ mod tests {
                 None,
                 false,
             );
-            (runner, guard, log_rx)
+            (runner, subscription, log_rx)
         }
 
         /// Drain the captured `LogLine` bus events into a Vec.
@@ -1527,6 +1710,7 @@ mod tests {
                 audit_lock: None,
                 id_prefix: String::new(),
                 message_prefix: String::new(),
+                corr_id: CorrId::new(),
                 discovered_skills: None,
                 path_context: crate::clients::path_context::PathContext::default(),
                 root_raw_stream_path,
@@ -1971,27 +2155,26 @@ mod tests {
         /// still reach the live event consumer exactly once.
         #[tokio::test]
         async fn no_root_stream_child_tool_results_reach_live_events_once() {
-            gremlins_magic_bus::init_bus();
+            crate::events::init_bus();
             let _env = crate::test_support::EnvGuard::lock();
             let dir = tempfile::tempdir().unwrap();
             let run_id = "raw_stream_live_event_test";
 
             let mut ctx = task_ctx(dir.path().to_path_buf(), None);
             ctx.message_prefix = run_id.to_string();
+            ctx.corr_id = CorrId::new().with_run(run_id);
 
-            let collected = Arc::new(std::sync::Mutex::new(
-                Vec::<gremlins_magic_bus::EventKind>::new(),
-            ));
+            let collected = Arc::new(std::sync::Mutex::new(Vec::<crate::events::EventKind>::new()));
             let sink = collected.clone();
-            let (_sub, mut bus_rx) = gremlins_magic_bus::subscribe_run(run_id);
+            let (_sub, mut bus_rx) = crate::events::subscribe_run(run_id);
             let drain = tokio::spawn(async move {
                 loop {
                     match bus_rx.recv().await {
-                        gremlins_magic_bus::Recv::Event(e) => {
+                        Recv::Event(e) => {
                             sink.lock().unwrap().push(e.into_kind());
                         }
-                        gremlins_magic_bus::Recv::Closed => break,
-                        gremlins_magic_bus::Recv::Lagged(_) => continue,
+                        Recv::Closed => break,
+                        Recv::Lagged(_) => continue,
                     }
                 }
             });
@@ -2030,7 +2213,7 @@ mod tests {
             // There must be at least one ToolResult for the Read call.
             let tool_results: Vec<_> = events
                 .iter()
-                .filter(|e| matches!(e, gremlins_magic_bus::EventKind::ToolResult { .. }))
+                .filter(|e| matches!(e, crate::events::EventKind::ToolResult { .. }))
                 .collect();
             assert!(
                 !tool_results.is_empty(),
@@ -2041,7 +2224,7 @@ mod tests {
             let mut id_counts: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             for e in &events {
-                if let gremlins_magic_bus::EventKind::ToolResult { id, .. } = e {
+                if let crate::events::EventKind::ToolResult { id, .. } = e {
                     *id_counts.entry(id.clone()).or_insert(0) += 1;
                 }
             }

@@ -352,6 +352,8 @@ checks, and file copy) through a single trait. There is no separate
 "localized" companion trait — the filesystem-scoped operations are part of
 `StateStore` itself.
 
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+
 The store has two consumers with different needs:
 
 - **Agent stages** must be constrained. An agent that can see every artifact
@@ -700,8 +702,8 @@ inner width to children in every width-taking method.
 - `transcript: TranscriptWidget`
 - `input_bar: InputBarWidget`
 - `info_bar: InfoBarWidget`
-- `screen_view: Option<ScreenView>` — a typed enum of full-screen bodies:
-  `Runs`, `Debug`.
+- `screen_view: Option<ScreenView>` — the full-screen `Runs` watch body.
+  Selected stage conversations use the shared chat scene, not another screen.
 
 On each frame `compose` takes the scene out temporarily, builds an ordered
 `Vec<&mut dyn LiveAreaWidget>` by borrowing the concrete fields (chat =
@@ -900,6 +902,30 @@ selection left to follow.
 ╚══════════════════════════════════════════════════════════════╝
 ```
 
+#### 8.4.5 Selected conversation
+
+Watch `Enter` is the only conversation-selection path. A run row opens its
+aggregate output; an invocation row selects that concrete invocation in the
+shared chat scene. Neither pauses execution nor opens an input connection.
+Moving the highlight or toggling inline logs does not select a conversation.
+The session chat run row remains available before its first turn; select it
+with Enter to return to session chat. `/exit` is not dispatched as a TUI command.
+Wire `op: "attach"` is retired.
+
+Tagged agent events enable the composer as a UI hint. Submission lazily binds
+separate exact execution input; stale targets, unsupported backends, or another
+controller can still reject it. Ordinary text corrects that execution through
+its inbox. Exec stages remain read-only. Display `stage_type` describes the
+invocation; it is not a writable capability.
+
+Explicit run controls retain their names: `/stop <id>` and `/resume <id>`
+(or `s`/`r` in watch). Switching through Watch Enter preserves per-target
+composer drafts and cursor positions, along with transcript and streaming
+render state. Leaving releases local input without resuming or cancelling the
+execution. Session chat continues streaming in the background while another
+conversation is selected. The inline watch pane remains on `Ctrl+W`, with
+`Ctrl+O` as an alias.
+
 ### 8.5 Widget lifecycle
 
 ```
@@ -952,8 +978,8 @@ selection left to follow.
   discards the turn and its reasoning without committing it.
 
   system content (banner, events, command output) is pushed directly into the
-  transcript widget. Full-screen views (`Runs`, `Debug`) exist outside this
-  lifecycle — they replace the chat scene while active and are dismissed by
+  transcript widget. The full-screen watch view (`Runs`) exists outside this
+  lifecycle — it replaces the chat scene while active and is dismissed by
   `Esc`.
 ```
 
@@ -964,23 +990,27 @@ their own controls (or none). Key routing rules:
 
 | Screen / state | Input bar behavior |
 |----------------|--------------------|
-| Chat, idle (no active turn) | Accepts chat text and slash commands |
-| Chat, active turn (streaming) | Disabled — input is not accepted |
+| Chat, idle (no active turn) | Accepts a new untargeted chat prompt and slash commands |
+| Chat, active turn (streaming) | Corrections use separate exact execution input, not an untargeted prompt |
 | Runs screen | No chat input; `Up`/`Down` move selection, `Ctrl+O` toggles the log pane |
-| Debug screen | Chat input bar disabled; the debug prompt accepts debug commands |
+| Selected agent invocation | Composer submits through lazy exact input; display alone does not authorize control |
+| Selected exec stage | Read-only observation |
 
-`Esc` (or the first `Ctrl+C` press) in order of priority:
+`Esc` in order of priority:
 
 1. If the Runs screen's inline log pane is open, close the pane.
-2. If a full-screen view is active (`Runs` or `Debug`), exit back to chat.
-3. If an active turn is streaming, clear the input and cancel the turn
-   (`clear_current_turn` discards the partial turn, tool slots included).
-4. Otherwise, clear the input bar.
+2. If the Runs view is active, exit back to chat.
+3. Otherwise, dismiss the correction draft or clear the input without
+   interrupting its execution. Navigation detaches rather than cancels.
+
+Explicit session chat turn interruption uses `Ctrl+C`: soft interruption first, then hard
+cancellation on a repeated press within one second. Outside an active request,
+repeated `Ctrl+C` within one second exits the TUI.
 
 ### 8.7 Summary
 
-The TUI has two layout modes: the chat scene, and full-screen views (`Runs`,
-`Debug`) that wholly replace it while active. Within chat, widgets are laid
+The TUI has two layout modes: the selected chat scene, and the full-screen
+watch view (`Runs`) that wholly replaces it while active. Within chat, widgets are laid
 out top-to-bottom — the transcript is the one elastic, overflow-producing
 widget; reasoning and live tool output are bounded, transient `StreamingWidget`
 children that appear only during a streaming turn; the input and info bars are
@@ -991,20 +1021,22 @@ diffs the result to the terminal.
 
 ## 9. Magic bus — runtime event routing
 
-`gremlins-magic-bus` is the global singleton event router that carries live
-streaming data from the agent loop to front-end consumers. It replaces the
-pre-#2273 closure-aggregation model, where the agent loop collected events
-into callbacks passed down from the caller.
+`gremlins-magic-bus` supplies a slim, domain-agnostic `Bus<P>` for live fan-out,
+correlation matching, and per-subscriber delivery policies. It owns neither a
+global singleton nor domain payloads. `gremlins::events` owns `EventKind`, usage
+stats, and the process-wide `Bus<EventKind>` wiring that carries streaming data
+from the agent loop to consumers. This replaces the pre-#2273 closure-aggregation
+model, where the agent loop collected events into callbacks from the caller.
 
 ### 9.1 Design principles
 
 These are the architectural rules that govern every bus interaction:
 
-1. **The bus is a global singleton.** One `Bus<EventKind>` per daemon
-   process, initialized once at startup. There is never a second instance
-   and the bus is never reset. Callers reference it through free functions
-   (`emit_event`, `subscribe_all`, `subscribe_run_backpressured`, etc.)
-   rather than by holding a reference.
+1. **The domain bus is a global singleton; the core is generic.**
+   `gremlins::events` owns one `Bus<EventKind>` per process, never reset.
+   Application callers use its free functions (`emit_event`, `subscribe_all`,
+   `subscribe_run_backpressured`, etc.). The generic crate supports independent
+   `Bus<P>` instances and imposes no singleton policy.
 
 2. **Messages are sent at their point of origin.** Each call site that
    produces an observable event emits it directly. No aggregation on the
@@ -1043,8 +1075,9 @@ The bus carries `EventKind` variants that fall into three categories:
   `TaskProgress`. These are the live, real-time events that the chat
   supervisor and TUI consume to render streaming turns.
 
-- **Lifecycle events** — `Ready`, `Bail`. These signal stage state
-  transitions that the TUI and interactive debug session consume.
+- **Lifecycle events** — stage boundaries/transitions and run start/terminal
+  events identify execution lifetimes for observers. Display and lifecycle
+  frames can carry descriptive `stage_type`, never a writable capability.
 
 - **Telemetry events** — `LogLine`, `TokenUsage`, `PromptRequest`,
   `TurnStats`. These are fire-and-forget records consumed by the log
@@ -1057,15 +1090,14 @@ Subscribers declare their tolerance for lag at subscription time:
 | Policy | Channel | Producer behavior | Use case |
 |---|---|---|---|
 | `Lossless` | unbounded `mpsc` | never blocks, never drops | Log lines, token accounting |
-| `Backpressured { bound }` | bounded `mpsc` | `emit` drops when full; `emit_async` awaits capacity | Chat stream events |
-| `LagTolerant { capacity }` | `broadcast` | drops on `Lagged`; receiver resyncs from folded state | Run-map status folding |
+| `Backpressured { bound }` | bounded `mpsc` | `emit` drops when full; `emit_async` awaits capacity | Internal consumers requiring bounded delivery |
+| `LagTolerant { capacity }` | `broadcast` | drops on `Lagged`; receiver resyncs from folded state | Viewer watches, run-map status folding |
 
-Chat stream events use backpressured delivery: a bounded channel prevents
-unbounded memory growth, and `emit_async` awaits capacity rather than
-dropping, so a slow front-end slows the agent loop rather than losing
-streaming content. Cancellation (`Esc`/`stop`) is raced against every
-`emit_async` await point, so cancellation still unwinds promptly even when
-the channel is full.
+Internal event delivery is distinct from independent viewer watches. An
+internal backpressured subscriber can make `emit_async` await capacity, but
+viewer watches use lag-tolerant delivery. A stalled viewer lags and receives
+explicit `lagged` records; it does not backpressure the producer. There is
+no lossless front-end delivery guarantee.
 
 ### 9.4 Correlation ids
 
@@ -1083,20 +1115,102 @@ Run-scoped events are tagged with the run id so per-gremlin subscribers
 see only their own events. Non-run-scoped events (global log lines,
 lifecycle signals) use the empty `CorrId` and reach everyone.
 
+### Store-backed operational logs
+
+Producers emit `LogLine` events on the bus. The run owns a `LogWriter` bus
+subscriber that appends stamped, newline-terminated lines to an ordinary blob,
+identified internally by crate-private `RUN_LOG_BLOB`. `LogRelay` still adds
+child prefixes, and the debug subscriber remains an independent consumer.
+The store has no log-specific API.
+
+Clients construct one `Gremlin::from(id)` per follow and use its typed
+`open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
+store handle or name blobs. `open_log()` returns an owned, generic
+`GremlinBlobReader` exposing only `Read + Seek`. The CLI and
+`daemon_client::LogFollow` share a byte-only `LineFollower` for tailing and
+incremental reads. The TUI only renders the lines returned by `LogFollow`.
+Missing logs are retried on the next tick; there is no socket fallback or
+live log subscription. Session sockets do not forward `LogLine` events.
+
+Completion relies on the finished-marker guarantee in the state-store section:
+check `is_finished()`, perform the final read, and report `exit_code()`.
+Following stays on the opened attempt; opening another follow selects the
+latest attempt. The daemon has no log op. Explicit watch attachments are a
+separate display path and are unchanged here.
+
 ### 9.5 How it is wired
 
-`concrete.rs` provides the bridge between the generic `Bus<P>` and the
-gremlins `EventKind`:
+Global wiring lives in `gremlins::events`
+(`crates/gremlins/src/events/concrete.rs`), bridging the generic `Bus<P>` and
+`EventKind`:
 
-- `init_bus()` — one-time construction plus a lag-tolerant subscriber that
-  routes every `LogLine` event through the `log` crate.
+- `init_bus()` — one-time construction only. Emitters and subscription helpers
+  never start background tasks.
+- `start_log_forwarder()` — explicitly starts the lag-tolerant `LogLine` → `log`
+  consumer once per process. Production calls belong only at daemon supervisor
+  startup (`executor/supervisor/mod.rs::run_supervisor`) and in `drag`'s `run`.
+  Start it inside a Tokio runtime that lives for the process lifetime. Calls
+  outside a runtime warn without consuming initialization, allowing a later retry.
 - `emit_event(EventKind)` — wraps run-bearing event kinds onto a
   run-scoped `CorrId`. Non-run-bearing kinds use the empty `CorrId`.
 - `emit_run_event_async(prefix, EventKind)` — async emit with run prefix.
-- `subscribe_run_backpressured(id, bound)` — the chat supervisor's
-  per-run subscription for live stream forwarding.
+- `subscribe_run_backpressured(id, bound)` — a bounded per-run subscription
+  for internal consumers, not the viewer-watch forwarding contract.
+- `subscribe_all()` — lag-tolerant subscription for the connection forwarder.
+- Viewer watches subscribe independently with lag-tolerant delivery; a stalled
+  viewer does not backpressure the producer.
 
-### 9.6 Relationship to the chat backend
+Socket connection helpers (`SharedWriter`, `ConnectionGuard`) live in
+`crates/gremlins/src/executor/supervisor/connection.rs`; Unix-domain socket and
+daemon-lock helpers live in `crates/gremlins/src/executor/socket.rs`, not the
+bus crate.
+
+### 9.6 Live-only passive watch and separate execution input
+
+Watch uses `op: "watch"` on a dedicated connection and receives `watched`.
+The optional `stage` and `stage_run_id` selectors filter native display and
+stage lifecycle records; parent run-terminal events still close a selected
+watch. Agent display, exec output, and log lines share this read-only path.
+Watch is lag-tolerant: gaps are explicit `lagged` records, not producer
+backpressure. Correlation and payload run ids are checked, and sibling output
+does not consume a filtered watch's mailbox capacity. Watch never claims input
+or pauses execution. Commands on a watch connection are rejected.
+
+Wire `attach` is rejected on both global and verified session auxiliary routes,
+including its old run/conversation scopes and debugger mode. Display does not
+publish a writable flag or an attachment nonce. Descriptive `stage_type` and
+invocation identity do not authorize input.
+
+The server `stage_stream` operation/module and CLI legacy stage-stream client
+are retired. The producer-side `executor/stage_boundary.rs` remains. The CLI
+`follow_run` opens a live-only watch, validates `watched`, and displays subsequent
+native events. Watch does not load prior output or fall back to persisted tails.
+On reconnect, clients show `reconnecting` / `reconnected` and re-read persisted
+active invocations rather than reconstructing lifecycle state from bus history.
+History comes only from the run's StateStore blobs.
+Operational log follow is separate: it reads the run's ordinary log blob through
+`Gremlin::open_log()`.
+
+Control uses separate `op: "input"`, resolving a live inbox once by run id and
+`stage_run_id` (with optional stage validation). It acquires a supervisor-owned
+exclusive claim on the canonical execution and acknowledges `input_bound`.
+Only `message`, `pause`, `step`, `resume`, and `bail` enter the execution inbox;
+`detach` only closes the transport. The binding cannot retarget a successor.
+Dropping it releases the claim without synthesizing resume or any other command.
+Receipts distinguish `queued` from `delivered`/`dropped`; a full or revoked inbox
+rejects rather than silently redirecting input.
+
+Targeted `chat` is a one-shot correction through the same exact inbox and
+controller claim, not a debugger attachment or persistent prompt queue. Its
+target nonce is a registration freshness check, not an attachment lease; the
+claim is released after enqueue. Chat-gremlin input requires the verified owning
+session, never a request-supplied ownership assertion. Untargeted `chat` is only
+an idle new-turn prompt and is rejected while a turn is active or preparing.
+
+See the [protocol reference](docs/attachment-protocol.md) for wire details.
+These design notes make no test-suite or manual watch/debug verification claims.
+
+### 9.7 Relationship to the chat backend
 
 The bus is the transport layer that makes the chat backend (§10) thin. The
 agent loop emits stream events at their origin; the chat supervisor
@@ -1117,11 +1231,11 @@ back out.
 ### 9.1 A chat is a gremlin owned by a session
 
 A chat gremlin lives in the run map alongside pipeline gremlins, appears in
-`gremlins ls`, and supports every daemon op a normal gremlin does — `stop`,
-`debug`, `info`, `log`. The gremlin id is an internal daemon detail, however:
-front-ends never address it directly. They address the **session** that owns
-the gremlin, and the session dies (reaping the gremlin) when the front-end
-disconnects or closes the session.
+`gremlins ls`, and supports inspection and lifecycle operations such as `stop`,
+`info`, and `log`. New prompts address the **session** that owns the gremlin;
+active corrections instead name its exact execution and require that owning
+session. The session dies (reaping the gremlin) when the front-end disconnects
+or closes the session.
 
 A chat gremlin's definition is built programmatically at creation time and
 grows with every user message — each turn appends a new Agent stage to the
@@ -1136,17 +1250,19 @@ The TUI (or any front-end) first creates a session:
 {"op": "create_session"}
 ```
 
-The daemon replies with a session id and a session socket name. Conversation
-turns are then sent on that session socket:
+The daemon replies with a session id, session socket name, and reserved
+`chat_run_id`. New conversation prompts are sent on that session socket only
+when idle:
 
 ```json
 {"op": "chat", "session_id": "sess-…", "text": "<user message>"}
 ```
 
-No history, no transcript, no tool records, and no gremlin id — the
-front-end holds no conversation state beyond the session id. The daemon
-manages the entire context lifecycle internally. When a session dies, its chat
-gremlin dies with it.
+New prompts carry no history, transcript, or tool records. The daemon owns
+conversation context. The front-end uses `chat_run_id` to observe bus output and
+exact invocation identity to submit active corrections through separate input.
+Untargeted prompts are not a correction path or a queue for a busy turn. When a
+session dies, its chat gremlin dies with it.
 
 This makes the chat backend front-end-agnostic: the TUI, a CLI one-shot
 (`gremlins chat <id> "message"`), a web dashboard, or an API all speak the
@@ -1194,11 +1310,10 @@ from the stable prefix (system prompt + history).
 
 ### 9.4 Pause between stages
 
-The gremlin pauses after each Agent stage completes, waiting for the next
-user message. This is the same mechanism the interactive debug protocol uses:
-the run loop finishes a stage, reaches the end of the (current) definition,
-and blocks on an external signal. When a new message arrives, the daemon
-appends a stage to the definition and resumes the run loop.
+The chat task waits after each Agent stage completes for the next idle prompt.
+When a new untargeted message arrives, the daemon appends a stage to the
+definition and runs it. This prompt queue is distinct from an active execution's
+input inbox; it is not an attachment or debugger pause mechanism.
 
 From the gremlin's perspective it is one continuous run — one `state.json`,
 one stage cursor, one artifact registry, one worktree. It simply has an
@@ -1220,9 +1335,11 @@ removed from the run map — rather than remaining inspectable.
 
 The TUI (§8) is one front-end for the chat backend. It creates a session,
 sends `{"op": "chat", "session_id": "sess-…", "text": "..."}` on that
-session socket, and renders stream events (reasoning chunks, tool results,
-response text, turn completion) as transcript widgets. The TUI holds no
-conversation history — the daemon is the authority.
+session socket when idle. It independently watches the announced session chat run's
+bus output and renders reasoning chunks, tool results, response text, and turn
+completion as transcript widgets. Active corrections lazily bind exact input
+instead of sending another untargeted prompt. The daemon remains the authority
+for conversation context; the TUI retains display state, not model history.
 
 ### 9.7 Stream delivery contract
 
@@ -1231,8 +1348,8 @@ uses a bounded mpsc channel for live stream events, but the bound limits
 memory rather than completeness: when the channel is full, the producer
 (agent loop / tool-output forwarder) awaits capacity instead of dropping.
 Live text deltas, reasoning deltas, and tool-output chunks therefore reach
-the front-end without gaps, while a slow front-end simply slows the agent
-loop. `run_chat_turn` remains the sole drainer of the chat stream channel,
-and each awaited send is raced against the turn's cancel token, so
-cancellation (`Esc`/`stop`) still unwinds promptly even when the channel is
-full.
+lossless internal subscribers without gaps, while a slow backpressured
+subscriber can slow the agent loop. Cancellation is raced against awaited
+producer sends so it can still unwind promptly. This internal delivery policy
+does not make the front-end's passive watch lossless: watch is independently
+lag-tolerant and reports gaps (§9.6).

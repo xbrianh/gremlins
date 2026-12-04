@@ -1,18 +1,34 @@
+#[cfg_attr(not(test), allow(dead_code))]
 pub mod app;
 pub mod buffer;
 mod chat_context;
 mod chat_prefetch;
-pub mod client;
+mod store_queries;
+mod watch_seed;
+use crate::daemon_client::{DaemonSession, SessionRequest};
 pub mod commands;
 pub mod completion;
 pub mod editor;
+mod session_chat_events;
+#[cfg(test)]
+use session_chat_events::interrupt_press;
+use session_chat_events::{
+    apply_session_chat_event, apply_session_chat_identity, finish_session_chat_request,
+    InterruptAction, SessionChatInterrupt, PENDING_QUIT_WINDOW,
+};
 pub mod input_buffer;
 pub mod markdown;
 pub mod motif;
+#[cfg_attr(not(test), allow(dead_code))]
+mod protocol;
+mod render_context;
 pub mod screen;
+mod screen_app;
 pub mod theme;
-mod watch_replay;
 pub mod widgets;
+
+#[cfg(test)]
+mod identity_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -34,196 +50,911 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind};
-use tokio::io::BufReader;
 use tokio::sync::mpsc;
 
-use crate::display;
+#[cfg(test)]
+use crate::presentation::{
+    compact_tokens, format_cache_pct, format_cost_usd, format_token_count, usage_field,
+};
+use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
+use gremlins::executor::gremlin::RunListing;
 
-use app::{App, Screen, Target};
+use app::{App, ComposerAction, ConversationStatus, Screen, Target};
 use commands::{dispatch, CommandResult};
 use editor::{open_editor, ReaderChannels, SuspendHandle};
-use gremlins::executor::socket;
 use input_buffer::InputBuffer;
 use screen::{new_reasoning_band, LiveArea};
 
-/// A daemon `chat_model` lookup result tagged with the session generation it
-/// was issued for. Stale generations are ignored by the event loop.
-type ChatModelQuery = (u64, Result<Option<String>, String>);
-
-/// Drop-guard that aborts a JoinHandle on drop, ensuring a dedicated
-/// log-follow socket is closed even when the outer forwarding task is
-/// cancelled via `abort()`.
-pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+fn encode_target(target: &Target) -> serde_json::Value {
+    match target {
+        Target::Run { run_id } => serde_json::json!({"run_id":run_id}),
+        Target::Invocation {
+            run_id,
+            stage,
+            stage_run_id,
+        } => serde_json::json!({"run_id":run_id,"stage":stage,"stage_run_id":stage_run_id}),
     }
 }
 
-/// Abort the dedicated log-follow task for the watch stream pane.
-fn abort_watch_follow(handle: &mut Option<tokio::task::JoinHandle<()>>) {
-    if let Some(handle) = handle.take() {
-        handle.abort();
+fn decode_target(value: &serde_json::Value) -> Option<Target> {
+    let run_id = value["run_id"].as_str()?.to_owned();
+    if let Some(stage_run_id) = value["stage_run_id"].as_str() {
+        Some(Target::Invocation {
+            run_id,
+            stage: value["stage"].as_str()?.to_owned(),
+            stage_run_id: stage_run_id.to_owned(),
+        })
+    } else {
+        Some(Target::Run { run_id })
+    }
+}
+
+fn request_chat_model(session: &Arc<DaemonSession>, target: &Target) {
+    session.request_async(
+        serde_json::json!({"kind":"model","target":encode_target(target)}),
+        SessionRequest::Model,
+    );
+}
+
+fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<SessionRequest, String> {
+    let id = || {
+        payload["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("/{op} requires a run id"))
+    };
+    match op {
+        "launch" => Ok(SessionRequest::Launch {
+            definition: payload["definition"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("/launch requires a definition")?
+                .to_owned(),
+            args: payload["args"]
+                .as_array()
+                .ok_or("/launch requires args")?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "invalid launch argument".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        "rm" => Ok(SessionRequest::Remove {
+            id: id()?,
+            purge: payload["purge"] == true,
+        }),
+        "artifact" => Ok(SessionRequest::Artifact {
+            id: id()?,
+            uri: payload["artifact"].as_str().map(str::to_owned),
+            json_path: payload["json_path"].as_str().map(str::to_owned),
+        }),
+        "config" => Ok(SessionRequest::Config),
+        "stop" => Ok(SessionRequest::Stop { id: id()? }),
+        "resume" => Ok(SessionRequest::Resume { id: id()? }),
+        "compact" => Ok(SessionRequest::Compact),
+        "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel),
+        "model" => Ok(match payload["model"].as_str() {
+            Some(model) => SessionRequest::SetModel {
+                model: model.to_owned(),
+            },
+            None => SessionRequest::Model,
+        }),
+        _ => Err(format!("/{op} is not supported by the session API")),
+    }
+}
+
+// Gap identities route warnings only; they are not native input addresses.
+fn apply_routed_chat_event<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    interrupt: &mut SessionChatInterrupt,
+    event: gremlins::events::EventKind,
+    turn: Option<String>,
+    route: Option<crate::daemon_client::ChatRoute>,
+) -> io::Result<()> {
+    if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
+        if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
+            if message == crate::daemon_client::chat::DISCONTINUITY_NOTICE {
+                let target = Target::Run {
+                    run_id: run_id.clone(),
+                };
+                if target != app.session_chat_target() || app.session_recreating {
+                    return Ok(());
+                }
+                live_area.with_target_transcript(&target, |transcript, _| {
+                    transcript.push_transcript_line(format!("⚠ {message}"));
+                });
+            }
+        }
+        return Ok(());
+    }
+    let execution = match route {
+        Some(crate::daemon_client::ChatRoute::Execution(execution)) => Some(execution),
+        _ => None,
+    };
+    apply_session_chat_event(app, live_area, interrupt, event, turn, execution)
+}
+
+struct AttachmentFrame {
+    generation: u64,
+    target: Target,
+    execution: Option<crate::daemon_client::Execution>,
+    value: serde_json::Value,
+}
+
+#[derive(Default)]
+struct Attachment {
+    generation: u64,
+    control_sequence: u64,
+    input_execution: Option<crate::daemon_client::Execution>,
+    subscription: Option<u64>,
+    target: Option<Target>,
+    execution: Option<crate::daemon_client::Execution>,
+    session: Option<Arc<DaemonSession>>,
+}
+
+impl Attachment {
+    fn track_input(
+        &mut self,
+        session: &Arc<DaemonSession>,
+        execution: &crate::daemon_client::Execution,
+    ) {
+        if self.input_execution.as_ref() != Some(execution) {
+            self.release_input();
+            self.input_execution = Some(execution.clone());
+            self.session = Some(session.clone());
+        }
+    }
+
+    fn release_input(&mut self) {
+        if let (Some(session), Some(execution)) = (&self.session, self.input_execution.take()) {
+            session.release_input(execution);
+        }
+    }
+
+    fn invalidate(&mut self, app: &mut App) {
+        self.release_input();
+        if let (Some(session), Some(id)) = (self.session.clone(), self.subscription.take()) {
+            tokio::spawn(async move {
+                session.close_subscription(id).await;
+            });
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(target) = self.target.take() {
+            if app.is_session_chat(&target)
+                && app.conversation_status(&target) == ConversationStatus::Paused
+            {
+                app.set_conversation_status(target.clone(), ConversationStatus::Running);
+            }
+            if !app.is_session_chat(&target) {
+                app.conversations.set_execution(target, None);
+            }
+        }
+        self.execution = None;
+    }
+
+    fn accepts(&self, frame: &AttachmentFrame) -> bool {
+        self.generation == frame.generation
+            && self.target.as_ref() == Some(&frame.target)
+            && (frame.value["_passive_watch"] == true
+                || self.execution.is_none()
+                || self.execution == frame.execution)
+    }
+}
+
+fn handle_clear_command<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    attachment: &mut Attachment,
+    interrupt: &mut SessionChatInterrupt,
+    session: &Arc<DaemonSession>,
+) -> bool {
+    if !matches!(dispatch(app.input.text()), Some(CommandResult::RestartChat)) {
+        return false;
+    }
+    let input = app.input.text().to_owned();
+    if initiate_session_reset(app, live, attachment) {
+        if app.push_history(input) {
+            save_history(&app.input_history);
+        }
+        *interrupt = SessionChatInterrupt::default();
+        session.request_async(serde_json::json!({"kind":"reset"}), SessionRequest::Clear);
+    }
+    true
+}
+
+/// Select the daemon's reserved session chat before any watch rows arrive.
+async fn install_session_chat(app: &mut App, session: &crate::daemon_client::DaemonSession) {
+    app.set_chat_run_id(session.chat_run_id().await);
+    app.selected_target = app.session_chat_target();
+}
+
+fn reconcile_session_chat_follow(app: &mut App, attachment: &mut Attachment, previous: &Target) {
+    if app.session_chat_target() != *previous
+        && attachment
+            .target
+            .as_ref()
+            .is_some_and(|target| app.is_session_chat(target))
+    {
+        attachment.invalidate(app);
+    }
+}
+
+fn reset_eligibility(app: &App) -> Result<(), &'static str> {
+    if !app.is_session_chat(&app.selected_target) {
+        Err("select the session chat in Watch before resetting it")
+    } else if app.session_recreating {
+        Err("session reset already in progress")
+    } else {
+        Ok(())
+    }
+}
+
+fn initiate_session_reset<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    attachment: &mut Attachment,
+) -> bool {
+    if let Err(reason) = reset_eligibility(app) {
+        live.push_transcript_line(reason.into());
+        return false;
+    }
+    if attachment
+        .target
+        .as_ref()
+        .is_some_and(|target| app.is_session_chat(target))
+    {
+        attachment.invalidate(app);
+    }
+    live.clear_current_turn();
+    live.clear_transcript();
+    for line in motif::banner() {
+        live.push_styled_line(line);
+    }
+    app.set_conversation_status(app.session_chat_target(), ConversationStatus::Idle);
+    app.conversations.retire_session_chat_session();
+    app.active_request = false;
+    app.session_recreating = true;
+    app.clear_input();
+    app.input_cursor = 0;
+    app.clear_completion();
+    app.active_skills.clear();
+    live.reset_input_scroll();
+    true
+}
+
+fn install_reset_reply<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    new_chat_id: String,
+    result: Result<(), String>,
+) -> bool {
+    app.session_recreating = false;
+    let previous = app.session_chat_target();
+    match result {
+        Ok(()) => {
+            let selected = app.selected_target == previous;
+            app.set_chat_run_id(new_chat_id);
+            if selected {
+                screen_app::select_conversation(live, app, app.session_chat_target());
+                app.chat_model = None;
+            }
+            true
+        }
+        Err(error) => {
+            live.with_target_transcript(&previous, |transcript, _| {
+                transcript.push_transcript_line(format!("error: {error}"));
+            });
+            false
+        }
+    }
+}
+
+fn route_submission<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    attachment: &mut Attachment,
+) -> bool {
+    if app.input.is_empty() {
+        return true;
+    }
+    if app.session_recreating {
+        live.push_transcript_line("session reset is in progress — wait before sending".to_string());
+        return true;
+    }
+    match app.conversations.submit(&app.selected_target, &app.input) {
+        ComposerAction::SessionChatPrompt => false,
+        ComposerAction::Blocked(message) => {
+            live.push_transcript_line(message.to_string());
+            true
+        }
+        ComposerAction::Correction {
+            id,
+            execution,
+            text,
+        } => {
+            attachment.track_input(session, &execution);
+            app.take_input();
+            app.clear_completion();
+            live.reset_input_scroll();
+            session.request_async(serde_json::json!({"kind":"delivery","id":id}),
+                SessionRequest::Input { execution, command: serde_json::json!({"cmd":"message", "req_id":id.to_string(), "text":text}) });
+            true
+        }
+    }
+}
+
+fn selected_control<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    attachment: &mut Attachment,
+) -> bool {
+    // Unselected session chat leaves /quit to dispatch (local TUI exit).
+    if app.is_session_chat(&app.selected_target)
+        && attachment.target.as_ref() != Some(&app.selected_target)
+    {
+        return false;
+    }
+    let input = app.input.text().trim();
+    let (command, reason) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    let reason = reason.trim();
+    if command == "/quit"
+        && reason.is_empty()
+        && (attachment.target.as_ref() != Some(&app.selected_target)
+            || attachment.execution.is_none()
+            || app.conversation_status(&app.selected_target) == ConversationStatus::ReadOnly)
+    {
+        return false;
+    }
+    let op = match command {
+        "/pause" if reason.is_empty() => "pause",
+        "/step" | "/continue" if reason.is_empty() => "step",
+        "/resume-execution" if reason.is_empty() => "resume",
+        // Bare /quit resumes the debugged execution; /quit <reason> bails it.
+        // Outside a selected attachment, dispatch handles /quit as TUI exit.
+        "/quit" if reason.is_empty() => "resume",
+        "/quit" | "/bail" => "bail",
+        _ => return false,
+    };
+    let reason = reason.to_owned();
+    app.clear_input();
+    if op == "bail" && reason.is_empty() {
+        live.push_transcript_line("usage: /bail <reason>".to_string());
+    } else if app.conversation_status(&app.selected_target) == ConversationStatus::ReadOnly {
+        live.push_transcript_line("selected conversation is read-only".to_string());
+    } else {
+        attachment.control_sequence = attachment.control_sequence.wrapping_add(1);
+        let mut request = serde_json::json!({"cmd":op, "req_id":format!("selected-control-{}-{}", attachment.generation, attachment.control_sequence)});
+        if op == "bail" {
+            request["reason"] = serde_json::json!(reason);
+        }
+        if let (Some(session), Some(execution)) =
+            (attachment.session.clone(), attachment.execution.clone())
+        {
+            attachment.track_input(&session, &execution);
+            session.request_async(serde_json::json!({"kind":"control","target":encode_target(&app.selected_target),
+                "generation":attachment.generation,"command":op,
+                "execution":{"run_id":execution.run_id,"stage_run_id":execution.stage_run_id,"nonce":execution.nonce}}),
+                SessionRequest::Input { execution, command: request });
+        } else {
+            live.push_transcript_line(
+                "selected conversation has no live agent execution".to_string(),
+            );
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_enter<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    attachment: &mut Attachment,
+    follow: &mut Option<u64>,
+) {
+    if let Some(target) = app.watch_target() {
+        close_watch_follow(app, live, session, follow);
+        select_passive_watch(app, live, session, target, attachment).await;
+    }
+}
+
+/// Only lifecycle-confirmed agent invocations grant an input address.
+fn pin_exact_execution(app: &mut App, target: &Target, attachment: &mut Attachment) {
+    let execution = app
+        .live_executions
+        .values()
+        .find(|e| e.target() == *target && e.stage_type == "agent")
+        .map(|e| crate::daemon_client::Execution {
+            run_id: e.run_id.clone(),
+            stage_run_id: e.stage_run_id.clone(),
+            nonce: 0,
+        });
+    attachment.execution = execution.clone();
+    app.conversations
+        .set_execution(target.clone(), execution.clone());
+    app.set_conversation_status(
+        target.clone(),
+        if execution.is_none() {
+            ConversationStatus::ReadOnly
+        } else if app.conversation_status(target) == ConversationStatus::Paused {
+            ConversationStatus::Paused
+        } else {
+            ConversationStatus::Running
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_passive_watch<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    target: Target,
+    attachment: &mut Attachment,
+) {
+    attachment.invalidate(app);
+    attachment.session = Some(Arc::clone(session));
+    if !app.is_session_chat(&target) {
+        pin_exact_execution(app, &target, attachment);
+    }
+    app.screen = Screen::Chat;
+    live.exit_screen_view();
+    screen_app::select_conversation(live, app, target.clone());
+    let (run_id, stage, stage_run_id) = match &target {
+        Target::Run { .. } if app.is_session_chat(&target) => return,
+        Target::Run { run_id } => (run_id.clone(), None, None),
+        Target::Invocation {
+            run_id,
+            stage,
+            stage_run_id,
+        } => (
+            run_id.clone(),
+            Some(stage.clone()),
+            Some(stage_run_id.clone()),
+        ),
+    };
+    if attachment.execution.is_none() {
+        app.set_conversation_status(target.clone(), ConversationStatus::ReadOnly);
+        app.conversations.set_execution(target.clone(), None);
+    }
+    attachment.target = Some(target.clone());
+    attachment.subscription = Some(session.open_watch_async(
+        serde_json::json!({"kind":"attachment"}),
+        run_id,
+        stage,
+        stage_run_id,
+    ));
+}
+
+/// Raw event identity does not require a start frame, stage type, or nonce.
+fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
+    let field = |key: &str| {
+        value[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Some(Target::Invocation {
+        run_id: field("run_id").or_else(|| field("id"))?,
+        stage: field("correlation_stage").or_else(|| field("stage"))?,
+        stage_run_id: field("stage_run_id")?,
+    })
+}
+
+fn watch_target_matches(selector: &Target, event: &Target) -> bool {
+    match (selector, event) {
+        (Target::Invocation { .. }, _) => selector == event,
+        (
+            Target::Run { run_id },
+            Target::Invocation {
+                run_id: event_run, ..
+            },
+        ) => run_id == event_run,
+        _ => false,
+    }
+}
+
+fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    attachment: &mut Attachment,
+    frame: &AttachmentFrame,
+) {
+    let value = &frame.value;
+    let kind = value["type"].as_str().unwrap_or("");
+    // Reject sibling identities before updating lifecycle or rendering.
+    let identity = watch_frame_target(value);
+    if identity
+        .as_ref()
+        .is_some_and(|event| !watch_target_matches(&frame.target, event))
+    {
+        return;
+    }
+    app.observe_lifecycle_frame(value);
+    if matches!(frame.target, Target::Invocation { .. })
+        && attachment.execution.is_none()
+        && app.conversation_status(&frame.target) != ConversationStatus::Ended
+        && kind == "stage_boundary"
+        && value["active"] == true
+    {
+        pin_exact_execution(app, &frame.target, attachment);
+    }
+    if matches!(
+        kind,
+        "lagged" | "reconnecting" | "reconnected" | "transport_error" | "error"
+    ) {
+        live.with_target_transcript(&frame.target, |live, _| {
+            live.push_transcript_line(format!(
+                "watch {kind}: {}",
+                value["message"]
+                    .as_str()
+                    .or(value["reason"].as_str())
+                    .unwrap_or("history incomplete")
+            ));
+        });
+        return;
+    }
+    let Some(identity) = identity else {
+        return;
+    };
+    let mut targets = vec![identity.clone()];
+    for selector in [&frame.target, &app.selected_target] {
+        if watch_target_matches(selector, &identity) && !targets.contains(selector) {
+            targets.push(selector.clone());
+        }
+    }
+    for target in targets {
+        let terminal = matches!(kind, "done" | "ended")
+            || (kind == "stage_boundary" && value["active"] == false);
+        if terminal {
+            app.conversations.set_execution(target.clone(), None);
+            app.set_conversation_status(target.clone(), ConversationStatus::Ended);
+            if attachment.target.as_ref() == Some(&target) {
+                attachment.release_input();
+                attachment.execution = None;
+            }
+        } else if (attachment.target.as_ref() != Some(&target) || attachment.execution.is_none())
+            && app.conversation_status(&target) != ConversationStatus::Ended
+        {
+            app.set_conversation_status(target.clone(), ConversationStatus::ReadOnly);
+        }
+        render_execution_frame(live, &target, value);
+    }
+}
+
+fn apply_attachment_frame<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    attachment: &mut Attachment,
+    frame: AttachmentFrame,
+) {
+    if frame.value["_control_receipt"] == true {
+        let command = frame.value["command"].as_str().unwrap_or("control");
+        live.with_target_transcript(&frame.target, |live, _| {
+            let message = match frame.value["error"].as_str() {
+                Some(reason) => format!("{command} failed: {reason}"),
+                None => format!("{command} acknowledged"),
+            };
+            live.push_transcript_line(message);
+        });
+        return;
+    }
+    if !attachment.accepts(&frame) {
+        return;
+    }
+    if frame.value["_passive_watch"] == true {
+        apply_passive_watch_frame(app, live, attachment, &frame);
+    }
+}
+
+fn render_execution_frame<B: ratatui::backend::Backend>(
+    live: &mut LiveArea<B>,
+    target: &Target,
+    value: &serde_json::Value,
+) {
+    let kind = value["type"].as_str().unwrap_or("");
+    let invocation = if value["_passive_watch"] == true {
+        watch_frame_target(value).unwrap_or_else(|| target.clone())
+    } else {
+        target.clone()
+    };
+    live.with_invocation_transcript(target, &invocation, |live, reasoning| {
+        let text = value["text"].as_str().unwrap_or("");
+        match kind {
+            "exec_output" => {
+                live.push_exec_output_record(text, value["is_stderr"] == true);
+            }
+            "stage_boundary" => live.push_transcript_line(format!(
+                "stage {}: {}",
+                value["stage"].as_str().unwrap_or(""),
+                if value["active"] == true {
+                    "started"
+                } else {
+                    "ended"
+                }
+            )),
+            "stream_chunk" => live.push_response(text),
+            "reasoning_chunk" => reasoning.push_text(text),
+            "tool_output_chunk" => live.push_tool_output_chunk(
+                value["id"].as_str().unwrap_or(""),
+                value["call"].as_str().unwrap_or(""),
+                text,
+            ),
+            "task_progress" => live.push_task_progress(
+                value["parent_id"].as_str().unwrap_or(""),
+                value["kind"].as_str().unwrap_or(""),
+                value["call"].as_str().unwrap_or(""),
+                value["reasoning"].as_str().unwrap_or(""),
+                text,
+                value.get("stats").filter(|v| !v.is_null()),
+                value.get("totals").filter(|v| !v.is_null()),
+            ),
+            "tool_result" => live.commit_tool_result(
+                value["id"].as_str().unwrap_or(""),
+                value["call"].as_str().unwrap_or(""),
+            ),
+            "stream_reset" => {
+                live.clear_current_turn();
+                *reasoning = new_reasoning_band();
+            }
+            "turn_complete" => {
+                let calls: Vec<String> = value["tool_calls"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                live.reconcile_tool_calls(&calls);
+                live.reconcile_response(text);
+                reasoning.set_title(&stats_title(
+                    value["turn"].as_u64().unwrap_or(0) as usize,
+                    value.get("stats"),
+                    value.get("totals"),
+                ));
+            }
+            "done" | "ended" => {
+                if !text.is_empty() {
+                    live.reconcile_response(text);
+                }
+                let summary = value["summary"].as_str().unwrap_or("");
+                if !summary.is_empty() && summary != text {
+                    if !live.response_is_empty() {
+                        live.push_response("\n\n");
+                    }
+                    live.push_response(summary);
+                }
+                if let Some(title) = reasoning.title().map(|title| {
+                    title.replacen(REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE, 1)
+                }) {
+                    reasoning.set_title(&title);
+                }
+                let stream = std::mem::replace(reasoning, new_reasoning_band());
+                let had_turn = live.has_current_turn();
+                live.finish_turn();
+                if had_turn {
+                    live.commit_reasoning_title(stream);
+                }
+                live.clear_tool_output();
+                if let Some(reason) = value["reason"].as_str() {
+                    live.push_transcript_line(format!("{kind}: {reason}"));
+                }
+            }
+            "operator_message" => {
+                live.submit_prompt(text.to_string());
+            }
+            "system_warning" | "error" | "lagged" => live.push_transcript_line(format!(
+                "{}: {}",
+                kind,
+                value["message"]
+                    .as_str()
+                    .or(value["reason"].as_str())
+                    .unwrap_or(text)
+            )),
+            _ => {}
+        }
+    });
+}
+
+/// Release the session-owned subscription without blocking key routing.
+fn abort_watch_follow(session: &Arc<DaemonSession>, handle: &mut Option<u64>) {
+    if let Some(id) = handle.take() {
+        let session = Arc::clone(session);
+        tokio::spawn(async move {
+            session.close_subscription(id).await;
+        });
     }
 }
 
 /// Close the watch stream pane: release the follow socket and clear the
 /// rendered log tail.
-fn close_watch_follow(
+fn close_watch_follow<B: ratatui::backend::Backend>(
     app: &mut App,
-    live_area: &mut LiveArea,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) {
-    abort_watch_follow(watch_follow_handle);
+    abort_watch_follow(session, watch_follow_handle);
     app.watch_following = None;
     app.watch_follow_error = None;
     live_area.clear_watch_stream();
 }
 
-/// Snapshot of a single run's lifecycle + token/cost state returned by the
-/// `ls`-based resync triggered after broadcast lag.
-struct ResyncRun {
-    id: String,
-    status: String,
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
-    turns: Option<usize>,
-    cost_usd: Option<f64>,
-    last_prompt_tokens: Option<u64>,
-    last_cached_input_tokens: Option<u64>,
+// Ownership and selector lifetime belong to the coordinator, not persisted seeding.
+fn watch_seed_owners(
+    attachment: &Attachment,
+    watch_follow_handle: Option<u64>,
+    watch_follow_selector: &mut Option<(u64, Target)>,
+) -> impl Iterator<Item = (u64, Target)> {
+    if watch_follow_selector
+        .as_ref()
+        .is_some_and(|(id, _)| watch_follow_handle != Some(*id))
+    {
+        *watch_follow_selector = None;
+    }
+    let attached = attachment.subscription.zip(attachment.target.clone());
+    [attached, watch_follow_selector.clone()]
+        .into_iter()
+        .flatten()
 }
 
-/// Spawn a one-shot `ls` request that refreshes lifecycle status
-/// *and* token/cost fields on existing runs. When a run becomes
-/// terminal during broadcast lag its last `TokenUsage` may be
-/// permanently skipped; the persisted cost and usage carried here
-/// ensure the /watch columns are never left stale.
-fn fetch_run_statuses(
-    client: &Arc<client::DaemonClient>,
-    status_tx: &tokio::sync::mpsc::UnboundedSender<(Vec<ResyncRun>, u64)>,
-    generation: u64,
-) {
-    let c = Arc::clone(client);
-    let tx = status_tx.clone();
-    tokio::spawn(async move {
-        if let Ok(resp) = c
-            .send_control_request(serde_json::json!({"op": "ls"}))
-            .await
-        {
-            let mut runs = Vec::new();
-            if let Some(gremlins) = resp.get("gremlins").and_then(|v| v.as_array()) {
-                for entry in gremlins {
-                    if let (Some(id), Some(status)) = (
-                        entry.get("id").and_then(|v| v.as_str()),
-                        entry.get("status").and_then(|v| v.as_str()),
-                    ) {
-                        runs.push(ResyncRun {
-                            id: id.to_string(),
-                            status: status.to_string(),
-                            prompt_tokens: entry.get("prompt_tokens").and_then(|v| v.as_u64()),
-                            completion_tokens: entry
-                                .get("completion_tokens")
-                                .and_then(|v| v.as_u64()),
-                            reasoning_tokens: entry
-                                .get("reasoning_tokens")
-                                .and_then(|v| v.as_u64()),
-                            cached_input_tokens: entry
-                                .get("cached_input_tokens")
-                                .and_then(|v| v.as_u64()),
-                            cache_creation_input_tokens: entry
-                                .get("cache_creation_input_tokens")
-                                .and_then(|v| v.as_u64()),
-                            turns: entry
-                                .get("turns")
-                                .and_then(|v| v.as_u64())
-                                .map(|v| v as usize),
-                            cost_usd: entry.get("cost_usd").and_then(|v| v.as_f64()),
-                            last_prompt_tokens: entry
-                                .get("last_prompt_tokens")
-                                .and_then(|v| v.as_u64()),
-                            last_cached_input_tokens: entry
-                                .get("last_cached_input_tokens")
-                                .and_then(|v| v.as_u64()),
-                        });
-                    }
-                }
-            }
-            let _ = tx.send((runs, generation));
-        }
-    });
-}
-
-/// Open (or switch) the watch stream pane for `id`.
-///
-/// At most one watch follow socket exists at a time: any prior follow is
-/// aborted before the new one is spawned. Lines are scoped through the
-/// existing `view_log` channel so queued lines from a superseded follow are
-/// never painted into the new pane.
-fn start_watch_follow(
+#[allow(clippy::too_many_arguments)]
+fn handle_store_result<B: ratatui::backend::Backend>(
+    event: store_queries::ResultEvent,
     app: &mut App,
-    live_area: &mut LiveArea,
-    client: &Arc<client::DaemonClient>,
-    id: String,
-    log_tx: &mpsc::UnboundedSender<serde_json::Value>,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
-    watch_follow_generation: &mut u64,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
+    store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
+    initial_snapshot_pending: &mut bool,
+    status_generation: u64,
+    watch_seeds: &mut watch_seed::WatchSeeds,
 ) {
-    abort_watch_follow(watch_follow_handle);
-    live_area.clear_watch_stream();
-    app.watch_following = Some(id.clone());
-    app.watch_follow_error = None;
-
-    // Each follow is tagged with a unique generation so messages queued by
-    // an aborted/superseded follow are never accepted after the same id is
-    // reopened.
-    *watch_follow_generation = watch_follow_generation.wrapping_add(1);
-    let generation = *watch_follow_generation;
-
-    let log_tx = log_tx.clone();
-    let client = Arc::clone(client);
-    let follow_id = id.clone();
-
-    // Snapshot the current stage and sub_stage so we know which blob
-    // to replay. For terminal runs (done/failed/stopped), always
-    // select the operational log so final diagnostics remain visible.
-    let run = app.active_runs.get(&follow_id);
-    let is_terminal =
-        run.is_none_or(|r| matches!(r.status.as_str(), "done" | "failed" | "stopped"));
-    let current_stage = if is_terminal {
-        String::new()
-    } else {
-        run.map(|r| r.stage.clone()).unwrap_or_default()
-    };
-    // Use sub_stage (leaf) for blob lookup when available; falls back
-    // to stage for top-level stages and terminal runs.
-    let replay_stage = if is_terminal {
-        String::new()
-    } else if let Some(r) = run {
-        if r.sub_stage.is_empty() {
-            r.stage.clone()
-        } else {
-            r.sub_stage.clone()
+    match event {
+        store_queries::ResultEvent::Snapshot { generation, runs } => {
+            if store_queries::prepare_initial_snapshot(
+                app,
+                initial_snapshot_pending,
+                generation,
+                status_generation,
+                &runs,
+            ) {
+                store_queries::fetch_runs(store_tx, status_generation);
+            }
+            apply_store_snapshot(
+                app,
+                live_area,
+                session,
+                watch_follow_handle,
+                generation,
+                status_generation,
+                &runs,
+            );
         }
-    } else {
-        String::new()
-    };
-
-    let follow_task = tokio::spawn(async move {
-        watch_replay::replay_and_dedup(
-            client,
-            follow_id,
-            current_stage,
-            replay_stage,
+        store_queries::ResultEvent::SnapshotError {
             generation,
-            log_tx,
-        )
-        .await;
-    });
-    *watch_follow_handle = Some(follow_task);
+            message,
+        } => {
+            if generation == status_generation {
+                live_area.push_transcript_line(message);
+            } else if *initial_snapshot_pending {
+                store_queries::fetch_runs(store_tx, status_generation);
+            }
+        }
+        store_queries::ResultEvent::ActiveInvocations {
+            request,
+            selector,
+            executions,
+        } => {
+            if watch_seeds.apply(&mut app.live_executions, request, &selector, executions) {
+                app.ensure_watch_selection();
+            }
+        }
+        store_queries::ResultEvent::Output { target, lines } => {
+            live_area.with_target_transcript(&target, |transcript, _| {
+                transcript.push_transcript_block(lines)
+            });
+        }
+    }
+}
+
+fn apply_store_snapshot<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
+    generation: u64,
+    current: u64,
+    runs: &[RunListing],
+) {
+    let watched = app.watch_following.clone();
+    let removed = store_queries::reconcile_store_snapshot(app, generation, current, runs);
+    if watched.as_ref().is_some_and(|id| removed.contains(id)) {
+        // Removal clears the watch identity; restore it for subscription cleanup.
+        app.watch_following = watched;
+        close_watch_follow(app, live_area, session, watch_follow_handle);
+    }
+}
+
+/// Open the pane using a session-owned, identity-scoped watch subscription.
+async fn start_watch_follow<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    id: String,
+    watch_follow_handle: &mut Option<u64>,
+    watch_follow_selector: &mut Option<(u64, Target)>,
+) {
+    let execution = app.live_executions.get(&id).cloned();
+    let Some(id) = app.watch_run_id(&id).map(str::to_owned) else {
+        return;
+    };
+    close_watch_follow(app, live_area, session, watch_follow_handle);
+    app.watch_following = Some(id.clone());
+    if let Some(view) = live_area.runs_view_mut() {
+        view.watch_pending = true;
+        view.watch_execution = execution.clone();
+    }
+    let stage = execution.as_ref().map(|e| e.stage.clone());
+    let stage_run_id = execution.as_ref().map(|e| e.stage_run_id.clone());
+    let selector = execution
+        .as_ref()
+        .map(|execution| execution.target())
+        .unwrap_or_else(|| Target::Run { run_id: id.clone() });
+    let subscription = session.open_watch_async(
+        serde_json::json!({"kind":"inline"}),
+        id,
+        stage,
+        stage_run_id,
+    );
+    *watch_follow_handle = Some(subscription);
+    *watch_follow_selector = Some((subscription, selector));
+}
+
+fn apply_watch_frame<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live_area: &mut LiveArea<B>,
+    frame: &serde_json::Value,
+    subscription: u64,
+    follow: &Option<u64>,
+) {
+    if *follow != Some(subscription) || app.watch_following.is_none() {
+        return;
+    }
+    // Aggregate watches contain child runs; the subscription owns routing.
+    let kind = frame["type"].as_str().unwrap_or("");
+    let Some(view) = live_area.runs_view_mut() else {
+        return;
+    };
+    if let Some(execution) = &view.watch_execution {
+        if let Some(target) = watch_frame_target(frame) {
+            if target != execution.target() {
+                return;
+            }
+        }
+    }
+    if kind == "watched" {
+        view.watch_pending = false;
+    } else if matches!(kind, "transport_error" | "error") {
+        view.watch_pending = false;
+        let reason = frame["message"]
+            .as_str()
+            .or_else(|| frame["reason"].as_str())
+            .unwrap_or("watch disconnected");
+        app.watch_follow_error = Some(reason.to_owned());
+        live_area.push_watch_line(format!("error: {reason}"));
+        return;
+    } else if view.watch_pending {
+        return;
+    }
+    app.observe_lifecycle_frame(frame);
+    live_area.push_watch_line(frame.to_string());
 }
 
 /// What a `Ctrl+W` press should do given the current app state.
@@ -246,7 +977,7 @@ enum WatchKeyAction {
 
 /// Classify a `Ctrl+W` press from the current app state.
 fn watch_key_action(app: &App) -> WatchKeyAction {
-    if app.history_search.is_some() || app.screen.has_prompt() {
+    if app.history_search.is_some() {
         return WatchKeyAction::NoOp;
     }
     match &app.screen {
@@ -260,14 +991,14 @@ fn watch_key_action(app: &App) -> WatchKeyAction {
                 WatchKeyAction::ExitToChat
             }
         }
-        Screen::Debug { .. } => WatchKeyAction::NoOp,
+        #[allow(unreachable_patterns)]
+        _ => WatchKeyAction::NoOp,
     }
 }
 
-/// Ctrl+C is treated as a reset key (exactly like Esc). A second press
-/// within this window quits the TUI; a later press becomes a fresh first
-/// press. `/quit` and Ctrl+D on empty input remain the explicit exits.
-const PENDING_QUIT_WINDOW: Duration = Duration::from_secs(1);
+fn selected_session_chat_turn_active(app: &App) -> bool {
+    app.is_session_chat(&app.selected_target) && app.conversations.session_chat_turn().is_some()
+}
 
 /// Classify a Ctrl+C press at `now` against the pending-quit state.
 ///
@@ -283,67 +1014,22 @@ fn ctrl_c_should_quit(pending_quit: &mut Option<Instant>, now: Instant) -> bool 
     quit
 }
 
-/// What a press should do while a chat turn is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InterruptAction {
-    SendSoft,
-    SendHard,
-    NoOp,
-}
-
-/// Count an ESC/Ctrl+C press while `app.active_request` is true.
-///
-/// The first press requests a soft interrupt, the second press within
-/// [`PENDING_QUIT_WINDOW`] requests a hard cancel, and any further presses in
-/// the same window are no-ops. After the window expires the count resets.
-fn interrupt_press(count: &mut u8, window: &mut Option<Instant>, now: Instant) -> InterruptAction {
-    let within_window =
-        window.is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW);
-    if within_window {
-        *count = count.saturating_add(1);
-    } else {
-        *count = 1;
-        *window = Some(now);
-    }
-    match *count {
-        1 => InterruptAction::SendSoft,
-        2 => InterruptAction::SendHard,
-        _ => InterruptAction::NoOp,
-    }
-}
-
 /// Exit any non-chat screen and tear down its session-owned aux sockets.
 ///
 /// Returns `true` when a full-screen view was active and is now dropped.
-#[allow(clippy::too_many_arguments)]
-fn exit_current_screen(
+fn exit_current_screen<B: ratatui::backend::Backend>(
     app: &mut App,
-    live_area: &mut LiveArea,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
-    debug_task: &mut Option<tokio::task::JoinHandle<()>>,
-    debug_cmd_tx: &mut Option<mpsc::UnboundedSender<serde_json::Value>>,
-    debug_evt_rx: &mut Option<mpsc::UnboundedReceiver<DebugEvent>>,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) -> bool {
-    let screen = app.screen.clone();
     if !app.exit_screen() {
         return false;
     }
 
     live_area.exit_screen_view();
 
-    match screen {
-        Screen::Debug { .. } => {
-            // Drop the debug socket so the daemon sees EOF.
-            if let Some(handle) = debug_task.take() {
-                handle.abort();
-            }
-            *debug_cmd_tx = None;
-            *debug_evt_rx = None;
-        }
-        Screen::Runs | Screen::Chat => {
-            close_watch_follow(app, live_area, watch_follow_handle);
-        }
-    }
+    close_watch_follow(app, live_area, session, watch_follow_handle);
 
     true
 }
@@ -351,73 +1037,50 @@ fn exit_current_screen(
 /// Close any non-chat layer (watch pane first, then full-screen view).
 ///
 /// Returns `true` when a layer was consumed. This runs before active-turn and
-/// idle routing for both ESC and Ctrl+C so the Runs/Debug screen behavior is
-/// unchanged.
-#[allow(clippy::too_many_arguments)]
-fn dismiss_non_chat_layer(
+/// idle routing for both ESC and Ctrl+C.
+fn dismiss_non_chat_layer<B: ratatui::backend::Backend>(
     app: &mut App,
-    live_area: &mut LiveArea,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
-    debug_task: &mut Option<tokio::task::JoinHandle<()>>,
-    debug_cmd_tx: &mut Option<mpsc::UnboundedSender<serde_json::Value>>,
-    debug_evt_rx: &mut Option<mpsc::UnboundedReceiver<DebugEvent>>,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) -> bool {
     if app.screen == Screen::Runs && app.watch_following.is_some() {
-        close_watch_follow(app, live_area, watch_follow_handle);
+        close_watch_follow(app, live_area, session, watch_follow_handle);
         return true;
     }
-    exit_current_screen(
-        app,
-        live_area,
-        watch_follow_handle,
-        debug_task,
-        debug_cmd_tx,
-        debug_evt_rx,
-    )
+    exit_current_screen(app, live_area, session, watch_follow_handle)
 }
 
 /// Fire a `cancel_chat` request at the daemon without blocking the event loop.
-fn send_cancel_chat(client: &Arc<client::DaemonClient>, active_turn: Option<&str>, mode: &str) {
-    let c = Arc::clone(client);
-    let cancel_turn = active_turn.map(String::from);
-    let mode = mode.to_string();
-    tokio::spawn(async move {
-        let mut req = serde_json::json!({"op": "cancel_chat", "mode": mode});
-        if let Some(t) = cancel_turn {
-            req["turn"] = serde_json::Value::String(t);
-        }
-        let _ = c.send_session_request(req).await;
-    });
+fn send_cancel_chat(session: &Arc<DaemonSession>, active_turn: Option<&str>, mode: &str) {
+    session.request_async(
+        serde_json::json!({"kind":"cancel","turn":active_turn,"mode":mode}),
+        SessionRequest::CancelChat {
+            turn: active_turn.map(str::to_owned),
+            mode: mode.to_owned(),
+        },
+    );
 }
 
-/// Clear the input bar and retire the current turn after a hard cancel.
-fn clear_active_turn_ui(app: &mut App, live_area: &mut LiveArea, active_turn: &mut Option<String>) {
-    app.input.clear();
-    app.input_cursor = 0;
-    app.clear_completion();
-    live_area.reset_input_scroll();
+/// Retire the interrupted turn without dismissing its addressed draft.
+fn clear_active_turn_ui<B: ratatui::backend::Backend>(app: &mut App, live_area: &mut LiveArea<B>) {
     live_area.clear_current_turn();
-    app.active_request = false;
-    *active_turn = None;
+    finish_session_chat_request(app, live_area);
 }
 
 /// Request a soft interrupt for the active turn without tearing down the UI.
-fn soft_interrupt_active_turn(client: &Arc<client::DaemonClient>, active_turn: &Option<String>) {
-    send_cancel_chat(client, active_turn.as_deref(), "soft");
+fn soft_interrupt_active_turn(session: &Arc<DaemonSession>, app: &App) {
+    send_cancel_chat(session, app.conversations.session_chat_turn(), "soft");
 }
 
-/// Hard-cancel the active turn: discard the turn, clear the input, and reset
-/// the request guard so the next submit can start cleanly.
-fn hard_cancel_active_turn(
+/// Hard-cancel the active turn and invalidate its pending events.
+fn hard_cancel_active_turn<B: ratatui::backend::Backend>(
     app: &mut App,
-    live_area: &mut LiveArea,
-    turn_gen: &mut u64,
-    active_turn: &mut Option<String>,
-    client: &Arc<client::DaemonClient>,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
 ) {
-    *turn_gen += 1;
-    send_cancel_chat(client, active_turn.as_deref(), "hard");
-    clear_active_turn_ui(app, live_area, active_turn);
+    send_cancel_chat(session, app.conversations.session_chat_turn(), "hard");
+    clear_active_turn_ui(app, live_area);
 }
 
 /// Run the shared Esc / first-Ctrl+C reset path.
@@ -429,28 +1092,18 @@ fn hard_cancel_active_turn(
 /// which case the caller should `continue` the event loop immediately; the
 /// clear/cancel path returns `false` and falls through, exactly as the
 /// original Esc arm did.
-#[allow(clippy::too_many_arguments)]
-fn handle_esc_reset(
+fn handle_esc_reset<B: ratatui::backend::Backend>(
     app: &mut App,
-    live_area: &mut LiveArea,
-    watch_follow_handle: &mut Option<tokio::task::JoinHandle<()>>,
-    debug_task: &mut Option<tokio::task::JoinHandle<()>>,
-    debug_cmd_tx: &mut Option<mpsc::UnboundedSender<serde_json::Value>>,
-    debug_evt_rx: &mut Option<mpsc::UnboundedReceiver<DebugEvent>>,
+    live_area: &mut LiveArea<B>,
+    session: &Arc<DaemonSession>,
+    watch_follow_handle: &mut Option<u64>,
 ) -> bool {
     // Note: Esc only clears the ephemeral tool slot when it actually cancels
     // an in-flight turn (via `clear_current_turn` below). Clearing it up
     // front was wrong: Esc on the Runs screen (closing a pane or returning
     // to chat) while a turn streams in the background must not wipe that
     // turn's live tool streams.
-    if dismiss_non_chat_layer(
-        app,
-        live_area,
-        watch_follow_handle,
-        debug_task,
-        debug_cmd_tx,
-        debug_evt_rx,
-    ) {
+    if dismiss_non_chat_layer(app, live_area, session, watch_follow_handle) {
         return true;
     }
 
@@ -458,7 +1111,7 @@ fn handle_esc_reset(
     // when no turn is active). This path is only reached for the idle
     // Ctrl+C first-press fall-through; clear the prompt to match the
     // historical behaviour.
-    app.input.clear();
+    app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
     live_area.reset_input_scroll();
@@ -466,23 +1119,11 @@ fn handle_esc_reset(
     false
 }
 
-/// Overall deadline for the whole repository-context snapshot. Each git
-/// subprocess is individually capped, but several run in sequence; this
-/// bounds the total so a hung `git` cannot stall request construction for
-/// tens of seconds.
-const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Build the `chat` request payload sent to the daemon. Carries the operator's
 /// project root so the chat gremlin anchors against the actual project rather
 /// than the daemon's own working directory.
-///
-/// `context` is the repository-context snapshot gathered off the UI thread by
-/// the caller (see [`send_chat_input`]). It is carried as a separate request
-/// field so the daemon can append it to the chat system prompt as low-trust
-/// metadata rather than folding it into the operator's message.
 fn build_chat_request(
     text: &str,
-    turn: &str,
     project_root: &str,
     context: &str,
     env: &HashMap<String, String>,
@@ -491,7 +1132,6 @@ fn build_chat_request(
     let mut request = serde_json::json!({
         "op": "chat",
         "text": text,
-        "turn": turn,
         "project_root": project_root,
         "env": env,
     });
@@ -509,598 +1149,110 @@ fn build_chat_request(
     request
 }
 
+async fn enrich_chat_request(
+    input: String,
+    project_root: String,
+    skills: Vec<String>,
+) -> serde_json::Value {
+    const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + CONTEXT_TIMEOUT;
+    let prefetch_input = input.clone();
+    let prefetch_root = project_root.clone();
+    let enriched_input = match tokio::time::timeout(
+        CONTEXT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            chat_prefetch::prefetch_context(&prefetch_input, &prefetch_root, deadline)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(prefetch)) if !prefetch.is_empty() => format!("{prefetch}\n\n---\n\n{input}"),
+        _ => input,
+    };
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::ZERO);
+    let context_root = project_root.clone();
+    let context = match tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || chat_context::build_chat_context(&context_root)),
+    )
+    .await
+    {
+        Ok(Ok(context)) => context,
+        _ => String::new(),
+    };
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    // Interactive chat disables automatic compaction unless explicitly configured.
+    env.entry("GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_string())
+        .or_insert_with(|| u64::MAX.to_string());
+    build_chat_request(&enriched_input, &project_root, &context, &env, &skills)
+}
+
 /// Submit plain-text chat input to the daemon.
 ///
 /// This is the shared tail of the Enter and `Ctrl+G`-editor paths. Caller
 /// is responsible for taking the input, recording history, and stopping any
-/// log follow first. The caller must have already checked `active_request`
-/// and `session_recreating`.
-#[allow(clippy::too_many_arguments)]
-fn send_chat_input(
-    live_area: &mut LiveArea,
+/// log follow first. Routing has already validated the session chat address and session.
+fn send_chat_input<B: ratatui::backend::Backend>(
+    live_area: &mut LiveArea<B>,
     app: &mut App,
-    client: &Arc<client::DaemonClient>,
+    session: &Arc<crate::daemon_client::DaemonSession>,
     input: String,
-    turn_gen: &mut u64,
-    active_turn: &mut Option<String>,
-    session_generation: u64,
-    model_tx: mpsc::UnboundedSender<ChatModelQuery>,
 ) -> io::Result<()> {
-    if app.active_request {
-        let msg = "a request is already in progress — wait for the response";
-        live_area.push_transcript_line(msg.to_string());
-        return Ok(());
-    }
-
+    let turn = session.reserve_chat_turn();
+    app.conversations.begin_session_chat_turn(turn.clone());
     // Start a new turn with the prompt.
     live_area.clear_tool_output();
     live_area.submit_prompt(input.clone());
 
     // Force an immediate frame so the pinned prompt appears without waiting
     // for the first daemon event.
-    live_area.compose(app)?;
+    screen_app::compose(live_area, app, None)?;
 
     app.active_request = true;
-    *turn_gen += 1;
-    let turn_id = turn_gen.to_string();
-    *active_turn = Some(turn_id.clone());
-    let client_for_chat = Arc::clone(client);
-    let chat_tx = client_for_chat.chat_sender();
-    // The operator's project root, resolved the same way the info bar does.
-    let project_root = gremlins::config::project_root();
-    // Snapshot active skills before the spawn so the borrow of `app` is released.
-    let active_skills = app.active_skills.clone();
-    tokio::spawn(async move {
-        // Gather the repository-context snapshot off the runtime's worker
-        // threads (git subprocesses are blocking) and under one overall
-        // deadline, so a hung `git` cannot stall the chat turn or starve the
-        // event loop. On timeout or failure the prompt is sent without a
-        // context block rather than being dropped.
-        let project_root_str = project_root.to_string_lossy().into_owned();
-        // Establish a shared absolute deadline so pre-fetch and the static
-        // context snapshot together fit within CONTEXT_TIMEOUT rather than
-        // each getting an independent timeout.
-        let shared_deadline = Instant::now() + CONTEXT_TIMEOUT;
-
-        // Pre-fetch context from the operator's message (gremlin IDs, file
-        // paths, definition names) so the model doesn't burn its first turn
-        // on discovery tools. Passes the shared deadline so the matchers
-        // return completed sections when time runs out.
-        let prefetch_input = input.clone();
-        let prefetch_root = project_root_str.clone();
-        let enriched_input = match tokio::time::timeout(
-            CONTEXT_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                chat_prefetch::prefetch_context(&prefetch_input, &prefetch_root, shared_deadline)
+    let target = app.session_chat_target();
+    app.set_conversation_status(target.clone(), ConversationStatus::Running);
+    // Ownership is established before asynchronous context enrichment.
+    let session = Arc::clone(session);
+    let project_root = gremlins::config::project_root()
+        .to_string_lossy()
+        .into_owned();
+    let skills = app.active_skills.clone();
+    session.request_async(
+        serde_json::json!({"kind":"chat","turn":turn.clone(),"target":encode_target(&target)}),
+        SessionRequest::Chat {
+            request: Box::pin(async move {
+                let mut request = enrich_chat_request(input, project_root, skills).await;
+                request["turn"] = serde_json::json!(turn);
+                request
             }),
-        )
-        .await
-        {
-            Ok(Ok(pf)) if !pf.is_empty() => format!("{pf}\n\n---\n\n{input}"),
-            _ => input,
-        };
-
-        // Use the remaining budget from the shared deadline for the static
-        // context snapshot.
-        let remaining = shared_deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or(Duration::ZERO);
-        let context = match tokio::time::timeout(
-            remaining,
-            tokio::task::spawn_blocking(move || {
-                chat_context::build_chat_context(&project_root_str)
-            }),
-        )
-        .await
-        {
-            Ok(Ok(ctx)) => ctx,
-            Ok(Err(_)) | Err(_) => String::new(),
-        };
-        // Forward the TUI process's environment so the chat gremlin's Bash
-        // tool runs commands under the operator's environment rather than an
-        // empty one. Collected here (on the chat submission path) so it
-        // reflects the operator's shell at submit time. The chat gremlin is
-        // interactive, so automatic compaction is disabled by pinning the
-        // token threshold to u64::MAX (18446744073709551615); set
-        // GREMLINS_COMPACTION_THRESHOLD_TOKENS yourself to opt back in.
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.entry("GREMLINS_COMPACTION_THRESHOLD_TOKENS".to_string())
-            .or_insert_with(|| u64::MAX.to_string());
-        let request = build_chat_request(
-            &enriched_input,
-            &turn_id,
-            &project_root.to_string_lossy(),
-            &context,
-            &env,
-            &active_skills,
-        );
-        match client_for_chat
-            .send_session_request_for_generation(request, session_generation)
-            .await
-        {
-            Ok(resp) => {
-                // A chat ack is `{"type":"ok",...}`; an error response is
-                // `{"type":"error",...}`. Surface a setup failure as a chat
-                // error so `active_request` is cleared.
-                if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
-                    let msg = resp
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown error")
-                        .to_string();
-                    let _ = chat_tx.send((
-                        gremlins_magic_bus::EventKind::Error {
-                            message: msg,
-                            turn: Some(turn_id.clone()),
-                        },
-                        Some(turn_id.clone()),
-                    ));
-                } else {
-                    // The chat turn is now airborne: the daemon has created
-                    // (or refreshed) the session's chat gremlin and patched
-                    // its `state.json` model. Refresh the info-bar cache from
-                    // the daemon, which owns model state. Spawn rather than
-                    // await so this task finishes as soon as the ack is
-                    // handled and never borrows the client longer than needed.
-                    let client_for_model = Arc::clone(&client_for_chat);
-                    let model_tx = model_tx.clone();
-                    tokio::spawn(async move {
-                        let result = query_chat_model(&client_for_model, session_generation).await;
-                        let _ = model_tx.send(result);
-                    });
-                }
-            }
-            Err(e) => {
-                let _ = chat_tx.send((
-                    gremlins_magic_bus::EventKind::Error {
-                        message: e,
-                        turn: Some(turn_id.clone()),
-                    },
-                    Some(turn_id.clone()),
-                ));
-            }
-        }
-    });
+        },
+    );
 
     Ok(())
 }
 
-/// Query the daemon for the active chat gremlin's model and return the
-/// result tagged with the session generation the query was issued for.
+/// Parse the daemon's active chat model response.
 ///
 /// The response has `model` as a string or `null` when the session has no
 /// chat gremlin yet. A non-`ok` reply, a missing `model` key, or a
 /// non-string/non-null model is treated as an error so a malformed reply can
 /// never silently clear the info bar. The TUI never reads `tui.json` or
 /// `state.json`; the daemon owns model state.
-async fn query_chat_model(
-    client: &Arc<client::DaemonClient>,
-    session_generation: u64,
-) -> ChatModelQuery {
-    let result = client
-        .send_session_request_for_generation(
-            serde_json::json!({ "op": "chat_model" }),
-            session_generation,
-        )
-        .await
-        .and_then(|resp| {
-            if resp.get("type").and_then(|v| v.as_str()) != Some("ok") {
-                return Err(resp
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("chat_model request failed")
-                    .to_string());
-            }
-
-            match resp.get("model") {
-                Some(serde_json::Value::Null) => Ok(None),
-                Some(serde_json::Value::String(model)) => Ok(Some(model.clone())),
-                _ => Err("chat_model response missing 'model' field".to_string()),
-            }
-        });
-
-    (session_generation, result)
-}
-
-/// Route a submitted line from the full-screen debug view prompt.
-///
-/// The debug socket is opened when `/debug <id>` is dispatched; this
-/// function only forwards subsequent prompt submissions to the daemon
-/// over the already-established session.
-fn handle_debug_prompt_submit(
-    live_area: &mut LiveArea,
-    cmd_tx: &mpsc::UnboundedSender<serde_json::Value>,
-) {
-    let Some(input) = live_area.take_debug_prompt() else {
-        return;
-    };
-
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return;
+fn parse_chat_model(resp: &serde_json::Value) -> Result<Option<String>, String> {
+    if resp.get("type").and_then(|v| v.as_str()) != Some("ok") {
+        return Err(resp
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("chat_model request failed")
+            .to_string());
     }
 
-    // Echo the command in the debug view scrollback.
-    live_area.push_debug_output(format!("debug> {trimmed}"));
-
-    // Reject submissions while the socket is still coming up.
-    if live_area.debug_connecting() {
-        live_area.push_debug_output("debug: session not ready yet".to_string());
-        return;
-    }
-
-    // Reject further submissions once the session has ended.
-    if !live_area.debug_connected() {
-        live_area.push_debug_output("(session ended)".to_string());
-        return;
-    }
-
-    // Map the input to a daemon debug op.
-    let cmd = if trimmed == "/exit" || trimmed == "/continue" {
-        serde_json::json!({"op": "quit"})
-    } else if let Some(rest) = trimmed.strip_prefix("/quit ") {
-        serde_json::json!({"op": "bail", "reason": rest.trim()})
-    } else if trimmed == "/quit" {
-        serde_json::json!({"op": "bail", "reason": "operator stopped"})
-    } else {
-        serde_json::json!({"op": "message", "text": trimmed})
-    };
-
-    let _ = cmd_tx.send(cmd);
-}
-
-/// Events received from the daemon over a debug session socket.
-enum DebugEvent {
-    Attached {
-        id: String,
-        nonce: u64,
-    },
-    Ready {
-        id: String,
-    },
-    TurnComplete {
-        text: String,
-        tool_calls: Vec<String>,
-        stats: Option<serde_json::Value>,
-        total: Option<serde_json::Value>,
-    },
-    Done {
-        text: String,
-    },
-    Ended {
-        reason: String,
-    },
-    StreamChunk {
-        text: String,
-    },
-    ReasoningChunk {
-        text: String,
-    },
-    ToolOutputChunk {
-        id: String,
-        name: String,
-        output: String,
-    },
-    ToolResult {
-        name: String,
-        output: String,
-    },
-    Error(String),
-    /// A conversation display frame the debug view does not surface
-    /// (`stream_reset`, `lagged`, `operator_message`, `system_warning`, ...).
-    Ignored,
-    Disconnected,
-}
-
-/// Parse a daemon debug-protocol JSON line into a [`DebugEvent`].
-fn parse_debug_event(value: &serde_json::Value) -> DebugEvent {
-    match value.get("type").and_then(|v| v.as_str()) {
-        Some("attached") => DebugEvent::Attached {
-            id: value
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            nonce: value.get("nonce").and_then(|v| v.as_u64()).unwrap_or(0),
-        },
-        Some("ready") => DebugEvent::Ready {
-            id: value
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("turn_complete") => DebugEvent::TurnComplete {
-            text: value
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            tool_calls: value
-                .get("tool_calls")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            stats: value.get("stats").cloned(),
-            total: value.get("totals").cloned(),
-        },
-        Some("done") => DebugEvent::Done {
-            text: value
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("ended") => DebugEvent::Ended {
-            reason: value
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("stream_chunk") => DebugEvent::StreamChunk {
-            text: value
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("reasoning_chunk") => DebugEvent::ReasoningChunk {
-            text: value
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("tool_output_chunk") => DebugEvent::ToolOutputChunk {
-            id: value
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            name: value
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            output: value
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("tool_result") => DebugEvent::ToolResult {
-            name: value
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            output: value
-                .get("output")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        },
-        Some("error") => DebugEvent::Error(
-            value
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error")
-                .to_string(),
-        ),
-        // Conversation display frames that the full-screen debug view does
-        // not render. Log at debug level and drop.
-        Some(
-            t @ ("stream_reset" | "lagged" | "operator_message" | "system_warning" | "command_ack"
-            | "detached"),
-        ) => {
-            log::debug!("debug: ignoring conversation frame {t}");
-            DebugEvent::Ignored
-        }
-        _ => DebugEvent::Error(format!("unexpected event: {value}")),
-    }
-}
-
-/// Read a canonical token/cache field from a usage object.
-fn usage_field(usage: Option<&serde_json::Value>, field: &str) -> Option<u64> {
-    usage.and_then(|v| v.get(field)).and_then(|v| v.as_u64())
-}
-
-/// Placeholder reasoning title shown as soon as the first reasoning chunk of
-/// a turn arrives, and the fixed label prefix of the live stats title. Shared
-/// by [`stats_title`] and the reasoning band in `screen.rs` so the
-/// placeholder→stats handoff can never drift between two hard-coded strings.
-pub(crate) const REASONING_PLACEHOLDER_TITLE: &str = "clanking";
-
-/// Finished reasoning title used when the agent calls `Done`. Used by
-/// `LiveArea::relabel_reasoning_title` (in `screen.rs`) so the active→finished
-/// handoff can never drift between two hard-coded strings.
-pub(crate) const REASONING_COMPLETED_TITLE: &str = "clawnked";
-
-/// Format a token count compactly for the live stats title: raw integers
-/// below 1000, one-decimal `k` for thousands, and two-decimal `M` for
-/// millions (with the second decimal trimmed when zero, so 1.00M renders as
-/// 1.0M). Promotion to millions happens at 999_950, when the thousands
-/// display would reach 1000.0k. Missing values render as a dash.
-pub(crate) fn compact_tokens(value: Option<u64>) -> String {
-    match value {
-        None => "-".to_string(),
-        Some(v) if v < 1_000 => v.to_string(),
-        Some(v) if v < 999_950 => {
-            format!("{:.1}k", v as f64 / 1_000.0)
-        }
-        Some(v) => {
-            let s = format!("{:.2}M", v as f64 / 1_000_000.0);
-            // Trim the trailing zero in the hundredths place when it is zero
-            // (e.g. "1.00M" → "1.0M", "1.20M" → "1.2M") but leave "1.23M" alone.
-            if s.ends_with("0M") && s.as_bytes()[s.len() - 4] == b'.' {
-                // "X.X0M" → strip the zero → "X.XM"
-                let mut trimmed = s.into_bytes();
-                trimmed.remove(trimmed.len() - 2); // remove the trailing zero before 'M'
-                String::from_utf8(trimmed).unwrap()
-            } else {
-                s
-            }
-        }
-    }
-}
-
-/// Format one usage object as the compact token/cache portion of the live
-/// stats title: prompt (`↑`), completion (`↓`), and reasoning (`∴`) token
-/// counts separated by ` · `, plus a single `cache <pct>%` group derived
-/// from `cached_input_tokens / prompt_tokens`.
-///
-/// `usage` is the per-turn delta; `total` is the cumulative conversation-wide
-/// total. Completion (`↓`) and reasoning (`∴`) values are drawn from `total`
-/// when available and fall back to `usage` so the title never regresses. Prompt
-/// (`↑`) and cache are always sourced from the per-turn `usage`.
-/// Missing values render as dashes. A zero or absent prompt denominator
-/// renders `cache -` and never divides by zero.
-pub(crate) fn usage_title_part(
-    usage: Option<&serde_json::Value>,
-    total: Option<&serde_json::Value>,
-) -> String {
-    let prompt = usage_field(usage, "prompt_tokens");
-    let cache = match prompt {
-        Some(p) if p > 0 => match usage_field(usage, "cached_input_tokens") {
-            Some(cached) => {
-                format!("cache {:.0}%", (cached as f64 / p as f64) * 100.0)
-            }
-            None => "cache -".to_string(),
-        },
-        Some(_) | None => "cache -".to_string(),
-    };
-
-    // Cumulative figures for completion and reasoning; fall back to per-turn.
-    let completion =
-        usage_field(total, "completion_tokens").or_else(|| usage_field(usage, "completion_tokens"));
-    let reasoning =
-        usage_field(total, "reasoning_tokens").or_else(|| usage_field(usage, "reasoning_tokens"));
-
-    format!(
-        "↑{} · ↓{} · ∴{} · {cache}",
-        compact_tokens(prompt),
-        compact_tokens(completion),
-        compact_tokens(reasoning)
-    )
-}
-
-/// Build the reasoning-stream stats title shown on each `TurnComplete`:
-/// the `clanking` header label followed by the turn number and the compact
-/// per-turn and cumulative token/cache summary.
-fn stats_title(
-    turn: usize,
-    stats: Option<&serde_json::Value>,
-    total: Option<&serde_json::Value>,
-) -> String {
-    format!(
-        "{REASONING_PLACEHOLDER_TITLE} · turn {turn} · {}",
-        usage_title_part(stats, total)
-    )
-}
-
-/// Daemon broadcast events (run lifecycle, log lines, etc.) are forwarded
-/// to every connection, including the debug socket. They are not part of
-/// the debug protocol and are filtered out.
-fn is_daemon_broadcast(value: &serde_json::Value) -> bool {
-    match value.get("type").and_then(|v| v.as_str()) {
-        Some(t) if t.starts_with("run_") => true,
-        Some("event")
-        | Some("stage_transition")
-        | Some("token_usage")
-        | Some("log_line")
-        | Some("bail") => true,
-        _ => false,
-    }
-}
-
-/// Open a fresh debug session socket for `id` and spawn a reader task.
-///
-/// Sends `{"op": "attach", "scope": "conversation", "id", "session_id"}`
-/// and waits for the daemon's `attached`/`ready` frames before the session is
-/// considered live.
-///
-/// Returns a sender for forwarding commands (`message`/`quit`/`bail`)
-/// to the daemon, a receiver for incoming [`DebugEvent`] values, and the
-/// task handle (abort it to drop the write half and close the socket).
-async fn start_debug_session(
-    client: &Arc<client::DaemonClient>,
-    id: String,
-) -> Result<
-    (
-        mpsc::UnboundedSender<serde_json::Value>,
-        mpsc::UnboundedReceiver<DebugEvent>,
-        tokio::task::JoinHandle<()>,
-    ),
-    String,
-> {
-    let stream = client.open_aux_stream().await?;
-    let (read_half, mut write_half) = stream.into_split();
-
-    let request = serde_json::json!({
-        "op": "attach",
-        "scope": "conversation",
-        "id": id,
-        "session_id": client.session_id().await,
-    });
-    socket::write_json_line(&mut write_half, &request).await?;
-
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<serde_json::Value>();
-    let (evt_tx, evt_rx) = mpsc::unbounded_channel::<DebugEvent>();
-
-    let handle = tokio::spawn(async move {
-        let mut reader = BufReader::new(read_half);
-        loop {
-            tokio::select! {
-                cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            if socket::write_json_line(&mut write_half, &cmd).await.is_err() {
-                                let _ = evt_tx.send(DebugEvent::Disconnected);
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                result = socket::read_json_line(&mut reader) => {
-                    match result {
-                        Ok(Some(value)) => {
-                            if is_daemon_broadcast(&value) {
-                                continue;
-                            }
-                            let evt = parse_debug_event(&value);
-                            let is_terminal = matches!(
-                                &evt,
-                                DebugEvent::Done { .. } | DebugEvent::Ended { .. }
-                            );
-                            let _ = evt_tx.send(evt);
-                            if is_terminal {
-                                break;
-                            }
-                        }
-                        Ok(None) | Err(_) => {
-                            let _ = evt_tx.send(DebugEvent::Disconnected);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    Ok((cmd_tx, evt_rx, handle))
-}
-
-/// Await the next debug event, pending forever when no session is active.
-async fn recv_debug(rx: &mut Option<mpsc::UnboundedReceiver<DebugEvent>>) -> Option<DebugEvent> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
+    match resp.get("model") {
+        Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(model)) => Ok(Some(model.clone())),
+        _ => Err("chat_model response missing 'model' field".to_string()),
     }
 }
 
@@ -1254,7 +1406,90 @@ fn save_history(history: &[String]) {
     }
 }
 
+fn spawn_terminal_reader(reader: ReaderChannels, ct_tx: mpsc::UnboundedSender<Event>) {
+    let ReaderChannels {
+        mut suspend_rx,
+        mut resume_rx,
+        parked,
+        dead,
+    } = reader;
+    tokio::spawn(async move {
+        loop {
+            if suspend_rx.try_recv().is_ok() {
+                parked.notify_one();
+                if resume_rx.recv().await.is_none() {
+                    break;
+                }
+                continue;
+            }
+            match crossterm::event::poll(Duration::from_millis(20)) {
+                Ok(true) => match crossterm::event::read() {
+                    Ok(ev) => {
+                        if ct_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(_) => break,
+            }
+        }
+        dead.notify_one();
+    });
+}
+
+struct LoopIo {
+    session: Arc<crate::daemon_client::DaemonSession>,
+    events: mpsc::Receiver<crate::daemon_client::SessionEvent>,
+    ct_rx: mpsc::UnboundedReceiver<Event>,
+    suspend_handle: SuspendHandle,
+}
+
 async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
+    let mut session = crate::daemon_client::DaemonSession::connect(true)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
+    let events = session.take_events();
+    let session = Arc::new(session);
+    let (suspend_handle, reader) = SuspendHandle::new();
+    let (ct_tx, ct_rx) = mpsc::unbounded_channel::<Event>();
+    spawn_terminal_reader(reader, ct_tx);
+    run_app_loop(
+        live_area,
+        LoopIo {
+            session,
+            events,
+            ct_rx,
+            suspend_handle,
+        },
+        LiveArea::resize,
+    )
+    .await
+}
+
+async fn run_app_loop<B: ratatui::backend::Backend>(
+    live_area: &mut LiveArea<B>,
+    mut io: LoopIo,
+    resize: fn(&mut LiveArea<B>, u16, u16) -> io::Result<()>,
+) -> io::Result<()> {
+    let result = run_app_loop_inner(live_area, &mut io, resize).await;
+    io.session.close().await;
+    result
+}
+
+async fn run_app_loop_inner<B: ratatui::backend::Backend>(
+    live_area: &mut LiveArea<B>,
+    io: &mut LoopIo,
+    resize: fn(&mut LiveArea<B>, u16, u16) -> io::Result<()>,
+) -> io::Result<()> {
+    let LoopIo {
+        session,
+        events: event_rx,
+        ct_rx,
+        suspend_handle,
+    } = io;
+    let client = Arc::clone(session);
     let mut app = App::new();
 
     // Seed the in-memory history from the persisted file before the event
@@ -1262,125 +1497,28 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
     app.input_history = load_history();
 
     // ── Connect to the daemon socket ──────────────────────────────
-    let (client, mut event_rx, mut chat_rx, mut raw_rx) = match client::connect().await {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, e));
-        }
-    };
-    let client = Arc::new(client);
+    install_session_chat(&mut app, session).await;
 
     // ── Initial state snapshot ────────────────────────────────────
-    match client
-        .send_control_request(serde_json::json!({"op": "ls"}))
-        .await
-    {
-        Ok(resp) => {
-            if let Some(gremlins) = resp.get("gremlins").and_then(|v| v.as_array()) {
-                for entry in gremlins {
-                    app.upsert_run_from_ls(entry);
-                }
-            }
-        }
-        Err(e) => {
-            let msg = format!("error fetching initial state: {e}");
-            live_area.push_transcript_line(msg);
-        }
-    }
+    let (store_tx, mut store_rx) = mpsc::unbounded_channel();
+    store_queries::fetch_runs(&store_tx, 0);
 
     // Query the daemon for the active chat model before the first prompt so
     // the info bar can show a restored session's model immediately.
-    let session_generation = client.session_generation().await;
-    match query_chat_model(&client, session_generation).await {
-        (_, Ok(model)) => app.chat_model = model,
-        (_, Err(e)) => log::debug!("initial chat_model query failed: {e}"),
-    }
-
-    // ── Crossterm event channel (polling task → async) ─────────
-    // Uses poll + sleep instead of blocking read so that the event
-    // loop is never starved by a background reader holding the stdin lock.
-    // The reader can be suspended (parked) while an external editor owns
-    // the terminal, so it never races the editor for keystrokes.
-    let (suspend_handle, reader) = SuspendHandle::new();
-    let (ct_tx, mut ct_rx) = mpsc::unbounded_channel::<Event>();
-    {
-        let ReaderChannels {
-            mut suspend_rx,
-            mut resume_rx,
-            parked,
-            dead,
-        } = reader;
-        tokio::spawn(async move {
-            loop {
-                // Park on a suspend request: acknowledge, then wait for the
-                // resume signal before polling again.
-                if suspend_rx.try_recv().is_ok() {
-                    parked.notify_one();
-                    if resume_rx.recv().await.is_none() {
-                        break;
-                    }
-                    continue;
-                }
-                match crossterm::event::poll(Duration::from_millis(20)) {
-                    Ok(true) => match crossterm::event::read() {
-                        Ok(ev) => {
-                            if ct_tx.send(ev).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    },
-                    Ok(false) => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    Err(_) => break,
-                }
-            }
-            dead.notify_one();
-        });
-    }
-
-    // ── Channel for socket-op results ─────────────────────────────
-    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<Vec<String>>();
-
-    // ── Channel for session-recreation completion ─────────────────
-    let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<Result<(), String>>();
-
-    // ── Channel for daemon chat-model lookups ─────────────────────
-    let (model_tx, mut model_rx) = mpsc::unbounded_channel::<ChatModelQuery>();
-
-    // ── Channel for lightweight status resync after event_lagged ──
-    let (status_tx, mut status_rx) = mpsc::unbounded_channel::<(Vec<ResyncRun>, u64)>();
+    request_chat_model(&client, &app.session_chat_target());
     let mut status_generation: u64 = 0;
+    let mut initial_snapshot_pending = true;
 
     // ── Log follow state ──────────────────────────────────────────
-    let mut log_follow_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut log_follow: Option<crate::daemon_client::LogFollow> = None;
+    let mut frame_tick = tokio::time::interval(Duration::from_millis(200));
+    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated follow for the inline watch stream pane.
-    let mut watch_follow_handle: Option<tokio::task::JoinHandle<()>> = None;
-    // Monotonic token for the current watch follow; queued lines must match
-    // both id and generation before being painted.
-    let mut watch_follow_generation: u64 = 0;
-    // ── Chat turn state ────────────────────────────────────────
-    // (the chat request is sent from a detached task; we no longer need to
-    // abort it, so no JoinHandle is kept)
-    // Monotonic turn id, bumped on every submit and every Esc so that a
-    // stale turn's terminal events (which arrive after a cancel or a new
-    // submit) can be recognised and dropped.
-    let mut turn_gen: u64 = 0;
-    // The turn id of the currently active turn, if any.
-    let mut active_turn: Option<String> = None;
-    // A turn that was soft-interrupted and is awaiting a possible hard
-    // cancel escalation within the double-press window.
-    let mut interrupted_turn: Option<String> = None;
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<serde_json::Value>();
-
-    // ── Debug session state ────────────────────────────────────────
-    // Command sender for the active debug socket (talk/quit/bail/continue).
-    let mut debug_cmd_tx: Option<mpsc::UnboundedSender<serde_json::Value>> = None;
-    // Incoming debug events from the socket reader task.
-    let mut debug_evt_rx: Option<mpsc::UnboundedReceiver<DebugEvent>> = None;
-    // Handle for the debug socket reader task (aborted on Esc).
-    let mut debug_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut watch_follow_handle: Option<u64> = None;
+    let mut watch_follow_selector: Option<(u64, Target)> = None;
+    // A navigation shortcut must not replace the very draft being parked.
+    let mut attachment = Attachment::default();
+    let mut watch_seeds = watch_seed::WatchSeeds::default();
 
     // ── Startup banner ────────────────────────────────────────────
     for line in motif::banner() {
@@ -1390,16 +1528,42 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
     // ── Ctrl+C pending-quit state (event-loop-local input routing) ──
     let mut pending_quit: Option<Instant> = None;
     // ── Active-turn interrupt state (soft -> hard -> no-op) ──
-    let mut interrupt_count: u8 = 0;
-    let mut interrupt_window: Option<Instant> = None;
+    let mut interrupt = SessionChatInterrupt::default();
 
     // ── Event loop ────────────────────────────────────────────────
     loop {
+        watch_seeds.reconcile(watch_seed_owners(
+            &attachment,
+            watch_follow_handle,
+            &mut watch_follow_selector,
+        ));
         let (cols, _rows) = live_area.size();
         app.width = cols;
-        live_area.compose(&app)?;
+        interrupt.disarm_if_stale(&app, Instant::now());
+        screen_app::compose(
+            live_area,
+            &app,
+            log_follow.as_ref().map(crate::daemon_client::LogFollow::id),
+        )?;
 
         tokio::select! {
+            Some(event) = store_rx.recv() => {
+                handle_store_result(event, &mut app, live_area, session,
+                    &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
+                    status_generation, &mut watch_seeds);
+            }
+            _ = frame_tick.tick(), if log_follow.is_some() => {
+                if let Some(follow) = log_follow.as_mut() {
+                    let crate::daemon_client::Tick { lines, end } = follow.tick();
+                    for line in lines {
+                        live_area.push_transcript_line(line);
+                    }
+                    if let Some(end) = end {
+                        live_area.push_transcript_line(format_log_end(end));
+                        log_follow = None;
+                    }
+                }
+            }
             // ── Crossterm events ──────────────────────────────
             Some(ev) = ct_rx.recv() => {
                 match ev {
@@ -1442,7 +1606,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
 
                             let now = Instant::now();
 
-                            if app.active_request {
+                            if selected_session_chat_turn_active(&app) {
                                 // Non-chat layering runs before the interrupt
                                 // routing: on the Runs screen, Ctrl+C closes
                                 // the pane / exits to chat rather than
@@ -1450,27 +1614,19 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 if dismiss_non_chat_layer(
                                     &mut app,
                                     live_area,
+                                    session,
                                     &mut watch_follow_handle,
-                                    &mut debug_task,
-                                    &mut debug_cmd_tx,
-                                    &mut debug_evt_rx,
                                 ) {
                                     continue;
                                 }
-                                match interrupt_press(
-                                    &mut interrupt_count,
-                                    &mut interrupt_window,
-                                    now,
-                                ) {
+                                match interrupt.press(now) {
                                     InterruptAction::SendSoft => {
-                                        soft_interrupt_active_turn(&client, &active_turn);
+                                        soft_interrupt_active_turn(&client, &app);
                                     }
                                     InterruptAction::SendHard => {
                                         hard_cancel_active_turn(
                                             &mut app,
                                             live_area,
-                                            &mut turn_gen,
-                                            &mut active_turn,
                                             &client,
                                         );
                                     }
@@ -1479,14 +1635,12 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 continue;
                             }
 
-                            // After a hard cancel cleared `active_request`,
+                            // After a hard cancel retired the session chat turn,
                             // the interrupt window may still be open.  Treat
                             // any press inside it as a no-op so Ctrl+C never
                             // arms the quit path while the turn is being
                             // torn down.
-                            if interrupt_window
-                                .is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW)
-                                && interrupt_count >= 2
+                            if interrupt.hard_cancel_requested(now)
                             {
                                 continue;
                             }
@@ -1494,16 +1648,17 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             if ctrl_c_should_quit(&mut pending_quit, now) {
                                 break;
                             }
+                            if log_follow.take().is_some() {
+                                continue;
+                            }
                             // First press (or an expired previous press): reset
                             // exactly like Esc. The one-second quit window is
                             // already armed by `ctrl_c_should_quit`.
                             if handle_esc_reset(
                                 &mut app,
                                 live_area,
+                                session,
                                 &mut watch_follow_handle,
-                                &mut debug_task,
-                                &mut debug_cmd_tx,
-                                &mut debug_evt_rx,
                             ) {
                                 continue;
                             }
@@ -1512,21 +1667,6 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
                             if app.history_search.is_some() {
-                                continue;
-                            }
-                            // Ctrl+D only dismisses the debug view's prompt;
-                            // Runs falls through to the empty-input quit path
-                            // below, preserving the documented quit key.
-                            if app.screen.has_prompt()
-                                && exit_current_screen(
-                                    &mut app,
-                                    live_area,
-                                    &mut watch_follow_handle,
-                                    &mut debug_task,
-                                    &mut debug_cmd_tx,
-                                    &mut debug_evt_rx,
-                                )
-                            {
                                 continue;
                             }
                             if app.input.is_empty() {
@@ -1548,35 +1688,35 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 continue;
                             };
                             if app.watch_following.as_deref() == Some(selected.as_str()) {
-                                close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                             } else {
                                 start_watch_follow(
                                     &mut app,
                                     live_area,
                                     &client,
                                     selected,
-                                    &log_tx,
                                     &mut watch_follow_handle,
-                                    &mut watch_follow_generation,
-                                );
+                                    &mut watch_follow_selector,
+                                ).await;
                             }
                         }
                         KeyCode::Char('w')
                             if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
+                            log_follow = None;
                             // Ctrl+W enters/exits the watch (Runs) screen.
                             match watch_key_action(&app) {
                                 WatchKeyAction::NoOp => continue,
                                 WatchKeyAction::EnterRuns => {
-                                    close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                    close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                                     app.show_runs();
                                     live_area.show_runs();
                                     app.ensure_watch_selection();
                                     status_generation = status_generation.wrapping_add(1);
-                                    fetch_run_statuses(&client, &status_tx, status_generation);
+                                    store_queries::fetch_runs(&store_tx, status_generation);
                                 }
                                 WatchKeyAction::ClosePane => {
-                                    close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                    close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                                 }
                                 WatchKeyAction::OpenPane(selected) => {
                                     start_watch_follow(
@@ -1584,10 +1724,9 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                         live_area,
                                         &client,
                                         selected,
-                                        &log_tx,
                                         &mut watch_follow_handle,
-                                        &mut watch_follow_generation,
-                                    );
+                                        &mut watch_follow_selector,
+                                    ).await;
                                 }
                                 WatchKeyAction::ExitToChat => {
                                     app.exit_screen();
@@ -1604,10 +1743,8 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             if !app.screen.is_chat() {
                                 continue;
                             }
-                            // Never suspend the TUI while a chat turn is
-                            // in flight; the editor can't even be given a
-                            // meaningful prompt to submit yet.
-                            if app.active_request {
+                            // Session chat's turn must not gate another conversation's correction.
+                            if selected_session_chat_turn_active(&app) {
                                 live_area.push_transcript_line(
                                     "a request is already in progress — wait for the response"
                                         .to_string(),
@@ -1615,7 +1752,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 continue;
                             }
 
-                            match open_editor(app.input.text(), &suspend_handle).await {
+                            match open_editor(app.input.text(), suspend_handle).await {
                                 Ok(outcome) => {
                                     // `open_editor` returns the reader-resume
                                     // guard so we can drain the event channel
@@ -1638,7 +1775,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                             // substitutions: the editor edits the
                                             // display form, so completed paths
                                             // revert to their as-typed form.
-                                            app.input.replace_all(&text);
+                                            app.replace_input(&text);
                                             app.reset_cursor_to_end();
                                             app.clear_completion();
                                             app.history_cursor = None;
@@ -1691,36 +1828,39 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 continue;
                             }
 
+                            if log_follow.take().is_some() {
+                                continue;
+                            }
+
                             // Non-chat layering first (watch pane close ->
                             // exit to chat); unchanged regardless of turn
                             // state.
                             if dismiss_non_chat_layer(
                                 &mut app,
                                 live_area,
+                                session,
                                 &mut watch_follow_handle,
-                                &mut debug_task,
-                                &mut debug_cmd_tx,
-                                &mut debug_evt_rx,
                             ) {
                                 continue;
                             }
 
+                            // Dismiss the current conversation's input, regardless of where it was typed.
+                            if !app.input.is_empty()
+                                && (!app.is_session_chat(&app.selected_target) || selected_session_chat_turn_active(&app))
+                            {
+                                screen_app::clear_target_input(live_area, &app.selected_target.clone(), &mut app);
+                                continue;
+                            }
                             // Idle ESC is inert — the input bar is left intact.
-                            if app.active_request {
-                                match interrupt_press(
-                                    &mut interrupt_count,
-                                    &mut interrupt_window,
-                                    Instant::now(),
-                                ) {
+                            if selected_session_chat_turn_active(&app) {
+                                match interrupt.press(Instant::now()) {
                                     InterruptAction::SendSoft => {
-                                        soft_interrupt_active_turn(&client, &active_turn);
+                                        soft_interrupt_active_turn(&client, &app);
                                     }
                                     InterruptAction::SendHard => {
                                         hard_cancel_active_turn(
                                             &mut app,
                                             live_area,
-                                            &mut turn_gen,
-                                            &mut active_turn,
                                             &client,
                                         );
                                     }
@@ -1735,32 +1875,22 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             // `SendHard` is meaningful here — a soft
                             // cancel on an already-interrupted turn is a
                             // no-op (the supervisor ignores it).
-                            if interrupted_turn.is_some()
-                                && interrupt_press(
-                                    &mut interrupt_count,
-                                    &mut interrupt_window,
-                                    Instant::now(),
-                                ) == InterruptAction::SendHard
+                            let now = Instant::now();
+                            if interrupt.ended_turn.is_some() && interrupt.in_window(now)
+                                && interrupt.press(now) == InterruptAction::SendHard
                             {
                                 send_cancel_chat(
                                     &client,
-                                    interrupted_turn.as_deref(),
+                                    interrupt.ended_turn.as_deref(),
                                     "hard",
                                 );
-                                clear_active_turn_ui(
-                                    &mut app,
-                                    live_area,
-                                    &mut interrupted_turn,
-                                );
-                            }
-                            if interrupted_turn.is_some() {
-                                continue;
+                                clear_active_turn_ui(&mut app, live_area);
+                                interrupt.ended_turn = None;
                             }
                         }
                         KeyCode::Tab => {
-                            // Debug view owns a prompt; completion is for the
-                            // main input bar only.
-                            if app.history_search.is_some() || app.screen.has_prompt() || !app.screen.is_chat() {
+                            // Completion is for the main input bar only.
+                            if app.history_search.is_some() || !app.screen.is_chat() {
                                 continue;
                             }
 
@@ -1787,7 +1917,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 app.replace_input_span(span.clone(), next.clone());
                                 let new_span = span.start..span.start + next.len();
                                 app.update_completion_span(new_span.clone());
-                                app.input.add_substitution(new_span, next_absolute);
+                                app.add_input_substitution(new_span, next_absolute);
                             } else {
                                 let cursor = app.input_cursor.min(app.input.len());
                                 let Some(mut state) = completion::complete(app.input.text(), cursor) else {
@@ -1799,7 +1929,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                     let absolute = state.absolutes[0].clone();
                                     app.replace_input_span(span.clone(), candidate.clone());
                                     let new_span = span.start..span.start + candidate.len();
-                                    app.input.add_substitution(new_span, absolute);
+                                    app.add_input_substitution(new_span, absolute);
                                 } else {
                                     let prefix = completion::common_prefix(&state.candidates);
                                     let absolute_prefix =
@@ -1810,7 +1940,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                     app.set_completion(state);
                                     app.replace_input_span(span, prefix);
                                     if !new_span.is_empty() {
-                                        app.input.add_substitution(new_span, absolute_prefix);
+                                        app.add_input_substitution(new_span, absolute_prefix);
                                     }
                                 }
                             }
@@ -1821,7 +1951,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             );
                         }
                         KeyCode::BackTab => {
-                            if app.history_search.is_some() || app.screen.has_prompt() || !app.screen.is_chat() {
+                            if app.history_search.is_some() || !app.screen.is_chat() {
                                 continue;
                             }
                             let Some(span) =
@@ -1840,7 +1970,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             app.replace_input_span(span.clone(), candidate.clone());
                             let new_span = span.start..span.start + candidate.len();
                             app.update_completion_span(new_span.clone());
-                            app.input.add_substitution(new_span, absolute);
+                            app.add_input_substitution(new_span, absolute);
                             live_area.ensure_input_cursor_visible(
                                 app.input_cursor,
                                 app.input.text(),
@@ -1860,46 +1990,10 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 continue;
                             }
 
-                            // Debug view owns a prompt: submit into its
-                            // scrollback instead of the main input bar.
-                            if app.screen.has_prompt() {
-                                if let Some(cmd_tx) = &debug_cmd_tx {
-                                    handle_debug_prompt_submit(live_area, cmd_tx);
-                                } else {
-                                    // Consume the prompt so it doesn't linger.
-                                    let _ = live_area.take_debug_prompt();
-                                    live_area.push_debug_output(
-                                        "(session ended)".to_string(),
-                                    );
-                                }
-                                continue;
-                            }
-
-                            // Runs screen: Enter opens a debug session for the
-                            // selected gremlin.
+                            // Runs screen: Enter opens the selected gremlin.
                             if app.screen == Screen::Runs {
-                                if let Some(selected) = app.watch_selection.clone() {
-                                    close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
-                                    // Tear down any previous debug session so
-                                    // channels and task are not leaked.
-                                    if let Some(handle) = debug_task.take() {
-                                        handle.abort();
-                                    }
-                                    debug_cmd_tx = None;
-                                    debug_evt_rx = None;
-                                    match start_debug_session(&client, selected.clone()).await {
-                                        Ok((cmd_tx, evt_rx, handle)) => {
-                                            debug_cmd_tx = Some(cmd_tx);
-                                            debug_evt_rx = Some(evt_rx);
-                                            debug_task = Some(handle);
-                                            app.show_debug(selected.clone());
-                                            live_area.show_debug(selected);
-                                        }
-                                        Err(e) => {
-                                            live_area.push_transcript_line(format!("error: {e}"));
-                                        }
-                                    }
-                                }
+                                log_follow = None;
+                                watch_enter(&mut app, live_area, &client, &mut attachment, &mut watch_follow_handle).await;
                                 continue;
                             }
 
@@ -1909,7 +2003,18 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 continue;
                             }
 
-                            let input_buf: InputBuffer = std::mem::take(&mut app.input);
+                            if selected_control(&mut app, live_area, &mut attachment) {
+                                continue;
+                            }
+                            if handle_clear_command(&mut app, live_area, &mut attachment, &mut interrupt, &client) {
+                                continue;
+                            }
+                            let command = dispatch(app.input.text());
+                            if command.is_none() && route_submission(&mut app, live_area, &client, &mut attachment) {
+                                continue;
+                            }
+
+                            let input_buf: InputBuffer = app.take_input();
                             let display_input = input_buf.text().to_string();
                             let input = input_buf.resolve();
                             app.input_cursor = 0;
@@ -1928,44 +2033,18 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             }
 
                             // Stop log following on any new command.
-                            if let Some(handle) = log_follow_handle.take() {
-                                handle.abort();
-                                app.following_log = None;
-                            }
+                            log_follow = None;
 
-                            if let Some(result) = dispatch(&display_input) {
+                            if let Some(result) = command {
                                 match result {
                                     CommandResult::ShowRuns => {
-                                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                                        close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                                         app.show_runs();
                                         live_area.show_runs();
                                         // Trigger a fresh ls so the table reflects the daemon's
                                         // current state, including any gremlins rm'd outside the TUI.
                                         status_generation = status_generation.wrapping_add(1);
-                                        fetch_run_statuses(&client, &status_tx, status_generation);
-                                    }
-                                    CommandResult::Debug(id) => {
-                                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
-                                        // Tear down any previous debug session so
-                                        // channels and task are not leaked.
-                                        if let Some(handle) = debug_task.take() {
-                                            handle.abort();
-                                        }
-                                        debug_cmd_tx = None;
-                                        debug_evt_rx = None;
-                                        // Open a fresh socket and spawn the reader.
-                                        match start_debug_session(&client, id.clone()).await {
-                                            Ok((cmd_tx, evt_rx, handle)) => {
-                                                debug_cmd_tx = Some(cmd_tx);
-                                                debug_evt_rx = Some(evt_rx);
-                                                debug_task = Some(handle);
-                                                app.show_debug(id.clone());
-                                                live_area.show_debug(id);
-                                            }
-                                            Err(e) => {
-                                                live_area.push_transcript_line(format!("error: {e}"));
-                                            }
-                                        }
+                                        store_queries::fetch_runs(&store_tx, status_generation);
                                     }
                                     CommandResult::Lines(lines) => {
                                         let mut block = Vec::with_capacity(lines.len() + 1);
@@ -1973,112 +2052,9 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                         block.extend(lines.iter().cloned());
                                         live_area.push_transcript_block(block);
                                     }
-                                    CommandResult::RestartChat => {
-                                        if app.session_recreating {
-                                            live_area.push_transcript_line(
-                                                "session reset already in progress".to_string(),
-                                            );
-                                            continue;
-                                        }
-                                        // Clear current turn.
-                                        live_area.clear_current_turn();
-                                        // Clear the transcript/scrollback so the
-                                        // UI no longer shows the old conversation
-                                        // after the daemon has discarded it. The
-                                        // transcript also clears its embedded
-                                        // reasoning and tool slots.
-                                        live_area.clear_transcript();
-                                        for line in motif::banner() {
-                                            live_area.push_styled_line(line);
-                                        }
-                                        // `/clear` closes the current session and
-                                        // opens a fresh one. The daemon cancels
-                                        // any in-flight turn and drops the old
-                                        // chat gremlin when the session closes.
-                                        // Drop every socket/stream that belonged
-                                        // to the dying session first, before the
-                                        // new session is installed.
-                                        turn_gen += 1;
-                                        active_turn = None;
-                                        app.active_request = false;
-                                        if let Some(handle) = log_follow_handle.take() {
-                                            handle.abort();
-                                        }
-                                        app.following_log = None;
-                                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
-                                        if let Some(handle) = debug_task.take() {
-                                            handle.abort();
-                                        }
-                                        debug_cmd_tx = None;
-                                        debug_evt_rx = None;
-                                        live_area.set_debug_connected(false);
-                                        // Block new chat submissions and further
-                                        // `/clear` requests until the replacement
-                                        // session socket is installed. Recreate
-                                        // requests are also serialized inside
-                                        // `DaemonClient::recreate_session`.
-                                        app.session_recreating = true;
-                                        let c = Arc::clone(&client);
-                                        let tx = reset_tx.clone();
-                                        tokio::spawn(async move {
-                                            let result = c.recreate_session().await;
-                                            let _ = tx.send(result);
-                                        });
-                                        app.input.clear();
-                                        app.input_cursor = 0;
-                                        app.clear_completion();
-                                        app.active_skills.clear();
-                                        live_area.reset_input_scroll();
-                                    }
+                                    CommandResult::RestartChat => unreachable!("handled before follow cleanup"),
                                     CommandResult::Quit => {
                                         break;
-                                    }
-                                    CommandResult::AttachHome => {
-                                        if !app.selected_target.is_home() {
-                                            // Sync App state back to LiveArea for the
-                                            // current target before switching away.
-                                            live_area.sync_app_state(&app);
-                                            live_area.switch_target(Target::Home);
-                                            app.selected_target = Target::Home;
-                                            // Reset input/cursor from the
-                                            // freshly-loaded home target's state.
-                                            live_area.copy_app_state_to(&mut app);
-                                            live_area.invalidate();
-                                        }
-                                    }
-                                    CommandResult::AttachStage { run_id, stage } => {
-                                        let stage_name = stage.unwrap_or_else(|| {
-                                            app.active_runs
-                                                .get(&run_id)
-                                                .map(|r| {
-                                                    if r.sub_stage.is_empty() {
-                                                        r.stage.clone()
-                                                    } else {
-                                                        r.sub_stage.clone()
-                                                    }
-                                                })
-                                                .unwrap_or_default()
-                                        });
-                                        if stage_name.is_empty() {
-                                            live_area.push_transcript_line(format!(
-                                                "> {display_input}\nno active stage for gremlin {run_id}"
-                                            ));
-                                            continue;
-                                        }
-                                        let new_target = Target::StageExecution {
-                                            run_id,
-                                            stage: stage_name,
-                                        };
-                                        if app.selected_target == new_target {
-                                            continue;
-                                        }
-                                        // Sync current target's state back.
-                                        live_area.sync_app_state(&app);
-                                        live_area.switch_target(new_target.clone());
-                                        app.selected_target = new_target;
-                                        // Load the new target's state into App.
-                                        live_area.copy_app_state_to(&mut app);
-                                        live_area.invalidate();
                                     }
                                     CommandResult::ActivateSkill(name) => {
                                         // Discover skills to validate the name.
@@ -2108,95 +2084,47 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                         lines.extend(index.lines().map(String::from));
                                         live_area.push_transcript_block(lines);
                                     }
-                                    CommandResult::SocketOp { op, payload } => {
-                                        if op == "log" {
-                                            if let Some(id) = payload
-                                                .get("id")
-                                                .and_then(|v| v.as_str())
-                                                .map(String::from)
-                                            {
-                                                app.following_log = Some(id.clone());
-                                                let log_tx = log_tx.clone();
-                                                let client = Arc::clone(&client);
-                                                let follow_task = tokio::spawn(async move {
-                                                    match client.follow_log(&id).await {
-                                                        Ok((mut rx, handle)) => {
-                                                            let _guard = AbortOnDrop(handle);
-                                                            while let Some(line) = rx.recv().await {
-                                                                if log_tx.send(line).is_err() {
-                                                                    break;
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = log_tx.send(
-                                                                serde_json::json!({
-                                                                    "type": "error",
-                                                                    "message": e,
-                                                                }),
-                                                            );
-                                                        }
-                                                    }
-                                                });
-                                                log_follow_handle = Some(follow_task);
+                                    CommandResult::FollowLog { id } => {
+                                        match crate::daemon_client::LogFollow::start(&id, Some(200)) {
+                                            Ok((follow, lines)) => {
+                                                log_follow = Some(follow);
+                                                frame_tick.reset();
+                                                for line in lines {
+                                                    live_area.push_transcript_line(line);
+                                                }
                                             }
-                                        } else {
-                                            // Request-response op.
-                                            let c = Arc::clone(&client);
-                                            let tx = result_tx.clone();
-                                            tokio::spawn(async move {
-                                                let result = if op == "compact" {
-                                                    c.send_session_request(payload).await
-                                                } else {
-                                                    c.send_control_request(payload).await
-                                                };
-                                                let lines = match result {
-                                                    Ok(resp) => format_socket_response(&op, &resp),
-                                                    Err(e) => vec![format!("error: {e}")],
-                                                };
-                                                let _ = tx.send(lines);
-                                            });
+                                            Err(error) => live_area.push_transcript_line(format!("error: {error}")),
                                         }
+                                    }
+                                    CommandResult::StoreQuery(query) => {
+                                        store_queries::run(&store_tx, app.selected_target.clone(), query);
+                                        continue;
+                                    }
+                                    CommandResult::SocketOp { op, payload } => {
+                                        let operation = match typed_socket_operation(&op, &payload) {
+                                            Ok(operation) => operation,
+                                            Err(error) => {
+                                                live_area.push_transcript_line(format!("error: {error}"));
+                                                continue;
+                                            }
+                                        };
+                                        client.request_async(serde_json::json!({"kind":"socket","op":op,
+                                            "target":encode_target(&app.selected_target)}), operation);
                                     }
                                 }
                             } else {
                                 // Plain text — send to chat agent.
-                                if app.session_recreating {
-                                    live_area.push_transcript_line(
-                                        "session reset is in progress — wait before sending"
-                                            .to_string(),
-                                    );
-                                    continue;
-                                }
-                                if app.active_request {
-                                    let msg = "a request is already in progress — wait for the response";
-                                    live_area.push_transcript_line(msg.to_string());
-                                    continue;
-                                }
-
-                                // Capture the session generation at submission
-                                // time. If `/clear` recreates the session while
-                                // repository context is still being gathered,
-                                // the request is discarded atomically before it
-                                // can execute in the new conversation.
-                                let session_generation = client.session_generation().await;
-                                interrupt_count = 0;
-                                interrupt_window = None;
-                                interrupted_turn = None;
+                                interrupt = SessionChatInterrupt::default();
                                 send_chat_input(
                                     live_area,
                                     &mut app,
-                                    &client,
+                                    session,
                                     input,
-                                    &mut turn_gen,
-                                    &mut active_turn,
-                                    session_generation,
-                                    model_tx.clone(),
                                 )?;
                             }
                         }
                         KeyCode::Left => {
-                            if app.history_search.is_some() || app.screen.has_prompt() || !app.screen.is_chat() {
+                            if app.history_search.is_some() || !app.screen.is_chat() {
                                 continue;
                             }
                             app.cursor_left();
@@ -2208,7 +2136,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             );
                         }
                         KeyCode::Right => {
-                            if app.history_search.is_some() || app.screen.has_prompt() || !app.screen.is_chat() {
+                            if app.history_search.is_some() || !app.screen.is_chat() {
                                 continue;
                             }
                             app.cursor_right();
@@ -2220,7 +2148,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             );
                         }
                         KeyCode::Home => {
-                            if app.history_search.is_some() || app.screen.has_prompt() || !app.screen.is_chat() {
+                            if app.history_search.is_some() || !app.screen.is_chat() {
                                 continue;
                             }
                             app.cursor_home();
@@ -2232,7 +2160,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             );
                         }
                         KeyCode::End => {
-                            if app.history_search.is_some() || app.screen.has_prompt() || !app.screen.is_chat() {
+                            if app.history_search.is_some() || !app.screen.is_chat() {
                                 continue;
                             }
                             app.cursor_end();
@@ -2251,8 +2179,6 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                     app.input.text(),
                                     app.width,
                                 );
-                            } else if let Some(prompt) = live_area.debug_prompt_mut() {
-                                prompt.pop();
                             } else if app.screen.is_chat() {
                                 app.delete_before_cursor();
                                 app.dismiss_completion();
@@ -2268,7 +2194,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             if app.history_search.is_some() {
                                 continue;
                             }
-                            if app.screen.has_prompt() || !app.screen.is_chat() {
+                            if !app.screen.is_chat() {
                                 continue;
                             }
                             app.delete_at_cursor();
@@ -2308,18 +2234,8 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 );
                                 continue;
                             }
-                            let c = Arc::clone(&client);
-                            let tx = result_tx.clone();
-                            tokio::spawn(async move {
-                                let result = c
-                                    .send_control_request(serde_json::json!({"op": "stop", "id": selected}))
-                                    .await;
-                                let lines = match result {
-                                    Ok(resp) => format_socket_response("stop", &resp),
-                                    Err(e) => vec![format!("error: {e}")],
-                                };
-                                let _ = tx.send(lines);
-                            });
+                            client.request_async(serde_json::json!({"kind":"socket","op":"stop","target":encode_target(&app.selected_target)}),
+                                SessionRequest::Stop { id: selected });
                         }
                         KeyCode::Char('r')
                             if key.modifiers.is_empty()
@@ -2338,18 +2254,8 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 );
                                 continue;
                             }
-                            let c = Arc::clone(&client);
-                            let tx = result_tx.clone();
-                            tokio::spawn(async move {
-                                let result = c
-                                    .send_control_request(serde_json::json!({"op": "resume", "id": selected}))
-                                    .await;
-                                let lines = match result {
-                                    Ok(resp) => format_socket_response("resume", &resp),
-                                    Err(e) => vec![format!("error: {e}")],
-                                };
-                                let _ = tx.send(lines);
-                            });
+                            client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":encode_target(&app.selected_target)}),
+                                SessionRequest::Resume { id: selected });
                         }
                         KeyCode::Char(ch) => {
                             if app.history_search.is_some() {
@@ -2359,8 +2265,6 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                     app.input.text(),
                                     app.width,
                                 );
-                            } else if let Some(prompt) = live_area.debug_prompt_mut() {
-                                prompt.push(ch);
                             } else if app.screen.is_chat() {
                                 app.insert_char(ch);
                                 app.dismiss_completion();
@@ -2381,7 +2285,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 app.watch_move(-1);
                             } else if app.screen.is_chat() {
                                 if let Some(entry) = app.history_up().map(|s| s.to_string()) {
-                                    app.input.replace_all(&entry);
+                                    app.replace_input(&entry);
                                     app.reset_cursor_to_end();
                                     app.dismiss_completion();
                                     live_area.ensure_input_cursor_visible(
@@ -2400,7 +2304,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                                 app.watch_move(1);
                             } else if app.screen.is_chat() && app.history_cursor.is_some() {
                                 let entry = app.history_down().unwrap_or("").to_string();
-                                app.input.replace_all(&entry);
+                                app.replace_input(&entry);
                                 app.reset_cursor_to_end();
                                 app.dismiss_completion();
                                 live_area.ensure_input_cursor_visible(
@@ -2413,16 +2317,24 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                         _ => {}
                     },
                     Event::Resize(cols, rows) => {
-                        live_area.resize(cols, rows)?;
+                        resize(live_area, cols, rows)?;
                     }
                     _ => {}
                 }
             }
 
             // ── Daemon events ─────────────────────────────────
-            Some(event) = event_rx.recv() => {
+            Some(session_event) = event_rx.recv() => {
+                match session_event {
+                crate::daemon_client::SessionEvent::Bus(event) => {
+                if matches!(&event, gremlins::events::EventKind::StageBoundary { .. }) {
+                    if let Ok(value) = serde_json::to_value(&event) {
+                        watch_seeds.on_frame(None, &value);
+                        app.observe_lifecycle_frame(&value);
+                    }
+                }
                 match event {
-                    gremlins_magic_bus::EventKind::RunStarted { id, definition, stage } => {
+                    gremlins::events::EventKind::RunStarted { id, definition, stage } => {
                         log::info!("[run started] {id} ({definition}) stage={stage}");
                         app.on_run_started(id, definition, stage);
                         // Invalidate any in-flight ls snapshot so a stale
@@ -2430,14 +2342,14 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                         // (the snapshot predates the daemon event).
                         status_generation = status_generation.wrapping_add(1);
                     }
-                    gremlins_magic_bus::EventKind::RunCompleted { id, exit_code } => {
+                    gremlins::events::EventKind::RunCompleted { id, exit_code } => {
                         log::info!("[run completed] {id} (exit {exit_code})");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
                             app.watch_follow_error = None;
                         }
                         app.on_run_completed(id);
                     }
-                    gremlins_magic_bus::EventKind::RunFailed { id, exit_code, error } => {
+                    gremlins::events::EventKind::RunFailed { id, exit_code, error } => {
                         let err_detail = error.as_deref().unwrap_or("");
                         if err_detail.is_empty() {
                             log::info!("[run failed] {id} (exit {exit_code})");
@@ -2449,17 +2361,17 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                         }
                         app.on_run_failed(id);
                     }
-                    gremlins_magic_bus::EventKind::RunStopped { id } => {
+                    gremlins::events::EventKind::RunStopped { id } => {
                         log::info!("[run stopped] {id}");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
                             app.watch_follow_error = None;
                         }
                         app.on_run_stopped(id);
                     }
-                    gremlins_magic_bus::EventKind::RunRemoved { id } => {
+                    gremlins::events::EventKind::RunRemoved { id } => {
                         log::info!("[run removed] {id}");
                         if app.watch_following.as_deref() == Some(id.as_str()) {
-                            close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
+                            close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                         }
                         app.on_run_removed(&id);
                         // Invalidate any in-flight ls snapshot so a stale
@@ -2467,57 +2379,16 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                         // already removed from active_runs.
                         status_generation = status_generation.wrapping_add(1);
                     }
-                    gremlins_magic_bus::EventKind::StageTransition { id, stage, sub_stage } => {
+                    gremlins::events::EventKind::StageTransition { id, stage, sub_stage } => {
                         log::info!("[{id}] stage → {stage}, sub_stage={:?}", sub_stage);
                         app.on_stage_transition(id, stage, sub_stage);
                     }
-                    gremlins_magic_bus::EventKind::LogLine { id, line } => {
-                        if app.following_log.as_deref() == Some(&id) {
-                            live_area.push_transcript_line(line.clone());
-                        }
-                    }
-                    gremlins_magic_bus::EventKind::Bail { id, reason } => {
+                    gremlins::events::EventKind::Bail { id, reason } => {
                         log::info!("[{id}] bail: {reason}");
                     }
-                    gremlins_magic_bus::EventKind::StageBoundary { id, stage, active, .. } => {
-                        if active {
-                            // Seed a target state for this stage so the
-                            // user can `/attach` to it at any time.
-                            let target = Target::StageExecution {
-                                run_id: id.clone(),
-                                stage: stage.clone(),
-                            };
-                            // Clear the full per-target state on re-entry
-                            // (the stage may replay after a reconnect /
-                            // resume). A later execution of the same stage
-                            // must not inherit the earlier transcript or
-                            // draft.
-                            live_area.reset_target_state(&target);
-                        }
-                    }
-                    gremlins_magic_bus::EventKind::ExecOutput { id, is_stderr, text, .. } => {
-                        // Find the active stage for this run and route the
-                        // output to its transcript.
-                        if let Some(run) = app.active_runs.get(&id) {
-                            let stage = if run.sub_stage.is_empty() {
-                                run.stage.as_str()
-                            } else {
-                                run.sub_stage.as_str()
-                            };
-                            if !stage.is_empty() {
-                                let target = Target::StageExecution {
-                                    run_id: id,
-                                    stage: stage.to_string(),
-                                };
-                                let kind = if is_stderr { "stderr" } else { "stdout" };
-                                let line = format!("[{kind}] {text}");
-                                live_area.with_target_transcript(&target, |transcript, _reasoning| {
-                                    transcript.push_transcript_line(line);
-                                });
-                            }
-                        }
-                    }
-                    gremlins_magic_bus::EventKind::TokenUsage {
+                    // Execution transcripts have a single writer: the passive
+                    // watch (or debugger) stream, never current-stage guesses.
+                    gremlins::events::EventKind::TokenUsage {
                         id,
                         usage,
                         cost_usd,
@@ -2537,20 +2408,22 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                             last_cached_input_tokens,
                         );
                     }
-                    // Session-scoped / stage-stream kinds never arrive on the
-                    // control socket; ignore anything else.
                     _ => {}
                 }
             }
 
-            // ── Raw lines (non-event JSON from the main socket) ─
-            Some(raw) = raw_rx.recv() => {
+                crate::daemon_client::SessionEvent::Raw(raw) => {
+                let previous_session = app.session_chat_target();
+                apply_session_chat_identity(&mut app, live_area, &raw);
+                reconcile_session_chat_follow(&mut app, &mut attachment, &previous_session);
+                watch_seeds.on_frame(None, &raw);
+                app.observe_lifecycle_frame(&raw);
                 if raw.get("type").and_then(|v| v.as_str()) == Some("event_lagged") {
-                    // Resync lifecycle status from the daemon so terminal
+                    // Resync lifecycle status from the store so terminal
                     // events (RunCompleted / RunFailed / RunStopped) that
                     // were dropped are not permanently stuck at "running".
                     status_generation = status_generation.wrapping_add(1);
-                    fetch_run_statuses(&client, &status_tx, status_generation);
+                    store_queries::fetch_runs(&store_tx, status_generation);
                 } else if raw.get("type").and_then(|v| v.as_str()) == Some("error") {
                     let msg = raw
                         .get("message")
@@ -2561,443 +2434,137 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
                 }
             }
 
-            // ── Log follow lines (from dedicated connections) ──
-            Some(raw) = log_rx.recv() => {
-                match raw.get("type").and_then(|v| v.as_str()) {
-                    Some("log_line") => {
-                        if let Some(line) = raw.get("line").and_then(|v| v.as_str()) {
-                            if app.following_log.is_some() {
-                                live_area.push_transcript_line(line.to_string());
-                            }
-                        }
-                    }
-                    Some("view_log") => {
-                        // Scope the line to the current follow generation so
-                        // queued messages from an aborted or superseded follow
-                        // can't leak into a newly opened pane, even for the
-                        // same gremlin id.
-                        let generation = raw.get("generation").and_then(|v| v.as_u64());
-                        if let (Some(id), Some(line)) = (
-                            raw.get("id").and_then(|v| v.as_str()),
-                            raw.get("line").and_then(|v| v.as_str()),
-                        ) {
-                            if app.watch_following.as_deref() == Some(id)
-                                && generation == Some(watch_follow_generation)
-                            {
-                                live_area.push_watch_line(line.to_string());
-                            }
-                        }
-                    }
-                    Some("view_error") => {
-                        let generation = raw.get("generation").and_then(|v| v.as_u64());
-                        if let (Some(id), Some(message)) = (
-                            raw.get("id").and_then(|v| v.as_str()),
-                            raw.get("message").and_then(|v| v.as_str()),
-                        ) {
-                            if app.watch_following.as_deref() == Some(id)
-                                && generation == Some(watch_follow_generation)
-                            {
-                                // Ignore socket-closed notifications for
-                                // terminal runs — handle_log replays the
-                                // history and reaches normal EOF without a
-                                // live subscription.
-                                let is_terminal = app
-                                    .active_runs
-                                    .get(id)
-                                    .is_some_and(|r| r.status != "running");
-                                if !is_terminal {
-                                    live_area.push_watch_line(format!("error: {message}"));
-                                    app.watch_follow_error = Some(message.to_string());
-                                    abort_watch_follow(&mut watch_follow_handle);
-                                }
-                            }
-                        }
-                    }
-                    Some("error") => {
-                        let msg = raw
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown error");
-                        let full = format!("error: {msg}");
-                        if app.following_log.is_some() {
-                            live_area.push_transcript_line(full.clone());
-                            app.following_log = None;
-                        }
-                    }
-                    _ => {}
+                crate::daemon_client::SessionEvent::SubscriptionCompleted { id } => {
+                    watch_seeds.closed(id);
+                    session.close_subscription(id).await;
                 }
-            }
-
-            // ── Session recreation completion ─────────────
-            Some(result) = reset_rx.recv() => {
-                app.session_recreating = false;
-                match result {
-                    Ok(()) => {
-                        // The old chat gremlin died with the old session; the
-                        // daemon reports `model: null` until the next prompt.
-                        app.chat_model = None;
-                        let c = Arc::clone(&client);
-                        let tx = model_tx.clone();
-                        tokio::spawn(async move {
-                            let session_generation = c.session_generation().await;
-                            let result = query_chat_model(&c, session_generation).await;
-                            let _ = tx.send(result);
-                        });
+                crate::daemon_client::SessionEvent::SubscriptionOpened { id, tag, result } => {
+                    let _ = tag;
+                    if result.is_ok() {
+                        watch_seeds.opened(id, &store_tx);
+                    } else {
+                        watch_seeds.closed(id);
                     }
-                    Err(e) => {
-                        live_area.push_transcript_line(format!("error: {e}"));
+                    let raw = match result {
+                        Ok(()) => serde_json::json!({"type":"watched"}),
+                        Err(reason) => serde_json::json!({"type":"transport_error", "reason":reason}),
+                    };
+                    if attachment.subscription == Some(id) {
+                        if let Some(target) = attachment.target.clone() {
+                            let mut value = raw;
+                            value["_passive_watch"] = serde_json::json!(true);
+                            let frame = AttachmentFrame { generation: attachment.generation,
+                                target, execution: attachment.execution.clone(), value };
+                            apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
+                        }
+                    } else if watch_follow_handle == Some(id) {
+                        apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
+                    } else {
+                        let session = Arc::clone(session);
+                        tokio::spawn(async move { session.close_subscription(id).await; });
                     }
                 }
-            }
-
-            // ── Daemon chat-model lookup results ──────────
-            Some((query_generation, result)) = model_rx.recv() => {
-                let current_generation = client.session_generation().await;
-                if query_generation != current_generation {
-                    log::debug!(
-                        "dropping stale chat_model query for generation {query_generation} \
-                         (current {current_generation})"
-                    );
+                crate::daemon_client::SessionEvent::Subscription { id, frame: mut raw } => {
+                    if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
+                        if raw["type"] == "reconnected" {
+                            watch_seeds.reconnected(id, &store_tx);
+                        }
+                        watch_seeds.on_frame(Some(id), &raw);
+                    }
+                    if attachment.subscription == Some(id) {
+                        raw["_passive_watch"] = serde_json::json!(true);
+                        let Some(target) = attachment.target.clone() else {
+                            continue;
+                        };
+                        let frame = AttachmentFrame {
+                            generation: attachment.generation,
+                            target,
+                            execution: attachment.execution.clone(),
+                            value: raw,
+                        };
+                        apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
+                        continue;
+                    }
+                    if Some(id) == watch_follow_handle {
+                        apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
+                        continue;
+                    }
+                }
+                crate::daemon_client::SessionEvent::Chat((event, turn, execution)) => {
+                    apply_routed_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution)?;
+                }
+                crate::daemon_client::SessionEvent::Request { tag, result } => {
+                match tag["kind"].as_str() {
+                Some("cancel") => {
+                    if let Err(error) = result { log::debug!("cancel_chat failed: {error}"); }
+                }
+                Some("reset") => {
+                    let new_chat_id = result.as_ref().ok().and_then(|v| v["chat_run_id"].as_str()).unwrap_or_default().to_owned();
+                    if install_reset_reply(&mut app, live_area, new_chat_id, result.map(|_| ())) {
+                        request_chat_model(&client, &app.session_chat_target());
+                    }
+                }
+                Some("chat") => {
+                    if let Err(error) = result {
+                        apply_session_chat_event(
+                            &mut app, live_area, &mut interrupt,
+                            gremlins::events::EventKind::Error { message: error, turn: None },
+                            tag["turn"].as_str().map(str::to_owned), None,
+                        )?;
+                    }
+                }
+                Some("model") => {
+                let Some(query_target) = decode_target(&tag["target"]) else { continue; };
+                let result = result.and_then(|resp| parse_chat_model(&resp));
+                if query_target != app.session_chat_target() {
+                    log::debug!("dropping stale chat_model query");
                     continue;
                 }
                 match result {
-                    Ok(model) => app.chat_model = model,
+                    Ok(model) => {
+                        let target = app.session_chat_target();
+                        live_area.set_target_chat_model(&target, model.clone());
+                        if app.selected_target == target {
+                            app.chat_model = model;
+                        }
+                    },
                     Err(e) => log::debug!("chat_model query failed: {e}"),
                 }
             }
 
-            // ── Status resync after event_lagged / ShowRuns ─
-            Some((runs, generation)) = status_rx.recv() => {
-                // Drop stale responses — a newer fetch already superseded this one,
-                // or a lifecycle event (RunStarted / RunRemoved) invalidated the
-                // snapshot.
-                if generation != status_generation {
-                    continue;
-                }
-                // Prune entries that are no longer in the daemon's ls output
-                // (gremlins rm'd from another terminal, etc.). Always compute
-                // the ID difference — equal row counts do not guarantee
-                // matching IDs. Collect first to avoid borrow conflicts with
-                // the per-run loop below.
-                let live_ids: std::collections::HashSet<&str> =
-                    runs.iter().map(|r| r.id.as_str()).collect();
-                let stale: Vec<String> = app
-                    .active_runs
-                    .keys()
-                    .filter(|id| !live_ids.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                for id in &stale {
-                    if app.watch_following.as_deref() == Some(id.as_str()) {
-                        close_watch_follow(&mut app, live_area, &mut watch_follow_handle);
-                    }
-                    app.on_run_removed(id);
-                }
-                for r in runs {
-                    app.update_run_status(&r.id, &r.status);
-                    // When a run became terminal during broadcast lag its
-                    // last TokenUsage may be permanently skipped. The
-                    // persisted cost and usage carried by the ls response
-                    // repair the /watch columns.
-                    if r.status == "done" || r.status == "failed" || r.status == "stopped" {
-                        app.on_token_usage(
-                            r.id,
-                            r.prompt_tokens,
-                            r.completion_tokens,
-                            r.reasoning_tokens,
-                            r.cached_input_tokens,
-                            r.cache_creation_input_tokens,
-                            r.turns.unwrap_or(0),
-                            r.cost_usd,
-                            r.last_prompt_tokens,
-                            r.last_cached_input_tokens,
-                        );
-                    }
-                }
-            }
 
-            // ── Socket-op results ─────────────────────────────
-            Some(lines) = result_rx.recv() => {
-                live_area.push_transcript_block(lines);
-            }
-
-            // ── Chat events ────────────────────────────────
-            Some((event, turn)) = chat_rx.recv() => {
-                // All chat events belong to the home conversation target
-                // regardless of which target is currently selected for
-                // display. Stage-execution targets only receive explicit
-                // stage-stream events.
-                let home = Target::Home;
-
-                // Drop events that belong to a superseded turn (a turn that
-                // was cancelled by Esc or replaced by a newer submit).
-                // TaskProgress events are keyed by parent tool-call id, not by
-                // turn, and are handled before the turn filter below.
-                if let gremlins_magic_bus::EventKind::TaskProgress { parent_id, chain, kind, call, reasoning, text, stats, totals, .. } = &event {
-                    log::debug!(
-                        "TaskProgress parent_id={parent_id} kind={kind} chain={chain} reasoning_len={} text_len={}",
-                        reasoning.len(), text.len()
-                    );
-                    let stats_json = stats.as_ref().map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                    let totals_json = totals.as_ref().map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                    live_area.with_target_transcript(&home, |transcript, _reasoning| {
-                        transcript.push_task_progress(parent_id, kind, call, reasoning, text, stats_json.as_ref(), totals_json.as_ref());
+                Some("control") => {
+                    let Some(target) = decode_target(&tag["target"]) else { continue; };
+                    let execution = Some(crate::daemon_client::Execution {
+                        run_id: tag["execution"]["run_id"].as_str().unwrap_or_default().to_owned(),
+                        stage_run_id: tag["execution"]["stage_run_id"].as_str().unwrap_or_default().to_owned(),
+                        nonce: tag["execution"]["nonce"].as_u64().unwrap_or_default(),
                     });
-                    continue;
+                    let error = result.err();
+                    let frame = AttachmentFrame {
+                        generation: tag["generation"].as_u64().unwrap_or_default(), target, execution,
+                        value: serde_json::json!({"_control_receipt":true,"command":tag["command"],"error":error}),
+                    };
+                    apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
                 }
-                let event_turn = turn.clone();
-                match (&active_turn, &event_turn) {
-                    (Some(active), Some(ev)) if active != ev => {
-                        log::debug!("dropping stale chat event for turn {ev} (active {active})");
-                        continue;
+                Some("delivery") => {
+                    let Some(id) = tag["id"].as_u64() else { continue; };
+                    if let Some(receipt) = app.finish_delivery(id, result.map(|_| ())) {
+                        screen_app::show_receipt(live_area, &app, receipt);
                     }
-                    // No active turn means `/clear` or Esc has retired the
-                    // conversation; any queued turn-tagged terminal events
-                    // belong to the dead session and must not be applied.
-                    // Exception: events for a recently-interrupted turn
-                    // (from a hard-cancel escalation) are allowed through.
-                    (None, Some(ev))
-                        if interrupted_turn.as_deref() != Some(ev.as_str()) =>
-                    {
-                        log::debug!("dropping retired-session chat event for turn {ev}");
-                        continue;
-                    }
-                    _ => {}
                 }
-
-                match event {
-                    gremlins_magic_bus::EventKind::StreamChunk { text, .. } => {
-                        log::debug!("StreamChunk len={}", text.len());
-                        live_area.with_target_transcript(&home, |transcript, _| {
-                            transcript.push_response(&text);
-                        });
+                Some("socket") => {
+                    let lines = match result {
+                        Ok(resp) => format_socket_response(tag["op"].as_str().unwrap_or_default(), &resp),
+                        Err(e) => vec![format!("error: {e}")],
+                    };
+                    if let Some(target) = decode_target(&tag["target"]) {
+                        live_area.with_target_transcript(&target, |transcript, _| transcript.push_transcript_block(lines));
                     }
-                    gremlins_magic_bus::EventKind::ReasoningChunk { text, .. } => {
-                        log::debug!("ReasoningChunk len={}", text.len());
-                        live_area.with_target_transcript(&home, |_, reasoning| {
-                            if reasoning.title_is_empty() {
-                                reasoning.set_title(REASONING_PLACEHOLDER_TITLE);
-                            }
-                            reasoning.push_text(&text);
-                        });
-                    }
-                    gremlins_magic_bus::EventKind::ToolOutputChunk { id, name, call, text, .. } => {
-                        log::debug!(
-                            "ToolOutputChunk id={id} name={name} call={call} len={}",
-                            text.len()
-                        );
-                        live_area.with_target_transcript(&home, |transcript, _| {
-                            transcript.push_tool_output_chunk(&id, &call, &text);
-                        });
-                    }
-                    gremlins_magic_bus::EventKind::ToolResult { id, name: _, call, output, .. } => {
-                        log::debug!(
-                            "ToolResult id={id} output_len={}",
-                            output.len()
-                        );
-                        // All tools participate uniformly in the transcript.
-                        live_area.with_target_transcript(&home, |transcript, _| {
-                            transcript.commit_tool_result(&id, &call);
-                        });
-                    }
-                    gremlins_magic_bus::EventKind::TurnComplete { turn, text, tool_calls, stats, totals } => {
-                        log::debug!("TurnComplete text_len={} tool_calls={:?}", text.len(), tool_calls);
-                        live_area.with_target_transcript(&home, |transcript, reasoning| {
-                            transcript.clear_tool_output();
-                            transcript.reconcile_response(&text);
-                            transcript.reconcile_tool_calls(&tool_calls);
-                            let turn_num = turn;
-                            let stats_json = stats.as_ref().map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                            let totals_json = totals.as_ref().map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                            reasoning.set_title(&stats_title(turn_num, stats_json.as_ref(), totals_json.as_ref()));
-                        });
-                    }
-                    gremlins_magic_bus::EventKind::Done { text, summary, .. } => {
-                        log::debug!("Done text_len={} summary_len={} has_current_turn={}",
-                            text.len(), summary.len(), live_area.target_has_current_turn(&home));
-                        if !live_area.target_has_current_turn(&home) {
-                            log::debug!("Done SKIPPED — no current turn");
-                            continue;
-                        }
-                        // Update the home target's transcript.
-                        live_area.with_target_transcript(&home, |transcript, reasoning| {
-                            if transcript.response_is_empty() && !text.is_empty() {
-                                transcript.replace_response(&text);
-                            }
-                            if !summary.is_empty() && summary != text {
-                                transcript.push_response("\n\n");
-                                transcript.push_response(&summary);
-                            }
-                            // Relabel the live stats header.
-                            let new_title = reasoning
-                                .title()
-                                .map(|t| t.replacen(REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE, 1));
-                            if let Some(new_title) = new_title {
-                                reasoning.set_title(&new_title);
-                            }
-                            let stream = std::mem::replace(reasoning, new_reasoning_band());
-                            let had_turn = transcript.has_current_turn();
-                            transcript.finish_turn();
-                            if had_turn {
-                                transcript.commit_reasoning_title(stream);
-                            }
-                            transcript.clear_tool_output();
-                        });
-
-                        app.active_request = false;
-                        live_area.set_target_active_request(&home, false);
-                        active_turn = None;
-
-                        // Repaint immediately so the finished response text
-                        // and Done summary are visible without waiting for the
-                        // next input event.
-                        live_area.compose(&app)?;
-                    }
-                    gremlins_magic_bus::EventKind::Ended { reason, .. } => {
-                        if !live_area.target_has_current_turn(&home) {
-                            continue;
-                        }
-                        app.active_request = false;
-                        live_area.set_target_active_request(&home, false);
-                        let msg = format!("chat ended: {reason}");
-                        live_area.with_target_transcript(&home, |transcript, reasoning| {
-                            let had_turn = transcript.has_current_turn();
-                            let stream = std::mem::replace(reasoning, new_reasoning_band());
-                            transcript.finish_turn();
-                            transcript.clear_tool_output();
-                            if had_turn {
-                                transcript.commit_reasoning_title(stream);
-                            }
-                            transcript.push_transcript_line(msg);
-                        });
-
-                        // When the turn was soft-interrupted, keep the
-                        // turn id alive so a second ESC within the
-                        // double-press window can escalate to a hard
-                        // cancel that cleans up the partial artifact
-                        // and the interrupt flag.
-                        if reason == "interrupted" {
-                            interrupted_turn = active_turn.take();
-                        } else {
-                            active_turn = None;
-                            // Also clear a lingering interrupted turn
-                            // when a hard-cancel escalation completes.
-                            interrupted_turn = None;
-                        }
-
-                        // Repaint immediately so the ended state is visible
-                        // without waiting for the next input event.
-                        live_area.compose(&app)?;
-                    }
-                    gremlins_magic_bus::EventKind::Error { message: msg, .. } => {
-                        if !live_area.target_has_current_turn(&home) {
-                            continue;
-                        }
-                        app.active_request = false;
-                        live_area.set_target_active_request(&home, false);
-                        active_turn = None;
-                        let full = format!("chat error: {msg}");
-                        live_area.with_target_transcript(&home, |transcript, reasoning| {
-                            let stream = std::mem::replace(reasoning, new_reasoning_band());
-                            let had_turn = transcript.has_current_turn();
-                            transcript.finish_turn();
-                            if had_turn {
-                                transcript.commit_reasoning_title(stream);
-                            }
-                            transcript.clear_tool_output();
-                            transcript.push_transcript_line(full);
-                        });
-
-                        // Repaint immediately so the error state is visible
-                        // without waiting for the next input event.
-                        live_area.compose(&app)?;
-                    }
-                    gremlins_magic_bus::EventKind::SystemWarning { message: msg, .. } => {
-                        if !live_area.target_has_current_turn(&home) {
-                            continue;
-                        }
-                        let full = format!("⚠ {msg}");
-                        live_area.with_target_transcript(&home, |transcript, _| {
-                            transcript.push_transcript_line(full);
-                        });
-                    }
-                    gremlins_magic_bus::EventKind::TaskProgress { .. } => unreachable!("handled above"),
-                    _ => {}
                 }
-            }
-
-            // ── Debug session events ──────────────────────────
-            Some(event) = recv_debug(&mut debug_evt_rx) => {
-                match event {
-                    DebugEvent::Attached { id, nonce } => {
-                        log::debug!("debug: attached to {id} (nonce {nonce})");
-                        live_area.push_debug_output(format!("attached to gremlin {id}"));
-                    }
-                    DebugEvent::Ready { id } => {
-                        live_area.mark_debug_ready();
-                        live_area.push_debug_output(format!("connected to gremlin {id}"));
-                    }
-                    DebugEvent::TurnComplete { text, tool_calls, stats, total } => {
-                        if !text.is_empty() {
-                            live_area.push_debug_output(text);
-                        }
-                        for tc in &tool_calls {
-                            live_area.push_debug_output(format!("  [tool: {tc}]"));
-                        }
-                        let summary = crate::tui::usage_title_part(stats.as_ref(), total.as_ref());
-                        live_area.push_debug_output(
-                            format!("debug: turn complete · {summary} — agent paused"),
-                        );
-                    }
-                    DebugEvent::Done { text } => {
-                        if !text.is_empty() {
-                            live_area.push_debug_output(text);
-                        }
-                        live_area.push_debug_output("debug: agent called Done".to_string());
-                        live_area.set_debug_connected(false);
-                        debug_task = None;
-                        debug_cmd_tx = None;
-                        debug_evt_rx = None;
-                    }
-                    DebugEvent::Ended { reason } => {
-                        live_area.push_debug_output(format!("debug: session ended ({reason})"));
-                        live_area.set_debug_connected(false);
-                        debug_task = None;
-                        debug_cmd_tx = None;
-                        debug_evt_rx = None;
-                    }
-                    DebugEvent::StreamChunk { text } => {
-                        live_area.push_debug_output(text);
-                    }
-                    DebugEvent::ReasoningChunk { text } => {
-                        live_area.push_debug_output(text);
-                    }
-                    DebugEvent::ToolOutputChunk { id, name, output } => {
-                        log::debug!(
-                            "debug ToolOutputChunk id={id} name={name} len={}",
-                            output.len()
-                        );
-                        // The debug socket and the chat stream are
-                        // independent: do NOT route these into the chat
-                        // transcript's live tool slot (which is occluded, or
-                        // worse — a background chat turn would commit the
-                        // debug call into its tool segment). Debug shows
-                        // final results via `ToolResult` below instead.
-                    }
-                    DebugEvent::ToolResult { name, output } => {
-                        live_area.push_debug_output(format!("[tool: {name}] {output}"));
-                    }
-                    DebugEvent::Error(msg) => {
-                        live_area.push_debug_output(format!("debug: error: {msg}"));
-                    }
-                    DebugEvent::Ignored => {}
-                    DebugEvent::Disconnected => {
-                        live_area.push_debug_output("debug: disconnected".to_string());
-                        live_area.set_debug_connected(false);
-                        debug_task = None;
-                        debug_cmd_tx = None;
-                        debug_evt_rx = None;
-                    }
+                _ => {}
+                }
+                }
                 }
             }
         }
@@ -3008,23 +2575,12 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
     // The daemon owns the conversation; nothing to commit on exit.
     app.active_request = false;
 
-    // Abort any lingering log follow on exit.
-    if let Some(handle) = log_follow_handle.take() {
-        handle.abort();
-    }
-
-    // Abort any lingering watch follow on exit.
+    // Close any lingering watch subscription on exit.
     if let Some(handle) = watch_follow_handle.take() {
-        handle.abort();
+        session.close_subscription(handle).await;
     }
 
-    // Abort any lingering debug session on exit.
-    if let Some(handle) = debug_task.take() {
-        handle.abort();
-    }
-
-    // Close the persistent socket connection.
-    client.shutdown().await;
+    attachment.invalidate(&mut app);
 
     Ok(())
 }
@@ -3032,6 +2588,16 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // Response formatting (mirrors the CLI output for each op)
 // ---------------------------------------------------------------------------
+
+fn format_log_end(end: crate::daemon_client::End) -> String {
+    match end {
+        crate::daemon_client::End::Finished(code) => {
+            let code = code.map_or_else(|| "unknown".into(), |code| code.to_string());
+            format!("[run finished (exit {code})]")
+        }
+        crate::daemon_client::End::Error(error) => format!("error: {error}"),
+    }
+}
 
 fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
@@ -3043,10 +2609,6 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 
     match op {
-        "ls" => format_ls_response(resp),
-        "info" => {
-            vec![serde_json::to_string_pretty(resp).unwrap_or_else(|_| format!("{resp:#?}"))]
-        }
         "stop" => {
             let id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -3107,165 +2669,425 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     }
 }
 
-pub(crate) fn format_token_count(v: Option<u64>) -> String {
-    match v {
-        Some(n) => {
-            let s = n.to_string();
-            let mut result = String::new();
-            for (i, c) in s.chars().rev().enumerate() {
-                if i > 0 && i % 3 == 0 {
-                    result.push(',');
-                }
-                result.push(c);
-            }
-            result.chars().rev().collect()
-        }
-        None => "-".to_string(),
-    }
-}
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
 
-pub(crate) fn format_cache_pct(prompt: Option<u64>, cached: Option<u64>) -> String {
-    match (prompt, cached) {
-        (Some(p), Some(c)) if p > 0 => format!("{:.0}%", (c as f64 / p as f64) * 100.0),
-        _ => "-".to_string(),
-    }
-}
+    // State/retry, transport reconnects, and widget layout are covered by their owners.
+    type TestArea = LiveArea<ratatui::backend::TestBackend>;
 
-pub(crate) fn format_cost_usd(v: Option<f64>) -> String {
-    match v {
-        Some(c) => format!("${c:.4}"),
-        None => "-".to_string(),
-    }
-}
-
-fn format_ls_response(resp: &serde_json::Value) -> Vec<String> {
-    const LAUNCH_COL: usize = 5;
-    const COL_GAP: usize = 2;
-    /// The transcript widget reserves a one-cell left margin, so /ls rows
-    /// have one fewer usable column than the full terminal width.
-    const TRANSCRIPT_MARGIN: usize = 1;
-
-    let gremlins = match resp.get("gremlins").and_then(|v| v.as_array()) {
-        Some(g) => g,
-        None => return vec!["(no gremlins)".to_string()],
-    };
-
-    let headers = [
-        "ID",
-        "STATUS",
-        "STAGE",
-        "DATE",
-        "PROJECT",
-        "LAUNCH",
-        "TOKENS IN",
-        "TOKENS OUT",
-        "REASONING",
-        "CACHE",
-        "COST",
-    ];
-    let mut rows: Vec<Vec<String>> = Vec::new();
-
-    for entry in gremlins {
-        let prompt_tokens = entry.get("prompt_tokens").and_then(|v| v.as_u64());
-        let completion_tokens = entry.get("completion_tokens").and_then(|v| v.as_u64());
-        let reasoning_tokens = entry.get("reasoning_tokens").and_then(|v| v.as_u64());
-        let cached_input_tokens = entry.get("cached_input_tokens").and_then(|v| v.as_u64());
-        let cost_usd = entry.get("cost_usd").and_then(|v| v.as_f64());
-
-        rows.push(vec![
-            entry
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("stage")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("started_at")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("project")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            entry
-                .get("launch")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            format_token_count(prompt_tokens),
-            format_token_count(completion_tokens),
-            format_token_count(reasoning_tokens),
-            format_cache_pct(prompt_tokens, cached_input_tokens),
-            format_cost_usd(cost_usd),
-        ]);
+    fn passive_fixture() -> (App, TestArea, Attachment, Target) {
+        let mut app = App::new();
+        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
+        let target = Target::Run {
+            run_id: "run".into(),
+        };
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
+        let attachment = Attachment {
+            target: Some(target.clone()),
+            ..Default::default()
+        };
+        (app, live, attachment, target)
     }
 
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
-
-    let mut widths = display::compute_display_widths(&headers, &rows);
-
-    // When stdout is a terminal, fit the LAUNCH column within the terminal
-    // width so the table never wraps. The transcript widget reserves a
-    // one-cell left margin, so subtract it from the raw terminal width.
-    let term_width = if std::io::stdout().is_terminal() {
-        crossterm::terminal::size()
-            .ok()
-            .map(|(cols, _)| (cols as usize).saturating_sub(TRANSCRIPT_MARGIN))
-    } else {
-        None
-    };
-    display::clamp_launch_column(&mut widths, &mut rows, LAUNCH_COL, COL_GAP, term_width);
-
-    let mut lines: Vec<String> = Vec::new();
-
-    let header_line = headers
-        .iter()
+    #[test]
+    fn aggregate_sibling_completion_and_reset_are_isolated() {
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
+        let b = Target::Invocation {
+            run_id: "run".into(),
+            stage: "review".into(),
+            stage_run_id: "b".into(),
+        };
+        for (index, (invocation, kind, text)) in [
+            ("a", "stream_chunk", "alpha"),
+            ("b", "stream_chunk", "beta"),
+            ("a", "done", "alpha"),
+            ("a", "stream_reset", ""),
+            ("b", "done", "beta"),
+        ]
+        .into_iter()
         .enumerate()
-        .map(|(i, h)| {
-            let w = widths.get(i).copied().unwrap_or(0);
-            display::pad_to_display_width(h, w)
-        })
-        .collect::<Vec<_>>()
-        .join("  ");
-    lines.push(header_line);
-
-    for row in &rows {
-        let line = row
-            .iter()
-            .enumerate()
-            .map(|(i, cell)| {
-                let w = widths.get(i).copied().unwrap_or(0);
-                display::pad_to_display_width(cell, w)
-            })
-            .collect::<Vec<_>>()
-            .join("  ");
-        lines.push(line);
+        {
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                serde_json::json!({
+                    "type":kind, "text":text, "run_id":"run", "stage":"review",
+                    "stage_run_id":invocation
+                }),
+            );
+            if matches!(index, 1 | 2 | 4) {
+                for expected in ["alpha", "beta"] {
+                    assert_count(&mut live, &app, expected, 1);
+                }
+            }
+            if invocation == "a" && kind != "stream_chunk" {
+                live.with_invocation_transcript(&target, &b, |transcript, _| {
+                    assert_eq!(transcript.response_accumulator(), "beta");
+                });
+            }
+        }
     }
 
-    lines
+    #[test]
+    fn exec_output_records_restore_newlines_including_empty_records() {
+        let (_, mut live, _, target) = passive_fixture();
+        for (text, stderr) in [
+            ("first", false),
+            ("", false),
+            ("second", false),
+            ("failure", true),
+            ("", true),
+        ] {
+            render_execution_frame(
+                &mut live,
+                &target,
+                &serde_json::json!({"type":"exec_output", "text":text, "is_stderr":stderr}),
+            );
+        }
+        assert_eq!(
+            live.response_text(),
+            "first\n\nsecond\nstderr: failure\nstderr: \n"
+        );
+    }
+
+    #[test]
+    fn exact_agent_selection_pins_native_address_but_exec_does_not() {
+        let mut app = App::new();
+        let mut attachment = Attachment::default();
+        let mut execution = app::LiveExecution {
+            run_id: "run".into(),
+            stage: "work".into(),
+            stage_type: "agent".into(),
+            stage_run_id: "exact".into(),
+        };
+        let target = execution.target();
+        app.live_executions.insert("key".into(), execution.clone());
+        pin_exact_execution(&mut app, &target, &mut attachment);
+        assert_eq!(attachment.execution.as_ref().unwrap().stage_run_id, "exact");
+        assert_eq!(
+            app.conversation_status(&target),
+            ConversationStatus::Running
+        );
+        app.set_conversation_status(target.clone(), ConversationStatus::Paused);
+        pin_exact_execution(&mut app, &target, &mut attachment);
+        assert_eq!(app.conversation_status(&target), ConversationStatus::Paused);
+        execution.stage_type = "exec".into();
+        app.live_executions.insert("key".into(), execution);
+        pin_exact_execution(&mut app, &target, &mut attachment);
+        assert!(attachment.execution.is_none());
+        assert_eq!(
+            app.conversation_status(&target),
+            ConversationStatus::ReadOnly
+        );
+    }
+
+    #[test]
+    fn control_receipt_survives_attachment_invalidation() {
+        let (mut app, mut live, mut attachment, origin) = passive_fixture();
+        let execution = crate::daemon_client::Execution {
+            run_id: "run".into(),
+            stage_run_id: "execution".into(),
+            nonce: 1,
+        };
+        attachment.execution = Some(execution.clone());
+        app.conversations
+            .set_execution(origin.clone(), Some(execution.clone()));
+        app.replace_input("native correction");
+        let ComposerAction::Correction {
+            id,
+            execution: addressed,
+            text,
+        } = app.conversations.submit(&origin, &app.input)
+        else {
+            panic!("expected native correction");
+        };
+        assert_eq!(addressed, execution);
+        assert_eq!(text, "native correction");
+        app.replace_input("origin draft");
+        attachment.invalidate(&mut app);
+        let selected = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, selected.clone());
+        app.replace_input("current draft");
+        let frame = AttachmentFrame {
+            generation: u64::MAX,
+            target: origin.clone(),
+            execution: None,
+            value: serde_json::json!({
+                "_control_receipt":true, "command":"continue", "error":"cannot continue"
+            }),
+        };
+        apply_attachment_frame(&mut app, &mut live, &mut attachment, frame);
+        assert_eq!(app.selected_target, selected);
+        assert_eq!(app.input.text(), "current draft");
+        assert!(!rendered_attachment(&mut live, &app).contains("continue failed"));
+        let receipt = app
+            .finish_delivery(id, Ok(()))
+            .expect("control error must not consume the native receipt");
+        assert_eq!(receipt.target, origin);
+        assert!(receipt.text.contains("native correction"));
+        assert_eq!(receipt.result, Ok(()));
+        assert!(app.finish_delivery(id, Ok(())).is_none());
+        assert_eq!(app.selected_target, selected);
+        assert_eq!(app.input.text(), "current draft");
+        screen_app::select_conversation(&mut live, &mut app, origin);
+        assert_eq!(app.input.text(), "origin draft");
+        assert_count(&mut live, &app, "continue failed: cannot continue", 1);
+    }
+
+    fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
+        screen_app::compose(live, app, None).unwrap();
+        let buffer = live.backend().buffer();
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn assert_count(live: &mut TestArea, app: &App, text: &str, count: usize) {
+        let rendered = rendered_attachment(live, app);
+        assert_eq!(rendered.matches(text).count(), count, "{text}: {rendered}");
+    }
+
+    fn passive_frame(
+        app: &mut App,
+        live: &mut TestArea,
+        attachment: &mut Attachment,
+        value: serde_json::Value,
+    ) {
+        let mut value = value;
+        value["_passive_watch"] = serde_json::json!(true);
+        let frame = AttachmentFrame {
+            generation: attachment.generation,
+            target: attachment.target.clone().unwrap(),
+            execution: None,
+            value,
+        };
+        apply_attachment_frame(app, live, attachment, frame);
+    }
+
+    #[test]
+    fn passive_siblings_are_rejected_and_selector_routing_is_preserved() {
+        let (mut app, mut live, mut attachment, selector) = passive_fixture();
+        let event = serde_json::json!({
+            "type":"exec_output", "run_id":"run", "stage":"review",
+            "stage_run_id":"execution", "text":"routed-token "
+        });
+        let identity = watch_frame_target(&event).unwrap();
+        passive_frame(&mut app, &mut live, &mut attachment, event.clone());
+        attachment.invalidate(&mut app);
+        screen_app::select_conversation(&mut live, &mut app, identity.clone());
+        attachment.target = Some(identity.clone());
+        passive_frame(&mut app, &mut live, &mut attachment, event.clone());
+        assert_count(&mut live, &app, "routed-token", 2);
+        passive_frame(&mut app, &mut live, &mut attachment, event.clone());
+        assert_count(&mut live, &app, "routed-token", 3);
+        let mut sibling = event.clone();
+        sibling["stage_run_id"] = serde_json::json!("sibling");
+        passive_frame(&mut app, &mut live, &mut attachment, sibling);
+        assert_count(&mut live, &app, "routed-token", 3);
+        attachment.invalidate(&mut app);
+        attachment.target = Some(selector.clone());
+        screen_app::select_conversation(&mut live, &mut app, selector.clone());
+        passive_frame(&mut app, &mut live, &mut attachment, event);
+        assert_count(&mut live, &app, "routed-token", 2);
+        screen_app::select_conversation(&mut live, &mut app, identity);
+        assert_count(&mut live, &app, "routed-token", 4);
+    }
+
+    #[test]
+    fn passive_reconnect_notices_render_in_transcript() {
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
+        screen_app::select_conversation(&mut live, &mut app, target);
+
+        for (kind, message) in [
+            ("reconnecting", "retrying connection"),
+            ("reconnected", "connection restored"),
+        ] {
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                serde_json::json!({"type":kind, "message":message}),
+            );
+            assert_count(&mut live, &app, &format!("watch {kind}: {message}"), 1);
+        }
+    }
+
+    #[test]
+    fn passive_boundaries_update_lifecycle_immediately() {
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
+        let boundary = serde_json::json!({
+            "type":"stage_boundary", "run_id":"run", "stage":"review",
+            "stage_run_id":"execution", "stage_type":"exec", "active":true
+        });
+        for _ in 0..2 {
+            passive_frame(&mut app, &mut live, &mut attachment, boundary.clone());
+            assert_eq!(app.live_executions.len(), 1);
+            let mut ended = boundary.clone();
+            ended["active"] = serde_json::json!(false);
+            passive_frame(&mut app, &mut live, &mut attachment, ended);
+            assert!(app.live_executions.is_empty());
+            attachment.invalidate(&mut app);
+            attachment.target = Some(target.clone());
+        }
+        assert_count(&mut live, &app, "stage review: started", 2);
+    }
+
+    #[test]
+    fn execution_frames_dispatch_progress_tools_and_completion() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        let target = Target::Invocation {
+            run_id: "run".into(),
+            stage: "review".into(),
+            stage_run_id: "execution".into(),
+        };
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
+        attachment.target = Some(target.clone());
+        passive_frame(
+            &mut app,
+            &mut live,
+            &mut attachment,
+            serde_json::json!({
+                "run_id":"run", "stage":"review", "stage_run_id":"execution",
+                "type":"task_progress", "parent_id":"task-1", "kind":"Scout",
+                "call":"Task(inspect)", "reasoning":"checking routing\n", "text":"progress body\n"
+            }),
+        );
+        let progress = rendered_attachment(&mut live, &app);
+        for text in ["Scout: Task(inspect)", "checking routing", "progress body"] {
+            assert!(progress.contains(text), "{progress}");
+        }
+        for value in [
+            serde_json::json!({"type":"tool_output_chunk", "id":"call-1", "call":"Bash(echo hello)", "text":"tool tail"}),
+            serde_json::json!({"type":"tool_result", "id":"call-1", "call":"Bash(echo hello)", "output":"not the title"}),
+            serde_json::json!({"type":"stream_chunk", "text":"answer body"}),
+            serde_json::json!({"type":"turn_complete", "text":"answer body", "tool_calls":["Bash(echo hello)"], "turn":1}),
+            serde_json::json!({"type":"done", "text":"answer body", "summary":"distinct summary"}),
+        ] {
+            render_execution_frame(&mut live, &target, &value);
+        }
+        for text in [
+            "answer body",
+            "distinct summary",
+            "Bash(echo hello)",
+            "tool tail",
+        ] {
+            assert_count(&mut live, &app, text, 1);
+        }
+        assert!(!rendered_attachment(&mut live, &app).contains("not the title"));
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::presentation::usage_title_part;
+
     use super::{
         build_chat_request, compact_tokens, ctrl_c_should_quit, format_cache_pct, format_cost_usd,
-        format_ls_response, format_socket_response, format_token_count, interrupt_press,
-        stats_title, usage_field, usage_title_part, watch_key_action, App, InterruptAction, Screen,
-        WatchKeyAction,
+        format_socket_response, format_token_count, interrupt_press, screen_app, stats_title,
+        usage_field, watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn watch_seed_owners_tracks_live_owners_and_clears_stale_selector() {
+        use super::{watch_seed_owners, Attachment, Target};
+
+        let run = |id: &str| Target::Run { run_id: id.into() };
+        let mut attachment = Attachment {
+            subscription: Some(1),
+            target: Some(run("A")),
+            ..Default::default()
+        };
+        let mut selector = Some((2, run("B")));
+        let owners = watch_seed_owners(&attachment, Some(2), &mut selector).collect::<Vec<_>>();
+        assert_eq!(owners, vec![(1, run("A")), (2, run("B"))]);
+        assert_eq!(selector, Some((2, run("B"))));
+
+        let owners = watch_seed_owners(&attachment, Some(3), &mut selector).collect::<Vec<_>>();
+        assert_eq!(owners, vec![(1, run("A"))]);
+        assert!(selector.is_none());
+
+        selector = Some((2, run("B")));
+        let owners = watch_seed_owners(&attachment, None, &mut selector).collect::<Vec<_>>();
+        assert_eq!(owners, vec![(1, run("A"))]);
+        assert!(selector.is_none());
+
+        attachment.subscription = None;
+        assert_eq!(
+            watch_seed_owners(&attachment, None, &mut selector).count(),
+            0
+        );
+        attachment.subscription = Some(1);
+        attachment.target = None;
+        assert_eq!(
+            watch_seed_owners(&attachment, None, &mut selector).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn slash_socket_operations_use_typed_requests() {
+        use super::typed_socket_operation;
+        use crate::daemon_client::SessionRequest;
+        use serde_json::json;
+        for op in ["ls", "info", "status"] {
+            assert_eq!(
+                typed_socket_operation(op, &json!({"id":"run"}))
+                    .err()
+                    .unwrap(),
+                format!("/{op} is not supported by the session API")
+            );
+        }
+        assert!(matches!(
+            typed_socket_operation("model", &json!({})),
+            Ok(SessionRequest::Model)
+        ));
+        assert!(
+            matches!(typed_socket_operation("model", &json!({"model":"test"})),
+            Ok(SessionRequest::SetModel { model }) if model == "test")
+        );
+        assert!(
+            matches!(typed_socket_operation("stop", &json!({"id":"run"})),
+            Ok(SessionRequest::Stop { id }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("resume", &json!({"id":"run"})),
+            Ok(SessionRequest::Resume { id }) if id == "run")
+        );
+        assert!(matches!(
+            typed_socket_operation("compact", &json!({})),
+            Ok(SessionRequest::Compact)
+        ));
+        assert!(matches!(
+            typed_socket_operation("model", &json!({"clear":true})),
+            Ok(SessionRequest::ClearModel)
+        ));
+        assert!(
+            matches!(typed_socket_operation("rm", &json!({"id":"run", "purge":true})),
+            Ok(SessionRequest::Remove { id, purge: true }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("artifact", &json!({"id":"run", "list":true})),
+            Ok(SessionRequest::Artifact { id, uri: None, json_path: None }) if id == "run")
+        );
+        assert!(
+            matches!(typed_socket_operation("artifact", &json!({"id":"run", "artifact":"artifact://result", "json_path":"$.value"})),
+            Ok(SessionRequest::Artifact { id, uri: Some(uri), json_path: Some(path) })
+                if id == "run" && uri == "artifact://result" && path == "$.value")
+        );
+        assert!(matches!(
+            typed_socket_operation("config", &json!({})),
+            Ok(SessionRequest::Config)
+        ));
+        assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
+        assert!(typed_socket_operation("stop", &json!({})).is_err());
+    }
 
     #[test]
     fn stats_title_formats_compact_token_cache_summary() {
@@ -3533,13 +3355,36 @@ mod tests {
         assert_eq!(lines, vec!["chat model: not configured".to_string()]);
     }
 
+    #[tokio::test]
+    async fn enrichment_preserves_prompt_environment_context_and_skills() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("Cargo.toml"), "").unwrap();
+        let root = project.path().to_string_lossy().into_owned();
+        let request =
+            super::enrich_chat_request("hello".into(), root.clone(), vec!["pdf".into()]).await;
+        assert_eq!(request["text"], "hello");
+        assert_eq!(request["project_root"], root);
+        assert_eq!(request["skills"], serde_json::json!(["pdf"]));
+        assert!(request["context"]
+            .as_str()
+            .unwrap()
+            .contains("Rust (Cargo)"));
+        let env = request["env"].as_object().unwrap();
+        assert_eq!(
+            env["GREMLINS_COMPACTION_THRESHOLD_TOKENS"],
+            std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
+                .unwrap_or_else(|_| u64::MAX.to_string())
+        );
+        assert!(request.get("turn").is_none());
+    }
+
     #[test]
     fn chat_request_carries_project_root() {
         let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
-        let req = build_chat_request("push this branch", "3", "/home/user/proj", "", &env, &[]);
+        let req = build_chat_request("push this branch", "/home/user/proj", "", &env, &[]);
         assert_eq!(req["op"], "chat");
         assert_eq!(req["text"], "push this branch");
-        assert_eq!(req["turn"], "3");
+        assert!(req.get("turn").is_none());
         assert_eq!(req["project_root"], "/home/user/proj");
         assert_eq!(req["env"]["PATH"], "/usr/bin");
         assert!(req.get("id").is_none());
@@ -3548,7 +3393,7 @@ mod tests {
     #[test]
     fn chat_request_does_not_carry_a_gremlin_id() {
         let env = HashMap::new();
-        let req = build_chat_request("hi", "2", "/p", "", &env, &[]);
+        let req = build_chat_request("hi", "/p", "", &env, &[]);
         assert!(req.get("id").is_none());
         assert_eq!(req["project_root"], "/p");
     }
@@ -3556,7 +3401,7 @@ mod tests {
     #[test]
     fn chat_request_keeps_context_separate_from_text() {
         let env = HashMap::new();
-        let req = build_chat_request("hello", "1", "/p", "Current branch: main", &env, &[]);
+        let req = build_chat_request("hello", "/p", "Current branch: main", &env, &[]);
         assert_eq!(req["text"], "hello");
         assert_eq!(req["context"], "Current branch: main");
     }
@@ -3564,7 +3409,7 @@ mod tests {
     #[test]
     fn chat_request_omits_empty_context() {
         let env = HashMap::new();
-        let req = build_chat_request("hello", "1", "/p", "", &env, &[]);
+        let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert!(req.get("context").is_none());
         assert_eq!(req["text"], "hello");
     }
@@ -3573,11 +3418,11 @@ mod tests {
     fn chat_request_always_includes_skills_array() {
         let env = HashMap::new();
         // Skills present.
-        let req = build_chat_request("hello", "1", "/p", "", &env, &["pdf".to_string()]);
+        let req = build_chat_request("hello", "/p", "", &env, &["pdf".to_string()]);
         assert_eq!(req["skills"].as_array().unwrap().len(), 1);
         assert_eq!(req["skills"][0], "pdf");
         // Skills empty (so /clear resets the daemon).
-        let req = build_chat_request("hello", "1", "/p", "", &env, &[]);
+        let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert_eq!(req["skills"].as_array().unwrap().len(), 0);
     }
 
@@ -3606,6 +3451,146 @@ mod tests {
     }
 
     // ── interrupt_press ──
+
+    #[test]
+    fn session_chat_completion_while_viewing_a_stage_retires_only_session_chat() {
+        use super::{finish_session_chat_request, LiveArea, Target};
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new();
+        let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
+        app.active_request = true;
+        let stage = Target::Invocation {
+            run_id: "pipeline".into(),
+            stage: "review".into(),
+            stage_run_id: "review-turn".into(),
+        };
+        screen_app::select_conversation(&mut area, &mut app, stage.clone());
+        assert!(!app.active_request);
+        app.active_request = true;
+        finish_session_chat_request(&mut app, &mut area);
+        assert!(app.active_request, "the visible stage is unaffected");
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut area, &mut app, target);
+        assert!(
+            !app.active_request,
+            "session chat must not restore a stale request"
+        );
+        screen_app::select_conversation(&mut area, &mut app, stage);
+        assert!(app.active_request);
+    }
+
+    #[test]
+    fn switching_away_from_session_chat_disarms_interrupt_escalation() {
+        use super::{SessionChatInterrupt, Target};
+
+        let mut interrupt = SessionChatInterrupt::default();
+        let now = Instant::now();
+        assert_eq!(interrupt.press(now), InterruptAction::SendSoft);
+        interrupt.ended_turn = Some("old turn".into());
+        let mut app = App::new();
+        app.selected_target = Target::Run {
+            run_id: "pipeline".into(),
+        };
+        interrupt.disarm_if_stale(&app, now);
+        assert!(interrupt.ended_turn.is_none());
+        assert!(!interrupt.in_window(now));
+        assert_eq!(interrupt.press(now), InterruptAction::SendSoft);
+    }
+
+    #[test]
+    fn editor_allows_writable_correction_while_session_chat_is_running() {
+        use super::{selected_session_chat_turn_active, ComposerAction, Target};
+        use crate::daemon_client::Execution;
+
+        let mut app = App::new();
+        app.conversations
+            .begin_session_chat_turn("session-chat-turn".into());
+        let target = Target::Invocation {
+            run_id: "pipeline".into(),
+            stage: "review".into(),
+            stage_run_id: "review-turn".into(),
+        };
+        let execution = Execution {
+            run_id: "pipeline".into(),
+            stage_run_id: "review-turn".into(),
+            nonce: 1,
+        };
+        app.conversations
+            .set_execution(target.clone(), Some(execution.clone()));
+        app.select_composer(target.clone());
+        app.replace_input("change course");
+        for active in [false, true] {
+            app.active_request = active;
+            assert!(!selected_session_chat_turn_active(&app));
+        }
+        assert!(matches!(
+            app.conversations.submit(&target, &app.input),
+            ComposerAction::Correction { execution: addressed, .. } if addressed == execution
+        ));
+        assert_eq!(
+            app.conversations.session_chat_turn(),
+            Some("session-chat-turn")
+        );
+    }
+
+    #[test]
+    fn composer_and_interrupts_use_session_chat_owner_not_display_state() {
+        use super::selected_session_chat_turn_active;
+
+        let mut app = App::new();
+        app.conversations
+            .begin_session_chat_turn("session-chat-turn".into());
+        for active in [false, true] {
+            app.active_request = active;
+            assert!(selected_session_chat_turn_active(&app));
+        }
+        app.conversations.retire_session_chat_turn();
+        assert!(app.active_request);
+        assert!(!selected_session_chat_turn_active(&app));
+    }
+
+    #[test]
+    fn hard_interrupt_retires_session_chat_turn_without_dismissing_its_correction() {
+        use super::{clear_active_turn_ui, ComposerAction, LiveArea};
+        use crate::daemon_client::Execution;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new();
+        let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
+        app.conversations.begin_session_chat_turn("old".into());
+        let execution = |turn: &str, nonce| Execution {
+            run_id: "session".into(),
+            stage_run_id: turn.into(),
+            nonce,
+        };
+        app.active_request = true;
+        app.conversations
+            .set_execution(app.session_chat_target(), Some(execution("old", 1)));
+        app.replace_input("change course");
+        app.cursor_end();
+
+        clear_active_turn_ui(&mut app, &mut area);
+        assert!(app.conversations.session_chat_turn().is_none());
+        assert!(!app.active_request);
+        assert_eq!(app.input.text(), "change course");
+        assert_eq!(app.input_cursor, app.input.len());
+        assert!(matches!(
+            app.conversations
+                .submit(&app.session_chat_target(), &app.input),
+            ComposerAction::SessionChatPrompt
+        ));
+
+        app.conversations
+            .set_execution(app.session_chat_target(), Some(execution("next", 2)));
+        assert!(matches!(
+            app.conversations
+                .submit(&app.session_chat_target(), &app.input),
+            ComposerAction::Correction { .. }
+        ));
+        screen_app::clear_target_input(&mut area, &app.session_chat_target(), &mut app);
+        assert!(app.input.is_empty());
+    }
 
     #[test]
     fn interrupt_first_press_is_soft() {
@@ -3710,148 +3695,25 @@ mod tests {
         assert_eq!(format_cost_usd(None), "-");
     }
 
-    // ── format_ls_response ──
-
-    #[test]
-    fn format_ls_response_shows_token_cost_columns() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-1",
-                "status": "running",
-                "stage": "build",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": "gremlins run",
-                "prompt_tokens": 1_000,
-                "completion_tokens": 500,
-                "reasoning_tokens": 200,
-                "cached_input_tokens": 400,
-                "cost_usd": 0.0123
-            }]
-        });
-        let lines = format_ls_response(&resp);
-        assert!(lines.len() >= 2, "expected at least header + one row");
-        let header = &lines[0];
-        assert!(
-            header.contains("TOKENS IN"),
-            "header missing TOKENS IN: {header}"
-        );
-        assert!(
-            header.contains("TOKENS OUT"),
-            "header missing TOKENS OUT: {header}"
-        );
-        assert!(
-            header.contains("REASONING"),
-            "header missing REASONING: {header}"
-        );
-        assert!(header.contains("CACHE"), "header missing CACHE: {header}");
-        assert!(header.contains("COST"), "header missing COST: {header}");
-        let row = &lines[1];
-        assert!(row.contains("1,000"), "row missing prompt tokens: {row}");
-        assert!(row.contains("500"), "row missing completion tokens: {row}");
-        assert!(row.contains("40%"), "row missing cache pct: {row}");
-        assert!(row.contains("$0.0123"), "row missing cost: {row}");
-    }
-
-    #[test]
-    fn format_ls_response_renders_dashes_for_missing_token_fields() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-2",
-                "status": "done",
-                "stage": "",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": ""
-            }]
-        });
-        let lines = format_ls_response(&resp);
-        assert!(lines.len() >= 2);
-        let row = &lines[1];
-        // All five token/cost columns should render as `-` when absent.
-        // We count five dashes appearing in positions after the LAUNCH column.
-        let dash_count = row.matches('-').count();
-        assert!(
-            dash_count >= 5,
-            "expected at least 5 dashes for absent token/cost fields, got {dash_count}: {row}"
-        );
-    }
-
-    #[test]
-    fn format_ls_response_handles_zero_prompt_tokens() {
-        let resp = serde_json::json!({
-            "gremlins": [{
-                "id": "gr-3",
-                "status": "running",
-                "stage": "chat",
-                "started_at": "2025-01-01T00:00:00Z",
-                "project": "/p",
-                "launch": "",
-                "prompt_tokens": 0,
-                "completion_tokens": 10,
-                "cached_input_tokens": 0
-            }]
-        });
-        let lines = format_ls_response(&resp);
-        assert!(lines.len() >= 2);
-        let row = &lines[1];
-        // Cache should be `-` when prompt is zero.
-        assert!(
-            row.contains("-"),
-            "cache should be dash when prompt is 0: {row}"
-        );
-        // prompt_tokens of 0 should render as "0"
-        assert!(row.contains('0'), "prompt 0 should render as 0: {row}");
-    }
-
     // ── watch_key_action ──
 
     #[test]
-    fn watch_key_action_enters_runs_from_chat() {
-        let app = App::new();
-        assert_eq!(watch_key_action(&app), WatchKeyAction::EnterRuns);
-    }
-
-    #[test]
-    fn watch_key_action_opens_selected_run_pane() {
+    fn watch_key_actions_follow_screen_selection_and_search_state() {
         let mut app = App::new();
+        assert_eq!(watch_key_action(&app), WatchKeyAction::EnterRuns);
         app.screen = Screen::Runs;
+        assert_eq!(watch_key_action(&app), WatchKeyAction::ExitToChat);
         app.watch_selection = Some("gr-1".to_string());
         assert_eq!(
             watch_key_action(&app),
             WatchKeyAction::OpenPane("gr-1".to_string())
         );
-    }
-
-    #[test]
-    fn watch_key_action_closes_open_pane_before_selection() {
-        let mut app = App::new();
-        app.screen = Screen::Runs;
-        app.watch_selection = Some("gr-1".to_string());
         app.watch_following = Some("gr-1".to_string());
         assert_eq!(watch_key_action(&app), WatchKeyAction::ClosePane);
-    }
-
-    #[test]
-    fn watch_key_action_exits_to_chat_when_runs_table_is_empty() {
-        let mut app = App::new();
-        app.screen = Screen::Runs;
-        assert_eq!(watch_key_action(&app), WatchKeyAction::ExitToChat);
-    }
-
-    #[test]
-    fn watch_key_action_is_inert_during_history_search() {
-        let mut app = App::new();
-        app.enter_search();
-        assert_eq!(watch_key_action(&app), WatchKeyAction::NoOp);
-    }
-
-    #[test]
-    fn watch_key_action_is_inert_when_debug_prompt_owns_input() {
-        let mut app = App::new();
-        app.screen = Screen::Debug {
-            id: "gr-1".to_string(),
-        };
-        assert_eq!(watch_key_action(&app), WatchKeyAction::NoOp);
+        for screen in [Screen::Runs, Screen::Chat] {
+            app.screen = screen;
+            app.enter_search();
+            assert_eq!(watch_key_action(&app), WatchKeyAction::NoOp);
+        }
     }
 }

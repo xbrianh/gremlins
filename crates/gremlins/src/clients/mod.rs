@@ -24,6 +24,9 @@ pub(crate) use copilot_test_support::{
     copilot_test_catalog_base, copilot_test_exchange_url, copilot_test_refresh_url,
 };
 pub(crate) mod error;
+// Internal endpoint; provider-loop consumption arrives separately.
+#[allow(dead_code)]
+pub(crate) mod execution_input;
 pub(crate) mod format;
 pub mod github_auth;
 pub(crate) mod interactive;
@@ -34,10 +37,12 @@ pub(crate) mod native;
 pub mod openai_protocol;
 pub mod params;
 pub mod protocol;
+pub(crate) mod request_usage;
 pub(crate) mod shell_parse;
 pub(crate) mod stream_json;
 pub(crate) mod token_provider;
 pub(crate) mod tools;
+mod usage_normalize;
 
 /// Names accepted in model specs, in backend registration order.
 pub fn provider_names() -> impl Iterator<Item = &'static str> {
@@ -88,4 +93,11 @@ pub async fn list_models(
                 .map_err(ListModelsError::Failed)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod test_helpers {
+    pub(crate) fn test_dyn_http() -> rig_core::http_client::DynHttpClient {
+        rig_core::http_client::DynHttpClient::new(rig_reqwest::shared())
+    }
 }

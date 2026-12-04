@@ -11,9 +11,20 @@
 //! Missing fields in a prefix are wildcards — `r:X:s:foo` matches a full
 //! identifier that additionally carries turn/tool/attempt segments.
 //!
+//! # Stage type
+//!
+//! Stage type is producer-supplied descriptive metadata, independent of stage
+//! name and identity. It is an exact, optional filter: an omitted prefix type
+//! matches any identifier, including legacy identifiers without a type; a set
+//! prefix type requires the same type on the identifier.
+//!
+//! The bus does not infer, cache, or inherit stage type from lifecycle events.
+//! It is not an input capability or a liveness guarantee, and is carried only
+//! in `CorrId`, not as a separate `DispatchEvent` field.
+//!
 //! # String form
 //!
-//! The tagged form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>`, with
+//! The tagged form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
 //! missing segments omitted entirely. String segment values may contain `:`
 //! and `\`; both are escaped on render (`\:` and `\\`) and unescaped on parse,
 //! so `to_string().parse::<CorrId>()` always round-trips for a valid
@@ -21,9 +32,6 @@
 
 use std::fmt;
 use std::str::FromStr;
-
-/// Fixed segment order for both rendering and parsing.
-const FIELD_TAGS: &[u8] = b"rstca";
 
 /// A segment-aware correlation identifier.
 ///
@@ -36,6 +44,9 @@ pub struct CorrId {
     turn: Option<u64>,
     tool: Option<String>,
     attempt: Option<u32>,
+    stage_run_id: Option<String>,
+    turn_token: Option<String>,
+    stage_type: Option<String>,
 }
 
 impl CorrId {
@@ -69,6 +80,42 @@ impl CorrId {
         self
     }
 
+    /// Set an opaque stage-run identity, independent of the run hierarchy.
+    ///
+    /// Panics if the value is empty, like the other string segment builders.
+    pub fn with_stage_run_id(mut self, value: impl Into<String>) -> Self {
+        self.stage_run_id = Some(into_segment(value));
+        self
+    }
+
+    /// Set an opaque caller turn token, independent of the numeric model turn.
+    ///
+    /// Panics if the value is empty, like the other string segment builders.
+    pub fn with_turn_token(mut self, value: impl Into<String>) -> Self {
+        self.turn_token = Some(into_segment(value));
+        self
+    }
+
+    /// Set the [stage type](crate::corr_id#stage-type).
+    ///
+    /// Panics if the value is empty, like the other string segment builders.
+    pub fn with_stage_type(mut self, value: impl Into<String>) -> Self {
+        self.stage_type = Some(into_segment(value));
+        self
+    }
+
+    pub fn stage_type(&self) -> Option<&str> {
+        self.stage_type.as_deref()
+    }
+
+    pub fn turn_token(&self) -> Option<&str> {
+        self.turn_token.as_deref()
+    }
+
+    pub fn stage_run_id(&self) -> Option<&str> {
+        self.stage_run_id.as_deref()
+    }
+
     pub fn run(&self) -> Option<&str> {
         self.run.as_deref()
     }
@@ -96,26 +143,90 @@ impl CorrId {
     ///
     /// **Run** uses component-wise ancestor matching on colon-delimited
     /// hierarchy levels: `r:parent` matches `r:parent:child` and
-    /// `r:parent:child:grand`. **Stage**, **turn**, **tool**, and **attempt**
-    /// remain exact-match: `r:ab` does *not* match `r:abc`.
+    /// `r:parent:child:grand`. All other fields, including the opaque
+    /// **stage-run id**, remain exact-match: `r:ab` does *not* match `r:abc`.
     pub fn matches_prefix(&self, prefix: &CorrId) -> bool {
-        run_matches_ancestor(prefix.run.as_deref(), self.run.as_deref())
-            && segment_matches(&self.stage, &prefix.stage)
-            && segment_matches(&self.turn, &prefix.turn)
-            && segment_matches(&self.tool, &prefix.tool)
-            && segment_matches(&self.attempt, &prefix.attempt)
+        self.tagged_segments().zip(prefix.tagged_segments()).all(
+            |((tag, actual), (_, expected))| {
+                if tag == b'r' {
+                    run_matches_ancestor(prefix.run(), self.run())
+                } else {
+                    segment_matches(&actual, &expected)
+                }
+            },
+        )
     }
 
-    /// Parse the tagged string form: `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>`.
+    /// Values in canonical tag order, shared by rendering and matching.
+    fn tagged_segments(&self) -> impl Iterator<Item = (u8, Option<SegmentValue<'_>>)> {
+        FIELD_SEGMENTS
+            .iter()
+            .map(|segment| (segment.tag, (segment.value)(self)))
+    }
+
+    /// Parse the tagged string form, with optional `x:<stage_run_id>`,
+    /// `q:<turn_token>`, and `y:<stage_type>`.
     ///
     /// Segments must appear in the fixed run -> stage -> turn -> tool ->
-    /// attempt order and each tag may appear at most once. String values may
+    /// attempt -> stage-run id -> turn token -> stage type order;
+    /// each tag may appear at most once. String values may
     /// use `\:` and `\\` escapes for literal `:` and `\` characters.
     pub fn try_parse(s: &str) -> Result<Self, ParseCorrIdError> {
         let parsed = split_segments(s.as_bytes())?;
         interpret_segments(&parsed.segments, parsed.trailing_delimiter)
     }
 }
+
+/// Private rendering/matching adapter, not a parsed or public field value.
+/// Text is borrowed; numeric fields are losslessly widened to `u64`.
+/// Equality keeps text and numbers distinct, even for text such as `"3"`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentValue<'a> {
+    Text(&'a str),
+    Number(u64),
+}
+
+struct FieldSegment {
+    tag: u8,
+    value: for<'a> fn(&'a CorrId) -> Option<SegmentValue<'a>>,
+}
+
+/// Canonical order, with each tag paired with its value accessor.
+/// Parsing uses this order; rendering and matching use the same entries.
+const FIELD_SEGMENTS: &[FieldSegment] = &[
+    FieldSegment {
+        tag: b'r',
+        value: |id| id.run().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b's',
+        value: |id| id.stage().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b't',
+        value: |id| id.turn().map(SegmentValue::Number),
+    },
+    FieldSegment {
+        tag: b'c',
+        value: |id| id.tool().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b'a',
+        value: |id| id.attempt().map(|value| SegmentValue::Number(value.into())),
+    },
+    FieldSegment {
+        tag: b'x',
+        value: |id| id.stage_run_id().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b'q',
+        value: |id| id.turn_token().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b'y',
+        value: |id| id.stage_type().map(SegmentValue::Text),
+    },
+];
 
 /// A raw `tag:value` segment produced by the structural split.
 struct Segment<'a> {
@@ -144,9 +255,9 @@ fn split_segments(bytes: &[u8]) -> Result<ParsedSegments<'_>, ParseCorrIdError> 
 
     while cursor < bytes.len() {
         let tag = bytes[cursor];
-        let index = FIELD_TAGS
+        let index = FIELD_SEGMENTS
             .iter()
-            .position(|known| *known == tag)
+            .position(|segment| segment.tag == tag)
             .ok_or(ParseCorrIdError::UnknownTag)?;
 
         if cursor + 1 >= bytes.len() || bytes[cursor + 1] != b':' {
@@ -244,6 +355,9 @@ fn interpret_segments(
                         .map_err(|_| ParseCorrIdError::InvalidInteger)?,
                 )
             }
+            b'x' => corr_id.stage_run_id = Some(value),
+            b'q' => corr_id.turn_token = Some(value),
+            b'y' => corr_id.stage_type = Some(value),
             _ => unreachable!("segment tags are validated by split_segments"),
         }
 
@@ -333,20 +447,13 @@ impl fmt::Display for CorrId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut segments: Vec<String> = Vec::new();
 
-        if let Some(run) = &self.run {
-            segments.push(format!("r:{}", escape_segment(run)));
-        }
-        if let Some(stage) = &self.stage {
-            segments.push(format!("s:{}", escape_segment(stage)));
-        }
-        if let Some(turn) = self.turn {
-            segments.push(format!("t:{turn}"));
-        }
-        if let Some(tool) = &self.tool {
-            segments.push(format!("c:{}", escape_segment(tool)));
-        }
-        if let Some(attempt) = self.attempt {
-            segments.push(format!("a:{attempt}"));
+        for (tag, value) in self.tagged_segments() {
+            let value = match value {
+                Some(SegmentValue::Text(value)) => escape_segment(value),
+                Some(SegmentValue::Number(value)) => value.to_string(),
+                None => continue,
+            };
+            segments.push(format!("{}:{value}", char::from(tag)));
         }
 
         f.write_str(&segments.join(":"))
@@ -364,7 +471,7 @@ impl FromStr for CorrId {
 /// Error returned when a string is not a well-formed correlation identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseCorrIdError {
-    /// A segment starts with a tag other than `r`, `s`, `t`, `c`, or `a`.
+    /// A segment starts with a tag other than `r`, `s`, `t`, `c`, `a`, `x`, `q`, or `y`.
     UnknownTag,
     /// A tag is not followed by `:`.
     MissingColon,
@@ -372,7 +479,7 @@ pub enum ParseCorrIdError {
     EmptyValue,
     /// The same segment tag appears more than once.
     DuplicateTag,
-    /// Segments appear out of the run -> stage -> turn -> tool -> attempt order.
+    /// Segments violate run -> stage -> turn -> tool -> attempt -> stage-run id -> turn token -> stage type order.
     OutOfOrder,
     /// A `\` escape is not followed by `\` or `:`.
     InvalidEscape,
@@ -414,6 +521,27 @@ mod tests {
     }
 
     #[test]
+    fn optional_matching_supports_text_and_numeric_values() {
+        fn check<T: PartialEq + Copy>(value: T, other: T) {
+            assert!(segment_matches(&Some(value), &None));
+            assert!(segment_matches::<T>(&None, &None));
+            assert!(segment_matches(&Some(value), &Some(value)));
+            assert!(!segment_matches(&None, &Some(value)));
+            assert!(!segment_matches(&Some(other), &Some(value)));
+        }
+
+        check("3", "30");
+        check(3_u64, 30_u64);
+        check(3_u32, 30_u32);
+        check(SegmentValue::Text("3"), SegmentValue::Text("30"));
+        check(SegmentValue::Number(3), SegmentValue::Number(30));
+        assert!(!segment_matches(
+            &Some(SegmentValue::Text("3")),
+            &Some(SegmentValue::Number(3)),
+        ));
+    }
+
+    #[test]
     fn display_omits_missing_segments() {
         assert_eq!(CorrId::new().to_string(), "");
         assert_eq!(CorrId::new().with_run("X").to_string(), "r:X");
@@ -426,6 +554,215 @@ mod tests {
         let rendered = "r:abc123:s:reviews/checks:t:3:c:call_0:a:1";
         assert_eq!(corr_id.to_string(), rendered);
         assert_eq!(rendered.parse::<CorrId>().unwrap(), corr_id);
+    }
+
+    #[test]
+    fn turn_token_round_trips_as_an_opaque_string() {
+        assert_eq!(full().turn_token(), None);
+        for value in ["caller-turn", r"opaque:雪\:q:value", "00042"] {
+            for base in [CorrId::new(), full().with_stage_run_id("stage-run")] {
+                let corr_id = base.with_turn_token(value);
+                assert_eq!(corr_id.turn_token(), Some(value));
+                assert_eq!(corr_id.to_string().parse::<CorrId>().unwrap(), corr_id);
+            }
+        }
+        let corr_id = full()
+            .with_stage_run_id("stage-run")
+            .with_turn_token(r"e:q\y");
+        assert_eq!(corr_id.turn(), Some(3));
+        assert_eq!(
+            corr_id.to_string(),
+            r"r:abc123:s:reviews/checks:t:3:c:call_0:a:1:x:stage-run:q:e\:q\\y"
+        );
+    }
+
+    #[test]
+    fn turn_token_matching_is_exact_and_optional() {
+        let prefix = CorrId::new().with_turn_token("A");
+        let event = full().with_turn_token("A");
+        assert!(event.matches_prefix(&prefix));
+        assert!(event.matches_prefix(&full()));
+        assert!(event.matches_prefix(&CorrId::new()));
+        assert!(!full().matches_prefix(&prefix));
+        for value in ["AB", "A:child", "other"] {
+            assert!(!full().with_turn_token(value).matches_prefix(&prefix));
+        }
+        assert!(event.clone().with_turn(99).matches_prefix(&prefix));
+        assert!(!event.matches_prefix(&prefix.with_turn(99)));
+        assert_ne!(full(), event);
+    }
+
+    #[test]
+    fn turn_token_parser_validation() {
+        for (input, expected) in [
+            ("q:", ParseCorrIdError::EmptyValue),
+            ("q:a:q:b", ParseCorrIdError::DuplicateTag),
+            ("q:a:x:b", ParseCorrIdError::OutOfOrder),
+            (r"q:a\z", ParseCorrIdError::InvalidEscape),
+            ("q:a:", ParseCorrIdError::TrailingDelimiter),
+        ] {
+            assert_eq!(CorrId::try_parse(input).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty")]
+    fn empty_turn_token_is_rejected() {
+        CorrId::new().with_turn_token("");
+    }
+
+    #[test]
+    fn stage_run_id_round_trips_as_an_opaque_string() {
+        assert_eq!(full().stage_run_id(), None);
+        for value in ["stage-run-123", r"opaque:雪\:x:value", "00042"] {
+            for base in [CorrId::new(), full()] {
+                let corr_id = base.with_stage_run_id(value.to_owned());
+                assert_eq!(corr_id.stage_run_id(), Some(value));
+                assert_eq!(corr_id.to_string().parse::<CorrId>().unwrap(), corr_id);
+            }
+        }
+        assert_eq!(
+            full().with_stage_run_id(r"e:x\y").to_string(),
+            r"r:abc123:s:reviews/checks:t:3:c:call_0:a:1:x:e\:x\\y"
+        );
+    }
+
+    #[test]
+    fn stage_run_id_matching_is_exact_and_optional() {
+        let a = full().with_stage_run_id("A");
+        let b = full().with_stage_run_id("A:child");
+        let prefix = CorrId::new().with_stage_run_id("A");
+        assert!(a.matches_prefix(&prefix));
+        assert!(!b.matches_prefix(&prefix));
+        for value in ["AB", "other"] {
+            assert!(!full().with_stage_run_id(value).matches_prefix(&prefix));
+        }
+        assert!(!full().matches_prefix(&prefix));
+        let unset = full();
+        assert!(a.matches_prefix(&unset));
+        assert!(b.matches_prefix(&unset));
+        assert!(a.matches_prefix(&CorrId::new()));
+        assert!(b.matches_prefix(&CorrId::new()));
+        assert_ne!(full(), a);
+    }
+
+    #[test]
+    fn stage_run_id_parser_validation() {
+        for (input, expected) in [
+            ("x:", ParseCorrIdError::EmptyValue),
+            ("x:a:x:b", ParseCorrIdError::DuplicateTag),
+            ("x:a:r:b", ParseCorrIdError::OutOfOrder),
+            (r"x:a\q", ParseCorrIdError::InvalidEscape),
+        ] {
+            assert_eq!(CorrId::try_parse(input).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty")]
+    fn empty_stage_run_id_is_rejected() {
+        CorrId::new().with_stage_run_id("");
+    }
+
+    #[test]
+    fn stage_type_round_trips_as_the_last_opaque_segment() {
+        assert_eq!(CorrId::new().stage_type(), None);
+        for value in ["review", r"opaque:雪\:y:value", "00042", ":", "\\"] {
+            for base in [
+                CorrId::new(),
+                full(),
+                full()
+                    .with_stage_run_id("stage-run")
+                    .with_turn_token("token"),
+            ] {
+                let corr_id = base.with_stage_type(value.to_owned());
+                assert_eq!(corr_id.stage_type(), Some(value));
+                assert_eq!(corr_id.to_string().parse::<CorrId>().unwrap(), corr_id);
+            }
+        }
+        let corr_id = full()
+            .with_stage_type(r"e:y\z")
+            .with_stage_run_id("stage-run")
+            .with_turn_token("token");
+        assert_eq!(
+            corr_id.to_string(),
+            r"r:abc123:s:reviews/checks:t:3:c:call_0:a:1:x:stage-run:q:token:y:e\:y\\z"
+        );
+        assert_eq!(corr_id.stage(), Some("reviews/checks"));
+        assert_eq!(corr_id.stage_run_id(), Some("stage-run"));
+        assert_eq!(
+            corr_id.clone().with_stage_type("replacement").stage_type(),
+            Some("replacement")
+        );
+    }
+
+    #[test]
+    fn stage_type_preserves_legacy_forms() {
+        for input in [
+            "",
+            "r:X",
+            "s:review",
+            "x:stage-run",
+            "q:token",
+            "r:X:s:review:t:3:c:call:a:1:x:stage-run:q:token",
+            r"r:parent\:child:s:review\\checks:x:opaque\:id:q:token",
+        ] {
+            let legacy: CorrId = input.parse().unwrap();
+            assert_eq!(legacy.stage_type(), None);
+            assert_eq!(legacy.to_string(), input);
+            let typed = legacy.clone().with_stage_type("review");
+            assert!(typed.matches_prefix(&legacy));
+            assert!(!legacy.matches_prefix(&typed));
+            assert_eq!(typed.to_string().parse::<CorrId>().unwrap(), typed);
+        }
+    }
+
+    #[test]
+    fn stage_type_matching_is_exact_and_optional() {
+        let prefix = CorrId::new().with_stage_type("A");
+        let event = full().with_stage_type("A");
+        assert!(event.matches_prefix(&prefix));
+        assert!(event.matches_prefix(&full()));
+        assert!(event.matches_prefix(&CorrId::new()));
+        assert!(full().matches_prefix(&CorrId::new()));
+        assert!(!full().matches_prefix(&prefix));
+        for value in ["AB", "A:child", "a", "other"] {
+            assert!(!full().with_stage_type(value).matches_prefix(&prefix));
+        }
+        assert_ne!(full(), event);
+        assert!(!event.matches_prefix(&prefix.clone().with_stage("other")));
+        assert!(!event.matches_prefix(&prefix.clone().with_stage_run_id("A")));
+        assert!(!event.matches_prefix(&prefix.clone().with_turn_token("A")));
+        let child = event.with_run("parent:child");
+        assert!(child.matches_prefix(&prefix.clone().with_run("parent")));
+        assert!(!child.matches_prefix(&prefix.with_run("par")));
+    }
+
+    #[test]
+    fn stage_type_parser_validation() {
+        for (input, expected) in [
+            ("y:", ParseCorrIdError::EmptyValue),
+            ("q:token:y:", ParseCorrIdError::EmptyValue),
+            ("y:a:y:b", ParseCorrIdError::DuplicateTag),
+            (r"y:a\z", ParseCorrIdError::InvalidEscape),
+            (r"y:a\", ParseCorrIdError::InvalidEscape),
+            ("y:a:", ParseCorrIdError::TrailingDelimiter),
+            ("y", ParseCorrIdError::MissingColon),
+        ] {
+            assert_eq!(CorrId::try_parse(input).unwrap_err(), expected, "{input}");
+        }
+        for suffix in ["r:R", "s:S", "t:1", "c:C", "a:1", "x:X", "q:Q"] {
+            assert_eq!(
+                CorrId::try_parse(&format!("y:type:{suffix}")).unwrap_err(),
+                ParseCorrIdError::OutOfOrder
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty")]
+    fn empty_stage_type_is_rejected() {
+        CorrId::new().with_stage_type("");
     }
 
     #[test]
@@ -566,7 +903,7 @@ mod tests {
             ParseCorrIdError::DuplicateTag
         );
         assert_eq!(
-            CorrId::try_parse("x:1").unwrap_err(),
+            CorrId::try_parse("z:1").unwrap_err(),
             ParseCorrIdError::UnknownTag
         );
         assert_eq!(

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::conversation::Conversation;
 use rig_core::completion::Message;
 
-pub use gremlins_magic_bus::stats::{add_opt, TurnStats, UsageStats};
+pub use crate::events::{add_opt, TurnStats, UsageStats};
 
 /// A signed compaction block from the Anthropic on-demand compaction API
 /// (`compact-2026-09-04`). Round-tripped verbatim in subsequent requests.

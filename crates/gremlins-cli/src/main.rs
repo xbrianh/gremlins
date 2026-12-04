@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,18 +15,21 @@ use gremlins::clients::github_auth;
 use gremlins::core::discovery;
 use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
-use gremlins::executor::exec_runner::prepare_exec;
-use gremlins::executor::gremlin::{system_env, validate_gremlin_id, Gremlin};
+use gremlins::executor::gremlin::{
+    list_runs, system_env, validate_gremlin_id, DefinitionReadError, Gremlin, GremlinStatus,
+};
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
-use gremlins::executor::state::FileSystemStateStore;
-use gremlins::executor::state::{self, BlobMode, StateData, StateStore};
 use gremlins::executor::supervisor;
 use gremlins::schemas::bootstrap;
-use serde_json::Value;
+use serde_json::{json, Value};
 
+mod daemon_client;
+use daemon_client::SessionRequest;
 mod display;
+mod presentation;
 mod spawn;
 mod tui;
+mod watch;
 
 #[derive(Parser)]
 #[command(name = "gremlins", about = "AI-backed gremlin definition runner", version = gremlins::VERSION)]
@@ -146,15 +148,37 @@ enum Cmds {
         )]
         exists: Vec<String>,
     },
-    /// Follow a gremlin's log file with `less +F`.
+    /// Print a run's log; in a terminal, follow until the run ends.
     Log {
         /// Gremlin id whose log to follow.
         id: String,
     },
-    /// Interactively debug a running gremlin in an agent stage.
+    /// Send input only to known run and stage invocation IDs.
+    ///
+    /// Controls: /pause, /step, /continue (resume), /quit [reason] (bail).
+    /// /exit and EOF close locally after final receipts; observe via the bus-backed UI.
     Debug {
-        /// Gremlin id to debug.
+        /// Known run ID.
+        #[arg(value_name = "RUN_ID")]
         id: String,
+        /// Exact known stage invocation ID.
+        #[arg(value_name = "STAGE_RUN_ID")]
+        stage_run_id: String,
+    },
+    /// Observe native run events as JSONL without input or a TUI.
+    #[command(
+        after_long_help = "Workflow: gremlins info SOURCE_RUN_ID\nInspect active_invocations for stage_run_id, stage, and stage_type.\nChoose an entry with stage_type: \"agent\"; exec invocations are read-only.\nUse the inspected run ID unchanged as SOURCE_RUN_ID in both exact input and watch:\nFirst attach exact watch in a separate terminal/process:\ngremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID\nWait for its watched acknowledgment before sending input.\nThen send once: printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID\nWatch does not determine input support, including for unknown-type invocations.\nEven an apparently active agent may reject exact input. Report any exact-target\nrejection; never retarget automatically.\nInfo lists only that run's own invocations, not child-run invocations.\nWatch is live-only and does not replay earlier output.\nIt shows nothing that happened before it attached; use gremlins log SOURCE_RUN_ID for history.\nNotices include lagged, reconnecting, and reconnected.\nLive mode follows until server EOF; --stage spans invocations until run end."
+    )]
+    Watch {
+        /// Known source run ID.
+        #[arg(value_name = "RUN_ID")]
+        id: String,
+        /// Filter by stage name (across invocations).
+        #[arg(long, value_name = "NAME")]
+        stage: Option<String>,
+        /// Filter by exact stage invocation ID.
+        #[arg(long, value_name = "ID")]
+        stage_run_id: Option<String>,
     },
     /// Remove a gremlin's filesystem assets.
     Clean {
@@ -333,7 +357,12 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             .await
         }
         Some(Cmds::Log { id }) => log_gremlin(&id).await,
-        Some(Cmds::Debug { id }) => debug_gremlin(&id).await,
+        Some(Cmds::Debug { id, stage_run_id }) => debug_gremlin(&id, &stage_run_id).await,
+        Some(Cmds::Watch {
+            id,
+            stage,
+            stage_run_id,
+        }) => watch::run(&id, stage.as_deref(), stage_run_id.as_deref()).await,
         Some(Cmds::Clean { id, keep }) => clean(&id, keep).await,
         Some(Cmds::Rm { id, all, purge }) => {
             if all {
@@ -387,10 +416,11 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 /// Send a request to the executor and return the response.
 ///
 /// Checks CLI/daemon version match before dispatching the caller's request.
-async fn executor_request(request: serde_json::Value) -> Result<serde_json::Value, String> {
-    let mut stream = spawn::ensure_executor().await?;
-    spawn::check_version(&mut stream).await?;
-    spawn::send_request(&mut stream, request).await
+async fn executor_request(request: SessionRequest) -> Result<serde_json::Value, String> {
+    let session = spawn::ensure_executor().await?;
+    let result = session.execute(request).await;
+    session.close().await;
+    result
 }
 
 /// Print CLI and daemon build versions.
@@ -400,8 +430,10 @@ async fn version_cmd() -> Result<(), String> {
     println!("gremlins CLI {}", gremlins::VERSION);
 
     match spawn::connect().await {
-        Ok(mut stream) => {
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "version"})).await {
+        Ok(session) => {
+            let response = session.execute(SessionRequest::Version).await;
+            session.close().await;
+            match response {
                 Ok(resp) => {
                     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
                         let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -496,6 +528,22 @@ fn check_error(response: &Value) -> Result<(), String> {
 // ls & status
 // ---------------------------------------------------------------------------
 
+const LIST_HEADERS: [&str; 13] = [
+    "ID",
+    "STATUS",
+    "STAGE",
+    "DATE",
+    "PROJECT",
+    "LAUNCH",
+    "TOKENS IN",
+    "TOKENS OUT",
+    "REASONING",
+    "CACHE",
+    "NEW",
+    "TURNS",
+    "COST",
+];
+
 async fn ls(here: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
@@ -503,53 +551,13 @@ async fn ls(here: bool) -> Result<(), String> {
         .map(|path| path.canonicalize().unwrap_or(path))
         .unwrap_or_else(|_| PathBuf::from("."));
 
-    // Try the executor first — but only connect, don't become one.
-    let response = match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "ls"})).await {
-                Ok(r) => r,
-                Err(_) => return ls_direct(here, &cwd),
-            }
-        }
-        Err(_) => return ls_direct(here, &cwd),
-    };
-
-    check_error(&response)?;
-
-    let gremlins = response
-        .get("gremlins")
-        .and_then(|v| v.as_array())
-        .ok_or("invalid ls response")?;
-
-    let headers = [
-        "ID",
-        "STATUS",
-        "STAGE",
-        "DATE",
-        "PROJECT",
-        "LAUNCH",
-        "TOKENS IN",
-        "TOKENS OUT",
-        "REASONING",
-        "CACHE",
-        "NEW",
-        "TURNS",
-        "COST",
-    ];
+    let headers = LIST_HEADERS;
     let mut rows: Vec<Vec<String>> = Vec::new();
 
-    for entry in gremlins {
-        let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let stage = entry.get("stage").and_then(|v| v.as_str()).unwrap_or("");
-        let started_at = entry
-            .get("started_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let project = entry.get("project").and_then(|v| v.as_str()).unwrap_or("");
-        let launch = entry.get("launch").and_then(|v| v.as_str()).unwrap_or("");
-
+    for listing in list_runs() {
+        let view = listing.view;
+        let project = view.project_root.to_string_lossy();
+        let project = project.as_ref();
         if here {
             if project.is_empty() {
                 continue;
@@ -567,138 +575,17 @@ async fn ls(here: bool) -> Result<(), String> {
             .and_then(|n| n.to_str())
             .unwrap_or(project);
 
-        let prompt_tokens = entry.get("prompt_tokens").and_then(|v| v.as_u64());
-        let completion_tokens = entry.get("completion_tokens").and_then(|v| v.as_u64());
-        let reasoning_tokens = entry.get("reasoning_tokens").and_then(|v| v.as_u64());
-        let cached_input_tokens = entry.get("cached_input_tokens").and_then(|v| v.as_u64());
-        let cache_creation_input_tokens = entry
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64());
-        let turns = entry.get("turns").and_then(|v| v.as_u64());
-        let total_cost_usd = entry.get("cost_usd").and_then(|v| v.as_f64());
-
-        rows.push(vec![
-            id.to_string(),
-            status.to_string(),
-            stage.to_string(),
-            started_at.to_string(),
+        let usage = presentation::Usage::from_json(view.token_usage.as_ref(), view.total_cost_usd);
+        let mut row = vec![
+            view.id,
+            view.status,
+            view.stage,
+            view.started_at,
             project_display.to_string(),
-            launch.to_string(),
-            crate::tui::format_token_count(prompt_tokens),
-            crate::tui::format_token_count(completion_tokens),
-            crate::tui::format_token_count(reasoning_tokens),
-            crate::tui::format_cache_pct(prompt_tokens, cached_input_tokens),
-            crate::tui::format_token_count(cache_creation_input_tokens),
-            turns
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-            crate::tui::format_cost_usd(total_cost_usd),
-        ]);
-    }
-
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
-    print_table(&headers, &mut rows);
-    Ok(())
-}
-
-/// Fallback: scan state directories directly (no executor running).
-fn ls_direct(here: bool, cwd: &Path) -> Result<(), String> {
-    let headers = [
-        "ID",
-        "STATUS",
-        "STAGE",
-        "DATE",
-        "PROJECT",
-        "LAUNCH",
-        "TOKENS IN",
-        "TOKENS OUT",
-        "REASONING",
-        "CACHE",
-        "NEW",
-        "TURNS",
-        "COST",
-    ];
-    let mut rows: Vec<Vec<String>> = Vec::new();
-
-    for (id, state_json_path) in state::list_state_dirs() {
-        let Some(state_dir) = state_json_path.parent() else {
-            continue;
-        };
-        if state_dir.join("closed").is_file() {
-            continue;
-        }
-
-        let Some(state_map) = read_state_object(&state_json_path) else {
-            continue;
-        };
-
-        let project = state_map
-            .get("project_root")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if here {
-            if project.is_empty() {
-                continue;
-            }
-            let Ok(project_path) = PathBuf::from(project).canonicalize() else {
-                continue;
-            };
-            if project_path != *cwd {
-                continue;
-            }
-        }
-
-        let project_display = Path::new(project)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(project);
-
-        let launch = state_map
-            .get("metadata")
-            .and_then(|v| v.get("cli"))
-            .and_then(|v| v.get("launch_cmd"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let token_usage = state_map.get("token_usage").and_then(|v| v.as_object());
-        let prompt_tokens = token_usage
-            .and_then(|tu| tu.get("prompt_tokens"))
-            .and_then(|v| v.as_u64());
-        let completion_tokens = token_usage
-            .and_then(|tu| tu.get("completion_tokens"))
-            .and_then(|v| v.as_u64());
-        let reasoning_tokens = token_usage
-            .and_then(|tu| tu.get("reasoning_tokens"))
-            .and_then(|v| v.as_u64());
-        let cached_input_tokens = token_usage
-            .and_then(|tu| tu.get("cached_input_tokens"))
-            .and_then(|v| v.as_u64());
-        let cache_creation_input_tokens = token_usage
-            .and_then(|tu| tu.get("cache_creation_input_tokens"))
-            .and_then(|v| v.as_u64());
-        let turns = token_usage
-            .and_then(|tu| tu.get("turns"))
-            .and_then(|v| v.as_u64());
-        let total_cost_usd = state_map.get("total_cost_usd").and_then(|v| v.as_f64());
-
-        rows.push(vec![
-            id,
-            direct_status_display(&state_map, "status"),
-            map_field_display(&state_map, "stage"),
-            map_field_display(&state_map, "started_at"),
-            project_display.to_string(),
-            launch,
-            crate::tui::format_token_count(prompt_tokens),
-            crate::tui::format_token_count(completion_tokens),
-            crate::tui::format_token_count(reasoning_tokens),
-            crate::tui::format_cache_pct(prompt_tokens, cached_input_tokens),
-            crate::tui::format_token_count(cache_creation_input_tokens),
-            turns
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-            crate::tui::format_cost_usd(total_cost_usd),
-        ]);
+            listing.launch_cmd,
+        ];
+        row.extend(usage.cells(usage.prompt_tokens));
+        rows.push(row);
     }
 
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
@@ -793,146 +680,25 @@ async fn status(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    // Try executor first — but only connect, don't become one.
-    let response = match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "status", "id": id}))
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => return status_direct(id),
-            }
-        }
-        Err(_) => return status_direct(id),
-    };
-
-    check_error(&response)?;
-
-    println!(
-        "id:            {}",
-        response.get("id").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    println!(
-        "status:        {}",
-        response
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "stage:         {}",
-        response.get("stage").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    println!(
-        "definition:    {}",
-        response
-            .get("definition")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "project_root:  {}",
-        response
-            .get("project_root")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "workdir:       {}",
-        response
-            .get("workdir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "state_dir:     {}",
-        response
-            .get("state_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "artifact_dir:  {}",
-        response
-            .get("artifact_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "started_at:    {}",
-        response
-            .get("started_at")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!("ended_at:      {}", value_display(response.get("ended_at")));
-    println!(
-        "exit_code:     {}",
-        value_display(response.get("exit_code"))
-    );
-    println!("pid:           {}", value_display(response.get("pid")));
-    println!(
-        "model:        {}",
-        response.get("model").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    println!(
-        "attempt:       {}",
-        response
-            .get("attempt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    );
-    println!(
-        "kind:          {}",
-        response.get("kind").and_then(|v| v.as_str()).unwrap_or("")
-    );
-    Ok(())
-}
-
-/// Fallback: read status directly from state.json.
-fn status_direct(id: &str) -> Result<(), String> {
     let gremlin = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = gremlin.state.state_dir();
+    let view = gremlin.status_view();
 
-    println!("id:            {}", gremlin.id);
-    println!(
-        "status:        {}",
-        direct_status_display_value(gremlin.state.read_field("status").as_ref())
-    );
-    println!("stage:         {}", field_display(&gremlin.state, "stage"));
-    println!("definition:    {}", definition_display_name(&gremlin.state));
-    println!("project_root:  {}", gremlin.project_root.display());
-    println!(
-        "workdir:       {}",
-        gremlin
-            .workdir
-            .as_ref()
-            .map(|w| w.path().display().to_string())
-            .unwrap_or_default()
-    );
-    println!("state_dir:     {}", state_dir.display());
-    println!("artifact_dir:  {}", state_dir.join("artifacts").display());
-    println!(
-        "started_at:    {}",
-        field_display(&gremlin.state, "started_at")
-    );
-    println!(
-        "ended_at:      {}",
-        field_display(&gremlin.state, "ended_at")
-    );
-    println!(
-        "exit_code:     {}",
-        field_display(&gremlin.state, "exit_code")
-    );
-    println!("pid:           {}", field_display(&gremlin.state, "pid"));
-    println!("model:        {}", field_display(&gremlin.state, "model"));
-    println!(
-        "attempt:       {}",
-        field_display(&gremlin.state, "attempt")
-    );
-    println!("kind:          {}", field_display(&gremlin.state, "kind"));
+    println!("id:            {}", view.id);
+    println!("status:        {}", view.status);
+    println!("stage:         {}", view.stage);
+    println!("definition:    {}", view.definition);
+    println!("project_root:  {}", view.project_root.display());
+    println!("workdir:       {}", view.workdir.display());
+    println!("state_dir:     {}", view.state_dir.display());
+    println!("artifact_dir:  {}", view.artifact_dir().display());
+    println!("started_at:    {}", view.started_at);
+    println!("ended_at:      {}", view.ended_at_display());
+    println!("exit_code:     {}", view.exit_code_display());
+    println!("pid:           {}", view.pid_display());
+    println!("model:        {}", view.model);
+    println!("attempt:       {}", view.attempt);
+    println!("kind:          {}", view.kind);
     Ok(())
 }
 
@@ -947,21 +713,9 @@ async fn info(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    // Try executor first — but only connect, don't become one.
-    let response = match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-            match spawn::send_request(&mut stream, serde_json::json!({"op": "info", "id": id}))
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => return info_direct(id),
-            }
-        }
-        Err(_) => return info_direct(id),
-    };
-
-    check_error(&response)?;
+    let gremlin = Gremlin::from(id)
+        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
+    let response = info_response(&gremlin);
 
     println!(
         "{}",
@@ -970,49 +724,25 @@ async fn info(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn info_direct(id: &str) -> Result<(), String> {
-    let gremlin = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
-    let state_dir = gremlin.state.state_dir();
-
-    let workdir = gremlin
-        .workdir
-        .as_ref()
-        .map(|w| w.path().display().to_string())
-        .unwrap_or_default();
-
-    let payload = serde_json::json!({
-        "id": gremlin.id.as_str(),
-        "status": direct_status_display_value(Some(&gremlin.state.read_field("status").unwrap_or(Value::Null))),
-        "stage": gremlin.state.read_str("stage"),
-        "definition": definition_display_name(&gremlin.state),
-        "project_root": gremlin.project_root.display().to_string(),
-        "workdir": workdir,
-        "state_dir": state_dir.display().to_string(),
-        "artifact_dir": state_dir.join("artifacts").display().to_string(),
-        "log_file": state_dir.join("log").display().to_string(),
-        "started_at": gremlin.state.read_str("started_at"),
-        "ended_at": gremlin.state.read_field("ended_at").unwrap_or(Value::Null),
-        "exit_code": gremlin.state.read_field("exit_code").unwrap_or(Value::Null),
-        "pid": gremlin.state.read_field("pid").unwrap_or(Value::Null),
-        "model": gremlin.state.read_str("model"),
-        "attempt": gremlin.state.read_str("attempt"),
-        "kind": gremlin.state.read_str("kind"),
-        "token_usage": gremlin.state.read_field("token_usage").unwrap_or(Value::Null),
-        "total_cost_usd": gremlin.state.read_field("total_cost_usd").unwrap_or(Value::Null),
-        "bail_info": gremlin
-            .state
-            .stage_error()
-            .map(Value::Object)
-            .unwrap_or(Value::Null),
-    });
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("failed to serialize gremlin state: {e}"))?
+fn info_response(gremlin: &Gremlin) -> serde_json::Map<String, Value> {
+    let mut response = gremlin.status_view().info_json();
+    response.insert(
+        "active_invocations".into(),
+        Value::Array(
+            gremlin
+                .active_invocations()
+                .into_iter()
+                .map(|invocation| {
+                    json!({
+                        "stage_run_id": invocation.stage_run_id,
+                        "stage": invocation.stage,
+                        "stage_type": invocation.stage_type,
+                    })
+                })
+                .collect(),
+        ),
     );
-    Ok(())
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,7 +756,7 @@ async fn stop(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let response = executor_request(serde_json::json!({"op": "stop", "id": id})).await?;
+    let response = executor_request(SessionRequest::Stop { id: id.to_owned() }).await?;
     check_error(&response)?;
 
     let status = response
@@ -1050,15 +780,12 @@ async fn stop(id: &str) -> Result<(), String> {
 // resume
 // ---------------------------------------------------------------------------
 
-fn resume_request(id: &str, stage: Option<&str>, model: Option<&str>) -> Value {
-    let mut request = serde_json::json!({"op": "resume", "id": id});
-    if let Some(stage) = stage {
-        request["stage"] = Value::String(stage.to_string());
+fn resume_request(id: &str, stage: Option<&str>, model: Option<&str>) -> SessionRequest {
+    SessionRequest::ResumeWithOptions {
+        id: id.to_owned(),
+        stage: stage.map(str::to_owned),
+        model: model.map(str::to_owned),
     }
-    if let Some(model) = model {
-        request["model"] = Value::String(model.to_string());
-    }
-    request
 }
 
 async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<(), String> {
@@ -1092,7 +819,7 @@ async fn snapshot(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let response = executor_request(serde_json::json!({ "op": "snapshot", "id": id })).await?;
+    let response = executor_request(SessionRequest::Snapshot { id: id.to_owned() }).await?;
     check_error(&response)?;
 
     let path = response
@@ -1145,14 +872,13 @@ async fn query_missing(
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
-    let mut request = serde_json::json!({ "op": "artifact", "id": id, "exists": uris });
-    if let Some(scope) = scope {
-        let scope = scope
-            .into_string()
-            .map_err(|_| format!("{ARTIFACT_CHECK_SCOPE_ENV} is not valid UTF-8"))?;
-        request["scope"] = Value::String(scope);
-    }
-    let response = executor_request(request).await?;
+    let scope = parse_artifact_check_scope(scope)?;
+    let response = executor_request(SessionRequest::ArtifactExists {
+        id: id.to_owned(),
+        uris: uris.to_vec(),
+        scope,
+    })
+    .await?;
     check_error(&response)?;
     if response.get("type").and_then(Value::as_str) != Some("ok")
         || response.get("id").and_then(Value::as_str) != Some(id)
@@ -1160,6 +886,16 @@ async fn query_missing(
         return Err("daemon reply has wrong type or run id (protocol mismatch?)".into());
     }
     parse_missing(&response, uris)
+}
+
+fn parse_artifact_check_scope(scope: Option<OsString>) -> Result<Option<String>, String> {
+    scope
+        .map(|scope| {
+            scope
+                .into_string()
+                .map_err(|_| format!("{ARTIFACT_CHECK_SCOPE_ENV} is not valid UTF-8"))
+        })
+        .transpose()
 }
 
 /// Validate an `--exists` reply: `missing` must be a strictly ordered
@@ -1213,9 +949,12 @@ async fn artifact_cmd(
         if artifact_uri.is_some() {
             return Err("--list takes no <artifact> URI".to_string());
         }
-        let response =
-            executor_request(serde_json::json!({ "op": "artifact", "id": id, "list": true }))
-                .await?;
+        let response = executor_request(SessionRequest::Artifact {
+            id: id.to_owned(),
+            uri: None,
+            json_path: None,
+        })
+        .await?;
         check_error(&response)?;
         let keys = response
             .get("keys")
@@ -1241,18 +980,19 @@ async fn artifact_cmd(
         return Err("--put and --json-path are mutually exclusive".to_string());
     }
 
-    let mut request = serde_json::json!({ "op": "artifact", "id": id, "artifact": uri });
-    if let Some(content) = put {
-        request
-            .as_object_mut()
-            .unwrap()
-            .insert("put".to_string(), Value::String(content.to_string()));
-    } else if let Some(jp) = json_path {
-        request
-            .as_object_mut()
-            .unwrap()
-            .insert("json_path".to_string(), Value::String(jp.to_string()));
-    }
+    let request = if let Some(content) = put {
+        SessionRequest::ArtifactPut {
+            id: id.to_owned(),
+            uri: uri.to_owned(),
+            content: content.to_owned(),
+        }
+    } else {
+        SessionRequest::Artifact {
+            id: id.to_owned(),
+            uri: Some(uri.to_owned()),
+            json_path: json_path.map(str::to_owned),
+        }
+    };
 
     let response = executor_request(request).await?;
     check_error(&response)?;
@@ -1277,10 +1017,7 @@ async fn artifact_cmd(
     Ok(())
 }
 
-/// Stream a gremlin's log over the executor socket.
-///
-/// When stdout is a terminal, `follow:true` keeps the stream open (like `tail -f`).
-/// When stdout is a pipe, `follow:false` dumps existing lines and exits.
+/// Read the run log directly; terminal output follows until the run ends.
 async fn log_gremlin(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
@@ -1290,311 +1027,168 @@ async fn log_gremlin(id: &str) -> Result<(), String> {
 
     let follow = std::io::stdout().is_terminal();
 
-    let mut stream = match spawn::connect().await {
-        Ok(s) => s,
-        Err(_) => {
-            return Err("no executor running — start one with `gremlins launch ...`".to_string())
-        }
-    };
-
-    spawn::check_version(&mut stream).await?;
-
-    let request = serde_json::json!({"op": "log", "id": id, "follow": follow});
-    socket::write_json_line(&mut stream, &request).await?;
-
-    let mut reader = tokio::io::BufReader::new(&mut stream);
-    while let Some(line) = socket::read_json_line(&mut reader).await? {
-        if line.get("type").and_then(|v| v.as_str()) == Some("error") {
-            let msg = line
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(msg.to_string());
-        }
-        if let Some(text) = line.get("line").and_then(|v| v.as_str()) {
-            println!("{text}");
-        }
+    let (mut follower, initial) = daemon_client::LogFollow::start(id, None)?;
+    for line in initial {
+        println!("{line}");
     }
-
-    Ok(())
+    if !follow {
+        return Ok(());
+    }
+    loop {
+        let tick = follower.tick();
+        for line in tick.lines {
+            println!("{line}");
+        }
+        match tick.end {
+            Some(daemon_client::End::Finished(code)) => std::process::exit(code.unwrap_or(1)),
+            Some(daemon_client::End::Error(error)) => return Err(error),
+            None => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
-/// Interactive debug session for a running gremlin.
-///
-/// Connects to the executor socket, sends
-/// `{"op": "attach", "scope": "conversation", "id": "..."}`,
-/// and enters an interactive line-based loop. Plain text becomes
-/// `{"op": "message", "text": "..."}` (deliver and resume autonomously).
-/// Slash commands: `/step`, `/continue`, `/exit`, `/quit [reason]`.
-async fn debug_gremlin(id: &str) -> Result<(), String> {
+/// Input-only session bound to one exact stage invocation.
+async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
-
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let mut stream = match spawn::connect().await {
-        Ok(s) => s,
-        Err(_) => {
-            return Err("no executor running — start one with `gremlins launch ...`".to_string())
-        }
+    let stream = spawn::connect().await?;
+    let input = std::sync::Arc::new(stream);
+    let execution = daemon_client::Execution {
+        run_id: id.to_owned(),
+        stage_run_id: stage_run_id.to_owned(),
+        nonce: 0,
     };
 
-    spawn::check_version(&mut stream).await?;
-
-    let request = serde_json::json!({"op": "attach", "scope": "conversation", "id": id});
-    log::debug!("debug: sending request: {request}");
-    socket::write_json_line(&mut stream, &request).await?;
-    log::debug!("debug: request sent, waiting for agent to pause…");
-
-    eprintln!("debug: waiting for agent to pause…");
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = tokio::io::BufReader::new(read_half);
-
-    // Spawn a blocking stdin reader thread so we can watch for /quit
-    // during the ready-wait phase without blocking the async runtime.
-    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut line_buf = String::new();
-        loop {
-            line_buf.clear();
-            match std::io::BufRead::read_line(&mut stdin.lock(), &mut line_buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed = line_buf.trim().to_string();
-                    if trimmed.is_empty() {
-                        continue;
+    let result = async {
+        const MAX_LINE_BYTES: usize = 64 * 1024;
+        const MAX_OUTSTANDING: usize = 128;
+        // Backpressure the pipe without blocking controls behind delivery receipts.
+        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(16);
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            loop {
+                let mut line = String::new();
+                if stdin_tx.is_closed() {
+                    break;
+                }
+                let mut limited = std::io::Read::take(&mut stdin, (MAX_LINE_BYTES + 1) as u64);
+                match std::io::BufRead::read_line(&mut limited, &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.len() > MAX_LINE_BYTES {
+                            let _ = stdin_tx.blocking_send(Err(format!(
+                                "stdin line exceeds {MAX_LINE_BYTES} bytes"
+                            )));
+                            break;
+                        }
+                        let command = line.trim();
+                        let closes =
+                            matches!(command, "/exit" | "/quit") || command.starts_with("/quit ");
+                        if stdin_tx.blocking_send(Ok(line)).is_err() || closes {
+                            break;
+                        }
                     }
-                    if stdin_tx.send(trimmed).is_err() {
+                    Err(error) => {
+                        let _ = stdin_tx.blocking_send(Err(format!("read stdin: {error}")));
                         break;
                     }
                 }
-                Err(_) => break,
             }
-        }
-    });
+        });
 
-    // Wait for ready, but also watch for /quit from stdin.
-    // Use a channel-based socket reader so the read future is never
-    // dropped when stdin input wins the select — no buffered data is lost.
-    let (sock_tx, mut sock_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Result<Option<Value>, String>>();
-    tokio::spawn(async move {
+        let mut counter = 0u64;
+        let mut closing = false;
+        let mut receipts = tokio::task::JoinSet::<Result<(), String>>::new();
         loop {
-            let result = socket::read_json_line(&mut reader).await;
-            let done = result.as_ref().ok().is_none_or(|o| o.is_none());
-            let _ = sock_tx.send(result);
-            if done {
-                break;
-            }
-        }
-    });
-
-    let mut stdin_closed = false;
-    loop {
-        let line = if stdin_closed {
-            match sock_rx.recv().await {
-                Some(Ok(v)) => v,
-                Some(Err(e)) => return Err(e),
-                None => return Err("connection closed before ready".to_string()),
-            }
-        } else {
-            tokio::select! {
-                sock_result = sock_rx.recv() => {
-                    match sock_result {
-                        Some(Ok(v)) => v,
-                        Some(Err(e)) => return Err(e),
-                        None => return Err("connection closed before ready".to_string()),
-                    }
-                }
-                stdin_line = stdin_rx.recv() => {
-                    match stdin_line {
-                        Some(l) if l == "/quit" => {
-                            let cmd = serde_json::json!({"op": "bail", "reason": "operator stopped"});
-                            let _ = socket::write_json_line(&mut write_half, &cmd).await;
-                            eprintln!("debug: cancelled");
-                            return Ok(());
-                        }
-                        Some(l) if l.starts_with("/quit ") => {
-                            let reason = l.strip_prefix("/quit ").unwrap().trim();
-                            let cmd = serde_json::json!({"op": "bail", "reason": reason});
-                            let _ = socket::write_json_line(&mut write_half, &cmd).await;
-                            eprintln!("debug: cancelled");
-                            return Ok(());
-                        }
-                        Some(l) if l == "/continue" || l == "/exit" => {
-                            let cmd = serde_json::json!({"op": "quit"});
-                            let _ = socket::write_json_line(&mut write_half, &cmd).await;
-                            eprintln!("debug: resumed");
-                            return Ok(());
-                        }
-                        Some(_) => continue, // discard other input during wait
-                        None => {
-                            stdin_closed = true;
-                            continue;
-                        }
-                    }
+            if closing {
+                stdin_rx.close();
+                if receipts.is_empty() {
+                    return Ok(());
                 }
             }
-        };
-
-        match line {
-            Some(ref l) if l.get("type").and_then(|v| v.as_str()) == Some("error") => {
-                let msg = l
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown error");
-                log::debug!("debug: received error: {msg}");
-                return Err(msg.to_string());
-            }
-            Some(ref l) if l.get("type").and_then(|v| v.as_str()) == Some("attached") => {
-                log::debug!("debug: received attached for {id}");
-                let scope = l
-                    .get("scope")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("conversation");
-                eprintln!("debug: attached ({scope}) to gremlin {id}");
+            let line = tokio::select! {
+                biased;
+                // Final receipts own the delivery outcome. Once closing, a later
+                // end/disconnect must not override confirmations already received.
+                receipt = receipts.join_next(), if !receipts.is_empty() => {
+                    receipt.unwrap().map_err(|error| format!("receipt task failed: {error}"))??;
+                    continue;
+                },
+                line = stdin_rx.recv(), if !closing => match line {
+                    Some(line) => line?,
+                    None => {
+                        closing = true;
+                        continue;
+                    }
+                },
+            };
+            let text = line.strip_suffix('\n').unwrap_or(&line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            let command = text.trim();
+            if command.is_empty() {
                 continue;
             }
-            Some(ref l) if l.get("type").and_then(|v| v.as_str()) == Some("ready") => {
-                log::debug!("debug: received ready for {id}");
-                eprintln!("debug: connected to gremlin {id}");
-                break;
-            }
-            Some(ref other) => {
-                log::debug!("debug: ignoring message during ready-wait: {other}");
+            if command == "/exit" {
+                closing = true;
                 continue;
             }
-            None => {
-                log::debug!("debug: connection closed before ready");
-                return Err("connection closed before ready".to_string());
+            if command == "/help" {
+                eprintln!("available commands:");
+                eprintln!("  /pause          — pause the stage");
+                eprintln!("  /step           — run one turn, then re-pause");
+                eprintln!("  /continue       — resume without closing input");
+                eprintln!(
+                    "  /quit [reason]  — bail the stage (default: operator stopped), then close"
+                );
+                eprintln!("  /exit           — close locally (EOF does the same)");
+                eprintln!("  /help           — show this help");
+                eprintln!("  <anything else> — send a message");
+                eprintln!("Delivery waits for final receipts; observe via the bus-backed UI.");
+                continue;
             }
-        }
-    }
 
-    log::debug!("debug: connected to {id}, entering interactive loop");
-
-    // Tail the last ~20 lines of the gremlin log for immediate context.
-    // Read only the tail of the file (append-only log, no rotation) so
-    // startup time and memory stay bounded regardless of log length.
-    // Resolve the log through the latest attempt directory — the log is
-    // carried forward on `--stage` resume, so the attempt dir always
-    // has the full history.
-    let log_path = FileSystemStateStore::open(id)
-        .map(|store| store.root_dir().join("log"))
-        .unwrap_or_else(|_| config::state_root().join(id).join("log"));
-    if let Ok(lines) = tail_log_lines(&log_path, 20).await {
-        for line in &lines {
-            eprintln!("log: {line}");
-        }
-    }
-
-    // Drain any stdin lines queued during the ready-wait phase so they
-    // don't leak into the active-session loop as spurious commands.
-    while stdin_rx.try_recv().is_ok() {}
-
-    // Spawn a reader task to print agent events from the socket channel.
-    // Frames are conversation-scoped; the `scope` field is informational
-    // and ignored here.
-    let read_handle = tokio::spawn(async move {
-        while let Some(Ok(Some(line))) = sock_rx.recv().await {
-            let typ = line.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match typ {
-                "turn_complete" => {
-                    let text = line.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let tool_calls = line.get("tool_calls").and_then(|v| v.as_array());
-                    if !text.is_empty() {
-                        eprintln!("{text}");
+            let mut request = match command {
+                "/pause" => serde_json::json!({"cmd": "pause"}),
+                "/step" => serde_json::json!({"cmd": "step"}),
+                "/continue" => serde_json::json!({"cmd": "resume"}),
+                "/quit" => serde_json::json!({"cmd": "bail", "reason": "operator stopped"}),
+                _ => {
+                    if let Some(reason) = command.strip_prefix("/quit ") {
+                        serde_json::json!({"cmd": "bail", "reason": reason.trim()})
+                    } else {
+                        serde_json::json!({"cmd": "message", "text": text})
                     }
-                    if let Some(tcs) = tool_calls {
-                        for tc in tcs {
-                            if let Some(name) = tc.as_str() {
-                                eprintln!("  [tool: {name}]");
-                            }
-                        }
-                    }
-                    eprintln!("debug: turn complete");
                 }
-                "done" => {
-                    eprintln!("debug: agent called Done");
-                }
-                "ended" => {
-                    let reason = line.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                    eprintln!("debug: session ended ({reason})");
-                    break;
-                }
-                "error" => {
-                    let msg = line.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                    eprintln!("debug: error: {msg}");
-                    break;
-                }
-                "stream_chunk" => {
-                    // Stream chunks are silently consumed in the debug CLI path;
-                    // the full text arrives in turn_complete.
-                }
-                "reasoning_chunk" | "tool_output_chunk" | "tool_result" | "stream_reset"
-                | "lagged" | "operator_message" | "system_warning" => {
-                    // Additional conversation display frames — not surfaced in
-                    // the debug CLI path.
-                }
-                // A display `ready` frame (carries `turn`) is emitted between
-                // turns; the control `ready` was consumed during the wait above.
-                "ready" | "attached" => {
-                    log::debug!("debug: skipping display frame type={typ} (control variant already consumed)");
-                }
-                _ => {}
+            };
+            if receipts.len() >= MAX_OUTSTANDING {
+                return Err(format!(
+                "outstanding input limit ({MAX_OUTSTANDING}) exceeded; delivery may be unconfirmed"
+            ));
             }
-        }
-    });
-
-    // Read stdin lines from the channel and forward to the socket.
-    loop {
-        let trimmed = match stdin_rx.recv().await {
-            Some(line) => line,
-            None => {
-                let cmd = serde_json::json!({"op": "quit"});
-                socket::write_json_line(&mut write_half, &cmd).await?;
-                break;
+            let bail = request["cmd"] == "bail";
+            counter += 1;
+            let req_id = format!("input-{counter}");
+            request["req_id"] = serde_json::json!(req_id);
+            // Enqueue in stdin order; final delivery receipts remain concurrent.
+            let receipt = input.enqueue_input(execution.clone(), request).await?;
+            receipts.spawn(async move {
+                receipt.await?;
+                eprintln!("debug: delivered {req_id}");
+                Ok(())
+            });
+            if bail {
+                closing = true;
             }
-        };
-
-        let cmd = if trimmed == "/continue" || trimmed == "/exit" {
-            serde_json::json!({"op": "quit"})
-        } else if let Some(rest) = trimmed.strip_prefix("/quit ") {
-            serde_json::json!({"op": "bail", "reason": rest.trim()})
-        } else if trimmed == "/quit" {
-            serde_json::json!({"op": "bail", "reason": "operator stopped"})
-        } else if trimmed == "/step" {
-            serde_json::json!({"op": "continue"})
-        } else if trimmed == "/help" {
-            eprintln!("available commands:");
-            eprintln!("  /quit [reason]  — bail the stage (default: operator stopped)");
-            eprintln!("  /continue       — exit interactive mode, agent resumes autonomously");
-            eprintln!("  /exit           — alias for /continue");
-            eprintln!("  /step           — run one turn, then re-pause");
-            eprintln!("  /help           — show this help");
-            eprintln!("  <anything else> — send message, then resume autonomously");
-            continue;
-        } else {
-            serde_json::json!({"op": "message", "text": trimmed})
-        };
-
-        let is_terminal = trimmed == "/quit"
-            || trimmed.starts_with("/quit ")
-            || trimmed == "/continue"
-            || trimmed == "/exit"
-            || cmd.get("op").and_then(|v| v.as_str()) == Some("message");
-        socket::write_json_line(&mut write_half, &cmd).await?;
-        if is_terminal {
-            break;
         }
     }
-
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), read_handle).await;
-
-    Ok(())
+    .await;
+    input.close().await;
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,24 +1205,21 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let state_store = FileSystemStateStore::open(id)
+    let handle = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = state_store.root_dir().to_path_buf();
-    // `state_file` is guaranteed to exist: `FileSystemStateStore::open` only
-    // returns a store when `latest_attempt_dir` found a directory with
-    // `state.json` inside.
+    let state_dir = handle.status_view().state_dir;
     let state_file = state_dir.join("state.json");
 
     // Try the daemon first so it broadcasts RunRemoved.
     match spawn::connect().await {
-        Ok(mut stream) => {
-            spawn::check_version(&mut stream).await?;
-
-            let response = spawn::send_request(
-                &mut stream,
-                serde_json::json!({"op": "rm", "id": id, "purge": purge}),
-            )
-            .await;
+        Ok(session) => {
+            let response = session
+                .execute(SessionRequest::CliRemove {
+                    id: id.to_owned(),
+                    purge,
+                })
+                .await;
+            session.close().await;
             match response {
                 Ok(resp) => {
                     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
@@ -1664,14 +1255,12 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
     // Direct fallback: daemon is unreachable.
     // Check status from state.json — if it still says "running", the daemon
     // crashed mid-run. Refuse removal to avoid surprise data loss.
-    let mut gremlin = Gremlin::from(id).map_err(|e| {
-        if !state_dir.is_dir() || !state_file.is_file() {
-            return format!("gremlin {id} is already removed");
-        }
-        format!("gremlin {id}: {e}")
-    })?;
+    if !state_dir.is_dir() || !state_file.is_file() {
+        return Err(format!("gremlin {id} is already removed"));
+    }
+    let mut gremlin = handle;
 
-    if gremlin.state.read_str("status") == "running" {
+    if gremlin.status_view().status == "running" {
         return Err(format!(
             "gremlin {id} shows running in state — daemon may have crashed; use `gremlins stop {id}` first if the daemon is still running"
         ));
@@ -1690,7 +1279,7 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
 async fn rm_all(purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    let entries = state::list_state_dirs();
+    let entries = list_runs();
     if entries.is_empty() {
         return Ok(());
     }
@@ -1699,9 +1288,9 @@ async fn rm_all(purge: bool) -> Result<(), String> {
     let mut skipped = 0usize;
     let mut executor_reachable: Option<bool> = None;
 
-    for (id, state_json_path) in &entries {
-        let (outcome, next_reachable) =
-            rm_all_entry(id, state_json_path, executor_reachable, purge).await;
+    for entry in &entries {
+        let id = &entry.view.id;
+        let (outcome, next_reachable) = rm_all_entry(&entry.view, executor_reachable, purge).await;
         executor_reachable = next_reachable;
         match outcome {
             RmAllEntry::Removed => removed += 1,
@@ -1733,29 +1322,12 @@ enum RmAllEntry {
 /// remove it. Returns the outcome and the (possibly updated) executor
 /// reachability flag so the caller can thread it across iterations.
 async fn rm_all_entry(
-    id: &str,
-    state_json_path: &Path,
+    view: &GremlinStatus,
     mut executor_reachable: Option<bool>,
     purge: bool,
 ) -> (RmAllEntry, Option<bool>) {
-    let Some(state_dir) = state_json_path.parent() else {
-        return (RmAllEntry::Ignored, executor_reachable);
-    };
-
-    // Skip entries that have already been `clean --keep`'d.
-    if state_dir.join("closed").is_file() {
-        return (RmAllEntry::Ignored, executor_reachable);
-    }
-
-    // Read status from state.json.
-    let state_map = read_state_object(state_json_path);
-    let status = state_map
-        .as_ref()
-        .and_then(|m| m.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-
-    match status {
+    let id = view.id.as_str();
+    match view.status.as_str() {
         "done" | "stopped" => {
             // Terminal — safe to remove.
         }
@@ -1808,11 +1380,14 @@ async fn rm_all_entry(
 /// Returns `Ok(true)` if live, `Ok(false)` if confirmed not live,
 /// or `Err(...)` if the executor is unreachable and liveness cannot be determined.
 async fn is_live_in_executor(id: &str) -> Result<bool, String> {
-    let mut stream = spawn::connect()
+    let session = spawn::connect()
         .await
         .map_err(|e| format!("cannot reach executor daemon to verify gremlin {id}: {e}"))?;
-    let response = spawn::send_request(&mut stream, serde_json::json!({"op": "status", "id": id}))
-        .await
+    let response = session
+        .execute(SessionRequest::CliStatus { id: id.to_owned() })
+        .await;
+    session.close().await;
+    let response = response
         .map_err(|e| format!("executor request failed while checking gremlin {id}: {e}"))?;
     Ok(response.get("status").and_then(|v| v.as_str()) == Some("running"))
 }
@@ -1828,24 +1403,18 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let state_store = FileSystemStateStore::open(id)
+    let handle = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = state_store.root_dir().to_path_buf();
+    let state_dir = handle.status_view().state_dir;
     let state_file = state_dir.join("state.json");
 
-    let gremlin = match Gremlin::from(id) {
-        Ok(g) => g,
-        Err(e) => {
-            if !state_dir.is_dir() || !state_file.is_file() {
-                println!("gremlin {id} is already cleaned");
-                return Ok(());
-            }
-            return Err(format!("gremlin {id}: {e}"));
-        }
-    };
+    if !state_dir.is_dir() || !state_file.is_file() {
+        println!("gremlin {id} is already cleaned");
+        return Ok(());
+    }
+    let mut gremlin = handle;
 
-    let status = gremlin.state.read_str("status");
-    if status == "running" {
+    if gremlin.status_view().status == "running" {
         match is_live_in_executor(id).await {
             Ok(true) => {
                 return Err(format!(
@@ -1860,7 +1429,6 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
     // Load clean_cmds from the run's hermetic definition snapshot — no
     // bootstrap.env sourcing, no client build, no stage traversal. Clean
     // commands must run even when the full runtime init would fail.
-    let mut gremlin = gremlin;
     if let Err(e) = gremlin.attach_clean_cmds() {
         log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
     }
@@ -1875,26 +1443,32 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn read_land_definition(
-    store: &dyn StateStore,
+    gremlin: &Gremlin,
+    default_model: Option<&str>,
+) -> Result<StaticDefinition, String> {
+    read_land_definition_bytes(gremlin.definition_bytes(), &gremlin.id, default_model)
+}
+
+fn read_land_definition_bytes(
+    definition_result: Result<Vec<u8>, DefinitionReadError>,
     id: &str,
     default_model: Option<&str>,
 ) -> Result<StaticDefinition, String> {
-    // The committed revision is authoritative; the alias may be stale or absent.
-    let bytes = match store.state_tree().get("definition_revision") {
-        Some(Value::String(revision)) => store
-            .read_definition_revision(revision)
-            .map_err(|e| format!("gremlin {id}: failed to read definition revision: {e}"))?,
-        Some(_) => return Err(format!("gremlin {id}: invalid definition_revision")),
-        None => {
-            let mut blob = store
-                .open("definition.json", BlobMode::Read)
-                .map_err(|e| format!("gremlin {id}: definition snapshot not found: {e}"))?;
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut blob, &mut bytes)
-                .map_err(|e| format!("gremlin {id}: failed to read definition snapshot: {e}"))?;
-            bytes
-        }
-    };
+    let bytes = definition_result.map_err(|error| {
+        let error = match error {
+            DefinitionReadError::InvalidRevision => "invalid definition_revision".to_owned(),
+            DefinitionReadError::Revision(detail) => {
+                format!("failed to read definition revision: {detail}")
+            }
+            DefinitionReadError::Open(detail) => {
+                format!("definition snapshot not found: {detail}")
+            }
+            DefinitionReadError::Read(detail) => {
+                format!("failed to read definition snapshot: {detail}")
+            }
+        };
+        format!("gremlin {id}: {error}")
+    })?;
     StaticDefinition::from_expanded_bytes(&bytes, None, default_model)
         .map_err(|e| format!("gremlin {id}: failed to load definition: {e}"))
 }
@@ -1906,15 +1480,16 @@ async fn land(id: &str) -> Result<(), String> {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let store = FileSystemStateStore::open(id)
+    let gremlin = Gremlin::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = store.root_dir().to_path_buf();
+    let view = gremlin.status_view();
+    let state_dir = &view.state_dir;
 
     let default_model = config::global_config()
         .ok()
         .and_then(|c| c.default_model().map(String::from));
 
-    let definition = read_land_definition(&store, id, default_model.as_deref())?;
+    let definition = read_land_definition(&gremlin, default_model.as_deref())?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -1928,9 +1503,7 @@ async fn land(id: &str) -> Result<(), String> {
         }
     };
 
-    let raw = store.state_tree();
-
-    if raw.get("status").and_then(Value::as_str) == Some("running") {
+    if view.status == "running" {
         match is_live_in_executor(id).await {
             Ok(true) => {
                 return Err(format!(
@@ -1942,21 +1515,11 @@ async fn land(id: &str) -> Result<(), String> {
         }
     }
 
-    let project_root = {
-        let from_state = raw
-            .get("project_root")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if from_state.is_empty() {
-            config::project_root()
-        } else {
-            PathBuf::from(from_state)
-        }
-    };
-    let workdir = raw.get("workdir").and_then(Value::as_str).unwrap_or("");
-    let worktree = (!workdir.is_empty()).then(|| PathBuf::from(workdir));
+    let project_root = &view.project_root;
+    let worktree = (!view.workdir.as_os_str().is_empty()).then_some(view.workdir.as_path());
 
-    let prepared = prepare_exec(&exec, &store, &store, "", &HashMap::new())
+    let prepared = gremlin
+        .prepare_land_exec(&exec)
         .await
         .map_err(|e| format!("gremlin {id}: {e}"))?;
 
@@ -1969,12 +1532,7 @@ async fn land(id: &str) -> Result<(), String> {
         std::env::current_dir().map_err(|e| format!("failed to get current directory: {e}"))?;
 
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.extend(system_env(
-        id,
-        &project_root,
-        worktree.as_deref(),
-        &state_dir,
-    ));
+    env.extend(system_env(id, project_root, worktree, state_dir));
     for (k, v) in &prepared.substitution_env {
         env.insert(k.clone(), v.clone());
     }
@@ -2025,68 +1583,11 @@ async fn bundle(definition: &str) -> Result<(), String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// In the direct/fallback paths the executor isn't running, so any gremlin
-/// whose state.json says "running" is definitively orphaned.
-fn direct_status_display(state: &serde_json::Map<String, Value>, field: &str) -> String {
-    direct_status_display_value(state.get(field))
-}
-
-fn direct_status_display_value(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(s)) if s == "running" => "orphan".to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(v) => v.to_string(),
-    }
-}
-
-fn field_display(state: &StateData, field: &str) -> String {
-    value_display(state.read_field(field).as_ref())
-}
-
-fn map_field_display(state: &serde_json::Map<String, Value>, field: &str) -> String {
-    value_display(state.get(field))
-}
-
-fn value_display(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(value)) => value.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(value) => value.to_string(),
-    }
-}
-
-fn read_state_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    match value {
-        Value::Object(map) if !map.is_empty() => Some(map),
-        _ => None,
-    }
-}
-
-fn definition_display_name(state: &StateData) -> String {
-    let recorded = field_display(state, "definition_path");
-    if let Some(stem) = Path::new(&recorded)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-    {
-        return stem.to_string();
-    }
-    field_display(state, "kind")
-}
-
 // ---------------------------------------------------------------------------
 // print_table
 // ---------------------------------------------------------------------------
 
 fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
-    const LAUNCH_COL: usize = 5;
-    const COL_GAP: usize = 2;
-
-    let mut widths = display::compute_display_widths(headers, rows);
-
     // When stdout is a terminal, fit the LAUNCH column within the terminal
     // width so the table never wraps.
     let term_width = if std::io::stdout().is_terminal() {
@@ -2096,39 +1597,7 @@ fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
     } else {
         None
     };
-    display::clamp_launch_column(&mut widths, rows, LAUNCH_COL, COL_GAP, term_width);
-
-    let last = widths.len().saturating_sub(1);
-
-    let header_line = headers
-        .iter()
-        .enumerate()
-        .map(|(index, header)| {
-            if index == last {
-                header.to_string()
-            } else {
-                let width = widths.get(index).copied().unwrap_or(0);
-                display::pad_to_display_width(header, width)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("  ");
-    println!("{header_line}");
-
-    for row in rows {
-        let line = row
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                if index == last {
-                    cell.clone()
-                } else {
-                    let width = widths.get(index).copied().unwrap_or(0);
-                    display::pad_to_display_width(cell, width)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ");
+    for line in display::render_table(headers, rows, term_width, display::FinalColumn::Verbatim) {
         println!("{line}");
     }
 }
@@ -2239,14 +1708,13 @@ async fn launch(
     let prepared = prepare_launch(definition, raw_args, cli_model).await?;
 
     // Send launch request to executor.
-    let response = executor_request(serde_json::json!({
-        "op": "launch",
-        "definition": prepared.definition,
-        "args": prepared.resolved_args,
-        "project_root": prepared.project_root.to_string_lossy(),
-        "ephemeral": ephemeral,
-        "model": prepared.model_override.as_deref(),
-    }))
+    let response = executor_request(SessionRequest::LaunchWithOptions {
+        definition: prepared.definition,
+        args: prepared.resolved_args,
+        project_root: prepared.project_root.to_string_lossy().into_owned(),
+        ephemeral,
+        model: prepared.model_override,
+    })
     .await?;
 
     check_error(&response)?;
@@ -2415,58 +1883,6 @@ fn parse_stage_inputs(raw: &[String]) -> Result<HashMap<String, String>, String>
         map.insert(key.to_string(), value);
     }
     Ok(map)
-}
-
-/// Read the last `n` lines from a file without loading the entire file.
-/// Reads backwards in chunks, so cost is O(n) not O(file_size).
-async fn tail_log_lines(path: &Path, n: usize) -> Result<Vec<String>, String> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-    let mut f = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("open log: {e}"))?;
-
-    let file_len = f
-        .metadata()
-        .await
-        .map_err(|e| format!("stat log: {e}"))?
-        .len();
-
-    if file_len == 0 {
-        return Ok(Vec::new());
-    }
-
-    // Read the last chunk (up to 8 KiB) from the end of the file.
-    let chunk_size = 8192usize.min(file_len as usize);
-    let mut buf = vec![0u8; chunk_size];
-    f.seek(std::io::SeekFrom::End(-(chunk_size as i64)))
-        .await
-        .map_err(|e| format!("seek log: {e}"))?;
-    f.read_exact(&mut buf)
-        .await
-        .map_err(|e| format!("read log tail: {e}"))?;
-
-    // If the chunk doesn't start at a line boundary, skip the partial first line.
-    let start = if file_len > chunk_size as u64 {
-        // We didn't read from the beginning, so the first byte may be mid-line.
-        // Skip to the first newline.
-        buf.iter()
-            .position(|&b| b == b'\n')
-            .map(|p| p + 1)
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    let text = std::str::from_utf8(&buf[start..]).map_err(|e| format!("utf-8: {e}"))?;
-    let all_lines: Vec<&str> = text.lines().collect();
-    let keep = if all_lines.len() > n {
-        &all_lines[all_lines.len() - n..]
-    } else {
-        &all_lines
-    };
-
-    Ok(keep.iter().map(|s| s.to_string()).collect())
 }
 
 // ── auth copilot ─────────────────────────────────────────────────────────
@@ -2831,6 +2247,182 @@ fn auth_copilot_logout() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
+        use gremlins::executor::state::{FileSystemStateStore, StateStore};
+
+        let _sandbox = LandSandbox::new();
+        let store = FileSystemStateStore::create(
+            "gr-info-active",
+            json!({
+                "id": "gr-info-active", "status": "running", "kind": "test",
+                "active_invocations": {
+                    "z-exec": {"stage": "build", "stage_type": "exec"},
+                    "a-agent": {"stage": "implement", "stage_type": "agent"}
+                }
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+        let gremlin = Gremlin::from("gr-info-active").unwrap();
+        assert_eq!(
+            info_response(&gremlin)["active_invocations"],
+            json!([
+                {"stage_run_id": "a-agent", "stage": "implement", "stage_type": "agent"},
+                {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
+            ])
+        );
+        assert!(!gremlin
+            .status_view()
+            .info_json()
+            .contains_key("active_invocations"));
+        store.patch(&[], json!({"status": "done"}).as_object().unwrap());
+        assert_eq!(info_response(&gremlin)["active_invocations"], json!([]));
+        assert!(store.read_field("active_invocations").unwrap().is_object());
+    }
+
+    fn watch_help() -> String {
+        match Cli::try_parse_from(["gremlins", "watch", "--help"]) {
+            Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => error.to_string(),
+            Err(error) => panic!("expected watch help, got {error}"),
+            Ok(_) => panic!("expected DisplayHelp, but parsing succeeded"),
+        }
+    }
+
+    #[test]
+    fn watch_help_preserves_discovered_source_for_exact_input_and_follow() {
+        let help = watch_help();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "gremlins info SOURCE_RUN_ID",
+            "Inspect active_invocations for stage_run_id, stage, and stage_type",
+            "Use the inspected run ID unchanged as SOURCE_RUN_ID in both exact input and watch",
+            "printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID",
+            "First attach exact watch in a separate terminal/process:",
+            "gremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID",
+            "Wait for its watched acknowledgment before sending input.",
+            "Then send once:",
+            "Watch does not determine input support, including for unknown-type invocations",
+            "Even an apparently active agent may reject exact input",
+            "Report any exact-target rejection; never retarget automatically",
+            "Watch is live-only and does not replay earlier output.",
+            "Live mode follows until server EOF; --stage spans invocations until run end",
+        ] {
+            assert!(help.contains(text), "missing {text:?} in {help}");
+        }
+        for obsolete in ["--snapshot", "stage_boundary"] {
+            assert!(!help.contains(obsolete), "obsolete {obsolete:?}");
+        }
+        assert!(Cli::try_parse_from(["gremlins", "watch", "run", "--snapshot"]).is_err());
+        assert!(!help.contains("unknown-type invocations are not writable"));
+        assert!(!help.contains("debug PARENT_RUN_ID"));
+        assert!(!help.contains("watch PARENT_RUN_ID --stage-run-id"));
+    }
+
+    #[test]
+    fn watch_help_selects_an_agent_start_not_known_to_have_ended_before_sending() {
+        let help = watch_help();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let selection =
+            "Choose an entry with stage_type: \"agent\"; exec invocations are read-only.";
+        let selection_position = help.find(selection).expect("agent selection guidance");
+        let copy_position = help.find("Use the inspected run ID unchanged").unwrap();
+        let watch_position = help
+            .find("gremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID")
+            .unwrap();
+        let ready_position = help
+            .find("Wait for its watched acknowledgment before sending input.")
+            .unwrap();
+        let send_position = help.find("Then send once:").unwrap();
+        assert!(selection_position < copy_position);
+        assert!(copy_position < watch_position);
+        assert!(watch_position < ready_position);
+        assert!(ready_position < send_position);
+    }
+
+    #[test]
+    fn exists_rejects_conflicting_or_missing_arguments() {
+        use clap::error::ErrorKind;
+
+        for (args, kind) in [
+            (
+                vec!["--exists", "artifact://marker", "--list"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["--exists", "artifact://marker", "--put", "x"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["artifact://a", "--exists", "artifact://b"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["--json-path", "foo", "--exists", "artifact://b"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (vec!["--exists"], ErrorKind::InvalidValue),
+        ] {
+            let error = Cli::try_parse_from(
+                ["gremlins", "artifact", "gr-1"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .err()
+            .expect("invalid artifact arguments must fail parsing");
+            assert_eq!(error.kind(), kind, "{args:?}: {error}");
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn exists_parser_preserves_batch_order_and_duplicates() {
+        let cli = Cli::try_parse_from([
+            "gremlins",
+            "artifact",
+            "gr-1",
+            "--exists",
+            "artifact://a",
+            "artifact://b",
+            "artifact://a",
+        ])
+        .unwrap();
+        let Some(Cmds::Artifact {
+            id,
+            artifact,
+            put,
+            list,
+            json_path,
+            exists,
+        }) = cli.command
+        else {
+            panic!("expected artifact command");
+        };
+        assert_eq!(id, "gr-1");
+        assert_eq!(exists, ["artifact://a", "artifact://b", "artifact://a"]);
+        assert!(artifact.is_none() && put.is_none() && json_path.is_none());
+        assert!(!list);
+    }
+
+    #[test]
+    fn artifact_check_scope_validation() {
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_eq!(parse_artifact_check_scope(None).unwrap(), None);
+        for scope in ["", "scope-token"] {
+            assert_eq!(
+                parse_artifact_check_scope(Some(OsString::from(scope))).unwrap(),
+                Some(scope.to_owned())
+            );
+        }
+        assert_eq!(
+            parse_artifact_check_scope(Some(OsString::from_vec(vec![0xff, 0xfe]))),
+            Err("GREMLINS_ARTIFACT_CHECK_SCOPE is not valid UTF-8".to_owned())
+        );
+    }
+
+    #[test]
     fn exists_reply_validation() {
         let uris: Vec<String> = ["artifact://a", "artifact://b", "artifact://a"]
             .map(String::from)
@@ -2848,6 +2440,7 @@ mod tests {
     }
 
     use super::*;
+    use gremlins::executor::gremlin::GremlinConfig;
     use gremlins::schemas::bootstrap::{InputSource, InputSources};
     use std::fs;
 
@@ -2864,101 +2457,118 @@ mod tests {
         serde_json::to_vec(&definition).unwrap()
     }
 
-    #[test]
-    fn land_definition_uses_committed_revision_with_stale_or_missing_alias() {
-        for stale_alias in [true, false] {
-            let tmp = tempfile::tempdir().unwrap();
+    struct LandSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        root: tempfile::TempDir,
+        previous_root: Option<std::ffi::OsString>,
+    }
+
+    impl LandSandbox {
+        fn new() -> Self {
+            let lock = tui::test_support::CONFIG_ENV_LOCK.lock().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(root.path().join("config")).unwrap();
             fs::write(
-                tmp.path().join("state.json"),
-                r#"{"definition_revision":"rev-1"}"#,
+                root.path().join("config/settings.yaml"),
+                "default-model: openai/gpt-4\n",
             )
             .unwrap();
-            fs::create_dir(tmp.path().join("definition-revisions")).unwrap();
-            fs::write(
-                tmp.path().join("definition-revisions/rev-1.json"),
-                land_definition_fixture(true),
-            )
-            .unwrap();
-            if stale_alias {
-                fs::write(
-                    tmp.path().join("definition.json"),
-                    land_definition_fixture(false),
-                )
-                .unwrap();
+            let previous_root = std::env::var_os("GREMLINS_SANDBOX_ROOT");
+            std::env::set_var("GREMLINS_SANDBOX_ROOT", root.path());
+            gremlins::config::clear_global();
+            Self {
+                _lock: lock,
+                root,
+                previous_root,
             }
-            let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-            let definition = read_land_definition(&store, "test", None).unwrap();
-            assert!(definition.land().is_some());
+        }
+
+        fn gremlin(&self, with_land: bool) -> Gremlin {
+            let definition = StaticDefinition::from_expanded_bytes(
+                &land_definition_fixture(with_land),
+                None,
+                None,
+            )
+            .unwrap();
+            Gremlin::init(
+                "land-test",
+                &self.root.path().join("land-test.yaml"),
+                &definition,
+                &HashMap::new(),
+                None,
+                &GremlinConfig {
+                    ephemeral: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for LandSandbox {
+        fn drop(&mut self) {
+            match &self.previous_root {
+                Some(root) => std::env::set_var("GREMLINS_SANDBOX_ROOT", root),
+                None => std::env::remove_var("GREMLINS_SANDBOX_ROOT"),
+            }
+            gremlins::config::clear_global();
         }
     }
 
     #[test]
-    fn land_definition_legacy_alias_without_revision() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("state.json"), "{}").unwrap();
-        fs::write(
-            tmp.path().join("definition.json"),
-            land_definition_fixture(true),
-        )
-        .unwrap();
-        let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-        assert!(read_land_definition(&store, "test", None)
+    fn land_definition_reads_initialized_gremlin_snapshot() {
+        let sandbox = LandSandbox::new();
+        let gremlin = sandbox.gremlin(true);
+        let bytes = gremlin.definition_bytes().unwrap();
+        assert!(StaticDefinition::from_expanded_bytes(&bytes, None, None)
+            .unwrap()
+            .land()
+            .is_some());
+        assert!(read_land_definition(&gremlin, None)
             .unwrap()
             .land()
             .is_some());
     }
 
     #[test]
-    fn land_definition_missing_or_malformed_revision_never_falls_back() {
-        for revision in [
-            serde_json::json!("missing"),
-            serde_json::json!(""),
-            serde_json::json!("../definition"),
-            Value::Null,
-            serde_json::json!(42),
-            serde_json::json!({}),
-            serde_json::json!([]),
+    fn land_definition_preserves_typed_read_errors() {
+        for (error, expected) in [
+            (
+                DefinitionReadError::InvalidRevision,
+                "invalid definition_revision",
+            ),
+            (
+                DefinitionReadError::Revision("revision detail".into()),
+                "failed to read definition revision: revision detail",
+            ),
+            (
+                DefinitionReadError::Open("open detail".into()),
+                "definition snapshot not found: open detail",
+            ),
+            (
+                DefinitionReadError::Read("read detail".into()),
+                "failed to read definition snapshot: read detail",
+            ),
         ] {
-            let tmp = tempfile::tempdir().unwrap();
-            fs::write(
-                tmp.path().join("state.json"),
-                serde_json::to_vec(&serde_json::json!({"definition_revision": revision})).unwrap(),
-            )
-            .unwrap();
-            fs::write(
-                tmp.path().join("definition.json"),
-                land_definition_fixture(true),
-            )
-            .unwrap();
-            let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-            assert!(
-                read_land_definition(&store, "test", None).is_err(),
-                "{revision}"
-            );
+            let error = match read_land_definition_bytes(Err(error), "land-test", None) {
+                Err(error) => error,
+                Ok(_) => panic!("expected a definition read error"),
+            };
+            assert_eq!(error, format!("gremlin land-test: {expected}"));
         }
     }
 
     #[test]
-    fn land_definition_malformed_revision_contents_never_fall_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(
-            tmp.path().join("state.json"),
-            r#"{"definition_revision":"rev-1"}"#,
-        )
-        .unwrap();
-        fs::create_dir(tmp.path().join("definition-revisions")).unwrap();
-        fs::write(
-            tmp.path().join("definition-revisions/rev-1.json"),
-            "not a definition",
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("definition.json"),
-            land_definition_fixture(true),
-        )
-        .unwrap();
-        let store = FileSystemStateStore::from_path(tmp.path().to_path_buf());
-        assert!(read_land_definition(&store, "test", None).is_err());
+    fn land_exec_prepares_through_gremlin_handle() {
+        let sandbox = LandSandbox::new();
+        let gremlin = sandbox.gremlin(true);
+        let definition = read_land_definition(&gremlin, None).unwrap();
+        let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
+            panic!("expected land exec");
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let prepared = runtime.block_on(gremlin.prepare_land_exec(&stage)).unwrap();
+        assert_eq!(prepared.cmds, ["echo committed"]);
     }
 
     #[test]
@@ -3008,9 +2618,19 @@ mod tests {
             let Some(Cmds::Resume { id, stage, model }) = cli.command else {
                 panic!("expected resume command");
             };
+            let SessionRequest::ResumeWithOptions { id, stage, model } =
+                resume_request(&id, stage.as_deref(), model.as_deref())
+            else {
+                panic!("expected typed resume request");
+            };
+            assert_eq!(id, expected["id"].as_str().unwrap());
             assert_eq!(
-                resume_request(&id, stage.as_deref(), model.as_deref()),
-                expected
+                stage.as_deref(),
+                expected.get("stage").and_then(Value::as_str)
+            );
+            assert_eq!(
+                model.as_deref(),
+                expected.get("model").and_then(Value::as_str)
             );
         }
     }
@@ -3267,22 +2887,6 @@ mod tests {
         assert!(id.is_none());
         assert!(all);
         assert!(!purge);
-    }
-
-    // --- rm_all_entry closed marker skip ---
-
-    #[tokio::test]
-    async fn rm_all_entry_skips_closed_marker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state_dir = tmp.path().join("gr-test-0001");
-        fs::create_dir_all(&state_dir).unwrap();
-        let state_json = state_dir.join("state.json");
-        fs::write(&state_json, r#"{"id":"gr-test-0001","status":"done"}"#).unwrap();
-        // Touch the closed marker.
-        fs::write(state_dir.join("closed"), "").unwrap();
-
-        let (outcome, _) = rm_all_entry("gr-test-0001", &state_json, None, false).await;
-        assert!(matches!(outcome, RmAllEntry::Ignored));
     }
 
     // --- copilot login parsing ---

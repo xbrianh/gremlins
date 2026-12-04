@@ -17,14 +17,9 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
-use crate::executor::supervisor::run_registry::RunRegistry;
+use crate::executor::supervisor::pending_scope::PendingScopes;
 use crate::stage_spec::done_check::{DoneCheck, DoneContext, DoneVerdict};
 
-/// Option key holding the shell command.
-/// Marker option set by the DSL parser: this stage's required outputs are
-/// checked through the real `gremlins artifact --exists` CLI.
-pub(crate) const DSL_STAGE_KEY: &str = "dsl_stage";
-pub(crate) const DONE_CHECK_KEY: &str = "done_check";
 const SCOPE_ENV: &str = "GREMLINS_ARTIFACT_CHECK_SCOPE";
 const MAX_DIAGNOSTIC_BYTES: usize = 4096;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -34,7 +29,7 @@ fix the problem and call Done again.";
 /// Runtime data for the generated `gremlins artifact <id> --exists` predicate.
 pub(crate) struct ArtifactParams {
     pub run_id: String,
-    pub registry: Arc<RunRegistry>,
+    pub pending_scopes: PendingScopes,
     pub env: HashMap<String, String>,
     pub checkout_root: PathBuf,
     /// (uri, resolved destination) of every declared output.
@@ -72,7 +67,7 @@ pub(crate) fn dsl_done_check(params: DslDoneParams) -> DoneCheck {
 }
 
 async fn run_artifact_check(params: &ArtifactParams, ctx: DoneContext) -> DoneVerdict {
-    let guard = match params.registry.open_pending_scope(
+    let guard = match params.pending_scopes.open(
         &params.run_id,
         params.checkout_root.clone(),
         params.scope_outputs.clone(),
@@ -396,25 +391,30 @@ mod tests {
         let marker = dir.path().join("alive");
         let cancel = CancelToken::new();
         let check = dsl_done_check(DslDoneParams {
-            command: format!(
-                "touch {}; (sleep 1; touch {}) & wait",
-                entered.display(),
-                marker.display()
-            ),
+            // The child cannot write its marker until cancellation has completed,
+            // even if the runtime is starved by other tests. Bound polling independently
+            // so a panic or timeout cannot leave the child waiting forever.
+            command: "(touch entered; attempts=0; while [ ! -e released ]; do \
+                      attempts=$((attempts + 1)); [ \"$attempts\" -lt 3000 ] || exit 0; \
+                      sleep 0.01; done; touch alive) & wait"
+                .into(),
             env: HashMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
         });
-        let c = cancel.clone();
-        let signal = entered.clone();
-        tokio::spawn(async move {
-            while !signal.exists() {
+        let mut context = ctx(cancel.clone());
+        context.cwd = dir.path().to_path_buf();
+        let signal = async {
+            while !entered.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            c.cancel();
-        });
-        assert!(matches!(
-            check.call(ctx(cancel)).await,
-            DoneVerdict::Error(_)
-        ));
+            cancel.cancel();
+        };
+        let (verdict, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(check.call(context), signal)
+        })
+        .await
+        .expect("done_check did not cancel");
+        assert_eq!(verdict, DoneVerdict::Error("done_check cancelled".into()));
+        std::fs::write(dir.path().join("released"), "").unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "background child survived cancellation");
     }

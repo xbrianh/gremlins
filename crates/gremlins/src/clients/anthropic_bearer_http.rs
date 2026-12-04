@@ -109,9 +109,7 @@ mod tests {
 
     // ── construction ─────────────────────────────────────────────────
 
-    fn test_dyn_http() -> DynHttpClient {
-        DynHttpClient::new(rig_reqwest::shared())
-    }
+    use crate::clients::test_helpers::test_dyn_http;
 
     #[test]
     fn new_rejects_invalid_token() {

@@ -27,7 +27,7 @@ use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::run::stage_key;
+use crate::executor::stage_boundary::stage_key;
 use crate::executor::state;
 use crate::executor::state::{BlobMode, StateStore};
 use crate::executor::supervisor::{self, LaunchResult, RunState};
@@ -565,7 +565,7 @@ pub(crate) async fn run_parallel(
                     log::warn!(
                         "parallel group {group_name}: join command(s) for child {child_name} exited {}: {}",
                         r.rc,
-                        crate::executor::run::truncate_tail(detail, 500),
+                        crate::core::text::truncate_tail(detail, 500),
                     );
                 }
                 Err(e) => {
@@ -799,136 +799,61 @@ mod tests {
     use crate::builders::artifacts::output;
     use crate::builders::composite::ParallelBuilder;
     use crate::builders::exec::ExecBuilder;
+    use crate::executor::test_harness::{exec, GremlinBuilder};
+    use crate::test_support::within;
 
     use crate::clients::client::ModelURI;
-    use crate::config;
+    use crate::definition::ExecutorStage;
     use crate::definition::StageSpec;
-    use crate::definition::{ExecutorStage, StaticDefinition};
-    use crate::executor::gremlin::{validate_gremlin_id, RuntimeConfig};
     use crate::executor::state::{self, StateData};
-    use crate::schemas::bootstrap::Bootstrap;
-    use crate::test_support::Sandbox;
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
     }
 
-    /// Convert the first parsed stage to an ExecutorStage for dispatch.
-    fn first_executor_stage(stages: &[StageSpec]) -> ExecutorStage {
-        let def = StaticDefinition::new(
-            "test".to_string(),
-            PathBuf::from("test.yaml"),
-            model("cmd/true"),
-            Bootstrap::default(),
-            vec![],
-            None,
-            vec![],
-            serde_json::Value::Null,
-            None,
-        );
-        def.convert_stage(stages[0].clone())
+    async fn fixture(
+        stages: Vec<StageSpec>,
+    ) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
+        let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build();
+        let stage = gremlin.definition.next_stage().await.unwrap();
+        (sandbox, gremlin, stage)
     }
-    use std::collections::HashMap;
-    use std::path::PathBuf;
 
-    fn test_gremlin(stages: Vec<StageSpec>, default_model: &str) -> (Sandbox, Gremlin) {
-        let sandbox = Sandbox::new();
-        let state_dir = config::state_root().join("gr-test-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
+    async fn run_group(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
+        run_parallel(stage, gremlin, "", "", None, None).await
+    }
 
-        let data = serde_json::json!({
-            "id": "gr-test",
-            "attempt": "test-0001",
-            "stage": "starting",
-            "model": default_model,
-        });
-        state::write_state(&state_dir, data.as_object().unwrap()).unwrap();
-
-        let state_data = StateData::open("gr-test").unwrap();
-
-        // Spawn a test actor so the parallel executor has a mailbox for
-        // launch_child / stop_child.
-        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
-        let registry = Arc::new(crate::executor::supervisor::run_registry::RunRegistry::new(
-            shutdown_tx,
-        ));
-        let mut runtime_config = RuntimeConfig::snapshot(None);
-        runtime_config.registry = Some(registry);
-
-        let gremlin = Gremlin {
-            id: validate_gremlin_id("gr-test").unwrap(),
-            definition_path: None,
-            model_override: None,
-            definition: Box::new(StaticDefinition::new(
-                "test".to_string(),
-                PathBuf::from("test.yaml"),
-                model(default_model),
-                Bootstrap::default(),
-                stages.clone(),
-                None,
-                vec![],
-                serde_json::Value::Null,
-                None,
-            )),
-            workdir: None,
-            project_root: sandbox.path().to_path_buf(),
-            state: state_data,
-            env: HashMap::new(),
-            client: crate::clients::client::Client::parse(default_model).unwrap(),
-            loop_iter: "1".to_string(),
-            stage_inputs: HashMap::new(),
-            runtime_config,
-            cancel_token: None,
-            interactive_sessions: None,
-            clean_cmds: Vec::new(),
-            enclosing_task_models: None,
-            enclosing_model: None,
-            discovered_skills: None,
-            extra_sandbox_roots: Vec::new(),
-            native_definition: None,
-        };
-        (sandbox, gremlin)
+    fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
+        children
+            .into_iter()
+            .fold(ParallelBuilder::new("group"), |builder, child| {
+                builder.stage(child)
+            })
+            .build()
+            .unwrap()
     }
 
     // --- Empty group ---
 
     #[tokio::test]
     async fn empty_parallel_group_succeeds() {
-        let stage = ExecutorStage::Parallel {
-            name: "empty".to_string(),
-            max_concurrent: None,
-            cancel_on_error: false,
-            error_policy: ErrorPolicy::Any,
-            model: None,
-            task_models: None,
-            children: vec![],
-            skip_if_exists: String::new(),
-            fork: None,
-            join: None,
-        };
-        let (_sandbox, mut gremlin) = test_gremlin(vec![], "cmd/true");
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let stage = ParallelBuilder::new("empty").build().unwrap();
+        let (_sandbox, mut gremlin, stage) = fixture(vec![stage]).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok());
     }
 
     // --- Single child success ---
 
+    async fn assert_single_child_succeeds() {
+        let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("a", "true")])]).await;
+        let result = run_group(&stage, &mut gremlin).await;
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+    }
+
     #[tokio::test]
     async fn single_child_succeeds() {
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_single_child_succeeds().await;
     }
 
     // --- ErrorPolicy::Any ---
@@ -937,23 +862,12 @@ mod tests {
     async fn error_policy_any_bails_on_first_child_failure() {
         let stages = vec![ParallelBuilder::new("group")
             .error_policy(crate::definition::ErrorPolicy::Any)
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("good")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
+            .stage(exec("good", "true"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let result = run_group(&stage, &mut gremlin).await;
         match result {
             Err(RunError::StageFailed { stage, .. }) => {
                 assert_eq!(stage, "bad");
@@ -968,23 +882,12 @@ mod tests {
     async fn error_policy_all_succeeds_when_one_child_succeeds() {
         let stages = vec![ParallelBuilder::new("group")
             .error_policy(crate::definition::ErrorPolicy::All)
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("good")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
+            .stage(exec("good", "true"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
@@ -992,23 +895,12 @@ mod tests {
     async fn error_policy_all_bails_when_every_child_fails() {
         let stages = vec![ParallelBuilder::new("group")
             .error_policy(crate::definition::ErrorPolicy::All)
-            .stage(
-                ExecBuilder::new("bad1")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("bad2")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("bad1", "gremlins-nonexistent-cmd-xyz"))
+            .stage(exec("bad2", "gremlins-nonexistent-cmd-xyz"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let result = run_group(&stage, &mut gremlin).await;
         match result {
             Err(RunError::StageFailed { .. }) => {}
             other => panic!("expected StageFailed, got {other:?}"),
@@ -1023,23 +915,12 @@ mod tests {
             .cancel_on_error(true)
             .error_policy(crate::definition::ErrorPolicy::Any)
             .max_concurrent(1)
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("slow")
-                    .cmds(vec!["sleep 1".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
+            .stage(exec("slow", "sleep 1"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let result = run_group(&stage, &mut gremlin).await;
         match result {
             Err(RunError::StageFailed { stage, .. }) => {
                 assert_eq!(stage, "bad");
@@ -1054,29 +935,13 @@ mod tests {
     async fn max_concurrent_bounds_concurrency() {
         let stages = vec![ParallelBuilder::new("group")
             .max_concurrent(1)
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["sleep 0.1".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("b")
-                    .cmds(vec!["sleep 0.1".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("c")
-                    .cmds(vec!["sleep 0.1".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("a", "sleep 0.1"))
+            .stage(exec("b", "sleep 0.1"))
+            .stage(exec("c", "sleep 0.1"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
@@ -1084,28 +949,13 @@ mod tests {
 
     #[tokio::test]
     async fn resumption_skips_already_done_children() {
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("b")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
+        let stages = vec![group([exec("a", "true"), exec("b", "true")])];
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
 
         let scope = stage_key(&gremlin.loop_iter, "group");
         mark_child_done(gremlin.state.store_ref(), &scope, "a").await;
 
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
 
         assert!(gremlin.state.is_registered(&done_uri(&scope, "a")).await);
@@ -1114,29 +964,17 @@ mod tests {
 
     #[tokio::test]
     async fn fully_done_group_is_skipped_entirely() {
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("b")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
+        let stages = vec![group([
+            exec("a", "gremlins-nonexistent-cmd-xyz"),
+            exec("b", "gremlins-nonexistent-cmd-xyz"),
+        ])];
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
 
         let scope = stage_key(&gremlin.loop_iter, "group");
         mark_child_done(gremlin.state.store_ref(), &scope, "a").await;
         mark_child_done(gremlin.state.store_ref(), &scope, "b").await;
 
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
@@ -1144,19 +982,7 @@ mod tests {
 
     #[tokio::test]
     async fn child_worktrees_are_cleaned_up() {
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_single_child_succeeds().await;
     }
 
     // --- Artifact merge ---
@@ -1173,10 +999,9 @@ mod tests {
             )
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
 
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
 
         let merged_key = "writer/out.txt";
@@ -1191,19 +1016,7 @@ mod tests {
 
     #[tokio::test]
     async fn child_costs_are_aggregated() {
-        let stages = vec![ParallelBuilder::new("group")
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
+        assert_single_child_succeeds().await;
     }
 
     // --- Client inheritance ---
@@ -1212,17 +1025,11 @@ mod tests {
     async fn parallel_with_explicit_client_succeeds() {
         let stages = vec![ParallelBuilder::new("group")
             .model(model("cmd/true"))
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("a", "true"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
@@ -1237,14 +1044,13 @@ mod tests {
             .stage(AgentBuilder::new("plan").prompt("hi").build().unwrap())
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         gremlin
             .runtime_config
             .profile_stage_models_exact
             .insert("plan".to_string(), "cmd/false".to_string());
 
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(
             result.is_ok(),
             "group model should beat profile stage model, got {result:?}"
@@ -1253,60 +1059,56 @@ mod tests {
 
     // --- Parent log relay ---
 
-    /// Drain bus event_rx until `deadline`, collecting LogLine lines.
-    async fn drain_log_bus(
-        rx: &mut gremlins_magic_bus::ReceiverHalf<gremlins_magic_bus::EventKind>,
-        deadline: std::time::Instant,
+    async fn relay_lines(
+        rx: &mut crate::events::ReceiverHalf<crate::events::EventKind>,
+        run: &str,
+        prefixes: &[&str],
     ) -> Vec<String> {
-        let mut lines = Vec::new();
-        while std::time::Instant::now() < deadline {
-            match rx.try_recv() {
-                Ok(dispatch) => {
-                    if let gremlins_magic_bus::EventKind::LogLine { line, .. } = dispatch.kind() {
+        within(10, "expected parent relay lines", async {
+            let mut lines = Vec::new();
+            loop {
+                let crate::events::Recv::Event(event) = rx.recv().await else {
+                    panic!("parent relay bus closed");
+                };
+                if let crate::events::EventKind::LogLine { id, line } = event.kind() {
+                    if id == run {
                         lines.push(line.clone());
                     }
                 }
-                Err(gremlins_magic_bus::TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                if prefixes.iter().all(|prefix| {
+                    lines.iter().any(|line| {
+                        line.starts_with(prefix) && line.contains("streaming output started")
+                    })
+                }) {
+                    return lines;
                 }
-                Err(gremlins_magic_bus::TryRecvError::Closed)
-                | Err(gremlins_magic_bus::TryRecvError::Lagged(_)) => break,
             }
-        }
-        lines
+        })
+        .await
     }
 
     #[tokio::test]
     async fn child_logs_are_relayed_into_parent_log_with_prefix() {
         let stages = vec![ParallelBuilder::new("group")
             .error_policy(crate::definition::ErrorPolicy::All)
-            .stage(
-                ExecBuilder::new("a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("a", "true"))
+            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
 
-        let (_sub, mut parent_log_rx) = gremlins_magic_bus::subscribe_all();
+        let (_sub, mut parent_log_rx) = crate::events::subscribe_all();
 
-        let stage = first_executor_stage(&stages);
         // ErrorPolicy::All with one failing child keeps group_error None so
         // `run_parallel` still cleans up successful children (child `a`).
-        let _ = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let _ = run_group(&stage, &mut gremlin).await;
 
-        // The child's log writer is a separate spawned task; drain the bus
-        // briefly so every relayed line is collected.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let lines = drain_log_bus(&mut parent_log_rx, deadline).await;
+        let lines = relay_lines(
+            &mut parent_log_rx,
+            gremlin.id.as_str(),
+            &["[parallel:group/a] ", "[parallel:group/bad] "],
+        )
+        .await;
 
         // The successful child `a` is cleaned up after fan-in, so its own log
         // is gone; its lines must still reach the parent channel, prefixed.
@@ -1324,24 +1126,22 @@ mod tests {
     async fn child_own_log_file_is_not_prefixed() {
         let stages = vec![ParallelBuilder::new("group")
             .error_policy(crate::definition::ErrorPolicy::Any)
-            .stage(
-                ExecBuilder::new("bad")
-                    .cmds(vec!["gremlins-nonexistent-cmd-xyz".to_string()])
-                    .build()
-                    .unwrap(),
-            )
+            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
             .build()
             .unwrap()];
-        let (_sandbox, mut gremlin) = test_gremlin(stages.clone(), "cmd/true");
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
 
-        let (_sub, mut parent_log_rx) = gremlins_magic_bus::subscribe_all();
+        let (_sub, mut parent_log_rx) = crate::events::subscribe_all();
 
-        let stage = first_executor_stage(&stages);
-        let result = run_parallel(&stage, &mut gremlin, "", "", None, None).await;
+        let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_err(), "expected failing child, got Ok");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let lines = drain_log_bus(&mut parent_log_rx, deadline).await;
+        let lines = relay_lines(
+            &mut parent_log_rx,
+            gremlin.id.as_str(),
+            &["[parallel:group/bad] "],
+        )
+        .await;
 
         // Find the relayed lines for the failing child and confirm each
         // payload is the raw, un-timestamped part (not the child's stamped
@@ -1386,19 +1186,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn child_failure_reason_prefers_bail_detail_with_class() {
-        let raw = serde_json::json!({"stage": "starting"})
+    fn stage_state(stage: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::json!({"stage": stage})
             .as_object()
             .unwrap()
-            .clone();
-        let bail = serde_json::json!({
-            "class": "wiring",
-            "detail": "artifact not bound: hello"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+            .clone()
+    }
+
+    fn bail_state(class: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::json!({"class": class, "detail": "artifact not bound: hello"})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn child_failure_reason_prefers_bail_detail_with_class() {
+        let raw = stage_state("starting");
+        let bail = bail_state("wiring");
         assert_eq!(
             child_failure_reason(&raw, Some(&bail), 1),
             "wiring: artifact not bound: hello"
@@ -1407,17 +1212,8 @@ mod tests {
 
     #[test]
     fn child_failure_reason_omits_other_class_prefix() {
-        let raw = serde_json::json!({"stage": "starting"})
-            .as_object()
-            .unwrap()
-            .clone();
-        let bail = serde_json::json!({
-            "class": "other",
-            "detail": "artifact not bound: hello"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+        let raw = stage_state("starting");
+        let bail = bail_state("other");
         assert_eq!(
             child_failure_reason(&raw, Some(&bail), 1),
             "artifact not bound: hello"
@@ -1427,35 +1223,20 @@ mod tests {
     #[test]
     fn child_failure_reason_prefers_bail_over_starting_stage() {
         // `stage` is "starting" at bail time; a bail record must win.
-        let raw = serde_json::json!({"stage": "starting"})
-            .as_object()
-            .unwrap()
-            .clone();
-        let bail = serde_json::json!({
-            "class": "wiring",
-            "detail": "artifact not bound: hello"
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+        let raw = stage_state("starting");
+        let bail = bail_state("wiring");
         assert!(!child_failure_reason(&raw, Some(&bail), 1).contains("exited 1"));
     }
 
     #[test]
     fn child_failure_reason_falls_back_to_stage_field() {
-        let raw = serde_json::json!({"stage": "run"})
-            .as_object()
-            .unwrap()
-            .clone();
+        let raw = stage_state("run");
         assert_eq!(child_failure_reason(&raw, None, 3), "stage run: exited 3");
     }
 
     #[test]
     fn child_failure_reason_falls_back_to_bare_exit_code() {
-        let raw = serde_json::json!({"stage": "starting"})
-            .as_object()
-            .unwrap()
-            .clone();
+        let raw = stage_state("starting");
         assert_eq!(child_failure_reason(&raw, None, 2), "exited 2");
     }
 
@@ -1463,57 +1244,26 @@ mod tests {
 
     #[tokio::test]
     async fn child_token_usage_jsonl_is_prefixed_and_merged() {
-        use crate::executor::state;
-        use std::io::Write;
-
-        // Seed a child's token_usage.jsonl.
-        let child_dir = tempfile::tempdir().unwrap();
-        std::fs::write(child_dir.path().join("state.json"), r#"{"id":"c"}"#).unwrap();
-        let child_store = state::FileSystemStateStore::from_path(child_dir.path().to_path_buf());
-        {
-            let mut blob = child_store
-                .open(state::TOKEN_USAGE_JSONL, state::BlobMode::Append)
-                .unwrap();
-            writeln!(blob, "{{\"stage\":\"scout\",\"prompt_tokens\":10}}").unwrap();
-        }
-
-        // Create a parent store and call the merge code.
-        let parent_dir = tempfile::tempdir().unwrap();
+        let (_child_dir, child) = GremlinBuilder::new([]).build();
         std::fs::write(
-            parent_dir.path().join("state.json"),
-            r#"{"id":"p","token_usage":{"prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"reasoning_tokens":0,"turns":0}}"#,
+            child.state.state_dir().join(state::TOKEN_USAGE_JSONL),
+            "{\"stage\":\"scout\",\"prompt_tokens\":10}\n",
         )
         .unwrap();
-        let parent_store = state::FileSystemStateStore::from_path(parent_dir.path().to_path_buf());
-
-        // Read child lines, prefix, and append to parent — the core merge logic.
-        {
-            let mut src = child_store
-                .open(state::TOKEN_USAGE_JSONL, state::BlobMode::Read)
-                .unwrap();
-            let mut body = String::new();
-            use std::io::Read;
-            src.read_to_string(&mut body).unwrap();
-            let mut dst = parent_store
-                .open(state::TOKEN_USAGE_JSONL, state::BlobMode::Append)
-                .unwrap();
-            let scope_dotted = "group";
-            for line in body.lines() {
-                let mut val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-                if let Some(stage) = val.get("stage").and_then(|s| s.as_str()) {
-                    val["stage"] = serde_json::Value::String(format!("{scope_dotted}.{stage}"));
-                }
-                writeln!(dst, "{}", val).unwrap();
-            }
-        }
-
-        // Read back from parent.
-        let mut blob = parent_store
-            .open(state::TOKEN_USAGE_JSONL, state::BlobMode::Read)
+        let parent_dir = tempfile::tempdir().unwrap();
+        let mut parent = GremlinBuilder::new([]).id("gr-parent").at(
+            parent_dir.path().to_owned(),
+            None,
+            parent_dir.path().to_owned(),
+        );
+        let outcome = ChildOutcome {
+            child_name: "scout".into(),
+            outcome: Ok(()),
+            gremlin: Some(child),
+        };
+        aggregate_child_costs(&mut parent, &outcome, "group", true);
+        let body = std::fs::read_to_string(parent.state.state_dir().join(state::TOKEN_USAGE_JSONL))
             .unwrap();
-        use std::io::Read;
-        let mut body = String::new();
-        blob.read_to_string(&mut body).unwrap();
         let v: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
         assert_eq!(v["stage"], "group.scout");
         assert_eq!(v["prompt_tokens"], 10);

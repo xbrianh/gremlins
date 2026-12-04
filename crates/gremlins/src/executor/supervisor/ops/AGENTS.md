@@ -11,9 +11,9 @@ the coordinating factory that creates a new TUI session.
 
 | File | Role |
 |---|---|
-| `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, registers a `ClientSession` in the session map, and spawns the session listener. |
+| `mod.rs` | Re-exports all handlers from sub-modules. Contains `handle_create_session`: binds a per-session Unix socket, spawns a session task (`SessionState` / `SessionTaskHandle`), reserves the session chat run id (`chat_run_id`), and starts the session listener. |
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, `validate_launch_inputs`, `load_definition_snapshot`, and `parallel_runtime_keys`. |
-| `query.rs` | Read-only state inspection ops: `handle_ls`, `handle_status`, `handle_info`, `handle_artifact` (read + write path), `handle_snapshot`. Also `resolve_store_for_id` (resolve a state store from live run map or disk) and `extract_token_cost_fields`. |
+| `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first store resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
 
 ## Architecture
@@ -22,7 +22,9 @@ the coordinating factory that creates a new TUI session.
 
 `supervisor/mod.rs::dispatch_op` routes by the JSON `"op"` field. Each
 handler receives the request JSON, the state root path, and optionally a
-socket reader/writer (for streaming ops like `log`, `attach`). Handlers
+socket reader/writer (for streaming ops like `log`, passive `watch`, and
+exact execution `input`). Wire `attach` is retired and rejected; watch/input
+connection handoff lives in `supervisor/mod.rs` and `session.rs`. Handlers
 return a JSON response value; streaming handlers write directly to the
 shared writer.
 
@@ -32,9 +34,10 @@ shared writer.
 1. Validates the request (`validate_launch_inputs`).
 2. Resolves filepath source values relative to the project root
    (`resolve_filepath_source_values`).
-3. Loads the definition snapshot (`load_definition_snapshot`).
-4. Initializes a `Gremlin` and wires up channels via `spawn_gremlin_runner`.
-5. Registers the run in `RUN_MAP` and emits a lifecycle event.
+3. Loads the pipeline snapshot (`load_definition_snapshot`).
+4. Initializes a `Gremlin` and delegates to `RunRegistry::launch_run_detached`.
+5. The registry wires up channels, registers the live run, spawns its task,
+   and emits a lifecycle event.
 
 ### Resume flow
 
@@ -43,13 +46,13 @@ parallel runtime keys (`parallel_runtime_keys`), and re-spawns the runner.
 
 ### Query path
 
-All query ops (`handle_ls`, `handle_status`, `handle_info`, `handle_artifact`,
-`handle_snapshot`) use `state_view_for_id` / `resolve_store_for_id` to
-present a unified view across live and persisted gremlins.
+The inspection ops (`handle_status`, `handle_artifact`, `handle_snapshot`) use `state_view_for_id` / `resolve_store_for_id` to
+present a unified view across live and persisted gremlins. The store resolver
+is imported directly from `supervisor/store.rs`, not re-exported by ops.
 
 ## Key invariants
 
-- **Controls mutate; queries inspect.** Control ops change `RUN_MAP` and
+- **Controls mutate; queries inspect.** Control ops change `RunRegistry` and
   gremlin state. Query ops are read-only (except `handle_artifact`'s write
   path, which is gated to live gremlins only).
 - **`handle_session_stop` stops both session-owned and run-map gremlins.**
@@ -70,7 +73,7 @@ present a unified view across live and persisted gremlins.
 | Change launch behavior / inputs | `control.rs::handle_launch`, `parse_stage_inputs`, `validate_launch_inputs` |
 | Change stop behavior | `control.rs::handle_stop`, `stop_session_chat_gremlin` |
 | Change resume behavior | `control.rs::handle_resume`, `parallel_runtime_keys` |
-| Change ls/status/info output fields | `query.rs::handle_ls` / `handle_status` / `handle_info` |
+| Change status output fields | `query.rs::handle_status` |
 | Change model resolution for TUI | `model.rs::handle_model`, `handle_chat_model` |
 | Change compaction logic | `model.rs::handle_compact` |
 | Change artifact read/write | `query.rs::handle_artifact` |

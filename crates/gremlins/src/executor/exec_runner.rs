@@ -6,10 +6,11 @@ use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ProcResult, ShellResult};
 use crate::definition::Exec;
+use crate::events::{emit_corr_event, emit_event, CorrId};
 use crate::executor::state::{self, StateStore};
 use crate::executor::state::{BlobMode, StateData};
 use crate::executor::vars;
-use gremlins_magic_bus::emit_event;
+use crate::executor::RunError;
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
@@ -34,6 +35,27 @@ pub enum ExecError {
     Proc(ProcError),
 }
 
+pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
+    match error {
+        ExecError::Resolve {
+            source: ResolveError::MissingArtifact(key),
+            ..
+        } => RunError::Bail {
+            reason: format!("artifact not bound: {key:?}"),
+        },
+        other => RunError::stage_failed(name, other),
+    }
+}
+
+pub(crate) fn exec_commit_err(error: ExecError, name: &str) -> RunError {
+    match error {
+        ExecError::MissingArtifact { .. } => RunError::Bail {
+            reason: error.to_string(),
+        },
+        other => RunError::stage_failed(name, other),
+    }
+}
+
 impl From<ResolveError> for ExecError {
     fn from(source: ResolveError) -> Self {
         ExecError::Resolve {
@@ -56,7 +78,7 @@ impl fmt::Display for ExecError {
             ExecError::Generic { name, detail } => write!(f, "exec {name}: {detail}"),
             ExecError::NonZeroExit { name, rc, output } => {
                 if let Some(out) = output.as_ref().filter(|s| !s.trim().is_empty()) {
-                    let tail = crate::executor::run::truncate_tail(out, 500);
+                    let tail = crate::core::text::truncate_tail(out, 500);
                     write!(f, "exec {name}: exited {rc}: {tail}")
                 } else {
                     write!(f, "exec {name}: exited {rc}")
@@ -110,6 +132,8 @@ pub struct ExecPrepared {
     /// Gremlin ID for routing ExecOutput events to the per-gremlin bus subscriber
     /// and LogLine events to the per-gremlin log writer.
     pub gremlin_id: Option<String>,
+    /// Invocation envelope for output and operational events.
+    pub output_corr_id: Option<CorrId>,
 }
 
 /// Phase 1: resolve interpolation, compute bind paths, substitute commands.
@@ -239,6 +263,7 @@ pub async fn prepare_exec(
         base_env: HashMap::new(),
         substitution_env,
         gremlin_id: None,
+        output_corr_id: None,
     })
 }
 
@@ -287,21 +312,29 @@ pub async fn run_shell(
     // mpsc channel feeds a task that re-emits each line as an ExecOutput
     // event for the live watch pane.
     let gremlin_id = prepared.gremlin_id.clone();
-    let line_tx: Option<mpsc::UnboundedSender<LineEvent>> = gremlin_id.map(|gid| {
+    let output_corr_id = prepared.output_corr_id.clone();
+    let (line_tx, output_task) = if let Some(gid) = gremlin_id {
         let (tx, mut rx) = mpsc::unbounded_channel::<LineEvent>();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let ts = state::now_stamp_millis();
-                emit_event(gremlins_magic_bus::EventKind::ExecOutput {
+                let event = crate::events::EventKind::ExecOutput {
                     id: gid.clone(),
                     is_stderr: ev.is_stderr,
                     text: ev.text,
                     ts,
-                });
+                };
+                if let Some(corr_id) = &output_corr_id {
+                    emit_corr_event(corr_id, event);
+                } else {
+                    emit_event(event);
+                }
             }
         });
-        tx
-    });
+        (Some(tx), Some(task))
+    } else {
+        (None, None)
+    };
 
     let result = run_logged_commands(
         &log_name,
@@ -314,6 +347,15 @@ pub async fn run_shell(
         line_tx,
     )
     .await;
+
+    // The runner has dropped its senders. Publish every queued line before
+    // callers can emit a closing stage boundary or run terminal event.
+    if let Some(task) = output_task {
+        task.await.map_err(|e| ExecError::Generic {
+            name: prepared.name.clone(),
+            detail: format!("output task failed: {e}"),
+        })?;
+    }
 
     match result {
         Ok(r) => {
@@ -351,14 +393,19 @@ pub fn process_shell_result(
     // there is no gremlin_id — the log subscriber handles the log::info!
     // side automatically.
     {
-        use gremlins_magic_bus::EventKind;
-        emit_event(EventKind::LogLine {
+        use crate::events::EventKind;
+        let event = EventKind::LogLine {
             id: prepared.gremlin_id.clone().unwrap_or_default(),
             line: format!(
                 "exec {name}: done rc={shell_rc} output_len={}",
                 raw_output_str.len(),
             ),
-        });
+        };
+        if let Some(corr_id) = &prepared.output_corr_id {
+            emit_corr_event(corr_id, event);
+        } else {
+            emit_event(event);
+        }
     }
 
     // A non-zero exit is always an error.
@@ -545,6 +592,7 @@ mod tests {
             base_env: HashMap::new(),
             substitution_env,
             gremlin_id: None,
+            output_corr_id: None,
         };
 
         let state = StateData::with_state_dir(&state_dir);
@@ -574,6 +622,97 @@ mod tests {
             base_env: HashMap::new(),
             substitution_env: HashMap::new(),
             gremlin_id: None,
+            output_corr_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shell_drains_output_before_success_return() {
+        assert_output_drained(0).await;
+    }
+
+    #[tokio::test]
+    async fn run_shell_drains_output_before_nonzero_return() {
+        assert_output_drained(42).await;
+    }
+
+    async fn assert_output_drained(rc: i32) {
+        use crate::events::{subscribe_run, EventKind};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let id = format!("exec-drain-{}", tmp.path().display());
+        let (_subscription, mut rx) = subscribe_run(&id);
+        let command = format!(
+            "for ((i=0; i<4096; i++)); do printf 'out-%s\\n' \"$i\"; done; \
+             printf 'stderr-tail' >&2; exit {rc}"
+        );
+        let mut prepared = make_prepared("drain", vec![&command], tmp.path());
+        prepared.gremlin_id = Some(id.clone());
+        let route = CorrId::new()
+            .with_run(&id)
+            .with_stage("drain")
+            .with_stage_run_id("drain-execution");
+        prepared.output_corr_id = Some(route.clone());
+        let state = StateData::with_state_dir(tmp.path());
+        let result = run_shell(&prepared, &state).await;
+        if rc == 0 {
+            assert_eq!(result.unwrap().rc, 0);
+        } else {
+            assert!(matches!(result, Err(ExecError::NonZeroExit { rc: 42, .. })));
+        }
+
+        // Model the caller's immediate stage-close/terminal emissions without
+        // yielding to the bridge: all real process output must already be queued.
+        emit_event(EventKind::StageBoundary {
+            id: id.clone(),
+            stage_run_id: "drain-execution".into(),
+            stage: prepared.name.clone(),
+            stage_type: "exec".into(),
+            active: false,
+        });
+        emit_event(EventKind::RunCompleted { id, exit_code: rc });
+
+        assert!(!tmp
+            .path()
+            .join("command_logs/exec-drain.log.events")
+            .exists());
+        let raw = read_log(tmp.path(), "drain");
+        assert!(raw.contains("out-4095"));
+        assert!(raw.contains("stderr-tail"));
+        let mut stdout_lines = Vec::new();
+        let mut stderr_tail = false;
+        let mut closed = false;
+        let mut terminal = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event.kind(), EventKind::ExecOutput { .. }) {
+                assert_eq!(event.corr_id(), &route);
+            }
+            match event.into_kind() {
+                EventKind::ExecOutput {
+                    text, is_stderr, ..
+                } => {
+                    assert!(!closed && !terminal, "output arrived after stage close");
+                    if is_stderr {
+                        stderr_tail |= text == "stderr-tail";
+                    } else if text.starts_with("out-") {
+                        stdout_lines.push(text);
+                    }
+                }
+                EventKind::StageBoundary { active: false, .. } => {
+                    assert_eq!(stdout_lines.len(), 4096, "stdout not drained at close");
+                    assert!(stderr_tail, "unterminated stderr not drained at close");
+                    closed = true;
+                }
+                EventKind::RunCompleted { .. } => {
+                    assert!(closed);
+                    terminal = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(terminal);
+        for (i, line) in stdout_lines.iter().enumerate() {
+            assert_eq!(line, &format!("out-{i}"));
         }
     }
 

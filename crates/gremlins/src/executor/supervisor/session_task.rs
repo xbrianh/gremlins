@@ -13,10 +13,16 @@
 //! that must consult it (`ReinsertGremlin`, `GetChatModel`, teardown) do so via
 //! the registry's async methods.
 
+#[cfg(test)]
+#[path = "session_task_owner_tests.rs"]
+mod owner_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+
+use serde_json::Value;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -27,9 +33,124 @@ use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::ChatGremlinHandle;
-use super::lifecycle;
-use super::run_registry::RunRegistry;
+use super::run_registry::{ControllerClaim, RunRegistry};
 use super::SessionRegistry;
+use super::{input_rules, lifecycle};
+use crate::clients::execution_input::{ExecutionIdentity, InputSender};
+
+/// Exact input capability whose controller claim can be released by its session.
+pub(crate) struct BoundInput {
+    pub(crate) sender: InputSender,
+    pub(crate) identity: ExecutionIdentity,
+    claim: Arc<InputClaim>,
+}
+
+struct InputClaim {
+    claim: Mutex<Option<ControllerClaim>>,
+    closed: watch::Sender<bool>,
+}
+
+impl InputClaim {
+    fn release(&self) {
+        self.claim.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.closed.send_replace(true);
+    }
+}
+
+impl BoundInput {
+    /// Serialize submission with session release: a retired capability cannot send.
+    pub(crate) fn enqueue(
+        &self,
+        send: impl FnOnce(&InputSender) -> Result<crate::clients::execution_input::Receipt, String>,
+    ) -> Result<crate::clients::execution_input::Receipt, String> {
+        let claim = self.claim.claim.lock().unwrap_or_else(|e| e.into_inner());
+        if claim.is_none() {
+            return Err("input binding is closed".into());
+        }
+        send(&self.sender)
+    }
+
+    pub(crate) fn release_claim(&self) {
+        self.claim.release();
+    }
+
+    /// Completes when ownership is released, including session closure.
+    pub(crate) async fn closed(&self) {
+        let mut closed = self.claim.closed.subscribe();
+        let _ = closed.wait_for(|closed| *closed).await;
+    }
+}
+
+/// Resolve global input without granting authority over session chat runs.
+pub(super) async fn bind_global(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+) -> Result<BoundInput, Value> {
+    resolve_input(request, registry, None).await
+}
+
+async fn resolve_input(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    chat_ids: Option<&HashSet<String>>,
+) -> Result<BoundInput, Value> {
+    let error = |message: &str| input_rules::error(request, message);
+    let descriptor = input_rules::descriptor(request).map_err(|message| error(&message))?;
+    let (interactive, store, _) = registry
+        .get_run_interactive(descriptor.run_id)
+        .await
+        .ok_or_else(|| error("run is not live"))?;
+    if store.read_str("kind") == "chat"
+        && !chat_ids.is_some_and(|ids| ids.contains(descriptor.run_id))
+    {
+        let message = if request.get("op").and_then(Value::as_str) == Some("chat") {
+            format!("target {}: not owned by this session", descriptor.run_id)
+        } else {
+            "chat input requires its owning session".into()
+        };
+        return Err(error(&message));
+    }
+    let (identity, sender) = interactive
+        .resolve_input(descriptor.run_id, descriptor.stage_run_id, descriptor.stage)
+        .ok_or_else(|| {
+            let target = interactive.target();
+            let message = if target.stage_run_id() == Some(descriptor.stage_run_id)
+                && !target.end_signal().is_ended()
+            {
+                if target.accepts_commands() {
+                    "execution input is unavailable: input registration is not ready (execution may be preparing)"
+                } else {
+                    "execution input is unavailable: execution/backend does not support input"
+                }
+            } else {
+                "execution input is unavailable or stale: no matching live input registration (execution may be preparing or backend may not support input)"
+            };
+            error(message)
+        })?;
+    if descriptor
+        .nonce
+        .is_some_and(|nonce| sender.nonce() != Some(nonce))
+    {
+        return Err(error("execution has been replaced; target is stale"));
+    }
+    let claim = registry
+        .claim_controller(&identity.run_id, &identity.stage_run_id)
+        .map_err(error)?;
+    // Best-effort pre-check only; revocation can still race the subsequent send,
+    // whose rejection remains authoritative.
+    if sender.is_closed() {
+        return Err(error("execution input is revoked"));
+    }
+    let (closed, _) = watch::channel(false);
+    Ok(BoundInput {
+        sender,
+        identity,
+        claim: Arc::new(InputClaim {
+            claim: Mutex::new(Some(claim)),
+            closed,
+        }),
+    })
+}
 
 // ---------------------------------------------------------------------------
 // SessionState
@@ -53,6 +174,8 @@ pub(crate) struct SessionState {
     /// because an in-flight turn temporarily removes its gremlin from the map
     /// without relinquishing ownership.
     pub chat_ids: HashSet<String>,
+    /// Reserved identity for the first fresh session chat, owned through `chat_ids`.
+    pub reserved_chat_run_id: Option<String>,
     /// The in-flight chat turn, if any.
     pub current_turn: Option<CurrentTurn>,
     /// Auxiliary socket tasks (log follow, debug) opened on the session
@@ -63,6 +186,8 @@ pub(crate) struct SessionState {
     pub closed: bool,
     /// Set when teardown has begun. Makes teardown idempotent.
     pub torn_down: bool,
+    input_claims: Vec<Weak<InputClaim>>,
+    retirement_done: Option<watch::Receiver<bool>>,
     /// Skill names the operator explicitly requested on the last turn.
     pub operator_skills: Vec<String>,
     /// Skill names loaded by the model during the session, accumulated across
@@ -84,10 +209,13 @@ impl SessionState {
             listener_task: None,
             chat_gremlins: HashMap::new(),
             chat_ids: HashSet::new(),
+            reserved_chat_run_id: None,
             current_turn: None,
             aux_sockets: Vec::new(),
             closed: false,
             torn_down: false,
+            input_claims: Vec::new(),
+            retirement_done: None,
             operator_skills: Vec::new(),
             model_loaded_skills: Vec::new(),
             chat_handle: None,
@@ -95,11 +223,21 @@ impl SessionState {
         }
     }
 
-    /// True when the session can accept a new home chat prompt:
+    fn release_input_claims(&mut self) {
+        for claim in self
+            .input_claims
+            .drain(..)
+            .filter_map(|claim| claim.upgrade())
+        {
+            claim.release();
+        }
+    }
+
+    /// True when the session can accept a new session chat prompt:
     /// no turn is in-flight. A fresh gremlin can be created if
     /// none is parked yet (first prompt).
     fn is_idle_for_chat(&self) -> bool {
-        self.current_turn.is_none()
+        self.current_turn.is_none() && self.retirement_done.is_none()
     }
 
     /// Cancel the current turn, optionally filtered to `id`. Returns the
@@ -125,13 +263,9 @@ impl SessionState {
         }
         self.torn_down = true;
         self.closed = true;
+        self.release_input_claims();
 
-        // Cancel (and get a handle on) the in-flight turn before dropping the
-        // session — the turn task signals `done` through its own `Arc`.
-        let turn_done = self.cancel_turn(None);
-
-        let chat_ids: Vec<String> = self.chat_ids.drain().collect();
-        let chat_gremlins = std::mem::take(&mut self.chat_gremlins);
+        let retirement = self.take_chat_retirement();
         let aux_sockets = std::mem::take(&mut self.aux_sockets);
         let mut listener_task = self.listener_task.take();
         if !abort_listener {
@@ -144,10 +278,24 @@ impl SessionState {
             state_root: self.state_root.clone(),
             listener_task,
             aux_sockets,
-            chat_ids,
-            chat_gremlins,
-            turn_done,
+            retirement,
         })
+    }
+
+    fn take_chat_retirement(&mut self) -> ChatRetirement {
+        if let Some(handle) = self.chat_handle.take() {
+            handle.cancel.cancel();
+        }
+        let turn_done = self.cancel_turn(None);
+        self.current_turn = None;
+        self.reserved_chat_run_id = None;
+        self.model_loaded_skills.clear();
+        ChatRetirement {
+            chat_ids: self.chat_ids.drain().collect(),
+            chat_gremlins: std::mem::take(&mut self.chat_gremlins),
+            turn_done,
+            previous_done: self.retirement_done.take(),
+        }
     }
 
     /// Resolve the model in use by a session's chat gremlin — parked first,
@@ -180,6 +328,12 @@ impl SessionState {
     }
 }
 
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.release_input_claims();
+    }
+}
+
 /// The fields of a session's in-flight turn that callers outside the task
 /// need. Deliberately a snapshot: `CurrentTurn` itself stays task-owned.
 pub(crate) struct TurnSnapshot {
@@ -195,6 +349,11 @@ pub(crate) struct TeardownJob {
     pub(crate) state_root: PathBuf,
     pub(crate) listener_task: Option<JoinHandle<()>>,
     pub(crate) aux_sockets: Vec<JoinHandle<()>>,
+    retirement: ChatRetirement,
+}
+
+struct ChatRetirement {
+    previous_done: Option<watch::Receiver<bool>>,
     pub(crate) chat_ids: Vec<String>,
     pub(crate) chat_gremlins: HashMap<String, Gremlin>,
     pub(crate) turn_done: Option<watch::Receiver<bool>>,
@@ -244,6 +403,14 @@ fn chat_handle_default(op: &ChatHandleOp) -> ChatHandleReply {
 /// purpose: `ReinsertGremlin` moves a whole [`Gremlin`] back into the session.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SessionTaskMsg {
+    ReplaceChat {
+        sender: mpsc::UnboundedSender<SessionTaskMsg>,
+        respond: oneshot::Sender<Result<String, String>>,
+    },
+    CompleteReplacement {
+        id: String,
+        respond: oneshot::Sender<Result<String, String>>,
+    },
     /// Move a parked gremlin out of the session (a turn is starting).
     TakeGremlin {
         id: String,
@@ -279,16 +446,27 @@ pub(crate) enum SessionTaskMsg {
     SetTurnHard {
         respond: oneshot::Sender<()>,
     },
+    BindInput {
+        request: Value,
+        respond: oneshot::Sender<Result<BoundInput, Value>>,
+    },
     IsClosed {
         respond: oneshot::Sender<bool>,
     },
-    /// Check whether the session is idle for a new home chat prompt.
+    /// Check whether the session is idle for a new session chat prompt.
     IsIdleForChat {
         respond: oneshot::Sender<bool>,
     },
     /// Mark the session closed and cancel the in-flight turn.
     MarkClosed {
         respond: oneshot::Sender<()>,
+    },
+    ReserveChatRunId {
+        id: String,
+        respond: oneshot::Sender<bool>,
+    },
+    GetChatRunId {
+        respond: oneshot::Sender<Option<String>>,
     },
     AddChatId {
         id: String,
@@ -361,6 +539,19 @@ pub(crate) struct SessionTaskHandle {
 }
 
 impl SessionTaskHandle {
+    pub(crate) async fn replace_chat(&self) -> Result<String, String> {
+        let (respond, receive) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::ReplaceChat {
+                sender: self.tx.clone(),
+                respond,
+            })
+            .map_err(|_| "session is closed".to_string())?;
+        receive
+            .await
+            .unwrap_or_else(|_| Err("session is closed".to_string()))
+    }
+
     fn new(tx: mpsc::UnboundedSender<SessionTaskMsg>) -> Self {
         Self { tx }
     }
@@ -465,6 +656,18 @@ impl SessionTaskHandle {
         let _ = rx.await;
     }
 
+    pub(crate) async fn bind_input(&self, request: &Value) -> Result<BoundInput, Value> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::BindInput {
+                request: request.clone(),
+                respond,
+            })
+            .map_err(|_| input_rules::error(request, "session is closed"))?;
+        rx.await
+            .unwrap_or_else(|_| Err(input_rules::error(request, "session is closed")))
+    }
+
     /// `true` when the session is gone or has been marked closed.
     pub(crate) async fn is_closed(&self) -> bool {
         let (respond, rx) = oneshot::channel();
@@ -502,6 +705,30 @@ impl SessionTaskHandle {
             return false;
         }
         rx.await.unwrap_or(false)
+    }
+
+    pub(crate) async fn reserve_chat_run_id(&self, id: &str) -> bool {
+        let (respond, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(SessionTaskMsg::ReserveChatRunId {
+                id: id.to_string(),
+                respond,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Read the reservation without consuming it; successful parking commits it.
+    pub(crate) async fn get_chat_run_id(&self) -> Option<String> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::GetChatRunId { respond })
+            .ok()?;
+        rx.await.ok().flatten()
     }
 
     pub(crate) async fn remove_chat_id(&self, id: &str) -> bool {
@@ -698,7 +925,7 @@ impl SessionTaskHandle {
     }
 
     /// `true` when the session is idle (chat gremlin parked, no turn
-    /// in-flight) and can accept a new home chat prompt.
+    /// in-flight) and can accept a new session chat prompt.
     pub(crate) async fn is_idle_for_chat(&self) -> bool {
         let (respond, rx) = oneshot::channel();
         if self
@@ -744,6 +971,33 @@ async fn run_session_task(
 
     while let Some(msg) = msg_rx.recv().await {
         match msg {
+            SessionTaskMsg::ReplaceChat { sender, respond } => {
+                if state.closed || state.torn_down || state.retirement_done.is_some() {
+                    let _ = respond.send(Err("session is closed or replacing chat".to_string()));
+                    continue;
+                }
+                let retirement = state.take_chat_retirement();
+                let (done_tx, done_rx) = watch::channel(false);
+                state.retirement_done = Some(done_rx);
+                let registry = Arc::clone(&registry);
+                tokio::spawn(async move {
+                    complete_chat_retirement(retirement, &registry).await;
+                    let id = registry.reserve_chat_id().await;
+                    let _ = done_tx.send(true);
+                    let _ = sender.send(SessionTaskMsg::CompleteReplacement { id, respond });
+                });
+            }
+            SessionTaskMsg::CompleteReplacement { id, respond } => {
+                state.retirement_done = None;
+                let result = if state.closed || state.torn_down {
+                    Err("session is closed".to_string())
+                } else {
+                    state.chat_ids.insert(id.clone());
+                    state.reserved_chat_run_id = Some(id.clone());
+                    Ok(id)
+                };
+                let _ = respond.send(result);
+            }
             SessionTaskMsg::TakeGremlin { id, respond } => {
                 let gremlin = state.chat_gremlins.remove(&id);
                 let _ = respond.send(gremlin);
@@ -764,6 +1018,10 @@ async fn run_session_task(
                 // a control-side stop or a racing teardown) can be processed
                 // while we wait and invalidate the earlier check.
                 let reinserted = if live && state.chat_ids.contains(&id) {
+                    // Commit the session chat identity only once registration succeeds.
+                    if state.reserved_chat_run_id.as_deref() == Some(id.as_str()) {
+                        state.reserved_chat_run_id = None;
+                    }
                     state.chat_gremlins.insert(id, gremlin);
                     true
                 } else {
@@ -809,6 +1067,19 @@ async fn run_session_task(
                 let _ = respond.send(());
             }
 
+            SessionTaskMsg::BindInput { request, respond } => {
+                let result = if state.closed || state.torn_down {
+                    Err(input_rules::error(&request, "session is closed"))
+                } else {
+                    resolve_input(&request, &registry, Some(&state.chat_ids)).await
+                };
+                if let Ok(bound) = &result {
+                    state.input_claims.retain(|claim| claim.strong_count() != 0);
+                    state.input_claims.push(Arc::downgrade(&bound.claim));
+                }
+                let _ = respond.send(result);
+            }
+
             SessionTaskMsg::IsClosed { respond } => {
                 let _ = respond.send(state.closed);
             }
@@ -819,14 +1090,31 @@ async fn run_session_task(
 
             SessionTaskMsg::MarkClosed { respond } => {
                 state.closed = true;
+                state.release_input_claims();
                 if let Some(cur) = &state.current_turn {
                     cur.cancel.cancel();
                 }
                 let _ = respond.send(());
             }
 
+            SessionTaskMsg::ReserveChatRunId { id, respond } => {
+                let accepted = !state.closed
+                    && !state.torn_down
+                    && state.retirement_done.is_none()
+                    && state.reserved_chat_run_id.is_none();
+                if accepted {
+                    state.chat_ids.insert(id.clone());
+                    state.reserved_chat_run_id = Some(id);
+                }
+                let _ = respond.send(accepted);
+            }
+
+            SessionTaskMsg::GetChatRunId { respond } => {
+                let _ = respond.send(state.reserved_chat_run_id.clone());
+            }
+
             SessionTaskMsg::AddChatId { id, respond } => {
-                let accepted = !state.torn_down && !state.closed;
+                let accepted = !state.torn_down && !state.closed && state.retirement_done.is_none();
                 if accepted {
                     state.chat_ids.insert(id);
                 }
@@ -834,6 +1122,9 @@ async fn run_session_task(
             }
 
             SessionTaskMsg::RemoveChatId { id, respond } => {
+                if state.reserved_chat_run_id.as_deref() == Some(&id) {
+                    state.reserved_chat_run_id = None;
+                }
                 let _ = respond.send(state.chat_ids.remove(&id));
             }
 
@@ -929,6 +1220,7 @@ async fn run_session_task(
 
             SessionTaskMsg::PushAuxSocket { task, respond } => {
                 if !state.closed {
+                    state.aux_sockets.retain(|task| !task.is_finished());
                     state.aux_sockets.push(task);
                 } else {
                     task.abort();
@@ -960,6 +1252,15 @@ async fn complete_teardown(job: TeardownJob, registry: Arc<RunRegistry>) {
         let _ = aux.await;
     }
 
+    complete_chat_retirement(job.retirement, &registry).await;
+    socket::unlink_session_socket(&job.state_root, &job.session_id);
+    log::debug!("session_task: {} torn down", job.session_id);
+}
+
+async fn complete_chat_retirement(job: ChatRetirement, registry: &Arc<RunRegistry>) {
+    if let Some(mut done) = job.previous_done {
+        let _ = done.wait_for(|v| *v).await;
+    }
     if let Some(mut done) = job.turn_done {
         let _ = done.wait_for(|v| *v).await;
     }
@@ -970,14 +1271,54 @@ async fn complete_teardown(job: TeardownJob, registry: Arc<RunRegistry>) {
         }
         // Stop first so the registry removes the run-map entry and publishes
         // the terminal state; the reap below must not race a still-live handle.
-        let _ = registry.stop_run(id).await;
-        lifecycle::terminate_and_reap(id);
+        if registry.stop_run(id).await.is_some() {
+            lifecycle::reap_client_for(id);
+            crate::events::emit_event(crate::events::EventKind::RunStopped { id: id.to_string() });
+        } else {
+            // Absence can mean completion is still closing its writers, not an orphan.
+            lifecycle::reap_client_for(id);
+        }
     }
 
     // Drop parked gremlins only after their run-map entries are gone.
     drop(job.chat_gremlins);
+}
 
-    // The session is gone from the map; the socket is dead weight now.
-    socket::unlink_session_socket(&job.state_root, &job.session_id);
-    log::debug!("session_task: {} torn down", job.session_id);
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_run_retirement_preserves_finished_state() {
+        let root = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::chat::create_chat_gremlin(
+            "retirement-finished",
+            &model,
+            "helpful",
+            root.path(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let id = gremlin.id.to_string();
+        let gremlin = registry
+            .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
+            .await;
+        registry.handle_run_finished(id.clone(), 0, false).await;
+        let finished = gremlin.state.state_tree();
+        complete_chat_retirement(
+            ChatRetirement {
+                previous_done: None,
+                chat_ids: vec![id.clone()],
+                chat_gremlins: HashMap::new(),
+                turn_done: None,
+            },
+            &registry,
+        )
+        .await;
+        assert_eq!(gremlin.state.state_tree(), finished);
+        assert!(!registry.contains_run(&id).await);
+    }
 }

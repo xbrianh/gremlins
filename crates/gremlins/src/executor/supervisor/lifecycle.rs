@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
+
 use crate::clients::client::Client;
 use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
 
-use gremlins_magic_bus::EventKind;
-use gremlins_magic_bus::{emit_event, init_bus};
-use gremlins_magic_bus::{CorrId, ReceiverHalf, SubscriberRegistration};
+use crate::events::{
+    emit_event, init_bus, CorrId, EventKind, ReceiverHalf, Recv, Subscriber, SubscriberRegistration,
+};
 
 /// Best-effort relay of a child's log into the parent's event bus.
 #[derive(Clone)]
@@ -18,24 +20,23 @@ pub(crate) struct LogRelay {
     pub prefix: String,
 }
 
-/// Set up log + interactive + stage-stream channels on a gremlin. Returns the
-/// interactive handle, log flush channel, and the log-writer bus subscriber
+/// Set up log and interactive channels on a gremlin. Returns the
+/// interactive handle, owned log writer, and the log-writer bus subscriber
 /// (so the caller can unsubscribe when the run finishes).
 #[allow(clippy::type_complexity)]
 pub(crate) fn setup_gremlin_channels(
     gremlin: &mut Gremlin,
     relay: Option<LogRelay>,
-) -> (
-    InteractiveHandle,
-    tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
-    gremlins_magic_bus::Subscriber<EventKind>,
-) {
+) -> (InteractiveHandle, LogWriter, Subscriber<EventKind>) {
     let (sessions, interactive_handle) = if gremlin.state.read_str("kind") == "chat" {
         InteractiveSessionFactory::for_chat()
     } else {
         InteractiveSessionFactory::for_pipeline()
     };
+    interactive_handle.set_input_registry(gremlin.execution_inputs.clone());
+    sessions.set_run_id(gremlin.id.to_string());
     gremlin.interactive_sessions = Some(sessions);
+    gremlin.is_daemon_run = true;
 
     let store = gremlin.state.store_handle();
     let run_id = gremlin.id.to_string();
@@ -48,52 +49,82 @@ pub(crate) fn setup_gremlin_channels(
         ))
         .expect("lossless subscription cannot fail");
 
-    // Stage boundaries flow on the bus via send_stage_boundary; the
-    // stage_stream proxy subscriber picks them up.
-
-    let log_flush = spawn_log_writer(log_rx, store, relay, run_id);
-    (interactive_handle, log_flush, log_sub)
+    let log_writer = spawn_log_writer(log_rx, store, relay, run_id);
+    (interactive_handle, log_writer, log_sub)
 }
 
 pub(crate) async fn run_gremlin_task(
     mut gremlin: Gremlin,
     resume_from: Option<&str>,
 ) -> (i32, Gremlin) {
-    let exit_code = match gremlin.run(resume_from).await {
-        Ok(ec) => ec,
-        Err(e) => {
-            log::error!("gremlin {}: {e}", gremlin.id.as_str());
-            emit_event(EventKind::LogLine {
-                id: gremlin.id.to_string(),
-                line: format!("error: {e}"),
-            });
-            crate::executor::stage_stream::send_stage_boundary(gremlin.id.as_str(), "", "other");
-            gremlin.state.write_terminal_state(1);
+    // Catch unwinds while retaining the gremlin and its accounting collector.
+    let result = std::panic::AssertUnwindSafe(gremlin.run(resume_from))
+        .catch_unwind()
+        .await;
+    let mut exit_code = match result {
+        Ok(Ok(ec)) => ec,
+        Ok(Err(error)) => {
+            record_run_error(
+                gremlin.id.as_str(),
+                &gremlin.state.store_handle(),
+                &error.to_string(),
+            );
+            1
+        }
+        Err(_) => {
+            record_run_error(
+                gremlin.id.as_str(),
+                &gremlin.state.store_handle(),
+                "run task panicked",
+            );
             1
         }
     };
+    if let Err(error) = gremlin.flush_accounting().await {
+        record_run_error(
+            gremlin.id.as_str(),
+            &gremlin.state.store_handle(),
+            &format!("accounting flush failed: {error}"),
+        );
+        exit_code = 1;
+    }
     (exit_code, gremlin)
 }
 
+/// Persist and publish failures before the terminal state is exposed.
+pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandle, detail: &str) {
+    store.record_stage_error("other", detail);
+    log::error!("gremlin {id}: {detail}");
+    emit_event(EventKind::LogLine {
+        id: id.to_string(),
+        line: format!("error: {detail}"),
+    });
+}
+
+pub(crate) struct LogWriter {
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl LogWriter {
+    pub(crate) async fn close(self) {
+        let _ = self.stop.send(());
+        self.task.await.expect("log writer panicked");
+    }
+}
+
 /// Spawn a task that reads log events from the bus and appends to the state
-/// blob, returning a channel to request a flush barrier (persist queued events).
+/// blob, returning its owner. Unsubscribe before closing.
 fn spawn_log_writer(
     mut log_rx: ReceiverHalf<EventKind>,
     store: Arc<dyn state::StateStore + Send + Sync>,
     relay: Option<LogRelay>,
     run_id: String,
-) -> tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>> {
-    let (barrier_tx, mut barrier_rx) =
-        tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
-
-    enum WriteCmd {
-        Line(String),
-        Flush(tokio::sync::oneshot::Sender<()>),
-    }
-
-    tokio::spawn(async move {
+) -> LogWriter {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
         let file: Option<Arc<std::sync::Mutex<Box<dyn state::StateBlob>>>> =
-            match store.open("log", state::BlobMode::Append) {
+            match store.open(state::RUN_LOG_BLOB, state::BlobMode::Append) {
                 Ok(blob) => Some(Arc::new(std::sync::Mutex::new(blob))),
                 Err(e) => {
                     log::error!("log writer: failed to open log blob: {e}");
@@ -102,30 +133,18 @@ fn spawn_log_writer(
             };
 
         // A single long-lived blocking writer drains a channel of stamped
-        // fragments, so the async task never blocks on the synchronous
+        // whole events, so the async task never blocks on the synchronous
         // `StateBlob` handle and no blocking-pool job is spawned per line.
-        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<WriteCmd>();
+        let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let writer = file.map(|file| {
             tokio::task::spawn_blocking(move || {
-                while let Some(cmd) = write_rx.blocking_recv() {
-                    match cmd {
-                        WriteCmd::Line(stamped) => {
-                            let mut guard = match file.lock() {
-                                Ok(guard) => guard,
-                                Err(_) => return,
-                            };
-                            let _ = guard.write_all(stamped.as_bytes());
-                            let _ = guard.write_all(b"\n");
-                            let _ = guard.flush();
-                        }
-                        WriteCmd::Flush(ack) => {
-                            let mut guard = match file.lock() {
-                                Ok(guard) => guard,
-                                Err(_) => return,
-                            };
-                            let _ = guard.flush();
-                            let _ = ack.send(());
-                        }
+                while let Some(stamped) = write_rx.blocking_recv() {
+                    let mut guard = match file.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                    if guard.write_all(stamped.as_bytes()).is_err() || guard.flush().is_err() {
+                        return;
                     }
                 }
             })
@@ -133,9 +152,10 @@ fn spawn_log_writer(
 
         loop {
             tokio::select! {
+                biased;
                 result = log_rx.recv() => {
                     match result {
-                        gremlins_magic_bus::Recv::Event(dispatch) => {
+                        Recv::Event(dispatch) => {
                             // Use the event's captured timestamp so the persisted
                             // record matches the emit time, not the receive time.
                             let ts =
@@ -154,11 +174,10 @@ fn spawn_log_writer(
                                 }
                                 _ => continue,
                             };
+                            let mut stamped = String::new();
                             for part in line.split('\n') {
-                                let stamped = format!("{ts} {part}");
-                                if writer.is_some() {
-                                    let _ = write_tx.send(WriteCmd::Line(stamped.clone()));
-                                }
+                                use std::fmt::Write;
+                                let _ = writeln!(stamped, "{ts} {part}");
                                 if let Some(relay) = &relay {
                                     emit_event(EventKind::LogLine {
                                         id: relay.parent_id.clone(),
@@ -166,28 +185,26 @@ fn spawn_log_writer(
                                     });
                                 }
                             }
+                            if writer.is_some() {
+                                let _ = write_tx.send(stamped);
+                            }
                         }
-                        gremlins_magic_bus::Recv::Lagged(_) => {
+                        Recv::Lagged(_) => {
                             // Log writer can't meaningfully recover from lag, but
                             // this is Lossless so lag shouldn't occur.
                         }
-                        gremlins_magic_bus::Recv::Closed => break,
+                        Recv::Closed => break,
                     }
                 }
-                // Flush barrier: send a flush command through the write channel;
-                // the blocking writer acknowledges it after all prior writes
-                // have been flushed to the blob.
-                Some(ack) = barrier_rx.recv() => {
-                    if writer.is_some() {
-                        let _ = write_tx.send(WriteCmd::Flush(ack));
-                    } else {
-                        let _ = ack.send(());
-                    }
-                }
+                _ = &mut stopped => break,
             }
         }
+        drop(write_tx);
+        if let Some(writer) = writer {
+            writer.await.expect("blocking log writer panicked");
+        }
     });
-    barrier_tx
+    LogWriter { task, stop }
 }
 
 // ── Terminal reap ──────────────────────────────────────────────────────
@@ -205,10 +222,42 @@ pub(crate) fn reap_client_for(id: &str) {
     }
 }
 
-pub(crate) fn terminate_and_reap(id: &str) {
-    if let Ok(sd) = state::StateData::open(id) {
-        sd.write_terminal_state(1);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use state::StateStore;
+
+    #[tokio::test]
+    async fn log_writer_close_drains_and_joins() {
+        let id = format!("log-close-{}", state::token_hex(8));
+        let store =
+            Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+        let (sub, rx) = init_bus()
+            .subscribe(SubscriberRegistration::lossless(
+                CorrId::new().with_run(&id),
+            ))
+            .unwrap();
+        let writer = spawn_log_writer(rx, store.clone(), None, id.clone());
+        let finished = writer.task.abort_handle();
+        for n in 0..100 {
+            emit_event(EventKind::LogLine {
+                id: id.clone(),
+                line: format!("line {n}"),
+            });
+        }
+        drop(sub);
+        writer.close().await;
+        assert!(finished.is_finished());
+        use std::io::Read;
+        let mut content = String::new();
+        store
+            .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content.lines().count(), 100);
+        for (n, line) in content.lines().enumerate() {
+            assert!(line.ends_with(&format!(" line {n}")));
+        }
     }
-    reap_client_for(id);
-    emit_event(EventKind::RunStopped { id: id.to_string() });
 }

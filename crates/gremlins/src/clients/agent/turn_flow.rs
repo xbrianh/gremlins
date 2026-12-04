@@ -21,10 +21,9 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::conversation::Conversation;
 use crate::clients::error::ClientError;
 use crate::clients::format::{format_tool_call, trunc};
-use crate::clients::interactive::DebugOutcome;
 use crate::clients::protocol::{add_opt, CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::{self, AgentLoopRuntime};
-use gremlins_magic_bus::{emit_run_event_async, EventKind};
+use crate::events::{emit_corr_event_async, EventKind};
 
 use super::agent_loop::{cancelled_error, DoneDecision, EmptyTurnAction, LoopState};
 
@@ -43,6 +42,23 @@ fn usage_stats(
         cache_creation_input_tokens: cache_creation,
         reasoning_tokens: reasoning,
         turns,
+    }
+}
+
+pub(super) fn event_usage(baseline: Option<&UsageStats>, usage: &UsageStats) -> UsageStats {
+    let Some(baseline) = baseline else {
+        return usage.clone();
+    };
+    UsageStats {
+        turns: baseline.turns + usage.turns,
+        prompt_tokens: add_opt(baseline.prompt_tokens, usage.prompt_tokens),
+        completion_tokens: add_opt(baseline.completion_tokens, usage.completion_tokens),
+        cached_input_tokens: add_opt(baseline.cached_input_tokens, usage.cached_input_tokens),
+        cache_creation_input_tokens: add_opt(
+            baseline.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens,
+        ),
+        reasoning_tokens: add_opt(baseline.reasoning_tokens, usage.reasoning_tokens),
     }
 }
 
@@ -176,24 +192,18 @@ pub(super) async fn handle_done_decision(
                     state.total_reasoning_tokens,
                 );
             }
-            if !nested {
+            if !nested && !state.defer_done {
                 log::debug!("agent_loop: broadcasting Done (turn={})", state.turn_num);
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         return Err(cancelled_error());
                     }
-                    _ = emit_run_event_async(&state.message_prefix, EventKind::Done {
+                    _ = emit_corr_event_async(&state.corr_id, EventKind::Done {
                         text: result_text.clone(),
                         summary: done_summary.clone(),
-                        usage: Some(usage.clone()),
+                        usage: Some(event_usage(state.usage_baseline.as_ref(), &usage)),
                     }) => {}
-                }
-                if state.interactive.is_attached() {
-                    state.interactive.finish_attachment(DebugOutcome::Done {
-                        text: result_text,
-                        usage: usage.clone(),
-                    });
                 }
             }
             let artifact =
@@ -231,7 +241,10 @@ pub(super) async fn handle_empty_turn(
     prefix: &str,
     cancel: &CancelToken,
 ) -> Result<EmptyTurnAction, ClientError> {
-    if state.interactive.is_attached() {
+    if state.interactive.inbox_paused() {
+        state
+            .conv
+            .record_turn(text, reasoning_items, &[], input_tokens, None);
         return Ok(EmptyTurnAction::ContinueLoop);
     }
 
@@ -421,7 +434,7 @@ pub(super) async fn emit_turn_artifacts(
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = emit_run_event_async(&state.message_prefix, EventKind::TaskProgress {
+                _ = emit_corr_event_async(&state.corr_id, EventKind::TaskProgress {
                     parent_id: parent_id.to_string(),
                     chain: chain.to_string(),
                     kind: kind.to_string(),
@@ -442,12 +455,12 @@ pub(super) async fn emit_turn_artifacts(
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = emit_run_event_async(&state.message_prefix, EventKind::TurnComplete {
+                _ = emit_corr_event_async(&state.corr_id, EventKind::TurnComplete {
                     turn: state.turn_num,
                     text: text.to_string(),
                     tool_calls: tool_calls.iter().map(format_tool_call).collect(),
                     stats: turn_stats.clone(),
-                    totals: Some(totals.clone()),
+                    totals: Some(event_usage(state.usage_baseline.as_ref(), totals)),
                 }) => {}
             }
         }
@@ -500,5 +513,29 @@ fn write_raw(raw: &mut Option<std::fs::File>, evt: &serde_json::Value) {
             let _ = writeln!(f, "{line}");
             let _ = f.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{event_usage, usage_stats};
+
+    #[test]
+    fn event_baseline_preserves_missing_counters_and_reported_zero() {
+        let local = usage_stats(1, None, Some(0), Some(3), None, None);
+        let baseline = usage_stats(2, Some(9), None, Some(4), None, None);
+        let combined = event_usage(Some(&baseline), &local);
+        assert_eq!(combined.turns, 3);
+        assert_eq!(combined.prompt_tokens, Some(9));
+        assert_eq!(combined.completion_tokens, Some(0));
+        assert_eq!(combined.cached_input_tokens, Some(7));
+        assert_eq!(combined.cache_creation_input_tokens, None);
+        assert_eq!(combined.reasoning_tokens, None);
+        assert_eq!(
+            serde_json::to_value(event_usage(None, &local)).unwrap(),
+            serde_json::to_value(&local).unwrap(),
+        );
+        assert_eq!(local.turns, 1);
+        assert_eq!(local.prompt_tokens, None);
     }
 }
