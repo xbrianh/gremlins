@@ -417,28 +417,98 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
 }
 
 #[test]
-fn watch_request_preserves_selectors() {
-    for (case, stage, invocation) in [
-        ("run", None, None),
-        ("stage", Some("stage"), None),
-        ("invocation", None, Some("invocation")),
-        ("stage_and_invocation", Some("stage"), Some("invocation")),
+fn watch_selector_constructs_only_run_stage_and_invocation() {
+    for (stage, invocation, expected) in [
+        (None, None, "r:run"),
+        (Some("stage"), None, "r:run:s:stage"),
+        (None, Some("invocation"), "r:run:x:invocation"),
+        (
+            Some("stage"),
+            Some("invocation"),
+            "r:run:s:stage:x:invocation",
+        ),
     ] {
-        let request = watch_request(
-            "run".into(),
-            stage.map(str::to_owned),
-            invocation.map(str::to_owned),
-        )
-        .unwrap();
-        let mut expected = json!({"op":"watch", "scope":"run", "id":"run"});
-        if let Some(stage) = stage {
-            expected["stage"] = json!(stage);
-        }
-        if let Some(invocation) = invocation {
-            expected["stage_run_id"] = json!(invocation);
-        }
-        assert_eq!(request, expected, "{case}");
+        let corr = watch_selector(String::from("run"), stage, invocation);
+        assert_eq!(corr.to_string(), expected);
+        assert_eq!(
+            watch_request(corr).unwrap(),
+            json!({"op":"watch", "corr":expected})
+        );
     }
+    let corr = watch_selector("run:escaped", Some("stage:escaped"), Some("inv:escaped"));
+    let parsed = CorrId::from_str(&corr.to_string()).unwrap();
+    assert_eq!(parsed.run(), Some("run:escaped"));
+    assert_eq!(parsed.stage(), Some("stage:escaped"));
+    assert_eq!(parsed.stage_run_id(), Some("inv:escaped"));
+    assert!(parsed.task().is_none());
+    assert!(parsed.tool().is_none());
+    assert!(parsed.turn_token().is_none());
+    assert!(parsed.stage_type().is_none());
+}
+
+#[test]
+fn request_corr_parses_strings_without_requiring_watch_scope() {
+    for selector in [
+        "",
+        "r:run",
+        "s:stage",
+        "x:invocation",
+        "r:run:s:stage:x:invocation",
+    ] {
+        let request = json!({"op":"watch", "corr":selector, "extra":true});
+        assert_eq!(
+            request_corr(&request).unwrap().to_string(),
+            CorrId::from_str(selector).unwrap().to_string()
+        );
+    }
+    for request in [
+        Value::Null,
+        json!([]),
+        json!("r:run"),
+        json!({}),
+        json!({"op":"watch", "id":"run"}),
+        json!({"corr":null}),
+        json!({"corr":42}),
+        json!({"corr":false}),
+        json!({"corr":[]}),
+        json!({"corr":{"r":"run"}}),
+        json!({"corr":"not-a-corr"}),
+        json!({"corr":"r:"}),
+        json!({"corr":"r:run:x:"}),
+    ] {
+        assert!(request_corr(&request).is_none(), "{request}");
+    }
+}
+
+#[test]
+fn watch_request_preserves_selectors() {
+    for selector in ["", "s:stage", "x:invocation"] {
+        assert!(watch_request(CorrId::from_str(selector).unwrap()).is_err());
+    }
+    for selector in [
+        "r:run",
+        "r:run:s:stage",
+        "r:run:x:invocation",
+        "r:run:s:stage:x:invocation",
+    ] {
+        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
+        assert_eq!(request, json!({"op":"watch", "corr":selector}));
+    }
+    let corr = CorrId::new()
+        .with_run("run")
+        .with_stage("stage:escaped")
+        .with_task("task.child")
+        .with_turn(3)
+        .with_tool("tool")
+        .with_attempt(2)
+        .with_stage_run_id("invocation")
+        .with_turn_token("token")
+        .with_stage_type("agent");
+    let expected = corr.to_string();
+    assert_eq!(
+        watch_request(corr).unwrap(),
+        json!({"op":"watch", "corr":expected})
+    );
 }
 
 fn record(corr: &str, event: Value) -> Value {
@@ -449,10 +519,16 @@ fn record(corr: &str, event: Value) -> Value {
 
 #[test]
 fn subscription_terminal_matches_run_and_scope() {
-    let run = watch_request("A".into(), None, None).unwrap();
-    let stage = watch_request("A".into(), Some("s".into()), None).unwrap();
-    let exact = watch_request("A".into(), Some("s".into()), Some("inv".into())).unwrap();
-    let invocation = watch_request("A".into(), None, Some("inv".into())).unwrap();
+    let run = watch_request(CorrId::new().with_run("A")).unwrap();
+    let stage = watch_request(CorrId::new().with_run("A").with_stage("s")).unwrap();
+    let exact = watch_request(
+        CorrId::new()
+            .with_run("A")
+            .with_stage("s")
+            .with_stage_run_id("inv"),
+    )
+    .unwrap();
+    let invocation = watch_request(CorrId::new().with_run("A").with_stage_run_id("inv")).unwrap();
     let boundary = record(
         "r:A:s:s:x:inv:y:agent",
         json!({"type":"stage_boundary",
@@ -503,9 +579,33 @@ fn subscription_terminal_matches_run_and_scope() {
     assert!(!subscription_terminal(&run, &record("r:A:q:t1", ended)));
 }
 
+#[test]
+fn malformed_request_corr_never_terminates() {
+    let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
+    let boundary = record(
+        "r:A:s:s:x:inv",
+        json!({"type":"stage_boundary", "stage":"s", "stage_run_id":"inv",
+            "stage_type":"agent", "active":false}),
+    );
+    for request in [
+        json!({"op":"watch"}),
+        json!({"op":"watch", "scope":"run", "id":"A", "stage_run_id":"inv"}),
+        json!({"op":"watch", "corr":null}),
+        json!({"op":"watch", "corr":42}),
+        json!({"op":"watch", "corr":"r:"}),
+        json!({"op":"watch", "corr":"not-a-corr"}),
+        json!({"op":"watch", "corr":"r:A:x:"}),
+        json!({"op":"watch", "corr":""}),
+        json!({"op":"watch", "corr":"x:inv"}),
+    ] {
+        assert!(!subscription_terminal(&request, &terminal), "{request}");
+        assert!(!subscription_terminal(&request, &boundary), "{request}");
+    }
+}
+
 #[tokio::test]
 async fn invocation_stream_ends_only_on_its_runs_completion() {
-    let request = watch_request("A".into(), None, Some("inv".into())).unwrap();
+    let request = watch_request(CorrId::new().with_run("A").with_stage_run_id("inv")).unwrap();
     let (tx, initial, _) = connection();
     let (mut watch, mut rx) = spawn_with_terminal(
         "A".into(),

@@ -5,7 +5,7 @@ pub use log_follow::{End, Format, LogFollow, Tick};
 pub(crate) mod chat;
 mod native_input;
 mod pending;
-mod stream;
+pub(crate) mod stream;
 mod transport;
 mod types;
 mod watch;
@@ -568,23 +568,11 @@ impl DaemonSession {
         }
         self.enqueue_input(execution, command).await?.await
     }
-    pub(crate) async fn open_watch(
-        &self,
-        id: String,
-        stage: Option<String>,
-        stage_run_id: Option<String>,
-    ) -> Result<u64, String> {
-        self.subscribe(stream::watch_request(id, stage, stage_run_id)?)
-            .await
+    pub(crate) async fn open_watch(&self, corr: gremlins::events::CorrId) -> Result<u64, String> {
+        self.subscribe(stream::watch_request(corr)?).await
     }
-    pub(crate) fn open_watch_async(
-        &self,
-        tag: Value,
-        id: String,
-        stage: Option<String>,
-        stage_run_id: Option<String>,
-    ) -> u64 {
-        self.start_subscription(Some(tag), stream::watch_request(id, stage, stage_run_id))
+    pub(crate) fn open_watch_async(&self, tag: Value, corr: gremlins::events::CorrId) -> u64 {
+        self.start_subscription(Some(tag), stream::watch_request(corr))
             .0
     }
     async fn subscribe(&self, request: Value) -> Result<u64, String> {
@@ -619,7 +607,9 @@ impl DaemonSession {
                     let initial = transport
                         .open_subscription(session.clone(), request.clone())
                         .await?;
-                    let identity = request["id"].as_str().unwrap_or_default().to_owned();
+                    let identity = stream::request_corr(&request)
+                        .and_then(|corr| corr.run().map(str::to_owned))
+                        .unwrap_or_default();
                     let terminal_request = request.clone();
                     let (stream, rx) = stream::spawn_with_terminal(
                         identity,

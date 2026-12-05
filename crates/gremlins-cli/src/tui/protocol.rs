@@ -76,12 +76,7 @@ pub(super) fn watch_target_from_frame(frame: &Value) -> Option<Target> {
 }
 
 pub(super) fn watch_target_from_record(record: &LogRecord) -> Option<Target> {
-    let identity = Identity::from_record(record)?;
-    Some(Target::Invocation {
-        run_id: identity.run_id.to_owned(),
-        stage: identity.stage?.to_owned(),
-        stage_run_id: identity.stage_run_id.to_owned(),
-    })
+    Target::project(&record.corr_id)
 }
 
 pub(super) fn stream_identity_from_record(record: &LogRecord) -> Option<(String, String, String)> {
@@ -185,17 +180,16 @@ mod tests {
             );
             assert_eq!(
                 watch_target_from_frame(&frame),
-                stage.map(|stage| Target::Invocation {
-                    run_id: "run".into(),
-                    stage: stage.into(),
-                    stage_run_id: "exact".into(),
+                Some(match stage {
+                    Some(stage) => Target::invocation("run", stage, "exact"),
+                    None => Target::project(&"r:run:x:exact".parse().unwrap()).unwrap(),
                 })
             );
         }
     }
 
     #[test]
-    fn identity_projections_require_run_and_invocation_ids() {
+    fn execution_projections_require_run_and_invocation_ids() {
         for corr_id in [
             "s:chat:x:exact:y:agent",
             "r:run:s:chat:y:agent",
@@ -206,9 +200,43 @@ mod tests {
             let record = LogRecord::from_value(&frame).unwrap();
             assert!(invocation_from_record(&record).is_none(), "{corr_id}");
             assert!(invocation_from_frame(&frame).is_none(), "{corr_id}");
-            assert!(watch_target_from_frame(&frame).is_none(), "{corr_id}");
+            assert_eq!(
+                watch_target_from_frame(&frame).is_some(),
+                record.corr_id.run().is_some()
+            );
             assert!(stream_identity_from_record(&record).is_none(), "{corr_id}");
             assert!(Execution::from_bus_frame(&frame).is_none(), "{corr_id}");
+        }
+    }
+
+    #[test]
+    fn watch_targets_project_available_segments() {
+        for (corr, expected) in [
+            ("r:P", Some("r:P")),
+            ("r:P:s:review", Some("r:P:s:review")),
+            ("r:P:x:inv", Some("r:P:x:inv")),
+            ("r:P:s:review:x:inv", Some("r:P:s:review:x:inv")),
+            (
+                "r:P:s:review:k:task.child:t:2:c:tool:a:1:x:inv:q:turn:y:agent",
+                Some("r:P:s:review:x:inv"),
+            ),
+            ("r:P:k:task.child", Some("r:P")),
+            ("s:review:x:inv", None),
+        ] {
+            let frame = json!({"ts": 1, "seq": 1, "corr_id": corr,
+                "event": {"type": "stream_chunk", "text": "hello"}});
+            let record = LogRecord::from_value(&frame).unwrap();
+            let expected = expected.map(|corr| corr.parse::<gremlins::events::CorrId>().unwrap());
+            assert_eq!(
+                watch_target_from_frame(&frame).as_deref(),
+                expected.as_ref(),
+                "{corr}"
+            );
+            assert_eq!(
+                watch_target_from_record(&record).as_deref(),
+                expected.as_ref(),
+                "{corr}"
+            );
         }
     }
 

@@ -65,6 +65,138 @@ async fn read_watch_frame(reader: &mut BufReader<tokio::net::UnixStream>) -> Val
     .unwrap()
 }
 
+fn watch_registry() -> Arc<RunRegistry> {
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    Arc::new(RunRegistry::new(shutdown))
+}
+
+fn start_watch(
+    registry: Arc<RunRegistry>,
+    request: Value,
+) -> (
+    BufReader<tokio::net::UnixStream>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let (read, write) = server.into_split();
+    let task = tokio::spawn(async move {
+        handle_watch(
+            &request,
+            &registry,
+            BufReader::new(read),
+            &SharedWriter::new(write),
+        )
+        .await;
+    });
+    (BufReader::new(client), task)
+}
+
+async fn finish_watch(task: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn watch_invalid_requests_return_error_frames() {
+    use serde_json::json;
+    for request in [
+        json!({"op": "watch"}),
+        json!({"op": "watch", "corr": null}),
+        json!({"op": "watch", "corr": 7}),
+        json!({"op": "watch", "corr": {}}),
+        json!({"op": "watch", "corr": ""}),
+        json!({"op": "watch", "corr": "not-a-correlation"}),
+        json!({"op": "watch", "corr": "s:impl"}),
+        json!({"op": "watch", "corr": "r:bad/id"}),
+        json!({"op": "watch", "corr": "r:P", "id": "P"}),
+        json!({"op": "watch", "corr": "r:P", "scope": "run"}),
+    ] {
+        let (mut reader, task) = start_watch(watch_registry(), request.clone());
+        let frame = read_watch_frame(&mut reader).await;
+        assert_eq!(frame["type"], "error", "{request}: {frame}");
+        assert!(frame["message"].as_str().is_some(), "{frame}");
+        finish_watch(task).await;
+    }
+}
+
+#[tokio::test]
+async fn watch_corr_requests_stream_selected_invocations_and_fanout_logs() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = watch_registry();
+    let gremlin = super::super::chat::create_chat_gremlin(
+        "P",
+        &crate::model_uri::ModelURI::parse("cmd/echo").unwrap(),
+        "helpful",
+        dir.path(),
+        &Default::default(),
+    )
+    .unwrap();
+    let _gremlin = registry
+        .register_chat_gremlin("P".into(), gremlin, super::super::CancelToken::new())
+        .await;
+    let bus = crate::events::init_bus();
+    for (selection, event_corr, kind) in [
+        (
+            "r:P:x:inv",
+            "r:P:s:impl:x:inv",
+            EventKind::StreamChunk {
+                text: "selected".into(),
+            },
+        ),
+        (
+            "r:P",
+            "r:P.fanout.1.C",
+            EventKind::LogLine {
+                line: "fanout log".into(),
+            },
+        ),
+    ] {
+        let (mut reader, task) =
+            start_watch(registry.clone(), json!({"op": "watch", "corr": selection}));
+        assert_eq!(
+            read_watch_frame(&mut reader).await,
+            json!({"type": "watched", "corr": selection})
+        );
+        for corr in ["r:other:s:impl:x:inv", "r:Prefix:s:impl:x:inv"] {
+            bus.emit(DispatchEvent::new(
+                CorrId::try_parse(corr).unwrap(),
+                kind.clone(),
+            ));
+        }
+        if selection == "r:P:x:inv" {
+            bus.emit(DispatchEvent::new(
+                CorrId::try_parse("r:P:s:impl:x:other").unwrap(),
+                kind.clone(),
+            ));
+        }
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                socket::read_json_line(&mut reader),
+            )
+            .await
+            .is_err(),
+            "non-matching events leaked into watch {selection}"
+        );
+        bus.emit(DispatchEvent::new(
+            CorrId::try_parse(event_corr).unwrap(),
+            kind.clone(),
+        ));
+        let frame = read_watch_frame(&mut reader).await;
+        assert_eq!(record(&frame).corr_id.to_string(), event_corr);
+        assert_eq!(frame["event"], serde_json::to_value(kind).unwrap());
+        bus.emit(DispatchEvent::new(
+            CorrId::new().with_run("P"),
+            EventKind::RunCompleted { exit_code: 0 },
+        ));
+        finish_watch(task).await;
+    }
+    registry.stop_run("P").await;
+}
+
 #[test]
 fn watch_rejects_invalid_selectors_without_broadening() {
     for invalid in [
@@ -74,7 +206,7 @@ fn watch_rejects_invalid_selectors_without_broadening() {
         serde_json::json!({}),
     ] {
         for key in ["id", "stage", "stage_run_id", "scope"] {
-            let mut request = serde_json::json!({"id": "watch-test"});
+            let mut request = serde_json::json!({"op": "watch", "corr": "r:watch-test"});
             request[key] = invalid.clone();
             assert!(watch_filter(&request).is_err(), "{request}");
         }
@@ -92,7 +224,10 @@ fn watch_rejects_invalid_selectors_without_broadening() {
 fn watch_rejects_replay_true_and_false() {
     for replay in [true, false] {
         assert_eq!(
-            watch_filter(&serde_json::json!({"id": "watch-test", "replay": replay})).unwrap_err(),
+            watch_filter(
+                &serde_json::json!({"op": "watch", "corr": "r:watch-test", "replay": replay})
+            )
+            .unwrap_err(),
             "unsupported watch field 'replay'"
         );
     }
@@ -238,8 +373,7 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
     assert_eq!(
         watched,
         serde_json::json!({
-            "type": "watched", "id": "live-watch", "scope": "run",
-            "stage": null, "stage_run_id": null,
+            "type": "watched", "corr": "r:live-watch",
         })
     );
     let chunk = read_watch_frame(&mut reader).await;

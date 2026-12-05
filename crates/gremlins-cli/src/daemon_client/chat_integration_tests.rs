@@ -4,7 +4,7 @@ use super::{
     transport::ReplyEnvelope,
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
-use gremlins::events::EventKind;
+use gremlins::events::{CorrId, EventKind};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -39,7 +39,10 @@ impl Reader {
 impl Opening {
     fn accept(self, run: &str) -> Reader {
         assert_eq!(self.session, "owner");
-        assert_eq!(self.request, json!({"op":"watch", "scope":"run", "id":run}));
+        assert_eq!(
+            self.request,
+            json!({"op":"watch", "corr":gremlins::events::CorrId::new().with_run(run).to_string()})
+        );
         let (tx, rx) = mpsc::channel(16);
         let task = tokio::spawn(std::future::pending());
         let reader = Reader {
@@ -285,7 +288,7 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
     let mut f = Fixture::new();
     let id = f
         .session
-        .open_watch_async(json!("watch"), "run".into(), None, None);
+        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
     let opening = bounded(f.opens.recv()).await.unwrap();
     bounded(f.session.close_subscription(id)).await;
     assert!(opening.reply.is_closed());
@@ -294,7 +297,7 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
 
     let id = f
         .session
-        .open_watch_async(json!("watch"), "run".into(), None, None);
+        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
     let opening = bounded(f.opens.recv()).await.unwrap();
     let (tx, rx) = mpsc::channel(2);
     tx.send(json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stream_chunk", "text":"hello"}}))
@@ -311,7 +314,7 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
     bounded(f.session.close_subscription(id)).await;
     let failed = f
         .session
-        .open_watch_async(json!("bad"), "run".into(), None, None);
+        .open_watch_async(json!("bad"), CorrId::new().with_run("run"));
     bounded(f.opens.recv())
         .await
         .unwrap()

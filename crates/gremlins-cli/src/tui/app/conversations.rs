@@ -40,9 +40,7 @@ pub(crate) struct Conversations {
 impl Default for Conversations {
     fn default() -> Self {
         Self {
-            session_chat_target: Target::Run {
-                run_id: super::PENDING_SESSION_ID.to_owned(),
-            },
+            session_chat_target: Target::from_run(super::PENDING_SESSION_ID),
             starting_session_chat: None,
             latest_session_chat_turn: None,
             live: HashMap::new(),
@@ -116,13 +114,12 @@ impl Conversations {
         if target == self.session_chat_target && execution.is_none() {
             self.retire_session_chat_turn();
         }
-        let execution = execution.filter(|execution| match &target {
-            Target::Invocation {
-                run_id,
-                stage_run_id,
-                ..
-            } => execution.run_id == *run_id && execution.stage_run_id == *stage_run_id,
-            _ => true,
+        let execution = execution.filter(|execution| match target.stage_run_id() {
+            Some(stage_run_id) => {
+                target.run() == Some(execution.run_id.as_str())
+                    && execution.stage_run_id == stage_run_id
+            }
+            None => true,
         });
         if let Some(execution) = execution {
             self.live.insert(target, execution);
@@ -222,16 +219,12 @@ mod tests {
     }
 
     fn session_chat() -> Target {
-        Target::Run {
-            run_id: super::super::PENDING_SESSION_ID.to_owned(),
-        }
+        Target::from_run(super::super::PENDING_SESSION_ID)
     }
 
     // Aggregate routing may change executions; receipts keep the submitted snapshot.
     fn stage() -> Target {
-        Target::Run {
-            run_id: "runner".into(),
-        }
+        Target::from_run("runner")
     }
 
     fn input(text: &str) -> InputBuffer {
@@ -367,9 +360,7 @@ mod tests {
     fn enqueue_identity_migration_preserves_turn_execution_and_receipts() {
         let mut state = Conversations::default();
         let old = session_chat();
-        let replacement = Target::Run {
-            run_id: "replacement".into(),
-        };
+        let replacement = Target::from_run("replacement");
         let text = input("edit");
         state.set_execution(stage(), Some(execution(1)));
         let other_id = correction(&mut state, &stage(), &text, &execution(1));
@@ -402,9 +393,7 @@ mod tests {
     fn enqueue_identity_migration_preserves_queued_and_completed_turn_identity() {
         let mut state = Conversations::default();
         state.begin_session_chat_turn("turn".into());
-        let queued = Target::Run {
-            run_id: "queued".into(),
-        };
+        let queued = Target::from_run("queued");
         state.migrate_session_chat_target(queued.clone());
         assert_eq!(state.latest_session_chat_turn(), Some("turn"));
         assert_eq!(state.session_chat_turn(), Some("turn"));
@@ -417,9 +406,7 @@ mod tests {
         state.finish(id, Ok(())).unwrap();
         state.retire_session_chat_turn();
 
-        let completed = Target::Run {
-            run_id: "completed".into(),
-        };
+        let completed = Target::from_run("completed");
         state.migrate_session_chat_target(completed.clone());
         assert_eq!(state.latest_session_chat_turn(), Some("turn"));
         assert!(state.session_chat_turn().is_none());
@@ -458,9 +445,7 @@ mod tests {
     fn changing_session_chat_target_retires_only_its_generation() {
         let mut state = Conversations::default();
         let text = input("edit");
-        let replacement = Target::Run {
-            run_id: "replacement".into(),
-        };
+        let replacement = Target::from_run("replacement");
         state.set_execution(stage(), Some(execution(1)));
         let stage_id = correction(&mut state, &stage(), &text, &execution(1));
         state.begin_session_chat_turn("old-turn".into());
@@ -494,11 +479,7 @@ mod tests {
     #[test]
     fn invocation_mismatch_and_empty_input_are_unwritable() {
         let mut state = Conversations::default();
-        let target = Target::Invocation {
-            run_id: "runner".into(),
-            stage: "build".into(),
-            stage_run_id: "stage-1".into(),
-        };
+        let target = Target::invocation("runner", "build", "stage-1");
         state.set_execution(target.clone(), Some(execution(1)));
         assert!(matches!(
             state.submit(&target, &input("")),
@@ -506,6 +487,10 @@ mod tests {
         ));
         for mismatch in [
             execution(2),
+            Execution {
+                stage_run_id: "stage-1/child".into(),
+                ..execution(1)
+            },
             Execution {
                 run_id: "other-runner".into(),
                 ..execution(1)

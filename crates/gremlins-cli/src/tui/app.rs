@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use gremlins::events::CorrId;
 use gremlins::executor::gremlin::RunListing;
 
 mod conversations;
@@ -15,6 +16,39 @@ pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
 
 use crate::tui::completion::CompletionState;
 use crate::tui::input_buffer::InputBuffer;
+
+fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
+    let listed: HashMap<&str, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.as_str(), index))
+        .collect();
+    let mut children = vec![Vec::new(); ids.len()];
+    let mut roots = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        // Only dot boundaries are ancestors in the bus's raw ID rule.
+        // Search nearest first, without scanning every other listed run.
+        let parent = id.rmatch_indices('.').find_map(|(boundary, _)| {
+            let ancestor = &id[..boundary];
+            listed
+                .get(ancestor)
+                .copied()
+                .filter(|_| CorrId::is_self_or_descendant(id, ancestor))
+        });
+        if let Some(parent) = parent {
+            children[parent].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+    let mut pending: Vec<_> = roots.into_iter().rev().collect();
+    let mut ordered = Vec::with_capacity(ids.len());
+    while let Some(index) = pending.pop() {
+        ordered.push(&ids[index]);
+        pending.extend(children[index].iter().rev().copied());
+    }
+    ordered
+}
 
 /// Application state for the TUI.
 ///
@@ -148,9 +182,7 @@ impl App {
             session_recreating: false,
             chat_run_id: Some(PENDING_SESSION_ID.to_owned()),
             screen: Screen::Chat,
-            selected_target: Target::Run {
-                run_id: PENDING_SESSION_ID.to_owned(),
-            },
+            selected_target: Target::from_run(PENDING_SESSION_ID),
             conversation_statuses: HashMap::new(),
             conversations: Conversations::default(),
             watch_selection: None,
@@ -176,18 +208,15 @@ impl App {
 
     /// Install a new session identity, retiring the previous session's ownership.
     pub fn set_chat_run_id(&mut self, run_id: String) {
-        self.conversations.set_session_chat_target(Target::Run {
-            run_id: run_id.clone(),
-        });
+        self.conversations
+            .set_session_chat_target(Target::from_run(run_id.clone()));
         self.chat_run_id = Some(run_id);
     }
 
     /// Install an authoritative enqueue identity without retiring the acknowledged turn.
     pub fn migrate_chat_run_id(&mut self, run_id: String) {
         let old = self.session_chat_target();
-        let new = Target::Run {
-            run_id: run_id.clone(),
-        };
+        let new = Target::from_run(run_id.clone());
         if old == new {
             return;
         }
@@ -481,7 +510,9 @@ impl App {
         }
     }
 
-    /// Stable-sorted ids of every tracked gremlin, running first.
+    /// Preorder of tracked runs beneath their nearest listed bus ancestor.
+    /// Roots and siblings retain running-first, then name order; invocations
+    /// stay immediately beneath their own run.
     ///
     /// Done/failed/stopped runs stay in the table so a run that just failed
     /// doesn't vanish at the moment it's most interesting to inspect. The
@@ -494,6 +525,8 @@ impl App {
                 ids.push(id.clone());
             }
         }
+        // Sort by status before building the tree, so roots and siblings
+        // retain running-first, then name order regardless of HashMap order.
         ids.sort_by(|a, b| {
             let ra = self
                 .active_runs
@@ -523,9 +556,9 @@ impl App {
             }
         }
         let mut rows = Vec::new();
-        for id in ids {
+        for id in watch_run_preorder(&ids) {
             let mut children = grouped.remove(id.as_str()).unwrap_or_default();
-            rows.push(id);
+            rows.push(id.clone());
             children.sort();
             rows.extend(children);
         }
@@ -540,9 +573,7 @@ impl App {
             return Some(execution.target());
         }
         self.watch_run_id(key)?;
-        Some(Target::Run {
-            run_id: key.to_owned(),
-        })
+        Some(Target::from_run(key))
     }
 
     pub fn watch_run_id<'a>(&'a self, key: &'a str) -> Option<&'a str> {
@@ -1104,9 +1135,7 @@ mod tests {
     #[test]
     fn chat_run_setter_updates_routing_without_stealing_selection_or_draft() {
         let mut app = App::new();
-        let initial = Target::Run {
-            run_id: super::PENDING_SESSION_ID.to_owned(),
-        };
+        let initial = Target::from_run(super::PENDING_SESSION_ID);
         assert_eq!(app.session_chat_target(), initial);
         assert!(app.is_session_chat(&initial));
         app.insert_char('x');
@@ -1120,11 +1149,7 @@ mod tests {
             app.conversations.submit(&chat, &app.input),
             ComposerAction::SessionChatPrompt
         ));
-        let invocation = Target::Invocation {
-            run_id: "chat".into(),
-            stage: "agent".into(),
-            stage_run_id: "turn".into(),
-        };
+        let invocation = Target::invocation("chat", "agent", "turn");
         assert!(!app.is_session_chat(&invocation));
         assert_eq!(
             app.conversation_status(&invocation),
@@ -1173,11 +1198,7 @@ mod tests {
                 assert!(rows.contains(&key));
                 assert_eq!(app.watch_run_id(&key), Some("run"));
                 app.watch_selection = Some(key.clone());
-                let target = super::Target::Invocation {
-                    run_id: "run".into(),
-                    stage: stage.into(),
-                    stage_run_id: id.into(),
-                };
+                let target = super::Target::invocation("run", stage, id);
                 assert_eq!(app.watch_target(), Some(target.clone()));
                 assert_eq!(app.live_executions.len(), 3);
                 selections.push((key, target));
@@ -1226,12 +1247,8 @@ mod tests {
     fn conversation_status_persists_independently_per_target() {
         use super::{App, ConversationStatus as Status, Target};
         let mut app = App::new();
-        let a = Target::Run { run_id: "a".into() };
-        let b = Target::Invocation {
-            run_id: "b".into(),
-            stage: "exec".into(),
-            stage_run_id: "original".into(),
-        };
+        let a = Target::from_run("a");
+        let b = Target::invocation("b", "exec", "original");
         assert_eq!(app.conversation_status(&a), Status::ReadOnly);
         app.set_conversation_status(a.clone(), Status::Paused);
         app.set_conversation_status(b.clone(), Status::Running);
@@ -1259,7 +1276,7 @@ mod tests {
         app.active_request = false;
         assert_eq!(app.conversation_status(&target), Status::Idle);
         app.set_conversation_status(target.clone(), Status::Running);
-        app.select_composer(Target::Run { run_id: "a".into() });
+        app.select_composer(Target::from_run("a"));
         assert_eq!(app.conversation_status(&target), Status::Running);
         app.set_conversation_status(target.clone(), Status::Idle);
         assert_eq!(app.conversation_status(&target), Status::Idle);
@@ -1287,11 +1304,7 @@ mod tests {
         };
         app.delete_before_cursor();
         app.insert_char('x');
-        app.select_composer(Target::Invocation {
-            run_id: "other".into(),
-            stage: "build".into(),
-            stage_run_id: "original".into(),
-        });
+        app.select_composer(Target::invocation("other", "build", "original"));
         app.insert_char('y');
         app.finish_delivery(id, Ok(())).unwrap();
         assert_eq!(app.input.text(), "y");
@@ -1427,6 +1440,158 @@ mod tests {
 
         app.cursor_end();
         assert_eq!(app.input_cursor, "hello".len());
+    }
+
+    #[test]
+    fn watch_run_preorder_matches_bus_ancestor_rule() {
+        // Unsorted input also checks that parents need not precede children.
+        // Empty segments, Unicode, colons and backslashes are raw bus IDs.
+        let ids: Vec<String> = [
+            "P.a.deep.leaf",
+            "P:child",
+            "P\\child",
+            "Prefix.child",
+            "P.a",
+            "P..child",
+            "P.é.child",
+            "P",
+            "P.é",
+            "",
+            ".child",
+            "P.",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut children = vec![Vec::new(); ids.len()];
+        let mut roots = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            let parent = ids
+                .iter()
+                .enumerate()
+                .filter(|(_, ancestor)| {
+                    *ancestor != id && CorrId::is_self_or_descendant(id, ancestor)
+                })
+                .max_by_key(|(_, ancestor)| ancestor.len());
+            if let Some((parent, _)) = parent {
+                children[parent].push(index);
+            } else {
+                roots.push(index);
+            }
+        }
+        let mut pending: Vec<_> = roots.into_iter().rev().collect();
+        let mut expected = Vec::new();
+        while let Some(index) = pending.pop() {
+            expected.push(&ids[index]);
+            pending.extend(children[index].iter().rev().copied());
+        }
+        assert_eq!(watch_run_preorder(&ids), expected);
+        assert!(watch_run_preorder(&[]).is_empty());
+    }
+
+    #[test]
+    fn watch_order_tracks_status_before_name() {
+        for reverse in [false, true] {
+            let mut app = App::new();
+            app.chat_run_id = None;
+            let mut runs = vec![
+                ("a", "done"),
+                ("b", "running"),
+                ("c", "failed"),
+                ("d", "running"),
+                ("e", "stopped"),
+                ("a.a", "done"),
+                ("a.b", "running"),
+                ("a.c", "failed"),
+                ("a.d", "running"),
+            ];
+            if reverse {
+                runs.reverse();
+            }
+            for (id, status) in runs {
+                app.active_runs.insert(id.into(), ActiveRun::new(status));
+            }
+            assert_eq!(
+                app.watch_ids(),
+                ["b", "d", "a", "a.b", "a.d", "a.a", "a.c", "c", "e"]
+            );
+            app.update_run_status("a", "running");
+            app.update_run_status("a.a", "running");
+            app.update_run_status("b", "done");
+            assert_eq!(
+                app.watch_ids(),
+                ["a", "a.a", "a.b", "a.d", "a.c", "d", "b", "c", "e"]
+            );
+        }
+    }
+
+    #[test]
+    fn watch_nested_runs_keep_invocations_under_own_run() {
+        let mut app = App::new();
+        app.chat_run_id = None;
+        for (id, status) in [
+            ("Q", "done"),
+            ("P.fanout.1.D", "running"),
+            ("X.y.1.z", "done"),
+            ("P", "done"),
+            ("P.fanout.1.C", "running"),
+        ] {
+            app.active_runs.insert(id.into(), ActiveRun::new(status));
+        }
+        let mut invocations = HashMap::new();
+        for run in ["P", "P.fanout.1.C", "P.fanout.1.D", "Q", "X.y.1.z"] {
+            let mut frame = boundary("turn", true);
+            frame["corr_id"] = serde_json::json!(format!("r:{run}"));
+            app.observe_lifecycle_frame(&frame);
+            let key = app
+                .live_executions
+                .values()
+                .find(|e| e.run_id == run)
+                .unwrap()
+                .key();
+            invocations.insert(run, key);
+        }
+        let mut expected = Vec::new();
+        for run in ["P", "P.fanout.1.C", "P.fanout.1.D", "Q", "X.y.1.z"] {
+            expected.push(run.to_owned());
+            expected.push(invocations[run].clone());
+        }
+        assert_eq!(app.watch_ids(), expected);
+    }
+
+    #[test]
+    fn watch_nested_runs_use_nearest_ancestor_and_stable_sibling_order() {
+        let mut app = App::new();
+        app.chat_run_id = None;
+        for (id, status) in [
+            ("P", "done"),
+            ("P.a", "done"),
+            ("P.a.child", "running"),
+            ("P.z", "running"),
+            ("P.b", "done"),
+            ("Prefix", "running"),
+            ("Q", "done"),
+        ] {
+            app.active_runs.insert(id.into(), ActiveRun::new(status));
+        }
+        assert_eq!(
+            app.watch_ids(),
+            ["Prefix", "P", "P.z", "P.a", "P.a.child", "P.b", "Q"]
+        );
+        app.set_chat_run_id("P.a.chat".into());
+        assert_eq!(
+            app.watch_ids(),
+            [
+                "Prefix",
+                "P",
+                "P.z",
+                "P.a",
+                "P.a.child",
+                "P.a.chat",
+                "P.b",
+                "Q"
+            ]
+        );
     }
 
     #[test]

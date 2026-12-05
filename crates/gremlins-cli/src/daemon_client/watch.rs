@@ -43,11 +43,8 @@ fn validate_ack(request: &Value, ack: &Value) -> Result<(), String> {
     let valid = match request["op"].as_str() {
         Some("watch") => {
             ack["type"] == "watched"
-                && ack["scope"] == request["scope"]
-                && ack["id"] == request["id"]
-                && ["stage", "stage_run_id"]
-                    .iter()
-                    .all(|key| ack[*key] == request[*key])
+                && request["corr"].as_str().is_some()
+                && ack["corr"].as_str() == request["corr"].as_str()
         }
         _ => false,
     };
@@ -65,18 +62,31 @@ mod tests {
 
     #[test]
     fn exact_watch_acknowledgments() {
-        let request = json!({"op":"watch", "scope":"run", "id":"run", "stage_run_id":"invocation"});
-        let ack = json!({"type":"watched", "scope":"run", "id":"run", "stage":null, "stage_run_id":"invocation"});
+        let request = json!({"op":"watch", "corr":"r:run:s:stage:x:invocation"});
+        let ack = json!({"type":"watched", "corr":"r:run:s:stage:x:invocation"});
         assert!(validate_ack(&request, &ack).is_ok());
         for (key, value) in [
             ("type", json!("result")),
-            ("scope", json!("stage")),
-            ("id", json!("other")),
-            ("stage_run_id", Value::Null),
+            ("corr", json!("r:other:s:stage:x:invocation")),
+            ("corr", json!("r:run")),
+            ("corr", Value::Null),
+            ("corr", json!(42)),
         ] {
             let mut wrong = ack.clone();
             wrong[key] = value;
             assert!(validate_ack(&request, &wrong).is_err());
         }
+        for missing in [
+            json!({"type":"watched"}),
+            json!({"type":"watched", "scope":"run", "id":"run", "stage":"stage", "stage_run_id":"invocation"}),
+        ] {
+            assert!(validate_ack(&request, &missing).is_err());
+        }
+        for invalid in [Value::Null, json!(42)] {
+            let request = json!({"op":"watch", "corr":invalid});
+            let ack = json!({"type":"watched", "corr":invalid});
+            assert!(validate_ack(&request, &ack).is_err());
+        }
+        assert!(validate_ack(&json!({"op":"watch"}), &json!({"type":"watched"})).is_err());
     }
 }

@@ -1,7 +1,9 @@
 //! Passive watch transport. The opener owns connection setup.
 use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
 
+use gremlins::events::CorrId;
 use serde_json::{json, Value};
+use std::str::FromStr;
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -147,7 +149,7 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<Opened, String>> + Send + 'static,
 {
-    let request = json!({"id": run});
+    let request = json!({"op":"watch", "corr":CorrId::new().with_run(&run).to_string()});
     spawn_with_terminal(run, initial, opener, move |frame| {
         subscription_terminal(&request, frame)
     })
@@ -257,27 +259,51 @@ where
     }))
 }
 
+pub(crate) fn watch_selector(
+    run: impl Into<String>,
+    stage: Option<&str>,
+    stage_run_id: Option<&str>,
+) -> CorrId {
+    let mut corr = CorrId::new().with_run(run);
+    if let Some(stage) = stage {
+        corr = corr.with_stage(stage);
+    }
+    if let Some(invocation) = stage_run_id {
+        corr = corr.with_stage_run_id(invocation);
+    }
+    corr
+}
+
+pub(crate) fn request_corr(request: &Value) -> Option<CorrId> {
+    CorrId::from_str(request.get("corr")?.as_str()?).ok()
+}
+
 /// Construct only selectors accepted by the passive watch protocol.
-pub(crate) fn watch_request(
-    id: String,
-    stage: Option<String>,
-    stage_run_id: Option<String>,
-) -> Result<Value, String> {
-    if id.is_empty() || stage.as_deref() == Some("") || stage_run_id.as_deref() == Some("") {
+pub(crate) fn watch_request(corr: CorrId) -> Result<Value, String> {
+    corr.run().ok_or("watch corr must include a run")?;
+    if [
+        corr.run(),
+        corr.stage(),
+        corr.task(),
+        corr.tool(),
+        corr.stage_run_id(),
+        corr.turn_token(),
+        corr.stage_type(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(str::is_empty)
+    {
         return Err("watch selectors must not be empty".into());
     }
-    let mut request = json!({"op":"watch", "scope":"run", "id":id});
-    if let Some(stage) = stage {
-        request["stage"] = json!(stage);
-    }
-    if let Some(stage_run_id) = stage_run_id {
-        request["stage_run_id"] = json!(stage_run_id);
-    }
-    Ok(request)
+    Ok(json!({"op":"watch", "corr":corr.to_string()}))
 }
 
 pub(crate) fn subscription_terminal(request: &Value, frame: &Value) -> bool {
-    let Some(run) = request["id"].as_str() else {
+    let Some(corr) = request_corr(request) else {
+        return false;
+    };
+    let Some(run) = corr.run() else {
         return false;
     };
     let Ok(record) = gremlins::log_record::LogRecord::from_value(frame) else {
@@ -290,14 +316,14 @@ pub(crate) fn subscription_terminal(request: &Value, frame: &Value) -> bool {
         return true;
     }
     // Name-only stage subscriptions follow retries; exact invocations end once.
-    let Some(invocation) = request["stage_run_id"].as_str() else {
+    let Some(invocation) = corr.stage_run_id() else {
         return false;
     };
     matches!(&record.event, gremlins::events::EventKind::StageBoundary {
         stage, stage_run_id, active: false, ..
     } if stage_run_id == invocation
         && record.corr_id.stage_run_id() == Some(invocation)
-        && request["stage"].as_str().is_none_or(|wanted| stage == wanted)
+        && corr.stage().is_none_or(|wanted| stage == wanted)
         && record.corr_id.stage().is_none_or(|identity| identity == stage))
 }
 

@@ -190,9 +190,7 @@ fn fetch_active_invocations(
 ) {
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
-        let run_id = match &selector {
-            Target::Run { run_id } | Target::Invocation { run_id, .. } => run_id.clone(),
-        };
+        let run_id = selector.run().unwrap_or_default().to_owned();
         // Even failed reads complete the seed window; bus frames remain authoritative.
         let invocations = store_queries::store_read("active invocations", || {
             gremlins::executor::gremlin::Gremlin::from(&run_id)
@@ -225,7 +223,7 @@ mod tests {
     use std::{ffi::OsString, sync::MutexGuard, time::Duration};
 
     fn run(id: &str) -> Target {
-        Target::Run { run_id: id.into() }
+        Target::from_run(id)
     }
 
     fn execution(run_id: &str, stage_run_id: &str) -> LiveExecution {

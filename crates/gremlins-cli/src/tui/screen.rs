@@ -2224,7 +2224,7 @@ mod tests {
             let mut run = ActiveRun::new("running");
             run.definition = "same-definition".into();
             app.active_runs.insert(id.into(), run);
-            select_conversation(&mut live, &mut app, Target::Run { run_id: id.into() });
+            select_conversation(&mut live, &mut app, Target::from_run(id));
             compose(&mut live, &app, None).unwrap();
             assert!(bottom_row(&live).starts_with(&format!("Gremlin: same-definition · {id}")));
         }
@@ -2232,11 +2232,7 @@ mod tests {
             select_conversation(
                 &mut live,
                 &mut app,
-                Target::Invocation {
-                    run_id: "reserved-chat".into(),
-                    stage: "agent".into(),
-                    stage_run_id: id.into(),
-                },
+                Target::invocation("reserved-chat", "agent", id),
             );
             compose(&mut live, &app, None).unwrap();
             assert!(bottom_row(&live)
@@ -2245,11 +2241,7 @@ mod tests {
         select_conversation(
             &mut live,
             &mut app,
-            Target::Invocation {
-                run_id: "headless-b".into(),
-                stage: String::new(),
-                stage_run_id: "exact-b".into(),
-            },
+            Target::invocation("headless-b", String::new(), "exact-b"),
         );
         app.active_runs.clear();
         app.watch_follow_error = Some("failed follow".into());
@@ -2302,13 +2294,7 @@ mod tests {
         app.migrate_chat_run_id("chat-new".into());
         compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: pipeline · run-b"));
-        select_conversation(
-            &mut live,
-            &mut app,
-            Target::Run {
-                run_id: "chat-new".into(),
-            },
-        );
+        select_conversation(&mut live, &mut app, Target::from_run("chat-new"));
         compose(&mut live, &app, None).unwrap();
         assert!(bottom_row(&live).starts_with("Gremlin: chat · chat-new"));
         app.migrate_chat_run_id("chat-newer".into());
@@ -2329,12 +2315,8 @@ mod tests {
             let mut app = App::new();
             let mut live = new_live(80, 24);
             let old = app.session_chat_target();
-            let new = Target::Run {
-                run_id: "identified".into(),
-            };
-            let other = Target::Run {
-                run_id: "other".into(),
-            };
+            let new = Target::from_run("identified");
+            let other = Target::from_run("other");
             sync_app_state(&mut live, &app);
             live.submit_prompt("prompt".into());
             live.push_response("partial response");
@@ -2401,14 +2383,8 @@ mod tests {
         use crate::tui::app::Target;
 
         for target in [
-            Target::Run {
-                run_id: "run".into(),
-            },
-            Target::Invocation {
-                run_id: "run".into(),
-                stage: "review".into(),
-                stage_run_id: "original".into(),
-            },
+            Target::from_run("run"),
+            Target::invocation("run", "review", "original"),
         ] {
             for bus_first in [true, false] {
                 let mut live = new_live(100, 24);
@@ -2456,16 +2432,8 @@ mod tests {
         for bus_first in [true, false] {
             let mut live = new_live(100, 24);
             let mut app = App::new();
-            let origin = Target::Invocation {
-                run_id: "run".into(),
-                stage: "review".into(),
-                stage_run_id: "original".into(),
-            };
-            let successor = Target::Invocation {
-                run_id: "run".into(),
-                stage: "review".into(),
-                stage_run_id: "successor".into(),
-            };
+            let origin = Target::invocation("run", "review", "original");
+            let successor = Target::invocation("run", "review", "successor");
             select_conversation(&mut live, &mut app, origin.clone());
             app.replace_input("new originating draft");
             app.reset_cursor_to_end();
@@ -2510,14 +2478,8 @@ mod tests {
 
         let mut live = new_live(90, 20);
         let mut app = App::new();
-        let selector = Target::Run {
-            run_id: "run".into(),
-        };
-        let invocation = |index: usize| Target::Invocation {
-            run_id: "run".into(),
-            stage: "review".into(),
-            stage_run_id: index.to_string(),
-        };
+        let selector = Target::from_run("run");
+        let invocation = |index: usize| Target::invocation("run", "review", index.to_string());
         let execution = LiveExecution {
             run_id: "run".into(),
             stage: "review".into(),
@@ -2638,11 +2600,7 @@ mod tests {
             else {
                 panic!("expected correction")
             };
-            let stage = Target::Invocation {
-                run_id: "pipeline".into(),
-                stage: "review".into(),
-                stage_run_id: "original".into(),
-            };
+            let stage = Target::invocation("pipeline", "review", "original");
             select_conversation(&mut live, &mut app, stage);
             app.replace_input("stage draft");
             let receipt = app.finish_delivery(
@@ -2691,11 +2649,7 @@ mod tests {
 
         let mut live = new_live(90, 24);
         let mut app = App::new();
-        let stage = Target::Invocation {
-            run_id: "pipeline".into(),
-            stage: "review".into(),
-            stage_run_id: "original".into(),
-        };
+        let stage = Target::invocation("pipeline", "review", "original");
         live.submit_prompt("session_chat prompt".into());
         live.replace_response("session_chat response");
         select_conversation(&mut live, &mut app, stage.clone());

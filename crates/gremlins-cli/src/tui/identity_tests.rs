@@ -21,7 +21,7 @@ fn identity_running_turn(app: &mut App, target: &Target, turn: &str) {
 }
 
 fn identity_target(id: &str) -> Target {
-    Target::Run { run_id: id.into() }
+    Target::from_run(id)
 }
 
 fn identity_live_area(app: &App) -> LiveArea<TestBackend> {

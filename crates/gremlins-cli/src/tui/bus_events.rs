@@ -263,7 +263,7 @@ mod bus_record_tests {
         let mut app = App::new();
         let mut seeds = WatchSeeds::default();
         let run = "bus-events-seed-regression-nonexistent";
-        let selector = Target::Run { run_id: run.into() };
+        let selector = Target::from_run(run);
         seeds.reconcile([(7, selector.clone())]);
         apply(&mut app, &mut seeds, boundary(run, "finished", true));
         apply(&mut app, &mut seeds, boundary(run, "finished", false));

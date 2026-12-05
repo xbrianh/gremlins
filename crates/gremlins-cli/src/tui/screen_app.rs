@@ -71,15 +71,11 @@ impl<B: Backend> LiveArea<B> {
 }
 
 pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> RenderContext<'a> {
-    let (run_id, stage, stage_run_id) = match &app.selected_target {
-        Target::Run { run_id } => (run_id, None, None),
-        Target::Invocation {
-            run_id,
-            stage,
-            stage_run_id,
-        } => (run_id, Some(stage.clone()), Some(stage_run_id.clone())),
-    };
-    let definition = if app.chat_run_id.as_ref() == Some(run_id) {
+    let run_id = app.selected_target.run().unwrap_or_default();
+    let invocation = app.selected_target.invocation_parts();
+    let stage_run_id = invocation.map(|(_, id)| id.to_owned());
+    let stage = invocation.and_then(|(stage, _)| stage.map(str::to_owned));
+    let definition = if app.chat_run_id.as_deref() == Some(run_id) {
         Some("chat".to_string())
     } else {
         app.active_runs
@@ -95,7 +91,7 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
         project_name: app.project_name_str(),
         chat_model: app.chat_model.as_deref(),
         identity: ConversationIdentity {
-            run_id: run_id.clone(),
+            run_id: run_id.to_owned(),
             definition,
             stage,
             stage_run_id,

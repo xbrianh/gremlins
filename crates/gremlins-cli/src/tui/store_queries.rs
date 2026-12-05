@@ -804,9 +804,7 @@ mod tests {
         assert_eq!(format_listings(&[]).len(), 1);
         assert!(format_listings(&[])[0].starts_with("ID"));
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let target = Target::Run {
-            run_id: "receipt-owner".into(),
-        };
+        let target = Target::from_run("receipt-owner");
         run(&sender, target.clone(), StoreQuery::List);
         let ResultEvent::Output {
             target: actual,
@@ -829,9 +827,7 @@ mod tests {
         let expected = serde_json::to_string_pretty(&info).unwrap();
         let missing_error = Gremlin::from("gr-missing").err().unwrap();
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let target = Target::Run {
-            run_id: "receipt-owner".into(),
-        };
+        let target = Target::from_run("receipt-owner");
         for (id, expected) in [
             ("gr-info", expected),
             (

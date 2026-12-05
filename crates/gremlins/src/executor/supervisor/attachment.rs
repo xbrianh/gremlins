@@ -99,38 +99,18 @@ fn watch_filter(request: &Value) -> Result<CorrId, String> {
         .as_object()
         .ok_or("watch request must be an object")?;
     for key in fields.keys() {
-        if !matches!(
-            key.as_str(),
-            "op" | "id" | "session_id" | "req_id" | "scope" | "stage" | "stage_run_id"
-        ) {
+        if !matches!(key.as_str(), "op" | "corr" | "session_id" | "req_id") {
             return Err(format!("unsupported watch field '{key}'"));
         }
     }
-    let id = request
-        .get("id")
+    let corr = request
+        .get("corr")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or("missing or invalid 'id' field")?;
+        .filter(|corr| !corr.is_empty())
+        .ok_or("missing or invalid 'corr' field")?;
+    let filter = CorrId::try_parse(corr).map_err(|error| format!("invalid watch corr: {error}"))?;
+    let id = filter.run().ok_or("watch corr must include a run")?;
     validate_gremlin_id(id).map_err(|_| format!("invalid gremlin id {id:?}"))?;
-    if let Some(scope) = request.get("scope") {
-        if scope.as_str() != Some("run") {
-            return Err("watch scope must be 'run'".into());
-        }
-    }
-    let mut filter = CorrId::new().with_run(id);
-    for key in ["stage", "stage_run_id"] {
-        if let Some(value) = request.get(key) {
-            let value = value
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("'{key}' must be a nonempty string"))?;
-            filter = if key == "stage" {
-                filter.with_stage(value)
-            } else {
-                filter.with_stage_run_id(value)
-            };
-        }
-    }
     Ok(filter)
 }
 
@@ -210,11 +190,9 @@ async fn stream_watch(
     filter: &CorrId,
     mut rx: ReceiverHalf<EventKind>,
 ) {
-    let id = filter.run().expect("validated watch id");
     if writer
         .write_json_line(&serde_json::json!({
-            "type": "watched", "id": id, "scope": "run",
-            "stage": filter.stage(), "stage_run_id": filter.stage_run_id(),
+            "type": "watched", "corr": filter.to_string(),
         }))
         .await
         .is_err()
@@ -241,6 +219,101 @@ async fn stream_watch(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod corr_only_tests {
+    use super::*;
+
+    #[test]
+    fn corr_only_preserves_all_selectors() {
+        let filter = CorrId::new()
+            .with_run("watch-test")
+            .with_stage("worker")
+            .with_task("task.child")
+            .with_turn(2)
+            .with_tool("tool")
+            .with_attempt(3)
+            .with_stage_run_id("invocation")
+            .with_turn_token("token")
+            .with_stage_type("agent");
+        let request = serde_json::json!({
+            "op": "watch", "corr": filter.to_string(),
+            "session_id": "sess-test", "req_id": "request",
+        });
+        assert_eq!(watch_filter(&request).unwrap(), filter);
+    }
+
+    #[test]
+    fn corr_only_rejects_invalid_and_runless_selectors() {
+        for corr in [
+            Value::Null,
+            serde_json::json!(7),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("not-a-correlation"),
+            serde_json::json!("s:worker"),
+            serde_json::json!("r:../invalid"),
+        ] {
+            let request = serde_json::json!({"op": "watch", "corr": corr});
+            assert!(watch_filter(&request).is_err(), "{request}");
+        }
+        assert!(watch_filter(&serde_json::json!({"op": "watch"})).is_err());
+    }
+
+    #[test]
+    fn corr_only_rejects_legacy_and_unknown_fields() {
+        for field in [
+            "id",
+            "scope",
+            "stage",
+            "stage_run_id",
+            "stage_id",
+            "execution_id",
+            "target",
+            "replay",
+            "unknown",
+        ] {
+            for value in [
+                Value::Null,
+                serde_json::json!(false),
+                serde_json::json!("old"),
+            ] {
+                let mut request = serde_json::json!({"op": "watch", "corr": "r:watch-test"});
+                request[field] = value;
+                assert!(watch_filter(&request).is_err(), "{request}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn corr_only_acknowledges_exact_filter() {
+        let filter = CorrId::new()
+            .with_run("watch-test")
+            .with_stage_type("agent");
+        let bus = crate::events::Bus::<EventKind>::new();
+        let (_sub, rx) = bus
+            .subscribe(SubscriberRegistration::lag_tolerant(filter.clone(), 16))
+            .unwrap();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = server.into_split();
+        let expected = serde_json::json!({"type": "watched", "corr": filter.to_string()});
+        let task = tokio::spawn(async move {
+            stream_watch(BufReader::new(read), &SharedWriter::new(write), &filter, rx).await;
+        });
+        let mut reader = BufReader::new(client);
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            socket::read_json_line(&mut reader),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame, expected);
+        drop(reader);
+        task.await.unwrap();
     }
 }
 

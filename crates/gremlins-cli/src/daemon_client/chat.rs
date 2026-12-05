@@ -5,7 +5,7 @@ use super::{
     ChatEvent, SessionEvent,
 };
 use super::{ChatRoute, Execution};
-use gremlins::events::EventKind;
+use gremlins::events::{CorrId, EventKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::{
@@ -239,7 +239,7 @@ impl ChatWatch {
             .transport
             .open_subscription(
                 session.to_owned(),
-                json!({"op":"watch", "scope":"run", "id":run}),
+                stream::watch_request(CorrId::new().with_run(run))?,
             )
             .await
         {
@@ -276,7 +276,10 @@ impl ChatWatch {
                         return Err("session_chat watch retired".into());
                     }
                     transport
-                        .open_subscription(session, json!({"op":"watch", "scope":"run", "id":run}))
+                        .open_subscription(
+                            session,
+                            stream::watch_request(CorrId::new().with_run(run))?,
+                        )
                         .await
                 }
             });

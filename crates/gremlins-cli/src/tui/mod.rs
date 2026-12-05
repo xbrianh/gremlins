@@ -67,26 +67,25 @@ use input_buffer::InputBuffer;
 use screen::{new_reasoning_band, LiveArea};
 
 fn encode_target(target: &Target) -> serde_json::Value {
-    match target {
-        Target::Run { run_id } => serde_json::json!({"run_id":run_id}),
-        Target::Invocation {
-            run_id,
-            stage,
-            stage_run_id,
-        } => serde_json::json!({"run_id":run_id,"stage":stage,"stage_run_id":stage_run_id}),
+    let run_id = target.run().expect("target run");
+    if let Some((stage, stage_run_id)) = target.invocation_parts() {
+        let stage = stage.unwrap_or_default();
+        serde_json::json!({"run_id":run_id,"stage":stage,"stage_run_id":stage_run_id})
+    } else {
+        serde_json::json!({"run_id":run_id})
     }
 }
 
 fn decode_target(value: &serde_json::Value) -> Option<Target> {
     let run_id = value["run_id"].as_str()?.to_owned();
     if let Some(stage_run_id) = value["stage_run_id"].as_str() {
-        Some(Target::Invocation {
+        Some(Target::invocation(
             run_id,
-            stage: value["stage"].as_str()?.to_owned(),
-            stage_run_id: stage_run_id.to_owned(),
-        })
+            value["stage"].as_str()?,
+            stage_run_id,
+        ))
     } else {
-        Some(Target::Run { run_id })
+        Some(Target::from_run(run_id))
     }
 }
 
@@ -159,9 +158,7 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
         if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
             if message == crate::daemon_client::chat::DISCONTINUITY_NOTICE {
-                let target = Target::Run {
-                    run_id: run_id.clone(),
-                };
+                let target = Target::from_run(run_id.clone());
                 if target != app.session_chat_target() || app.session_recreating {
                     return Ok(());
                 }
@@ -506,17 +503,15 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
     app.screen = Screen::Chat;
     live.exit_screen_view();
     screen_app::select_conversation(live, app, target.clone());
-    let (run_id, stage, stage_run_id) = match &target {
-        Target::Run { .. } if app.is_session_chat(&target) => return,
-        Target::Run { run_id } => (run_id.clone(), None, None),
-        Target::Invocation {
-            run_id,
-            stage,
-            stage_run_id,
-        } => (
-            run_id.clone(),
-            Some(stage.clone()),
-            Some(stage_run_id.clone()),
+    if target.stage_run_id().is_none() && app.is_session_chat(&target) {
+        return;
+    }
+    let corr = match target.invocation_parts() {
+        Some(_) => (*target).clone(),
+        None => crate::daemon_client::stream::watch_selector(
+            target.run().expect("target run"),
+            None,
+            None,
         ),
     };
     if attachment.execution.is_none() {
@@ -524,12 +519,8 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
         app.conversations.set_execution(target.clone(), None);
     }
     attachment.target = Some(target.clone());
-    attachment.subscription = Some(session.open_watch_async(
-        serde_json::json!({"kind":"attachment"}),
-        run_id,
-        stage,
-        stage_run_id,
-    ));
+    attachment.subscription =
+        Some(session.open_watch_async(serde_json::json!({"kind":"attachment"}), corr));
 }
 
 /// Raw event identity does not require a start frame, stage type, or nonce.
@@ -538,16 +529,7 @@ fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
 }
 
 fn watch_target_matches(selector: &Target, event: &Target) -> bool {
-    match (selector, event) {
-        (Target::Invocation { .. }, _) => selector == event,
-        (
-            Target::Run { run_id },
-            Target::Invocation {
-                run_id: event_run, ..
-            },
-        ) => run_id == event_run,
-        _ => false,
-    }
+    selector.selects(event)
 }
 
 fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
@@ -575,7 +557,29 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
     };
     let payload = &value["event"];
     let kind = payload["type"].as_str().unwrap_or("");
-    // Reject sibling identities before updating lifecycle or rendering.
+    // Run termination is run-scoped, so it must precede invocation filtering.
+    // Descendant runs delivered by a prefix subscription cannot end this watch.
+    if record.corr_id.run().is_some()
+        && record.corr_id.run() == frame.target.run()
+        && matches!(
+            &record.event,
+            gremlins::events::EventKind::RunCompleted { .. }
+                | gremlins::events::EventKind::RunFailed { .. }
+                | gremlins::events::EventKind::RunStopped {}
+                | gremlins::events::EventKind::RunRemoved {}
+        )
+    {
+        app.live_executions
+            .retain(|_, execution| Some(execution.run_id.as_str()) != frame.target.run());
+        app.ensure_watch_selection();
+        app.observe_lifecycle_frame(value);
+        app.conversations.set_execution(frame.target.clone(), None);
+        app.set_conversation_status(frame.target.clone(), ConversationStatus::Ended);
+        attachment.release_input();
+        attachment.execution = None;
+        return;
+    }
+    // Reject sibling content before updating invocation lifecycle or rendering.
     let identity = protocol::watch_target_from_record(&record);
     if identity
         .as_ref()
@@ -584,7 +588,7 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
         return;
     }
     app.observe_lifecycle_frame(value);
-    if matches!(frame.target, Target::Invocation { .. })
+    if frame.target.stage_run_id().is_some()
         && attachment.execution.is_none()
         && app.conversation_status(&frame.target) != ConversationStatus::Ended
         && kind == "stage_boundary"
@@ -895,18 +899,12 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
         view.watch_pending = true;
         view.watch_execution = execution.clone();
     }
-    let stage = execution.as_ref().map(|e| e.stage.clone());
-    let stage_run_id = execution.as_ref().map(|e| e.stage_run_id.clone());
     let selector = execution
         .as_ref()
         .map(|execution| execution.target())
-        .unwrap_or_else(|| Target::Run { run_id: id.clone() });
-    let subscription = session.open_watch_async(
-        serde_json::json!({"kind":"inline"}),
-        id,
-        stage,
-        stage_run_id,
-    );
+        .unwrap_or_else(|| Target::from_run(id.clone()));
+    let subscription =
+        session.open_watch_async(serde_json::json!({"kind":"inline"}), (*selector).clone());
     *watch_follow_handle = Some(subscription);
     *watch_follow_selector = Some((subscription, selector));
 }
@@ -2611,15 +2609,69 @@ mod attachment_tests {
     fn passive_fixture() -> (App, TestArea, Attachment, Target) {
         let mut app = App::new();
         let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
-        let target = Target::Run {
-            run_id: "run".into(),
-        };
+        let target = Target::from_run("run");
         screen_app::select_conversation(&mut live, &mut app, target.clone());
         let attachment = Attachment {
             target: Some(target.clone()),
             ..Default::default()
         };
         (app, live, attachment, target)
+    }
+
+    #[test]
+    fn target_encoding_preserves_literal_legacy_json() {
+        for (target, literal) in [
+            (Target::from_run("run"), r#"{"run_id":"run"}"#),
+            (
+                Target::invocation("run", "review", "execution"),
+                r#"{"run_id":"run","stage":"review","stage_run_id":"execution"}"#,
+            ),
+        ] {
+            let value: serde_json::Value = serde_json::from_str(literal).unwrap();
+            assert_eq!(encode_target(&target), value);
+            assert_eq!(decode_target(&value), Some(target));
+        }
+        assert_eq!(
+            decode_target(&serde_json::json!({"run_id":"run", "stage":"review"})),
+            Some(Target::from_run("run"))
+        );
+        assert!(decode_target(&serde_json::json!({"run_id":"run", "stage_run_id":"x"})).is_none());
+    }
+
+    #[test]
+    fn watch_matching_uses_prefixes_for_aggregates_and_exact_invocations() {
+        let target = |text: &str| Target::project(&text.parse().unwrap()).unwrap();
+        for (selector, event, expected) in [
+            ("r:run", "r:run", true),
+            ("r:run", "r:run.child:s:review:x:a", true),
+            ("r:run", "r:runner:s:review:x:a", false),
+            ("r:run:s:review", "r:run.child:s:review:x:a", true),
+            ("r:run:s:review:x:a", "r:run:s:review:x:a", true),
+            ("r:run:s:review:x:a", "r:run.child:s:review:x:a", false),
+            ("r:run:s:review:x:a", "r:run:s:review.child:x:a", false),
+            ("r:run:x:a", "r:run:s:review:x:a", false),
+            ("r:run:s:review:x:a", "r:run:s:review:x:b", false),
+            ("r:run:s:review:x:a", "r:run:s:review:x:a.child", false),
+            ("r:run:s:review:x:a", "r:run:s:review", false),
+        ] {
+            assert_eq!(
+                watch_target_matches(&target(selector), &target(event)),
+                expected,
+                "{selector} vs {event}"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_identity_reduces_frame_to_run_stage_and_invocation() {
+        let mut frame = record("execution", serde_json::json!({"type":"stream_reset"}));
+        frame["corr_id"] = serde_json::json!(
+            "r:run:s:review:k:task.child:t:2:c:tool:a:1:x:execution:q:turn:y:agent"
+        );
+        assert_eq!(
+            watch_frame_target(&frame),
+            Some(Target::invocation("run", "review", "execution"))
+        );
     }
 
     #[test]
@@ -2631,11 +2683,7 @@ mod attachment_tests {
         assert!(watch_frame_target(&payload).is_none());
         assert_eq!(
             watch_frame_target(&record("execution", payload)),
-            Some(Target::Invocation {
-                run_id: "run".into(),
-                stage: "review".into(),
-                stage_run_id: "execution".into(),
-            })
+            Some(Target::invocation("run", "review", "execution"))
         );
     }
 
@@ -2645,27 +2693,22 @@ mod attachment_tests {
         frame["corr_id"] = serde_json::json!("r:run:s:review:x:execution");
         assert_eq!(
             watch_frame_target(&frame),
-            Some(Target::Invocation {
-                run_id: "run".into(),
-                stage: "review".into(),
-                stage_run_id: "execution".into(),
-            })
+            Some(Target::invocation("run", "review", "execution"))
         );
         assert!(protocol::invocation_from_frame(&frame).is_none());
         for corr in ["r:run:x:execution", "r:run:x:execution:y:agent"] {
             frame["corr_id"] = serde_json::json!(corr);
-            assert!(watch_frame_target(&frame).is_none());
+            assert_eq!(
+                watch_frame_target(&frame),
+                Some(Target::invocation("run", "", "execution"))
+            );
         }
     }
 
     #[test]
     fn aggregate_sibling_completion_and_reset_are_isolated() {
         let (mut app, mut live, mut attachment, target) = passive_fixture();
-        let b = Target::Invocation {
-            run_id: "run".into(),
-            stage: "review".into(),
-            stage_run_id: "b".into(),
-        };
+        let b = Target::invocation("run", "review", "b");
         for (index, (invocation, kind, text)) in [
             ("a", "stream_chunk", "alpha"),
             ("b", "stream_chunk", "beta"),
@@ -2863,6 +2906,9 @@ mod attachment_tests {
         let mut sibling = event.clone();
         sibling["corr_id"] = serde_json::json!("r:run:s:review:x:sibling:y:exec");
         passive_frame(&mut app, &mut live, &mut attachment, sibling);
+        let mut child_run = event.clone();
+        child_run["corr_id"] = serde_json::json!("r:run.child:s:review:x:execution:y:exec");
+        passive_frame(&mut app, &mut live, &mut attachment, child_run);
         assert_count(&mut live, &app, "routed-token", 3);
         attachment.invalidate(&mut app);
         attachment.target = Some(selector.clone());
@@ -2871,6 +2917,98 @@ mod attachment_tests {
         assert_count(&mut live, &app, "routed-token", 2);
         screen_app::select_conversation(&mut live, &mut app, identity);
         assert_count(&mut live, &app, "routed-token", 4);
+    }
+
+    #[test]
+    fn passive_own_run_terminal_precedes_pinned_content_filter() {
+        for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
+            let (mut app, mut live, mut attachment, _) = passive_fixture();
+            let target = Target::invocation("run", "review", "execution");
+            screen_app::select_conversation(&mut live, &mut app, target.clone());
+            attachment.target = Some(target.clone());
+            passive_frame(
+                &mut app,
+                &mut live,
+                &mut attachment,
+                record(
+                    "execution",
+                    serde_json::json!({
+                        "type":"stage_boundary", "stage":"review", "stage_run_id":"execution",
+                        "stage_type":"agent", "active":true
+                    }),
+                ),
+            );
+            assert!(attachment.execution.is_some());
+            assert_eq!(app.live_executions.len(), 1);
+            // Sibling content, boundaries, and terminal records cannot retire the pin.
+            for event in [
+                serde_json::json!({"type":"stream_chunk", "text":"sibling-token"}),
+                serde_json::json!({"type":"done", "text":"sibling-token", "summary":""}),
+                serde_json::json!({"type":"stage_boundary", "stage":"review",
+                    "stage_run_id":"sibling", "stage_type":"agent", "active":true}),
+            ] {
+                passive_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    record("sibling", event),
+                );
+            }
+            let mut terminal = record("execution", serde_json::json!({"type":kind, "exit_code":1}));
+            for corr in ["r:run.child", "r:sibling"] {
+                terminal["corr_id"] = serde_json::json!(corr);
+                passive_frame(&mut app, &mut live, &mut attachment, terminal.clone());
+                assert!(attachment.execution.is_some());
+                assert_eq!(app.live_executions.len(), 1);
+                assert_eq!(
+                    app.conversation_status(&target),
+                    ConversationStatus::Running
+                );
+            }
+            assert_count(&mut live, &app, "sibling-token", 0);
+            terminal["corr_id"] = serde_json::json!("r:run");
+            passive_frame(&mut app, &mut live, &mut attachment, terminal);
+            assert!(attachment.execution.is_none());
+            assert!(app.live_executions.is_empty());
+            assert_eq!(app.conversation_status(&target), ConversationStatus::Ended);
+            app.replace_input("correction");
+            assert!(matches!(
+                app.conversations.submit(&target, &app.input),
+                ComposerAction::Blocked("this conversation has no writable execution")
+            ));
+        }
+    }
+
+    #[test]
+    fn passive_headless_pin_rejects_stage_collision_in_both_routes() {
+        for aggregate in [false, true] {
+            let (mut app, mut live, mut attachment, _) = passive_fixture();
+            let target = Target::invocation("run", "", "execution");
+            screen_app::select_conversation(&mut live, &mut app, target.clone());
+            if !aggregate {
+                attachment.target = Some(target.clone());
+            }
+            for event in [
+                serde_json::json!({"type":"stream_chunk", "text":"collision-token"}),
+                serde_json::json!({"type":"done", "text":"collision-token", "summary":""}),
+            ] {
+                passive_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    record("execution", event),
+                );
+            }
+            assert_count(&mut live, &app, "collision-token", 0);
+            assert_ne!(app.conversation_status(&target), ConversationStatus::Ended);
+            let mut own = record(
+                "execution",
+                serde_json::json!({"type":"stream_chunk", "text":"headless-token"}),
+            );
+            own["corr_id"] = serde_json::json!("r:run:x:execution:y:agent");
+            passive_frame(&mut app, &mut live, &mut attachment, own);
+            assert_count(&mut live, &app, "headless-token", 1);
+        }
     }
 
     #[test]
@@ -2950,11 +3088,7 @@ mod attachment_tests {
     #[test]
     fn execution_frames_dispatch_progress_tools_and_completion() {
         let (mut app, mut live, mut attachment, _) = passive_fixture();
-        let target = Target::Invocation {
-            run_id: "run".into(),
-            stage: "review".into(),
-            stage_run_id: "execution".into(),
-        };
+        let target = Target::invocation("run", "review", "execution");
         screen_app::select_conversation(&mut live, &mut app, target.clone());
         attachment.target = Some(target.clone());
         passive_frame(
@@ -3010,7 +3144,7 @@ mod tests {
     fn watch_seed_owners_tracks_live_owners_and_clears_stale_selector() {
         use super::{watch_seed_owners, Attachment, Target};
 
-        let run = |id: &str| Target::Run { run_id: id.into() };
+        let run = |id: &str| Target::from_run(id);
         let mut attachment = Attachment {
             subscription: Some(1),
             target: Some(run("A")),
@@ -3472,11 +3606,7 @@ mod tests {
         let mut app = App::new();
         let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
         app.active_request = true;
-        let stage = Target::Invocation {
-            run_id: "pipeline".into(),
-            stage: "review".into(),
-            stage_run_id: "review-turn".into(),
-        };
+        let stage = Target::invocation("pipeline", "review", "review-turn");
         screen_app::select_conversation(&mut area, &mut app, stage.clone());
         assert!(!app.active_request);
         app.active_request = true;
@@ -3501,9 +3631,7 @@ mod tests {
         assert_eq!(interrupt.press(now), InterruptAction::SendSoft);
         interrupt.ended_turn = Some("old turn".into());
         let mut app = App::new();
-        app.selected_target = Target::Run {
-            run_id: "pipeline".into(),
-        };
+        app.selected_target = Target::from_run("pipeline");
         interrupt.disarm_if_stale(&app, now);
         assert!(interrupt.ended_turn.is_none());
         assert!(!interrupt.in_window(now));
@@ -3518,11 +3646,7 @@ mod tests {
         let mut app = App::new();
         app.conversations
             .begin_session_chat_turn("session-chat-turn".into());
-        let target = Target::Invocation {
-            run_id: "pipeline".into(),
-            stage: "review".into(),
-            stage_run_id: "review-turn".into(),
-        };
+        let target = Target::invocation("pipeline", "review", "review-turn");
         let execution = Execution {
             run_id: "pipeline".into(),
             stage_run_id: "review-turn".into(),

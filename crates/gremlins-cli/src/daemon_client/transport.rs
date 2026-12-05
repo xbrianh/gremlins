@@ -248,10 +248,19 @@ impl Drop for SocketConnection {
 /// The first returned frame is the acknowledgment, for caller-side validation.
 /// One buffered reader survives the handshake, preserving coalesced live frames.
 pub(crate) async fn open_stream(session: String, mut request: Value) -> Result<Opened, String> {
-    request
+    let object = request
         .as_object_mut()
-        .ok_or("request must be a JSON object")?
-        .insert("session_id".into(), json!(session));
+        .ok_or("request must be a JSON object")?;
+    object.insert("session_id".into(), json!(session));
+    if object.get("op").and_then(Value::as_str) == Some("watch") {
+        object.insert(
+            "req_id".into(),
+            json!(format!(
+                "client-{}",
+                NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
+            )),
+        );
+    }
     let mut stream =
         socket::connect_session_socket(&gremlins::config::state_root(), &session).await?;
     socket::write_json_line(&mut stream, &request).await?;

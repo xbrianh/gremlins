@@ -121,9 +121,7 @@ pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
         .filter(|id| !id.is_empty())
     {
         let old_target = app.session_chat_target();
-        let new_target = super::app::Target::Run {
-            run_id: id.to_owned(),
-        };
+        let new_target = super::app::Target::from_run(id);
         screen_app::sync_app_state(live_area, app);
         live_area.migrate_target(&old_target, new_target.clone());
         app.migrate_chat_run_id(id.to_owned());
