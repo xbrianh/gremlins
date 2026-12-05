@@ -30,7 +30,7 @@ fn reconnecting(
 }
 
 fn frame(text: u64) -> Value {
-    json!({"type":"log", "id":"run", "text":text.to_string()})
+    record("r:run", json!({"type":"log_line", "line":text.to_string()}))
 }
 
 async fn next(rx: &mut mpsc::Receiver<Value>) -> Value {
@@ -77,7 +77,7 @@ async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
     outbox.push_notice("reconnected", "ready");
     outbox.enqueue_or_hold(frame(1), false).unwrap();
     outbox.enqueue_or_hold(frame(2), false).unwrap();
-    let terminal = json!({"type":"ended", "id":"run"});
+    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
     outbox.enqueue_or_hold(terminal.clone(), true).unwrap();
 
     assert!(rx.try_recv().is_err());
@@ -277,7 +277,7 @@ async fn reopening_preserves_notice_order_after_queued_output() {
     settle().await;
     drop(tx);
     settle().await;
-    let terminal = json!({"type":"ended", "id":"run"});
+    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
     live_tx.send(terminal.clone()).await.unwrap();
     for value in 0..CAPACITY as u64 {
         assert_eq!(next(&mut rx).await, frame(value));
@@ -362,7 +362,7 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     for value in 3..=CAPACITY as u64 + 2 {
         tx.send(frame(value)).await.unwrap();
     }
-    let terminal = json!({"type":"ended", "id":"run"});
+    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
     tx.send(terminal.clone()).await.unwrap();
     settle().await;
     for value in 3..=CAPACITY as u64 + 2 {
@@ -441,54 +441,84 @@ fn watch_request_preserves_selectors() {
     }
 }
 
+fn record(corr: &str, event: Value) -> Value {
+    let frame = json!({"ts":1, "seq":1, "corr_id":corr, "event":event});
+    gremlins::log_record::LogRecord::from_value(&frame).unwrap();
+    frame
+}
+
 #[test]
 fn subscription_terminal_matches_run_and_scope() {
-    let run = watch_request("r".into(), None, None).unwrap();
-    let stage = watch_request("r".into(), Some("s".into()), None).unwrap();
-    let exact = watch_request("r".into(), Some("s".into()), Some("i".into())).unwrap();
-    let invocation = watch_request("r".into(), None, Some("i".into())).unwrap();
-    let boundary = json!({"type":"stage_boundary", "id":"r", "run_id":"r",
-        "stage":"s", "stage_run_id":"i", "active":false});
+    let run = watch_request("A".into(), None, None).unwrap();
+    let stage = watch_request("A".into(), Some("s".into()), None).unwrap();
+    let exact = watch_request("A".into(), Some("s".into()), Some("inv".into())).unwrap();
+    let invocation = watch_request("A".into(), None, Some("inv".into())).unwrap();
+    let boundary = record(
+        "r:A:s:s:x:inv:y:agent",
+        json!({"type":"stage_boundary",
+        "stage":"s", "stage_run_id":"inv", "stage_type":"agent", "active":false}),
+    );
     assert!(!subscription_terminal(&run, &boundary));
     assert!(!subscription_terminal(&stage, &boundary));
     assert!(subscription_terminal(&exact, &boundary));
     assert!(subscription_terminal(&invocation, &boundary));
     for (key, value) in [
-        ("id", json!("other")),
-        ("run_id", json!("other")),
         ("stage", json!("other")),
         ("stage_run_id", json!("other")),
-        ("correlation_stage", json!("other")),
         ("active", json!(true)),
     ] {
         let mut foreign = boundary.clone();
-        foreign[key] = value;
-        assert!(!subscription_terminal(&exact, &foreign), "{foreign}");
+        foreign["event"][key] = value;
+        assert!(!subscription_terminal(&exact, &foreign));
+    }
+    for corr in [
+        "r:B:s:s:x:inv:y:agent",
+        "r:A:s:other:x:inv:y:agent",
+        "r:A:s:s:x:sibling:y:agent",
+    ] {
+        let mut foreign = boundary.clone();
+        foreign["corr_id"] = json!(corr);
+        assert!(!subscription_terminal(&exact, &foreign));
     }
     for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
         for request in [&run, &stage, &exact, &invocation] {
+            let event = json!({"type":kind, "exit_code":0});
             assert!(subscription_terminal(
                 request,
-                &json!({"type":kind, "run_id":"r"})
+                &record("r:A", event.clone())
             ));
+            assert!(!subscription_terminal(request, &record("r:B", event)));
             assert!(!subscription_terminal(
                 request,
-                &json!({"type":kind, "run_id":"other"})
+                &json!({"type":kind, "run_id":"A"})
             ));
-            assert!(!subscription_terminal(request, &json!({"type":kind})));
         }
     }
-    assert!(subscription_terminal(
-        &exact,
-        &json!({"type":"ended","id":"r"})
-    ));
+    let ended = json!({"type":"ended", "reason":"done"});
+    assert!(subscription_terminal(&exact, &record("r:A", ended.clone())));
     assert!(!subscription_terminal(
         &exact,
-        &json!({"type":"ended","id":"other"})
+        &record("r:B", ended.clone())
     ));
-    for key in ["correlation_turn", "turn", "chat_turn"] {
-        let mut ended = json!({"type":"ended", "id":"r"});
-        ended[key] = json!("turn");
-        assert!(!subscription_terminal(&run, &ended));
-    }
+    assert!(!subscription_terminal(&run, &record("r:A:q:t1", ended)));
+}
+
+#[tokio::test]
+async fn invocation_stream_ends_only_on_its_runs_completion() {
+    let request = watch_request("A".into(), None, Some("inv".into())).unwrap();
+    let (tx, initial, _) = connection();
+    let (mut watch, mut rx) = spawn_with_terminal(
+        "A".into(),
+        initial,
+        || async { Err("unexpected reconnect".into()) },
+        move |frame| subscription_terminal(&request, frame),
+    );
+    let foreign = record("r:B", json!({"type":"run_completed", "exit_code":0}));
+    tx.send(foreign.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, foreign);
+    let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
+    tx.send(terminal.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, terminal);
+    assert_closed(&mut rx).await;
+    watch.cancel().await;
 }

@@ -303,44 +303,38 @@ impl ChatWatch {
     }
 }
 fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
-    let turn = ["correlation_turn", "turn", "chat_turn"]
-        .into_iter()
-        .find_map(|key| frame[key].as_str().map(str::to_owned));
-    let gap = matches!(frame["type"].as_str(), Some("lagged" | "reconnected"));
-    if !gap && frame["type"] == "system_warning" && turn.is_none() {
+    if matches!(frame["type"].as_str(), Some("lagged" | "reconnected")) {
+        return Some((
+            EventKind::SystemWarning {
+                turn: None,
+                message: DISCONTINUITY_NOTICE.into(),
+            },
+            None,
+            Some(ChatRoute::Discontinuity {
+                run_id: run.to_owned(),
+            }),
+        ));
+    }
+    let record = gremlins::log_record::LogRecord::from_value(&frame).ok()?;
+    let corr = &record.corr_id;
+    if corr.run() != Some(run) || !record.event.is_chat_event() {
         return None;
     }
-    if !gap && frame["run_id"].as_str() != Some(run) {
+    let turn = corr.turn_token().map(str::to_owned);
+    if matches!(record.event, EventKind::SystemWarning { .. }) && turn.is_none() {
         return None;
     }
-    let field = |key: &str| frame[key].as_str().filter(|s| !s.trim().is_empty());
-    let route = if gap {
-        Some(ChatRoute::Discontinuity {
-            run_id: run.to_owned(),
-        })
-    } else {
-        field("run_id")
-            .zip(field("stage_run_id"))
-            .filter(|_| frame["stage_type"] == "agent")
-            .map(|(run_id, stage_run_id)| {
-                ChatRoute::Execution(Execution {
-                    run_id: run_id.to_owned(),
-                    stage_run_id: stage_run_id.to_owned(),
-                    nonce: 0,
-                })
+    let route = corr
+        .stage_run_id()
+        .filter(|_| corr.stage_type() == Some("agent"))
+        .map(|invocation| {
+            ChatRoute::Execution(Execution {
+                run_id: run.to_owned(),
+                stage_run_id: invocation.to_owned(),
+                nonce: 0,
             })
-    };
-    let event = if gap {
-        Some(EventKind::SystemWarning {
-            turn: None,
-            message: DISCONTINUITY_NOTICE.into(),
-        })
-    } else {
-        serde_json::from_value::<EventKind>(frame).ok()
-    };
-    event
-        .filter(|event| gap || event.is_chat_event())
-        .map(|event| (event, if gap { None } else { turn }, route))
+        });
+    Some((record.event, turn, route))
 }
 
 #[cfg(test)]
@@ -348,6 +342,26 @@ mod tests {
     use super::super::test_transport::{bounded, FakeTransport};
     use super::*;
     use std::sync::{atomic::AtomicBool, Mutex as StdMutex};
+
+    #[test]
+    fn records_route_from_correlation_identity_only() {
+        let frame = json!({"ts":1, "seq":2,
+            "corr_id":"r:A:s:impl:x:inv:q:t1:y:agent",
+            "event":{"type":"stream_chunk", "text":"hello"}});
+        let (event, turn, route) = forward_frame(frame.clone(), "A").unwrap();
+        assert!(matches!(event, EventKind::StreamChunk { text } if text == "hello"));
+        assert_eq!(turn.as_deref(), Some("t1"));
+        assert!(
+            matches!(route, Some(ChatRoute::Execution(Execution { run_id, stage_run_id, .. }))
+            if run_id == "A" && stage_run_id == "inv")
+        );
+        assert!(forward_frame(frame, "B").is_none());
+        assert!(forward_frame(
+            json!({"type":"stream_chunk", "text":"old", "run_id":"A"}),
+            "A"
+        )
+        .is_none());
+    }
 
     #[test]
     fn discontinuities_forward_without_execution_identity() {

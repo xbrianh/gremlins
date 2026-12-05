@@ -15,96 +15,6 @@ use crate::executor::gremlin::validate_gremlin_id;
 use crate::executor::socket;
 use tokio::net::unix::OwnedReadHalf;
 
-// ── Wire types ──────────────────────────────────────────────────────────
-
-/// Lifecycle and lag frames for a watch subscriber.
-#[derive(Debug, serde::Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum RunEvent {
-    StageBoundary {
-        id: String,
-        stage_run_id: String,
-        stage: String,
-        stage_type: String,
-        active: bool,
-    },
-    StageTransition {
-        id: String,
-        stage: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sub_stage: Option<String>,
-    },
-    RunCompleted {
-        exit_code: i32,
-    },
-    RunFailed {
-        exit_code: i32,
-        error: Option<String>,
-    },
-    RunStopped {},
-    Lagged {
-        skipped: u64,
-    },
-}
-
-impl RunEvent {
-    fn from_kind(kind: &EventKind) -> Option<Self> {
-        match kind {
-            EventKind::StageBoundary {
-                id,
-                stage_run_id,
-                stage,
-                stage_type,
-                active,
-            } => Some(Self::StageBoundary {
-                id: id.clone(),
-                stage_run_id: stage_run_id.clone(),
-                stage: stage.clone(),
-                stage_type: stage_type.clone(),
-                active: *active,
-            }),
-            EventKind::StageTransition {
-                id,
-                stage,
-                sub_stage,
-            } => Some(Self::StageTransition {
-                id: id.clone(),
-                stage: stage.clone(),
-                sub_stage: sub_stage.clone(),
-            }),
-            EventKind::RunCompleted { exit_code } => Some(Self::RunCompleted {
-                exit_code: *exit_code,
-            }),
-            EventKind::RunFailed { exit_code, error } => Some(Self::RunFailed {
-                exit_code: *exit_code,
-                error: error.clone(),
-            }),
-            EventKind::RunStopped {} => Some(Self::RunStopped {}),
-            _ => None,
-        }
-    }
-}
-
-/// Watch display frames retain the bus wire schema; lifecycle frames remain RunEvent.
-fn run_display_kind(kind: &EventKind) -> bool {
-    kind.is_chat_event()
-        || matches!(
-            kind,
-            EventKind::StreamReset
-                | EventKind::SkillLoaded { .. }
-                | EventKind::ExecOutput { .. }
-                | EventKind::LogLine { .. }
-        )
-}
-
-fn run_kind_frame(kind: &EventKind) -> Option<Value> {
-    if run_display_kind(kind) {
-        serde_json::to_value(kind).ok()
-    } else {
-        RunEvent::from_kind(kind).and_then(|event| serde_json::to_value(event).ok())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchEffect {
     None,
@@ -136,14 +46,12 @@ fn watch_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEf
     let corr = dispatch.corr_id();
     match dispatch.kind() {
         EventKind::StageBoundary {
-            id,
             stage,
             stage_run_id,
             active: false,
             ..
         } if corr.matches_prefix(filter)
             && filter.stage_run_id() == Some(stage_run_id.as_str())
-            && corr.run() == Some(id.as_str())
             && corr.stage() == Some(stage.as_str())
             && corr.stage_run_id() == Some(stage_run_id.as_str()) =>
         {
@@ -172,8 +80,7 @@ async fn forward_watch(
             Ok(terminal)
         }
         Recv::Lagged(skipped) => {
-            let frame = serde_json::to_value(RunEvent::Lagged { skipped })
-                .map_err(|error| error.to_string())?;
+            let frame = serde_json::json!({"type": "lagged", "skipped": skipped});
             writer.write_json_line(&frame).await?;
             Ok(false)
         }
@@ -228,49 +135,12 @@ fn watch_filter(request: &Value) -> Result<CorrId, String> {
 }
 
 fn watch_frame(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> Option<Value> {
-    let corr = dispatch.corr_id();
-    if !watch_selector_matches(dispatch, filter) {
+    if !watch_selector_matches(dispatch, filter)
+        || matches!(dispatch.kind(), EventKind::PromptRequest { .. })
+    {
         return None;
     }
-    // A matching watch selector always includes a run.
-    debug_assert!(corr.run().is_some());
-    let run = corr
-        .run()
-        .filter(|run| event_run_id_matches(dispatch.kind(), run))?;
-    if matches!(dispatch.kind(), EventKind::PromptRequest { .. }) {
-        return None;
-    }
-    let mut frame = if matches!(dispatch.kind(), EventKind::RunStarted { .. }) {
-        serde_json::to_value(dispatch.kind()).ok()?
-    } else {
-        run_kind_frame(dispatch.kind())?
-    };
-    frame["run_id"] = serde_json::json!(run);
-    if let Some(stage) = corr.stage() {
-        // Display transitions can name an enclosing stage. Keep that payload
-        // intact and expose the leaf invocation route separately when needed.
-        if frame.get("stage").is_some_and(|value| value != stage) {
-            frame["correlation_stage"] = serde_json::json!(stage);
-        } else {
-            frame["stage"] = serde_json::json!(stage);
-        }
-    }
-    if let Some(stage_run_id) = corr.stage_run_id() {
-        frame["stage_run_id"] = serde_json::json!(stage_run_id);
-    }
-    apply_watch_stage_type_fallback(&mut frame, corr);
-    if let Some(turn) = corr.turn_token() {
-        frame["correlation_turn"] = serde_json::json!(turn);
-    }
-    Some(frame)
-}
-
-fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &CorrId) {
-    if frame.get("stage_type").is_none() {
-        if let Some(stage_type) = corr.stage_type() {
-            frame["stage_type"] = serde_json::json!(stage_type);
-        }
-    }
+    serde_json::to_value(crate::log_record::LogRecordRef::from(dispatch)).ok()
 }
 
 fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
@@ -371,41 +241,6 @@ async fn stream_watch(
                 }
             }
         }
-    }
-}
-
-/// Returns `true` when `kind` has no run id or carries one matching `target`.
-/// Every `EventKind` variant must appear in one arm — nothing falls through.
-fn event_run_id_matches(kind: &EventKind, target: &str) -> bool {
-    match kind {
-        EventKind::TokenUsage { id, .. }
-        | EventKind::StageTransition { id, .. }
-        | EventKind::Bail { id, .. }
-        | EventKind::StageBoundary { id, .. }
-        | EventKind::ExecOutput { id, .. }
-        | EventKind::SkillLoaded { id, .. }
-        | EventKind::OperatorMessage { id, .. }
-        | EventKind::PromptRequest { id, .. } => id == target,
-        // Variants that carry no per-run id: match everything.
-        EventKind::RunStarted { .. }
-        | EventKind::RunCompleted { .. }
-        | EventKind::RunFailed { .. }
-        | EventKind::RunStopped {}
-        | EventKind::RunRemoved {}
-        | EventKind::LogLine { .. }
-        | EventKind::ModelCallUsage { .. }
-        | EventKind::TurnStarted { .. }
-        | EventKind::StreamChunk { .. }
-        | EventKind::ReasoningChunk { .. }
-        | EventKind::TurnComplete { .. }
-        | EventKind::ToolOutputChunk { .. }
-        | EventKind::ToolResult { .. }
-        | EventKind::StreamReset
-        | EventKind::Done { .. }
-        | EventKind::Ended { .. }
-        | EventKind::Error { .. }
-        | EventKind::SystemWarning { .. }
-        | EventKind::TaskProgress { .. } => true,
     }
 }
 

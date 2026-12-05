@@ -453,11 +453,13 @@ pub(crate) async fn run_agent(
             loop {
                 match rx.recv().await {
                     Recv::Event(dispatch) => match dispatch.kind() {
-                        EventKind::TokenUsage { id, usage, .. } if *id == prompt_gremlin_id => {
+                        EventKind::TokenUsage { usage, .. }
+                            if dispatch.corr_id().run() == Some(prompt_gremlin_id.as_str()) =>
+                        {
                             *usage_snap.lock().unwrap() = Some(usage.clone());
                         }
-                        EventKind::PromptRequest { id, json }
-                            if *id == prompt_gremlin_id
+                        EventKind::PromptRequest { json }
+                            if dispatch.corr_id().run() == Some(prompt_gremlin_id.as_str())
                                 && crate::core::logging::log_level_threshold()
                                     >= log::LevelFilter::Debug =>
                         {
@@ -846,7 +848,6 @@ mod tests {
                 emit_corr_event(
                     &CorrId::new().with_run(id),
                     EventKind::PromptRequest {
-                        id: id.into(),
                         json: "queued prompt".into(),
                     },
                 );
@@ -1150,6 +1151,24 @@ mod tests {
             if e.kind() == std::io::ErrorKind::NotFound),
             "{name}: expected no usage ledger"
         );
+    }
+
+    #[tokio::test]
+    async fn token_usage_on_another_run_corr_id_is_not_counted() {
+        let mut fixture =
+            RunFixture::with_state(true, json!({"token_usage": {"prompt_tokens": 7}}));
+        fixture.backend(
+            "cmd/foreign-run-usage",
+            usage_backend(UsageMode::Foreign, CmdOutcome::Failure),
+        );
+        let (node, invocation) = fixture.stage(1, CHAT_A).await;
+        assert!(
+            within(15, "foreign usage", fixture.execute(&node, &invocation, ""))
+                .await
+                .is_err()
+        );
+        assert_prompt_tokens("foreign usage", &fixture.gremlin, "token_usage", 7);
+        assert_no_usage_ledger("foreign usage", &fixture.gremlin);
     }
 
     #[tokio::test]

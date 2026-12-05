@@ -15,7 +15,7 @@ mod chat_integration_tests;
 #[cfg(test)]
 mod test_transport;
 
-use gremlins::events::EventKind;
+use gremlins::log_record::LogRecord;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -32,7 +32,7 @@ use transport::{BoxFuture, ReplyEnvelope, SessionTransport, SocketConnection, Tr
 const EVENT_CAPACITY: usize = 256;
 #[derive(Debug)]
 pub(crate) enum SessionEvent {
-    Bus(EventKind),
+    Bus(LogRecord),
     Chat(ChatEvent),
     Raw(Value),
     Subscription {

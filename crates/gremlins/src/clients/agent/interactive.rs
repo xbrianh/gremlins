@@ -12,7 +12,6 @@ pub(super) async fn inbox_boundary(
     cancel: &CancelToken,
     conv: &mut dyn Conversation,
     session: &mut InteractiveSession,
-    event_payload_id: &str,
     route: &EventRoute,
     mut step: bool,
 ) -> Result<bool, ClientError> {
@@ -64,10 +63,7 @@ pub(super) async fn inbox_boundary(
                 // Synchronous bus emission uses try_send, dropping full display
                 // mailboxes rather than awaiting subscriber backpressure.
                 if let Some(text) = display {
-                    route.emit(EventKind::OperatorMessage {
-                        id: event_payload_id.to_string(),
-                        text,
-                    });
+                    route.emit(EventKind::OperatorMessage { text });
                 }
             }
             InputCommand::Control(control) => {

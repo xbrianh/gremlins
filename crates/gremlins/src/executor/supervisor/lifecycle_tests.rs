@@ -3,10 +3,9 @@ use state::StateStore;
 
 /// The exhaustive match makes a new event variant require an explicit
 /// persistence expectation here, rather than silently escaping coverage.
-fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
+fn event_fixtures() -> Vec<(EventKind, bool)> {
     use crate::events::{ModelCallUsage as CallUsage, UsageStats};
     use EventKind::*;
-    let id = id.to_owned();
     let usage = || UsageStats {
         prompt_tokens: Some(10),
         completion_tokens: Some(3),
@@ -28,14 +27,12 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
         RunStopped {},
         RunRemoved {},
         TokenUsage {
-            id: id.clone(),
             usage: usage(),
             cost_usd: Some(0.25),
             last_prompt_tokens: Some(10),
             last_cached_input_tokens: Some(2),
         },
         StageTransition {
-            id: id.clone(),
             stage: "execute".into(),
             sub_stage: Some("tool".into()),
         },
@@ -43,11 +40,9 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
             line: "first\nsecond\n".into(),
         },
         Bail {
-            id: id.clone(),
             reason: "stop".into(),
         },
         PromptRequest {
-            id: id.clone(),
             json: "private prompt".into(),
         },
         EventKind::ModelCallUsage {
@@ -111,24 +106,20 @@ fn event_fixtures(id: &str) -> Vec<(EventKind, bool)> {
             totals: Some(usage()),
         },
         StageBoundary {
-            id: id.clone(),
             stage_run_id: "stage-run".into(),
             stage: "execute".into(),
             stage_type: "exec".into(),
             active: true,
         },
         ExecOutput {
-            id: id.clone(),
             is_stderr: true,
             text: "stderr\noutput".into(),
             ts: "timestamp".into(),
         },
         SkillLoaded {
-            id: id.clone(),
             name: "skill".into(),
         },
         OperatorMessage {
-            id,
             text: "correction".into(),
         },
         Error {
@@ -200,7 +191,7 @@ async fn writer_records_all_events_with_dispatch_metadata_and_dot_descendants() 
         .subscribe(SubscriberRegistration::lossless(run_corr))
         .unwrap();
     let writer = spawn_log_writer(rx, store.clone(), id.clone());
-    let fixtures = event_fixtures(&id);
+    let fixtures = event_fixtures();
     let expected_count = fixtures.iter().filter(|(_, persisted)| *persisted).count() + 2;
     for (event, _) in fixtures {
         emit_corr_event_with_context(

@@ -1170,7 +1170,6 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
         crate::events::emit_corr_event(
             &crate::events::CorrId::new().with_run(&barrier_id),
             crate::events::EventKind::StageTransition {
-                id: barrier_id.clone(),
                 stage: "work".into(),
                 sub_stage: None,
             },
@@ -1183,9 +1182,13 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
         let mut saw_barrier = false;
         while !saw_version || !saw_barrier {
             let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
-            assert_ne!(frame["type"], "log_line", "log lines must not stream");
+            assert_ne!(
+                frame["event"]["type"], "log_line",
+                "log lines must not stream"
+            );
             saw_version |= frame == version_reply;
-            saw_barrier |= frame["type"] == "stage_transition" && frame["id"] == barrier_id;
+            saw_barrier |= frame["event"]["type"] == "stage_transition"
+                && frame["corr_id"] == format!("r:{barrier_id}");
         }
         // The lifecycle frame proves the forwarder processed the preceding log
         // event while the connection was open, regardless of reply ordering.
@@ -1218,32 +1221,38 @@ async fn session_socket_forwards_lifecycle_but_not_log_lines() {
         "error"
     );
 
-    let id = format!(
-        "gr-session-log-filter-{}",
-        crate::executor::state::token_hex(8)
-    );
+    let id = "A";
     emit_corr_event(
-        &CorrId::new().with_run(&id),
+        &CorrId::new().with_run(id),
         EventKind::LogLine {
             line: "not a socket frame".into(),
         },
     );
     emit_corr_event(
-        &CorrId::new().with_run(&id),
-        EventKind::StageTransition {
-            id: id.clone(),
+        &CorrId::new().with_run(id),
+        EventKind::StreamChunk {
+            text: "not a control frame".into(),
+        },
+    );
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::RunStarted {
+            definition: "test".into(),
             stage: "work".into(),
-            sub_stage: None,
         },
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
-            if frame["id"] != id {
+            let record = crate::log_record::LogRecord::decode(&frame.to_string()).unwrap();
+            if record.corr_id.run() != Some(id) {
                 continue;
             }
-            assert_ne!(frame["type"], "log_line");
-            if frame["type"] == "stage_transition" {
+            assert!(!matches!(
+                record.event,
+                EventKind::LogLine { .. } | EventKind::StreamChunk { .. }
+            ));
+            if matches!(record.event, EventKind::RunStarted { .. }) {
                 break;
             }
         }

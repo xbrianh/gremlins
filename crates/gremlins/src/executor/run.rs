@@ -127,7 +127,6 @@ async fn run_stage_scoped(
         emit_corr_event(
             &invocation.corr_id(),
             EventKind::StageTransition {
-                id: gremlin.id.to_string(),
                 stage: display_stage.unwrap_or(stage.name()).to_owned(),
                 sub_stage: display_stage.map(|_| stage.name().to_owned()),
             },
@@ -406,7 +405,6 @@ impl Gremlin {
         emit_corr_event(
             &corr,
             EventKind::StageTransition {
-                id: self.id.to_string(),
                 stage: stage.name().to_string(),
                 sub_stage: None,
             },
@@ -434,7 +432,6 @@ impl Gremlin {
             emit_corr_event(
                 &corr,
                 EventKind::Bail {
-                    id: self.id.to_string(),
                     reason: reason.clone(),
                 },
             );
@@ -587,7 +584,6 @@ impl Gremlin {
             emit_corr_event(
                 &corr,
                 EventKind::TokenUsage {
-                    id: self.id.to_string(),
                     usage,
                     cost_usd,
                     last_prompt_tokens: None,
@@ -1672,8 +1668,8 @@ mod tests {
         let events = drain_events(&mut event_rx);
         let mut got_bail = false;
         for event in &events {
-            if let EventKind::Bail { id, reason } = event.kind() {
-                assert!(!id.is_empty(), "Bail event id must not be empty");
+            if let EventKind::Bail { reason } = event.kind() {
+                assert_eq!(event.corr_id().run(), Some(gremlin.id.as_ref()));
                 assert_contains(reason, "out");
                 got_bail = true;
             }

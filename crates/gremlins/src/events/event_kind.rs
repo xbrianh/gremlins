@@ -32,7 +32,6 @@ pub enum EventKind {
     RunRemoved {},
     #[serde(rename = "token_usage")]
     TokenUsage {
-        id: String,
         #[serde(flatten)]
         usage: UsageStats,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,7 +43,6 @@ pub enum EventKind {
     },
     #[serde(rename = "stage_transition")]
     StageTransition {
-        id: String,
         stage: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sub_stage: Option<String>,
@@ -52,11 +50,11 @@ pub enum EventKind {
     #[serde(rename = "log_line")]
     LogLine { line: String },
     #[serde(rename = "bail")]
-    Bail { id: String, reason: String },
+    Bail { reason: String },
 
     /// Serialized CompletionRequest for prompt-debug dumps.
     #[serde(rename = "prompt_request")]
-    PromptRequest { id: String, json: String },
+    PromptRequest { json: String },
 
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
@@ -128,7 +126,6 @@ pub enum EventKind {
     // ── Stage-stream protocol ─────────────────────────────────────────
     #[serde(rename = "stage_boundary")]
     StageBoundary {
-        id: String,
         // Legacy boundaries predate stage-run identities; new producers always supply one.
         #[serde(default)]
         stage_run_id: String,
@@ -140,7 +137,6 @@ pub enum EventKind {
     // ── Exec output (stdout/stderr from exec stages) ───────────────────
     #[serde(rename = "exec_output")]
     ExecOutput {
-        id: String,
         is_stderr: bool,
         text: String,
         ts: String,
@@ -150,12 +146,12 @@ pub enum EventKind {
     /// Emitted by the LoadSkill tool handler when a skill is successfully
     /// activated. The name is the canonical skill identifier.
     #[serde(rename = "skill_loaded")]
-    SkillLoaded { id: String, name: String },
+    SkillLoaded { name: String },
 
     // ── Operator messages ─────────────────────────────────────────────
     /// An operator message (correction) was delivered to the execution.
     #[serde(rename = "operator_message")]
-    OperatorMessage { id: String, text: String },
+    OperatorMessage { text: String },
 
     // ── Chat error / warning ──────────────────────────────────────────
     #[serde(rename = "error")]
@@ -331,10 +327,9 @@ mod tests {
     }
 
     #[test]
-    fn stage_boundary_accepts_legacy_payload_and_preserves_new_identity() {
+    fn stage_boundary_preserves_invocation_payload() {
         let legacy = serde_json::json!({
             "type": "stage_boundary",
-            "id": "run",
             "stage": "agent",
             "stage_type": "agent",
             "active": true

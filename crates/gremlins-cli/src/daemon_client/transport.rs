@@ -7,8 +7,8 @@ use super::{
     stream::Opened,
     Execution, SessionEvent,
 };
-use gremlins::events::EventKind;
 use gremlins::executor::socket;
+use gremlins::log_record::LogRecord;
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -124,10 +124,10 @@ impl SocketConnection {
                 if replies.0.lock().unwrap().resolve(response) {
                     continue;
                 }
-                let event = match serde_json::from_value::<EventKind>(frame.clone()) {
+                let event = match LogRecord::from_value(&frame) {
                     // Chat display is sourced exclusively from its passive watch.
-                    Ok(event) if event.is_chat_event() => continue,
-                    Ok(event) => SessionEvent::Bus(event),
+                    Ok(record) if record.event.is_chat_event() => continue,
+                    Ok(record) => SessionEvent::Bus(record),
                     Err(_) => SessionEvent::Raw(frame),
                 };
                 if !events_open {
@@ -298,6 +298,24 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel(1);
         (SocketConnection::new(client, None, tx), server, rx)
+    }
+
+    #[tokio::test]
+    async fn event_records_retain_identity_and_chat_events_are_dropped() {
+        let (connection, mut server, mut events) = connection();
+        server.write_all(b"{\"ts\":1,\"seq\":2,\"corr_id\":\"r:A:q:t1\",\"event\":{\"type\":\"stream_chunk\",\"text\":\"hidden\"}}\n").await.unwrap();
+        server.write_all(b"{\"ts\":3,\"seq\":4,\"corr_id\":\"r:A\",\"event\":{\"type\":\"run_started\",\"definition\":\"test\",\"stage\":\"impl\"}}\n").await.unwrap();
+        let SessionEvent::Bus(record) = bounded(events.recv()).await.unwrap() else {
+            panic!("expected a decoded event record");
+        };
+        assert_eq!(record.corr_id.run(), Some("A"));
+        assert_eq!(record.seq, 4);
+        assert!(matches!(
+            record.event,
+            gremlins::events::EventKind::RunStarted { .. }
+        ));
+        assert!(events.try_recv().is_err());
+        connection.close().await;
     }
 
     #[tokio::test]

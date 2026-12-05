@@ -34,6 +34,7 @@ use ratatui::{
 use crate::presentation::{REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
 use crate::tui::buffer::{line_wrapped_height, wrapped_height};
 use crate::tui::motif;
+use crate::tui::protocol::StreamFrame;
 use crate::tui::render_context::{ActiveRun, LiveExecution, RenderContext, Target};
 use crate::tui::theme::DEFAULT_THEME;
 use crate::tui::widgets::{
@@ -1000,19 +1001,10 @@ const WATCH_STREAM_MAX_LINES: usize = 2_000;
 
 type StreamInvocation = (String, String, String);
 
+#[cfg(test)]
 fn stream_invocation(value: &serde_json::Value) -> Option<StreamInvocation> {
-    let field = |key: &str| value[key].as_str().filter(|s| !s.is_empty());
-    Some((
-        field("run_id")
-            .or_else(|| field("id"))
-            .unwrap_or("")
-            .to_owned(),
-        field("correlation_stage")
-            .or_else(|| field("stage"))
-            .unwrap_or("")
-            .to_owned(),
-        field("stage_run_id")?.to_owned(),
-    ))
+    let record = gremlins::log_record::LogRecord::from_value(value).ok()?;
+    super::protocol::stream_identity_from_record(&record)
 }
 
 /// Watch table in app-owned navigation order, with an optional inline stream.
@@ -1109,7 +1101,17 @@ fn pad_to_display_width(s: &str, target: usize) -> String {
 }
 
 /// Classify native stream events and transport notices.
-pub(crate) fn classify_stream_value(value: &serde_json::Value) -> Option<String> {
+#[cfg(test)]
+fn classify_stream_value(value: &serde_json::Value) -> Option<String> {
+    match StreamFrame::classify(value) {
+        StreamFrame::Notice(kind) => Some(kind.to_owned()),
+        StreamFrame::Record(_) => classify_display_value(&value["event"]),
+        StreamFrame::Other => None,
+    }
+}
+
+/// Classify payload-only values retained internally for display, not wire input.
+fn classify_display_value(value: &serde_json::Value) -> Option<String> {
     match value.get("type").and_then(|v| v.as_str()) {
         Some("stream_chunk") => Some("text".to_string()),
         Some("reasoning_chunk") => Some("reasoning".to_string()),
@@ -1139,7 +1141,7 @@ fn stream_text_value(kind: &str, text: &str) -> serde_json::Value {
     match kind {
         "reasoning" => serde_json::json!({"type": "reasoning_chunk", "text": text}),
         "stdout" | "stderr" => serde_json::json!({
-            "type": "exec_output", "id": "", "ts": "",
+            "type": "exec_output", "ts": "",
             "is_stderr": kind == "stderr", "text": text
         }),
         _ => serde_json::json!({"type": "stream_chunk", "text": text}),
@@ -1276,8 +1278,46 @@ impl RunsView {
     /// lines rather than individual stream deltas.
     pub fn push_stream_line(&mut self, line: String) {
         if let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) {
-            let kind = classify_stream_value(&obj);
-            self.select_stream_invocation(stream_invocation(&obj));
+            // Classify before touching state: malformed envelopes and known
+            // bare payloads are not display input.
+            // Decode envelopes from the original text so duplicate fields
+            // cannot be silently collapsed by the untyped JSON parser.
+            let frame = if obj.get("event").is_some() {
+                match gremlins::log_record::LogRecord::decode(&line) {
+                    Ok(record) => StreamFrame::Record(Box::new(record)),
+                    Err(_) => return,
+                }
+            } else {
+                StreamFrame::classify(&obj)
+            };
+            let (kind, payload) = match frame {
+                StreamFrame::Notice("error" | "transport_error") => (None, &obj),
+                StreamFrame::Notice(kind) => {
+                    self.select_stream_invocation(None);
+                    (Some(kind.to_owned()), &obj)
+                }
+                StreamFrame::Record(record) => {
+                    let invocation = super::protocol::stream_identity_from_record(&record);
+                    self.select_stream_invocation(invocation);
+                    (classify_display_value(&obj["event"]), &obj["event"])
+                }
+                StreamFrame::Other
+                    if obj.get("event").is_some() || classify_display_value(&obj).is_some() =>
+                {
+                    return
+                }
+                StreamFrame::Other => {
+                    self.stream_tail_kind = None;
+                    self.stream_tail_open = false;
+                    self.stream_lines.push_back(line);
+                    self.trim_stream_lines();
+                    return;
+                }
+            };
+            // Identity comes from the envelope; retained display values do not
+            // need (and must not be mistaken for) wire envelopes.
+            let obj = payload;
+            let line = obj.to_string();
 
             match kind.as_deref() {
                 Some("text") => {
@@ -1321,7 +1361,7 @@ impl RunsView {
                     return;
                 }
                 Some("done") => {
-                    self.push_done_line(&obj, line);
+                    self.push_done_line(obj, line);
                     self.trim_stream_lines();
                     return;
                 }
@@ -1436,7 +1476,7 @@ impl RunsView {
     fn append_to_last_line(&mut self, kind: &str, text: &str) {
         if let Some(last) = self.stream_lines.back_mut() {
             if let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(last) {
-                if classify_stream_value(&obj).as_deref() == Some(kind) {
+                if classify_display_value(&obj).as_deref() == Some(kind) {
                     let combined = format!(
                         "{}{}",
                         obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1853,10 +1893,9 @@ impl RunsView {
             .stream_lines
             .iter()
             .map(|line| {
-                // Parse native stream JSON.
+                // Parse internally retained payload-only display JSON.
                 if let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) {
-                    // Normalize: use the shared helper to get a canonical kind.
-                    let kind = classify_stream_value(&obj);
+                    let kind = classify_display_value(&obj);
                     match kind.as_deref() {
                         Some("reasoning") => {
                             let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -3632,7 +3671,7 @@ mod tests {
                     },
                 ]
                 .iter()
-                .map(|event| serde_json::to_string(event).unwrap())
+                .map(|event| test_stream_record(serde_json::to_value(event).unwrap()).to_string())
                 .collect(),
                 vec!["◆ Bash partial output", "◆ Bash final output"],
                 vec!["second line", "tool_output_chunk"],
@@ -3644,12 +3683,21 @@ mod tests {
                 12,
                 "running",
                 vec![
-                    serde_json::json!({"type":"stream_chunk","text":"first visible\n"}).to_string(),
-                    serde_json::json!({"type":"stream_chunk","text":"   \n"}).to_string(),
-                    serde_json::json!({"type":"stream_chunk","text":"\t\t\n"}).to_string(),
+                    test_stream_record(
+                        serde_json::json!({"type":"stream_chunk","text":"first visible\n"}),
+                    )
+                    .to_string(),
+                    test_stream_record(serde_json::json!({"type":"stream_chunk","text":"   \n"}))
+                        .to_string(),
+                    test_stream_record(serde_json::json!({"type":"stream_chunk","text":"\t\t\n"}))
+                        .to_string(),
                     "  ".to_string(),
-                    serde_json::json!({"type":"done","text":"","summary":""}).to_string(),
-                    serde_json::json!({"type":"stream_chunk","text":"last visible"}).to_string(),
+                    test_stream_record(serde_json::json!({"type":"done","text":"","summary":""}))
+                        .to_string(),
+                    test_stream_record(
+                        serde_json::json!({"type":"stream_chunk","text":"last visible"}),
+                    )
+                    .to_string(),
                 ],
                 vec!["first visible", "last visible", "── done"],
                 vec![],
@@ -3662,7 +3710,10 @@ mod tests {
                 "running",
                 ["hello", " ", "world"]
                     .iter()
-                    .map(|text| serde_json::json!({"type":"stream_chunk","text":text}).to_string())
+                    .map(|text| {
+                        test_stream_record(serde_json::json!({"type":"stream_chunk","text":text}))
+                            .to_string()
+                    })
                     .collect(),
                 vec!["hello world"],
                 vec![],
@@ -3675,13 +3726,15 @@ mod tests {
                 "running",
                 (0..8)
                     .map(|i| {
-                        serde_json::json!({"type":"stream_chunk","text":format!("line {i}\n")})
-                            .to_string()
+                        test_stream_record(
+                            serde_json::json!({"type":"stream_chunk","text":format!("line {i}\n")}),
+                        )
+                        .to_string()
                     })
-                    .chain([
-                        serde_json::json!({"type":"stream_chunk","text":"ANCHOR_TAIL_LINE"})
-                            .to_string(),
-                    ])
+                    .chain([test_stream_record(
+                        serde_json::json!({"type":"stream_chunk","text":"ANCHOR_TAIL_LINE"}),
+                    )
+                    .to_string()])
                     .chain((0..12).map(|_| "   ".to_string()))
                     .collect(),
                 vec!["ANCHOR_TAIL_LINE"],
@@ -3776,11 +3829,13 @@ mod tests {
                 let (mut live, mut app) = setup_watch_test(90, 16, "running");
                 activate_watch_test(&mut live, &mut app);
                 live.push_watch_line(
-                    serde_json::json!({"type": text_kind, "text": "before"}).to_string(),
+                    test_stream_record(serde_json::json!({"type": text_kind, "text": "before"}))
+                        .to_string(),
                 );
                 live.push_watch_line(notice.to_string());
                 live.push_watch_line(
-                    serde_json::json!({"type": text_kind, "text": "after"}).to_string(),
+                    test_stream_record(serde_json::json!({"type": text_kind, "text": "after"}))
+                        .to_string(),
                 );
                 let view = live.runs_view_mut().unwrap();
                 assert_eq!(view.stream_lines.len(), 3, "{kind}: {text_kind}");
@@ -3797,14 +3852,49 @@ mod tests {
     }
 
     #[test]
+    fn error_notices_keep_invocation_state_and_raw_rendering() {
+        for kind in ["error", "transport_error"] {
+            for text in [None, Some("diagnostic text")] {
+                let (mut live, mut app) = setup_watch_test(120, 20, "running");
+                activate_watch_test(&mut live, &mut app);
+                let view = live.runs_view_mut().unwrap();
+                push_invocation_stream(view, "b", "stream_chunk", "sibling");
+                push_invocation_stream(view, "a", "stream_chunk", "before");
+                let invocation = view.stream_invocation.clone();
+                let siblings = view.invocation_agent_text.clone();
+                let mut notice = serde_json::json!({"type": kind, "message": "connection changed"});
+                if let Some(text) = text {
+                    notice["text"] = text.into();
+                }
+                assert_eq!(classify_stream_value(&notice).as_deref(), Some(kind));
+                assert_eq!(classify_display_value(&notice), None);
+                view.push_stream_line(notice.to_string());
+                assert_eq!(view.stream_invocation, invocation);
+                assert_eq!(view.invocation_agent_text, siblings);
+                assert_eq!(view.streamed_agent_text, "before");
+                assert!(!view.stream_tail_open);
+                assert_eq!(view.stream_tail_kind, None);
+                assert_eq!(view.stream_lines.back(), Some(&notice.to_string()));
+                push_invocation_stream(view, "a", "stream_chunk", "after");
+                push_invocation_stream(view, "a", "done", "beforeafter");
+                assert_eq!(stream_texts(view), vec!["sibling", "before", "after"]);
+            }
+        }
+    }
+
+    #[test]
     fn watch_pane_lagged_frame_marks_discontinuity_and_breaks_coalescing() {
         let (mut live, mut app) = setup_watch_test(90, 16, "running");
         activate_watch_test(&mut live, &mut app);
         live.push_watch_line(
-            serde_json::json!({"type":"stream_chunk","text":"before"}).to_string(),
+            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"before"}))
+                .to_string(),
         );
         live.push_watch_line(serde_json::json!({"type":"lagged","skipped":7}).to_string());
-        live.push_watch_line(serde_json::json!({"type":"stream_chunk","text":"after"}).to_string());
+        live.push_watch_line(
+            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"after"}))
+                .to_string(),
+        );
         assert_eq!(
             stream_texts(live.runs_view_mut().unwrap()),
             vec!["before", "after"]
@@ -4321,14 +4411,24 @@ Buffer:
 
     // ── push_stream_line tests ──────────────────────────────────
 
-    /// Extract the text field from every stream line that carries a kind of
-    /// text, reasoning, stdout, or stderr.
+    /// Build a wire envelope and fail at the fixture if its payload is invalid.
+    fn test_stream_record(event: serde_json::Value) -> serde_json::Value {
+        let record = serde_json::json!({
+            "ts": 1, "seq": 1,
+            "corr_id": "r:run:s:agent:k:2.a3f1:x:b:y:agent",
+            "event": event
+        });
+        assert!(gremlins::log_record::LogRecord::from_value(&record).is_ok());
+        record
+    }
+
+    /// Extract text from retained text, reasoning, stdout, and stderr lines.
     fn stream_texts(view: &RunsView) -> Vec<String> {
         view.stream_lines
             .iter()
             .filter_map(|line| {
                 let obj = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                let kind = classify_stream_value(&obj)?;
+                let kind = classify_display_value(&obj)?;
                 match kind.as_str() {
                     "text" | "reasoning" | "stdout" | "stderr" => {
                         Some(obj.get("text")?.as_str()?.to_string())
@@ -4373,14 +4473,18 @@ Buffer:
         ] {
             let mut v = RunsView::new();
             v.push_stream_line(
-                serde_json::json!({"type":"exec_output","is_stderr":is_stderr,"text":text})
+                test_stream_record(serde_json::json!({"type":"exec_output","is_stderr":is_stderr,"text":text,"ts":"now"}))
                     .to_string(),
             );
             assert_eq!(v.stream_lines.len(), expected.len(), "{case}");
             assert_eq!(stream_texts(&v), expected, "{case}");
             if let Some(kind) = first_kind {
                 let obj = serde_json::from_str::<serde_json::Value>(&v.stream_lines[0]).unwrap();
-                assert_eq!(classify_stream_value(&obj).as_deref(), Some(kind), "{case}");
+                assert_eq!(
+                    classify_display_value(&obj).as_deref(),
+                    Some(kind),
+                    "{case}"
+                );
             }
         }
     }
@@ -4412,7 +4516,9 @@ Buffer:
         ] {
             let mut v = RunsView::new();
             for text in chunks {
-                v.push_stream_line(serde_json::json!({"type":kind,"text":text}).to_string());
+                v.push_stream_line(
+                    test_stream_record(serde_json::json!({"type":kind,"text":text})).to_string(),
+                );
             }
             assert_eq!(v.stream_lines.len(), expected.len(), "{case}");
             assert_eq!(stream_texts(&v), expected, "{case}");
@@ -4442,11 +4548,15 @@ Buffer:
             let mut v = RunsView::new();
             if streamed {
                 v.push_stream_line(
-                    serde_json::json!({"type":"stream_chunk","text":text}).to_string(),
+                    test_stream_record(serde_json::json!({"type":"stream_chunk","text":text}))
+                        .to_string(),
                 );
             }
             v.push_stream_line(
-                serde_json::json!({"type":"done","text":text,"summary":summary}).to_string(),
+                test_stream_record(
+                    serde_json::json!({"type":"done","text":text,"summary":summary}),
+                )
+                .to_string(),
             );
             // One text line, the distinct summary, and the raw done line.
             assert_eq!(v.stream_lines.len(), 3, "{case}");
@@ -4467,13 +4577,229 @@ Buffer:
         }
     }
 
+    #[test]
+    fn watch_stream_identity_comes_only_from_record_corr_id() {
+        let mut frame = test_stream_record(serde_json::json!({
+            "type": "stream_chunk", "text": "hello"
+        }));
+        frame["corr_id"] = serde_json::json!("r:A:s:impl:k:2.a3f1:x:inv:q:t1:y:agent");
+        assert!(gremlins::log_record::LogRecord::from_value(&frame).is_ok());
+        assert_eq!(
+            stream_invocation(&frame),
+            Some(("A".into(), "impl".into(), "inv".into()))
+        );
+        assert_eq!(classify_stream_value(&frame).as_deref(), Some("text"));
+        frame["corr_id"] = serde_json::json!("r:B");
+        assert!(stream_invocation(&frame).is_none());
+    }
+
     fn push_invocation_stream(view: &mut RunsView, invocation: &str, kind: &str, text: &str) {
-        view.push_stream_line(
-            serde_json::json!({
-                "type": kind, "run_id": "run", "correlation_stage": "agent",
-                "stage_run_id": invocation, "text": text
-            })
-            .to_string(),
+        let mut record = test_stream_record(serde_json::json!({
+            "type": kind, "text": text, "summary": ""
+        }));
+        record["corr_id"] =
+            serde_json::json!(format!("r:run:s:agent:k:2.a3f1:x:{invocation}:y:agent"));
+        assert!(gremlins::log_record::LogRecord::from_value(&record).is_ok());
+        view.push_stream_line(record.to_string());
+    }
+
+    #[test]
+    fn bare_daemon_payloads_leave_stream_state_unchanged_but_envelopes_are_accepted() {
+        for kind in [
+            "stream_chunk",
+            "reasoning_chunk",
+            "exec_output",
+            "tool_output_chunk",
+            "tool_result",
+            "turn_complete",
+            "done",
+            "stream_reset",
+            "stage_boundary",
+        ] {
+            let mut view = RunsView::new();
+            push_invocation_stream(&mut view, "a", "stream_chunk", "A");
+            push_invocation_stream(&mut view, "b", "stream_chunk", "B");
+            push_invocation_stream(&mut view, "a", "stream_chunk", " continued");
+            let lines = view.stream_lines.clone();
+            let tail_kind = view.stream_tail_kind.clone();
+            let tail_open = view.stream_tail_open;
+            let agent_text = view.streamed_agent_text.clone();
+            let invocation = view.stream_invocation.clone();
+            let invocation_text = view.invocation_agent_text.clone();
+            let payload = serde_json::json!({
+                "type": kind, "text": "new output", "summary": "finished",
+                "id": "t1", "name": "Bash", "call": "Bash(echo)", "output": "tool output",
+                "is_stderr": false, "tool_calls": [],
+                "turn": 1, "stage": "implement", "stage_type": "agent", "active": true,
+                "ts": "now", "seq": 1,
+                "corr_id": "r:run:s:agent:k:2.a3f1:x:b:y:agent"
+            });
+
+            view.push_stream_line(payload.to_string());
+            assert_eq!(view.stream_lines, lines, "{kind}: buffer");
+            assert_eq!(view.stream_tail_kind, tail_kind, "{kind}: tail kind");
+            assert_eq!(view.stream_tail_open, tail_open, "{kind}: tail open");
+            assert_eq!(
+                view.streamed_agent_text, agent_text,
+                "{kind}: accumulated text"
+            );
+            assert_eq!(view.stream_invocation, invocation, "{kind}: identity");
+            assert_eq!(
+                view.invocation_agent_text, invocation_text,
+                "{kind}: siblings"
+            );
+
+            view.push_stream_line(test_stream_record(payload).to_string());
+            assert!(
+                view.stream_lines.len() > lines.len(),
+                "{kind}: envelope accepted"
+            );
+            assert_eq!(
+                view.stream_invocation,
+                Some(("run".into(), "agent".into(), "b".into())),
+                "{kind}: envelope identity"
+            );
+            match kind {
+                "stream_chunk" => assert_eq!(view.streamed_agent_text, "Bnew output"),
+                "stream_reset" => assert!(view.streamed_agent_text.is_empty()),
+                "done" => {
+                    assert_eq!(view.streamed_agent_text, "B");
+                    assert!(!stream_texts(&view).contains(&"new output".to_string()));
+                    assert!(view
+                        .stream_lines
+                        .iter()
+                        .any(|line| line == "── summary: finished"));
+                    let done: serde_json::Value =
+                        serde_json::from_str(view.stream_lines.back().unwrap()).unwrap();
+                    assert_eq!(classify_display_value(&done).as_deref(), Some("done"));
+                }
+                _ => assert_eq!(view.streamed_agent_text, "B"),
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_record_identities_preserve_stream_state() {
+        let mut view = RunsView::new();
+        push_invocation_stream(&mut view, "a", "stream_chunk", "before");
+        let lines = view.stream_lines.clone();
+        let invocation = view.stream_invocation.clone();
+        let siblings = view.invocation_agent_text.clone();
+        let line = r#"{"ts":1,"seq":1,"corr_id":"r:run:s:agent:x:a:y:agent","corr_id":"r:run:s:agent:x:b:y:agent","event":{"type":"stream_chunk","text":"wrong identity"}}"#;
+        assert!(gremlins::log_record::LogRecord::decode(line).is_err());
+        view.push_stream_line(line.into());
+        assert_eq!(view.stream_lines, lines);
+        assert_eq!(view.stream_invocation, invocation);
+        assert_eq!(view.invocation_agent_text, siblings);
+        assert_eq!(view.streamed_agent_text, "before");
+        assert!(view.stream_tail_open);
+        push_invocation_stream(&mut view, "a", "stream_chunk", "after");
+        assert_eq!(stream_texts(&view), vec!["beforeafter"]);
+    }
+
+    #[test]
+    fn invalid_envelopes_preserve_every_stream_state_field() {
+        let valid = test_stream_record(serde_json::json!({
+            "type": "stream_chunk", "text": "must not appear"
+        }));
+        let mut cases = vec![serde_json::json!({"event": valid["event"]})];
+        for field in ["ts", "seq", "corr_id"] {
+            let mut record = valid.clone();
+            record.as_object_mut().unwrap().remove(field);
+            cases.push(record);
+        }
+        let mut malformed = valid.clone();
+        malformed["corr_id"] = serde_json::json!("not-a-correlation-id");
+        cases.push(malformed);
+        for event in [
+            serde_json::json!({"type": "stream_chunk"}),
+            serde_json::json!({"type": "stream_chunk", "text": 7}),
+            serde_json::json!({"type": "tool_result", "id": "t1", "name": "Bash", "output": "missing call"}),
+            serde_json::json!({"type": "done", "text": "missing summary"}),
+        ] {
+            let mut record = valid.clone();
+            record["event"] = event;
+            cases.push(record);
+        }
+        for record in cases {
+            let mut view = RunsView::new();
+            push_invocation_stream(&mut view, "a", "stream_chunk", "A");
+            push_invocation_stream(&mut view, "b", "stream_chunk", "B");
+            push_invocation_stream(&mut view, "a", "stream_chunk", " continued");
+            view.watch_pending = true;
+            view.watch_execution = Some(LiveExecution {
+                run_id: "run".into(),
+                stage: "agent".into(),
+                stage_type: "agent".into(),
+                stage_run_id: "a".into(),
+            });
+            let lines = view.stream_lines.clone();
+            let tail_kind = view.stream_tail_kind.clone();
+            let tail_open = view.stream_tail_open;
+            let agent_text = view.streamed_agent_text.clone();
+            let invocation = view.stream_invocation.clone();
+            let siblings = view.invocation_agent_text.clone();
+            let pending = view.watch_pending;
+            let execution = view.watch_execution.clone();
+            assert!(!siblings.is_empty());
+            assert!(gremlins::log_record::LogRecord::from_value(&record).is_err());
+            assert_eq!(classify_stream_value(&record), None, "{record}");
+            view.push_stream_line(record.to_string());
+            assert_eq!(view.stream_lines, lines, "{record}: lines");
+            assert_eq!(view.stream_tail_kind, tail_kind, "{record}: tail kind");
+            assert_eq!(view.stream_tail_open, tail_open, "{record}: tail open");
+            assert_eq!(view.streamed_agent_text, agent_text, "{record}: text");
+            assert_eq!(view.stream_invocation, invocation, "{record}: identity");
+            assert_eq!(view.invocation_agent_text, siblings, "{record}: siblings");
+            assert_eq!(view.watch_pending, pending, "{record}: pending");
+            assert_eq!(view.watch_execution, execution, "{record}: execution");
+        }
+    }
+
+    #[test]
+    fn stage_less_invocations_keep_sibling_reconciliation_and_resets_isolated() {
+        let mut view = RunsView::new();
+        let identity = |invocation: &str| Some(("run".into(), String::new(), invocation.into()));
+        let push = |view: &mut RunsView, invocation: &str, kind: &str, text: &str| {
+            let mut record = test_stream_record(serde_json::json!({
+                "type": kind, "text": text, "summary": ""
+            }));
+            record["corr_id"] = serde_json::json!(format!("r:run:x:{invocation}:y:agent"));
+            assert!(gremlins::log_record::LogRecord::from_value(&record).is_ok());
+            assert_eq!(stream_invocation(&record), identity(invocation));
+            view.push_stream_line(record.to_string());
+            assert_eq!(view.stream_invocation, identity(invocation));
+        };
+        push(&mut view, "a", "stream_chunk", "A1");
+        push(&mut view, "b", "stream_chunk", "B1");
+        push(&mut view, "a", "stream_chunk", "A2");
+        push(&mut view, "a", "stream_chunk", "A3");
+        push(&mut view, "b", "stream_chunk", "B2");
+        assert_eq!(stream_texts(&view), vec!["A1", "B1", "A2A3", "B2"]);
+        push(&mut view, "a", "done", "A1A2A3");
+        assert_eq!(view.streamed_agent_text, "A1A2A3");
+        push(&mut view, "b", "stream_reset", "");
+        assert!(view.streamed_agent_text.is_empty());
+        assert_eq!(
+            view.invocation_agent_text
+                .get(&identity("a"))
+                .map(String::as_str),
+            Some("A1A2A3")
+        );
+        push(&mut view, "a", "done", "A1A2A3");
+        push(&mut view, "b", "done", "B fresh");
+        assert_eq!(
+            stream_texts(&view),
+            vec!["A1", "B1", "A2A3", "B2", "B fresh"]
+        );
+        assert_eq!(view.streamed_agent_text, "B fresh");
+        push(&mut view, "a", "stream_reset", "");
+        assert!(view.streamed_agent_text.is_empty());
+        push(&mut view, "b", "done", "B fresh");
+        push(&mut view, "a", "done", "A fresh");
+        assert_eq!(
+            stream_texts(&view),
+            vec!["A1", "B1", "A2A3", "B2", "B fresh", "A fresh"]
         );
     }
 
@@ -4540,11 +4866,14 @@ Buffer:
     fn push_stream_line_stream_reset_clears_accumulated_agent_text() {
         let mut v = RunsView::new();
         v.push_stream_line(
-            serde_json::json!({"type":"stream_chunk","text":"some agent text"}).to_string(),
+            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"some agent text"}))
+                .to_string(),
         );
         assert_eq!(v.streamed_agent_text, "some agent text");
 
-        v.push_stream_line(serde_json::json!({"type":"stream_reset"}).to_string());
+        v.push_stream_line(
+            test_stream_record(serde_json::json!({"type":"stream_reset"})).to_string(),
+        );
         assert_eq!(v.streamed_agent_text, "");
 
         // The stream_reset line itself is retained in the buffer.
@@ -4555,11 +4884,13 @@ Buffer:
     fn plain_line_interrupts_streamed_text() {
         let mut view = RunsView::new();
         view.push_stream_line(
-            serde_json::json!({"type":"stream_chunk","text":"before"}).to_string(),
+            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"before"}))
+                .to_string(),
         );
         view.push_stream_line("plain diagnostic".to_string());
         view.push_stream_line(
-            serde_json::json!({"type":"stream_chunk","text":"after\n"}).to_string(),
+            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"after\n"}))
+                .to_string(),
         );
         assert_eq!(view.stream_lines.len(), 3);
         assert_eq!(view.stream_lines[1], "plain diagnostic");
@@ -4577,7 +4908,10 @@ Buffer:
     #[test]
     fn push_stream_line_clear_stream_resets_all_state() {
         let mut v = RunsView::new();
-        v.push_stream_line(serde_json::json!({"type":"stream_chunk","text":"hello"}).to_string());
+        v.push_stream_line(
+            test_stream_record(serde_json::json!({"type":"stream_chunk","text":"hello"}))
+                .to_string(),
+        );
         v.push_stream_line("msg".to_string());
         assert!(!v.stream_lines.is_empty());
         assert!(!v.streamed_agent_text.is_empty());
@@ -4607,32 +4941,32 @@ Buffer:
             ),
             (
                 "exec_output_stdout",
-                serde_json::json!({"type":"exec_output","is_stderr":false,"text":"out"}),
+                serde_json::json!({"type":"exec_output","is_stderr":false,"text":"out","ts":"now"}),
                 "stdout",
             ),
             (
                 "exec_output_stderr",
-                serde_json::json!({"type":"exec_output","is_stderr":true,"text":"err"}),
+                serde_json::json!({"type":"exec_output","is_stderr":true,"text":"err","ts":"now"}),
                 "stderr",
             ),
             (
                 "tool_output_chunk",
-                serde_json::json!({"type":"tool_output_chunk","id":"t1","name":"Bash","text":"output"}),
+                serde_json::json!({"type":"tool_output_chunk","id":"t1","name":"Bash","call":"Bash(echo)","text":"output"}),
                 "tool_output",
             ),
             (
                 "tool_result",
-                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","output":"result"}),
+                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","call":"Bash(echo)","output":"result"}),
                 "tool_result",
             ),
             (
                 "turn_complete",
-                serde_json::json!({"type":"turn_complete","turn":1}),
+                serde_json::json!({"type":"turn_complete","turn":1,"text":"done","tool_calls":[]}),
                 "turn_complete",
             ),
             (
                 "done",
-                serde_json::json!({"type":"done","text":"done"}),
+                serde_json::json!({"type":"done","text":"done","summary":""}),
                 "done",
             ),
             (
@@ -4646,11 +4980,51 @@ Buffer:
                 "stage_boundary",
             ),
         ] {
+            assert_eq!(classify_stream_value(&value), None, "{case}: bare payload");
             assert_eq!(
-                classify_stream_value(&value).as_deref(),
+                classify_stream_value(&test_stream_record(value.clone())).as_deref(),
                 Some(expected),
-                "{case}"
+                "{case}: envelope"
             );
+            assert_eq!(
+                classify_display_value(&value).as_deref(),
+                Some(expected),
+                "{case}: internal display"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_classifier_notices_break_coalescing_but_invalid_envelopes_do_not() {
+        for kind in [
+            "lagged",
+            "reconnecting",
+            "reconnected",
+            "transport_error",
+            "error",
+        ] {
+            let notice = serde_json::json!({"type": kind, "message": "connection changed"});
+            assert_eq!(classify_stream_value(&notice).as_deref(), Some(kind));
+            let mut view = RunsView::new();
+            push_invocation_stream(&mut view, "a", "stream_chunk", "before");
+            let mut malformed = notice.clone();
+            malformed["event"] = serde_json::Value::Null;
+            assert_eq!(classify_stream_value(&malformed), None);
+            view.push_stream_line(malformed.to_string());
+            assert_eq!(view.stream_lines.len(), 1);
+            assert!(view.stream_tail_open);
+            view.push_stream_line(notice.to_string());
+            assert!(!view.stream_tail_open);
+            assert_eq!(view.stream_tail_kind, None);
+            push_invocation_stream(&mut view, "a", "stream_chunk", "after");
+            assert_eq!(stream_texts(&view), vec!["before", "after"]);
+            let retained: serde_json::Value = serde_json::from_str(&view.stream_lines[1]).unwrap();
+            assert_eq!(retained, notice);
+            let display_kind = match kind {
+                "error" | "transport_error" => None,
+                _ => Some(kind),
+            };
+            assert_eq!(classify_display_value(&retained).as_deref(), display_kind);
         }
     }
 

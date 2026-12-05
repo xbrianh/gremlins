@@ -278,7 +278,7 @@ impl Trace {
             let id = stage_run(event);
             assert!(!id.is_empty(), "{name}: empty stage run");
             assert_kind!(event, {
-                "type": "stage_boundary", "id": self.run, "stage": name,
+                "type": "stage_boundary", "stage": name,
                 "stage_run_id": id, "stage_type": kind, "active": active
             });
             let route = (event.corr_id().run(), event.corr_id().stage());
@@ -455,7 +455,7 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
     let events = fx.success().await;
     let transition = single(&events.select(is_transition));
     assert_kind!(transition, {
-        "type": "stage_transition", "id": &fx.trace.run, "stage": OUTER, "sub_stage": "leaf"
+        "type": "stage_transition", "stage": OUTER, "sub_stage": "leaf"
     });
     let leaf_events = events.drain(&mut leaf);
     let pair = leaf_events.stage_pair("leaf", "exec");

@@ -147,9 +147,9 @@ where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<Opened, String>> + Send + 'static,
 {
-    let identity = run.clone();
+    let request = json!({"id": run});
     spawn_with_terminal(run, initial, opener, move |frame| {
-        is_terminal(&identity, frame)
+        subscription_terminal(&request, frame)
     })
 }
 
@@ -280,37 +280,37 @@ pub(crate) fn subscription_terminal(request: &Value, frame: &Value) -> bool {
     let Some(run) = request["id"].as_str() else {
         return false;
     };
-    if frame["run_id"].as_str().or_else(|| frame["id"].as_str()) != Some(run) {
+    let Ok(record) = gremlins::log_record::LogRecord::from_value(frame) else {
+        return false;
+    };
+    if record.corr_id.run() != Some(run) {
         return false;
     }
-    if is_terminal(run, frame) {
+    if record_is_terminal(&record) {
         return true;
     }
     // Name-only stage subscriptions follow retries; exact invocations end once.
     let Some(invocation) = request["stage_run_id"].as_str() else {
         return false;
     };
-    frame["type"] == "stage_boundary"
-        && frame["active"].as_bool() == Some(false)
-        && frame["id"].as_str() == Some(run)
-        && frame["stage_run_id"] == invocation
-        && request["stage"]
-            .as_str()
-            .is_none_or(|stage| frame["stage"] == stage)
-        && frame["correlation_stage"]
-            .as_str()
-            .is_none_or(|stage| Some(stage) == frame["stage"].as_str())
+    matches!(&record.event, gremlins::events::EventKind::StageBoundary {
+        stage, stage_run_id, active: false, ..
+    } if stage_run_id == invocation
+        && record.corr_id.stage_run_id() == Some(invocation)
+        && request["stage"].as_str().is_none_or(|wanted| stage == wanted)
+        && record.corr_id.stage().is_none_or(|identity| identity == stage))
 }
 
-fn is_terminal(run: &str, frame: &Value) -> bool {
-    let terminal = match frame["type"].as_str() {
-        Some("run_completed" | "run_failed" | "run_stopped" | "run_removed") => true,
-        Some("ended") => ["correlation_turn", "turn", "chat_turn"]
-            .iter()
-            .all(|key| frame[*key].is_null()),
+fn record_is_terminal(record: &gremlins::log_record::LogRecord) -> bool {
+    use gremlins::events::EventKind;
+    match &record.event {
+        EventKind::RunCompleted { .. }
+        | EventKind::RunFailed { .. }
+        | EventKind::RunStopped { .. }
+        | EventKind::RunRemoved { .. } => true,
+        EventKind::Ended { .. } => record.corr_id.turn_token().is_none(),
         _ => false,
-    };
-    terminal && frame["run_id"].as_str().or_else(|| frame["id"].as_str()) == Some(run)
+    }
 }
 
 #[cfg(test)]

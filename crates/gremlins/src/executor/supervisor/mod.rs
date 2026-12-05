@@ -217,7 +217,9 @@ async fn handle_connection(
                     {
                         continue;
                     }
-                    let value = serde_json::to_value(kind).unwrap_or(serde_json::Value::Null);
+                    let value =
+                        serde_json::to_value(crate::log_record::LogRecordRef::from(&dispatch))
+                            .unwrap_or(serde_json::Value::Null);
                     if event_writer.write_json_line(&value).await.is_err() {
                         break;
                     }

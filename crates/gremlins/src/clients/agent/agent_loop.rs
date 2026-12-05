@@ -254,7 +254,6 @@ impl LoopState {
         // parent run's id and would otherwise duplicate the parent's dumps).
         if !nested {
             self.route.emit(EventKind::PromptRequest {
-                id: self.event_payload_id.clone(),
                 json: serde_json::to_string_pretty(&builder).unwrap_or_default(),
             });
         }
@@ -600,7 +599,6 @@ impl LoopState {
                 cancel,
                 &mut *self.conv,
                 &mut self.interactive,
-                &self.event_payload_id,
                 &self.route,
                 step,
             )
@@ -621,7 +619,6 @@ impl LoopState {
                 cancel,
                 &mut *self.conv,
                 &mut self.interactive,
-                &self.event_payload_id,
                 &self.route,
                 std::mem::take(&mut self.pending_inbox_step),
             )
@@ -1387,7 +1384,6 @@ pub(crate) async fn run_agent_loop_core(
                 .map(|ts| (ts.prompt_tokens, ts.cached_input_tokens))
                 .unwrap_or((None, None));
             state.route.emit(EventKind::TokenUsage {
-                id: state.event_payload_id.clone(),
                 usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
                 cost_usd: None,
                 last_prompt_tokens: last_prompt,

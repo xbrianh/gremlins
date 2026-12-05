@@ -317,7 +317,6 @@ impl App {
 
     /// Update state when a run starts. If a placeholder was already inserted
     /// by an early `TokenUsage` event, merge into it instead of overwriting.
-    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_started(&mut self, id: String, definition: String, stage: String) {
         use std::collections::hash_map::Entry;
         match self.active_runs.entry(id) {
@@ -353,19 +352,21 @@ impl App {
     }
 
     /// Update state when a run completes.
-    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_completed(&mut self, id: String) {
         self.update_run_status(&id, "done");
     }
 
+    /// Update state when a run is stopped by the operator.
+    pub fn on_run_stopped(&mut self, id: String) {
+        self.update_run_status(&id, "stopped");
+    }
+
     /// Update state when a run fails.
-    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_failed(&mut self, id: String) {
         self.update_run_status(&id, "failed");
     }
 
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
-    // TODO: rewire when the TUI run list is rebuilt from CorrId.
     pub fn on_run_removed(&mut self, id: &str) {
         self.active_runs.remove(id);
         self.live_executions
@@ -1036,8 +1037,8 @@ mod tests {
     }
 
     fn boundary(id: &str, active: bool) -> serde_json::Value {
-        serde_json::json!({"type":"stage_boundary","run_id":"run","stage":"work",
-            "stage_type":"exec","stage_run_id":id,"active":active})
+        serde_json::json!({"ts":0,"seq":1,"corr_id":"r:run","event":{"type":"stage_boundary","stage":"work",
+            "stage_type":"exec","stage_run_id":id,"active":active}})
     }
 
     #[test]
@@ -1058,9 +1059,8 @@ mod tests {
         for kind in ["lagged", "reconnecting", "reconnected"] {
             // Even boundary-shaped metadata cannot add or remove an invocation.
             for active in [false, true] {
-                let mut frame = boundary("turn", active);
-                frame["type"] = kind.into();
-                frame["id"] = "run".into();
+                let frame = serde_json::json!({"type":kind,"id":"run","run_id":"run","stage":"work",
+                    "stage_type":"exec","stage_run_id":"turn","active":active});
                 app.observe_lifecycle_frame(&frame);
                 assert_eq!(app.watch_ids(), rows);
                 assert_eq!(app.live_executions.len(), 1);
@@ -1150,13 +1150,13 @@ mod tests {
                 .insert("run".into(), super::ActiveRun::new("running"));
             for (stage, id) in [("review", "review-1"), ("build", "build-1")] {
                 let mut start = boundary(id, true);
-                start["stage"] = serde_json::json!(stage);
-                start["stage_type"] = serde_json::json!(stage_type);
+                start["event"]["stage"] = serde_json::json!(stage);
+                start["event"]["stage_type"] = serde_json::json!(stage_type);
                 app.observe_lifecycle_frame(&start);
             }
             let mut repeat = boundary("repeat", true);
-            repeat["stage"] = serde_json::json!("build");
-            repeat["stage_type"] = serde_json::json!(stage_type);
+            repeat["event"]["stage"] = serde_json::json!("build");
+            repeat["event"]["stage_type"] = serde_json::json!(stage_type);
             app.observe_lifecycle_frame(&repeat);
             assert_eq!(app.live_executions.len(), 3);
             let rows = app.watch_ids();
@@ -1187,16 +1187,16 @@ mod tests {
             let (key, pinned) = &selections[1];
             app.select_composer(pinned.clone());
             let mut end = boundary("review-1", false);
-            end["stage"] = serde_json::json!("review");
+            end["event"]["stage"] = serde_json::json!("review");
             app.observe_lifecycle_frame(&end);
             assert_eq!(app.watch_selection.as_ref(), Some(key));
-            end["stage"] = serde_json::json!("build");
-            end["stage_run_id"] = serde_json::json!("build-1");
+            end["event"]["stage"] = serde_json::json!("build");
+            end["event"]["stage_run_id"] = serde_json::json!("build-1");
             app.observe_lifecycle_frame(&end);
             let mut replacement = end.clone();
-            replacement["active"] = serde_json::json!(true);
-            replacement["stage_run_id"] = serde_json::json!("replacement");
-            replacement["stage_type"] = serde_json::json!(stage_type);
+            replacement["event"]["active"] = serde_json::json!(true);
+            replacement["event"]["stage_run_id"] = serde_json::json!("replacement");
+            replacement["event"]["stage_type"] = serde_json::json!(stage_type);
             app.observe_lifecycle_frame(&replacement);
             app.observe_lifecycle_frame(&end); // delayed end cannot remove replacement
             let execution = app
@@ -1214,11 +1214,11 @@ mod tests {
     }
 
     #[test]
-    fn output_and_legacy_boundaries_do_not_establish_liveness() {
+    fn bare_output_and_boundary_payloads_do_not_establish_liveness() {
         let mut app = super::App::new();
         app.observe_lifecycle_frame(&serde_json::json!({"type":"exec_output", "run_id":"run", "stage":"work", "stage_run_id":"output"}));
-        let mut legacy = boundary("legacy", true);
-        legacy.as_object_mut().unwrap().remove("stage_run_id");
+        let legacy = serde_json::json!({"type":"stage_boundary", "run_id":"run",
+            "stage":"work", "stage_type":"exec", "active":true});
         app.observe_lifecycle_frame(&legacy);
         assert!(app.live_executions.is_empty());
     }
@@ -1444,7 +1444,7 @@ mod tests {
         let mut children = Vec::new();
         for (run, id) in [("a", "z"), ("a", "a"), ("orphan", "z"), ("orphan", "a")] {
             let mut frame = boundary(id, true);
-            frame["run_id"] = serde_json::json!(run);
+            frame["corr_id"] = serde_json::json!(format!("r:{run}"));
             app.observe_lifecycle_frame(&frame);
             children.push(
                 app.live_executions

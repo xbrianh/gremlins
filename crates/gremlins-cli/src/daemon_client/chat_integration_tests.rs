@@ -109,9 +109,10 @@ impl Fixture {
     }
     async fn chunk(&mut self, reader: &mpsc::Sender<Value>, run: &str, turn: &str) {
         reader
-            .send(json!({"type":"stream_chunk", "text":"early", "run_id":run,
-            "stage_type":"agent", "stage_run_id":"execution", "correlation_turn":turn,
-            "turn":"lower-priority", "chat_turn":"lowest-priority"}))
+            .send(
+                json!({"ts":1, "seq":1, "corr_id":format!("r:{run}:x:execution:q:{turn}:y:agent"),
+                "event":{"type":"stream_chunk", "text":"early"}}),
+            )
             .await
             .unwrap();
         let SessionEvent::Chat((event, actual_turn, execution)) = self.event().await else {
@@ -169,14 +170,12 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
                 Some(super::ChatRoute::Discontinuity { run_id }))) if run_id == "reserved"));
     }
     reader
-        .send(json!({"type":"done", "run_id":"other", "text":"foreign"}))
+        .send(json!({"ts":1, "seq":1, "corr_id":"r:other", "event":{"type":"stream_chunk", "text":"foreign"}}))
         .await
         .unwrap();
     reader
-        .send(
-            json!({"type":"stream_chunk", "text":"fallback", "run_id":"reserved",
-        "turn":"one"}),
-        )
+        .send(json!({"ts":1, "seq":1, "corr_id":"r:reserved:q:one",
+                "event":{"type":"stream_chunk", "text":"fallback"}}))
         .await
         .unwrap();
     assert!(matches!(f.event().await,
@@ -220,7 +219,7 @@ async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity()
             .try_send(SessionEvent::Raw(json!({"type":"filler"})))
             .unwrap();
     }
-    old.send(json!({"type":"stream_chunk", "text":"obsolete", "run_id":"reserved"}))
+    old.send(json!({"ts":1, "seq":1, "corr_id":"r:reserved", "event":{"type":"stream_chunk", "text":"obsolete"}}))
         .await
         .unwrap();
     ack(reply, "confirmed");
@@ -298,7 +297,7 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
         .open_watch_async(json!("watch"), "run".into(), None, None);
     let opening = bounded(f.opens.recv()).await.unwrap();
     let (tx, rx) = mpsc::channel(2);
-    tx.send(json!({"type":"stream_chunk", "run_id":"run", "text":"hello"}))
+    tx.send(json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stream_chunk", "text":"hello"}}))
         .await
         .unwrap();
     opening

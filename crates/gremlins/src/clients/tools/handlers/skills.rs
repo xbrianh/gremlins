@@ -65,7 +65,6 @@ pub(crate) async fn load_skill_invoke(ctx: &AgentLoopRuntime, args: &serde_json:
     // invocation argument, in case find_skill resolved an alias.
     ctx.route
         .emit_async(EventKind::SkillLoaded {
-            id: ctx.event_payload_id.clone(),
             name: loaded.skill.name.clone(),
         })
         .await;

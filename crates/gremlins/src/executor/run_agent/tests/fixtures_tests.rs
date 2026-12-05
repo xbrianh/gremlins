@@ -23,7 +23,6 @@ fn emit_usage(params: &RunParams, usage: UsageStats) {
     emit_corr_event(
         &params.output_corr_id,
         EventKind::TokenUsage {
-            id: params.gremlin_id.clone().unwrap(),
             last_prompt_tokens: usage.prompt_tokens,
             last_cached_input_tokens: usage.cached_input_tokens,
             usage,
@@ -41,6 +40,7 @@ fn completed(text: &str, usage: Option<UsageStats>) -> CompletedRun {
 
 pub(super) enum UsageMode {
     Command(bool),
+    Foreign,
     Native(Option<InputRegistry>),
     Reported,
     Capture,
@@ -143,6 +143,17 @@ impl Backend for UsageBackend {
         }
         let succeeds = matches!(self.outcome, CmdOutcome::Success);
         match self.mode {
+            UsageMode::Foreign => {
+                emit_corr_event(
+                    &CorrId::new().with_run("another-run"),
+                    EventKind::TokenUsage {
+                        usage: prompt_usage(9999),
+                        last_prompt_tokens: Some(9999),
+                        last_cached_input_tokens: None,
+                        cost_usd: None,
+                    },
+                );
+            }
             UsageMode::Command(true) => {
                 let snapshots = [cmd_usage(1, 5, 2, 1), cmd_usage(2, 11, 7, 3)];
                 for usage in snapshots.into_iter().skip(usize::from(succeeds)) {
@@ -202,7 +213,7 @@ impl Backend for UsageBackend {
 
     fn name(&self) -> &'static str {
         match self.mode {
-            UsageMode::Command(_) => "cmd",
+            UsageMode::Command(_) | UsageMode::Foreign => "cmd",
             _ => "unknown",
         }
     }

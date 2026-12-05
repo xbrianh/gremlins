@@ -95,6 +95,11 @@ impl LogRecord {
         serde_json::to_string(&LogRecordRef::from(event))
     }
 
+    /// Decode a JSON value, validating both correlation identity and payload.
+    pub fn from_value(value: &serde_json::Value) -> serde_json::Result<Self> {
+        Self::deserialize(value)
+    }
+
     /// Decode a JSON record, validating both correlation identity and payload.
     pub fn decode(line: &str) -> serde_json::Result<Self> {
         serde_json::from_str(line)
@@ -121,6 +126,61 @@ mod corr_id_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_value_matches_decode() {
+        for context in [false, true] {
+            let mut value = serde_json::json!({
+                "ts": 1234, "seq": 42,
+                "corr_id": CorrId::new().with_run("record-test").with_stage("stage").to_string(),
+                "event": {"type": "log_line", "line": "quotes: \" newline:\n Unicode: λ"}
+            });
+            if context {
+                value["model"] = "test-model".into();
+                value["task_kind"] = "review".into();
+            }
+            let original = value.clone();
+            let record = LogRecord::from_value(&value).unwrap();
+            let decoded = LogRecord::decode(&value.to_string()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&record).unwrap(),
+                serde_json::to_value(decoded).unwrap()
+            );
+            assert_eq!(value, original);
+        }
+    }
+
+    #[test]
+    fn from_value_rejects_invalid_flat_records_like_decode() {
+        let valid = serde_json::json!({
+            "ts": 1, "seq": 1,
+            "corr_id": CorrId::new().with_run("record-test").to_string(),
+            "event": {"type": "log_line", "line": "hello"}
+        });
+        let mut invalid = vec![serde_json::Value::Null, serde_json::json!({})];
+        for field in ["ts", "seq", "corr_id", "event"] {
+            let mut value = valid.clone();
+            value.as_object_mut().unwrap().remove(field);
+            invalid.push(value);
+        }
+        for (field, bad) in [
+            ("ts", serde_json::json!(-1)),
+            ("seq", serde_json::json!("1")),
+            ("corr_id", serde_json::json!("not-a-corr-id")),
+            ("model", serde_json::json!(42)),
+            ("task_kind", serde_json::json!(false)),
+            ("event", serde_json::json!({"type": "unknown"})),
+            ("event", serde_json::json!({"type": "log_line"})),
+        ] {
+            let mut value = valid.clone();
+            value[field] = bad;
+            invalid.push(value);
+        }
+        for value in invalid {
+            assert!(LogRecord::from_value(&value).is_err(), "{value}");
+            assert!(LogRecord::decode(&value.to_string()).is_err(), "{value}");
+        }
+    }
 
     #[test]
     fn for_run_selects_descendants_and_preserves_dispatch_metadata() {
@@ -195,7 +255,6 @@ mod tests {
         let prompt = DispatchEvent::new(
             corr.clone(),
             EventKind::PromptRequest {
-                id: "record-test".into(),
                 json: r#"{"messages":[]}"#.into(),
             },
         );

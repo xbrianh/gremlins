@@ -122,13 +122,9 @@ impl WatchSeeds {
         if subscription.is_some_and(|id| !self.seeds.contains_key(&id)) {
             return;
         }
-        if frame["type"] != "stage_boundary" {
-            return;
-        }
-        let Some(invocation) = super::protocol::invocation_from_frame(frame) else {
+        let Some((execution, _)) = super::app::lifecycle::boundary_from_frame(frame) else {
             return;
         };
-        let execution = LiveExecution::from(invocation);
         for seed in self.seeds.values_mut() {
             seed.observe(&execution);
         }
@@ -248,8 +244,10 @@ mod tests {
         active: bool,
     ) -> serde_json::Value {
         json!({
-            "type": "stage_boundary", "run_id": run_id, "stage": "work",
-            "stage_type": stage_type, "stage_run_id": stage_run_id, "active": active
+            "ts": 1, "seq": 1,
+            "corr_id": format!("r:{run_id}:s:work:k:2.a3f1:x:{stage_run_id}:y:{stage_type}"),
+            "event": {"type": "stage_boundary", "stage": "work",
+            "stage_type": stage_type, "stage_run_id": stage_run_id, "active": active}
         })
     }
 

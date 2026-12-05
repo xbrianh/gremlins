@@ -1,4 +1,8 @@
 use super::*;
+use crate::log_record::LogRecord;
+fn record(frame: &Value) -> LogRecord {
+    LogRecord::decode(&frame.to_string()).unwrap()
+}
 use crate::events::{Bus, CorrId, ReceiverHalf, Subscriber, SubscriberRegistration};
 
 struct WatchFixture {
@@ -119,14 +123,14 @@ async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
         fixture.chunk(&corr, "live");
         let event = receive(&mut rx, "chunk").await;
         let live = fixture.frame(&event);
-        assert_eq!(live["type"], "stream_chunk");
-        assert_eq!(live["text"], "live");
+        assert_eq!(live["event"]["type"], "stream_chunk");
+        assert_eq!(live["event"]["text"], "live");
         assert!(live.get("sequence").is_none());
-        assert_eq!(live.get("stage_type").and_then(Value::as_str), stage_type);
-        assert_eq!(live["run_id"], "running-watch");
-        assert_eq!(live["stage"], "worker");
-        assert_eq!(live["stage_run_id"], "one");
-        assert_eq!(live["correlation_turn"], "caller-turn");
+        assert_eq!(record(&live).corr_id.stage_type(), stage_type);
+        assert_eq!(record(&live).corr_id.run().unwrap(), "running-watch");
+        assert_eq!(record(&live).corr_id.stage().unwrap(), "worker");
+        assert_eq!(record(&live).corr_id.stage_run_id().unwrap(), "one");
+        assert_eq!(record(&live).corr_id.turn_token().unwrap(), "caller-turn");
         for unrelated in [
             untyped.clone().with_stage("other"),
             untyped.clone().with_stage_run_id("two"),
@@ -159,10 +163,10 @@ async fn watch_untyped_tool_preserves_tool_and_run_identity() {
     );
     let event = receive(&mut rx, "tool result").await;
     let frame = fixture.frame(&event);
-    assert_eq!(frame["id"], "tool-42");
-    assert_eq!(frame["run_id"], "unknown-watch");
-    assert_eq!(frame["stage_run_id"], "one");
-    assert_eq!(frame["correlation_turn"], "turn");
+    assert_eq!(frame["event"]["id"], "tool-42");
+    assert_eq!(record(&frame).corr_id.run().unwrap(), "unknown-watch");
+    assert_eq!(record(&frame).corr_id.stage_run_id().unwrap(), "one");
+    assert_eq!(record(&frame).corr_id.turn_token().unwrap(), "turn");
     assert!(frame.get("stage_type").is_none());
 }
 
@@ -176,7 +180,6 @@ async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
         fixture.emit(
             &corr.clone().with_stage_type("agent"),
             EventKind::StageBoundary {
-                id: "closed-watch".into(),
                 stage: "worker".into(),
                 stage_run_id: "one".into(),
                 stage_type: "exec".into(),
@@ -185,7 +188,7 @@ async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
         );
         let event = receive(&mut rx, "boundary").await;
         assert_eq!(event.corr_id().stage_type(), Some("agent"));
-        assert_eq!(fixture.frame(&event)["stage_type"], "exec");
+        assert_eq!(fixture.frame(&event)["event"]["stage_type"], "exec");
         fixture.chunk(&corr, "unclassified");
         let event = receive(&mut rx, "chunk").await;
         assert!(fixture.frame(&event).get("stage_type").is_none());
@@ -196,18 +199,12 @@ async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
 async fn watch_boundaries_never_supply_missing_corr_type() {
     let filter = CorrId::new().with_run("metadata-watch");
     let corr = filter.clone().with_stage("worker").with_stage_run_id("one");
-    for (run, stage, invocation) in [
-        ("metadata-watch", "worker", "one"),
-        ("other", "worker", "one"),
-        ("metadata-watch", "container", "one"),
-        ("metadata-watch", "worker", "other"),
-    ] {
+    for (stage, invocation) in [("worker", "one"), ("container", "one"), ("worker", "other")] {
         let fixture = WatchFixture::new(filter.clone());
         let (_sub, mut rx) = fixture.subscribe(16);
         fixture.emit(
             &corr,
             EventKind::StageBoundary {
-                id: run.into(),
                 stage: stage.into(),
                 stage_run_id: invocation.into(),
                 stage_type: "agent".into(),
@@ -216,12 +213,7 @@ async fn watch_boundaries_never_supply_missing_corr_type() {
         );
         let event = receive(&mut rx, "boundary").await;
         assert!(event.corr_id().stage_type().is_none());
-        // Valid boundaries retain their payload type; mismatched run ids are rejected.
-        if run == "metadata-watch" {
-            assert_eq!(fixture.frame(&event)["stage_type"], "agent");
-        } else {
-            assert!(watch_frame(&event, &filter).is_none());
-        }
+        assert_eq!(fixture.frame(&event)["event"]["stage_type"], "agent");
         fixture.chunk(&corr, "chunk");
         let event = receive(&mut rx, "chunk").await;
         assert!(fixture.frame(&event).get("stage_type").is_none());
@@ -251,8 +243,8 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
         })
     );
     let chunk = read_watch_frame(&mut reader).await;
-    assert_eq!(chunk["type"], "stream_chunk");
-    assert_eq!(chunk["text"], "queued live chunk");
+    assert_eq!(chunk["event"]["type"], "stream_chunk");
+    assert_eq!(chunk["event"]["text"], "queued live chunk");
     assert!(chunk.get("sequence").is_none());
     drop(reader);
     tokio::time::timeout(std::time::Duration::from_secs(2), task)
@@ -311,8 +303,8 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
     assert!(watch_accepts(&log, &a));
     assert!(!forward_watch(&writer, &a, Recv::Event(log)).await.unwrap());
     assert_eq!(
-        read_watch_frame(&mut reader).await,
-        serde_json::json!({"type": "log_line", "line": "A log", "run_id": "watch-a"})
+        read_watch_frame(&mut reader).await["event"],
+        serde_json::json!({"type": "log_line", "line": "A log"})
     );
 
     let completion = receive(&mut rx, "A completion").await;
@@ -322,8 +314,8 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
         .await
         .unwrap());
     assert_eq!(
-        read_watch_frame(&mut reader).await,
-        serde_json::json!({"type": "run_completed", "exit_code": 0, "run_id": "watch-a"})
+        read_watch_frame(&mut reader).await["event"],
+        serde_json::json!({"type": "run_completed", "exit_code": 0})
     );
 }
 
@@ -385,10 +377,10 @@ async fn watch_dot_descendants_route_multiline_logs_and_chunks_without_ending_pa
                     .await
                     .unwrap());
                 let frame = read_watch_frame(&mut reader).await;
-                assert_eq!(frame["type"], kind);
-                assert_eq!(frame["run_id"], *run);
+                assert_eq!(frame["event"]["type"], kind);
+                assert_eq!(record(&frame).corr_id.run().unwrap(), *run);
                 assert_eq!(
-                    frame[field],
+                    frame["event"][field],
                     format!("{run} first line\n{run} second line\n")
                 );
             }
@@ -399,8 +391,8 @@ async fn watch_dot_descendants_route_multiline_logs_and_chunks_without_ending_pa
             .await
             .unwrap());
         let frame = read_watch_frame(&mut reader).await;
-        assert_eq!(frame["type"], "run_completed");
-        assert_eq!(frame["run_id"], *selected_run);
+        assert_eq!(frame["event"]["type"], "run_completed");
+        assert_eq!(record(&frame).corr_id.run().unwrap(), *selected_run);
     }
 }
 
@@ -413,7 +405,7 @@ async fn watch_terminal_identity_and_restart_rules() {
     for (
         name,
         (run, corr_stage, invocation),
-        (payload_run, payload_stage, payload_invocation),
+        (_payload_run, payload_stage, payload_invocation),
         expected,
     ) in [
         (
@@ -444,13 +436,13 @@ async fn watch_terminal_identity_and_restart_rules() {
             "payload_run_mismatch",
             ("parent", "build", "chosen"),
             ("other", "build", "chosen"),
-            WatchEffect::None,
+            WatchEffect::InvocationClosed,
         ),
         (
             "child_payload_parent",
             ("parent.child", "build", "chosen"),
             ("parent", "build", "chosen"),
-            WatchEffect::None,
+            WatchEffect::InvocationClosed,
         ),
         (
             "correlation_stage_mismatch",
@@ -483,7 +475,6 @@ async fn watch_terminal_identity_and_restart_rules() {
                 .with_stage(corr_stage)
                 .with_stage_run_id(invocation),
             EventKind::StageBoundary {
-                id: payload_run.into(),
                 stage: payload_stage.into(),
                 stage_run_id: payload_invocation.into(),
                 stage_type: "agent".into(),
@@ -529,9 +520,52 @@ async fn watch_terminal_identity_and_restart_rules() {
             }
             if matches {
                 let frame = watch_frame(&dispatch, &CorrId::new().with_run("parent")).unwrap();
-                assert_eq!(frame["run_id"], "parent");
+                assert_eq!(record(&frame).corr_id.run().unwrap(), "parent");
                 assert!(frame.get("id").is_none());
             }
         }
     }
+}
+
+#[test]
+fn watch_records_preserve_dispatch_envelope_and_hide_prompt_requests() {
+    use std::str::FromStr;
+    let corr = CorrId::from_str("r:P:s:impl:k:2.a3f1:x:inv:q:t1:y:agent").unwrap();
+    let filter = CorrId::new().with_run("P");
+    for event in [
+        EventKind::StreamChunk {
+            text: "hello".into(),
+        },
+        EventKind::RunCompleted { exit_code: 0 },
+    ] {
+        let dispatch = DispatchEvent::new(corr.clone(), event).with_context(
+            gremlins_magic_bus::EventContext {
+                model: Some("m1".into()),
+                task_kind: Some("implement".into()),
+            },
+        );
+        let frame = watch_frame(&dispatch, &filter).unwrap();
+        let decoded = record(&frame);
+        assert_eq!(decoded.corr_id, corr);
+        assert_eq!(decoded.seq, dispatch.seq());
+        assert_eq!(decoded.ts, dispatch.ts().wall_millis());
+        assert_eq!(decoded.model.as_deref(), Some("m1"));
+        assert_eq!(decoded.task_kind.as_deref(), Some("implement"));
+        assert_eq!(
+            frame["event"],
+            serde_json::to_value(dispatch.kind()).unwrap()
+        );
+        for key in [
+            "run_id",
+            "stage",
+            "stage_run_id",
+            "stage_type",
+            "correlation_stage",
+            "correlation_turn",
+        ] {
+            assert!(frame.get(key).is_none(), "unexpected {key}");
+        }
+    }
+    let prompt = DispatchEvent::new(corr, EventKind::PromptRequest { json: "{}".into() });
+    assert!(watch_frame(&prompt, &filter).is_none());
 }

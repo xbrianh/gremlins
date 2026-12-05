@@ -316,13 +316,12 @@ pub async fn run_shell(
     // event for the live watch pane.
     let gremlin_id = prepared.gremlin_id.clone();
     let output_corr_id = prepared.output_corr_id.clone();
-    let (line_tx, output_task) = if let Some(gid) = gremlin_id {
+    let (line_tx, output_task) = if gremlin_id.is_some() {
         let (tx, mut rx) = mpsc::unbounded_channel::<LineEvent>();
         let task = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 let ts = state::now_stamp_millis();
                 let event = crate::events::EventKind::ExecOutput {
-                    id: gid.clone(),
                     is_stderr: ev.is_stderr,
                     text: ev.text,
                     ts,
@@ -661,7 +660,6 @@ mod tests {
         emit_corr_event(
             &run_corr_id,
             EventKind::StageBoundary {
-                id: id.clone(),
                 stage_run_id: "drain-execution".into(),
                 stage: prepared.name.clone(),
                 stage_type: "exec".into(),

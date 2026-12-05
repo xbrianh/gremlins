@@ -244,8 +244,7 @@ async fn skill_loaded_uses_correlation_but_preserves_payload_id() {
     assert_eq!(event.context().model.as_deref(), Some("test/skill-model"));
     assert_eq!(event.context().task_kind.as_deref(), Some("Implement"));
     match event.into_kind() {
-        EventKind::SkillLoaded { id, name } => {
-            assert_eq!(id, "skill-payload-id");
+        EventKind::SkillLoaded { name } => {
             assert_eq!(name, "pdf");
         }
         other => panic!("unexpected event: {other:?}"),
