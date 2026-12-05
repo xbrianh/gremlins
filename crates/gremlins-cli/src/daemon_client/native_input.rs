@@ -60,7 +60,7 @@ impl InputConnection {
                 .into());
         }
         if ack["type"] != "input_bound"
-            || ["id", "stage_run_id", "req_id"]
+            || ["target", "req_id"]
                 .iter()
                 .any(|key| ack.get(*key) != request.get(*key))
         {
@@ -217,12 +217,13 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (read, mut write) = server.into_split();
         let mut read = BufReader::new(read);
-        let request = json!({"id":"run","stage_run_id":"stage","req_id":"bind"});
+        let request =
+            json!({"op":"input","session_id":"owner","target":"r:run:x:stage","req_id":"bind"});
         let binding = tokio::spawn(InputConnection::bind_socket(client, request));
         socket::read_json_line(&mut read).await.unwrap().unwrap();
         socket::write_json_line(
             &mut write,
-            &json!({"type":"input_bound","id":"run","stage_run_id":"stage","req_id":"bind"}),
+            &json!({"type":"input_bound","target":"r:run:x:stage","req_id":"bind"}),
         )
         .await
         .unwrap();
@@ -246,9 +247,49 @@ mod tests {
         assert_eq!(receipt.await.unwrap().unwrap(), delivered);
     }
 
+    #[tokio::test]
+    async fn binding_rejects_mismatched_or_missing_identity() {
+        let request = json!({"op":"input", "session_id":"owner",
+            "target":"r:run:x:stage", "req_id":"bind"});
+        for ack in [
+            json!({"type":"input_bound","target":"r:other:x:stage","req_id":"bind"}),
+            json!({"type":"input_bound","target":"r:run:x:other","req_id":"bind"}),
+            json!({"type":"input_bound","target":"r:run:x:stage","req_id":"other"}),
+            json!({"type":"input_bound","id":"run","stage_run_id":"stage","req_id":"bind"}),
+            json!({"type":"input_bound","target":"r:run:x:stage"}),
+        ] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let binding = tokio::spawn(InputConnection::bind_socket(client, request.clone()));
+            let mut reader = BufReader::new(&mut server);
+            assert_eq!(
+                socket::read_json_line(&mut reader).await.unwrap(),
+                Some(request.clone())
+            );
+            socket::write_json_line(reader.into_inner(), &ack)
+                .await
+                .unwrap();
+            let error = binding
+                .await
+                .unwrap()
+                .err()
+                .expect("must reject identity mismatch");
+            assert!(error.contains("acknowledgment mismatch"), "{error}");
+        }
+    }
+
     #[test]
     fn payload_cannot_redirect_binding() {
-        for key in ["op", "id", "session_id", "stage", "stage_run_id", "nonce"] {
+        for key in [
+            "op",
+            "target",
+            "id",
+            "session_id",
+            "stage",
+            "stage_run_id",
+            "stage_id",
+            "execution_id",
+            "nonce",
+        ] {
             let mut command = json!({"cmd":"pause"});
             command[key] = json!("other");
             assert!(validate_command(&command).is_err());

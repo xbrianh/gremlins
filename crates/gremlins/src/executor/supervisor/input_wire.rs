@@ -1,12 +1,42 @@
 //! Synchronous wire decoding, independent of execution input delivery.
 use serde_json::Value;
+use std::str::FromStr;
+
+use crate::events::CorrId;
+
+const RETIRED_IDENTITY_KEYS: &[&str] = &["id", "stage", "stage_run_id", "stage_id", "execution_id"];
+
+pub(super) fn retired_identity_key(request: &Value) -> Option<&'static str> {
+    RETIRED_IDENTITY_KEYS
+        .iter()
+        .copied()
+        .find(|key| request.get(key).is_some())
+}
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Descriptor<'a> {
-    pub run_id: &'a str,
-    pub stage_run_id: &'a str,
-    pub stage: Option<&'a str>,
+pub(super) struct Descriptor {
+    target: CorrId,
     pub nonce: Option<u64>,
+}
+
+impl Descriptor {
+    /// # Panics
+    /// Panics if the decoder's validated `r` segment invariant is broken.
+    pub(super) fn run_id(&self) -> &str {
+        self.target.run().expect("validated input run")
+    }
+
+    /// # Panics
+    /// Panics if the decoder's validated `x` segment invariant is broken.
+    pub(super) fn stage_run_id(&self) -> &str {
+        self.target
+            .stage_run_id()
+            .expect("validated input execution")
+    }
+
+    pub(super) fn stage(&self) -> Option<&str> {
+        self.target.stage()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,58 +68,28 @@ pub(super) fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Strin
         .ok_or_else(|| format!("missing or invalid '{key}'"))
 }
 
-pub(super) fn retired_target_message(request: &Value) -> Option<String> {
-    for key in ["stage_id", "execution_id"] {
-        if request.get(key).is_some() {
-            return Some(format!("retired '{key}' field; use 'stage_run_id'"));
-        }
-        if request
-            .get("target")
-            .and_then(|target| target.get(key))
-            .is_some()
-        {
-            return Some(format!("target.{key} is retired; use target.stage_run_id"));
-        }
-    }
-    None
-}
-
 pub(super) fn descriptor(
     request: &Value,
     validate_id: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<Descriptor<'_>, String> {
-    if let Some(message) = retired_target_message(request) {
-        return Err(message);
-    }
+) -> Result<Descriptor, String> {
     let fields = request
         .as_object()
         .ok_or("input request must be an object")?;
     for key in fields.keys() {
+        if RETIRED_IDENTITY_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "retired input field '{key}'; use 'target' CorrId string"
+            ));
+        }
         if !matches!(
             key.as_str(),
-            "op" | "session_id" | "req_id" | "target" | "id" | "stage" | "stage_run_id" | "nonce"
+            "op" | "session_id" | "req_id" | "target" | "nonce"
         ) && !(key == "text" && request.get("op").and_then(Value::as_str) == Some("chat"))
         {
             return Err(format!("unsupported input field '{key}'"));
         }
     }
-    let target = request.get("target").unwrap_or(request);
-    if !target.is_object() || target.get("target").is_some() {
-        return Err("target must be a flat descriptor object".into());
-    }
-    if request.get("target").is_some() {
-        for key in ["id", "stage", "stage_run_id", "nonce"] {
-            if request.get(key).is_some() {
-                return Err(format!("'{key}' conflicts with target descriptor"));
-            }
-        }
-        for key in target.as_object().expect("validated descriptor").keys() {
-            if !matches!(key.as_str(), "id" | "stage" | "stage_run_id" | "nonce") {
-                return Err(format!("unsupported input target field '{key}'"));
-            }
-        }
-    }
-    let nonce = target
+    let nonce = request
         .get("nonce")
         .map(|value| {
             value
@@ -98,30 +98,41 @@ pub(super) fn descriptor(
                 .ok_or_else(|| "missing or invalid 'nonce'".to_string())
         })
         .transpose()?;
-    let run_id = required(target, "id")?;
+    let wire_target = required(request, "target")
+        .map_err(|_| "missing or invalid 'target'; use 'target' CorrId string".to_string())?;
+    let target = CorrId::from_str(wire_target)
+        .map_err(|error| format!("invalid target CorrId '{wire_target}': {error}"))?;
+    for (tag, present) in [
+        ("k", target.task().is_some()),
+        ("l", target.launch().is_some()),
+        ("t", target.turn().is_some()),
+        ("c", target.tool().is_some()),
+        ("a", target.attempt().is_some()),
+        ("q", target.turn_token().is_some()),
+        ("y", target.stage_type().is_some()),
+    ] {
+        if present {
+            return Err(format!("unsupported target CorrId segment '{tag}'"));
+        }
+    }
+    let run_id = target.run().ok_or("target CorrId requires 'r' segment")?;
     validate_id(run_id)?;
-    let stage_run_id = required(target, "stage_run_id")?;
-    let stage = if target.get("stage").is_some() {
-        Some(required(target, "stage")?)
-    } else {
-        None
-    };
-    Ok(Descriptor {
-        run_id,
-        stage_run_id,
-        stage,
-        nonce,
-    })
+    target
+        .stage_run_id()
+        .ok_or("target CorrId requires 'x' segment")?;
+    if request.get("op").and_then(Value::as_str) == Some("chat") && nonce.is_none() {
+        return Err("missing or invalid 'nonce'".into());
+    }
+    Ok(Descriptor { target, nonce })
 }
 
 pub(super) fn command(request: &Value) -> Result<Command<'_>, String> {
-    if let Some(message) = retired_target_message(request) {
-        return Err(message);
-    }
-    for key in ["target", "id", "stage", "stage_run_id", "nonce"] {
-        if request.get(key).is_some() {
-            return Err(format!("'{key}' is not allowed on a bound input command"));
-        }
+    if let Some(key) = ["target", "nonce"]
+        .into_iter()
+        .find(|key| request.get(key).is_some())
+        .or_else(|| retired_identity_key(request))
+    {
+        return Err(format!("'{key}' is not allowed on a bound input command"));
     }
     let req_id = required(request, "req_id")?;
     Ok(match required(request, "cmd")? {
@@ -148,164 +159,293 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn decode(request: &Value) -> Result<Descriptor<'_>, String> {
+    fn decode(request: &Value) -> Result<Descriptor, String> {
         descriptor(request, |_| Ok(()))
     }
 
     #[test]
-    fn inline_and_nested_descriptors_are_identical_and_borrow_original_strings() {
-        for stage in [None, Some(" build ")] {
-            for nonce in [None, Some(1), Some(u64::MAX)] {
-                let mut target = json!({"id":" run ", "stage_run_id":" invocation "});
-                if let Some(stage) = stage {
-                    target["stage"] = json!(stage);
-                }
-                if let Some(nonce) = nonce {
-                    target["nonce"] = json!(nonce);
-                }
-                let nested =
-                    json!({"target":target, "op":"input", "session_id":null, "req_id":false});
-                let expected = Descriptor {
-                    run_id: " run ",
-                    stage_run_id: " invocation ",
-                    stage,
-                    nonce,
-                };
-                assert_eq!(decode(&target).unwrap(), expected);
-                let actual = decode(&nested).unwrap();
-                assert_eq!(actual, expected);
-                assert!(std::ptr::eq(
-                    actual.run_id,
-                    nested["target"]["id"].as_str().unwrap()
-                ));
-            }
+    fn retired_identity_keys_detect_presence_in_selector_order() {
+        for &key in RETIRED_IDENTITY_KEYS {
+            assert_eq!(retired_identity_key(&json!({key: null})), Some(key));
         }
-        assert!(decode(&json!({"op":"chat", "text":null, "id":"run", "stage_run_id":"s"})).is_ok());
+        for request in [json!(null), json!([]), json!({"target":"r:run:x:stage"})] {
+            assert_eq!(retired_identity_key(&request), None);
+        }
+        assert_eq!(
+            retired_identity_key(&json!({"execution_id":null, "id":null})),
+            Some("id")
+        );
     }
 
     #[test]
-    fn descriptor_error_table() {
+    fn descriptors_own_escaped_targets_with_optional_stage_and_nonce() {
+        for stage in [None, Some(" build:α\\ ")] {
+            let mut target = CorrId::new().with_run(" run:α\\ ");
+            if let Some(stage) = stage {
+                target = target.with_stage(stage);
+            }
+            target = target.with_stage_run_id(" invocation:β\\ ");
+            for nonce in [None, Some(1), Some(u64::MAX)] {
+                for op in ["input", "chat"] {
+                    if op == "chat" && nonce.is_none() {
+                        continue;
+                    }
+                    let mut request = json!({
+                        "target":target.to_string(), "op":op,
+                        "session_id":null, "req_id":false
+                    });
+                    if let Some(nonce) = nonce {
+                        request["nonce"] = json!(nonce);
+                    }
+                    if op == "chat" {
+                        request["text"] = Value::Null;
+                    }
+                    let actual = descriptor(&request, |run| {
+                        assert_eq!(run, " run:α\\ ");
+                        Ok(())
+                    })
+                    .unwrap();
+                    drop(request);
+                    assert_eq!(
+                        actual,
+                        Descriptor {
+                            target: target.clone(),
+                            nonce
+                        }
+                    );
+                    assert_eq!(actual.run_id(), " run:α\\ ");
+                    assert_eq!(actual.stage(), stage);
+                    assert_eq!(actual.stage_run_id(), " invocation:β\\ ");
+                }
+            }
+        }
+        // Literal wire escapes are decoded, not retained as part of the run id.
+        let actual = decode(&json!({"target":r"r:run\:one\\two:x:stage\:one\\two"})).unwrap();
+        assert_eq!(actual.target.run(), Some(r"run:one\two"));
+        assert_eq!(actual.target.stage_run_id(), Some(r"stage:one\two"));
+        assert_eq!(actual.nonce, None);
+    }
+
+    #[test]
+    fn descriptor_field_and_required_segment_errors() {
         for (request, error) in [
             (json!(null), "input request must be an object"),
             (json!([]), "input request must be an object"),
+            (json!("r:run:x:stage"), "input request must be an object"),
             (json!({"extra":null}), "unsupported input field 'extra'"),
             (
                 json!({"op":"input", "text":"x"}),
                 "unsupported input field 'text'",
             ),
             (
-                json!({"target":null}),
-                "target must be a flat descriptor object",
+                json!({}),
+                "missing or invalid 'target'; use 'target' CorrId string",
             ),
             (
-                json!({"target":{"target":null}, "id":null}),
-                "target must be a flat descriptor object",
+                json!({"target":"s:build:x:stage"}),
+                "target CorrId requires 'r' segment",
             ),
             (
-                json!({"target":{"extra":null}}),
-                "unsupported input target field 'extra'",
+                json!({"target":"x:stage"}),
+                "target CorrId requires 'r' segment",
             ),
-            (json!({}), "missing or invalid 'id'"),
-            (json!({"id":"run"}), "missing or invalid 'stage_run_id'"),
             (
-                json!({"id":"run", "stage_run_id":"s", "stage":null}),
-                "missing or invalid 'stage'",
+                json!({"target":"r:run"}),
+                "target CorrId requires 'x' segment",
+            ),
+            (
+                json!({"target":"r:run:s:build"}),
+                "target CorrId requires 'x' segment",
             ),
         ] {
             assert_eq!(decode(&request).unwrap_err(), error, "{request}");
         }
-        for key in ["id", "stage", "stage_run_id", "nonce"] {
-            let mut request = json!({"target":{"extra":true}});
-            request[key] = Value::Null;
-            assert_eq!(
-                decode(&request).unwrap_err(),
-                format!("'{key}' conflicts with target descriptor")
-            );
-        }
         for value in [
             Value::Null,
             json!(false),
-            json!("1"),
-            json!(0),
-            json!(-1),
+            json!(true),
+            json!(3),
             json!(1.5),
+            json!(""),
+            json!(" \t\n "),
+            json!([]),
+            json!({}),
         ] {
             assert_eq!(
-                decode(&json!({"nonce":value})).unwrap_err(),
-                "missing or invalid 'nonce'"
+                decode(&json!({"target":value})).unwrap_err(),
+                "missing or invalid 'target'; use 'target' CorrId string",
+                "{value}"
             );
         }
-        for key in ["id", "stage_run_id", "stage"] {
+    }
+
+    #[test]
+    fn malformed_corrids_are_rejected_before_run_validation() {
+        for (target, diagnostic) in [
+            ("r:run:r:other:x:stage", "duplicate segment tag"),
+            ("r:run:s:build:s:other:x:stage", "duplicate segment tag"),
+            ("r:run:x:stage:x:other", "duplicate segment tag"),
+            ("x:stage:r:run", "segment tags out of order"),
+            ("r:run:x:stage:s:build", "segment tags out of order"),
+            ("r:run:x:inv:t:3", "segment tags out of order"),
+            (r"r:bad\n:x:stage", "invalid escape sequence"),
+            ("r:run:x:bad\\", "invalid escape sequence"),
+            ("r:run:z:unknown:x:stage", "unknown segment tag"),
+            ("run", "segment tag not followed by ':'"),
+            ("r::x:stage", "empty segment value"),
+            ("r:run:x:", "empty segment value"),
+            ("r:run:x:stage:", "trailing ':' without a segment tag"),
+        ] {
+            let request = json!({"target":target});
+            assert_eq!(
+                descriptor(&request, |_| panic!("invalid CorrId reached validator")).unwrap_err(),
+                format!("invalid target CorrId '{target}': {diagnostic}"),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_unsupported_corrid_segment_names_its_tag() {
+        for (tag, target) in [
+            ("k", "r:run:k:task:x:stage"),
+            ("l", "r:run:l:launch:x:stage"),
+            ("t", "r:run:t:1:x:stage"),
+            ("c", "r:run:c:tool:x:stage"),
+            ("a", "r:run:a:1:x:stage"),
+            ("q", "r:run:x:stage:q:token"),
+            ("y", "r:run:x:stage:y:build"),
+        ] {
+            assert_eq!(
+                descriptor(&json!({"target":target}), |_| panic!(
+                    "forbidden segment reached validator"
+                ))
+                .unwrap_err(),
+                format!("unsupported target CorrId segment '{tag}'")
+            );
+        }
+    }
+
+    #[test]
+    fn retired_inline_and_object_descriptors_are_rejected() {
+        for key in ["id", "stage", "stage_run_id", "stage_id", "execution_id"] {
+            for mut request in [json!({}), json!({"target":"r:run:x:stage"})] {
+                request[key] = Value::Null;
+                assert_eq!(
+                    decode(&request).unwrap_err(),
+                    format!("retired input field '{key}'; use 'target' CorrId string")
+                );
+            }
+            assert_eq!(
+                decode(&json!({"target":{key:"old"}})).unwrap_err(),
+                "missing or invalid 'target'; use 'target' CorrId string"
+            );
+        }
+        for target in [
+            json!({"id":"run", "stage_run_id":"stage", "nonce":1}),
+            json!({"target":"r:run:x:stage"}),
+        ] {
+            assert_eq!(
+                decode(&json!({"target":target})).unwrap_err(),
+                "missing or invalid 'target'; use 'target' CorrId string"
+            );
+        }
+        assert_eq!(
+            decode(&json!({"id":"run", "stage_run_id":"stage"})).unwrap_err(),
+            "retired input field 'id'; use 'target' CorrId string"
+        );
+    }
+
+    #[test]
+    fn nonce_is_optional_nonzero_u64_and_required_for_chat() {
+        for op in ["input", "chat"] {
             for value in [
                 Value::Null,
                 json!(false),
-                json!(3),
-                json!(""),
-                json!(" \t\n "),
+                json!(true),
+                json!("1"),
+                json!(0),
+                json!(-1),
+                json!(1.0),
+                json!(1.5),
                 json!([]),
                 json!({}),
+                json!(18446744073709551616.0_f64),
             ] {
-                let mut request = json!({"id":"run", "stage_run_id":"s"});
-                request[key] = value;
+                let request = json!({"op":op, "target":"r:run:x:stage", "nonce":value});
                 assert_eq!(
-                    decode(&request).unwrap_err(),
-                    format!("missing or invalid '{key}'")
+                    descriptor(&request, |_| panic!("invalid nonce reached validator"))
+                        .unwrap_err(),
+                    "missing or invalid 'nonce'",
+                    "{request}"
                 );
             }
         }
+        assert_eq!(
+            decode(&json!({"op":"chat", "target":"r:run:x:stage"})).unwrap_err(),
+            "missing or invalid 'nonce'"
+        );
     }
 
     #[test]
     fn validator_diagnostic_and_precedence_are_preserved() {
-        let request = json!({"id":" invalid ", "stage":null});
-        let error = descriptor(&request, |id| {
-            assert_eq!(id, " invalid ");
-            Err("canonical validator diagnostic".into())
-        })
-        .unwrap_err();
-        assert_eq!(error, "canonical validator diagnostic");
-        for request in [json!({"nonce":0, "id":"invalid"}), json!({"id":null})] {
-            assert!(descriptor(&request, |_| panic!(
-                "validator called before field validation"
-            ))
-            .is_err());
+        // Run validation precedes both the required x segment and chat nonce checks.
+        for target in [r"r: invalid\:run ", r"r: invalid\:run :x:stage"] {
+            let error = descriptor(&json!({"op":"chat", "target":target}), |id| {
+                assert_eq!(id, " invalid:run ");
+                Err("canonical validator diagnostic".into())
+            })
+            .unwrap_err();
+            assert_eq!(error, "canonical validator diagnostic");
         }
-        assert_eq!(
-            decode(&json!({"id":"run", "stage_run_id":null, "stage":null})).unwrap_err(),
-            "missing or invalid 'stage_run_id'"
-        );
-    }
-
-    #[test]
-    fn retired_fields_precede_every_other_error() {
-        for key in ["stage_id", "execution_id"] {
-            let mut inline = json!({"target":false, "extra":true});
-            inline[key] = Value::Null;
-            let mut nested = json!({"target":{}, "extra":true});
-            nested["target"][key] = Value::Null;
-            for (request, expected) in [
-                (inline, format!("retired '{key}' field; use 'stage_run_id'")),
-                (
-                    nested,
-                    format!("target.{key} is retired; use target.stage_run_id"),
-                ),
-            ] {
-                assert_eq!(retired_target_message(&request), Some(expected.clone()));
-                assert_eq!(decode(&request).unwrap_err(), expected);
-                assert_eq!(command(&request).unwrap_err(), expected);
-            }
+        for (request, expected) in [
+            (
+                json!({"target":"r:run", "nonce":0}),
+                "missing or invalid 'nonce'",
+            ),
+            (
+                json!({"target":null}),
+                "missing or invalid 'target'; use 'target' CorrId string",
+            ),
+            (
+                json!({"target":"x:stage"}),
+                "target CorrId requires 'r' segment",
+            ),
+            (
+                json!({"target":"r:run:x:stage", "extra":true, "nonce":0}),
+                "unsupported input field 'extra'",
+            ),
+        ] {
+            assert_eq!(
+                descriptor(&request, |_| panic!(
+                    "validator called before prevalidation"
+                ))
+                .unwrap_err(),
+                expected
+            );
         }
-        let request = json!({"execution_id":null, "target":{"stage_id":null}});
-        assert_eq!(
-            retired_target_message(&request).unwrap(),
-            "target.stage_id is retired; use target.stage_run_id"
-        );
-        let request = json!({"stage_id":null, "target":{"stage_id":null}});
-        assert_eq!(
-            retired_target_message(&request).unwrap(),
-            "retired 'stage_id' field; use 'stage_run_id'"
-        );
-        assert_eq!(retired_target_message(&json!(null)), None);
+        for (request, expected) in [
+            (
+                json!({"target":"r:run"}),
+                "target CorrId requires 'x' segment",
+            ),
+            (
+                json!({"op":"chat", "target":"r:run:x:stage"}),
+                "missing or invalid 'nonce'",
+            ),
+        ] {
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                descriptor(&request, |id| {
+                    assert_eq!(id, "run");
+                    called.set(true);
+                    Ok(())
+                })
+                .unwrap_err(),
+                expected
+            );
+            assert!(called.get());
+        }
     }
 
     #[test]
@@ -397,7 +537,15 @@ mod tests {
                 );
             }
         }
-        for key in ["target", "id", "stage", "stage_run_id", "nonce"] {
+        for key in [
+            "target",
+            "id",
+            "stage",
+            "stage_run_id",
+            "nonce",
+            "stage_id",
+            "execution_id",
+        ] {
             let mut request = json!({});
             request[key] = Value::Null;
             assert_eq!(

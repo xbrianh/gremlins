@@ -221,6 +221,38 @@ fn watch_rejects_invalid_selectors_without_broadening() {
 }
 
 #[test]
+fn watch_retired_aliases_preserve_messages_and_precedence() {
+    for (request, message) in [
+        (
+            serde_json::json!({"stage_id":null, "execution_id":null,
+                "target":{"stage_id":null}}),
+            "retired 'stage_id' field; use 'stage_run_id'",
+        ),
+        (
+            serde_json::json!({"execution_id":null, "target":{"stage_id":null}}),
+            "target.stage_id is retired; use target.stage_run_id",
+        ),
+        (
+            serde_json::json!({"execution_id":null, "target":{"execution_id":null}}),
+            "retired 'execution_id' field; use 'stage_run_id'",
+        ),
+        (
+            serde_json::json!({"target":{"execution_id":null}}),
+            "target.execution_id is retired; use target.stage_run_id",
+        ),
+    ] {
+        assert_eq!(
+            retired_target_error(&request),
+            Some(error_response(message))
+        );
+    }
+    assert_eq!(
+        retired_target_error(&serde_json::json!({"id":null, "stage":null, "stage_run_id":null})),
+        None
+    );
+}
+
+#[test]
 fn watch_rejects_replay_true_and_false() {
     for replay in [true, false] {
         assert_eq!(

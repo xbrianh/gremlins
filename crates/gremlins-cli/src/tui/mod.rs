@@ -70,32 +70,17 @@ use editor::{open_editor, ReaderChannels, SuspendHandle};
 use input_buffer::InputBuffer;
 use screen::{new_reasoning_band, LiveArea};
 
-fn encode_target(target: &Target) -> serde_json::Value {
-    let run_id = target.run().expect("target run");
-    if let Some((stage, stage_run_id)) = target.invocation_parts() {
-        let stage = stage.unwrap_or_default();
-        serde_json::json!({"run_id":run_id,"stage":stage,"stage_run_id":stage_run_id})
-    } else {
-        serde_json::json!({"run_id":run_id})
-    }
-}
-
-fn decode_target(value: &serde_json::Value) -> Option<Target> {
-    let run_id = value["run_id"].as_str()?.to_owned();
-    if let Some(stage_run_id) = value["stage_run_id"].as_str() {
-        Some(Target::invocation(
-            run_id,
-            value["stage"].as_str()?,
-            stage_run_id,
-        ))
-    } else {
-        Some(Target::from_run(run_id))
-    }
+fn request_tag_target(tag: &serde_json::Value) -> Option<Target> {
+    let corr = tag["target"]
+        .as_str()?
+        .parse::<gremlins::events::CorrId>()
+        .ok()?;
+    Target::project(&corr)
 }
 
 fn request_chat_model(session: &Arc<DaemonSession>, target: &Target) {
     session.request_async(
-        serde_json::json!({"kind":"model","target":encode_target(target)}),
+        serde_json::json!({"kind":"model","target":target.to_string()}),
         SessionRequest::Model,
     );
 }
@@ -439,7 +424,7 @@ fn selected_control<B: ratatui::backend::Backend>(
             (attachment.session.clone(), attachment.execution.clone())
         {
             attachment.track_input(&session, &execution);
-            session.request_async(serde_json::json!({"kind":"control","target":encode_target(&app.selected_target),
+            session.request_async(serde_json::json!({"kind":"control","target":app.selected_target.to_string(),
                 "generation":attachment.generation,"command":op,
                 "execution":{"run_id":execution.run_id,"stage_run_id":execution.stage_run_id,"nonce":execution.nonce}}),
                 SessionRequest::Input { execution, command: request });
@@ -1237,7 +1222,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
         .into_owned();
     let skills = app.active_skills.clone();
     session.request_async(
-        serde_json::json!({"kind":"chat","turn":turn.clone(),"target":encode_target(&target)}),
+        serde_json::json!({"kind":"chat","turn":turn.clone(),"target":target.to_string()}),
         SessionRequest::Chat {
             request: Box::pin(async move {
                 let mut request = enrich_chat_request(input, project_root, skills).await;
@@ -2130,7 +2115,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                             }
                                         };
                                         client.request_async(serde_json::json!({"kind":"socket","op":op,
-                                            "target":encode_target(&app.selected_target)}), operation);
+                                            "target":app.selected_target.to_string()}), operation);
                                     }
                                 }
                             } else {
@@ -2255,7 +2240,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 );
                                 continue;
                             }
-                            client.request_async(serde_json::json!({"kind":"socket","op":"stop","target":encode_target(&app.selected_target)}),
+                            client.request_async(serde_json::json!({"kind":"socket","op":"stop","target":app.selected_target.to_string()}),
                                 SessionRequest::Stop { id: selected });
                         }
                         KeyCode::Char('r')
@@ -2275,7 +2260,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 );
                                 continue;
                             }
-                            client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":encode_target(&app.selected_target)}),
+                            client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":app.selected_target.to_string()}),
                                 SessionRequest::Resume { id: selected });
                         }
                         KeyCode::Char(ch) => {
@@ -2450,6 +2435,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     }
                 }
                 Some("chat") => {
+                    let Some(_) = request_tag_target(&tag) else { continue; };
                     if let Err(error) = result {
                         apply_session_chat_event(
                             &mut app, live_area, &mut interrupt,
@@ -2459,7 +2445,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     }
                 }
                 Some("model") => {
-                let Some(query_target) = decode_target(&tag["target"]) else { continue; };
+                let Some(query_target) = request_tag_target(&tag) else { continue; };
                 let result = result.and_then(|resp| parse_chat_model(&resp));
                 if query_target != app.session_chat_target() {
                     log::debug!("dropping stale chat_model query");
@@ -2479,7 +2465,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
 
                 Some("control") => {
-                    let Some(target) = decode_target(&tag["target"]) else { continue; };
+                    let Some(target) = request_tag_target(&tag) else { continue; };
                     let execution = Some(crate::daemon_client::Execution {
                         run_id: tag["execution"]["run_id"].as_str().unwrap_or_default().to_owned(),
                         stage_run_id: tag["execution"]["stage_run_id"].as_str().unwrap_or_default().to_owned(),
@@ -2503,7 +2489,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         Ok(resp) => format_socket_response(tag["op"].as_str().unwrap_or_default(), &resp),
                         Err(e) => vec![format!("error: {e}")],
                     };
-                    if let Some(target) = decode_target(&tag["target"]) {
+                    if let Some(target) = request_tag_target(&tag) {
                         live_area.with_target_transcript(&target, |transcript, _| transcript.push_transcript_block(lines));
                     }
                 }
@@ -2644,23 +2630,40 @@ mod attachment_tests {
     }
 
     #[test]
-    fn target_encoding_preserves_literal_legacy_json() {
-        for (target, literal) in [
-            (Target::from_run("run"), r#"{"run_id":"run"}"#),
-            (
-                Target::invocation("run", "review", "execution"),
-                r#"{"run_id":"run","stage":"review","stage_run_id":"execution"}"#,
-            ),
+    fn request_tags_roundtrip_escaped_target_identities() {
+        for target in [
+            Target::from_run("run:with%escapes/雪"),
+            Target::invocation("run:雪", "review:%/雪", "execution:%/雪"),
+            Target::invocation("run:%", "", "execution:%"),
+            Target::project(&"r:run:s:review".parse().unwrap()).unwrap(),
         ] {
-            let value: serde_json::Value = serde_json::from_str(literal).unwrap();
-            assert_eq!(encode_target(&target), value);
-            assert_eq!(decode_target(&value), Some(target));
+            for kind in ["model", "control", "chat", "socket"] {
+                let tag = serde_json::json!({"kind": kind, "target": target.to_string()});
+                assert!(tag["target"].is_string());
+                let wire = serde_json::to_string(&tag).unwrap();
+                let received = serde_json::from_str(&wire).unwrap();
+                assert_eq!(request_tag_target(&received), Some(target.clone()));
+            }
         }
-        assert_eq!(
-            decode_target(&serde_json::json!({"run_id":"run", "stage":"review"})),
-            Some(Target::from_run("run"))
-        );
-        assert!(decode_target(&serde_json::json!({"run_id":"run", "stage_run_id":"x"})).is_none());
+    }
+
+    #[test]
+    fn invalid_request_tag_targets_are_dropped() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(42),
+            serde_json::json!({"run_id": "run"}),
+            serde_json::json!(""),
+            serde_json::json!("not-a-corr-id"),
+            serde_json::json!("r"),
+            serde_json::json!("s:review"),
+        ] {
+            for kind in ["model", "control", "chat", "socket"] {
+                let tag = serde_json::json!({"kind": kind, "target": value});
+                assert_eq!(request_tag_target(&tag), None, "{tag}");
+            }
+        }
+        assert_eq!(request_tag_target(&serde_json::json!({})), None);
     }
 
     #[test]

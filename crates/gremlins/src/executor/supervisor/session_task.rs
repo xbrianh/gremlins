@@ -37,12 +37,11 @@ use super::chat_handle::ChatGremlinHandle;
 use super::run_registry::{ControllerClaim, RunRegistry};
 use super::SessionRegistry;
 use super::{input_rules, lifecycle};
-use crate::clients::execution_input::{ExecutionIdentity, InputSender};
+use crate::clients::execution_input::InputSender;
 
 /// Exact input capability whose controller claim can be released by its session.
 pub(crate) struct BoundInput {
     pub(crate) sender: InputSender,
-    pub(crate) identity: ExecutionIdentity,
     claim: Arc<InputClaim>,
 }
 
@@ -97,25 +96,26 @@ async fn resolve_input(
 ) -> Result<BoundInput, Value> {
     let error = |message: &str| input_rules::error(request, message);
     let descriptor = input_rules::descriptor(request).map_err(|message| error(&message))?;
+    let run_id = descriptor.run_id();
+    let stage_run_id = descriptor.stage_run_id();
+    let stage = descriptor.stage();
     let (interactive, store, _) = registry
-        .get_run_interactive(descriptor.run_id)
+        .get_run_interactive(run_id)
         .await
         .ok_or_else(|| error("run is not live"))?;
-    if store.read_str("kind") == "chat"
-        && !chat_ids.is_some_and(|ids| ids.contains(descriptor.run_id))
-    {
+    if store.read_str("kind") == "chat" && !chat_ids.is_some_and(|ids| ids.contains(run_id)) {
         let message = if request.get("op").and_then(Value::as_str) == Some("chat") {
-            format!("target {}: not owned by this session", descriptor.run_id)
+            format!("target {run_id}: not owned by this session")
         } else {
             "chat input requires its owning session".into()
         };
         return Err(error(&message));
     }
     let (identity, sender) = interactive
-        .resolve_input(descriptor.run_id, descriptor.stage_run_id, descriptor.stage)
+        .resolve_input(run_id, stage_run_id, stage)
         .ok_or_else(|| {
             let target = interactive.target();
-            let message = if target.stage_run_id() == Some(descriptor.stage_run_id)
+            let message = if target.stage_run_id() == Some(stage_run_id)
                 && !target.end_signal().is_ended()
             {
                 if target.accepts_commands() {
@@ -145,7 +145,6 @@ async fn resolve_input(
     let (closed, _) = watch::channel(false);
     Ok(BoundInput {
         sender,
-        identity,
         claim: Arc::new(InputClaim {
             claim: Mutex::new(Some(claim)),
             closed,

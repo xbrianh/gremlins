@@ -13,7 +13,8 @@ pub(crate) struct Execution {
 impl Execution {
     pub(crate) fn input_request(&self, session: &str, req_id: &str) -> Value {
         let mut request = json!({"op":"input", "session_id":session,
-            "id":self.run_id, "stage_run_id":self.stage_run_id, "req_id":req_id});
+            "target":super::stream::watch_selector(&self.run_id, None, Some(&self.stage_run_id)).to_string(),
+            "req_id":req_id});
         if self.nonce != 0 {
             request["nonce"] = json!(self.nonce);
         }
@@ -86,6 +87,22 @@ mod tests {
     }
 
     #[test]
+    fn input_request_roundtrips_escaped_identity() {
+        let execution = Execution {
+            run_id: "run:%/雪".into(),
+            stage_run_id: "invocation:%/雪".into(),
+            nonce: 0,
+        };
+        let request = execution.input_request("owner", "7");
+        let target: CorrId = request["target"].as_str().unwrap().parse().unwrap();
+        assert_eq!(target.run(), Some(execution.run_id.as_str()));
+        assert_eq!(target.stage_run_id(), Some(execution.stage_run_id.as_str()));
+        assert!(target.stage().is_none());
+        assert!(request.get("id").is_none());
+        assert!(request.get("stage_run_id").is_none());
+    }
+
+    #[test]
     fn input_request_serializes_exact_identity_and_only_nonzero_nonce() {
         let mut execution = Execution {
             run_id: "run".into(),
@@ -93,7 +110,7 @@ mod tests {
             nonce: 0,
         };
         let mut expected = json!({"op":"input", "session_id":"owner",
-            "id":"run", "stage_run_id":"invocation", "req_id":"7"});
+            "target":"r:run:x:invocation", "req_id":"7"});
         assert_eq!(execution.input_request("owner", "7"), expected);
         execution.nonce = 9;
         expected["nonce"] = json!(9);
