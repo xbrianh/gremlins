@@ -95,16 +95,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             reason: "done".into(),
         },
         StreamReset,
-        TaskProgress {
-            parent_id: "call".into(),
-            chain: "a.b".into(),
-            kind: "Scout".into(),
-            call: "Task()".into(),
-            reasoning: "thinking".into(),
-            text: "progress".into(),
-            stats: None,
-            totals: Some(usage()),
-        },
         StageBoundary {
             stage_run_id: "stage-run".into(),
             stage: "execute".into(),
@@ -155,7 +145,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | ToolResult { .. }
                 | Ended { .. }
                 | StreamReset
-                | TaskProgress { .. }
                 | StageBoundary { .. }
                 | ExecOutput { .. }
                 | SkillLoaded { .. }

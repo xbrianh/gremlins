@@ -17,6 +17,7 @@ use rig_core::completion::Usage;
 
 use super::done_assess::{assess, missing_outputs, Assessment, DoneAssessment};
 use super::done_helpers::done_user_message;
+use super::event_emit::emit_cancellable;
 use crate::clients::cancel::CancelToken;
 use crate::clients::conversation::Conversation;
 use crate::clients::error::ClientError;
@@ -420,50 +421,24 @@ pub(super) async fn emit_turn_artifacts(
     captured: &mut Option<Vec<serde_json::Value>>,
     prefix: &str,
     wants_events: bool,
-    parent_id: &str,
-    parent_call: &str,
-    kind: &str,
-    chain: &str,
 ) -> Result<(), ClientError> {
     if wants_events {
-        if nested {
-            // A sub-agent turn summary updates the parent's Task slot with
-            // this turn's stats instead of broadcasting a top-level TurnComplete.
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    return Err(cancelled_error());
-                }
-                _ = state.route.emit_async(EventKind::TaskProgress {
-                    parent_id: parent_id.to_string(),
-                    chain: chain.to_string(),
-                    kind: kind.to_string(),
-                    call: parent_call.to_string(),
-                    reasoning: String::new(),
-                    text: String::new(),
-                    stats: turn_stats.clone(),
-                    totals: Some(totals.clone()),
-                }) => {}
-            }
-        } else {
-            log::debug!(
-                "agent_loop: broadcasting TurnComplete (turn={})",
-                state.turn_num
-            );
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    return Err(cancelled_error());
-                }
-                _ = state.route.emit_async(EventKind::TurnComplete {
-                    turn: state.turn_num,
-                    text: text.to_string(),
-                    tool_calls: tool_calls.iter().map(format_tool_call).collect(),
-                    stats: turn_stats.clone(),
-                    totals: Some(event_usage(state.usage_baseline.as_ref(), totals)),
-                }) => {}
-            }
-        }
+        log::debug!(
+            "agent_loop: broadcasting TurnComplete (turn={})",
+            state.turn_num
+        );
+        emit_cancellable(
+            &state.route,
+            cancel,
+            EventKind::TurnComplete {
+                turn: state.turn_num,
+                text: text.to_string(),
+                tool_calls: tool_calls.iter().map(format_tool_call).collect(),
+                stats: turn_stats.clone(),
+                totals: Some(event_usage(state.usage_baseline.as_ref(), totals)),
+            },
+        )
+        .await?;
     }
 
     if !reasoning.is_empty() {

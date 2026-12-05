@@ -30,11 +30,25 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         ))
         .unwrap();
 
+    let (_launch_guard, mut launch_events) = crate::events::init_bus()
+        .subscribe(crate::events::SubscriberRegistration::lossless(
+            stage.clone().with_launch("t1"),
+        ))
+        .unwrap();
+    let (_nested_guard, mut nested_events) = crate::events::init_bus()
+        .subscribe(crate::events::SubscriberRegistration::lossless(
+            stage.clone().with_launch("t2"),
+        ))
+        .unwrap();
+
     let parent = named_mock(
         "stage-model",
         [
             scripted_turn([read_call("read", &file)]),
-            scripted_turn([task_call("delegate", "Scout", "child work")]),
+            scripted_turn([
+                Event::text("parent progress"),
+                task_call("t1", "Scout", "child work"),
+            ]),
             finished_turn("done", "stage finished"),
         ],
     );
@@ -43,7 +57,8 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         [
             scripted_turn([
                 Event::text("child progress"),
-                task_call("delegate", "Implement", "grandchild work"),
+                Event::reasoning("child thinking"),
+                task_call("t2", "Implement", "grandchild work"),
             ]),
             finished_turn("done", "child finished"),
         ],
@@ -51,7 +66,11 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let grandchild = named_mock(
         "grandchild-model",
         [
-            scripted_turn([Event::text("grandchild progress"), read_call("read", &file)]),
+            scripted_turn([
+                Event::text("grandchild progress"),
+                Event::reasoning("grandchild thinking"),
+                read_call("read", &file),
+            ]),
             finished_turn("done", "grandchild finished"),
         ],
     );
@@ -125,9 +144,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             crate::conversation::new_blank_conversation("hi", false, None),
             true,
             "",
-            "",
-            "",
-            "",
         ),
     )
     .await
@@ -138,13 +154,13 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     assert_eq!(grandchild.requests().len(), 2);
 
     let events = crate::test_support::drain_events(&mut events);
-    // Learn generated identities from progress payloads, independently of routing.
+    // Discover generated task identities from ordinary stream events.
     let task_id_for_model = |model: &str| {
         let ids: HashSet<_> = events
             .iter()
             .filter(|event| event.context().model.as_deref() == Some(model))
             .filter_map(|event| match event.kind() {
-                EventKind::TaskProgress { chain, .. } => Some(chain.clone()),
+                EventKind::StreamChunk { .. } => event.corr_id().task().map(str::to_owned),
                 _ => None,
             })
             .collect();
@@ -171,7 +187,9 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
 
     let mut stage_count = 0;
     let mut tool_tasks = HashSet::new();
-    let mut progress_tasks = HashSet::new();
+    let mut stream_tasks = HashSet::new();
+    let mut reasoning_tasks = HashSet::new();
+    let mut complete_tasks = HashSet::new();
     let mut log_tasks = HashSet::new();
     for event in &events {
         let corr = event.corr_id();
@@ -180,8 +198,8 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                 stage_count += 1;
                 stage.clone()
             }
-            Some("child-model") => stage.clone().with_task(&child_id),
-            Some("grandchild-model") => stage.clone().with_task(&grandchild_id),
+            Some("child-model") => stage.clone().with_task(&child_id).with_launch("t1"),
+            Some("grandchild-model") => stage.clone().with_task(&grandchild_id).with_launch("t2"),
             model => panic!("unexpected originating model {model:?}: {event:?}"),
         };
         assert_eq!(corr, &expected_corr, "{event:?}");
@@ -192,9 +210,18 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                     tool_tasks.insert(task.to_owned());
                 }
             }
-            EventKind::TaskProgress { chain, .. } => {
-                assert_eq!(Some(chain.as_str()), corr.task());
-                progress_tasks.insert(chain.clone());
+            EventKind::StreamChunk { text }
+            | EventKind::ReasoningChunk { text }
+            | EventKind::TurnComplete { text, .. } => {
+                if let Some(task) = corr.task() {
+                    assert!(!text.contains("[task"), "{text}");
+                    match event.kind() {
+                        EventKind::StreamChunk { .. } => &mut stream_tasks,
+                        EventKind::ReasoningChunk { .. } => &mut reasoning_tasks,
+                        _ => &mut complete_tasks,
+                    }
+                    .insert(task.to_owned());
+                }
             }
             EventKind::LogLine { line } => {
                 assert!(!line.contains("[task"), "{line}");
@@ -207,8 +234,72 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     }
     assert!(stage_count > 0);
     assert_eq!(tool_tasks, tasks);
-    assert_eq!(progress_tasks, tasks);
+    assert_eq!(stream_tasks, tasks);
+    assert_eq!(reasoning_tasks, tasks);
+    assert_eq!(complete_tasks, tasks);
     assert_eq!(log_tasks, tasks);
+
+    // Real reasoning and formatted tool calls share an event kind: require both.
+    for (task, thinking, tool) in [
+        (&child_id, "child thinking", "Task("),
+        (&grandchild_id, "grandchild thinking", "Read("),
+    ] {
+        let reasoning: Vec<_> = events
+            .iter()
+            .filter(|event| event.corr_id().task() == Some(task.as_str()))
+            .filter_map(|event| match event.kind() {
+                EventKind::ReasoningChunk { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reasoning.contains(&thinking),
+            "missing real reasoning: {reasoning:?}"
+        );
+        assert!(
+            reasoning.iter().any(|text| text.starts_with(tool)),
+            "missing tool call: {reasoning:?}"
+        );
+    }
+    let parent_text: Vec<_> = events
+        .iter()
+        .filter(|event| event.corr_id().task().is_none())
+        .filter_map(|event| match event.kind() {
+            EventKind::StreamChunk { text }
+            | EventKind::ReasoningChunk { text }
+            | EventKind::TurnComplete { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(parent_text.contains(&"parent progress"));
+    assert!(
+        parent_text
+            .iter()
+            .all(|text| !text.contains("child progress")
+                && !text.contains("child thinking")
+                && !text.contains("child finished")),
+        "child text leaked to parent: {parent_text:?}"
+    );
+
+    for (receiver, model, launch) in [
+        (&mut launch_events, "child-model", "t1"),
+        (&mut nested_events, "grandchild-model", "t2"),
+    ] {
+        let isolated = crate::test_support::drain_events(receiver);
+        let expected: Vec<_> = events
+            .iter()
+            .filter(|event| event.context().model.as_deref() == Some(model))
+            .map(|event| event.seq())
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(
+            isolated.iter().map(|event| event.seq()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(isolated
+            .iter()
+            .all(|event| event.corr_id().launch() == Some(launch)));
+    }
 
     let prefixed = crate::test_support::drain_events(&mut prefix_events);
     let expected: Vec<_> = events

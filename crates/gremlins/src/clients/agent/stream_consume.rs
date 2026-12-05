@@ -12,6 +12,25 @@ use crate::clients::format::{apply_chunk, format_tool_call};
 use crate::events::EventKind;
 
 use super::agent_loop::{retry_backoff, LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
+use super::event_emit::emit_cancellable;
+
+fn chunk_event(chunk: &Item<StreamEvent>) -> Option<EventKind> {
+    match chunk {
+        Item::Event(StreamEvent::Text { text, .. }) => {
+            Some(EventKind::StreamChunk { text: text.clone() })
+        }
+        Item::Event(StreamEvent::Reasoning { text, .. }) => {
+            Some(EventKind::ReasoningChunk { text: text.clone() })
+        }
+        Item::Event(StreamEvent::End {
+            content: rig_core::completion::message::AssistantContent::ToolCall(tc),
+            ..
+        }) => Some(EventKind::ReasoningChunk {
+            text: format_tool_call(tc),
+        }),
+        _ => None,
+    }
+}
 
 /// Drive the model stream to completion: forward live deltas, accumulate
 /// assistant content, and handle cancellation, operator pause, idle
@@ -26,10 +45,6 @@ pub(super) async fn consume_stream_events(
     idle_timeout: f64,
     nested: bool,
     wants_events: bool,
-    parent_id: &str,
-    parent_call: &str,
-    kind: &str,
-    chain: &str,
     timeout_retry_backoff: &[f64],
     turn_retry_backoff: &[f64],
 ) -> Result<StreamTurnOutcome, ClientError> {
@@ -120,11 +135,7 @@ pub(super) async fn consume_stream_events(
                         return Err(ClientError::Cancelled);
                     }
                     if !nested {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(ClientError::Cancelled),
-                            _ = state.route.emit_async(EventKind::StreamReset) => {}
-                        }
+                        emit_cancellable(&state.route, cancel, EventKind::StreamReset).await?;
                     }
                     return Ok(StreamTurnOutcome::RetryModelError);
                 }
@@ -142,112 +153,8 @@ pub(super) async fn consume_stream_events(
                 }
                 last_token = Some(now);
                 if wants_events {
-                    if nested {
-                        // Emit TaskProgress for text/reasoning deltas so a
-                        // sub-agent's live output reaches the parent TUI slot
-                        // identified by `parent_id`.
-                        match &chunk {
-                            Item::Event(StreamEvent::Text { ref text, .. }) => {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Err(ClientError::Cancelled);
-                                    }
-                                    _ = state.route.emit_async(EventKind::TaskProgress {
-                                        parent_id: parent_id.to_string(),
-                                        chain: chain.to_string(),
-                                        kind: kind.to_string(),
-                                        call: parent_call.to_string(),
-                                        reasoning: String::new(),
-                                        text: text.clone(),
-                                        stats: None,
-                                        totals: None,
-                                    }) => {}
-                                }
-                            }
-                            Item::Event(StreamEvent::Reasoning { ref text, .. }) => {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Err(ClientError::Cancelled);
-                                    }
-                                    _ = state.route.emit_async(EventKind::TaskProgress {
-                                        parent_id: parent_id.to_string(),
-                                        chain: chain.to_string(),
-                                        kind: kind.to_string(),
-                                        call: parent_call.to_string(),
-                                        reasoning: text.clone(),
-                                        text: String::new(),
-                                        stats: None,
-                                        totals: None,
-                                    }) => {}
-                                }
-                            }
-                            Item::Event(StreamEvent::End {
-                                content:
-                                    rig_core::completion::message::AssistantContent::ToolCall(tc),
-                                ..
-                            }) => {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Err(ClientError::Cancelled);
-                                    }
-                                    _ = state.route.emit_async(EventKind::TaskProgress {
-                                        parent_id: parent_id.to_string(),
-                                        chain: chain.to_string(),
-                                        kind: kind.to_string(),
-                                        call: parent_call.to_string(),
-                                        reasoning: format_tool_call(tc),
-                                        text: String::new(),
-                                        stats: None,
-                                        totals: None,
-                                    }) => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match &chunk {
-                            Item::Event(StreamEvent::Text { ref text, .. }) => {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Err(ClientError::Cancelled);
-                                    }
-                                    _ = state.route.emit_async(EventKind::StreamChunk {
-                                        text: text.clone(),
-                                    }) => {}
-                                }
-                            }
-                            Item::Event(StreamEvent::Reasoning { ref text, .. }) => {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Err(ClientError::Cancelled);
-                                    }
-                                    _ = state.route.emit_async(EventKind::ReasoningChunk {
-                                        text: text.clone(),
-                                    }) => {}
-                                }
-                            }
-                            Item::Event(StreamEvent::End {
-                                content:
-                                    rig_core::completion::message::AssistantContent::ToolCall(tc),
-                                ..
-                            }) => {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Err(ClientError::Cancelled);
-                                    }
-                                    _ = state.route.emit_async(EventKind::ReasoningChunk {
-                                        text: format_tool_call(tc),
-                                    }) => {}
-                                }
-                            }
-                            _ => {}
-                        }
+                    if let Some(event) = chunk_event(&chunk) {
+                        emit_cancellable(&state.route, cancel, event).await?;
                     }
                 }
                 apply_chunk(
@@ -271,4 +178,69 @@ pub(super) async fn consume_stream_events(
         last_token,
         origin,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_core::completion::message::{AssistantContent, ToolCall, ToolFunction};
+    use rig_core::message::ToolName;
+    use rig_core::streaming::{Part, PartKind};
+
+    #[test]
+    fn maps_live_text_reasoning_and_completed_tools() {
+        let part = Part::new(0);
+        let text = Item::Event(StreamEvent::Text {
+            part,
+            text: "hello".into(),
+        });
+        assert!(
+            matches!(chunk_event(&text), Some(EventKind::StreamChunk { text }) if text == "hello")
+        );
+        let reasoning = Item::Event(StreamEvent::Reasoning {
+            part,
+            text: "thinking".into(),
+        });
+        assert!(
+            matches!(chunk_event(&reasoning), Some(EventKind::ReasoningChunk { text }) if text == "thinking")
+        );
+        let tool = ToolCall::from_wire(
+            "call",
+            ToolFunction::new(
+                ToolName::new("Read").unwrap(),
+                serde_json::json!({"file_path": "src/lib.rs"}),
+            ),
+        );
+        let expected = format_tool_call(&tool);
+        let end = Item::Event(StreamEvent::End {
+            part,
+            content: AssistantContent::ToolCall(tool),
+        });
+        assert!(
+            matches!(chunk_event(&end), Some(EventKind::ReasoningChunk { text }) if text == expected)
+        );
+    }
+
+    #[test]
+    fn ignores_non_live_chunks_without_duplicate_finalized_prose() {
+        let part = Part::new(0);
+        for chunk in [
+            Item::Event(StreamEvent::Start {
+                part,
+                kind: PartKind::Text,
+                name: None,
+            }),
+            Item::Event(StreamEvent::Arguments {
+                part,
+                json: "{}".into(),
+            }),
+            Item::Event(StreamEvent::End {
+                part,
+                content: AssistantContent::text("hello"),
+            }),
+            Item::Unknown(serde_json::json!({"ignored": true}).into()),
+        ] {
+            assert!(chunk_event(&chunk).is_none());
+        }
+    }
 }

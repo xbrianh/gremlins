@@ -118,11 +118,18 @@ impl Fixture {
             )
             .await
             .unwrap();
-        let SessionEvent::Chat((event, actual_turn, execution)) = self.event().await else {
+        let SessionEvent::Chat((event, actual_turn, execution, context)) = self.event().await
+        else {
             unreachable!()
         };
         assert!(matches!(event, EventKind::StreamChunk { text } if text == "early"));
         assert_eq!(actual_turn.as_deref(), Some(turn));
+        let context = context.unwrap();
+        assert_eq!(
+            context.corr_id.to_string(),
+            format!("r:{run}:x:execution:q:{turn}:y:agent")
+        );
+        assert_eq!(context.context, gremlins::events::EventContext::default());
         let Some(super::ChatRoute::Execution(execution)) = execution else {
             panic!("expected execution route")
         };
@@ -170,7 +177,7 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
             .unwrap();
         assert!(matches!(f.event().await,
             SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
-                Some(super::ChatRoute::Discontinuity { run_id }))) if run_id == "reserved"));
+                Some(super::ChatRoute::Discontinuity { run_id }), None)) if run_id == "reserved"));
     }
     reader
         .send(json!({"ts":1, "seq":1, "corr_id":"r:other", "event":{"type":"stream_chunk", "text":"foreign"}}))
@@ -182,7 +189,7 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
         .await
         .unwrap();
     assert!(matches!(f.event().await,
-        SessionEvent::Chat((EventKind::StreamChunk { text }, Some(turn), _))
+        SessionEvent::Chat((EventKind::StreamChunk { text }, Some(turn), _, Some(_)))
         if text == "fallback" && turn == "one"));
     assert!(!first.is_finished());
     ack(reply, "reserved");

@@ -3,7 +3,7 @@
 //! A [`CorrId`] names a point in the gremlin lifecycle:
 //!
 //! ```text
-//! run -> stage -> task -> turn -> tool -> attempt
+//! run -> stage -> task -> launch -> turn -> tool -> attempt
 //! ```
 //!
 //! Prefix matching is deliberately segment-aware rather than string-based:
@@ -24,7 +24,7 @@
 //!
 //! # String form
 //!
-//! The tagged form is `r:<run>:s:<stage>:k:<task>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
+//! The tagged form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
 //! missing segments omitted entirely. String segment values may contain `:`
 //! and `\`; both are escaped on render (`\:` and `\\`) and unescaped on parse,
 //! so `to_string().parse::<CorrId>()` always round-trips for a valid
@@ -42,6 +42,7 @@ pub struct CorrId {
     run: Option<String>,
     stage: Option<String>,
     task: Option<String>,
+    launch: Option<String>,
     turn: Option<u64>,
     tool: Option<String>,
     attempt: Option<u32>,
@@ -71,6 +72,20 @@ impl CorrId {
     /// Panics if the value is empty, like the other string segment builders.
     pub fn with_task(mut self, value: impl Into<String>) -> Self {
         self.task = Some(into_segment(value));
+        self
+    }
+
+    /// Set an opaque launch identity, matched exactly rather than hierarchically.
+    ///
+    /// Panics if the value is empty, like the other string segment builders.
+    pub fn with_launch(mut self, value: &str) -> Self {
+        self.launch = Some(into_segment(value));
+        self
+    }
+
+    /// Clear the launch identity while preserving every other segment.
+    pub fn without_launch(mut self) -> Self {
+        self.launch = None;
         self
     }
 
@@ -137,6 +152,10 @@ impl CorrId {
         self.task.as_deref()
     }
 
+    pub fn launch(&self) -> Option<&str> {
+        self.launch.as_deref()
+    }
+
     pub fn turn(&self) -> Option<u64> {
         self.turn
     }
@@ -183,10 +202,10 @@ impl CorrId {
             .map(|segment| (segment.tag, (segment.value)(self)))
     }
 
-    /// Parse the tagged string form, with optional `k:<task>`, `x:<stage_run_id>`,
+    /// Parse the tagged string form, with optional `k:<task>`, `l:<launch>`, `x:<stage_run_id>`,
     /// `q:<turn_token>`, and `y:<stage_type>`.
     ///
-    /// Segments must appear in the fixed run -> stage -> task -> turn -> tool ->
+    /// Segments must appear in the fixed run -> stage -> task -> launch -> turn -> tool ->
     /// attempt -> stage-run id -> turn token -> stage type order;
     /// each tag may appear at most once. String values may
     /// use `\:` and `\\` escapes for literal `:` and `\` characters.
@@ -224,6 +243,10 @@ const FIELD_SEGMENTS: &[FieldSegment] = &[
     FieldSegment {
         tag: b'k',
         value: |id| id.task().map(SegmentValue::Text),
+    },
+    FieldSegment {
+        tag: b'l',
+        value: |id| id.launch().map(SegmentValue::Text),
     },
     FieldSegment {
         tag: b't',
@@ -364,6 +387,7 @@ fn interpret_segments(
             b'r' => corr_id.run = Some(value),
             b's' => corr_id.stage = Some(value),
             b'k' => corr_id.task = Some(value),
+            b'l' => corr_id.launch = Some(value),
             b't' => {
                 corr_id.turn = Some(
                     value
@@ -482,7 +506,7 @@ impl FromStr for CorrId {
 /// Error returned when a string is not a well-formed correlation identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseCorrIdError {
-    /// A segment starts with a tag other than `r`, `s`, `k`, `t`, `c`, `a`, `x`, `q`, or `y`.
+    /// A segment starts with a tag other than `r`, `s`, `k`, `l`, `t`, `c`, `a`, `x`, `q`, or `y`.
     UnknownTag,
     /// A tag is not followed by `:`.
     MissingColon,
@@ -490,7 +514,7 @@ pub enum ParseCorrIdError {
     EmptyValue,
     /// The same segment tag appears more than once.
     DuplicateTag,
-    /// Segments violate run -> stage -> task -> turn -> tool -> attempt -> stage-run id -> turn token -> stage type order.
+    /// Segments violate run -> stage -> task -> launch -> turn -> tool -> attempt -> stage-run id -> turn token -> stage type order.
     OutOfOrder,
     /// A `\` escape is not followed by `\` or `:`.
     InvalidEscape,
@@ -521,6 +545,26 @@ impl std::error::Error for ParseCorrIdError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_round_trip_and_exact_prefix() {
+        let wire = r"r:P:s:x:k:3.a3f1:l:toolu\:01:t:2";
+        let id: CorrId = wire.parse().unwrap();
+        assert_eq!(id.launch(), Some("toolu:01"));
+        assert_eq!(id.to_string(), wire);
+        let prefix = id.clone().without_launch();
+        assert!(id.matches_prefix(&prefix));
+        assert!(id.matches_prefix(&prefix.clone().with_launch("toolu:01")));
+        for launch in ["toolu", "toolu:0", "toolu:01:child", "toolu:01.child"] {
+            assert!(!id.matches_prefix(&prefix.clone().with_launch(launch)));
+        }
+        assert!(!prefix.matches_prefix(&id));
+        assert_eq!(prefix.clone().without_launch(), prefix);
+        assert_eq!(
+            prefix.clone().with_launch("replacement").without_launch(),
+            prefix
+        );
+    }
 
     fn full() -> CorrId {
         CorrId::new()

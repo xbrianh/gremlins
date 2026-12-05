@@ -231,9 +231,6 @@ impl LoopState {
         idle_timeout: f64,
         nested: bool,
         wants_events: bool,
-        parent_id: &str,
-        parent_call: &str,
-        kind: &str,
         chain: &str,
         turn_retry_backoff: &[f64],
         timeout_retry_backoff: &[f64],
@@ -309,10 +306,6 @@ impl LoopState {
             idle_timeout,
             nested,
             wants_events,
-            parent_id,
-            parent_call,
-            kind,
-            chain,
             timeout_retry_backoff,
             turn_retry_backoff,
         )
@@ -655,10 +648,6 @@ impl LoopState {
         captured: &mut Option<Vec<serde_json::Value>>,
         prefix: &str,
         wants_events: bool,
-        parent_id: &str,
-        parent_call: &str,
-        kind: &str,
-        chain: &str,
     ) -> Result<(), ClientError> {
         super::turn_flow::emit_turn_artifacts(
             self,
@@ -678,10 +667,6 @@ impl LoopState {
             captured,
             prefix,
             wants_events,
-            parent_id,
-            parent_call,
-            kind,
-            chain,
         )
         .await
     }
@@ -1056,9 +1041,6 @@ pub(crate) async fn run_agent_loop(
         ctx.prepopulated_conversation.clone(),
         wants_events,
         "",
-        "",
-        "",
-        "",
     )
     .await;
     result
@@ -1085,9 +1067,6 @@ pub(crate) async fn run_agent_loop_nested(
     extra: Option<serde_json::Value>,
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
-    parent_id: &str,
-    parent_call: &str,
-    kind: &str,
 ) -> Result<CompletedRun, ClientError> {
     let opts = LoopOpts {
         extra,
@@ -1209,9 +1188,6 @@ pub(crate) async fn run_agent_loop_nested(
         InteractiveSession::unattached(),
         prepopulated_conversation,
         wants_events,
-        parent_id,
-        parent_call,
-        kind,
         task_id,
     )
     .await;
@@ -1276,9 +1252,6 @@ pub(crate) async fn run_agent_loop_core(
     interactive: InteractiveSession,
     prepopulated_conversation: Box<dyn Conversation>,
     wants_events: bool,
-    parent_id: &str,
-    parent_call: &str,
-    kind: &str,
     chain: &str,
 ) -> Result<CompletedRun, ClientError> {
     let mut state = LoopState::new(
@@ -1325,9 +1298,6 @@ pub(crate) async fn run_agent_loop_core(
                 idle_timeout,
                 nested,
                 wants_events,
-                parent_id,
-                parent_call,
-                kind,
                 chain,
                 &turn_retry_backoff,
                 &timeout_retry_backoff,
@@ -1411,10 +1381,6 @@ pub(crate) async fn run_agent_loop_core(
                 captured,
                 prefix,
                 wants_events,
-                parent_id,
-                parent_call,
-                kind,
-                chain,
             )
             .await?;
 
@@ -3399,7 +3365,11 @@ mod tests {
         // then finishes, parent turn 2 finishes.
         fixture.script([
             scripted_turn([task_call("t1", "Scout", "go")]),
-            scripted_turn([bash_call("call_0", "echo hello-from-child")]),
+            scripted_turn([
+                MockStreamEvent::reasoning("child thinking"),
+                MockStreamEvent::text("child speaking"),
+                bash_call("call_0", "echo hello-from-child"),
+            ]),
             finished_turn("call_1", "child done"),
             finished_turn("t2", "parent done"),
         ]);
@@ -3408,6 +3378,15 @@ mod tests {
             .await
             .expect("nested Task must not stall on a bounded stream");
         let events = drain_kinds(&mut bus_rx);
+        first_matching!(events,
+            EventKind::StreamChunk { text } if text == "child speaking" => (),
+            "child prose must use ordinary stream events");
+        first_matching!(events,
+            EventKind::ReasoningChunk { text } if text == "child thinking" => (),
+            "child reasoning must use ordinary stream events");
+        first_matching!(events,
+            EventKind::TurnComplete { text, .. } if text == "child speaking" => (),
+            "child turn must use ordinary completion events");
 
         // The child's live Bash output must reach the parent stream, carrying
         // the task-chain prefix rather than the raw provider id.

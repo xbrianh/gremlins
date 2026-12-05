@@ -396,9 +396,6 @@ async fn delegated_run(
             crate::conversation::new_blank_conversation("hi", false, None),
             true,
             "",
-            "",
-            "",
-            "",
         ),
     )
     .await

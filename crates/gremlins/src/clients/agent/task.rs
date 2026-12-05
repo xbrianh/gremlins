@@ -15,6 +15,7 @@ const MAX_DEPTH: u32 = 3;
 fn child_runtime(
     mut ctx: AgentLoopRuntime,
     task_id: &str,
+    raw_tool_call_id: &str,
     kind: TaskKind,
     model: Option<&str>,
 ) -> AgentLoopRuntime {
@@ -24,7 +25,12 @@ fn child_runtime(
         model: model.map(str::to_owned),
         task_kind: Some(kind.to_string()),
     };
-    ctx.route.corr_id = ctx.route.corr_id.with_task(task_id);
+    let corr_id = ctx.route.corr_id.with_task(task_id);
+    ctx.route.corr_id = if raw_tool_call_id.is_empty() {
+        corr_id.without_launch()
+    } else {
+        corr_id.with_launch(raw_tool_call_id)
+    };
     ctx
 }
 
@@ -98,9 +104,9 @@ fn make_task_runner_at_depth(
             let tools::TaskLaunch {
                 kind,
                 prompt: task,
-                parent_tool_call_id: parent_id,
-                parent_call,
+                raw_tool_call_id,
                 turn,
+                ..
             } = launch;
             let model = model.clone();
             let task_model_selector = task_model_selector.clone();
@@ -109,8 +115,6 @@ fn make_task_runner_at_depth(
             let child_ctx = ctx.clone();
             let parent_task_id = parent_task_id.clone();
             let extra = extra.clone();
-            let parent_id = parent_id.clone();
-            let parent_call = parent_call.clone();
 
             let task_cwd = ctx.cwd.clone();
 
@@ -163,7 +167,13 @@ fn make_task_runner_at_depth(
                     .preserve_reasoning
                     .unwrap_or(preserve_reasoning_in_history);
                 let task_id = child_task_id(&parent_task_id, turn);
-                let mut child_ctx = child_runtime(child_ctx, &task_id, kind, selected_model.id());
+                let mut child_ctx = child_runtime(
+                    child_ctx,
+                    &task_id,
+                    &raw_tool_call_id,
+                    kind,
+                    selected_model.id(),
+                );
 
                 // Inject a child runner one level deeper so a nested task can
                 // recurse again, bounded by MAX_DEPTH along this call chain.
@@ -212,9 +222,6 @@ fn make_task_runner_at_depth(
                     selected_extra.clone(),
                     child_preserve_reasoning,
                     prepopulated_conversation,
-                    &parent_id,
-                    &parent_call,
-                    &kind.to_string(),
                 )
                 .await;
 
@@ -294,10 +301,18 @@ mod tests {
             model: Some("parent-model".into()),
             task_kind: None,
         };
+        parent.route.corr_id = CorrId::new()
+            .with_run("child-runtime-run")
+            .with_stage("agent")
+            .with_attempt(7)
+            .with_stage_run_id("parent-execution")
+            .with_task("parent-task")
+            .with_launch("parent-launch");
         let parent_route = parent.route.clone();
         let child = child_runtime(
             parent.clone(),
             "2.a3f1",
+            "raw-launch",
             TaskKind::Scout,
             Some("child-model"),
         );
@@ -306,7 +321,11 @@ mod tests {
         assert!(!parent.path_context.is_empty());
         assert_eq!(
             child.route.corr_id,
-            parent_route.corr_id.clone().with_task("2.a3f1")
+            parent_route
+                .corr_id
+                .clone()
+                .with_task("2.a3f1")
+                .with_launch("raw-launch")
         );
         assert_eq!(child.route.context.model.as_deref(), Some("child-model"));
         assert_eq!(
@@ -314,8 +333,26 @@ mod tests {
             Some(TaskKind::Scout.to_string())
         );
         assert_eq!(parent.route.context, parent_route.context);
+        assert_eq!(parent.route.corr_id, parent_route.corr_id);
         assert_eq!(child.cwd, parent.cwd);
         assert_eq!(child.event_payload_id, parent.event_payload_id);
+    }
+
+    #[test]
+    fn child_runtime_empty_launch_clears_root_and_inherited_launch() {
+        let root = CorrId::new().with_run("run").with_stage("agent");
+        for route in [
+            root.clone(),
+            root.clone().with_task("parent").with_launch("inherited"),
+        ] {
+            let mut parent = depth_test_ctx();
+            parent.route.corr_id = route.clone();
+            let child = child_runtime(parent.clone(), "2.a3f1", "", TaskKind::Scout, None);
+
+            assert_eq!(child.route.corr_id.launch(), None);
+            assert_eq!(child.route.corr_id, root.clone().with_task("2.a3f1"));
+            assert_eq!(parent.route.corr_id, route);
+        }
     }
 
     fn parse_task_id(task_id: &str) -> Vec<(usize, &str)> {
@@ -656,8 +693,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: task_kind,
                 prompt: "first call".into(),
-                parent_tool_call_id: "parent-message".into(),
-                parent_call: "task-call".into(),
+                raw_tool_call_id: "parent-message".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -670,34 +706,33 @@ mod tests {
         );
 
         assert!(output.output.contains("nested reply"));
-        let mut progress_chain = None;
+        let mut stream_chain = None;
+        let mut saw_reasoning = false;
+        let mut saw_complete = false;
         let mut read_result_id = None;
         let mut saw_log = false;
         let mut saw_reply = false;
         while let Ok(event) = rx.try_recv() {
             let task_id = event.corr_id().task().expect("child task id");
-            assert_eq!(event.corr_id(), &corr_id.clone().with_task(task_id));
+            assert_eq!(
+                event.corr_id(),
+                &corr_id
+                    .clone()
+                    .with_task(task_id)
+                    .with_launch("parent-message")
+            );
             assert_eq!(parse_task_id(task_id)[0].0, 1);
             assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
             assert_eq!(event.context(), &expected_context, "{event:?}");
+            let task_id = task_id.to_owned();
             match event.into_kind() {
-                EventKind::TaskProgress {
-                    parent_id,
-                    chain,
-                    kind,
-                    call,
-                    text,
-                    ..
-                } => {
-                    assert_eq!(parent_id, "parent-message");
-                    assert_eq!(call, "task-call");
-                    assert_eq!(kind, task_kind.to_string());
-                    assert_eq!(parse_task_id(&chain).len(), 1);
-                    if let Some(previous) = &progress_chain {
-                        assert_eq!(&chain, previous);
-                    }
-                    progress_chain = Some(chain);
+                EventKind::StreamChunk { text } => {
+                    stream_chain = Some(task_id.to_owned());
                     saw_reply |= text.contains("nested reply");
+                }
+                EventKind::ReasoningChunk { .. } => saw_reasoning = true,
+                EventKind::TurnComplete { text, .. } => {
+                    saw_complete |= text.contains("nested reply");
                 }
                 EventKind::ToolResult { id, .. } => {
                     assert!(
@@ -711,9 +746,11 @@ mod tests {
                 _ => {}
             }
         }
-        let chain = progress_chain.expect("nested model must emit TaskProgress");
+        let chain = stream_chain.expect("nested model must emit StreamChunk");
+        assert!(saw_reasoning, "nested tool call must emit ReasoningChunk");
+        assert!(saw_complete, "nested reply must emit TurnComplete");
         assert_eq!(read_result_id, Some(format!("{chain}.read-call")));
-        assert!(saw_reply, "nested text must reach TaskProgress");
+        assert!(saw_reply, "nested text must reach StreamChunk");
         assert!(saw_log, "nested runner must emit logs");
         assert!(unused_parent.requests().is_empty());
 
@@ -794,7 +831,10 @@ mod tests {
                 let mut child_chunk_ids = Vec::new();
                 while let Ok(event) = rx.try_recv() {
                     if let Some(task_id) = event.corr_id().task() {
-                        assert_eq!(event.corr_id(), &route.clone().with_task(task_id));
+                        assert_eq!(
+                            event.corr_id(),
+                            &route.clone().with_task(task_id).with_launch("delegate")
+                        );
                         parse_task_id(task_id);
                     } else {
                         assert_eq!(event.corr_id(), &route);
@@ -807,8 +847,8 @@ mod tests {
                     }
                     if event.context().task_kind.is_some() {
                         assert_eq!(event.context(), &child_context, "{event:?}");
-                        if let EventKind::TaskProgress { chain, text, .. } = event.kind() {
-                            child_chain = Some(chain.clone());
+                        if let EventKind::StreamChunk { text } = event.kind() {
+                            child_chain = event.corr_id().task().map(str::to_owned);
                             child_stream |= text == "child reply";
                         }
                         child_tool |= matches!(event.kind(), EventKind::ToolResult { .. });
@@ -826,12 +866,9 @@ mod tests {
                     parent_complete,
                     "parent completion must retain task_kind None"
                 );
-                assert!(
-                    child_stream,
-                    "child must emit attributed streaming TaskProgress"
-                );
+                assert!(child_stream, "child must emit attributed StreamChunk");
                 assert!(child_tool, "child must emit attributed tool results");
-                let child_chain = child_chain.expect("child must emit TaskProgress");
+                let child_chain = child_chain.expect("child must emit StreamChunk");
                 assert!(
                     !child_chunk_ids.is_empty(),
                     "child Bash must emit output chunks"
@@ -861,8 +898,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "x".repeat(10_000),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -932,8 +968,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Fork,
                 prompt: "child task".into(),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             parent_conversation,
@@ -1044,8 +1079,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "go".into(),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -1183,8 +1217,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "mapped scout prompt sentinel".into(),
-                parent_tool_call_id: "outer-task-id".into(),
-                parent_call: "outer-task-call".into(),
+                raw_tool_call_id: "outer-task-id".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -1192,35 +1225,37 @@ mod tests {
         .await;
         assert_eq!(output.output, "scout result");
         let mut chains = HashSet::new();
-        let mut nested_parent_ids = HashSet::new();
+        let mut nested_launches = HashSet::new();
         let mut nested_text_chains = HashSet::new();
         let mut result_ids = HashSet::new();
         while let Ok(event) = rx.try_recv() {
             let task_id = event.corr_id().task().expect("nested task id");
-            assert_eq!(event.corr_id(), &corr_id.clone().with_task(task_id));
-            parse_task_id(task_id);
+            let nested = parse_task_id(task_id).len() > 1;
+            let launch = if nested {
+                "recursive-task"
+            } else {
+                "outer-task-id"
+            };
+            assert_eq!(
+                event.corr_id(),
+                &corr_id.clone().with_task(task_id).with_launch(launch)
+            );
+            let expected_kind = if nested {
+                grandchild_kind
+            } else {
+                TaskKind::Scout
+            };
+            assert_eq!(event.context().task_kind, Some(expected_kind.to_string()));
+            if nested {
+                nested_launches.insert(launch.to_owned());
+            }
+            let chain = task_id.to_owned();
             match event.into_kind() {
-                crate::events::EventKind::TaskProgress {
-                    parent_id,
-                    chain,
-                    kind,
-                    call,
-                    text,
-                    ..
-                } => {
-                    if parse_task_id(&chain).len() > 1 {
-                        assert_eq!(kind, grandchild_kind.to_string());
-                        let (without_segment, _) = chain.rsplit_once('.').unwrap();
-                        let (parent_chain, _) = without_segment.rsplit_once('.').unwrap();
-                        assert_eq!(parent_id, format!("{parent_chain}.recursive-task"));
-                        if text.contains("grandchild result") {
-                            nested_text_chains.insert(chain.clone());
-                        }
-                        nested_parent_ids.insert(parent_id);
-                    } else {
-                        assert_eq!(kind, "Scout");
-                        assert_eq!(parent_id, "outer-task-id");
-                        assert_eq!(call, "outer-task-call");
+                crate::events::EventKind::StreamChunk { text }
+                | crate::events::EventKind::ReasoningChunk { text }
+                | crate::events::EventKind::TurnComplete { text, .. } => {
+                    if nested && text.contains("grandchild result") {
+                        nested_text_chains.insert(chain.clone());
                     }
                     chains.insert(chain);
                 }
@@ -1245,7 +1280,11 @@ mod tests {
             HashSet::from([child_chain.clone()]),
             "grandchild text must reach the originating stage/execution with its task chain intact"
         );
-        assert_eq!(nested_parent_ids.len(), 1);
+        assert_eq!(
+            nested_launches,
+            HashSet::from(["recursive-task".to_owned()])
+        );
+        assert!(!nested_launches.contains(&format!("{parent_chain}.recursive-task")));
         assert!(result_ids.contains(&format!("{parent_chain}.recursive-task")));
         let expected_calls = if uses_stage {
             vec!["mapped/scout", "stage/model"]
@@ -1352,8 +1391,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "go".into(),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -1403,8 +1441,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "too deep".into(),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -1442,8 +1479,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "transient".into(),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -1494,8 +1530,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "exhaust".into(),
-                parent_tool_call_id: String::new(),
-                parent_call: String::new(),
+                raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
             Box::new(ConversationStub::new("")),
@@ -1554,8 +1589,7 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: format!("call {i}"),
-                        parent_tool_call_id: String::new(),
-                        parent_call: String::new(),
+                        raw_tool_call_id: format!("task-launch-{i}"),
                         turn: 1,
                     },
                     Box::new(ConversationStub::new("")),
@@ -1675,8 +1709,7 @@ mod tests {
                 tools::TaskLaunch {
                     kind: TaskKind::Scout,
                     prompt: "task".into(),
-                    parent_tool_call_id: String::new(),
-                    parent_call: String::new(),
+                    raw_tool_call_id: "task-launch".into(),
                     turn: 7,
                 },
                 Box::new(ConversationStub::new("")),
@@ -1699,8 +1732,7 @@ mod tests {
                 tools::TaskLaunch {
                     kind: TaskKind::Scout,
                     prompt: "task".into(),
-                    parent_tool_call_id: String::new(),
-                    parent_call: String::new(),
+                    raw_tool_call_id: "task-launch".into(),
                     turn: 7,
                 },
                 Box::new(ConversationStub::new("")),
@@ -1736,8 +1768,7 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: "one".into(),
-                        parent_tool_call_id: String::new(),
-                        parent_call: String::new(),
+                        raw_tool_call_id: "task-launch-one".into(),
                         turn: 7,
                     },
                     Box::new(ConversationStub::new("")),
@@ -1747,8 +1778,7 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: "two".into(),
-                        parent_tool_call_id: String::new(),
-                        parent_call: String::new(),
+                        raw_tool_call_id: "task-launch-two".into(),
                         turn: 8,
                     },
                     Box::new(ConversationStub::new("")),
@@ -1885,9 +1915,6 @@ mod tests {
                 None,
                 false,
                 Box::new(ConversationStub::new("")),
-                "p1",
-                "Task Scout a3f1",
-                "Scout",
             );
             let fut_b = run_agent_loop_nested(
                 model_b.erase(),
@@ -1905,9 +1932,6 @@ mod tests {
                 None,
                 false,
                 Box::new(ConversationStub::new("")),
-                "p2",
-                "Task Scout b72e",
-                "Scout",
             );
 
             let (r_a, r_b) = tokio::join!(fut_a, fut_b);
@@ -2106,9 +2130,6 @@ mod tests {
                 None,
                 false,
                 Box::new(ConversationStub::new("")),
-                "p1",
-                "Task Scout 0001",
-                "Scout",
             )
             .await
             .expect("child nested loop must succeed");
@@ -2193,9 +2214,6 @@ mod tests {
                 None,
                 false,
                 Box::new(ConversationStub::new("")),
-                "p1",
-                "c1",
-                "Scout",
             )
             .await;
             result.expect("nested loop with no root stream must succeed");
@@ -2260,9 +2278,6 @@ mod tests {
                 None,
                 false,
                 Box::new(ConversationStub::new("")),
-                "p1",
-                "c1",
-                "Scout",
             )
             .await;
             result.expect("nested loop must succeed");

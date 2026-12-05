@@ -584,20 +584,20 @@ impl<B: Backend> LiveArea<B> {
     /// When `target` is the active target the scene is used directly.
     /// Otherwise the target's stored widgets are temporarily swapped in,
     /// mutated, and swapped back — the visible scene is never touched.
-    pub fn with_target_transcript(
+    pub fn with_target_transcript<R>(
         &mut self,
         target: &Target,
-        f: impl FnOnce(&mut TranscriptWidget, &mut StreamingWidget),
-    ) {
+        f: impl FnOnce(&mut TranscriptWidget, &mut StreamingWidget) -> R,
+    ) -> R {
         if self
             .active_target
             .as_ref()
             .is_none_or(|active| active == target)
         {
-            f(&mut self.scene.transcript, &mut self.scene.reasoning);
+            f(&mut self.scene.transcript, &mut self.scene.reasoning)
         } else {
             let entry = self.target_states.entry(target.clone()).or_default();
-            f(&mut entry.transcript, &mut entry.reasoning);
+            f(&mut entry.transcript, &mut entry.reasoning)
         }
     }
 
@@ -740,22 +740,15 @@ impl<B: Backend> LiveArea<B> {
         self.transcript_mut().push_tool_output_chunk(id, call, text);
     }
 
-    /// Push live progress from a running Task tool into a transcript slot
-    /// keyed by the parent tool-call id.
+    /// Route Task progress to the active invocation's transcript.
     #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_task_progress(
+    pub fn apply_task_event(
         &mut self,
-        parent_id: &str,
-        kind: &str,
-        call: &str,
-        reasoning: &str,
-        text: &str,
-        stats: Option<&serde_json::Value>,
-        total: Option<&serde_json::Value>,
-    ) {
-        self.transcript_mut()
-            .push_task_progress(parent_id, kind, call, reasoning, text, stats, total);
+        corr: &gremlins::events::CorrId,
+        context: &gremlins::events::EventContext,
+        event: &gremlins::events::EventKind,
+    ) -> bool {
+        self.transcript_mut().apply_task_event(corr, context, event)
     }
 
     /// Commit the finished tool stream (or a single `◆` event line for a

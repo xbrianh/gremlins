@@ -3072,14 +3072,20 @@ async fn task_callback_called_when_set() {
     let called2 = called.clone();
     let task_fn: TaskFn = Arc::new(move |launch, _history| {
         let TaskLaunch {
-            kind, prompt, turn, ..
+            kind,
+            prompt,
+            raw_tool_call_id,
+            turn,
+            ..
         } = launch;
+        assert_eq!(raw_tool_call_id, "tool-test-id");
         assert_eq!(turn, 42);
         *called2.lock().unwrap() = true;
         Box::pin(async move { ToolOutcome::text(format!("task result: {kind} / {prompt}")) })
     });
     let c = AgentLoopRuntime {
         task_fn: Some(task_fn),
+        id_prefix: "parent/child/".to_string(),
         turn: 42,
         event_payload_id: String::new(),
         ..ctx(&dir)

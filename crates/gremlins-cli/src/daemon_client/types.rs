@@ -1,4 +1,5 @@
-use gremlins::events::EventKind;
+use gremlins::events::{CorrId, EventContext, EventKind};
+use gremlins::log_record::LogRecord;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
@@ -26,12 +27,63 @@ pub(crate) enum ChatRoute {
     Discontinuity { run_id: String },
 }
 
-/// Event, correlation turn, and display ownership (not necessarily an input address).
-pub(crate) type ChatEvent = (EventKind, Option<String>, Option<ChatRoute>);
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) struct ChatContext {
+    pub corr_id: CorrId,
+    pub context: EventContext,
+}
+
+impl ChatContext {
+    pub(crate) fn from_record(record: &LogRecord) -> Self {
+        Self {
+            corr_id: record.corr_id.clone(),
+            context: EventContext {
+                model: record.model.clone(),
+                task_kind: record.task_kind.clone(),
+            },
+        }
+    }
+}
+
+/// Event, correlation turn, display ownership, and original record identity/context.
+pub(crate) type ChatEvent = (
+    EventKind,
+    Option<String>,
+    Option<ChatRoute>,
+    Option<ChatContext>,
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_from_record_preserves_identity_and_optional_metadata() {
+        for corr in [
+            "r:run:q:turn",
+            "r:run:k:1.ab:l:tool:q:turn",
+            "r:run:k:1.ab.2.cd:q:turn",
+        ] {
+            for metadata in [false, true] {
+                let mut frame = json!({"ts":1, "seq":2, "corr_id":corr,
+                    "event":{"type":"stream_chunk", "text":"progress"}});
+                if metadata {
+                    frame["model"] = json!("provider/model");
+                    frame["task_kind"] = json!("Scout");
+                }
+                let record = LogRecord::from_value(&frame).unwrap();
+                let context = ChatContext::from_record(&record);
+                assert_eq!(context.corr_id, record.corr_id);
+                assert_eq!(context.context.model, record.model);
+                assert_eq!(context.context.task_kind, record.task_kind);
+                assert_eq!(context.corr_id.to_string(), corr);
+                if corr.contains("2.cd") {
+                    assert_eq!(context.corr_id.task(), Some("1.ab.2.cd"));
+                    assert_eq!(context.corr_id.launch(), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn input_request_serializes_exact_identity_and_only_nonzero_nonce() {

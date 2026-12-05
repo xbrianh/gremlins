@@ -1,4 +1,7 @@
 mod response;
+mod task_rows;
+
+use task_rows::{task_row_key, TaskRows};
 
 use super::lines::*;
 use super::StreamingWidget;
@@ -9,6 +12,7 @@ use crate::tui::motif;
 #[cfg(test)]
 use crate::tui::motif::glyph;
 use crate::tui::theme::DEFAULT_THEME;
+use gremlins::events::{CorrId, EventContext, EventKind};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -41,6 +45,8 @@ pub struct TranscriptWidget {
     tools: BTreeMap<String, StreamingWidget>,
     /// Formatted tool call (`format_tool_call` output) for each live stream.
     tool_calls_by_id: HashMap<String, String>,
+    /// Task metadata and progress, separate from replaceable tool output.
+    task_rows: TaskRows,
     /// Tool-call ids already committed to the FIFO, guaranteeing exactly-once
     /// representation even if a duplicate completion event arrives.
     committed_tool_ids: HashSet<String>,
@@ -87,6 +93,7 @@ impl TranscriptWidget {
             scrollable: LineBuffer::new(),
             tools: BTreeMap::new(),
             tool_calls_by_id: HashMap::new(),
+            task_rows: TaskRows::new(),
             committed_tool_ids: HashSet::new(),
             pending_tool_calls: Vec::new(),
             committed_unmatched: HashMap::new(),
@@ -132,62 +139,47 @@ impl TranscriptWidget {
             .insert(id.to_string(), call.to_string());
     }
 
-    /// Push live progress from a running Task tool (Scout/Implement/Fork)
-    /// into a transcript slot keyed by the parent tool-call id. Creates or
-    /// updates a [`StreamingWidget`] that renders its title even when the
-    /// body is empty (like the reasoning band) and retains its tail for the
-    /// eventual [`commit_tool_result`](Self::commit_tool_result) commit.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_task_progress(
+    /// Consume task-scoped events, including events deliberately dropped.
+    /// Task lineage without a launching tool identity cannot safely own a row.
+    pub fn apply_task_event(
         &mut self,
-        parent_id: &str,
-        kind: &str,
-        call: &str,
-        reasoning: &str,
-        text: &str,
-        stats: Option<&serde_json::Value>,
-        total: Option<&serde_json::Value>,
-    ) {
-        if parent_id.is_empty() || self.committed_tool_ids.contains(parent_id) {
-            return;
+        corr: &CorrId,
+        context: &EventContext,
+        event: &EventKind,
+    ) -> bool {
+        if corr.task().is_none()
+            || !matches!(
+                event,
+                EventKind::StreamChunk { .. }
+                    | EventKind::ReasoningChunk { .. }
+                    | EventKind::TurnComplete { .. }
+            )
+        {
+            return false;
         }
-        // Seal the response accumulator on first push so response text that
-        // arrived before this task slot appears before it in the transcript.
-        if !self.tools.contains_key(parent_id) {
+        let Some(key) = task_row_key(corr) else {
+            return true;
+        };
+        if self.committed_tool_ids.contains(&key) {
+            return true;
+        }
+        if !self.tools.contains_key(&key) {
             self.seal_response();
         }
-        let stream = self.tools.entry(parent_id.to_string()).or_insert_with(|| {
-            // Same configuration as a tool stream but renders its title
-            // live so the task kind + token stats are always visible.
+        let row = self.task_rows.entry(key.clone()).or_default();
+        row.apply(context, event);
+        let stream = self.tools.entry(key.clone()).or_insert_with(|| {
             StreamingWidget::tool(Self::STREAM_MAX_ROWS).render_title_when_empty()
         });
-        // Title: kind prefix + formatted call, plus compact token stats when present.
-        let stats_title = crate::presentation::usage_title_part(stats, total);
-        let base = if kind.is_empty() {
-            call.to_string()
-        } else if call.is_empty() {
-            kind.to_string()
-        } else {
-            format!("{kind}: {call}")
-        };
-        let title = if stats.is_none() {
-            base
-        } else {
-            format!("{base}  {stats_title}")
-        };
-        stream.set_title(&title);
-        if !reasoning.is_empty() {
-            stream.push_text(reasoning);
-        }
-        if !text.is_empty() {
+        stream.set_title(&row.title());
+        if let EventKind::StreamChunk { text } | EventKind::ReasoningChunk { text } = event {
             stream.push_text(text);
         }
-        self.tool_calls_by_id
-            .insert(parent_id.to_string(), call.to_string());
+        true
     }
 
     /// Reconcile an authoritative result with potentially incomplete live output.
-    /// Nonempty output replaces chunk history; an empty result preserves it.
+    /// Task output follows streamed progress; other tools replace live chunks.
     /// Keep the live title (including Task progress stats) when available.
     pub fn reconcile_tool_result(&mut self, id: &str, call: &str, output: &str) {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
@@ -204,10 +196,34 @@ impl TranscriptWidget {
                 .filter(|title| !title.is_empty())
                 .unwrap_or(call)
                 .to_string();
-            let mut stream = StreamingWidget::tool(Self::STREAM_MAX_ROWS);
+            let stream = self
+                .tools
+                .entry(id.to_string())
+                .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
+            let row = self.task_rows.remove(id).unwrap_or_default();
+            let (progress, represented) = (row.history, row.represented);
+            *stream = progress;
             stream.set_title(&title);
-            stream.push_text(output);
-            self.tools.insert(id.to_string(), stream);
+            // Results often repeat the final streamed answer. Keep progress, but
+            // append only text not already represented, including partial overlap.
+            let remaining = if represented.contains(output) {
+                ""
+            } else {
+                let overlap = output
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .chain(std::iter::once(output.len()))
+                    .filter(|&index| represented.ends_with(&output[..index]))
+                    .max()
+                    .unwrap_or(0);
+                &output[overlap..]
+            };
+            if !remaining.is_empty() {
+                if remaining.len() == output.len() {
+                    stream.flush();
+                }
+                stream.push_text(remaining);
+            }
         }
         self.commit_tool_result(id, call);
     }
@@ -228,6 +244,7 @@ impl TranscriptWidget {
         if !id.is_empty() {
             self.committed_tool_ids.insert(id.to_string());
         }
+        self.task_rows.remove(id);
         self.note_committed_call(call);
 
         let stream = if let Some(stream) = self.tools.remove(id) {
@@ -273,6 +290,7 @@ impl TranscriptWidget {
         }
         self.tools.clear();
         self.tool_calls_by_id.clear();
+        self.task_rows.clear();
     }
 
     fn clear_tool_state(&mut self) {
@@ -312,6 +330,7 @@ impl TranscriptWidget {
             });
             if let Some(stream_id) = stream_id {
                 let stream = self.tools.remove(&stream_id).unwrap();
+                self.task_rows.remove(&stream_id);
                 self.committed_tool_ids.insert(stream_id.clone());
                 self.tool_calls_by_id.remove(&stream_id);
                 self.commit_tool_stream_block(stream);

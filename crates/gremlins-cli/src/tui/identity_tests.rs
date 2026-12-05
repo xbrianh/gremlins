@@ -57,6 +57,7 @@ fn identity_event(
         event,
         turn.map(str::to_owned),
         None,
+        None,
     )
     .unwrap();
 }
@@ -205,6 +206,7 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
                     event,
                     None,
                     Some(crate::daemon_client::ChatRoute::Discontinuity { run_id: id.into() }),
+                    None,
                 )
                 .unwrap();
             } else {

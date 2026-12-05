@@ -9,7 +9,7 @@ pub(crate) mod stream;
 mod transport;
 mod types;
 mod watch;
-pub(crate) use types::{ChatEvent, ChatRoute, Execution};
+pub(crate) use types::{ChatContext, ChatEvent, ChatRoute, Execution};
 #[cfg(test)]
 mod chat_integration_tests;
 #[cfg(test)]

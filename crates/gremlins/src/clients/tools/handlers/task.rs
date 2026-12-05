@@ -2,7 +2,6 @@ use crate::task_kind::TaskKind;
 use async_trait::async_trait;
 
 use crate::clients::conversation::Conversation;
-use crate::clients::format::format_tool_call_parts;
 use crate::clients::tools::registry::{str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, TaskLaunch, ToolOutcome};
 use crate::clients::tools::util::{parse_args, preview_str};
@@ -64,14 +63,11 @@ impl ToolHandler for TaskTool {
         } else {
             conv.spawn_child(prompt)
         };
-        let parent_tool_call_id = format!("{}{}", ctx.id_prefix, id);
-        let call = format_tool_call_parts("Task", &args);
         let child_outcome = f(
             TaskLaunch {
                 kind,
                 prompt: prompt.to_string(),
-                parent_tool_call_id,
-                parent_call: call,
+                raw_tool_call_id: id.to_string(),
                 turn: ctx.turn,
             },
             conversation,

@@ -1,6 +1,7 @@
 pub(crate) mod agent_loop;
 pub(crate) mod done_assess;
 pub(crate) mod done_helpers;
+mod event_emit;
 pub(crate) mod interactive;
 pub(crate) mod run_context;
 pub(crate) mod stream_consume;

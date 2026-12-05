@@ -153,23 +153,22 @@ pub(crate) fn usage_title_part(
     usage: Option<&serde_json::Value>,
     total: Option<&serde_json::Value>,
 ) -> String {
-    let prompt = usage_field(usage, "prompt_tokens");
-    let cache = format!(
-        "cache {}",
-        format_cache_pct(prompt, usage_field(usage, "cached_input_tokens"))
-    );
+    usage_title_from_counts(
+        &Usage::from_json(usage, None),
+        &Usage::from_json(total, None),
+    )
+}
 
-    // Cumulative figures for completion and reasoning; fall back to per-turn.
-    let completion =
-        usage_field(total, "completion_tokens").or_else(|| usage_field(usage, "completion_tokens"));
-    let reasoning =
-        usage_field(total, "reasoning_tokens").or_else(|| usage_field(usage, "reasoning_tokens"));
-
+/// Format per-turn prompt/cache and cumulative completion/reasoning counters.
+pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
+    let completion = total.completion_tokens.or(usage.completion_tokens);
+    let reasoning = total.reasoning_tokens.or(usage.reasoning_tokens);
     format!(
-        "↑{} · ↓{} · ∴{} · {cache}",
-        compact_tokens(prompt),
+        "↑{} · ↓{} · ∴{} · cache {}",
+        compact_tokens(usage.prompt_tokens),
         compact_tokens(completion),
-        compact_tokens(reasoning)
+        compact_tokens(reasoning),
+        format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens)
     )
 }
 

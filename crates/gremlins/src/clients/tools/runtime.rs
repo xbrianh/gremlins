@@ -40,9 +40,8 @@ impl ToolOutcome {
 pub(crate) struct TaskLaunch {
     pub(crate) kind: TaskKind,
     pub(crate) prompt: String,
-    /// Parent tool-call ID with `id_prefix` already applied.
-    pub(crate) parent_tool_call_id: String,
-    pub(crate) parent_call: String,
+    /// Original provider tool-call ID, without the display prefix.
+    pub(crate) raw_tool_call_id: String,
     pub(crate) turn: usize,
 }
 

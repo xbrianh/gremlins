@@ -30,6 +30,10 @@ pub mod widgets;
 
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod task_event_tests;
+#[cfg(test)]
+mod task_routing_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -154,6 +158,7 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     event: gremlins::events::EventKind,
     turn: Option<String>,
     route: Option<crate::daemon_client::ChatRoute>,
+    context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
     if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
         if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
@@ -173,7 +178,7 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
         Some(crate::daemon_client::ChatRoute::Execution(execution)) => Some(execution),
         _ => None,
     };
-    apply_session_chat_event(app, live_area, interrupt, event, turn, execution)
+    apply_session_chat_event(app, live_area, interrupt, event, turn, execution, context)
 }
 
 struct AttachmentFrame {
@@ -649,19 +654,48 @@ fn apply_attachment_frame<B: ratatui::backend::Backend>(
     }
 }
 
+fn route_task_event(
+    transcript: &mut widgets::TranscriptWidget,
+    context: &crate::daemon_client::ChatContext,
+    event: &gremlins::events::EventKind,
+) -> bool {
+    transcript.apply_task_event(&context.corr_id, &context.context, event)
+}
+
 fn render_execution_frame<B: ratatui::backend::Backend>(
     live: &mut LiveArea<B>,
     target: &Target,
     value: &serde_json::Value,
 ) {
     let kind = value["event"]["type"].as_str().unwrap_or("");
+    let record = gremlins::log_record::LogRecord::from_value(value).ok();
     let invocation = if value["_passive_watch"] == true {
-        watch_frame_target(value).unwrap_or_else(|| target.clone())
+        record
+            .as_ref()
+            .and_then(protocol::watch_target_from_record)
+            .unwrap_or_else(|| target.clone())
     } else {
         target.clone()
     };
+    // A malformed Task record must not become stage response/reasoning output.
+    // Recover only its identity; never render its undecodable payload.
+    if record.is_none()
+        && matches!(kind, "stream_chunk" | "reasoning_chunk" | "turn_complete")
+        && value["corr_id"]
+            .as_str()
+            .and_then(|corr| corr.parse::<gremlins::events::CorrId>().ok())
+            .is_some_and(|corr| corr.task().is_some())
+    {
+        return;
+    }
     let value = &value["event"];
     live.with_invocation_transcript(target, &invocation, |live, reasoning| {
+        if let Some(record) = &record {
+            let context = crate::daemon_client::ChatContext::from_record(record);
+            if route_task_event(live, &context, &record.event) {
+                return;
+            }
+        }
         let text = value["text"].as_str().unwrap_or("");
         match kind {
             "exec_output" => {
@@ -682,15 +716,6 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 value["id"].as_str().unwrap_or(""),
                 value["call"].as_str().unwrap_or(""),
                 text,
-            ),
-            "task_progress" => live.push_task_progress(
-                value["parent_id"].as_str().unwrap_or(""),
-                value["kind"].as_str().unwrap_or(""),
-                value["call"].as_str().unwrap_or(""),
-                value["reasoning"].as_str().unwrap_or(""),
-                text,
-                value.get("stats").filter(|v| !v.is_null()),
-                value.get("totals").filter(|v| !v.is_null()),
             ),
             "tool_result" => live.commit_tool_result(
                 value["id"].as_str().unwrap_or(""),
@@ -2410,8 +2435,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         continue;
                     }
                 }
-                crate::daemon_client::SessionEvent::Chat((event, turn, execution)) => {
-                    apply_routed_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution)?;
+                crate::daemon_client::SessionEvent::Chat((event, turn, execution, context)) => {
+                    apply_routed_chat_event(&mut app, live_area, &mut interrupt, event, turn, execution, context)?;
                 }
                 crate::daemon_client::SessionEvent::Request { tag, result } => {
                 match tag["kind"].as_str() {
@@ -2429,7 +2454,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         apply_session_chat_event(
                             &mut app, live_area, &mut interrupt,
                             gremlins::events::EventKind::Error { message: error, turn: None },
-                            tag["turn"].as_str().map(str::to_owned), None,
+                            tag["turn"].as_str().map(str::to_owned), None, None,
                         )?;
                     }
                 }
@@ -3086,6 +3111,39 @@ mod attachment_tests {
     }
 
     #[test]
+    fn malformed_task_records_do_not_fall_through_to_stage_rendering() {
+        let (mut app, mut live, _, _) = passive_fixture();
+        let target = Target::invocation("run", "review", "execution");
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
+        for event in [
+            serde_json::json!({"type":"stream_chunk", "text":"stage answer"}),
+            serde_json::json!({"type":"reasoning_chunk", "text":"stage reasoning"}),
+        ] {
+            render_execution_frame(&mut live, &target, &record("execution", event));
+        }
+        let before = rendered_attachment(&mut live, &app);
+        let corr = "r:run:s:review:x:execution:y:exec"
+            .parse::<gremlins::events::CorrId>()
+            .unwrap()
+            .with_task("1.abcd");
+        for corr in [corr.clone(), corr.with_launch("task-call")] {
+            for event in [
+                serde_json::json!({"type":"stream_chunk", "text":"task answer leak"}),
+                serde_json::json!({"type":"reasoning_chunk", "text":"task reasoning leak"}),
+                serde_json::json!({"type":"turn_complete", "text":"task completion leak", "turn":1, "tool_calls":[]}),
+            ] {
+                let mut frame = record("execution", event);
+                frame["corr_id"] = serde_json::json!(corr.to_string());
+                // Valid task identity, but an undecodable record envelope.
+                frame["ts"] = serde_json::json!({"invalid":true});
+                assert!(gremlins::log_record::LogRecord::from_value(&frame).is_err());
+                render_execution_frame(&mut live, &target, &frame);
+                assert_eq!(rendered_attachment(&mut live, &app), before);
+            }
+        }
+    }
+
+    #[test]
     fn execution_frames_dispatch_progress_tools_and_completion() {
         let (mut app, mut live, mut attachment, _) = passive_fixture();
         let target = Target::invocation("run", "review", "execution");
@@ -3098,15 +3156,12 @@ mod attachment_tests {
             record(
                 "execution",
                 serde_json::json!({
-                    "type":"task_progress", "parent_id":"task-1", "kind":"Scout", "chain":"task-1",
-                    "call":"Task(inspect)", "reasoning":"checking routing\n", "text":"progress body\n"
+                    "type":"stream_chunk", "text":"progress body\n"
                 }),
             ),
         );
         let progress = rendered_attachment(&mut live, &app);
-        for text in ["Scout: Task(inspect)", "checking routing", "progress body"] {
-            assert!(progress.contains(text), "{progress}");
-        }
+        assert!(progress.contains("progress body"), "{progress}");
         for value in [
             serde_json::json!({"type":"tool_output_chunk", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "text":"tool tail"}),
             serde_json::json!({"type":"tool_result", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "output":"not the title"}),
