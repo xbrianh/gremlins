@@ -30,7 +30,10 @@ fn reconnecting(
 }
 
 fn frame(text: u64) -> Value {
-    record("r:run", json!({"type":"log_line", "line":text.to_string()}))
+    record(
+        "r:run",
+        json!({"type":"log_line", "level":"info", "line":text.to_string()}),
+    )
 }
 
 async fn next(rx: &mut mpsc::Receiver<Value>) -> Value {

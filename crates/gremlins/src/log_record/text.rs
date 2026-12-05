@@ -76,7 +76,7 @@ pub(super) fn text_label(record: &LogRecord, owner: &str) -> String {
 pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow::{Borrowed, Owned};
     Some(match &record.event {
-        EventKind::LogLine { line } => Borrowed(line),
+        EventKind::LogLine { line, .. } => Borrowed(line),
         EventKind::ExecOutput { text, .. } => Borrowed(text),
         EventKind::TurnComplete {
             turn,
@@ -158,6 +158,28 @@ mod tests {
     }
 
     #[test]
+    fn log_levels_do_not_change_text_rendering() {
+        use crate::events::LogLevel;
+        let rendered: Vec<_> = [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+        ]
+        .into_iter()
+        .map(|level| {
+            display_record(EventKind::LogLine {
+                level,
+                line: "first\nsecond\n".into(),
+            })
+            .render_text("owner")
+        })
+        .collect();
+        assert!(!rendered[0].is_empty());
+        assert!(rendered.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
     fn multiline_rendering_keeps_only_the_body_and_current_position() {
         let mut lines = TextLines {
             body: Cow::Owned("λ\n\r\n".repeat(100_000)),
@@ -181,6 +203,7 @@ mod tests {
             ("owner.child.deep", Some("build"), "child.deep / build"),
         ] {
             let mut record = display_record(EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
                 line: "λ\n\r\n".into(),
             });
             record.corr_id = CorrId::new().with_run(run);
@@ -203,6 +226,7 @@ mod tests {
             );
         }
         let mut record = display_record(EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: "first\nsecond\r\n".into(),
         });
         record.corr_id = CorrId::new()
@@ -284,7 +308,7 @@ mod tests {
                 Some("run failed (exit 2)"),
             ),
             (
-                serde_json::json!({"type":"log_line","line":"hello"}),
+                serde_json::json!({"type":"log_line","level":"info","line":"hello"}),
                 Some("hello"),
             ),
             (
@@ -453,7 +477,10 @@ mod tests {
             ),
             ("\r", vec!["\r"]),
         ] {
-            record.event = EventKind::LogLine { line: text.into() };
+            record.event = EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
+                line: text.into(),
+            };
             let expected: Vec<String> =
                 parts.iter().map(|part| format!("{stamp} {part}")).collect();
             assert_eq!(

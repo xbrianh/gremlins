@@ -8,6 +8,40 @@ use serde::{Deserialize, Serialize};
 
 use super::stats::{ModelCallUsage, TurnStats, UsageStats};
 
+/// Severity of a log line on the event bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    /// Converts a logging severity, excluding trace messages from the event bus.
+    pub fn from_log(level: log::Level) -> Option<Self> {
+        match level {
+            log::Level::Error => Some(Self::Error),
+            log::Level::Warn => Some(Self::Warn),
+            log::Level::Info => Some(Self::Info),
+            log::Level::Debug => Some(Self::Debug),
+            log::Level::Trace => None,
+        }
+    }
+}
+
+impl From<LogLevel> for log::Level {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+        }
+    }
+}
+
 /// Every event kind that flows through the bus.
 ///
 /// Tagged with `"type"` so the wire envelope for the socket forwarder matches
@@ -48,7 +82,7 @@ pub enum EventKind {
         sub_stage: Option<String>,
     },
     #[serde(rename = "log_line")]
-    LogLine { line: String },
+    LogLine { level: LogLevel, line: String },
     #[serde(rename = "bail")]
     Bail { reason: String },
 
@@ -144,6 +178,19 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Creates a log-line event with the given severity.
+    pub fn log_line(level: LogLevel, line: impl Into<String>) -> Self {
+        Self::LogLine {
+            level,
+            line: line.into(),
+        }
+    }
+
+    /// Creates an informational log-line event.
+    pub fn info(line: impl Into<String>) -> Self {
+        Self::log_line(LogLevel::Info, line)
+    }
+
     /// Returns `true` for events that are part of the chat streaming protocol.
     /// OperatorMessage is included so that a listener watching stream events
     /// also receives the delivered-message notification.
@@ -193,8 +240,59 @@ impl EventKind {
 
 #[cfg(test)]
 mod tests {
-    use super::EventKind;
+    use super::{EventKind, LogLevel};
     use crate::events::ModelCallUsage;
+
+    #[test]
+    fn log_levels_convert_in_both_directions() {
+        for (external, internal) in [
+            (log::Level::Error, LogLevel::Error),
+            (log::Level::Warn, LogLevel::Warn),
+            (log::Level::Info, LogLevel::Info),
+            (log::Level::Debug, LogLevel::Debug),
+        ] {
+            assert_eq!(LogLevel::from_log(external), Some(internal));
+            let converted: log::Level = internal.into();
+            assert_eq!(converted, external);
+            assert_eq!(LogLevel::from_log(converted), Some(internal));
+        }
+        assert_eq!(LogLevel::from_log(log::Level::Trace), None);
+    }
+
+    #[test]
+    fn log_line_constructor_preserves_levels_and_payloads() {
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+        ] {
+            for line in ["", "hello", "first\nsecond 🦀"] {
+                for event in [
+                    EventKind::log_line(level, line),
+                    EventKind::log_line(level, line.to_owned()),
+                ] {
+                    assert!(matches!(
+                        &event,
+                        EventKind::LogLine { level: actual, line: text }
+                            if *actual == level && text == line
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn info_constructor_accepts_borrowed_and_owned_lines() {
+        for line in ["", "hello", "first\nsecond 🦀"] {
+            for event in [EventKind::info(line), EventKind::info(line.to_owned())] {
+                assert!(matches!(
+                    &event,
+                    EventKind::LogLine { level: LogLevel::Info, line: text } if text == line
+                ));
+            }
+        }
+    }
 
     #[test]
     fn active_producer_events_round_trip_with_stream_classification() {
@@ -219,7 +317,7 @@ mod tests {
         for wire in [
             serde_json::json!({"type": "run_completed", "exit_code": 0}),
             serde_json::json!({"type": "run_stopped"}),
-            serde_json::json!({"type": "log_line", "line": "hello"}),
+            serde_json::json!({"type": "log_line", "level": "info", "line": "hello"}),
         ] {
             let event: EventKind = serde_json::from_value(wire.clone()).unwrap();
             let encoded = serde_json::to_value(&event).unwrap();
@@ -227,6 +325,28 @@ mod tests {
             assert_eq!(encoded, wire);
             let decoded: EventKind = serde_json::from_value(encoded.clone()).unwrap();
             assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn log_line_requires_a_known_level() {
+        for (name, expected) in [
+            ("error", super::LogLevel::Error),
+            ("warn", super::LogLevel::Warn),
+            ("info", super::LogLevel::Info),
+            ("debug", super::LogLevel::Debug),
+        ] {
+            let wire = serde_json::json!({"type": "log_line", "level": name, "line": "hello"});
+            let event: EventKind = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(&event, EventKind::LogLine { level, .. } if *level == expected));
+            assert_eq!(serde_json::to_value(event).unwrap(), wire);
+        }
+        for wire in [
+            serde_json::json!({"type": "log_line", "line": "hello"}),
+            serde_json::json!({"type": "log_line", "level": "trace", "line": "hello"}),
+            serde_json::json!({"type": "log_line", "level": null, "line": "hello"}),
+        ] {
+            assert!(serde_json::from_value::<EventKind>(wire).is_err());
         }
     }
 

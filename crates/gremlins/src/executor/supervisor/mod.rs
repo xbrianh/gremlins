@@ -115,7 +115,6 @@ async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     init_bus();
-    crate::events::start_log_forwarder();
     // Capture the base environment once at daemon startup. This is the
     // snapshot chat requests without an explicit `env` field fall back to.
     let _ = base_process_env();

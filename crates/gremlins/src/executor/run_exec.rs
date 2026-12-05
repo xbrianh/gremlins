@@ -42,7 +42,7 @@ pub(crate) async fn run_exec(
     let loop_iter = gremlin.loop_iter.clone();
 
     let msg = "exec: preparing".to_string();
-    emit_corr_event(&invocation.corr_id(), EventKind::LogLine { line: msg });
+    emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
 
     // Compute checkout keys from outputs_map + filepath interpolation map.
     let checkout_keys = collect_checkout_keys(
@@ -83,16 +83,9 @@ pub(crate) async fn run_exec(
     prepared.output_corr_id = invocation.corr_id();
 
     if !prepared.cmds.is_empty() {
-        log::info!(
-            "[{}] exec: running {} command(s)",
-            prepared.name,
-            prepared.cmds.len()
-        );
         emit_corr_event(
             &invocation.corr_id(),
-            EventKind::LogLine {
-                line: format!("exec: running {} command(s)", prepared.cmds.len()),
-            },
+            EventKind::info(format!("exec: running {} command(s)", prepared.cmds.len())),
         );
         // `run_shell` runs the commands and hands the result to
         // `process_shell_result`, which is what classifies the exit status: a

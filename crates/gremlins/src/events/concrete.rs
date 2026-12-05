@@ -91,8 +91,8 @@ pub fn subscribe_run_backpressured(
 
 fn checked(corr_id: &CorrId, event: EventKind) -> DispatchEvent<EventKind> {
     debug_assert!(
-        corr_id.run().is_some(),
-        "emitted events require a run CorrId"
+        corr_id.run().is_some() || corr_id.daemon().is_some(),
+        "emitted events require a run or daemon CorrId"
     );
     DispatchEvent::new(corr_id.clone(), event)
 }
@@ -132,11 +132,25 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "emitted events require a run CorrId")]
+    #[should_panic(expected = "emitted events require a run or daemon CorrId")]
     fn route_preserves_run_identity_assertion() {
         EventRoute::new(CorrId::new(), EventContext::default()).emit(EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: String::new(),
         });
+    }
+
+    #[test]
+    fn checked_accepts_daemon_identity() {
+        let corr_id = CorrId::new().with_daemon("logging");
+        let event = checked(
+            &corr_id,
+            EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
+                line: "daemon diagnostic".into(),
+            },
+        );
+        assert_eq!(event.corr_id(), &corr_id);
     }
 
     #[tokio::test]
@@ -152,6 +166,7 @@ mod tests {
             task_kind: Some("implement".into()),
         };
         let kind = || EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: "context test".into(),
         };
         let route = EventRoute::new(corr_id.clone(), context.clone());
@@ -180,7 +195,7 @@ mod tests {
             assert_eq!(event.corr_id(), &corr_id);
             assert_eq!(event.context(), &expected);
             match event.kind() {
-                EventKind::LogLine { line } => {
+                EventKind::LogLine { line, .. } => {
                     assert_eq!(line, "context test");
                 }
                 other => panic!("expected LogLine, got {other:?}"),

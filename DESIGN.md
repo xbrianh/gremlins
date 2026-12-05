@@ -1034,7 +1034,7 @@ These are the architectural rules that govern every bus interaction:
 
 1. **The domain bus is a global singleton; the core is generic.**
    `gremlins::events` owns one `Bus<EventKind>` per process, never reset.
-   Application callers use its free functions (`emit_event`, `subscribe_all`,
+   Application callers use its free functions (`emit_corr_event`, `subscribe_all`,
    `subscribe_run_backpressured`, etc.). The generic crate supports independent
    `Bus<P>` instances and imposes no singleton policy.
 
@@ -1046,13 +1046,13 @@ These are the architectural rules that govern every bus interaction:
 
    ```rust
    // agent_loop.rs — tool result just arrived
-   emit_run_event_async(&state.message_prefix, EventKind::ToolResult { … });
+   state.route.emit_async(EventKind::ToolResult { … }).await;
 
    // stream_consume.rs — text delta from the model
-   emit_run_event_async(&state.message_prefix, EventKind::StreamChunk { … });
+   state.route.emit_async(EventKind::StreamChunk { … }).await;
 
    // turn_flow.rs — turn completed
-   emit_run_event_async(&state.message_prefix, EventKind::TurnComplete { … });
+   state.route.emit_async(EventKind::TurnComplete { … }).await;
    ```
 
    Each emit is a single fire-and-forget (or fire-and-await) operation at
@@ -1065,6 +1065,16 @@ These are the architectural rules that govern every bus interaction:
    join, filter, buffer, and fold events according to their own needs.
    The sender should never batch, debounce, or collect events for a
    specific consumer — that is the subscriber's responsibility.
+
+4. **All daemon events and logs, at every level, go through the bus.**
+   Files such as a run's log and `executor.log` are bus subscribers, not
+   producer-side sinks. Messages belonging to no gremlin use `d:<subsystem>`;
+   `executor.log` receives both roots, while run logs receive only `r:` events.
+   The CLI/TUI is an explicit exception: its `env_logger` writes to stderr
+   (redirected to `tui.log` in the TUI), without installing daemon subscribers.
+   Early startup diagnostics are the other exception: direct `executor.log`
+   output is allowed during bootstrap; records are buffered until the daemon
+   root is known and can be flushed there.
 
 ### 9.2 What it carries
 
@@ -1101,23 +1111,35 @@ no lossless front-end delivery guarantee.
 
 ### 9.4 Correlation ids
 
-A `CorrId` names a point in the gremlin lifecycle as a segmented path:
+A `CorrId` has one of two mutually exclusive roots:
 
 ```text
-run -> stage -> turn -> tool -> attempt
+r:<run> -> stage -> turn -> tool -> attempt
+d:<subsystem>
 ```
 
-Every field is optional. The empty `CorrId::new()` matches everything.
-Prefix matching is **segment-aware** — `r:ab` must not match `r:abc`.
-A `None` prefix field is a wildcard for that segment only.
+The `d:` daemon root is exclusive with the run root and its descendants.
+Daemon subsystem names are `chat`, `supervisor`, `executor`, `agent`, `client`,
+`conversation`, `config`, `artifacts`, `proc`, `landscape`, and `other`.
+Daemon events and logs without a run identity use this root, never an empty
+correlation id. Run-scoped events carry their run identity at the producer.
 
-Run-scoped events are tagged with the run id so per-gremlin subscribers
-see only their own events. Non-run-scoped events (global log lines,
-lifecycle signals) use the empty `CorrId` and reach everyone.
+Prefix matching is **segment-aware** — `r:ab` must not match `r:abc`.
+A run prefix matches only that run's events, never daemon events. The empty
+`CorrId::new()` is an all-events subscription prefix and matches both roots;
+it is not a producer identity. A `None` prefix field is a wildcard for that
+segment only.
 
 ### Store-backed operational logs
 
-Producers emit `LogLine` events on the bus. The run owns a `LogWriter` bus
+Producers emit `LogLine { level, line }` events on the bus. `level` is required
+when decoding and accepts only `error`, `warn`, `info`, or `debug`; missing,
+null, and unknown levels are rejected. Text rendering remains severity-neutral.
+A producer uses either its captured `EventRoute` or the `log` facade, not both
+for the same record. Existing run log emitters use `info`, except run errors,
+which use `error`.
+
+The run owns a `LogWriter` bus
 subscriber that appends stamped, newline-terminated lines to an ordinary blob,
 identified internally by crate-private `RUN_LOG_BLOB`. `LogRelay` still adds
 child prefixes, and the debug subscriber remains an independent consumer.
@@ -1146,17 +1168,21 @@ Global wiring lives in `gremlins::events`
 
 - `init_bus()` — one-time construction only. Emitters and subscription helpers
   never start background tasks.
-- `start_log_forwarder()` — explicitly starts the lag-tolerant `LogLine` → `log`
-  consumer once per process. Production calls belong only at daemon supervisor
-  startup (`executor/supervisor/mod.rs::run_supervisor`) and in `drag`'s `run`.
-  Start it inside a Tokio runtime that lives for the process lifetime. Calls
-  outside a runtime warn without consuming initialization, allowing a later retry.
-- `emit_event(EventKind)` — wraps run-bearing event kinds onto a
-  run-scoped `CorrId`. Non-run-bearing kinds use the empty `CorrId`.
-- `emit_run_event_async(prefix, EventKind)` — async emit with run prefix.
+- `emit_corr_event(prefix, EventKind)` — emits with the producer's captured
+  run or daemon correlation identity; it does not infer routing from payloads.
+- `emit_corr_event_async(prefix, EventKind).await` — awaits delivery with that
+  identity. The `_with_context` variants also carry descriptive `EventContext`.
+- The daemon bus logger converts `log` records at every level into `LogLine`
+  events with only a `d:<subsystem>` identity. There is no
+  `LogLine` → `log` forwarder: subscriber output must not feed the logger again.
+- Daemon startup installs the bus logger and wires lossless daemon-root file
+  subscribers when the root is available. Those subscribers write daemon files
+  such as `executor.log`; per-run `LogWriter` subscribers remain separate.
+  Bootstrap buffering and CLI/TUI logging follow the exceptions in §9.1.
 - `subscribe_run_backpressured(id, bound)` — a bounded per-run subscription
   for internal consumers, not the viewer-watch forwarding contract.
-- `subscribe_all()` — lag-tolerant subscription for the connection forwarder.
+- `subscribe_all()` — lag-tolerant subscription matching both run and daemon
+  roots; it is not the lossless daemon file-logging subscription.
 - Viewer watches subscribe independently with lag-tolerant delivery; a stalled
   viewer does not backpressure the producer.
 

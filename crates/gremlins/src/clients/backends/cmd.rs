@@ -17,7 +17,7 @@ use crate::clients::interactive::InteractiveSession;
 use crate::clients::params::ResolvedParams;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::stream_json::{self, StreamState};
-use crate::events::{EventContext, EventKind, EventRoute};
+use crate::events::{EventContext, EventKind, EventRoute, LogLevel};
 
 #[cfg(test)]
 mod attribution_tests {
@@ -50,7 +50,7 @@ mod attribution_tests {
         assert_eq!(event.corr_id(), &route.corr_id);
         assert_eq!(event.context(), &route.context);
         match event.kind() {
-            EventKind::LogLine { line } => line.clone(),
+            EventKind::LogLine { line, .. } => line.clone(),
             other => panic!("expected cmd log, got {other:?}"),
         }
     }
@@ -116,6 +116,52 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn stream_logs_preserve_severity_and_emit_once() {
+        use crate::clients::interactive::InteractiveSessionFactory;
+
+        let run_id = "cmd.stream-severity";
+        let (_subscription, mut events) = crate::events::subscribe_run(run_id);
+        let (_dir, backend) = scripted_backend(
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"failed"},{"type":"tool_result","content":"ok"}]}}'
+"#,
+        );
+        let (mut factory, _handle) = InteractiveSessionFactory::for_chat();
+        let session = factory.next_session_with_commands(false, None).unwrap();
+        let mut params = RunParams::empty(CorrId::new().with_run(run_id));
+        params.gremlin_id = Some(run_id.into());
+
+        backend.run(params, session).await.unwrap();
+
+        for (expected_level, expected_line) in [
+            (LogLevel::Warn, "result ERROR: failed"),
+            (LogLevel::Info, "result: ok"),
+        ] {
+            let event = match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+            {
+                Recv::Event(event) => event,
+                other => panic!("expected event, got {other:?}"),
+            };
+            match event.kind() {
+                EventKind::LogLine { level, line } => {
+                    assert_eq!(*level, expected_level);
+                    assert_eq!(line, expected_line);
+                }
+                other => panic!("expected cmd log, got {other:?}"),
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), events.recv())
+                .await
+                .is_err(),
+            "each formatted stream line must produce only one run event"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn stage_label_is_not_prefixed_to_cmd_logs() {
         use crate::clients::interactive::InteractiveSessionFactory;
 
@@ -162,11 +208,12 @@ mod line_reader_tests {
             ("terminated\n", vec!["terminated"]),
         ] {
             let mut lines = Vec::new();
-            let timed_out = read_lines_with_idle_timeout(BufReader::new(input.as_bytes()), 1.0, |line| {
-                lines.push(line);
-            })
-            .await
-            .unwrap();
+            let timed_out =
+                read_lines_with_idle_timeout(BufReader::new(input.as_bytes()), 1.0, |line| {
+                    lines.push(line);
+                })
+                .await
+                .unwrap();
             assert!(!timed_out);
             assert_eq!(lines, expected);
         }
@@ -211,11 +258,12 @@ mod line_reader_tests {
     #[tokio::test]
     async fn read_error_preserves_prior_callbacks() {
         let mut lines = Vec::new();
-        let error = read_lines_with_idle_timeout(BufReader::new(&b"valid\n\xff\n"[..]), 1.0, |line| {
-            lines.push(line);
-        })
-        .await
-        .unwrap_err();
+        let error =
+            read_lines_with_idle_timeout(BufReader::new(&b"valid\n\xff\n"[..]), 1.0, |line| {
+                lines.push(line);
+            })
+            .await
+            .unwrap_err();
         assert_eq!(lines, ["valid"]);
         match error {
             ClientError::Runtime { message } => assert!(message.starts_with("read error: ")),
@@ -394,7 +442,7 @@ impl CmdBackend {
     async fn read_stream_json(
         child: &mut Child,
         idle_timeout: f64,
-        on_log: Option<&(dyn Fn(String) + Send + Sync)>,
+        on_log: Option<&(dyn Fn(LogLevel, String) + Send + Sync)>,
     ) -> Result<(StreamState, bool), ClientError> {
         let stdout = child.stdout.take().ok_or_else(|| ClientError::Runtime {
             message: "no stdout".into(),
@@ -460,8 +508,8 @@ impl CmdBackend {
         }
 
         let result = if self.stream_json {
-            let on_log: &(dyn Fn(String) + Send + Sync) = &|msg: String| {
-                ctx.route.emit(EventKind::LogLine { line: msg });
+            let on_log: &(dyn Fn(LogLevel, String) + Send + Sync) = &|level, line| {
+                ctx.route.emit(EventKind::log_line(level, line));
             };
             let (state, timed_out) =
                 Self::read_stream_json(&mut child, ctx.idle_timeout, Some(on_log)).await?;

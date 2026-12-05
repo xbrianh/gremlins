@@ -574,9 +574,7 @@ pub(crate) async fn run_agent(
             task_kind: None,
         },
     );
-    route.emit(EventKind::LogLine {
-        line: "agent: preparing".into(),
-    });
+    route.emit(EventKind::info("agent: preparing"));
 
     log::debug!(
         "agent stage '{}' (gremlin={}): invoking client.run (model={})",
@@ -653,12 +651,10 @@ pub(crate) async fn run_agent(
             }
         };
 
-        route.emit(EventKind::LogLine {
-            line: format!(
-                "agent: completed (turns={turns})",
-                turns = completed.token_usage.as_ref().map(|u| u.turns).unwrap_or(0)
-            ),
-        });
+        route.emit(EventKind::info(format!(
+            "agent: completed (turns={turns})",
+            turns = completed.token_usage.as_ref().map(|u| u.turns).unwrap_or(0)
+        )));
 
         if let Some(usage) = completed.token_usage.as_ref().filter(|_| !is_native) {
             record_cmd_usage(gremlin, &stage_path, is_chat, usage);
@@ -1235,7 +1231,7 @@ mod tests {
         let logs: Vec<_> = events
             .iter()
             .filter_map(|event| match event.kind() {
-                EventKind::LogLine { line } => {
+                EventKind::LogLine { line, .. } => {
                     Some((line.as_str(), event.context().model.as_deref()))
                 }
                 _ => None,

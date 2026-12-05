@@ -386,7 +386,10 @@ impl Backend for ChatBackend {
             None => ("backend", "backend entered".into()),
         };
         let emit = |kind| crate::events::emit_corr_event(&params.output_corr_id, kind);
-        emit(LogLine { line });
+        emit(LogLine {
+            level: crate::events::LogLevel::Info,
+            line,
+        });
         if let Some(release) = &self.release {
             emit(StreamChunk {
                 text: "CHAT_MARKER".into(),

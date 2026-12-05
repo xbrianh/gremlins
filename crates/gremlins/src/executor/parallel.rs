@@ -1167,12 +1167,12 @@ mod tests {
                 for level in 0..2 {
                     if !injected[level]
                         && event.corr_id().run() == Some(ids[level].as_str())
-                        && matches!(event.kind(), EventKind::LogLine { line } if line == "exec: preparing")
+                        && matches!(event.kind(), EventKind::LogLine { line, .. } if line == "exec: preparing")
                     {
                         let corr = event.corr_id().clone().with_turn_token(format!("fixture-turn-{level}"));
                         assert!(corr.stage_run_id().is_some());
                         for payload in [
-                            EventKind::LogLine { line: format!("fixture-{level}: first\nsecond\n") },
+                            EventKind::LogLine { level: crate::events::LogLevel::Info, line: format!("fixture-{level}: first\nsecond\n") },
                             EventKind::StreamChunk { text: format!("fixture-{level}: stream\nchunk\n") },
                         ] {
                             emit_corr_event_with_context(&corr, EventContext {
@@ -1200,7 +1200,7 @@ mod tests {
             originals.push(event);
         }
         let fixture_event = |kind: &EventKind| match kind {
-            EventKind::LogLine { line } => line.starts_with("fixture-"),
+            EventKind::LogLine { line, .. } => line.starts_with("fixture-"),
             EventKind::StreamChunk { text } => text.starts_with("fixture-"),
             _ => false,
         };
@@ -1249,7 +1249,7 @@ mod tests {
                 let crate::events::Recv::Event(event) = rx.recv().await else {
                     panic!("descendant log bus closed");
                 };
-                if let crate::events::EventKind::LogLine { line } = event.kind() {
+                if let crate::events::EventKind::LogLine { line, .. } = event.kind() {
                     if event
                         .corr_id()
                         .run()

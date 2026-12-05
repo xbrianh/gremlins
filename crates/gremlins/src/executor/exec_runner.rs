@@ -387,17 +387,14 @@ pub fn process_shell_result(
     let shell_stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
     let shell_rc = result.returncode;
 
-    // Unconditional: always emit the exec completion line, even when
-    // there is no gremlin_id — the log subscriber handles the log::info!
-    // side automatically.
+    // Always emit the exec completion line on the output correlation route,
+    // even when there is no gremlin_id.
     {
         use crate::events::EventKind;
-        let event = EventKind::LogLine {
-            line: format!(
-                "exec: done rc={shell_rc} output_len={}",
-                raw_output_str.len(),
-            ),
-        };
+        let event = EventKind::info(format!(
+            "exec: done rc={shell_rc} output_len={}",
+            raw_output_str.len(),
+        ));
         emit_corr_event(&prepared.output_corr_id, event);
     }
 

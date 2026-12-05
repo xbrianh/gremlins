@@ -86,12 +86,9 @@ pub(crate) async fn run_gremlin_task(
 /// Persist and publish failures before the terminal state is exposed.
 pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandle, detail: &str) {
     store.record_stage_error("other", detail);
-    log::error!("gremlin {id}: {detail}");
     emit_corr_event(
         &CorrId::new().with_run(id),
-        EventKind::LogLine {
-            line: format!("error: {detail}"),
-        },
+        EventKind::log_line(crate::events::LogLevel::Error, format!("error: {detail}")),
     );
 }
 

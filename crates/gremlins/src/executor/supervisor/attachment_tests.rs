@@ -150,6 +150,7 @@ async fn watch_corr_requests_stream_selected_invocations_and_fanout_logs() {
             "r:P",
             "r:P.fanout.1.C",
             EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
                 line: "fanout log".into(),
             },
         ),
@@ -433,6 +434,7 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
         let corr = CorrId::new().with_run(run);
         for kind in [
             EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
                 line: format!("{run} log"),
             },
             EventKind::RunStarted {
@@ -459,6 +461,7 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
     fixture.emit(
         &a,
         EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: "A log".into(),
         },
     );
@@ -470,7 +473,7 @@ async fn watch_a_routes_logs_and_completion_by_correlation_only() {
     assert!(!forward_watch(&writer, &a, Recv::Event(log)).await.unwrap());
     assert_eq!(
         read_watch_frame(&mut reader).await["event"],
-        serde_json::json!({"type": "log_line", "line": "A log"})
+        serde_json::json!({"type": "log_line", "level": "info", "line": "A log"})
     );
 
     let completion = receive(&mut rx, "A completion").await;
@@ -530,7 +533,10 @@ async fn watch_dot_descendants_route_multiline_logs_and_chunks_without_ending_pa
             let corr = CorrId::new().with_run(*run);
             let line = format!("{run} first line\n{run} second line\n");
             for kind in [
-                EventKind::LogLine { line: line.clone() },
+                EventKind::LogLine {
+                    level: crate::events::LogLevel::Info,
+                    line: line.clone(),
+                },
                 EventKind::StreamChunk { text: line.clone() },
             ] {
                 let dispatch = DispatchEvent::new(corr.clone(), kind.clone());

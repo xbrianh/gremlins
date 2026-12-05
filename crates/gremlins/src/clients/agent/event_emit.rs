@@ -37,7 +37,10 @@ mod tests {
     }
 
     fn line(text: &str) -> EventKind {
-        EventKind::LogLine { line: text.into() }
+        EventKind::LogLine {
+            line: text.into(),
+            level: crate::events::LogLevel::Info,
+        }
     }
 
     #[tokio::test]
@@ -60,7 +63,7 @@ mod tests {
             };
             assert_eq!(event.corr_id(), &route.corr_id);
             assert_eq!(event.context(), &route.context);
-            assert!(matches!(event.kind(), EventKind::LogLine { line } if line == expected));
+            assert!(matches!(event.kind(), EventKind::LogLine { line, .. } if line == expected));
             assert!(event.seq() > previous_seq);
             previous_seq = event.seq();
         }
@@ -104,7 +107,7 @@ mod tests {
         ));
 
         let event = events.try_recv().unwrap();
-        assert!(matches!(event.kind(), EventKind::LogLine { line } if line == "buffered"));
+        assert!(matches!(event.kind(), EventKind::LogLine { line, .. } if line == "buffered"));
         assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     }
 }

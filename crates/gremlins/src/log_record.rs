@@ -126,7 +126,7 @@ mod tests {
             let mut value = serde_json::json!({
                 "ts": 1234, "seq": 42,
                 "corr_id": CorrId::new().with_run("record-test").with_stage("stage").to_string(),
-                "event": {"type": "log_line", "line": "quotes: \" newline:\n Unicode: λ"}
+                "event": {"type": "log_line", "level": "info", "line": "quotes: \" newline:\n Unicode: λ"}
             });
             if context {
                 value["model"] = "test-model".into();
@@ -148,7 +148,7 @@ mod tests {
         let valid = serde_json::json!({
             "ts": 1, "seq": 1,
             "corr_id": CorrId::new().with_run("record-test").to_string(),
-            "event": {"type": "log_line", "line": "hello"}
+            "event": {"type": "log_line", "level": "info", "line": "hello"}
         });
         let mut invalid = vec![serde_json::Value::Null, serde_json::json!({})];
         for field in ["ts", "seq", "corr_id", "event"] {
@@ -163,7 +163,10 @@ mod tests {
             ("model", serde_json::json!(42)),
             ("task_kind", serde_json::json!(false)),
             ("event", serde_json::json!({"type": "unknown"})),
-            ("event", serde_json::json!({"type": "log_line"})),
+            (
+                "event",
+                serde_json::json!({"type": "log_line", "level": "info"}),
+            ),
         ] {
             let mut value = valid.clone();
             value[field] = bad;
@@ -172,6 +175,36 @@ mod tests {
         for value in invalid {
             assert!(LogRecord::from_value(&value).is_err(), "{value}");
             assert!(LogRecord::decode(&value.to_string()).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn log_levels_round_trip_and_are_required_by_both_decoders() {
+        for corr in [
+            CorrId::new().with_run("level-test"),
+            CorrId::new().with_daemon("executor"),
+        ] {
+            for level in ["error", "warn", "info", "debug"] {
+                let value = serde_json::json!({
+                    "ts": 1, "seq": 2, "corr_id": corr.to_string(),
+                    "event": {"type": "log_line", "level": level, "line": "hello"}
+                });
+                for record in [
+                    LogRecord::from_value(&value).unwrap(),
+                    LogRecord::decode(&value.to_string()).unwrap(),
+                ] {
+                    assert_eq!(serde_json::to_value(record).unwrap(), value);
+                }
+                for invalid in [None, Some(serde_json::Value::Null), Some("trace".into())] {
+                    let mut bad = value.clone();
+                    bad["event"].as_object_mut().unwrap().remove("level");
+                    if let Some(invalid) = invalid {
+                        bad["event"]["level"] = invalid;
+                    }
+                    assert!(LogRecord::from_value(&bad).is_err(), "{bad}");
+                    assert!(LogRecord::decode(&bad.to_string()).is_err(), "{bad}");
+                }
+            }
         }
     }
 
@@ -189,6 +222,7 @@ mod tests {
             let dispatch = DispatchEvent::new(
                 corr.clone(),
                 EventKind::LogLine {
+                    level: crate::events::LogLevel::Info,
                     line: "first\nsecond\n".into(),
                 },
             )
@@ -204,7 +238,7 @@ mod tests {
             assert!(std::ptr::eq(record.corr_id, dispatch.corr_id()));
             assert_eq!(record.model, Some("test-model"));
             assert_eq!(record.task_kind, Some("review"));
-            assert!(matches!(record.event, EventKind::LogLine { line }
+            assert!(matches!(record.event, EventKind::LogLine { line, .. }
                 if line == "first\nsecond\n"));
         }
 
@@ -213,6 +247,7 @@ mod tests {
             CorrId::new().with_run("parent:child:grandchild"),
             CorrId::new().with_run("parent-other"),
             CorrId::new().with_run("foreign"),
+            CorrId::new().with_daemon("executor"),
             CorrId::new(),
         ] {
             let dispatch = DispatchEvent::new(corr, EventKind::RunStopped {});
@@ -257,7 +292,10 @@ mod tests {
         let text = "quotes: \" slash: \\ newline:\nCR:\r tab:\t Unicode: λ";
         let dispatch = DispatchEvent::new(
             CorrId::new().with_run("record-test").with_stage("stage"),
-            EventKind::LogLine { line: text.into() },
+            EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
+                line: text.into(),
+            },
         )
         .with_context(gremlins_magic_bus::EventContext {
             model: Some("model\nname".into()),
@@ -279,7 +317,7 @@ mod tests {
                 "corr_id": dispatch.corr_id().to_string(),
                 "model": "model\nname",
                 "task_kind": "review",
-                "event": { "type": "log_line", "line": text }
+                "event": { "type": "log_line", "level": "info", "line": text }
             })
         );
         let decoded = LogRecord::decode(&line).unwrap();

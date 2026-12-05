@@ -61,7 +61,7 @@ fn state(finished: bool) -> PathBuf {
     dir
 }
 fn record(seq: u64, ts: u64, corr: &str, text: &str) -> Value {
-    json!({"seq":seq,"ts":ts,"corr_id":corr,"event":{"type":"log_line","line":text}})
+    json!({"seq":seq,"ts":ts,"corr_id":corr,"event":{"type":"log_line","level":"info","line":text}})
 }
 fn line(seq: u64) -> Value {
     record(seq, seq, &format!("r:{RUN}"), &seq.to_string())

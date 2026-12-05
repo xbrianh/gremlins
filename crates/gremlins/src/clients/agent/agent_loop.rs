@@ -205,18 +205,12 @@ impl LoopState {
         }
     }
 
-    /// Emit a log line to both `log::info!` (handled by the `log` crate
-    /// subscriber) and the event bus (when an event payload id is set).
-    ///
-    /// When `event_payload_id` is empty (naked runs / tests with no subscriber),
-    /// the route emission is skipped to avoid per-message allocation and
-    /// lock overhead on the hot path.
+    /// Emit an Info line to the event bus, or the logger when no payload id is set.
     pub(super) fn hook_log(&self, msg: &str) {
-        log::info!("{msg}");
         if !self.event_payload_id.is_empty() {
-            self.route.emit(EventKind::LogLine {
-                line: msg.to_string(),
-            });
+            self.route.emit(EventKind::info(msg));
+        } else {
+            log::info!("{msg}");
         }
     }
 
@@ -914,11 +908,12 @@ pub(crate) async fn run_agent_loop_nested(
     // live slots. Model history keeps the original IDs.
     nested_tool_ctx.id_prefix = format!("{task_id}.");
     let wants_events = !nested_tool_ctx.event_payload_id.is_empty();
-    log::info!("task: begin (max_turns={max_turns})");
-    if !nested_tool_ctx.event_payload_id.is_empty() {
-        nested_tool_ctx.route.emit(EventKind::LogLine {
-            line: format!("task: begin (max_turns={max_turns})"),
-        });
+    if wants_events {
+        nested_tool_ctx.route.emit(EventKind::info(format!(
+            "task: begin (max_turns={max_turns})"
+        )));
+    } else {
+        log::info!("task: begin (max_turns={max_turns})");
     }
     let result = run_agent_loop_core(
         false,
@@ -943,11 +938,10 @@ pub(crate) async fn run_agent_loop_nested(
         task_id,
     )
     .await;
-    log::info!("task: end");
-    if !nested_tool_ctx.event_payload_id.is_empty() {
-        nested_tool_ctx.route.emit(EventKind::LogLine {
-            line: "task: end".into(),
-        });
+    if wants_events {
+        nested_tool_ctx.route.emit(EventKind::info("task: end"));
+    } else {
+        log::info!("task: end");
     }
     result
 }
@@ -2010,7 +2004,7 @@ mod tests {
                 assert_eq!(event.context().task_kind, None);
                 saw_text |= text == "hello";
             }
-            if let EventKind::LogLine { line } = event.kind() {
+            if let EventKind::LogLine { line, .. } = event.kind() {
                 assert_eq!(event.context().model.as_deref(), Some("m1"));
                 assert!(!line.contains("[impl]"), "{line}");
                 assert!(!line.contains("[m1]"), "{line}");
@@ -2527,7 +2521,7 @@ mod tests {
         assert_text(&result, "all done");
         assert_eq!(fixture.model.requests().len(), 2);
         let events = drain_kinds(&mut bus_rx);
-        assert!(events.iter().any(|event| matches!(event, EventKind::LogLine { line } if line.starts_with("empty turn — nudging agent"))));
+        assert!(events.iter().any(|event| matches!(event, EventKind::LogLine { line, .. } if line.starts_with("empty turn — nudging agent"))));
         fixture.assert_request_text(1, "call the Done tool");
     }
 
@@ -3086,7 +3080,7 @@ mod tests {
         let lines = events
             .iter()
             .filter_map(|event| match event {
-                EventKind::LogLine { line } => Some(line.as_str()),
+                EventKind::LogLine { line, .. } => Some(line.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>();

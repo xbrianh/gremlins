@@ -219,7 +219,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                     .insert(task.to_owned());
                 }
             }
-            EventKind::LogLine { line } => {
+            EventKind::LogLine { line, .. } => {
                 assert!(!line.contains("[task"), "{line}");
                 if let Some(task) = corr.task() {
                     log_tasks.insert(task.to_owned());

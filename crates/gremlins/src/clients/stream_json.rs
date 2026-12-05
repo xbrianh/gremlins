@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+use crate::events::LogLevel;
+
 /// Parse a stream-json line and extract state updates.
 /// Returns None if the line is not valid JSON or not a relevant event.
 pub(crate) fn decode_line(line: &[u8]) -> Option<Value> {
@@ -44,22 +46,16 @@ pub(crate) struct StreamState {
     pub(crate) api_error_status: Option<i32>,
 }
 
-/// Emit a stream-json event to stderr (via `log`).
-/// When `on_log` is provided, it is also called with each formatted log line.
+/// Emit formatted stream-json lines through `on_log`, falling back to the logger.
 /// The caller owns bus emission and captures the producer's stage run identity.
-pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(String) + Send + Sync)>) {
+pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(LogLevel, String) + Send + Sync)>) {
     use super::format::trunc;
 
-    let log_info = |msg: String| {
-        log::info!("{msg}");
+    let log_line = |level: LogLevel, msg: String| {
         if let Some(ref cb) = on_log {
-            cb(msg);
-        }
-    };
-    let log_warn = |msg: String| {
-        log::warn!("{msg}");
-        if let Some(ref cb) = on_log {
-            cb(msg);
+            cb(level, msg);
+        } else {
+            log::log!(log::Level::from(level), "{msg}");
         }
     };
 
@@ -70,7 +66,7 @@ pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(String) + Send + S
             if evt.get("subtype").and_then(|v| v.as_str()) == Some("init") {
                 let cwd = evt.get("cwd").and_then(|v| v.as_str()).unwrap_or("?");
                 let msg = format!("using client cwd={cwd} reasoning_effort=default");
-                log_info(msg);
+                log_line(LogLevel::Info, msg);
             }
         }
         "assistant" => {
@@ -84,18 +80,18 @@ pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(String) + Send + S
                         Some("text") => {
                             let text = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
                             let msg = format!("text: {}", trunc(text, 200));
-                            log_info(msg);
+                            log_line(LogLevel::Info, msg);
                         }
                         Some("thinking") => {
                             let thinking = c.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
                             let msg = format!("think: {}", trunc(thinking, 200));
-                            log_info(msg);
+                            log_line(LogLevel::Info, msg);
                         }
                         Some("tool_use") => {
                             let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                             let arg = tool_arg(c);
                             let msg = format!("tool: {} {}", name, trunc(&arg, 200));
-                            log_info(msg);
+                            log_line(LogLevel::Info, msg);
                         }
                         _ => {}
                     }
@@ -114,10 +110,10 @@ pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(String) + Send + S
                         let body = tool_result_body(c.get("content").unwrap_or(&Value::Null));
                         if is_error {
                             let msg = format!("result ERROR: {}", trunc(&body, 200));
-                            log_warn(msg);
+                            log_line(LogLevel::Warn, msg);
                         } else {
                             let msg = format!("result: {}", trunc(&body, 200));
-                            log_info(msg);
+                            log_line(LogLevel::Info, msg);
                         }
                     }
                 }
@@ -135,7 +131,7 @@ pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(String) + Send + S
                 .and_then(|v| v.as_i64())
                 .map_or("?".to_string(), |t| t.to_string());
             let msg = format!("final: subtype={subtype} turns={turns} cost={cost_str}");
-            log_info(msg);
+            log_line(LogLevel::Info, msg);
         }
         _ => {}
     }
@@ -180,7 +176,7 @@ mod tests {
     #[test]
     fn forwards_each_formatted_line_to_the_producer_callback() {
         let lines = Mutex::new(Vec::new());
-        let on_log = |line| lines.lock().unwrap().push(line);
+        let on_log = |level, line| lines.lock().unwrap().push((level, line));
         for evt in [
             serde_json::json!({"type": "system", "subtype": "init", "model": "model", "cwd": "/work"}),
             serde_json::json!({"type": "assistant", "message": {"content": [
@@ -189,7 +185,8 @@ mod tests {
                 {"type": "tool_use", "name": "Read", "input": {"file_path": "file.rs"}}
             ]}}),
             serde_json::json!({"type": "user", "message": {"content": [
-                {"type": "tool_result", "is_error": true, "content": "failed"}
+                {"type": "tool_result", "is_error": true, "content": "failed"},
+                {"type": "tool_result", "content": "ok"}
             ]}}),
             serde_json::json!({"type": "result", "subtype": "success", "num_turns": 1, "total_cost_usd": 0.5}),
         ] {
@@ -198,12 +195,19 @@ mod tests {
         assert_eq!(
             *lines.lock().unwrap(),
             [
-                "using client cwd=/work reasoning_effort=default",
-                "text: hello",
-                "think: consider",
-                "tool: Read file.rs",
-                "result ERROR: failed",
-                "final: subtype=success turns=1 cost=0.5",
+                (
+                    LogLevel::Info,
+                    "using client cwd=/work reasoning_effort=default".into()
+                ),
+                (LogLevel::Info, "text: hello".into()),
+                (LogLevel::Info, "think: consider".into()),
+                (LogLevel::Info, "tool: Read file.rs".into()),
+                (LogLevel::Warn, "result ERROR: failed".into()),
+                (LogLevel::Info, "result: ok".into()),
+                (
+                    LogLevel::Info,
+                    "final: subtype=success turns=1 cost=0.5".into()
+                ),
             ]
         );
     }

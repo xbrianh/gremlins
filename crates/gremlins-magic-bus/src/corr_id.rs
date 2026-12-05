@@ -11,6 +11,13 @@
 //! Missing fields in a prefix are wildcards — `r:X:s:foo` matches a full
 //! identifier that additionally carries turn/tool/attempt segments.
 //!
+//! # Daemon root
+//!
+//! `d:<daemon>` identifies a daemon independently of the run lifecycle. It is
+//! exclusive with every other segment. Builders panic on mixed roots and parsing
+//! rejects them. Daemon filters match exactly, including dots; the empty prefix
+//! still matches every identifier.
+//!
 //! # Stage type
 //!
 //! Stage type is producer-supplied descriptive metadata, independent of stage
@@ -24,7 +31,7 @@
 //!
 //! # String form
 //!
-//! The tagged form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
+//! A daemon root renders as `d:<daemon>`. Otherwise the tagged form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
 //! missing segments omitted entirely. String segment values may contain `:`
 //! and `\`; both are escaped on render (`\:` and `\\`) and unescaped on parse,
 //! so `to_string().parse::<CorrId>()` always round-trips for a valid
@@ -39,6 +46,7 @@ use std::str::FromStr;
 /// entirely (a run-level lifecycle event is just `r:<run>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct CorrId {
+    daemon: Option<String>,
     run: Option<String>,
     stage: Option<String>,
     task: Option<String>,
@@ -57,12 +65,40 @@ impl CorrId {
         Self::default()
     }
 
+    /// Set an opaque daemon identity, exclusive with all lifecycle segments.
+    ///
+    /// Panics if the value is empty or any other segment is set.
+    pub fn with_daemon(mut self, value: impl Into<String>) -> Self {
+        assert!(
+            FIELD_SEGMENTS
+                .iter()
+                .filter(|segment| segment.tag != b'd')
+                .all(|segment| (segment.value)(&self).is_none()),
+            "daemon correlation ids cannot contain other segments"
+        );
+        self.daemon = Some(into_segment(value));
+        self
+    }
+
+    pub fn daemon(&self) -> Option<&str> {
+        self.daemon.as_deref()
+    }
+
+    fn assert_not_daemon(&self) {
+        assert!(
+            self.daemon.is_none(),
+            "daemon correlation ids cannot contain other segments"
+        );
+    }
+
     pub fn with_run(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.run = Some(into_segment(value));
         self
     }
 
     pub fn with_stage(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.stage = Some(into_segment(value));
         self
     }
@@ -71,6 +107,7 @@ impl CorrId {
     ///
     /// Panics if the value is empty, like the other string segment builders.
     pub fn with_task(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.task = Some(into_segment(value));
         self
     }
@@ -79,6 +116,7 @@ impl CorrId {
     ///
     /// Panics if the value is empty, like the other string segment builders.
     pub fn with_launch(mut self, value: &str) -> Self {
+        self.assert_not_daemon();
         self.launch = Some(into_segment(value));
         self
     }
@@ -90,16 +128,19 @@ impl CorrId {
     }
 
     pub fn with_turn(mut self, value: u64) -> Self {
+        self.assert_not_daemon();
         self.turn = Some(value);
         self
     }
 
     pub fn with_tool(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.tool = Some(into_segment(value));
         self
     }
 
     pub fn with_attempt(mut self, value: u32) -> Self {
+        self.assert_not_daemon();
         self.attempt = Some(value);
         self
     }
@@ -108,6 +149,7 @@ impl CorrId {
     ///
     /// Panics if the value is empty, like the other string segment builders.
     pub fn with_stage_run_id(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.stage_run_id = Some(into_segment(value));
         self
     }
@@ -116,6 +158,7 @@ impl CorrId {
     ///
     /// Panics if the value is empty, like the other string segment builders.
     pub fn with_turn_token(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.turn_token = Some(into_segment(value));
         self
     }
@@ -124,6 +167,7 @@ impl CorrId {
     ///
     /// Panics if the value is empty, like the other string segment builders.
     pub fn with_stage_type(mut self, value: impl Into<String>) -> Self {
+        self.assert_not_daemon();
         self.stage_type = Some(into_segment(value));
         self
     }
@@ -202,7 +246,7 @@ impl CorrId {
             .map(|segment| (segment.tag, (segment.value)(self)))
     }
 
-    /// Parse the tagged string form, with optional `k:<task>`, `l:<launch>`, `x:<stage_run_id>`,
+    /// Parse an exclusive `d:<daemon>` root or the tagged string form, with optional `k:<task>`, `l:<launch>`, `x:<stage_run_id>`,
     /// `q:<turn_token>`, and `y:<stage_type>`.
     ///
     /// Segments must appear in the fixed run -> stage -> task -> launch -> turn -> tool ->
@@ -232,6 +276,10 @@ struct FieldSegment {
 /// Canonical order, with each tag paired with its value accessor.
 /// Parsing uses this order; rendering and matching use the same entries.
 const FIELD_SEGMENTS: &[FieldSegment] = &[
+    FieldSegment {
+        tag: b'd',
+        value: |id| id.daemon().map(SegmentValue::Text),
+    },
     FieldSegment {
         tag: b'r',
         value: |id| id.run().map(SegmentValue::Text),
@@ -358,6 +406,11 @@ fn interpret_segments(
     segments: &[Segment<'_>],
     trailing_delimiter: bool,
 ) -> Result<CorrId, ParseCorrIdError> {
+    if segments.iter().any(|segment| segment.tag == b'd')
+        && segments.iter().any(|segment| segment.tag != b'd')
+    {
+        return Err(ParseCorrIdError::MixedDaemonRoot);
+    }
     let mut corr_id = CorrId::new();
     let mut last_index: Option<usize> = None;
 
@@ -384,6 +437,7 @@ fn interpret_segments(
         }
 
         match segment.tag {
+            b'd' => corr_id.daemon = Some(value),
             b'r' => corr_id.run = Some(value),
             b's' => corr_id.stage = Some(value),
             b'k' => corr_id.task = Some(value),
@@ -506,7 +560,9 @@ impl FromStr for CorrId {
 /// Error returned when a string is not a well-formed correlation identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseCorrIdError {
-    /// A segment starts with a tag other than `r`, `s`, `k`, `l`, `t`, `c`, `a`, `x`, `q`, or `y`.
+    /// A daemon root is combined with another segment.
+    MixedDaemonRoot,
+    /// A segment starts with a tag other than `d`, `r`, `s`, `k`, `l`, `t`, `c`, `a`, `x`, `q`, or `y`.
     UnknownTag,
     /// A tag is not followed by `:`.
     MissingColon,
@@ -527,6 +583,7 @@ pub enum ParseCorrIdError {
 impl fmt::Display for ParseCorrIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            Self::MixedDaemonRoot => "daemon correlation ids cannot contain other segments",
             Self::UnknownTag => "unknown segment tag",
             Self::MissingColon => "segment tag not followed by ':'",
             Self::EmptyValue => "empty segment value",

@@ -83,19 +83,9 @@ async fn run_stage_scoped(
     let enc_tm = enclosing_task_models.or(tm.as_ref());
     let m = gremlin.enclosing_model.clone();
     let enc_model = enclosing_model.or(m.as_ref());
-    emit_corr_event(
-        &invocation.corr_id(),
-        EventKind::LogLine {
-            line: "starting".into(),
-        },
-    );
+    emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
 
-    emit_corr_event(
-        &invocation.corr_id(),
-        EventKind::LogLine {
-            line: "entering".into(),
-        },
-    );
+    emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
@@ -205,7 +195,7 @@ async fn run_stage_scoped(
             Ok(()) => None,
         };
         if let Some(line) = line {
-            emit_corr_event(&invocation.corr_id(), EventKind::LogLine { line });
+            emit_corr_event(&invocation.corr_id(), EventKind::info(line));
         }
     }
     result
@@ -251,9 +241,7 @@ async fn run_sequence(
         {
             emit_corr_event(
                 &invocation.corr_id(),
-                EventKind::LogLine {
-                    line: "skipped (artifact exists)".into(),
-                },
+                EventKind::info("skipped (artifact exists)"),
             );
             return Ok(());
         }
@@ -299,14 +287,11 @@ async fn run_sequence(
         {
             emit_corr_event(
                 &invocation.corr_id(),
-                EventKind::LogLine {
-                    line: if iteration == 1 {
-                        "skipped (artifact exists)"
-                    } else {
-                        "stopped (artifact exists)"
-                    }
-                    .into(),
-                },
+                EventKind::info(if iteration == 1 {
+                    "skipped (artifact exists)"
+                } else {
+                    "stopped (artifact exists)"
+                }),
             );
             if iteration == 1 {
                 gremlin.loop_iter = saved_loop_iter;
@@ -318,9 +303,7 @@ async fn run_sequence(
 
         emit_corr_event(
             &invocation.corr_id(),
-            EventKind::LogLine {
-                line: format!("iteration {iteration}/{max_iterations} starting"),
-            },
+            EventKind::info(format!("iteration {iteration}/{max_iterations} starting")),
         );
 
         for child in &seq.stages {
@@ -337,9 +320,7 @@ async fn run_sequence(
             {
                 emit_corr_event(
                     &invocation.corr_id(),
-                    EventKind::LogLine {
-                        line: format!("child stage failed: {error}"),
-                    },
+                    EventKind::info(format!("child stage failed: {error}")),
                 );
                 outcome = Err(error);
                 gremlin.loop_iter = saved_loop_iter;
@@ -356,7 +337,7 @@ async fn run_sequence(
             .await
         {
             let msg = "stopped (artifact produced)".to_string();
-            emit_corr_event(&invocation.corr_id(), EventKind::LogLine { line: msg });
+            emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
             stopped = true;
             break;
         }
@@ -456,12 +437,7 @@ impl Gremlin {
             || (!is_fork && (!bootstrap.launch_cmds.is_empty() || !bootstrap.cli_out.is_empty()));
         if self.workdir.is_some() && resume_from.is_none() && has_bootstrap {
             if let Err(error) = run_definition_bootstrap(self, is_fork).await {
-                emit_corr_event(
-                    &self.run_corr_id(),
-                    EventKind::LogLine {
-                        line: "bootstrap failed".to_string(),
-                    },
-                );
+                emit_corr_event(&self.run_corr_id(), EventKind::info("bootstrap failed"));
                 self.state.record_stage_error(
                     "other",
                     &truncate(&format!("bootstrap failed: {error}"), 200),
@@ -493,12 +469,7 @@ impl Gremlin {
 
             if let Some(ref ct) = self.cancel_token {
                 if ct.is_cancelled() {
-                    emit_corr_event(
-                        &self.run_corr_id(),
-                        EventKind::LogLine {
-                            line: "cancelled".to_string(),
-                        },
-                    );
+                    emit_corr_event(&self.run_corr_id(), EventKind::info("cancelled"));
                     self.finish(-1).await?;
                     return Ok(-1);
                 }
@@ -543,7 +514,7 @@ impl Gremlin {
             exit_code
         };
         let msg = format!("finished (exit_code={exit_code})");
-        emit_corr_event(&corr, EventKind::LogLine { line: msg });
+        emit_corr_event(&corr, EventKind::info(msg));
         self.client.reap_all(self.id.as_str());
         let mut total = self.client.total_cost_usd().unwrap_or(0.0);
         let subprocess = self
@@ -850,7 +821,7 @@ mod tests {
         let execution = execution_events(&events, "build");
         let starting = execution
             .iter()
-            .find(|event| matches!(event.kind(), EventKind::LogLine { line } if line == "starting"))
+            .find(|event| matches!(event.kind(), EventKind::LogLine { line, .. } if line == "starting"))
             .expect("exact starting log line");
         assert_eq!(starting.corr_id().stage(), Some("build"));
         assert_eq!(starting.corr_id().stage_type(), Some("exec"));

@@ -284,7 +284,10 @@ mod tests {
     }
 
     fn log(line: &str) -> String {
-        record(EventKind::LogLine { line: line.into() })
+        record(EventKind::LogLine {
+            level: gremlins::events::LogLevel::Info,
+            line: line.into(),
+        })
     }
 
     fn text(line: &str) -> String {
@@ -551,7 +554,10 @@ mod tests {
             corr_id: CorrId::new().with_run(run).with_stage(stage),
             model: None,
             task_kind: None,
-            event: EventKind::LogLine { line: line.into() },
+            event: EventKind::LogLine {
+                level: gremlins::events::LogLevel::Info,
+                line: line.into(),
+            },
         })
         .unwrap()
     }

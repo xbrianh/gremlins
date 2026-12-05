@@ -182,12 +182,14 @@ fn position_distinguishes_payloads_with_identical_envelopes() {
     let first = DispatchEvent::new(
         CorrId::new().with_run("same-envelope"),
         EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: "first".into(),
         },
     );
     let second = DispatchEvent::with_timestamp(
         first.corr_id().clone(),
         EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: "second".into(),
         },
         first.ts(),

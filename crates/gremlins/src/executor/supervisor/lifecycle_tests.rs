@@ -1,6 +1,37 @@
 use super::*;
 use state::StateStore;
 
+#[tokio::test]
+async fn record_run_error_publishes_one_error_log() {
+    let id = format!("run-error-{}", state::token_hex(8));
+    let store: super::super::run_registry::StoreHandle =
+        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+    let corr = CorrId::new().with_run(&id);
+    let (_sub, mut rx) = init_bus()
+        .subscribe(SubscriberRegistration::lossless(corr.clone()))
+        .unwrap();
+
+    record_run_error(&id, &store, "run failed");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("error event was not published");
+    let Recv::Event(event) = event else {
+        panic!("expected error event");
+    };
+    assert_eq!(event.corr_id(), &corr);
+    assert!(matches!(
+        event.kind(),
+        EventKind::LogLine {
+            level: crate::events::LogLevel::Error,
+            line,
+        }
+            if line == "error: run failed"
+    ));
+    drop(_sub);
+    assert!(matches!(rx.recv().await, Recv::Closed));
+}
+
 /// The exhaustive match makes a new event variant require an explicit
 /// persistence expectation here, rather than silently escaping coverage.
 fn event_fixtures() -> Vec<(EventKind, bool)> {
@@ -37,6 +68,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             sub_stage: Some("tool".into()),
         },
         LogLine {
+            level: crate::events::LogLevel::Info,
             line: "first\nsecond\n".into(),
         },
         Bail {
@@ -192,6 +224,7 @@ async fn writer_records_all_events_with_dispatch_metadata_and_dot_descendants() 
     emit_corr_event(
         &CorrId::new().with_run(format!("{id}.child")),
         EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
             line: "descendant log".into(),
         },
     );
@@ -246,7 +279,7 @@ async fn writer_records_all_events_with_dispatch_metadata_and_dot_descendants() 
         records
             .iter()
             .filter(|record| matches!(&record.event,
-                EventKind::LogLine { line } if line == "first\nsecond\n"
+                EventKind::LogLine { line, .. } if line == "first\nsecond\n"
             ))
             .count(),
         1
@@ -291,6 +324,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
             .with_stage_type("agent");
         for event in [
             EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
                 line: format!("{id}: first\nsecond\n"),
             },
             EventKind::StreamChunk {
@@ -359,6 +393,7 @@ async fn log_writer_close_drains_and_joins() {
         emit_corr_event(
             &CorrId::new().with_run(&id),
             EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
                 line: format!("line {n}"),
             },
         );
@@ -377,7 +412,7 @@ async fn log_writer_close_drains_and_joins() {
     for (n, line) in content.lines().enumerate() {
         let record = crate::log_record::LogRecord::decode(line).unwrap();
         match record.event {
-            EventKind::LogLine { line } => assert_eq!(line, format!("line {n}")),
+            EventKind::LogLine { line, .. } => assert_eq!(line, format!("line {n}")),
             other => panic!("unexpected record: {other:?}"),
         }
     }
