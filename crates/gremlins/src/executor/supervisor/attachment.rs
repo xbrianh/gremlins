@@ -141,17 +141,7 @@ fn watch_frame(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> Option<V
 }
 
 fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
-    let corr = dispatch.corr_id();
-    corr.matches_prefix(filter)
-        && match dispatch.kind() {
-            // Run lifecycle belongs only to the exact watched run.
-            EventKind::RunStarted { .. }
-            | EventKind::RunCompleted { .. }
-            | EventKind::RunFailed { .. }
-            | EventKind::RunStopped {}
-            | EventKind::RunRemoved {} => corr.run() == filter.run(),
-            _ => true,
-        }
+    dispatch.corr_id().matches_prefix(filter)
 }
 
 fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {

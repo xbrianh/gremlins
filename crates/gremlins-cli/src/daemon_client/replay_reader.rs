@@ -1,0 +1,173 @@
+use super::line_follower::LineFollower;
+use gremlins::{
+    events::CorrId,
+    executor::{gremlin::Gremlin, state::StateError},
+    log_record::LogRecord,
+    GremlinBlobReader,
+};
+use std::{
+    collections::{HashSet, VecDeque},
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tokio::sync::{mpsc, oneshot};
+
+const CHUNK_BYTES: u64 = 64 * 1024;
+type Key = (u64, u64, String);
+type Batch = Result<(Vec<LogRecord>, bool), String>;
+type Snapshot = Result<(Vec<LogRecord>, HashSet<Key>), String>;
+
+fn key(record: &LogRecord) -> Key {
+    (record.seq, record.ts, record.corr_id.to_string())
+}
+
+pub(super) struct Reader {
+    requests: mpsc::Sender<oneshot::Sender<Batch>>,
+    cancelled: Arc<AtomicBool>,
+    keys: HashSet<Key>,
+    _worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Reader {
+    pub(super) async fn open(
+        gremlin: Gremlin,
+        corr: CorrId,
+        n: usize,
+    ) -> Result<(Reader, Vec<LogRecord>), String> {
+        let (requests, receiver) = mpsc::channel(1);
+        let (ready, snapshot) = oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            Worker {
+                gremlin,
+                corr,
+                follower: None,
+                cancelled: stop,
+            }
+            .run(n, ready, receiver);
+        });
+        // Construct before awaiting so cancellation of open also stops the scan.
+        let mut reader = Reader {
+            requests,
+            cancelled,
+            keys: HashSet::new(),
+            _worker: worker,
+        };
+        let (tail, keys) = snapshot
+            .await
+            .map_err(|_| "log reader stopped".to_owned())??;
+        reader.keys = keys;
+        Ok((reader, tail))
+    }
+
+    pub(super) async fn read(&mut self) -> Batch {
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(reply)
+            .await
+            .map_err(|_| "log reader stopped".to_owned())?;
+        result.await.map_err(|_| "log reader stopped".to_owned())?
+    }
+
+    pub(super) fn contains(&self, record: &LogRecord) -> bool {
+        self.keys.contains(&key(record))
+    }
+}
+
+struct Worker {
+    gremlin: Gremlin,
+    corr: CorrId,
+    follower: Option<LineFollower<GremlinBlobReader>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn run(
+        mut self,
+        n: usize,
+        ready: oneshot::Sender<Snapshot>,
+        mut requests: mpsc::Receiver<oneshot::Sender<Batch>>,
+    ) {
+        let snapshot = self.snapshot(n);
+        let failed = snapshot.is_err();
+        if ready.send(snapshot).is_err() || failed {
+            return;
+        }
+        while let Some(reply) = requests.blocking_recv() {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = reply.send(self.read());
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<(), String> {
+        if self.follower.is_none() {
+            match self.gremlin.open_log() {
+                Ok(blob) => self.follower = Some(LineFollower::new(blob)),
+                Err(StateError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot(&mut self, n: usize) -> Snapshot {
+        self.ensure_open()?;
+        let mut keys = HashSet::new();
+        let mut tail = VecDeque::new();
+        let Some(follower) = self.follower.as_mut() else {
+            return Ok((Vec::new(), keys));
+        };
+        let end = follower.end_position().map_err(|e| e.to_string())?;
+        loop {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err("log reader cancelled".to_owned());
+            }
+            let (lines, eof) = follower
+                .read_chunk(CHUNK_BYTES, end)
+                .map_err(|e| e.to_string())?;
+            for record in matching(lines, &self.corr) {
+                keys.insert(key(&record));
+                if n > 0 {
+                    if tail.len() == n {
+                        tail.pop_front();
+                    }
+                    tail.push_back(record);
+                }
+            }
+            if eof {
+                return Ok((tail.into_iter().collect(), keys));
+            }
+        }
+    }
+
+    fn read(&mut self) -> Batch {
+        self.ensure_open()?;
+        let Some(follower) = self.follower.as_mut() else {
+            return Ok((Vec::new(), true));
+        };
+        let end = follower.end_position().map_err(|e| e.to_string())?;
+        let (lines, eof) = follower
+            .read_chunk(CHUNK_BYTES, end)
+            .map_err(|e| e.to_string())?;
+        Ok((matching(lines, &self.corr).collect(), eof))
+    }
+}
+
+fn matching(lines: Vec<String>, corr: &CorrId) -> impl Iterator<Item = LogRecord> + '_ {
+    lines
+        .into_iter()
+        .filter_map(|line| LogRecord::decode(&line).ok())
+        .filter(|record| record.corr_id.matches_prefix(corr))
+}

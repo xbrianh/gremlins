@@ -513,13 +513,16 @@ async fn watch_dot_descendants_route_multiline_logs_and_chunks_without_ending_pa
                 EventKind::RunRemoved {},
             ] {
                 let dispatch = DispatchEvent::new(corr.clone(), kind.clone());
-                assert!(!watch_accepts(&dispatch, &filter));
-                assert!(watch_frame(&dispatch, &filter).is_none());
+                assert!(watch_accepts(&dispatch, &filter));
+                assert!(watch_frame(&dispatch, &filter).is_some());
                 assert_eq!(watch_effect(&dispatch, &filter), WatchEffect::None);
-                assert!(!forward_watch(&writer, &filter, Recv::Event(dispatch))
+                fixture.emit(&corr, kind);
+                let received = receive(&mut rx, "descendant lifecycle").await;
+                let expected = watch_frame(&received, &filter).unwrap();
+                assert!(!forward_watch(&writer, &filter, Recv::Event(received))
                     .await
                     .unwrap());
-                fixture.emit(&corr, kind);
+                assert_eq!(read_watch_frame(&mut reader).await, expected);
             }
         }
 

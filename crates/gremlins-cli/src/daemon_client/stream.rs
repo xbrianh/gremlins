@@ -1,5 +1,5 @@
 //! Passive watch transport. The opener owns connection setup.
-use std::{collections::VecDeque, future::Future, pin::Pin, time::Duration};
+use std::{collections::VecDeque, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use gremlins::events::CorrId;
 use serde_json::{json, Value};
@@ -8,6 +8,8 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+
+use super::transport::SessionTransport;
 
 pub(crate) type Opened = (mpsc::Receiver<Value>, JoinHandle<()>);
 const CAPACITY: usize = 256;
@@ -135,6 +137,39 @@ impl Outbox {
         }
         Some(frame)
     }
+}
+
+pub(super) async fn open(
+    transport: Arc<dyn SessionTransport>,
+    request: Value,
+) -> Result<(WatchStream, mpsc::Receiver<Value>), String> {
+    let identity = request_corr(&request)
+        .and_then(|corr| corr.run().map(str::to_owned))
+        .unwrap_or_default();
+    open_with_identity(transport, request, identity).await
+}
+
+pub(super) async fn open_with_identity(
+    transport: Arc<dyn SessionTransport>,
+    request: Value,
+    identity: String,
+) -> Result<(WatchStream, mpsc::Receiver<Value>), String> {
+    let session = transport.state().await.session_id;
+    let initial = transport
+        .open_subscription(session.clone(), request.clone())
+        .await?;
+    let terminal_request = request.clone();
+    Ok(spawn_with_terminal(
+        identity,
+        initial,
+        move || {
+            let transport = transport.clone();
+            let session = session.clone();
+            let request = request.clone();
+            async move { transport.open_subscription(session, request).await }
+        },
+        move |frame| subscription_terminal(&terminal_request, frame),
+    ))
 }
 
 /// Start with an already successful subscription and reconnect passively.

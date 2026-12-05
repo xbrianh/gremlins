@@ -29,6 +29,8 @@ pub mod theme;
 pub mod widgets;
 
 #[cfg(test)]
+mod attachment_replay_tests;
+#[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
 mod task_event_tests;
@@ -509,8 +511,11 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
         app.conversations.set_execution(target.clone(), None);
     }
     attachment.target = Some(target.clone());
-    attachment.subscription =
-        Some(session.open_watch_async(serde_json::json!({"kind":"attachment"}), corr));
+    attachment.subscription = Some(session.open_watch_async_with_replay(
+        serde_json::json!({"kind":"attachment"}),
+        corr,
+        1000,
+    ));
 }
 
 /// Raw event identity does not require a start frame, stage type, or nonce.
@@ -913,8 +918,11 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
         .as_ref()
         .map(|execution| execution.target())
         .unwrap_or_else(|| Target::from_run(id.clone()));
-    let subscription =
-        session.open_watch_async(serde_json::json!({"kind":"inline"}), (*selector).clone());
+    let subscription = session.open_watch_async_with_replay(
+        serde_json::json!({"kind":"inline"}),
+        (*selector).clone(),
+        1000,
+    );
     *watch_follow_handle = Some(subscription);
     *watch_follow_selector = Some((subscription, selector));
 }

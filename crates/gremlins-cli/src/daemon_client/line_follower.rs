@@ -75,6 +75,22 @@ impl<R: Read + Seek> LineFollower<R> {
         Ok(ReadNew::Lines(self.read_bytes(u64::MAX)?))
     }
 
+    pub(super) fn end_position(&mut self) -> io::Result<u64> {
+        self.reader.seek(SeekFrom::End(0))
+    }
+
+    /// Read at most `limit` bytes, stopping at a previously captured boundary.
+    pub(super) fn read_chunk(&mut self, limit: u64, end: u64) -> io::Result<(Vec<String>, bool)> {
+        let current_end = self.end_position()?;
+        if current_end < self.pos {
+            self.pos = 0;
+            self.partial.clear();
+        }
+        let end = end.min(current_end);
+        let lines = self.read_bytes(limit.min(end.saturating_sub(self.pos)))?;
+        Ok((lines, self.pos >= end))
+    }
+
     fn read_bytes(&mut self, limit: u64) -> io::Result<Vec<String>> {
         let mut lines = Vec::new();
         self.read_bytes_into(limit, &mut |line| lines.push(line))?;
