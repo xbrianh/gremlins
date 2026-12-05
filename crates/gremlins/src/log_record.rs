@@ -3,7 +3,9 @@
 use gremlins_magic_bus::{CorrId, DispatchEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::{events::EventKind, executor::state::stamp_from_epoch_millis};
+use crate::events::EventKind;
+
+mod text;
 
 /// One bus event, retaining its emission time, identity, context, and sequence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,21 +75,14 @@ impl LogRecord {
         Some(LogRecordRef::from(dispatch))
     }
 
-    /// Render only log messages, retaining empty parts and carriage returns.
-    pub fn render_text(&self) -> Vec<String> {
-        self.render_text_lines().collect()
+    /// Render display events, retaining empty parts and carriage returns.
+    pub fn render_text(&self, owner: &str) -> Vec<String> {
+        text::render_text_lines(self, owner).collect()
     }
 
-    /// Lazily render log message parts without buffering a multiline record.
-    pub fn render_text_lines(&self) -> impl Iterator<Item = String> + '_ {
-        let line = match &self.event {
-            EventKind::LogLine { line, .. } => Some(line.as_str()),
-            _ => None,
-        };
-        line.into_iter().flat_map(move |line| {
-            let stamp = stamp_from_epoch_millis(self.ts);
-            line.split('\n').map(move |part| format!("{stamp} {part}"))
-        })
+    /// Lazily render body parts without buffering a multiline record.
+    pub fn render_text_lines(&self, owner: &str) -> impl Iterator<Item = String> + '_ {
+        text::render_text_lines(self, owner)
     }
 
     /// Encode an event as compact JSON, without a trailing newline.
@@ -315,38 +310,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert!(value.get("model").is_none());
         assert!(value.get("task_kind").is_none());
-    }
-
-    #[test]
-    fn render_text_only_renders_logs_and_preserves_empty_and_cr_parts() {
-        let mut record = LogRecord {
-            ts: 1_234,
-            seq: 42,
-            corr_id: CorrId::new().with_run("record-test"),
-            model: None,
-            task_kind: None,
-            event: EventKind::StreamReset,
-        };
-        assert!(record.render_text().is_empty());
-        record.event = EventKind::StreamChunk {
-            text: "not a log".into(),
-        };
-        assert!(record.render_text().is_empty());
-        let stamp = "[1970-01-01T00:00:01.234Z]";
-        for (text, parts) in [
-            ("", vec![""]),
-            ("one line", vec!["one line"]),
-            (
-                "\nfirst\r\n\nlast\r\n",
-                vec!["", "first\r", "", "last\r", ""],
-            ),
-            ("\r", vec!["\r"]),
-        ] {
-            record.event = EventKind::LogLine { line: text.into() };
-            let expected: Vec<String> =
-                parts.iter().map(|part| format!("{stamp} {part}")).collect();
-            assert_eq!(record.render_text(), expected, "input: {text:?}");
-        }
     }
 
     #[test]

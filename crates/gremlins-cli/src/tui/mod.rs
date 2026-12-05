@@ -2091,6 +2091,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                             &id,
                                             Some(200),
                                             crate::daemon_client::Format::Text,
+                                            None,
                                         ) {
                                             Ok((follow, lines)) => {
                                                 log_follow = Some(follow);

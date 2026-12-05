@@ -30,6 +30,14 @@ fn git_repo(root: &Path) {
     }
 }
 
+#[test]
+fn help_documents_corr_filter() {
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(root.path()).args(["log", "--help"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--corr"));
+}
+
 #[tokio::test]
 async fn finished_run_log_matches_blob_without_daemon() {
     let root = tempfile::tempdir().unwrap();
@@ -107,7 +115,7 @@ async fn finished_run_log_matches_blob_without_daemon() {
     );
     let mut expected_text = String::new();
     for record in &expected {
-        for line in record.render_text() {
+        for line in record.render_text(id) {
             expected_text.push_str(&line);
             expected_text.push('\n');
         }

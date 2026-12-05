@@ -15,6 +15,7 @@ pub use gremlins_magic_bus as magic_bus;
 pub mod log_record;
 pub mod model_uri;
 pub mod prelude;
+pub mod run_identity;
 pub mod schemas;
 pub mod skills;
 pub mod stage_spec;
