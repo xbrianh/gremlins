@@ -117,7 +117,7 @@ impl Backend for UsageBackend {
             use crate::clients::agent::task_models::sync_factory;
             let factory = sync_factory(move |_| Ok(task_model(child.clone())));
             let prompt = params.prompt.clone();
-            let mut ctx = test_ctx(params.cwd.clone(), None);
+            let mut ctx = test_ctx(params.cwd.clone());
             ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
             ctx.params = params;
             ctx.idle_timeout = 5.0;

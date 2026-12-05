@@ -132,9 +132,7 @@ fn watch_filter(request: &Value) -> Result<CorrId, String> {
 }
 
 fn watch_frame(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> Option<Value> {
-    if !watch_selector_matches(dispatch, filter)
-        || matches!(dispatch.kind(), EventKind::PromptRequest { .. })
-    {
+    if !watch_selector_matches(dispatch, filter) {
         return None;
     }
     serde_json::to_value(crate::log_record::LogRecordRef::from(dispatch)).ok()

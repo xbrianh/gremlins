@@ -73,7 +73,7 @@ fn scripted(held: bool, write_after_hold: bool, held_tools: bool, extra: usize) 
 }
 
 fn context(dir: &std::path::Path, run: &str) -> RunContext {
-    let mut ctx = test_ctx(Some(dir.to_owned()), None);
+    let mut ctx = test_ctx(Some(dir.to_owned()));
     ctx.idle_timeout = 30.0;
     ctx.params.idle_timeout = Some(30.0);
     ctx.params.gremlin_id = Some(run.into());

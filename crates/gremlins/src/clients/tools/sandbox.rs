@@ -10,15 +10,6 @@ use crate::core::paths::{
     within_worktree, within_worktree_lexical,
 };
 
-pub(crate) fn audit_log_path(raw_path: &Path) -> PathBuf {
-    let stem = raw_path.file_stem().unwrap_or_default();
-    let name = format!("{}.audit.jsonl", stem.to_string_lossy());
-    match raw_path.parent() {
-        Some(parent) => parent.join(name),
-        None => PathBuf::from(name),
-    }
-}
-
 /// Returns Some(error) if `cmd` is an `ln` invocation that requests
 /// symbolic linking. Token-based: inspects argv[0] for `ln` and scans
 /// subsequent tokens for `-s*`, `--symbolic`, or flags containing `s`.
@@ -195,91 +186,6 @@ pub(crate) fn bash_check(roots: &[PathBuf], cmd: &str, cwd: Option<&Path>) -> Op
         }
     }
     None
-}
-
-pub(crate) fn audit_key_arg(args_json: &str) -> String {
-    let Ok(d) = serde_json::from_str::<serde_json::Value>(args_json) else {
-        return String::new();
-    };
-    if let Some(obj) = d.as_object() {
-        for k in ["file_path", "command", "pattern", "path", "kind"] {
-            if let Some(v) = obj.get(k).and_then(|v| v.as_str()) {
-                if !v.is_empty() {
-                    return v.to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-/// Seconds-resolution UTC timestamp for audit JSONL entries.
-fn audit_ts() -> String {
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = d.as_secs();
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-
-    // civil_from_days inline
-    let z = (days as i64) + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-
-    format!("{y:04}-{m:02}-{d:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
-}
-
-pub(crate) fn audit(
-    log: Option<&Path>,
-    lock: Option<&std::sync::Mutex<()>>,
-    tool: &str,
-    key_arg: &str,
-    status: &str,
-) {
-    let Some(log) = log else {
-        return;
-    };
-    let truncated: String = key_arg.chars().take(200).collect();
-    let entry = serde_json::json!({
-        "ts": audit_ts(),
-        "tool": tool,
-        "key_arg": truncated,
-        "status": status,
-    });
-    let Ok(line) = serde_json::to_string(&entry) else {
-        return;
-    };
-    if let Some(lock) = lock {
-        // audit is best-effort; skip write if the mutex is poisoned rather
-        // than panicking and crashing the tool invocation.
-        if let Ok(_guard) = lock.lock() {
-            audit_write(log, &line);
-        }
-    } else {
-        audit_write(log, &line);
-    }
-}
-
-fn audit_write(log: &Path, line: &str) {
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .and_then(|mut f| {
-            use std::io::Write;
-            writeln!(f, "{line}")
-        });
 }
 
 pub(crate) fn check_tool(

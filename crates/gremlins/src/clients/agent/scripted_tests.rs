@@ -441,11 +441,8 @@ use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::test_support::assert_contains;
 use rig_core::test_utils::MockStreamEvent;
 
-pub(crate) fn run_context(
-    cwd: Option<std::path::PathBuf>,
-    raw_path: Option<std::path::PathBuf>,
-) -> RunContext {
-    let mut ctx = test_ctx(cwd, raw_path);
+pub(crate) fn run_context(cwd: Option<std::path::PathBuf>) -> RunContext {
+    let mut ctx = test_ctx(cwd);
     set_idle_timeout(&mut ctx, 5.0);
     ctx
 }
@@ -483,7 +480,7 @@ impl LoopFixture {
         let sandbox = tempfile::tempdir().unwrap();
         let path = sandbox.path().to_path_buf();
         Self {
-            ctx: run_context(Some(path.clone()), None),
+            ctx: run_context(Some(path.clone())),
             _sandbox: sandbox,
             path,
             model: named_mock("mock", []),
@@ -605,7 +602,7 @@ impl LoopFixture {
 impl LoopFixture {
     pub(crate) fn baseline(&mut self, run: &str) {
         self.configure(|ctx| {
-            *ctx = test_ctx(None, None);
+            *ctx = test_ctx(None);
             ctx.params.gremlin_id = Some(run.into());
             ctx.params.output_corr_id = ctx.params.output_corr_id.clone().with_run(run);
             ctx.params.usage_baseline = Some(UsageStats {

@@ -425,7 +425,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_local_compaction_prompt_request_retains_caller_corr_id() {
+    async fn real_local_compaction_usage_retains_caller_corr_id() {
         use crate::events::{subscribe_run, CorrId, EventKind};
         let corr_id = CorrId::new()
             .with_run(uuid::Uuid::new_v4().to_string())
@@ -457,22 +457,22 @@ mod tests {
         .expect("real local compaction must finish");
         result.expect("real local compaction must succeed");
         for receiver in [&mut rx, &mut stage_rx] {
-            let mut received_prompt = false;
+            let mut received_usage = false;
             while let Ok(event) = receiver.try_recv() {
-                if let EventKind::PromptRequest { .. } = event.kind() {
+                if let EventKind::ModelCallUsage { .. } = event.kind() {
                     assert_eq!(event.corr_id(), &corr_id);
-                    received_prompt = true;
+                    received_usage = true;
                 }
             }
             assert!(
-                received_prompt,
-                "PromptRequest must reach run/stage subscribers"
+                received_usage,
+                "ModelCallUsage must reach run/stage subscribers"
             );
         }
     }
 
     #[tokio::test]
-    async fn standard_compact_real_local_prompt_request_retains_run_and_stage_corr_id() {
+    async fn standard_compact_real_local_usage_retains_run_and_stage_corr_id() {
         use crate::clients::backend::Backend;
         use crate::conversation::standard::StandardConversation;
         use crate::events::{CorrId, EventKind};
@@ -509,16 +509,16 @@ mod tests {
         .expect("real default local summarizer must succeed");
         assert!(matches!(report.strategy, CompactionStrategy::Local));
 
-        let mut received_prompt = false;
+        let mut received_usage = false;
         while let Ok(event) = rx.try_recv() {
-            if let EventKind::PromptRequest { .. } = event.kind() {
+            if let EventKind::ModelCallUsage { .. } = event.kind() {
                 assert_eq!(event.corr_id(), &corr_id);
-                received_prompt = true;
+                received_usage = true;
             }
         }
         assert!(
-            received_prompt,
-            "PromptRequest must reach stage subscribers"
+            received_usage,
+            "ModelCallUsage must reach stage subscribers"
         );
     }
 

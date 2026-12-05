@@ -144,8 +144,8 @@ The cost of this exception:
 
 - §6's "per-stage cost is roughly stable" does not hold for these two.
   Cost scales with the number of fix attempts and the size of the
-  accumulated check output. Per-attempt streams are written to the
-  session directory (`stream-verify-N.jsonl`, `verify-attempt-N.log`)
+  accumulated check output. Per-attempt agent output is in the run log,
+  with check output in the session directory (`verify-attempt-N.log`)
   so post-hoc cost analysis can resolve a loopy stage from a one-shot
   one; the per-stage `total_cost_usd` rollup cannot.
 - A self-healing stage is the one place where an agent invocation sees

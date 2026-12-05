@@ -20,8 +20,8 @@ recommendations.
   {"stats":{"prompt_tokens":N,"completion_tokens":N,"cached_input_tokens":N,"cache_creation_input_tokens":N,"reasoning_tokens":N,"turn":K},"totals":{...cumulative...},"turn":K,"type":"turn_stats"}
   ```
   The `stats` object is the per-turn delta; `totals` is the cumulative total after that turn.
-  The log also records `think:` (model reasoning), `tool:` (tool invocations with args),
-  `result:` (tool results, truncated), and `text:` (model text responses) lines.
+  The log also records `tool:` (tool invocations with args) and
+  `result:` (tool results, truncated) lines.
 - **Aggregate usage from logs**: Search for all `"type":"turn_stats"` lines across stages and
   sum their per-turn `stats` deltas to cross-check against `state.json` totals.
 - **Definition**: Read the `.gremlins/<name>.yaml` definition file. Map it out: stage types, prompts

@@ -4,7 +4,7 @@
 // handle_empty_turn      — act on a turn with no tool calls
 // commit_turn_to_history — append assistant turn to conversation
 // fold_turn_usage        — fold turn usage into running totals
-// emit_turn_artifacts    — emit TurnComplete, raw transcript, metrics
+// emit_turn_artifacts    — emit TurnComplete and metrics
 //
 // Free functions that accept &mut LoopState to keep the turn-resolution
 // pipeline self-contained while still accessing LoopState fields through
@@ -27,6 +27,28 @@ use crate::clients::tools::{self, AgentLoopRuntime};
 use crate::events::EventKind;
 
 use super::agent_loop::{cancelled_error, DoneDecision, EmptyTurnAction, LoopState};
+
+pub(super) struct CompletedTurn {
+    pub(super) text: String,
+    pub(super) reasoning: String,
+    pub(super) reasoning_items: Vec<Reasoning>,
+    pub(super) tool_calls: Vec<ToolCall>,
+    pub(super) turn_stats: Option<TurnStats>,
+    pub(super) first_token: Option<Instant>,
+    pub(super) last_token: Option<Instant>,
+    pub(super) turn_start: Instant,
+    pub(super) turn_usage: Option<Usage>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RunResolution<'a> {
+    pub(super) tool_ctx: &'a AgentLoopRuntime,
+    pub(super) cancel: &'a CancelToken,
+    pub(super) nested: bool,
+    pub(super) done: Option<&'a DoneAssessment>,
+    pub(super) loop_start: Instant,
+    pub(super) prefix: &'a str,
+}
 
 fn usage_stats(
     turns: usize,
@@ -66,7 +88,6 @@ pub(super) fn event_usage(baseline: Option<&UsageStats>, usage: &UsageStats) -> 
 fn completed_run(
     text: Option<String>,
     summary: Option<String>,
-    events: &Option<Vec<serde_json::Value>>,
     usage: UsageStats,
     conversation: Option<Box<dyn Conversation>>,
 ) -> CompletedRun {
@@ -74,7 +95,6 @@ fn completed_run(
         exit_code: 0,
         text_result: text,
         summary,
-        events: events.clone(),
         cost_usd: None,
         token_usage: Some(usage),
         conversation,
@@ -82,20 +102,25 @@ fn completed_run(
 }
 
 /// Inspect the assistant's tool calls for a Done signal and act on it.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_done_decision(
     state: &mut LoopState,
-    tool_ctx: &AgentLoopRuntime,
-    cancel: &CancelToken,
-    nested: bool,
-    text: &str,
-    reasoning_items: &[Reasoning],
-    tool_calls: &[ToolCall],
-    done: Option<&DoneAssessment>,
-    captured: &mut Option<Vec<serde_json::Value>>,
-    loop_start: Instant,
-    prefix: &str,
+    turn: &CompletedTurn,
+    context: &RunResolution<'_>,
 ) -> Result<DoneDecision, ClientError> {
+    let RunResolution {
+        tool_ctx,
+        cancel,
+        nested,
+        done,
+        loop_start,
+        prefix,
+    } = *context;
+    let CompletedTurn {
+        text,
+        reasoning_items,
+        tool_calls,
+        ..
+    } = turn;
     let done_call = tool_calls
         .iter()
         .find(|tc| tools::is_completion(tc.function.name.as_str()));
@@ -214,7 +239,6 @@ pub(super) async fn handle_done_decision(
             return Ok(DoneDecision::Accepted(Box::new(completed_run(
                 Some(artifact.final_text),
                 Some(done_summary),
-                captured,
                 usage,
                 Some(state.conv.clone_box()),
             ))));
@@ -226,22 +250,27 @@ pub(super) async fn handle_done_decision(
 
 /// Handle a turn that produced no tool calls: continue (interactive / or
 /// nudged / reminded) or return the exhausted run.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_empty_turn(
     state: &mut LoopState,
-    nested: bool,
-    text: &str,
-    reasoning: &str,
-    reasoning_items: &[Reasoning],
-    done: Option<&DoneAssessment>,
-    cwd: Option<&std::path::Path>,
-    input_tokens: Option<u64>,
-    loop_start: Instant,
-    raw: &mut Option<std::fs::File>,
-    captured: &mut Option<Vec<serde_json::Value>>,
-    prefix: &str,
-    cancel: &CancelToken,
+    turn: &CompletedTurn,
+    context: &RunResolution<'_>,
 ) -> Result<EmptyTurnAction, ClientError> {
+    let RunResolution {
+        tool_ctx,
+        cancel,
+        nested,
+        done,
+        loop_start,
+        prefix,
+    } = *context;
+    let cwd = tool_ctx.cwd.as_deref();
+    let input_tokens = turn.turn_usage.as_ref().and_then(|u| u.input_tokens);
+    let CompletedTurn {
+        text,
+        reasoning,
+        reasoning_items,
+        ..
+    } = turn;
     if state.interactive.inbox_paused() {
         state
             .conv
@@ -289,13 +318,6 @@ pub(super) async fn handle_empty_turn(
             state
                 .conv
                 .record_turn(text, reasoning_items, &[], input_tokens, None);
-            write_raw(
-                raw,
-                &serde_json::json!({"type": "reminder", "message": reminder}),
-            );
-            if let Some(evts) = captured.as_mut() {
-                evts.push(serde_json::json!({"type": "reminder", "message": reminder}));
-            }
             state.conv.set_next_prompt(&reminder);
             return Ok(EmptyTurnAction::ContinueLoop);
         }
@@ -309,13 +331,6 @@ pub(super) async fn handle_empty_turn(
         ));
         let nudge_msg = "You produced text but no tool calls. If the request is unfinished, \
              continue the work now. Only call the Done tool when the request is fulfilled.";
-        write_raw(
-            raw,
-            &serde_json::json!({"type": "reminder", "message": nudge_msg}),
-        );
-        if let Some(evts) = captured.as_mut() {
-            evts.push(serde_json::json!({"type": "reminder", "message": nudge_msg}));
-        }
         state
             .conv
             .record_turn(text, reasoning_items, &[], input_tokens, None);
@@ -357,7 +372,6 @@ pub(super) async fn handle_empty_turn(
     Ok(EmptyTurnAction::ReturnRun(Box::new(completed_run(
         Some(artifact.final_text),
         None,
-        captured,
         usage,
         Some(state.conv.clone_box()),
     ))))
@@ -400,28 +414,21 @@ pub(super) fn fold_turn_usage(state: &mut LoopState, turn_usage: Option<&Usage>)
     )
 }
 
-/// Emit TurnComplete plus the raw/captured transcript entries and turn
-/// metrics for a completed turn.
-#[allow(clippy::too_many_arguments)]
+/// Emit TurnComplete and turn metrics for a completed turn.
 pub(super) async fn emit_turn_artifacts(
     state: &mut LoopState,
-    _tool_ctx: &AgentLoopRuntime,
+    turn: &CompletedTurn,
     cancel: &CancelToken,
-    nested: bool,
-    text: &str,
-    reasoning: &str,
-    tool_calls: &[ToolCall],
-    turn_stats: Option<TurnStats>,
     totals: &UsageStats,
-    first_token: Option<Instant>,
-    last_token: Option<Instant>,
-    turn_start: Instant,
-    turn_usage: Option<&Usage>,
-    raw: &mut Option<std::fs::File>,
-    captured: &mut Option<Vec<serde_json::Value>>,
     prefix: &str,
     wants_events: bool,
 ) -> Result<(), ClientError> {
+    let CompletedTurn {
+        text,
+        tool_calls,
+        turn_stats,
+        ..
+    } = turn;
     if wants_events {
         log::debug!(
             "agent_loop: broadcasting TurnComplete (turn={})",
@@ -441,54 +448,20 @@ pub(super) async fn emit_turn_artifacts(
         .await?;
     }
 
-    if !reasoning.is_empty() {
-        let msg = format!("think: {}", trunc(reasoning, 200));
-        state.hook_log(&format!("{prefix}{msg}"));
-    }
-    if !text.is_empty() {
-        let msg = format!("text: {}", trunc(text, 200));
-        state.hook_log(&format!("{prefix}{msg}"));
-    }
-    if !text.is_empty() {
-        let evt = assistant_text_event(text);
-        write_raw(raw, &evt);
-        if !nested {
-            if let Some(evts) = captured.as_mut() {
-                evts.push(evt);
-            }
-        }
-    }
     state.conv.record_prose(text);
 
     state.emit_turn_metrics(
         prefix,
         state.turn_num,
-        first_token,
-        last_token,
-        turn_start,
-        reasoning,
+        turn.first_token,
+        turn.last_token,
+        turn.turn_start,
+        &turn.reasoning,
         text,
         tool_calls,
-        turn_usage,
+        turn.turn_usage.as_ref(),
     );
     Ok(())
-}
-
-fn assistant_text_event(text: &str) -> serde_json::Value {
-    serde_json::json!({
-        "type": "assistant",
-        "message": {"content": [{"type": "text", "text": text}]}
-    })
-}
-
-fn write_raw(raw: &mut Option<std::fs::File>, evt: &serde_json::Value) {
-    use std::io::Write;
-    if let Some(f) = raw {
-        if let Ok(line) = serde_json::to_string(evt) {
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
-        }
-    }
 }
 
 #[cfg(test)]

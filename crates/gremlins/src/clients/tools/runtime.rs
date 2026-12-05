@@ -80,12 +80,10 @@ pub(crate) struct AgentLoopRuntime {
     pub extra_env: Option<HashMap<String, String>>,
     pub(crate) base_env: Option<HashMap<String, String>>,
     pub(crate) sandbox: SandboxMode,
-    pub(crate) audit_log: Option<PathBuf>,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) task_fn: Option<TaskFn>,
     /// Turn of the loop currently dispatching tools.
     pub(crate) turn: usize,
-    pub(crate) audit_lock: Option<Arc<std::sync::Mutex<()>>>,
     /// Prefix prepended to tool call IDs emitted on the shared event stream.
     ///
     /// Nested Task conversations run on the parent's stream but reuse raw
@@ -111,12 +109,6 @@ pub(crate) struct AgentLoopRuntime {
     /// Populated by the chat supervisor from the operator prompt and project
     /// root; empty for headless pipelines.
     pub(crate) path_context: PathContext,
-    /// The outer stage's raw-stream path, carried independently of
-    /// `audit_log`.  Each nested task loop derives its own transcript path
-    /// from this stem + the task id chain.  `None` when there is no root
-    /// stream (naked runs / tests) — in that case no per-task files are
-    /// created.
-    pub(crate) root_raw_stream_path: Option<PathBuf>,
 }
 
 impl AgentLoopRuntime {

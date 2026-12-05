@@ -31,45 +31,28 @@ use crate::executor::chat_conversation::{
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state;
-use crate::executor::state::{Checkout, Collision, FileSystemStateStore};
+use crate::executor::state::{Checkout, Collision};
 use crate::executor::{stage_failed, RunError};
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
 use rig_core::completion::Message;
 
-async fn run_with_prompt_dumper<T>(
+async fn run_with_usage_subscriber<T>(
     run: impl std::future::Future<Output = T>,
     subscription: Subscriber<EventKind>,
-    dumper: impl std::future::Future<Output = ()>,
+    usage_subscriber: impl std::future::Future<Output = ()>,
 ) -> T {
-    // No spawned writer: abort drops the dumper, and synchronous per-event
-    // writes cannot outlive this future. Normal completion drains the queue.
+    // Keep accounting scoped to the run: abort drops the subscriber, while
+    // normal completion drains queued usage before returning.
     let (result, ()) = tokio::join!(
         async move {
             let result = run.await;
             drop(subscription);
             result
         },
-        dumper,
+        usage_subscriber,
     );
     result
-}
-
-/// On-disk path for the agent raw stream, routed through the store's blob seam.
-pub(crate) fn agent_raw_stream_path(gremlin: &Gremlin, name: &str) -> Result<PathBuf, RunError> {
-    let store = gremlin.state.store_ref();
-    let fs = store
-        .as_any()
-        .and_then(|a| a.downcast_ref::<FileSystemStateStore>())
-        .ok_or_else(|| {
-            RunError::Message("agent raw stream: store is not filesystem-backed".to_string())
-        })?;
-    let safe_name = crate::core::proc::sanitize_log_filename(name);
-    let blob_name = format!("artifacts/stream-{safe_name}.jsonl");
-    store
-        .open(&blob_name, state::BlobMode::Append)
-        .map_err(|e| RunError::Message(format!("agent raw stream: {e}")))?;
-    Ok(fs.root_dir().join(&blob_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -436,46 +419,23 @@ pub(crate) async fn run_agent(
         conv.set_compaction_threshold_tokens(t);
     }
 
-    // ── Bus subscriber for prompt-debug dumps and live token usage ─────
-    // The agent loop emits run-scoped `PromptRequest` and `TokenUsage`
-    // events. Prompt dumps are DEBUG-gated; token-usage tracking is
-    // always active so failed stages can persist partial-turn totals.
+    // Track live usage even when a stage fails before returning its totals.
     let stage_usage: std::sync::Arc<
         std::sync::Mutex<Option<crate::clients::protocol::UsageStats>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let (prompt_dumper_subscription, prompt_dumper) = {
+    let (usage_subscription, usage_subscriber) = {
         use crate::events::{subscribe_run, Recv};
         let (subscription, mut rx) = subscribe_run(gremlin.id.as_str());
-        let store = gremlin.state.store_handle();
-        let prompt_gremlin_id = gremlin.id.to_string();
+        let usage_run_id = gremlin.id.to_string();
         let usage_snap = stage_usage.clone();
-        let dumper = async move {
+        let usage_subscriber = async move {
             loop {
                 match rx.recv().await {
                     Recv::Event(dispatch) => match dispatch.kind() {
                         EventKind::TokenUsage { usage, .. }
-                            if dispatch.corr_id().run() == Some(prompt_gremlin_id.as_str()) =>
+                            if dispatch.corr_id().run() == Some(usage_run_id.as_str()) =>
                         {
                             *usage_snap.lock().unwrap() = Some(usage.clone());
-                        }
-                        EventKind::PromptRequest { json }
-                            if dispatch.corr_id().run() == Some(prompt_gremlin_id.as_str())
-                                && crate::core::logging::log_level_threshold()
-                                    >= log::LevelFilter::Debug =>
-                        {
-                            let ts = state::now_stamp_millis()
-                                .trim_matches(|c: char| c == '[' || c == ']')
-                                .replace(':', "-");
-                            let name = format!("prompt_{ts}.txt");
-                            match store.open(&name, state::BlobMode::Write) {
-                                Ok(mut blob) => {
-                                    let _ = std::io::Write::write_all(&mut blob, json.as_bytes());
-                                    let _ = std::io::Write::write_all(&mut blob, b"\n");
-                                }
-                                Err(e) => {
-                                    log::warn!("prompt dump: failed to open {name}: {e}");
-                                }
-                            }
                         }
                         _ => {}
                     },
@@ -484,7 +444,7 @@ pub(crate) async fn run_agent(
                 }
             }
         };
-        (subscription, dumper)
+        (subscription, usage_subscriber)
     };
     let prepopulated_conversation: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(conv);
@@ -574,11 +534,6 @@ pub(crate) async fn run_agent(
                 .clone()
                 .or_else(|| Some(client.model().to_string()))
         },
-        raw_path: Some(
-            agent_raw_stream_path(gremlin, &prepared.name)
-                .map_err(|e| stage_failed(&prepared.name, e))?,
-        ),
-        capture_events: false,
         on_timeout_prompt: None,
         max_retries: 3,
         cwd: Some(gremlin.cwd()),
@@ -631,7 +586,7 @@ pub(crate) async fn run_agent(
     );
 
     let result = async {
-        let (run_result, accounting_result) = run_with_prompt_dumper(
+        let (run_result, accounting_result) = run_with_usage_subscriber(
             async {
                 let run_result = client.run(params, interactive).await;
                 let accounting_result = if let Some(collector) = &accounting {
@@ -641,8 +596,8 @@ pub(crate) async fn run_agent(
                 };
                 (run_result, accounting_result)
             },
-            prompt_dumper_subscription,
-            prompt_dumper,
+            usage_subscription,
+            usage_subscriber,
         )
         .await;
         accounting_result.map_err(|error| stage_failed(&prepared.name, error))?;
@@ -838,19 +793,28 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
-    async fn prompt_dumper_drains_before_run_returns() {
+    async fn usage_subscriber_drains_before_run_returns() {
+        use crate::clients::protocol::UsageStats;
         use crate::events::subscribe_run;
-        let id = "prompt-dumper-drain-regression";
+        let id = "usage-subscriber-drain-regression";
         let (subscription, mut rx) = subscribe_run(id);
-        let mut dumped = Vec::new();
-        let result = run_with_prompt_dumper(
+        let mut snapshot = None;
+        let result = run_with_usage_subscriber(
             async {
-                emit_corr_event(
-                    &CorrId::new().with_run(id),
-                    EventKind::PromptRequest {
-                        json: "queued prompt".into(),
-                    },
-                );
+                for prompt_tokens in [17, 42] {
+                    emit_corr_event(
+                        &CorrId::new().with_run(id),
+                        EventKind::TokenUsage {
+                            usage: UsageStats {
+                                prompt_tokens: Some(prompt_tokens),
+                                ..usage_baseline_from_state(None)
+                            },
+                            cost_usd: None,
+                            last_prompt_tokens: None,
+                            last_cached_input_tokens: None,
+                        },
+                    );
+                }
                 42
             },
             subscription,
@@ -858,11 +822,11 @@ mod tests {
                 loop {
                     match rx.recv().await {
                         Recv::Event(event) => {
-                            if let EventKind::PromptRequest { json, .. } = event.kind() {
-                                dumped.push(json.clone());
+                            if let EventKind::TokenUsage { usage, .. } = event.kind() {
+                                snapshot = Some(usage.clone());
                             }
                         }
-                        Recv::Lagged(count) => panic!("prompt dump receiver lost {count} events"),
+                        Recv::Lagged(count) => panic!("usage receiver lost {count} events"),
                         Recv::Closed => break,
                     }
                 }
@@ -870,11 +834,11 @@ mod tests {
         )
         .await;
         assert_eq!(result, 42);
-        assert_eq!(dumped, vec!["queued prompt"]);
+        assert_eq!(snapshot.unwrap().prompt_tokens, Some(42));
     }
 
     #[tokio::test]
-    async fn prompt_dumper_is_dropped_before_aborted_run_is_joined() {
+    async fn usage_subscriber_is_dropped_before_aborted_run_is_joined() {
         struct NotifyDrop(Option<tokio::sync::oneshot::Sender<()>>);
         impl Drop for NotifyDrop {
             fn drop(&mut self) {
@@ -882,24 +846,48 @@ mod tests {
             }
         }
 
-        let (subscription, _rx) = crate::events::subscribe_run("prompt-dumper-abort-regression");
+        let id = "usage-subscriber-abort-regression";
+        let (subscription, mut rx) = crate::events::subscribe_run(id);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(run_with_prompt_dumper(
+        let snapshot = Arc::new(Mutex::new(None));
+        let subscriber_snapshot = snapshot.clone();
+        let task = tokio::spawn(run_with_usage_subscriber(
             std::future::pending::<()>(),
             subscription,
             async move {
-                let _writer = NotifyDrop(Some(dropped_tx));
+                let _subscriber = NotifyDrop(Some(dropped_tx));
+                if let Recv::Event(event) = rx.recv().await {
+                    if let EventKind::TokenUsage { usage, .. } = event.kind() {
+                        *subscriber_snapshot.lock().unwrap() = Some(usage.clone());
+                    }
+                }
                 let _ = started_tx.send(());
                 std::future::pending::<()>().await;
             },
         ));
+        emit_corr_event(
+            &CorrId::new().with_run(id),
+            EventKind::TokenUsage {
+                usage: crate::clients::protocol::UsageStats {
+                    prompt_tokens: Some(17),
+                    ..usage_baseline_from_state(None)
+                },
+                cost_usd: None,
+                last_prompt_tokens: None,
+                last_cached_input_tokens: None,
+            },
+        );
         started_rx.await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        // Joining the run must also finish dropping its writer, without yielding
+        // Joining the run must finish dropping its subscriber, without yielding
         // to a detached task before the caller can publish a terminal marker.
         assert_eq!(dropped_rx.try_recv(), Ok(()));
+        assert_eq!(
+            snapshot.lock().unwrap().as_ref().unwrap().prompt_tokens,
+            Some(17)
+        );
     }
 
     #[test]
@@ -1151,6 +1139,61 @@ mod tests {
             if e.kind() == std::io::ErrorKind::NotFound),
             "{name}: expected no usage ledger"
         );
+    }
+
+    #[tokio::test]
+    async fn debug_agent_stages_persist_usage_without_dump_files() {
+        struct RestoreLogLevel(Option<std::ffi::OsString>);
+        impl Drop for RestoreLogLevel {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("GREMLINS_LOG_LEVEL", value),
+                    None => std::env::remove_var("GREMLINS_LOG_LEVEL"),
+                }
+            }
+        }
+
+        fn assert_no_dumps(path: &std::path::Path) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    assert_no_dumps(&path);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy();
+                assert!(
+                    !(name.starts_with("prompt_") && name.ends_with(".txt"))
+                        && !(name.starts_with("stream-") && name.ends_with(".jsonl"))
+                        && !(name.contains(".task.") && name.ends_with(".jsonl")),
+                    "unexpected agent dump: {}",
+                    path.display(),
+                );
+            }
+        }
+
+        for (mode, outcome, expected_tokens) in [
+            (UsageMode::Native(None), CmdOutcome::Success, 180),
+            (UsageMode::Reported, CmdOutcome::Failure, 106),
+        ] {
+            // Sandbox owns the environment lock until after the restore guard drops.
+            let mut fixture = RunFixture::with_state(false, json!({}));
+            let _restore = RestoreLogLevel(std::env::var_os("GREMLINS_LOG_LEVEL"));
+            std::env::set_var("GREMLINS_LOG_LEVEL", "debug");
+            fixture.backend(
+                "anthropic/debug-no-agent-dumps",
+                usage_backend(mode, outcome),
+            );
+            let result = fixture.run(1).await;
+            assert_eq!(result.is_ok(), matches!(outcome, CmdOutcome::Success));
+            fixture.reopen();
+            assert_prompt_tokens(
+                "debug stage durable usage",
+                &fixture.gremlin,
+                "token_usage",
+                expected_tokens,
+            );
+            assert_no_dumps(fixture._sandbox.path());
+        }
     }
 
     #[tokio::test]

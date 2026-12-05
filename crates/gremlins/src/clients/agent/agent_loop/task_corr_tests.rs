@@ -117,8 +117,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         None,
         false,
     ));
-    let mut raw = None;
-    let mut captured = None;
     tokio::time::timeout(
         Duration::from_secs(10),
         run_agent_loop_core(
@@ -134,8 +132,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             "[plan]",
             3,
             5.0,
-            &mut raw,
-            &mut captured,
             false,
             None,
             0,

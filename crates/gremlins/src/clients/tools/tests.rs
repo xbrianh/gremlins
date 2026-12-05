@@ -14,7 +14,7 @@ use crate::clients::tools::handlers::{
     websearch::{websearch_invoke, websearch_invoke_with_cap},
     write::write_invoke,
 };
-use crate::clients::tools::sandbox::{audit, audit_log_path, bash_check, check_tool};
+use crate::clients::tools::sandbox::{bash_check, check_tool};
 use crate::clients::tools::schema::validate_tool_args;
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::core::paths::*;
@@ -86,16 +86,13 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
         extra_env: None,
         base_env: None,
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
-        audit_log: None,
         allowed_tools: None,
         task_fn: None,
         turn: 0,
-        audit_lock: None,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
         discovered_skills: None,
         path_context: crate::clients::path_context::PathContext::default(),
-        root_raw_stream_path: None,
     }
 }
 
@@ -328,9 +325,7 @@ async fn edit_quoted_missing_separator_locates_the_fault_in_the_result_preview()
     let dir = tmp();
     let path = dir.join("target.txt");
     std::fs::write(&path, "original").unwrap();
-    let log = dir.join("audit.jsonl");
-    let mut c = ctx(&dir);
-    c.audit_log = Some(log.clone());
+    let c = ctx(&dir);
 
     let padding = "界".repeat(300);
     let tabs = "\t".repeat(50);
@@ -349,11 +344,6 @@ async fn edit_quoted_missing_separator_locates_the_fault_in_the_result_preview()
     assert!(!preview.chars().any(char::is_control), "{preview:?}");
     assert!(preview.contains(QUOTED_EDIT_HINT), "{preview}");
     assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
-
-    let entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(log).unwrap()).unwrap();
-    assert_eq!(entry["tool"], "Edit");
-    assert_eq!(entry["status"], "error");
 }
 
 #[tokio::test]
@@ -2005,111 +1995,29 @@ fn strip_heredocs_copied_dollar_param_region_skips_escaped_close() {
     );
 }
 
-#[test]
-fn audit_writes_jsonl() {
-    let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    audit(Some(&log), None, "Read", "/some/file", "ok");
-    let lines: Vec<_> = std::fs::read_to_string(&log)
-        .unwrap()
-        .lines()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(lines.len(), 1);
-    let entry: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-    assert_eq!(entry["tool"], "Read");
-    assert_eq!(entry["key_arg"], "/some/file");
-    assert_eq!(entry["status"], "ok");
-    assert!(entry.get("ts").is_some());
-}
-
-#[test]
-fn audit_appends_multiple() {
-    let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    audit(Some(&log), None, "Read", "a", "ok");
-    audit(Some(&log), None, "Bash", "b", "denied");
-    let text = std::fs::read_to_string(&log).unwrap();
-    let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let entry: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(entry["status"], "denied");
-}
-
-#[test]
-fn audit_none_log_is_noop() {
-    audit(None, None, "Read", "/file", "ok");
-}
-
-#[test]
-fn audit_truncates_key_arg() {
-    let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    let long_arg = "x".repeat(300);
-    audit(Some(&log), None, "Read", &long_arg, "ok");
-    let entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-    assert_eq!(entry["key_arg"].as_str().unwrap().len(), 200);
-}
-
 #[tokio::test]
-async fn invoke_denied_writes_audit() {
+async fn invoke_denied_returns_error() {
     let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    let mut c = ctx(&dir);
-    c.audit_log = Some(log.clone());
+    let c = ctx(&dir);
     let outside = dir.parent().unwrap().join("secret.txt");
     let args = serde_json::json!({"file_path": outside.to_str().unwrap()}).to_string();
     let result = invoke("tool-test-id", "Read", &c, &args).await;
     assert!(result.contains("outside sandbox"));
-    let entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-    assert_eq!(entry["status"], "denied");
-    assert_eq!(entry["tool"], "Read");
 }
 
 #[tokio::test]
-async fn invoke_ok_writes_audit() {
-    let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    let target = dir.join("hello.txt");
-    std::fs::write(&target, "hi").unwrap();
-    let mut c = ctx(&dir);
-    c.audit_log = Some(log.clone());
-    let args = serde_json::json!({"file_path": target.to_str().unwrap()}).to_string();
-    let result = invoke("tool-test-id", "Read", &c, &args).await;
-    assert_eq!(result, "1|hi");
-    let entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-    assert_eq!(entry["status"], "ok");
-}
-
-#[tokio::test]
-async fn invoke_invalid_json_writes_error() {
-    let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    let mut c = ctx(&dir);
-    c.audit_log = Some(log.clone());
+async fn invoke_invalid_json_returns_error() {
+    let c = ctx(&tmp());
     let result = invoke("tool-test-id", "Read", &c, "not-json{{{").await;
     assert!(result.contains("Error"));
-    let entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-    assert_eq!(entry["status"], "error");
 }
 
 #[tokio::test]
-async fn invoke_bash_denied_writes_audit() {
-    let dir = tmp();
-    let log = dir.join("audit.jsonl");
-    let mut c = ctx(&dir);
-    c.audit_log = Some(log.clone());
+async fn invoke_bash_denied_returns_error() {
+    let c = ctx(&tmp());
     let args = serde_json::json!({"command": "cat /etc/passwd"}).to_string();
     let result = invoke("tool-test-id", "Bash", &c, &args).await;
     assert!(result.contains("outside sandbox"));
-    let entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
-    assert_eq!(entry["status"], "denied");
-    assert_eq!(entry["tool"], "Bash");
 }
 
 #[tokio::test]
@@ -2135,12 +2043,6 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
     let bash_out = invoke("tool-test-id", "Bash", &c, &bash_args).await;
     assert!(bash_out.contains("unknown tool"));
     assert!(!marker.exists());
-}
-
-#[test]
-fn audit_log_path_sibling() {
-    let raw = PathBuf::from("/tmp/run.jsonl");
-    assert_eq!(audit_log_path(&raw), PathBuf::from("/tmp/run.audit.jsonl"));
 }
 
 // --- Part 1: Lexical containment tests ---

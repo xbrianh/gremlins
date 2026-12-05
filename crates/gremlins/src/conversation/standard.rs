@@ -640,11 +640,8 @@ mod tests {
 
     // Override test_ctx to use StandardConversation (context-aware) instead of
     // the ConversationStub that agent_loop tests use.
-    fn test_ctx(
-        cwd: Option<std::path::PathBuf>,
-        raw_path: Option<std::path::PathBuf>,
-    ) -> crate::clients::agent::agent_loop::RunContext {
-        let mut ctx = crate::clients::agent::agent_loop::test_ctx(cwd, raw_path);
+    fn test_ctx(cwd: Option<std::path::PathBuf>) -> crate::clients::agent::agent_loop::RunContext {
+        let mut ctx = crate::clients::agent::agent_loop::test_ctx(cwd);
         ctx.prepopulated_conversation = new_blank_conversation("hi", false, None);
         ctx
     }
@@ -698,7 +695,7 @@ mod tests {
                 MockStreamEvent::final_response_with_default_usage(),
             ],
         ]);
-        let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
+        let mut ctx = test_ctx(Some(dir.path().to_path_buf()));
         ctx.idle_timeout = 5.0;
         ctx.params.idle_timeout = Some(5.0);
 
@@ -824,7 +821,7 @@ mod tests {
         )
         .expect("configured");
 
-        let mut ctx = test_ctx(Some(dir.path().to_path_buf()), None);
+        let mut ctx = test_ctx(Some(dir.path().to_path_buf()));
         ctx.idle_timeout = 5.0;
         ctx.params.idle_timeout = Some(5.0);
         ctx.params.task_models = Some(selector);
@@ -909,7 +906,7 @@ mod tests {
                 rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
             ],
         ]);
-        let mut ctx = test_ctx(Some(dir.clone()), None);
+        let mut ctx = test_ctx(Some(dir.clone()));
         ctx.idle_timeout = 5.0;
         ctx.params.idle_timeout = Some(5.0);
         let cancel = CancelToken::new();

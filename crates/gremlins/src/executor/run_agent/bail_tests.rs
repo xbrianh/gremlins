@@ -92,7 +92,7 @@ impl Backend for BailBackend {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         let prompt = params.prompt.clone();
-        let mut ctx = test_ctx(params.cwd.clone(), None);
+        let mut ctx = test_ctx(params.cwd.clone());
         ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
         ctx.params = params;
         // If the queued bail is lost this model completes instead, failing the assertion.

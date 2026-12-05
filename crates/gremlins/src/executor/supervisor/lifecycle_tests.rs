@@ -42,9 +42,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         Bail {
             reason: "stop".into(),
         },
-        PromptRequest {
-            json: "private prompt".into(),
-        },
         EventKind::ModelCallUsage {
             usage: CallUsage {
                 request_id: "request".into(),
@@ -125,7 +122,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         .into_iter()
         .map(|event| {
             let persisted = match &event {
-                PromptRequest { .. } => false,
                 RunStarted { .. }
                 | RunCompleted { .. }
                 | RunFailed { .. }

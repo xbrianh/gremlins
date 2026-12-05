@@ -44,7 +44,7 @@ After each tool batch, `turn_flow.rs` functions handle turn resolution:
 
 ## Key types
 
-- **`LoopState`** — mutable state carried through each turn: conversation handle, usage accumulators, turn counter, raw/captured writers, timeout backoff schedule, and the `event_payload_id` used in structured event payloads. A nonempty payload id also enables live output; `route.corr_id` independently controls routing.
+- **`LoopState`** — mutable state carried through each turn: conversation handle, usage accumulators, turn counter, timeout backoff schedule, and the `event_payload_id` used in structured event payloads. A nonempty payload id also enables live output; `route.corr_id` independently controls routing.
 - **`LoopOpts`** — immutable per-run options: `tool_filter`, `temperature`, `max_tokens`, `extra`, `tool_mode`, `preserve_reasoning_in_history`.
 - **`RunContext`** — everything the caller (backend/executor) wires in: `RunParams`, sandbox roots, prefix, timeout, and artifact expectation budget.
 - **`ToolJob`** — a single tool call queued for execution: `ToolCall` + `CallId` + `ToolName`. Dispatched concurrently with cancellation racing.
@@ -66,4 +66,4 @@ Task id chains (`[task.a3f1.b72e]`) are monotonic 16-bit hex segments. Siblings 
 - **Free functions over methods.** `stream_consume.rs` and `turn_flow.rs` are free functions that accept `&mut LoopState`. They access `LoopState` fields through `pub(super)` visibility. This keeps concerns in separate files without splitting `LoopState` methods across them.
 - **Cancellation awareness.** Every async point races against `CancelToken`. `send_stream_event_checked` propagates cancellation via `?` so callers unwind cleanly.
 - **Retry.** `retry_backoff` sleeps with cancellation awareness. The inner loop retries 429s/transients at the turn boundary before exhausting.
-- **No stderr for agent talk.** All agent prose goes through the `log_fn` hook (which writes to the per-gremlin log channel), never raw stderr. `write_raw` is for raw transcript files.
+- **No stderr for agent talk.** Assistant prose and reasoning travel through structured `StreamChunk` and `ReasoningChunk` events, never raw stderr. The log hook carries tool, result, and lifecycle lines.

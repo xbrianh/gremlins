@@ -52,10 +52,6 @@ pub enum EventKind {
     #[serde(rename = "bail")]
     Bail { reason: String },
 
-    /// Serialized CompletionRequest for prompt-debug dumps.
-    #[serde(rename = "prompt_request")]
-    PromptRequest { json: String },
-
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
 
@@ -169,7 +165,7 @@ impl EventKind {
     }
 
     /// Returns `true` for events that should NOT be forwarded on the control socket.
-    /// Includes all chat stream events (prompt requests, skill loaded, operator messages).
+    /// Includes all chat stream events, skill-loaded events and operator messages.
     ///
     /// Exec output events are intentionally excluded so the TUI receives them
     /// via the control socket for stage-specific transcript routing.
@@ -187,7 +183,6 @@ impl EventKind {
                 | EventKind::Done { .. }
                 | EventKind::StreamReset
                 | EventKind::Ended { .. }
-                | EventKind::PromptRequest { .. }
                 | EventKind::SkillLoaded { .. }
                 | EventKind::Error { .. }
                 | EventKind::SystemWarning { .. }

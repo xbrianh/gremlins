@@ -571,7 +571,6 @@ mod tests {
         AgentLoopRuntime {
             cwd: Some(dir.clone()),
             sandbox: tools::SandboxMode::Roots(vec![dir]),
-            audit_lock: None,
             route: EventRoute::new(CorrId::new().with_run("task-test"), EventContext::default()),
             ..test_tool_ctx()
         }
@@ -855,7 +854,7 @@ mod tests {
                     } else {
                         assert_eq!(event.context(), &parent_context, "{event:?}");
                         assert_eq!(event.corr_id().task(), None, "parent must remain top-level");
-                        parent_resumed |= matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("parent resumed"));
+                        parent_resumed |= matches!(event.kind(), EventKind::StreamChunk { text } if text == "parent resumed");
                         parent_tool |= matches!(event.kind(), EventKind::ToolResult { .. });
                         parent_complete |= matches!(event.kind(), EventKind::TurnComplete { .. });
                     }
@@ -1794,56 +1793,24 @@ mod tests {
         }
     }
 
-    /// Tests for per-task raw stream files.
-    mod raw_stream {
+    /// Nested task output remains on the shared event bus.
+    mod live_events {
         use super::*;
-        use crate::clients::agent::agent_loop::{
-            loop_opts, run_agent_loop, run_agent_loop_nested, test_ctx,
-        };
-        use crate::task_kind::TaskKind;
+        use crate::clients::agent::agent_loop::run_agent_loop_nested;
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-        use std::collections::HashMap;
         use std::sync::Arc;
         use std::time::Duration;
 
-        fn task_ctx(
-            dir: std::path::PathBuf,
-            root_raw_stream_path: Option<std::path::PathBuf>,
-        ) -> AgentLoopRuntime {
+        fn task_ctx(dir: std::path::PathBuf) -> AgentLoopRuntime {
             AgentLoopRuntime {
                 cwd: Some(dir.clone()),
                 sandbox: tools::SandboxMode::Roots(vec![dir]),
-                audit_lock: None,
                 route: EventRoute::new(
                     CorrId::new().with_run("task-test"),
                     EventContext::default(),
                 ),
-                root_raw_stream_path,
                 ..test_tool_ctx()
             }
-        }
-
-        fn lines(path: &std::path::Path) -> Vec<serde_json::Value> {
-            std::fs::read_to_string(path)
-                .unwrap()
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect()
-        }
-
-        /// Build a model that produces a single Done turn with the given
-        /// summary, so the nested loop completes cleanly in one turn.
-        fn done_model(summary: &str) -> MockCompletionModel {
-            MockCompletionModel::from_stream_turns([vec![
-                MockStreamEvent::text(summary),
-                MockStreamEvent::tool_call(
-                    "done1",
-                    "Done",
-                    serde_json::json!({"summary": summary}),
-                ),
-                MockStreamEvent::final_response_with_default_usage(),
-            ]])
         }
 
         /// Build a model that produces a Read tool call (non-Done) in one
@@ -1873,374 +1840,15 @@ mod tests {
             ])
         }
 
-        /// Two concurrent sibling tasks each get their own JSONL file.  Each
-        /// sibling file is valid JSONL containing only that loop's events.
-        /// The parent's raw stream (pre-created with sentinel content) is
-        /// untouched — it does not receive children's internal events.
+        /// Child tool results reach the live event consumer exactly once.
         #[tokio::test]
-        async fn concurrent_siblings_each_get_own_file() {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("stream-implement.jsonl");
-            // Parent stream starts with sentinel content.
-            std::fs::write(&root, "[]\n").unwrap();
-
-            let ctx = task_ctx(dir.path().to_path_buf(), Some(root.clone()));
-            let cancel = crate::clients::cancel::CancelToken::new();
-
-            // Pre-create the expected child filename with sentinel content.
-            // The nested loop should detect it exists and fall back to a
-            // suffixed name (exclusive creation).
-            let expected_child = dir.path().join("stream-implement.task.1.a3f1.jsonl");
-            std::fs::write(&expected_child, "pre-existing sentinel\n").unwrap();
-
-            // Two models with distinguishable summaries so sibling files differ.
-            let model_a = read_then_done_model("a.txt", "alpha");
-            let model_b = read_then_done_model("b.txt", "beta");
-
-            // Run two siblings concurrently via join! rather than spawn so
-            // stack-local borrows of ctx and cancel satisfy the lifetime.
-            let fut_a = run_agent_loop_nested(
-                model_a.erase(),
-                "sibling A",
-                Some("system".to_string()),
-                &ctx,
-                &cancel,
-                None,
-                "1.a3f1",
-                5.0,
-                10,
-                0,
-                None,
-                None,
-                None,
-                false,
-                Box::new(ConversationStub::new("")),
-            );
-            let fut_b = run_agent_loop_nested(
-                model_b.erase(),
-                "sibling B",
-                Some("system".to_string()),
-                &ctx,
-                &cancel,
-                None,
-                "1.b72e",
-                5.0,
-                10,
-                0,
-                None,
-                None,
-                None,
-                false,
-                Box::new(ConversationStub::new("")),
-            );
-
-            let (r_a, r_b) = tokio::join!(fut_a, fut_b);
-            assert!(r_a.is_ok());
-            assert!(r_b.is_ok());
-
-            // The pre-created file must still contain the sentinel.
-            assert_eq!(
-                std::fs::read_to_string(&expected_child).unwrap().trim(),
-                "pre-existing sentinel",
-                "pre-existing child file must be untouched"
-            );
-
-            // A suffixed file should have been created for sibling A.
-            let suffixed = dir.path().join("stream-implement.task.1.a3f1-0001.jsonl");
-            assert!(
-                suffixed.exists(),
-                "suffixed file {} should exist",
-                suffixed.display()
-            );
-
-            // Sibling B file with distinct chain.
-            let second_child = dir.path().join("stream-implement.task.1.b72e.jsonl");
-            assert!(
-                second_child.exists(),
-                "second sibling file {} should exist",
-                second_child.display()
-            );
-
-            // Each sibling file must be valid JSONL with its own events.
-            let first_events = lines(&suffixed);
-            assert!(
-                !first_events.is_empty(),
-                "first sibling file must contain events"
-            );
-            // Each file must contain the assistant text event for its sibling.
-            let first_has_text = first_events.iter().any(|ev| {
-                ev["type"] == "assistant"
-                    && ev["message"]["content"].as_array().is_some_and(|c| {
-                        c.iter()
-                            .any(|ci| ci.get("text").is_some_and(|t| t == "alpha"))
-                    })
-            });
-            assert!(first_has_text, "first sibling must contain 'alpha' text");
-
-            let second_events = lines(&second_child);
-            assert!(
-                !second_events.is_empty(),
-                "second sibling file must contain events"
-            );
-            let second_has_text = second_events.iter().any(|ev| {
-                ev["type"] == "assistant"
-                    && ev["message"]["content"].as_array().is_some_and(|c| {
-                        c.iter()
-                            .any(|ci| ci.get("text").is_some_and(|t| t == "beta"))
-                    })
-            });
-            assert!(second_has_text, "second sibling must contain 'beta' text");
-
-            // Each sibling's tool_use event must have a matching tool_result.
-            for (events, label) in [(&first_events, "first"), (&second_events, "second")] {
-                let calls: std::collections::HashSet<String> = events
-                    .iter()
-                    .filter(|ev| {
-                        ev["message"]["content"].as_array().is_some_and(|c| {
-                            c.iter()
-                                .any(|ci| ci.get("type").is_some_and(|t| t == "tool_use"))
-                        })
-                    })
-                    .map(|ev| {
-                        ev["message"]["content"][0]["id"]
-                            .as_str()
-                            .unwrap()
-                            .to_string()
-                    })
-                    .collect();
-                let results: std::collections::HashSet<String> = events
-                    .iter()
-                    .filter(|ev| {
-                        ev["message"]["content"].as_array().is_some_and(|c| {
-                            c.iter()
-                                .any(|ci| ci.get("type").is_some_and(|t| t == "tool_result"))
-                        })
-                    })
-                    .map(|ev| {
-                        ev["message"]["content"][0]["tool_use_id"]
-                            .as_str()
-                            .unwrap()
-                            .to_string()
-                    })
-                    .collect();
-                assert!(!calls.is_empty(), "{label} sibling must have tool calls");
-                assert!(
-                    !results.is_empty(),
-                    "{label} sibling must have tool results"
-                );
-                for call_id in &calls {
-                    assert!(
-                        results.contains(call_id),
-                        "{label} sibling: result for call {call_id} must exist"
-                    );
-                }
-            }
-
-            // Parent file must not include children's internal events.
-            let parent_lines = std::fs::read_to_string(&root).unwrap();
-            assert_eq!(
-                parent_lines.trim(),
-                "[]",
-                "parent raw stream must only have sentinel content, not child events"
-            );
-        }
-
-        /// A grandchild filename preserves both turn/segment pairs.
-        #[tokio::test]
-        async fn grandchild_gets_two_turn_segment_pairs_in_filename() {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("stream-main.jsonl");
-            std::fs::write(&root, "[]\n").unwrap();
-
-            // The grandchild model will Read this file, so it must exist.
-            std::fs::write(dir.path().join("gc.txt"), "hello from grandchild\n").unwrap();
-
-            // Build a runner that will be injected as the child's task_fn.
-            // The child's model produces a Task call (to spawn a grandchild).
-            // But we need the child to actually have a task_fn that can be
-            // invoked.  We set up the child_ctx with task_fn pointing to a
-            // runner that, when invoked, returns a static result.
-            let grandchild_model = read_then_done_model("gc.txt", "gc-done").erase();
-            let child_task_id = "1.0001".to_string();
-
-            // Run as if a parent spawned task 1.0001.
-            let ctx = task_ctx(dir.path().to_path_buf(), Some(root.clone()));
-            let cancel = crate::clients::cancel::CancelToken::new();
-
-            // The parent model calls Task, which invokes the task_fn.  We
-            // pre-seed the ctx's task_fn so the parent's Task tool actually
-            // spawns a child (depth 1), and *that* child's task_fn spawns
-            // the grandchild (depth 2).
-            let mut ctx_with_fn = ctx.clone();
-            ctx_with_fn.task_fn = Some(make_task_runner_at_depth(
-                grandchild_model.clone(),
-                None,
-                None,
-                cancel.clone(),
-                ctx.clone(),
-                5.0,
-                10,
-                0, // depth 0 for the runner that *becomes* depth 1 when called
-                child_task_id.clone(),
-                0,
-                None,
-                None,
-                None,
-                false,
-            ));
-
-            // Now the child model calls Task to spawn a grandchild — the
-            // injected task_fn will route this to itself at depth 1→2.
-            // The child_model must call Task, and we run as a nested loop
-            // at task id 1.0001.
-            let child_model = MockCompletionModel::from_stream_turns([
-                vec![
-                    MockStreamEvent::tool_call(
-                        "tc1",
-                        "Task",
-                        serde_json::json!({"kind": "Scout", "prompt": "spawn"}),
-                    ),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-                vec![
-                    MockStreamEvent::text("child done"),
-                    MockStreamEvent::tool_call(
-                        "dc1",
-                        "Done",
-                        serde_json::json!({"summary": "child done"}),
-                    ),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-            ])
-            .erase();
-
-            let _ = run_agent_loop_nested(
-                child_model,
-                "child",
-                Some("system".to_string()),
-                &ctx_with_fn,
-                &cancel,
-                None,
-                "1.0001",
-                5.0,
-                10,
-                0,
-                None,
-                None,
-                None,
-                false,
-                Box::new(ConversationStub::new("")),
-            )
-            .await
-            .expect("child nested loop must succeed");
-
-            // The child (depth 1) file must exist.
-            let child_file = dir.path().join("stream-main.task.1.0001.jsonl");
-            assert!(
-                child_file.exists(),
-                "child file {} should exist",
-                child_file.display()
-            );
-
-            // The grandchild file includes its parent's id and launching turn.
-            let gc_files: Vec<_> = std::fs::read_dir(dir.path())
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with("stream-main.task.1.0001.")
-                        && name.ends_with(".jsonl")
-                        && name != "stream-main.task.1.0001.jsonl"
-                })
-                .collect();
-            assert!(
-                !gc_files.is_empty(),
-                "grandchild file must exist with parent and child turn/segment pairs"
-            );
-
-            // Validate the full task id encoded in the filename.
-            let gc_name = gc_files[0].file_name().to_string_lossy().to_string();
-            assert!(
-                gc_name.starts_with("stream-main.task.1.0001.")
-                    && gc_name.ends_with(".jsonl")
-                    && gc_name != "stream-main.task.1.0001.jsonl",
-                "grandchild filename must preserve its parent task id: {gc_name}"
-            );
-            // Each nesting level contributes a decimal turn and four hex digits.
-            let task_id = gc_name
-                .strip_prefix("stream-main.task.")
-                .unwrap()
-                .strip_suffix(".jsonl")
-                .unwrap();
-            let pairs = parse_task_id(task_id);
-            assert_eq!(pairs.len(), 2);
-            assert_eq!(pairs[0], (1, "0001"));
-            assert_eq!(pairs[1].0, 1);
-
-            // The grandchild file must be valid JSONL.
-            let gc_events = lines(&gc_files[0].path());
-            assert!(!gc_events.is_empty(), "grandchild file must contain events");
-            // Must have tool call + result pair.
-            let has_call = gc_events.iter().any(|ev| {
-                ev["message"]["content"].as_array().is_some_and(|c| {
-                    c.iter()
-                        .any(|ci| ci.get("type").is_some_and(|t| t == "tool_use"))
-                })
-            });
-            assert!(has_call, "grandchild file must contain a tool_use event");
-        }
-
-        /// With no root stream path, no per-task files are created.
-        #[tokio::test]
-        async fn no_root_stream_creates_no_sibling_files() {
-            let dir = tempfile::tempdir().unwrap();
-            let ctx = task_ctx(dir.path().to_path_buf(), None);
-
-            let model = done_model("done").erase();
-
-            let result = run_agent_loop_nested(
-                model,
-                "task",
-                Some("system".to_string()),
-                &ctx,
-                &crate::clients::cancel::CancelToken::new(),
-                None,
-                "1.0001",
-                5.0,
-                10,
-                0,
-                None,
-                None,
-                None,
-                false,
-                Box::new(ConversationStub::new("")),
-            )
-            .await;
-            result.expect("nested loop with no root stream must succeed");
-
-            // No task-*.jsonl files must exist.
-            let task_files: Vec<_> = std::fs::read_dir(dir.path())
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().contains("task."))
-                .collect();
-            assert!(
-                task_files.is_empty(),
-                "no task files should be created when root_raw_stream_path is None, got {:?}",
-                task_files.iter().map(|e| e.file_name()).collect::<Vec<_>>()
-            );
-        }
-
-        /// When the root stream is disabled (None), child tool results must
-        /// still reach the live event consumer exactly once.
-        #[tokio::test]
-        async fn no_root_stream_child_tool_results_reach_live_events_once() {
+        async fn child_tool_results_reach_live_events_once() {
             crate::events::init_bus();
             let _env = crate::test_support::EnvGuard::lock();
             let dir = tempfile::tempdir().unwrap();
-            let run_id = "raw_stream_live_event_test";
+            let run_id = "task_live_event_test";
 
-            let mut ctx = task_ctx(dir.path().to_path_buf(), None);
+            let mut ctx = task_ctx(dir.path().to_path_buf());
             ctx.event_payload_id = run_id.to_string();
             ctx.route.corr_id = CorrId::new().with_run(run_id);
 
@@ -2293,7 +1901,7 @@ mod tests {
                 .collect();
             assert!(
                 !tool_results.is_empty(),
-                "child tool results must be delivered via live events even without root stream"
+                "child tool results must be delivered via live events"
             );
 
             // Each tool result id must appear exactly once.
@@ -2310,182 +1918,6 @@ mod tests {
                     "ToolResult id {id} must appear exactly once in live events, got {count}"
                 );
             }
-        }
-
-        /// Integration test: run_agent_loop with raw_path set. The parent
-        /// model calls Task, which delegates to a nested loop. The child's
-        /// internal events go ONLY to the per-task JSONL file, never to the
-        /// parent's raw stream. The parent's stream receives its own events
-        /// (including the ToolResult from the task) but not child-internal
-        /// assistant/tool_use/tool_result events.
-        #[tokio::test]
-        async fn outer_loop_raw_path_isolates_child_transcript() {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("stream-main.jsonl");
-            std::fs::write(&root, "[]\n").unwrap();
-            std::fs::write(dir.path().join("x.txt"), "hello\n").unwrap();
-
-            let task_call = |id: &str| {
-                MockStreamEvent::tool_call(
-                    id,
-                    "Task",
-                    serde_json::json!({"kind": "Scout", "prompt": "scout this"}),
-                )
-            };
-            let done_call = |id: &str, summary: &str| {
-                MockStreamEvent::tool_call(id, "Done", serde_json::json!({"summary": summary}))
-            };
-
-            // Parent: turn 0 calls Task → turn 1 calls Done.
-            let parent = MockCompletionModel::from_stream_turns([
-                vec![
-                    task_call("t1"),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-                vec![
-                    done_call("d1", "outer done"),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-            ]);
-            // Child: two turns — first calls Read (non-Done, tool_use written),
-            // then text + Done. The Done tool_use is handled before
-            // execute_tools and won't appear in the raw stream.
-            let child = MockCompletionModel::from_stream_turns([
-                vec![
-                    MockStreamEvent::tool_call(
-                        "tc_child",
-                        "Read",
-                        serde_json::json!({"file_path": "x.txt"}),
-                    ),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-                vec![
-                    MockStreamEvent::text("inner work"),
-                    done_call("d2", "inner done"),
-                    MockStreamEvent::final_response_with_default_usage(),
-                ],
-            ]);
-            let child_handle = child.clone();
-
-            // Wire child into a TaskModelSelector so the Task tool dispatches
-            // to it.  Without a selector, the parent model handles the task.
-            let factory: TaskModelFactory =
-                crate::clients::agent::task_models::sync_factory(move |_spec: &str| {
-                    Ok(TaskModel {
-                        model: child_handle.clone().erase(),
-                        backend: None,
-                        temperature: None,
-                        max_tokens: None,
-                        extra: None,
-                        preserve_reasoning: None,
-                    })
-                });
-            let selector = TaskModelSelector::new(
-                HashMap::from([(TaskKind::Scout, "openai/mini".to_string())]),
-                factory,
-            )
-            .expect("configured");
-
-            let mut ctx = test_ctx(Some(dir.path().to_path_buf()), Some(root.clone()));
-            ctx.idle_timeout = 5.0;
-            ctx.params.idle_timeout = Some(5.0);
-            ctx.params.task_models = Some(selector);
-            let cancel = crate::clients::cancel::CancelToken::new();
-
-            run_agent_loop(
-                parent.clone().erase(),
-                "go",
-                ctx,
-                cancel,
-                loop_opts(None),
-                crate::clients::interactive::InteractiveSession::unattached(),
-            )
-            .await
-            .expect("outer loop must succeed");
-
-            // ── Parent stream: must NOT contain child-internal events ──
-            let parent_lines = std::fs::read_to_string(&root).unwrap();
-            let parent_events: Vec<_> = parent_lines
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-                .collect();
-
-            // The parent's raw stream must have at least the outer-loop
-            // assistant events (tool_use for Task, assistant for Done).
-            let parent_has_task_call = parent_events.iter().any(|ev| {
-                ev["message"]["content"].as_array().is_some_and(|c| {
-                    c.iter()
-                        .any(|ci| ci.get("name").is_some_and(|n| n == "Task"))
-                })
-            });
-            assert!(
-                parent_has_task_call,
-                "parent raw stream must contain its own Tool call to Task"
-            );
-
-            // The parent must NOT contain child-internal events. The child
-            // model emits "inner work" text — that must NOT appear.
-            let parent_has_child_text = parent_events.iter().any(|ev| {
-                ev["message"]["content"].as_array().is_some_and(|c| {
-                    c.iter()
-                        .any(|ci| ci.get("text").is_some_and(|t| t == "inner work"))
-                })
-            });
-            assert!(
-                !parent_has_child_text,
-                "parent raw stream must NOT contain child-internal assistant text"
-            );
-
-            // ── Per-task file: must exist and contain the child's events ──
-            // The child's chain segment is assigned by the task runner, so
-            // we look for files matching stream-main.task.*.jsonl (excluding
-            // the parent's stream-main.jsonl).
-            let task_files: Vec<_> = std::fs::read_dir(dir.path())
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with("stream-main.task.") && name.ends_with(".jsonl")
-                })
-                .collect();
-            assert!(
-                !task_files.is_empty(),
-                "per-task JSONL file must exist when outer loop has raw_path set"
-            );
-
-            let child_events = lines(&task_files[0].path());
-            let child_has_text = child_events.iter().any(|ev| {
-                ev["message"]["content"].as_array().is_some_and(|c| {
-                    c.iter()
-                        .any(|ci| ci.get("text").is_some_and(|t| t == "inner work"))
-                })
-            });
-            assert!(
-                child_has_text,
-                "per-task file must contain the child's own assistant text"
-            );
-
-            // The child's tool_call (tc_child -> Read) must also be present.
-            // (Done is intercepted by handle_done_decision and never written
-            //  to raw — a known characteristic, not a bug.)
-            let child_has_read_call = child_events.iter().any(|ev| {
-                ev["message"]["content"].as_array().is_some_and(|c| {
-                    c.iter().any(|ci| {
-                        ci.get("name").is_some_and(|n| n == "Read")
-                            && ci.get("id").is_some_and(|i| i == "tc_child")
-                    })
-                })
-            });
-            assert!(
-                child_has_read_call,
-                "per-task file must contain the child's own Read tool call"
-            );
-
-            // ── Captured events: parent must include ToolResult from child ──
-            // (The parent gets a Task result string; the child's internal
-            //  tool_use/tool_result for Done are not captured by the parent.)
-            // We already verified parent raw stream isolation above.
         }
     }
 }

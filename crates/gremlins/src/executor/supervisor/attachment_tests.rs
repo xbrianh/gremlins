@@ -697,7 +697,7 @@ async fn watch_terminal_identity_and_restart_rules() {
 }
 
 #[test]
-fn watch_records_preserve_dispatch_envelope_and_hide_prompt_requests() {
+fn watch_records_preserve_dispatch_envelope() {
     use std::str::FromStr;
     let corr = CorrId::from_str("r:P:s:impl:k:2.a3f1:x:inv:q:t1:y:agent").unwrap();
     let filter = CorrId::new().with_run("P");
@@ -735,6 +735,4 @@ fn watch_records_preserve_dispatch_envelope_and_hide_prompt_requests() {
             assert!(frame.get(key).is_none(), "unexpected {key}");
         }
     }
-    let prompt = DispatchEvent::new(corr, EventKind::PromptRequest { json: "{}".into() });
-    assert!(watch_frame(&prompt, &filter).is_none());
 }

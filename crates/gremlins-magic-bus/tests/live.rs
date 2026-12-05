@@ -1,7 +1,7 @@
 use gremlins_magic_bus::{Bus, CorrId, DispatchEvent, SubscriberRegistration};
 
 #[derive(Clone, Debug, PartialEq)]
-struct PromptRequest {
+struct LiveMessage {
     id: String,
     json: String,
 }
@@ -16,7 +16,7 @@ async fn run_scoped_prompt_request_is_delivered_live() {
 
     bus.emit(DispatchEvent::new(
         corr_id.clone(),
-        PromptRequest {
+        LiveMessage {
             id: "prompt-run".into(),
             json: "{\"prompt\":\"hello\"}".into(),
         },
@@ -26,7 +26,7 @@ async fn run_scoped_prompt_request_is_delivered_live() {
     assert_eq!(event.corr_id(), &corr_id);
     assert_eq!(
         event.kind(),
-        &PromptRequest {
+        &LiveMessage {
             id: "prompt-run".into(),
             json: "{\"prompt\":\"hello\"}".into(),
         }

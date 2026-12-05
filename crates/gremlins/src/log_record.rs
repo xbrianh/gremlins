@@ -63,13 +63,11 @@ impl LogRecord {
         dispatch: &'a DispatchEvent<EventKind>,
         run_id: &str,
     ) -> Option<LogRecordRef<'a>> {
-        // Explicit exclusion list: prompt dumps have their own sink.
-        let excluded = matches!(dispatch.kind(), EventKind::PromptRequest { .. });
         let belongs = dispatch
             .corr_id()
             .run()
             .is_some_and(|run| CorrId::is_self_or_descendant(run, run_id));
-        if !belongs || excluded {
+        if !belongs {
             return None;
         }
         Some(LogRecordRef::from(dispatch))
@@ -245,15 +243,8 @@ mod tests {
     }
 
     #[test]
-    fn for_run_excludes_prompt_requests_but_not_other_nonlog_events() {
+    fn for_run_preserves_nonlog_events() {
         let corr = CorrId::new().with_run("record-test");
-        let prompt = DispatchEvent::new(
-            corr.clone(),
-            EventKind::PromptRequest {
-                json: r#"{"messages":[]}"#.into(),
-            },
-        );
-        assert!(LogRecord::for_run(&prompt, "record-test").is_none());
         let dispatch = DispatchEvent::new(corr, EventKind::StreamReset);
         let record = LogRecord::for_run(&dispatch, "record-test").unwrap();
         assert!(matches!(record.event, EventKind::StreamReset));

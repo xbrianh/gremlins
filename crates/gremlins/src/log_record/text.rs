@@ -133,7 +133,6 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
         EventKind::SystemWarning { message, .. } => Owned(format!("warning: {message}")),
         EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }
-        | EventKind::PromptRequest { .. }
         | EventKind::TurnStarted { .. }
         | EventKind::StreamChunk { .. }
         | EventKind::ReasoningChunk { .. }
@@ -368,10 +367,6 @@ mod tests {
             (
                 serde_json::json!({"type":"system_warning","message":"oops"}),
                 Some("warning: oops"),
-            ),
-            (
-                serde_json::json!({"type":"prompt_request","json":"secret"}),
-                None,
             ),
             (
                 serde_json::json!({"type":"turn_started","stage_run_id":"1"}),

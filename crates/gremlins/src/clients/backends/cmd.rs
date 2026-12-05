@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -7,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use regex::Regex;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use rig_core::driver::DynModel;
@@ -81,9 +80,10 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         params.gremlin_id = Some(run_id.into());
         // Attribution must use the command name, not a requested API model.
         params.model = Some("requested-model".into());
-        params.capture_events = true;
-        let raw_path = dir.path().join("raw.jsonl");
-        params.raw_path = Some(raw_path.clone());
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        params.cwd = Some(dir.path().to_path_buf());
+        params.artifact_dir = Some(artifacts.clone());
         let route = EventRoute::new(
             route,
             EventContext {
@@ -93,18 +93,25 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         );
         let completed = backend.run(params, session).await.unwrap();
         assert_eq!(completed.cost_usd, Some(0.5));
-        let captured = completed.events.as_ref().unwrap();
-        assert_eq!(captured.len(), 2);
-        assert_eq!(captured[0]["subtype"], "init");
-        assert_eq!(captured[0]["session_id"], "unused-session");
-        let raw = std::fs::read_to_string(raw_path).unwrap();
-        let raw_events: Vec<serde_json::Value> = raw
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(&raw_events, captured);
         assert!(next_log(&mut events, &route).await.contains("using client"));
         assert!(next_log(&mut events, &route).await.contains("cost=0.5"));
+        fn assert_no_stream_dumps(directory: &std::path::Path) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    assert_no_stream_dumps(&path);
+                } else {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    assert!(
+                        !(name.ends_with(".jsonl")
+                            && (name.starts_with("stream-") || name.contains(".task."))),
+                        "unexpected stream dump: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert_no_stream_dumps(dir.path());
     }
 
     #[cfg(unix)]
@@ -143,6 +150,101 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
     }
 }
 
+#[cfg(test)]
+mod line_reader_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lines_and_eof() {
+        for (input, expected) in [
+            ("", vec![]),
+            ("first\r\n\nlast", vec!["first", "", "last"]),
+            ("terminated\n", vec!["terminated"]),
+        ] {
+            let mut lines = Vec::new();
+            let timed_out = read_lines_with_idle_timeout(BufReader::new(input.as_bytes()), 1.0, |line| {
+                lines.push(line);
+            })
+            .await
+            .unwrap();
+            assert!(!timed_out);
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_keeps_completed_callbacks_only() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"complete\npartial").await.unwrap();
+        let mut lines = Vec::new();
+        let timed_out = read_lines_with_idle_timeout(BufReader::new(reader), 0.02, |line| {
+            lines.push(line);
+        })
+        .await
+        .unwrap();
+        assert!(timed_out);
+        assert_eq!(lines, ["complete"]);
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_resets_after_each_line() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let writing = tokio::spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                writer.write_all(b"line\n").await.unwrap();
+            }
+        });
+        let mut count = 0;
+        let timed_out = read_lines_with_idle_timeout(BufReader::new(reader), 0.2, |line| {
+            assert_eq!(line, "line");
+            count += 1;
+        })
+        .await
+        .unwrap();
+        writing.await.unwrap();
+        assert!(!timed_out);
+        assert_eq!(count, 10);
+    }
+
+    #[tokio::test]
+    async fn read_error_preserves_prior_callbacks() {
+        let mut lines = Vec::new();
+        let error = read_lines_with_idle_timeout(BufReader::new(&b"valid\n\xff\n"[..]), 1.0, |line| {
+            lines.push(line);
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(lines, ["valid"]);
+        match error {
+            ClientError::Runtime { message } => assert!(message.starts_with("read error: ")),
+            other => panic!("expected read error, got {other:?}"),
+        }
+    }
+}
+
+/// Read complete lines until EOF or an idle timeout, resetting the timeout per line.
+async fn read_lines_with_idle_timeout(
+    reader: impl AsyncBufRead + Unpin,
+    idle_timeout: f64,
+    mut on_line: impl FnMut(String),
+) -> Result<bool, ClientError> {
+    let mut lines = reader.lines();
+    loop {
+        match tokio::time::timeout(Duration::from_secs_f64(idle_timeout), lines.next_line()).await {
+            Ok(Ok(Some(line))) => on_line(line),
+            Ok(Ok(None)) => return Ok(false),
+            Ok(Err(e)) => {
+                return Err(ClientError::Runtime {
+                    message: format!("read error: {e}"),
+                });
+            }
+            Err(_) => return Ok(true),
+        }
+    }
+}
+
 fn footer_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\n*⏺ Cost:.*$").expect("invalid footer regex"))
@@ -158,8 +260,6 @@ pub struct CmdBackend {
 #[derive(Debug, Clone)]
 struct CmdContext {
     model: Option<String>,
-    raw_path: Option<PathBuf>,
-    capture_events: bool,
     cwd: Option<PathBuf>,
     idle_timeout: f64,
     extra_env: Option<HashMap<String, String>>,
@@ -293,86 +393,37 @@ impl CmdBackend {
 
     async fn read_stream_json(
         child: &mut Child,
-        raw_path: Option<&PathBuf>,
-        capture_events: bool,
         idle_timeout: f64,
         on_log: Option<&(dyn Fn(String) + Send + Sync)>,
-    ) -> Result<(StreamState, Option<Vec<serde_json::Value>>, bool), ClientError> {
+    ) -> Result<(StreamState, bool), ClientError> {
         let stdout = child.stdout.take().ok_or_else(|| ClientError::Runtime {
             message: "no stdout".into(),
         })?;
 
         let mut state = StreamState::default();
-        let mut events: Option<Vec<serde_json::Value>> = if capture_events {
-            Some(Vec::new())
-        } else {
-            None
-        };
         let mut timed_out = false;
-        let mut raw = raw_path
-            .map(|p| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
+        let idle_timed_out =
+            read_lines_with_idle_timeout(BufReader::new(stdout), idle_timeout, |line| {
+                let line_bytes = line.as_bytes();
+                if line.contains("Stream idle timeout") {
+                    let evt = stream_json::decode_line(line_bytes);
+                    if evt.is_none() {
+                        timed_out = true;
+                    }
+                }
+
+                if let Some(evt) = stream_json::decode_line(line_bytes) {
+                    stream_json::extract_state(&evt, &mut state);
+                    stream_json::emit_event(&evt, on_log);
+                }
             })
-            .transpose()
-            .map_err(|e| ClientError::Runtime {
-                message: format!("failed to open raw_path: {e}"),
-            })?;
+            .await?;
 
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
-
-        loop {
-            let line: String = match tokio::time::timeout(
-                Duration::from_secs_f64(idle_timeout),
-                lines.next_line(),
-            )
-            .await
-            {
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => break,
-                Ok(Err(e)) => {
-                    return Err(ClientError::Runtime {
-                        message: format!("read error: {e}"),
-                    });
-                }
-                Err(_) => {
-                    timed_out = true;
-                    break;
-                }
-            };
-
-            let line_bytes = line.as_bytes();
-            if let Some(ref mut f) = raw {
-                let _ = f.write_all(line_bytes);
-                let _ = f.write_all(b"\n");
-                let _ = f.flush();
-            }
-
-            if line.contains("Stream idle timeout") {
-                let evt = stream_json::decode_line(line_bytes);
-                if evt.is_none() {
-                    timed_out = true;
-                }
-            }
-
-            if let Some(evt) = stream_json::decode_line(line_bytes) {
-                stream_json::extract_state(&evt, &mut state);
-                if let Some(ref mut evts) = events {
-                    evts.push(evt.clone());
-                }
-                stream_json::emit_event(&evt, on_log);
-            }
-        }
-
-        Ok((state, events, timed_out))
+        Ok((state, timed_out || idle_timed_out))
     }
 
     async fn read_plain(
         child: &mut Child,
-        raw_path: Option<&PathBuf>,
         footer_re: Option<&Regex>,
         idle_timeout: f64,
     ) -> Result<(String, bool), ClientError> {
@@ -381,52 +432,12 @@ impl CmdBackend {
         })?;
 
         let mut output = Vec::new();
-        let mut raw = raw_path
-            .map(|p| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
+        let timed_out =
+            read_lines_with_idle_timeout(BufReader::new(stdout), idle_timeout, |line| {
+                output.extend_from_slice(line.as_bytes());
+                output.push(b'\n');
             })
-            .transpose()
-            .map_err(|e| ClientError::Runtime {
-                message: format!("failed to open raw_path: {e}"),
-            })?;
-
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
-        let mut timed_out = false;
-
-        loop {
-            let line: String = match tokio::time::timeout(
-                Duration::from_secs_f64(idle_timeout),
-                lines.next_line(),
-            )
-            .await
-            {
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => break,
-                Ok(Err(e)) => {
-                    return Err(ClientError::Runtime {
-                        message: format!("read error: {e}"),
-                    });
-                }
-                Err(_) => {
-                    timed_out = true;
-                    break;
-                }
-            };
-
-            let line_bytes = line.as_bytes();
-            if let Some(ref mut f) = raw {
-                let _ = f.write_all(line_bytes);
-                let _ = f.write_all(b"\n");
-                let _ = f.flush();
-            }
-
-            output.extend_from_slice(line_bytes);
-            output.push(b'\n');
-        }
+            .await?;
 
         let text = String::from_utf8_lossy(&output).into_owned();
         let text = if let Some(re) = footer_re {
@@ -438,11 +449,7 @@ impl CmdBackend {
         Ok((text, timed_out))
     }
 
-    async fn attempt(
-        &self,
-        prompt: &str,
-        ctx: &CmdContext,
-    ) -> Result<CompletedRun, ClientError> {
+    async fn attempt(&self, prompt: &str, ctx: &CmdContext) -> Result<CompletedRun, ClientError> {
         let argv = self.build_argv(ctx.model.as_deref(), ctx.artifact_dir.as_ref());
         let mut child = self
             .spawn(&argv, prompt, ctx.cwd.as_ref(), ctx.extra_env.as_ref())
@@ -456,14 +463,8 @@ impl CmdBackend {
             let on_log: &(dyn Fn(String) + Send + Sync) = &|msg: String| {
                 ctx.route.emit(EventKind::LogLine { line: msg });
             };
-            let (state, events, timed_out) = Self::read_stream_json(
-                &mut child,
-                ctx.raw_path.as_ref(),
-                ctx.capture_events,
-                ctx.idle_timeout,
-                Some(on_log),
-            )
-            .await?;
+            let (state, timed_out) =
+                Self::read_stream_json(&mut child, ctx.idle_timeout, Some(on_log)).await?;
 
             let status = child.wait().await.map_err(|e| ClientError::Runtime {
                 message: format!("wait error: {e}"),
@@ -493,19 +494,13 @@ impl CmdBackend {
                 exit_code: status.code().unwrap_or(1),
                 text_result: state.result_text,
                 summary: None,
-                events,
                 cost_usd: state.cost_usd,
                 token_usage: None,
                 conversation: None,
             }
         } else {
-            let (text, timed_out) = Self::read_plain(
-                &mut child,
-                ctx.raw_path.as_ref(),
-                self.footer_re.as_ref(),
-                ctx.idle_timeout,
-            )
-            .await?;
+            let (text, timed_out) =
+                Self::read_plain(&mut child, self.footer_re.as_ref(), ctx.idle_timeout).await?;
 
             let status = child.wait().await.map_err(|e| ClientError::Runtime {
                 message: format!("wait error: {e}"),
@@ -525,7 +520,6 @@ impl CmdBackend {
                 exit_code: status.code().unwrap_or(1),
                 text_result: Some(text),
                 summary: None,
-                events: None,
                 cost_usd: None,
                 token_usage: None,
                 conversation: None,
@@ -556,8 +550,6 @@ impl Backend for CmdBackend {
 
         let context = CmdContext {
             model: params.model.clone(),
-            raw_path: params.raw_path.clone(),
-            capture_events: params.capture_events,
             cwd: params.cwd.clone(),
             idle_timeout,
             extra_env: params.extra_env.clone(),
