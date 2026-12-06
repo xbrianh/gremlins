@@ -24,7 +24,7 @@ recommendations.
   `result:` (tool results, truncated) lines.
 - **Focused logs**: Use `gremlins log RUN --corr 'r:RUN:s:inspect'` for a stage
   subtree, `--corr 'r:RUN:s:inspect.plan:x:ID'` for one exact invocation, or
-  `--corr 'r:RUN:k:TASK'` for a task subtree; add `--json` for structured records.
+  `--corr 'r:RUN:k:TASK'` for a task subtree.
   `r`, `s`, and `k` match dot-boundary descendants; other fields are exact and
   unset fields are wildcards. `--corr 'r:RUN'` includes child runs (parallel IDs
   are `parent.group.try.child`); there is no exact-run-without-children filter.

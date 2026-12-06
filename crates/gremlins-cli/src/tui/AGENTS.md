@@ -69,7 +69,7 @@ Watch streams are live-only. The daemon client owns reconnect and visible lagged
 
 `/log <id>` remains an unfiltered log view; it accepts no correlation flags.
 For filtered history use CLI `gremlins log RUN --corr 'r:RUN:s:inspect'`
-(the `inspect` stage subtree), or add `--json` for structured records. This
+(the `inspect` stage subtree). This
 adds no TUI behavior or new slash command. `/log <id>` starts
 `daemon_client::LogFollow`, owned locally by the event loop.
 It opens the run once with `Gremlin::from(id)` and uses its typed `open_log`,

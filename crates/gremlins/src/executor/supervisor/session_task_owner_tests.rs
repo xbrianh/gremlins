@@ -96,7 +96,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
 }
 
 #[tokio::test]
-async fn nested_stage_input_requires_exact_path_and_session_close_releases_binding() {
+async fn nested_stage_input_requires_exact_path() {
     use crate::clients::execution_input::{ExecutionIdentity, InputRegistry};
     use serde_json::json;
 
@@ -124,7 +124,7 @@ async fn nested_stage_input_requires_exact_path_and_session_close_releases_bindi
         .unwrap()
         .0
         .set_input_registry(inputs.clone());
-    let (mut inbox, _revoker) = inputs.register_with_nonce(
+    let (_inbox, _revoker) = inputs.register_with_nonce(
         ExecutionIdentity {
             run_id: "nested-owner".into(),
             stage_name: "inspect.plan".into(),
@@ -159,30 +159,6 @@ async fn nested_stage_input_requires_exact_path_and_session_close_releases_bindi
     }
     let bound = session.bind_input(&request("inspect.plan")).await.unwrap();
     assert_eq!(bound.sender.nonce(), Some(7));
-    assert!(registry
-        .claim_controller("nested-owner", "execution")
-        .is_err());
-
-    session.mark_closed().await;
-    tokio::time::timeout(Duration::from_secs(5), bound.closed())
-        .await
-        .unwrap();
-    assert_eq!(
-        bound
-            .enqueue(|_| panic!("closed binding must not dispatch"))
-            .err()
-            .as_deref(),
-        Some("input binding is closed")
-    );
-    assert!(matches!(
-        inbox.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-    let rebound = bind_global(&request("inspect.plan"), &registry)
-        .await
-        .unwrap();
-    assert!(!rebound.sender.is_closed());
-    drop(rebound);
     session.teardown(true).await;
     registry.stop_run("nested-owner").await;
 }

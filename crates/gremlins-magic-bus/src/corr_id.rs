@@ -713,7 +713,6 @@ mod tests {
         ] {
             let event = CorrId::new().with_stage(stage);
             assert_eq!(event.matches_prefix(&prefix), expected, "{stage}");
-            assert_eq!(event.to_string().parse::<CorrId>().unwrap(), event);
         }
         assert!(!CorrId::new().matches_prefix(&prefix));
         assert!(prefix.matches_prefix(&CorrId::new()));

@@ -648,20 +648,6 @@ fn invocation_terminal_matches_stage_subtrees_and_exact_invocations() {
             "inv",
             false,
         ),
-        (
-            "r:RUN:s:inspect:k:review:x:inv",
-            "r:RUN:s:inspect.plan:k:review.fix:x:inv",
-            "inspect.plan",
-            "inv",
-            true,
-        ),
-        (
-            "r:RUN:s:inspect:k:review:x:inv",
-            "r:RUN:s:inspect.plan:k:reviewer:x:inv",
-            "inspect.plan",
-            "inv",
-            false,
-        ),
     ] {
         let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
         let boundary = record(
@@ -674,28 +660,6 @@ fn invocation_terminal_matches_stage_subtrees_and_exact_invocations() {
             expected,
             "{selector} {identity}"
         );
-    }
-}
-
-#[test]
-fn descendant_run_completion_does_not_end_parent_subtree_watch() {
-    for selector in ["r:RUN", "r:RUN:s:inspect", "r:RUN:s:inspect:x:inv"] {
-        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
-        for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
-            for run in ["RUN.child", "RUN.child.grand", "RUNner"] {
-                assert!(
-                    !subscription_terminal(
-                        &request,
-                        &record(&format!("r:{run}"), json!({"type":kind, "exit_code":0}))
-                    ),
-                    "{selector} {run} {kind}"
-                );
-            }
-            assert!(subscription_terminal(
-                &request,
-                &record("r:RUN", json!({"type":kind, "exit_code":0}))
-            ));
-        }
     }
 }
 

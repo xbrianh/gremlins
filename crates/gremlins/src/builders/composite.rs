@@ -252,7 +252,6 @@ impl ParallelBuilder {
     /// Consume the builder and produce a [`StageSpec::Parallel`].
     pub fn build(mut self) -> Result<StageSpec, SchemaError> {
         let name = self.name.clone();
-        crate::definition::r#static::loader::validate_stage_name(&name)?;
 
         // Reject max_concurrent(0) — YAML rejects it, and the executor
         // silently treats zero as unlimited.
@@ -314,11 +313,7 @@ mod tests {
                 .build()
                 .unwrap_err();
             assert!(
-                err.to_string().contains(if name.contains('.') {
-                    "hierarchy separator"
-                } else {
-                    "parallel group name"
-                }),
+                err.to_string().contains("parallel group name"),
                 "{name:?}: {err}"
             );
         }

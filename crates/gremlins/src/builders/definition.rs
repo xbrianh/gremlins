@@ -621,10 +621,15 @@ mod tests {
                     .stage(ExecBuilder::new("child").cmd("true").build().unwrap())
                     .build(),
             ];
-            for result in results {
+            for (result, diagnostic) in results.into_iter().zip([
+                "hierarchy separator",
+                "hierarchy separator",
+                "hierarchy separator",
+                "parallel group name",
+            ]) {
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains(name), "{error}");
-                assert!(error.contains("hierarchy separator"), "{error}");
+                assert!(error.contains(diagnostic), "{error}");
             }
         }
     }

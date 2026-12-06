@@ -1178,8 +1178,7 @@ gremlins log RUN --corr 'r:RUN:s:inspect.plan:x:ID'
 gremlins log RUN --corr 'r:RUN:k:TASK'
 ```
 
-`gremlins log RUN --json` prints structured records. TUI `/log <id>` remains
-unfiltered; correlation filtering is a CLI option, not new slash-command behavior.
+TUI `/log <id>` remains unfiltered; correlation filtering is a CLI option, not new slash-command behavior.
 
 ### Store-backed operational logs
 

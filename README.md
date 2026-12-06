@@ -247,7 +247,7 @@ description lives in the CLI dispatch table.
 | `land` | Land a finished gremlin onto the current branch, then clean up |
 | `rm` | Delete a gremlin's state directory and worktree |
 | `close` | Mark a gremlin as closed (hidden from default view) |
-| `log RUN [--corr PREFIX] [--json]` | Read log history with optional correlation filtering and JSON output |
+| `log RUN [--corr PREFIX]` | Read log history with optional correlation filtering |
 | `info <run>` | Show run details |
 | `watch <run> [--stage PATH] [--stage-run-id ID] [--snapshot]` | Read-only JSONL observation; stage filter includes the path's subtree; snapshot exits at replay checkpoint |
 | `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
@@ -261,7 +261,7 @@ description lives in the CLI dispatch table.
 For example, filter log history to a stage subtree:
 
 ```sh
-gremlins log RUN --corr 'r:RUN:s:inspect' --json
+gremlins log RUN --corr 'r:RUN:s:inspect'
 ```
 
 Correlation fields `r` (run), `s` (stage path), and `k` (task) include

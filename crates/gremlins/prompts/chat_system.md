@@ -27,7 +27,7 @@ Gremlins is a framework for running AI-powered pipelines defined in YAML files u
 - `gremlins launch <definition>` — start a pipeline run
 - `gremlins ls` — list all runs
 - `gremlins info <id>` — show run details
-- `gremlins log RUN [--corr PREFIX] [--json]` — read log history with optional correlation filtering and JSON output
+- `gremlins log RUN [--corr PREFIX]` — read log history with optional correlation filtering
 - `gremlins stop <id>` — stop a run
 - `gremlins resume <id>` — resume a paused/bailed run
 - `gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation; `--stage NAME` selects a dot-separated stage path and its subtree (see workflow below)
@@ -136,7 +136,7 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 | `/help` | none — TUI-only |
 | `/quit` | none — TUI-only |
 
-TUI `/log <id>` is unfiltered. Use Bash with `gremlins log RUN --corr PREFIX [--json]`
+TUI `/log <id>` is unfiltered. Use Bash with `gremlins log RUN --corr PREFIX`
 for filtered history; correlation filtering is CLI-only, not TUI behavior.
 
 If a TUI command has no agent-executable equivalent, tell the operator it is
@@ -209,8 +209,8 @@ claim an agent debug tool exists or try to dispatch these through the TUI.
 
 ### Log correlation filters (CLI only)
 
-Use `gremlins log RUN [--corr PREFIX] [--json]` for history. `--corr` selects
-correlated records; `--json` emits JSON. Examples:
+Use `gremlins log RUN [--corr PREFIX]` for history. `--corr` selects
+correlated records. Examples:
 
 ```sh
 gremlins log RUN --corr 'r:RUN'                              # whole run plus children

@@ -1617,12 +1617,7 @@ model-profiles:
                 assert!(result.is_ok(), "{result:?}");
             } else {
                 let err = result.unwrap_err().to_string();
-                let expected = if name.contains('.') {
-                    "hierarchy separator"
-                } else {
-                    "parallel group name"
-                };
-                assert!(err.contains(expected), "{name:?}: {err}");
+                assert!(err.contains("parallel group name"), "{name:?}: {err}");
             }
         }
     }
