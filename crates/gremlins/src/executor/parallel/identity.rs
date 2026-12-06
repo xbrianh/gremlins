@@ -15,20 +15,6 @@ pub(super) fn child_id(parent: &str, group_name: &str, ordinal: u64, child: &str
     format!("{parent}.{group_name}.{ordinal}.{child}")
 }
 
-/// Parse the final child segment, including when its parent is itself a child.
-#[allow(dead_code)] // Kept beside the builder for future identity consumers.
-pub(super) fn parse_child_id(id: &str) -> Option<(&str, &str, u64, &str)> {
-    let mut parts = id.rsplitn(4, '.');
-    let child = parts.next()?;
-    let ordinal = parts.next()?;
-    let group = parts.next()?;
-    let parent = parts.next()?;
-    if parent.is_empty() || group.is_empty() || child.is_empty() {
-        return None;
-    }
-    Some((parent, group, ordinal.parse().ok()?, child))
-}
-
 /// Write-only record; reads use projections to preserve legacy/partial entries.
 #[derive(Serialize)]
 struct ParallelTry<'a> {
@@ -91,40 +77,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn child_identity_roundtrips_nested_ancestry() {
+    fn child_identity_preserves_nested_ancestry() {
         let first = child_id("root", "group", 12, "branch");
         assert_eq!(first, "root.group.12.branch");
-        assert_eq!(
-            parse_child_id(&first),
-            Some(("root", "group", 12, "branch"))
-        );
         let nested = child_id(&first, "inner", 3, "leaf");
         assert_eq!(nested, "root.group.12.branch.inner.3.leaf");
-        assert_eq!(
-            parse_child_id(&nested),
-            Some(("root.group.12.branch", "inner", 3, "leaf"))
-        );
         crate::executor::gremlin::validate_gremlin_id(&nested).unwrap();
-        for invalid in [
-            "",
-            "root",
-            "root.group",
-            "root.group.1",
-            "root.group.no.leaf",
-            "root.group.1.",
-        ] {
-            assert!(parse_child_id(invalid).is_none(), "{invalid}");
-        }
     }
 
     #[test]
-    fn child_identity_parses_required_grandchild() {
+    fn child_identity_builds_required_grandchild() {
         let parent = child_id("P", "fanout", 1, "C");
         let grandchild = child_id(&parent, "inner", 2, "D");
         assert_eq!(grandchild, "P.fanout.1.C.inner.2.D");
-        assert_eq!(
-            parse_child_id("P.fanout.1.C.inner.2.D"),
-            Some(("P.fanout.1.C", "inner", 2, "D"))
-        );
     }
 }

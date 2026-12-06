@@ -216,41 +216,74 @@ fn watch_rejects_invalid_selectors_without_broadening() {
         watch_filter(&serde_json::json!({"id": "watch-test", "scope": "conversation"})).is_err()
     );
     assert!(watch_filter(&serde_json::json!({"id": "watch-test", "target": {}})).is_err());
-    assert!(
-        retired_target_error(&serde_json::json!({"target": {"execution_id": "old"}})).is_some()
-    );
 }
 
-#[test]
-fn watch_retired_aliases_preserve_messages_and_precedence() {
-    for (request, message) in [
-        (
-            serde_json::json!({"stage_id":null, "execution_id":null,
-                "target":{"stage_id":null}}),
-            "retired 'stage_id' field; use 'stage_run_id'",
-        ),
-        (
-            serde_json::json!({"execution_id":null, "target":{"stage_id":null}}),
-            "target.stage_id is retired; use target.stage_run_id",
-        ),
-        (
-            serde_json::json!({"execution_id":null, "target":{"execution_id":null}}),
-            "retired 'execution_id' field; use 'stage_run_id'",
-        ),
-        (
-            serde_json::json!({"target":{"execution_id":null}}),
-            "target.execution_id is retired; use target.stage_run_id",
-        ),
-    ] {
-        assert_eq!(
-            retired_target_error(&request),
-            Some(error_response(message))
-        );
+#[tokio::test]
+async fn watch_unsupported_fields_return_generic_error_frames() {
+    use serde_json::json;
+    for field in ["stage_id", "execution_id", "target"] {
+        for value in [
+            Value::Null,
+            json!(false),
+            json!("old"),
+            json!({"stage_id": "old"}),
+            json!({"execution_id": "old"}),
+        ] {
+            if field == "target" && !value.is_object() {
+                continue;
+            }
+            let mut request = json!({"op": "watch", "corr": "r:watch-test"});
+            request[field] = value;
+            let message = format!("unsupported watch field '{field}'");
+            let (mut reader, task) = start_watch(watch_registry(), request.clone());
+            assert_eq!(
+                read_watch_frame(&mut reader).await,
+                error_response(&message),
+                "{request}"
+            );
+            finish_watch(task).await;
+        }
     }
+}
+
+#[tokio::test]
+async fn open_watch_rejects_commands_with_execution_id_as_read_only() {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = watch_registry();
+    let gremlin = super::super::chat::create_chat_gremlin(
+        "watch-test",
+        &crate::model_uri::ModelURI::parse("cmd/echo").unwrap(),
+        "helpful",
+        dir.path(),
+        &Default::default(),
+    )
+    .unwrap();
+    let _gremlin = registry
+        .register_chat_gremlin(
+            "watch-test".into(),
+            gremlin,
+            super::super::CancelToken::new(),
+        )
+        .await;
+    let (mut reader, task) = start_watch(registry, json!({"op": "watch", "corr": "r:watch-test"}));
     assert_eq!(
-        retired_target_error(&serde_json::json!({"id":null, "stage":null, "stage_run_id":null})),
-        None
+        read_watch_frame(&mut reader).await,
+        json!({"type": "watched", "corr": "r:watch-test"})
     );
+
+    reader
+        .get_mut()
+        .write_all(b"{\"cmd\":\"pause\",\"execution_id\":\"old\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_watch_frame(&mut reader).await,
+        error_response("watch is read-only; commands are not accepted")
+    );
+    finish_watch(task).await;
 }
 
 #[test]

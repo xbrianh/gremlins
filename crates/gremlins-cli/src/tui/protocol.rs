@@ -55,11 +55,6 @@ impl<'a> Identity<'a> {
     }
 }
 
-pub(super) fn invocation_from_frame(frame: &Value) -> Option<Invocation> {
-    let record = LogRecord::from_value(frame).ok()?;
-    invocation_from_record(&record)
-}
-
 pub(super) fn invocation_from_record(record: &LogRecord) -> Option<Invocation> {
     let identity = Identity::from_record(record)?;
     Some(Invocation {
@@ -68,11 +63,6 @@ pub(super) fn invocation_from_record(record: &LogRecord) -> Option<Invocation> {
         stage_type: identity.stage_type?.to_owned(),
         stage_run_id: identity.stage_run_id.to_owned(),
     })
-}
-
-pub(super) fn watch_target_from_frame(frame: &Value) -> Option<Target> {
-    let record = LogRecord::from_value(frame).ok()?;
-    watch_target_from_record(&record)
 }
 
 pub(super) fn watch_target_from_record(record: &LogRecord) -> Option<Target> {
@@ -131,7 +121,8 @@ mod tests {
             StreamFrame::classify(&record),
             StreamFrame::Record(_)
         ));
-        assert!(invocation_from_frame(&record).is_none());
+        let parsed = LogRecord::from_value(&record).unwrap();
+        assert!(invocation_from_record(&parsed).is_none());
         assert!(Execution::from_bus_frame(&record).is_some());
         for other in [
             Value::Null,
@@ -139,7 +130,7 @@ mod tests {
             json!({"type": "stream_chunk", "text": "flat"}),
         ] {
             assert!(matches!(StreamFrame::classify(&other), StreamFrame::Other));
-            assert!(invocation_from_frame(&other).is_none());
+            assert!(LogRecord::from_value(&other).is_err());
         }
     }
 
@@ -165,7 +156,6 @@ mod tests {
                 stage_run_id: "exact".into(),
             });
             assert_eq!(invocation_from_record(&record), invocation);
-            assert_eq!(invocation_from_frame(&frame), invocation);
             assert_eq!(
                 stream_identity_from_record(&record),
                 Some((
@@ -176,10 +166,6 @@ mod tests {
             );
             assert_eq!(
                 watch_target_from_record(&record),
-                watch_target_from_frame(&frame)
-            );
-            assert_eq!(
-                watch_target_from_frame(&frame),
                 Some(match stage {
                     Some(stage) => Target::invocation("run", stage, "exact"),
                     None => Target::project(&"r:run:x:exact".parse().unwrap()).unwrap(),
@@ -199,9 +185,8 @@ mod tests {
                 "event": {"type": "stream_chunk", "text": "hello"}});
             let record = LogRecord::from_value(&frame).unwrap();
             assert!(invocation_from_record(&record).is_none(), "{corr_id}");
-            assert!(invocation_from_frame(&frame).is_none(), "{corr_id}");
             assert_eq!(
-                watch_target_from_frame(&frame).is_some(),
+                watch_target_from_record(&record).is_some(),
                 record.corr_id.run().is_some()
             );
             assert!(stream_identity_from_record(&record).is_none(), "{corr_id}");
@@ -228,11 +213,6 @@ mod tests {
             let record = LogRecord::from_value(&frame).unwrap();
             let expected = expected.map(|corr| corr.parse::<gremlins::events::CorrId>().unwrap());
             assert_eq!(
-                watch_target_from_frame(&frame).as_deref(),
-                expected.as_ref(),
-                "{corr}"
-            );
-            assert_eq!(
                 watch_target_from_record(&record).as_deref(),
                 expected.as_ref(),
                 "{corr}"
@@ -249,7 +229,8 @@ mod tests {
         assert_eq!(execution.run_id, "session_chat");
         assert_eq!(execution.stage_run_id, "invocation");
         assert_eq!(execution.nonce, 0);
-        let invocation = invocation_from_frame(&frame).unwrap();
+        let record = LogRecord::from_value(&frame).unwrap();
+        let invocation = invocation_from_record(&record).unwrap();
         assert_eq!(invocation.stage, "chat");
         assert_eq!(invocation.stage_type, "agent");
         for value in [

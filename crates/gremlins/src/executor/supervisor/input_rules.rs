@@ -11,12 +11,6 @@ fn is_chat(request: &Value) -> bool {
 }
 
 pub(super) fn chat_preflight(request: &Value) -> Result<(), String> {
-    if input_wire::retired_identity_key(request).is_some() {
-        return Err(
-            "retired top-level selectors; use 'target' CorrId string with 'r' and 'x' segments"
-                .into(),
-        );
-    }
     if request
         .get("target")
         .is_some_and(|target| !target.is_string())
@@ -240,9 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_selectors_and_object_targets_have_corrid_guidance() {
-        let retired =
-            "retired top-level selectors; use 'target' CorrId string with 'r' and 'x' segments";
+    fn legacy_keys_are_unsupported_descriptor_fields_not_chat_preflight_errors() {
         let object = "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value";
         for key in ["id", "stage", "stage_id", "execution_id", "stage_run_id"] {
             for target in [
@@ -251,20 +243,33 @@ mod tests {
                 Some(json!("r:run:x:invocation")),
             ] {
                 for value in [Value::Null, json!("old")] {
-                    let mut request = json!({"op":"chat", "text":null, "nonce":0});
+                    let mut request = json!({"op":"chat", "text":"fix", "nonce":7});
                     if let Some(target) = &target {
                         request["target"] = target.clone();
                     }
                     request[key] = value;
-                    assert_eq!(chat_preflight(&request).unwrap_err(), retired);
-                    assert_eq!(descriptor(&request).unwrap_err(), retired);
+                    if target.as_ref().is_some_and(Value::is_string) {
+                        assert!(chat_preflight(&request).is_ok());
+                        assert_eq!(
+                            descriptor(&request).unwrap_err(),
+                            format!("unsupported input field '{key}'")
+                        );
+                    } else {
+                        let expected = if target.is_none() {
+                            "missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'"
+                        } else {
+                            object
+                        };
+                        assert_eq!(chat_preflight(&request).unwrap_err(), expected);
+                        assert_eq!(descriptor(&request).unwrap_err(), expected);
+                    }
                 }
             }
             let mut input = request();
             input[key] = Value::Null;
             assert_eq!(
                 descriptor(&input).unwrap_err(),
-                format!("retired input field '{key}'; use 'target' CorrId string")
+                format!("unsupported input field '{key}'")
             );
         }
         for target in [
@@ -286,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_selectors_and_targets_produce_target_guidance_frames() {
+    fn invalid_fields_and_targets_preserve_request_ids_in_error_frames() {
         for op in ["input", "chat"] {
             let mut base = json!({"op":op, "req_id":"r", "target":"r:run:x:invocation", "nonce":7});
             if op == "chat" {
@@ -318,7 +323,14 @@ mod tests {
                 assert_eq!(frame["type"], "error");
                 assert_eq!(frame["req_id"], "r");
                 let message = frame["message"].as_str().unwrap();
-                assert!(message.contains("use 'target' CorrId string"), "{frame}");
+                if let Some(key) = ["id", "stage", "stage_id", "execution_id", "stage_run_id"]
+                    .into_iter()
+                    .find(|key| request.get(key).is_some())
+                {
+                    assert_eq!(message, format!("unsupported input field '{key}'"));
+                } else {
+                    assert!(message.contains("use 'target' CorrId string"), "{frame}");
+                }
                 assert!(frame.get("target").is_none());
             }
         }
@@ -477,8 +489,8 @@ mod tests {
             json!({"nested":[1, false]}),
         ] {
             let request = json!({"target":target, "req_id":req_id, "nonce":7,
-                "id":"retired", "stage":"retired", "stage_id":"retired",
-                "execution_id":"retired", "stage_run_id":"retired", "extra":true});
+                "id":"old", "stage":"old", "stage_id":"old",
+                "execution_id":"old", "stage_run_id":"old", "extra":true});
             assert_eq!(
                 input_bound(&request),
                 json!({"type":"input_bound", "target":target, "req_id":req_id})

@@ -122,7 +122,7 @@ impl WatchSeeds {
         if subscription.is_some_and(|id| !self.seeds.contains_key(&id)) {
             return;
         }
-        let Some((execution, _)) = super::app::lifecycle::boundary_from_frame(frame) else {
+        let Some((execution, _)) = super::app::lifecycle::boundary(frame) else {
             return;
         };
         for seed in self.seeds.values_mut() {

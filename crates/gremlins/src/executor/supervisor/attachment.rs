@@ -88,27 +88,6 @@ async fn forward_watch(
     }
 }
 
-pub(super) fn retired_target_error(request: &Value) -> Option<Value> {
-    // Watch retires only these aliases, not input's broader identity selectors.
-    for key in ["stage_id", "execution_id"] {
-        if request.get(key).is_some() {
-            return Some(error_response(&format!(
-                "retired '{key}' field; use 'stage_run_id'"
-            )));
-        }
-        if request
-            .get("target")
-            .and_then(|target| target.get(key))
-            .is_some()
-        {
-            return Some(error_response(&format!(
-                "target.{key} is retired; use target.stage_run_id"
-            )));
-        }
-    }
-    None
-}
-
 // ── Read-only, correlation-filtered watch ─────────────────────────────
 
 fn watch_filter(request: &Value) -> Result<CorrId, String> {
@@ -158,10 +137,6 @@ pub(crate) async fn handle_watch(
     reader: BufReader<OwnedReadHalf>,
     writer: &SharedWriter,
 ) {
-    if let Some(error) = retired_target_error(request) {
-        let _ = writer.write_json_line(&error).await;
-        return;
-    }
     let filter = match watch_filter(request) {
         Ok(selection) => selection,
         Err(error) => {
@@ -208,9 +183,8 @@ async fn stream_watch(
         tokio::select! {
             biased;
             command = socket::read_json_line(&mut reader) => {
-                if let Ok(Some(command)) = command {
-                    let error = retired_target_error(&command).unwrap_or_else(||
-                        error_response("watch is read-only; commands are not accepted"));
+                if let Ok(Some(_)) = command {
+                    let error = error_response("watch is read-only; commands are not accepted");
                     let _ = writer.write_json_line(&error).await;
                 }
                 break;

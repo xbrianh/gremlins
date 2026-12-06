@@ -22,7 +22,7 @@ impl From<Invocation> for LiveExecution {
 
 /// Returns whether the frame is a valid boundary, even if membership is unchanged.
 pub(crate) fn apply_boundary(executions: &mut LiveExecutions, frame: &Value) -> bool {
-    let Some((execution, active)) = boundary_from_frame(frame) else {
+    let Some((execution, active)) = boundary(frame) else {
         return false;
     };
     let key = execution.key();
@@ -35,7 +35,7 @@ pub(crate) fn apply_boundary(executions: &mut LiveExecutions, frame: &Value) -> 
 }
 
 /// Boundary selectors remain payload data, while their run belongs to the record.
-pub(crate) fn boundary_from_frame(frame: &Value) -> Option<(LiveExecution, bool)> {
+pub(crate) fn boundary(frame: &Value) -> Option<(LiveExecution, bool)> {
     let record = gremlins::log_record::LogRecord::from_value(frame).ok()?;
     let gremlins::events::EventKind::StageBoundary {
         stage,
@@ -77,7 +77,7 @@ mod tests {
         for selector in ["stage", "stage_type", "stage_run_id"] {
             let mut invalid = frame.clone();
             invalid["event"][selector] = json!("");
-            assert!(boundary_from_frame(&invalid).is_none());
+            assert!(boundary(&invalid).is_none());
             assert!(!apply_boundary(&mut executions, &invalid));
         }
         let mut missing = frame;
@@ -85,7 +85,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("stage_run_id");
-        assert!(boundary_from_frame(&missing).is_none());
+        assert!(boundary(&missing).is_none());
         assert!(!apply_boundary(&mut executions, &missing));
         assert!(executions.is_empty());
     }

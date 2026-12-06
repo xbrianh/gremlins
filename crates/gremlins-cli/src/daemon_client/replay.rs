@@ -1,4 +1,9 @@
-use super::{replay_reader::Reader, stream, transport::SessionTransport, SessionEvent};
+use super::{
+    replay_reader::{key, Reader},
+    stream,
+    transport::SessionTransport,
+    SessionEvent,
+};
 use gremlins::{events::CorrId, executor::gremlin::Gremlin, log_record::LogRecord};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, future::Future, sync::Arc, time::Duration};
@@ -7,11 +12,6 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 #[path = "replay_notice_tests.rs"]
 mod notice_tests;
-
-type Key = (u64, u64, String);
-fn key(record: &LogRecord) -> Key {
-    (record.seq, record.ts, record.corr_id.to_string())
-}
 
 fn send_frame(
     id: u64,

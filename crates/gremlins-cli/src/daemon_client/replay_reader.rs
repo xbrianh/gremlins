@@ -15,14 +15,14 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-const CHUNK_BYTES: u64 = 64 * 1024;
-type Key = (u64, u64, String);
-type Batch = Result<(Vec<LogRecord>, bool), String>;
-type Snapshot = Result<(Vec<LogRecord>, HashSet<Key>), String>;
-
-fn key(record: &LogRecord) -> Key {
+pub(super) type Key = (u64, u64, String);
+pub(super) fn key(record: &LogRecord) -> Key {
     (record.seq, record.ts, record.corr_id.to_string())
 }
+
+const CHUNK_BYTES: u64 = 64 * 1024;
+type Batch = Result<(Vec<LogRecord>, bool), String>;
+type Snapshot = Result<(Vec<LogRecord>, HashSet<Key>), String>;
 
 pub(super) struct Reader {
     requests: mpsc::Sender<oneshot::Sender<Batch>>,

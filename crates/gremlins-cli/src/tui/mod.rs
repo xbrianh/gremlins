@@ -25,6 +25,7 @@ mod protocol;
 mod render_context;
 pub mod screen;
 mod screen_app;
+mod stream_pane;
 pub mod theme;
 pub mod widgets;
 
@@ -520,7 +521,8 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
 
 /// Raw event identity does not require a start frame, stage type, or nonce.
 fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
-    protocol::watch_target_from_frame(value)
+    let record = gremlins::log_record::LogRecord::from_value(value).ok()?;
+    protocol::watch_target_from_record(&record)
 }
 
 fn watch_target_matches(selector: &Target, event: &Target) -> bool {
@@ -2732,7 +2734,8 @@ mod attachment_tests {
             watch_frame_target(&frame),
             Some(Target::invocation("run", "review", "execution"))
         );
-        assert!(protocol::invocation_from_frame(&frame).is_none());
+        let parsed = gremlins::log_record::LogRecord::from_value(&frame).unwrap();
+        assert!(protocol::invocation_from_record(&parsed).is_none());
         for corr in ["r:run:x:execution", "r:run:x:execution:y:agent"] {
             frame["corr_id"] = serde_json::json!(corr);
             assert_eq!(

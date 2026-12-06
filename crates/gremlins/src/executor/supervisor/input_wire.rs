@@ -4,15 +4,6 @@ use std::str::FromStr;
 
 use crate::events::CorrId;
 
-const RETIRED_IDENTITY_KEYS: &[&str] = &["id", "stage", "stage_run_id", "stage_id", "execution_id"];
-
-pub(super) fn retired_identity_key(request: &Value) -> Option<&'static str> {
-    RETIRED_IDENTITY_KEYS
-        .iter()
-        .copied()
-        .find(|key| request.get(key).is_some())
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Descriptor {
     target: CorrId,
@@ -76,11 +67,6 @@ pub(super) fn descriptor(
         .as_object()
         .ok_or("input request must be an object")?;
     for key in fields.keys() {
-        if RETIRED_IDENTITY_KEYS.contains(&key.as_str()) {
-            return Err(format!(
-                "retired input field '{key}'; use 'target' CorrId string"
-            ));
-        }
         if !matches!(
             key.as_str(),
             "op" | "session_id" | "req_id" | "target" | "nonce"
@@ -130,7 +116,6 @@ pub(super) fn command(request: &Value) -> Result<Command<'_>, String> {
     if let Some(key) = ["target", "nonce"]
         .into_iter()
         .find(|key| request.get(key).is_some())
-        .or_else(|| retired_identity_key(request))
     {
         return Err(format!("'{key}' is not allowed on a bound input command"));
     }
@@ -161,20 +146,6 @@ mod tests {
 
     fn decode(request: &Value) -> Result<Descriptor, String> {
         descriptor(request, |_| Ok(()))
-    }
-
-    #[test]
-    fn retired_identity_keys_detect_presence_in_selector_order() {
-        for &key in RETIRED_IDENTITY_KEYS {
-            assert_eq!(retired_identity_key(&json!({key: null})), Some(key));
-        }
-        for request in [json!(null), json!([]), json!({"target":"r:run:x:stage"})] {
-            assert_eq!(retired_identity_key(&request), None);
-        }
-        assert_eq!(
-            retired_identity_key(&json!({"execution_id":null, "id":null})),
-            Some("id")
-        );
     }
 
     #[test]
@@ -327,13 +298,13 @@ mod tests {
     }
 
     #[test]
-    fn retired_inline_and_object_descriptors_are_rejected() {
+    fn unsupported_fields_and_nonstring_targets_are_rejected() {
         for key in ["id", "stage", "stage_run_id", "stage_id", "execution_id"] {
             for mut request in [json!({}), json!({"target":"r:run:x:stage"})] {
                 request[key] = Value::Null;
                 assert_eq!(
                     decode(&request).unwrap_err(),
-                    format!("retired input field '{key}'; use 'target' CorrId string")
+                    format!("unsupported input field '{key}'")
                 );
             }
             assert_eq!(
@@ -352,7 +323,7 @@ mod tests {
         }
         assert_eq!(
             decode(&json!({"id":"run", "stage_run_id":"stage"})).unwrap_err(),
-            "retired input field 'id'; use 'target' CorrId string"
+            "unsupported input field 'id'"
         );
     }
 
@@ -478,6 +449,20 @@ mod tests {
     }
 
     #[test]
+    fn bound_commands_ignore_unrecognized_identity_fields() {
+        for key in ["id", "stage", "stage_run_id", "stage_id", "execution_id"] {
+            for value in [Value::Null, json!("old"), json!({})] {
+                let request = json!({"cmd":"pause", "req_id":"r", key:value});
+                assert_eq!(command(&request).unwrap(), Command::Pause { req_id: "r" });
+                assert_eq!(
+                    command(&json!({key:null})).unwrap_err(),
+                    "missing or invalid 'req_id'"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bail_preserves_operator_reason() {
         let request = json!({"cmd":"bail", "req_id":"r", "reason":" stop this run "});
         assert_eq!(
@@ -537,15 +522,7 @@ mod tests {
                 );
             }
         }
-        for key in [
-            "target",
-            "id",
-            "stage",
-            "stage_run_id",
-            "nonce",
-            "stage_id",
-            "execution_id",
-        ] {
+        for key in ["target", "nonce"] {
             let mut request = json!({});
             request[key] = Value::Null;
             assert_eq!(

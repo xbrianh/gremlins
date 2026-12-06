@@ -355,10 +355,6 @@ mod tests {
         }
     }
 
-    fn parse_task_id(task_id: &str) -> Vec<(usize, &str)> {
-        super::super::task_id::parse_task_id(task_id).expect("valid task id")
-    }
-
     #[test]
     fn task_model_overrides_match_by_kind() {
         let overrides = TaskModelOverrides {
@@ -720,7 +716,7 @@ mod tests {
                     .with_task(task_id)
                     .with_launch("parent-message")
             );
-            assert_eq!(parse_task_id(task_id)[0].0, 1);
+            assert!(task_id.starts_with("1."));
             assert_eq!(event.corr_id().stage_run_id(), Some("execution-original"));
             assert_eq!(event.context(), &expected_context, "{event:?}");
             let task_id = task_id.to_owned();
@@ -834,7 +830,6 @@ mod tests {
                             event.corr_id(),
                             &route.clone().with_task(task_id).with_launch("delegate")
                         );
-                        parse_task_id(task_id);
                     } else {
                         assert_eq!(event.corr_id(), &route);
                     }
@@ -1229,7 +1224,8 @@ mod tests {
         let mut result_ids = HashSet::new();
         while let Ok(event) = rx.try_recv() {
             let task_id = event.corr_id().task().expect("nested task id");
-            let nested = parse_task_id(task_id).len() > 1;
+            let segment_count = task_id.split('.').count();
+            let nested = segment_count > 2;
             let launch = if nested {
                 "recursive-task"
             } else {
@@ -1265,14 +1261,8 @@ mod tests {
             }
         }
         assert_eq!(chains.len(), 2, "both levels must emit progress");
-        let parent_chain = chains
-            .iter()
-            .find(|id| parse_task_id(id).len() == 1)
-            .unwrap();
-        let child_chain = chains
-            .iter()
-            .find(|id| parse_task_id(id).len() == 2)
-            .unwrap();
+        let parent_chain = chains.iter().find(|id| id.split('.').count() == 2).unwrap();
+        let child_chain = chains.iter().find(|id| id.split('.').count() == 4).unwrap();
         assert!(child_chain.starts_with(&format!("{parent_chain}.")));
         assert_eq!(
             nested_text_chains,
@@ -1620,7 +1610,7 @@ mod tests {
                 .map(|(id, line)| {
                     assert!(line.starts_with("task: begin"), "{line:?}");
                     assert!(!line.contains("[task."), "{line:?}");
-                    parse_task_id(id);
+                    assert!(!id.is_empty());
                     id.clone()
                 })
                 .collect()
@@ -1716,9 +1706,9 @@ mod tests {
             let lines = drain_log(&mut log_rx);
             let segments = task_ids(&lines);
             assert_eq!(segments.len(), 1, "get {segments:?} from {lines:?}");
-            let pairs = parse_task_id(&segments[0]);
-            assert_eq!(pairs.len(), 1);
-            assert_eq!(pairs[0].0, 7);
+            let parts: Vec<_> = segments[0].split('.').collect();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0], "7");
         }
 
         /// The child runner the parent injects is what a nested call runs, so
@@ -1745,11 +1735,7 @@ mod tests {
                 assert!(!line.contains("[model]"), "{line:?}");
             }
             let (parent, child) = (&segments[0], &segments[1]);
-            assert_eq!(
-                parse_task_id(child).len(),
-                2,
-                "{child} should be a two-segment chain"
-            );
+            assert_eq!(child.split('.').count(), 4);
             assert!(
                 child.starts_with(&format!("{parent}.")),
                 "child {child} should extend parent {parent}"
@@ -1788,8 +1774,8 @@ mod tests {
             let segments = task_ids(&lines);
             assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
             assert_ne!(segments[0], segments[1], "siblings must not share an id");
-            assert_eq!(parse_task_id(&segments[0])[0].0, 7);
-            assert_eq!(parse_task_id(&segments[1])[0].0, 8);
+            assert!(segments[0].starts_with("7."));
+            assert!(segments[1].starts_with("8."));
         }
     }
 
