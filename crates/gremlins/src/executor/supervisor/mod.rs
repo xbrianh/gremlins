@@ -41,7 +41,7 @@ use tokio::sync::watch;
 
 pub(crate) use self::rpc::ReplyWriter as SharedWriter;
 use crate::events::{init_bus, subscribe_all, Recv};
-use crate::executor::socket::{self, GremlinsDaemonLock};
+use crate::executor::socket;
 
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
@@ -57,7 +57,6 @@ pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::Sessio
 
 // Items consumed by mod.rs itself.
 pub(crate) use self::chat::base_process_env;
-pub(crate) use self::lifecycle::LogRelay;
 pub(crate) use self::ops::{
     handle_artifact, handle_create_session, handle_launch, handle_model, handle_resume, handle_rm,
     handle_snapshot, handle_status, handle_stop, stop_session_chat_gremlin,
@@ -97,13 +96,9 @@ pub(crate) fn valid_id(request: &Value) -> Result<&str, Value> {
     Ok(id)
 }
 
-/// Run the accept loop. The `_lock` file holds the executor's exclusive advisory
-/// flock for the lifetime of the supervisor.
-pub async fn run_supervisor(
-    listener: UnixListener,
-    state_root: PathBuf,
-    _lock: GremlinsDaemonLock,
-) {
+/// Run the accept loop. The caller must hold the executor's daemon lock for
+/// the duration of this call (and through any post-shutdown cleanup).
+pub async fn run_supervisor(listener: UnixListener, state_root: PathBuf) {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown_tx));
     accept_loop(listener, state_root, registry, shutdown_rx).await;
@@ -116,7 +111,6 @@ async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     init_bus();
-    crate::events::start_log_forwarder();
     // Capture the base environment once at daemon startup. This is the
     // snapshot chat requests without an explicit `env` field fall back to.
     let _ = base_process_env();
@@ -218,7 +212,9 @@ async fn handle_connection(
                     {
                         continue;
                     }
-                    let value = serde_json::to_value(kind).unwrap_or(serde_json::Value::Null);
+                    let value =
+                        serde_json::to_value(crate::log_record::LogRecordRef::from(&dispatch))
+                            .unwrap_or(serde_json::Value::Null);
                     if event_writer.write_json_line(&value).await.is_err() {
                         break;
                     }

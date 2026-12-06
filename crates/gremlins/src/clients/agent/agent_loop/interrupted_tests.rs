@@ -48,7 +48,7 @@ fn earlier_messages() -> Vec<Message> {
 }
 
 fn standard_ctx(cwd: &Path, id: &str) -> RunContext {
-    let mut ctx = test_ctx(Some(cwd.to_path_buf()), None);
+    let mut ctx = test_ctx(Some(cwd.to_path_buf()));
     ctx.idle_timeout = 30.0; // only the operator, never the idle timeout, ends the held stream
     ctx.params.idle_timeout = Some(ctx.idle_timeout);
     ctx.params.gremlin_id = Some(id.to_owned());

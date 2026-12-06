@@ -308,7 +308,7 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
     assert_eq!(right["model"], selected, "{right}");
     // Inspect snapshots while both workers are held; success cleans child state.
     for branch in ["left", "right"] {
-        let child = Gremlin::from(&format!("{ID}:{branch}")).unwrap();
+        let child = Gremlin::from(&format!("{ID}.enclosing.1.{branch}")).unwrap();
         assert_eq!(
             read_json(child.state.state_dir().join("definition.json"))["resolved_model_selection"]
                 ["task_models"],
@@ -333,6 +333,6 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
     drained(&registry).await;
     assert_eq!(read_json(dir.join("state.json"))["status"], "done");
     for branch in ["left", "right"] {
-        assert!(Gremlin::from(&format!("{ID}:{branch}")).is_err());
+        assert!(Gremlin::from(&format!("{ID}.enclosing.1.{branch}")).is_err());
     }
 }

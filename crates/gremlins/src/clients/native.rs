@@ -130,6 +130,7 @@ impl<C> NativeRunState<C> {
                     preserve_reasoning_in_history: preserve_reasoning.as_bool(),
                     preamble: None,
                     single_turn: false,
+                    compaction: false,
                 },
                 interactive,
             )

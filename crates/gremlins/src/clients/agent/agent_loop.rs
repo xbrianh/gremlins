@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +13,7 @@ use crate::clients::interactive::InteractiveSession;
 
 use super::done_assess::DoneAssessment;
 use super::interactive::inbox_boundary;
+use super::turn_flow::{self, CompletedTurn, RunResolution};
 use crate::clients::cancel::{default_classify, is_retryable, CancelToken};
 use crate::clients::conversation::{Conversation, TurnScriptError};
 use crate::clients::error::ClientError;
@@ -23,7 +23,9 @@ use crate::clients::path_context::PathContext;
 use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::tool_specs::ToolMode;
 use crate::clients::tools::{self, AgentLoopRuntime, ToolOutcome};
-use crate::events::{emit_corr_event, emit_corr_event_async, CorrId, EventKind};
+#[cfg(test)]
+use crate::events::CorrId;
+use crate::events::{EventContext, EventKind, EventRoute};
 
 pub(crate) use super::run_context::{LoopOpts, RunContext};
 
@@ -91,9 +93,10 @@ pub(super) struct LoopState {
     pub(super) reminder_budget: usize,
     pub(super) completion_nudge_budget: usize,
     pub(super) single_turn: bool,
-    /// Run-scoped id for direct bus emission of log lines and stream events.
-    pub(super) message_prefix: String,
-    pub(super) corr_id: CorrId,
+    /// Structured event payload id, independent of `route.corr_id` routing.
+    /// A nonempty value also enables live output.
+    pub(super) event_payload_id: String,
+    pub(super) route: EventRoute,
 }
 
 /// Result of streaming one turn's request: the accumulated assistant content
@@ -161,8 +164,8 @@ impl LoopState {
         interactive: InteractiveSession,
         max_turns: usize,
         preserve_reasoning_in_history: bool,
-        message_prefix: &str,
-        corr_id: CorrId,
+        event_payload_id: &str,
+        route: EventRoute,
     ) -> Self {
         let mut conv = prepopulated_conversation;
         // Always apply the stage prompt so chat continuations (built by
@@ -197,27 +200,17 @@ impl LoopState {
             reminder_budget,
             completion_nudge_budget,
             single_turn,
-            message_prefix: message_prefix.to_string(),
-            corr_id,
+            event_payload_id: event_payload_id.to_string(),
+            route,
         }
     }
 
-    /// Emit a log line to both `log::info!` (handled by the `log` crate
-    /// subscriber) and the event bus (when a message prefix is set).
-    ///
-    /// When `message_prefix` is empty (naked runs / tests with no subscriber),
-    /// the `emit_event` call is skipped to avoid per-message allocation and
-    /// lock overhead on the hot path.
+    /// Emit an Info line to the event bus, or the logger when no payload id is set.
     pub(super) fn hook_log(&self, msg: &str) {
-        log::info!("{msg}");
-        if !self.message_prefix.is_empty() {
-            emit_corr_event(
-                &self.corr_id,
-                EventKind::LogLine {
-                    id: self.message_prefix.clone(),
-                    line: msg.to_string(),
-                },
-            );
+        if !self.event_payload_id.is_empty() {
+            self.route.emit(EventKind::info(msg));
+        } else {
+            log::info!("{msg}");
         }
     }
 
@@ -232,9 +225,6 @@ impl LoopState {
         idle_timeout: f64,
         nested: bool,
         wants_events: bool,
-        parent_id: &str,
-        parent_call: &str,
-        kind: &str,
         chain: &str,
         turn_retry_backoff: &[f64],
         timeout_retry_backoff: &[f64],
@@ -250,27 +240,17 @@ impl LoopState {
             b = self.prepare_stream_request(model, tool_defs, opts, nested, chain) => b?,
         };
 
-        // Emit unconditionally — the executor-side subscriber owns the
-        // DEBUG-threshold check. Nested loops never dump (they share the
-        // parent run's id and would otherwise duplicate the parent's dumps).
-        if !nested {
-            emit_corr_event(
-                &self.corr_id,
-                EventKind::PromptRequest {
-                    id: self.message_prefix.clone(),
-                    json: serde_json::to_string_pretty(&builder).unwrap_or_default(),
-                },
-            );
-        }
-
         // Phase 2: launch the model stream, handling pre-stream errors and
         // retry inline (each path returns early).
-        let usage = crate::clients::request_usage::RequestUsage::new(
-            &self.corr_id,
+        let mut usage = crate::clients::request_usage::RequestUsage::new(
+            &self.route,
             self.conv.request_provider().unwrap_or_default(),
             model.id().unwrap_or_default(),
             chain,
         );
+        if opts.compaction {
+            usage.mark_compaction();
+        }
         let response = match model.stream(builder) {
             Ok(s) => s,
             Err(e) => {
@@ -314,10 +294,6 @@ impl LoopState {
             idle_timeout,
             nested,
             wants_events,
-            parent_id,
-            parent_call,
-            kind,
-            chain,
             timeout_retry_backoff,
             turn_retry_backoff,
         )
@@ -347,7 +323,7 @@ impl LoopState {
         let effective_system = self.system_prompt.clone().or_else(|| opts.preamble.clone());
         let mut context = crate::clients::compaction::ResolvedRequestContext {
             usage_attribution: Some(crate::clients::compaction::UsageAttribution {
-                corr_id: self.corr_id.clone(),
+                route: self.route.clone(),
                 agent_id: chain.to_owned(),
             }),
             provider: self.conv.request_provider().unwrap_or_default().to_owned(),
@@ -383,12 +359,9 @@ impl LoopState {
         tool_ctx: &AgentLoopRuntime,
         prefix: &str,
         cancel: &CancelToken,
-        raw: &mut Option<std::fs::File>,
-        captured: &mut Option<Vec<serde_json::Value>>,
-        nested: bool,
     ) -> Result<(), ClientError> {
         // Phase 1: collect + validate tool calls into owned jobs.
-        let jobs = self.collect_tool_jobs(tool_calls, prefix, nested, raw, captured);
+        let jobs = self.collect_tool_jobs(tool_calls, prefix);
 
         // Phase 2: finish the batch before incorporating queued input.
         let outcomes = self
@@ -396,24 +369,19 @@ impl LoopState {
             .await?;
 
         // Phase 3: emit results, extend history, roll the prompt forward.
-        self.emit_tool_results(
-            jobs, outcomes, tool_ctx, prefix, nested, raw, captured, cancel,
-        )
-        .await?;
+        self.emit_tool_results(jobs, outcomes, tool_ctx, prefix, cancel)
+            .await?;
 
         Ok(())
     }
 
     /// Validate the turn's tool calls and build the owned [`ToolJob`] list.
-    /// Emits per-call tool-start events (unless nested) and enforces the
-    /// per-message Task cap by marking over-cap jobs for rejection.
+    /// Logs each tool call and enforces the per-message Task cap by marking
+    /// over-cap jobs for rejection.
     pub(super) fn collect_tool_jobs(
         &mut self,
         tool_calls: &[ToolCall],
         prefix: &str,
-        nested: bool,
-        raw: &mut Option<std::fs::File>,
-        captured: &mut Option<Vec<serde_json::Value>>,
     ) -> Vec<ToolJob> {
         let mut jobs: Vec<ToolJob> = Vec::new();
         let mut task_count: usize = 0;
@@ -429,18 +397,6 @@ impl LoopState {
                 )
             );
             self.hook_log(&format!("{prefix}{tool_msg}"));
-            let id_str = tc.id.to_string();
-            let tool_evt = tool_use_event(
-                &id_str,
-                tc.function.name.as_str(),
-                &tc.function.arguments_value(),
-            );
-            write_raw(raw, &tool_evt);
-            if !nested {
-                if let Some(evts) = captured.as_mut() {
-                    evts.push(tool_evt);
-                }
-            }
             jobs.push(ToolJob {
                 id: tc.id.to_string(),
                 name: tc.function.name.to_string(),
@@ -476,7 +432,8 @@ impl LoopState {
         prefix: &str,
         cancel: &CancelToken,
     ) -> Result<Vec<ToolOutcome>, ClientError> {
-        let ctx = tool_ctx.clone();
+        let mut ctx = tool_ctx.clone();
+        ctx.turn = self.turn_num;
         let sem = Arc::new(Semaphore::new(tools::MAX_CONCURRENT_TOOLS));
         // Borrow self.conv as &dyn Conversation so concurrent async blocks
         // can seed child task loops without needing a mutable borrow.
@@ -527,9 +484,6 @@ impl LoopState {
         outcomes: Vec<ToolOutcome>,
         tool_ctx: &AgentLoopRuntime,
         prefix: &str,
-        nested: bool,
-        raw: &mut Option<std::fs::File>,
-        captured: &mut Option<Vec<serde_json::Value>>,
         cancel: &CancelToken,
     ) -> Result<(), ClientError> {
         // Jobs and results are 1:1 and in request order; `job_count` stands in
@@ -538,16 +492,8 @@ impl LoopState {
         let mut result_msgs = Vec::new();
         for (job, outcome) in jobs.into_iter().zip(outcomes) {
             let output = outcome.output;
-            let exit_code = outcome.exit_code;
             let result_msg = format!("result: {}", trunc(&output, 200));
             self.hook_log(&format!("{prefix}{result_msg}"));
-            let result_evt = tool_result_event(&job.id, &output, exit_code);
-            write_raw(raw, &result_evt);
-            if !nested {
-                if let Some(evts) = captured.as_mut() {
-                    evts.push(result_evt);
-                }
-            }
             // Emit tool result via direct bus call.
             // Per-tool preview budget (Read uses a larger preview).
             let display = trunc(&output, tools::display_truncation(&job.name));
@@ -556,7 +502,7 @@ impl LoopState {
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = emit_corr_event_async(&self.corr_id, EventKind::ToolResult {
+                _ = self.route.emit_async(EventKind::ToolResult {
                     id: format!("{}{}", tool_ctx.id_prefix, job.id),
                     name: job.name.clone(),
                     call: job.call.clone(),
@@ -603,8 +549,7 @@ impl LoopState {
                 cancel,
                 &mut *self.conv,
                 &mut self.interactive,
-                &self.message_prefix,
-                &self.corr_id,
+                &self.route,
                 step,
             )
             .await?;
@@ -624,8 +569,7 @@ impl LoopState {
                 cancel,
                 &mut *self.conv,
                 &mut self.interactive,
-                &self.message_prefix,
-                &self.corr_id,
+                &self.route,
                 std::mem::take(&mut self.pending_inbox_step),
             )
             .await?;
@@ -638,125 +582,6 @@ impl LoopState {
     /// is preserved as `Some(0)`.
     fn fold_turn_usage(&mut self, turn_usage: Option<&Usage>) -> UsageStats {
         super::turn_flow::fold_turn_usage(self, turn_usage)
-    }
-
-    /// Emit TurnComplete plus the raw/captured transcript entries and turn
-    /// metrics for a completed turn.
-    #[allow(clippy::too_many_arguments)]
-    async fn emit_turn_artifacts(
-        &mut self,
-        tool_ctx: &AgentLoopRuntime,
-        cancel: &CancelToken,
-        nested: bool,
-        text: &str,
-        reasoning: &str,
-        tool_calls: &[ToolCall],
-        turn_stats: Option<TurnStats>,
-        totals: &UsageStats,
-        first_token: Option<Instant>,
-        last_token: Option<Instant>,
-        turn_start: Instant,
-        turn_usage: Option<&Usage>,
-        raw: &mut Option<std::fs::File>,
-        captured: &mut Option<Vec<serde_json::Value>>,
-        prefix: &str,
-        wants_events: bool,
-        parent_id: &str,
-        parent_call: &str,
-        kind: &str,
-        chain: &str,
-    ) -> Result<(), ClientError> {
-        super::turn_flow::emit_turn_artifacts(
-            self,
-            tool_ctx,
-            cancel,
-            nested,
-            text,
-            reasoning,
-            tool_calls,
-            turn_stats,
-            totals,
-            first_token,
-            last_token,
-            turn_start,
-            turn_usage,
-            raw,
-            captured,
-            prefix,
-            wants_events,
-            parent_id,
-            parent_call,
-            kind,
-            chain,
-        )
-        .await
-    }
-
-    /// Inspect the assistant's tool calls for a Done signal and act on it.
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_done_decision(
-        &mut self,
-        tool_ctx: &AgentLoopRuntime,
-        cancel: &CancelToken,
-        nested: bool,
-        text: &str,
-        reasoning_items: &[Reasoning],
-        tool_calls: &[ToolCall],
-        done: Option<&DoneAssessment>,
-        captured: &mut Option<Vec<serde_json::Value>>,
-        loop_start: Instant,
-        prefix: &str,
-    ) -> Result<DoneDecision, ClientError> {
-        super::turn_flow::handle_done_decision(
-            self,
-            tool_ctx,
-            cancel,
-            nested,
-            text,
-            reasoning_items,
-            tool_calls,
-            done,
-            captured,
-            loop_start,
-            prefix,
-        )
-        .await
-    }
-
-    /// Handle a turn that produced no tool calls: continue (interactive / or
-    /// nudged / reminded) or return the exhausted run.
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_empty_turn(
-        &mut self,
-        nested: bool,
-        text: &str,
-        reasoning: &str,
-        reasoning_items: &[Reasoning],
-        done: Option<&DoneAssessment>,
-        cwd: Option<&std::path::Path>,
-        input_tokens: Option<u64>,
-        loop_start: Instant,
-        raw: &mut Option<std::fs::File>,
-        captured: &mut Option<Vec<serde_json::Value>>,
-        prefix: &str,
-        cancel: &CancelToken,
-    ) -> Result<EmptyTurnAction, ClientError> {
-        super::turn_flow::handle_empty_turn(
-            self,
-            nested,
-            text,
-            reasoning,
-            reasoning_items,
-            done,
-            cwd,
-            input_tokens,
-            loop_start,
-            raw,
-            captured,
-            prefix,
-            cancel,
-        )
-        .await
     }
 
     /// Append the current assistant turn to the conversation history.
@@ -925,20 +750,7 @@ pub(crate) async fn run_agent_loop(
 ) -> Result<CompletedRun, ClientError> {
     let cwd = ctx.params.cwd.clone();
     let extra_env = ctx.params.extra_env.clone();
-    let raw_path = ctx.params.raw_path.clone();
-    let capture_events = ctx.params.capture_events;
     let idle_timeout = ctx.idle_timeout;
-    let model_name = ctx
-        .params
-        .model
-        .clone()
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "model".into());
-
-    // Insert model name after the stage bracket so every agent-loop line
-    // identifies which model produced it: [stage][model] …
-    let prefix = format!("{}[{model_name}] ", ctx.prefix.trim_end());
-
     let cwd_display = cwd
         .as_ref()
         .map(|p| p.display().to_string())
@@ -954,32 +766,13 @@ pub(crate) async fn run_agent_loop(
         cwd_display,
         trunc(reasoning_effort.unwrap_or("default"), 50)
     );
-    log::info!("{prefix}{log_line}");
+    log::info!("{log_line}");
 
     if cwd.is_none() {
-        log::info!("{prefix}warning: no cwd set for worktree enforcement");
+        log::info!("warning: no cwd set for worktree enforcement");
     }
 
-    let mut raw = raw_path
-        .as_ref()
-        .map(|p| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-        })
-        .transpose()
-        .map_err(|e| ClientError::Runtime {
-            message: format!("failed to open raw_path: {e}"),
-        })?;
-    let mut captured: Option<Vec<serde_json::Value>> = if capture_events {
-        Some(Vec::new())
-    } else {
-        None
-    };
-
     let worktree = crate::core::paths::worktree_root(cwd.as_deref());
-    let audit_log = raw_path.as_ref().map(|p| tools::audit_log_path(p));
     let max_turns = crate::config::max_agent_turns();
     // When the run requests allow-all, skip building the roots list entirely;
     // otherwise assemble [worktree, artifact_dir, extra_sandbox_roots…].
@@ -995,25 +788,27 @@ pub(crate) async fn run_agent_loop(
         }
         tools::SandboxMode::Roots(allowed_roots)
     };
-    // Run-scoped id for direct bus emission. Empty for naked runs/tests.
-    let message_prefix = ctx.params.gremlin_id.clone().unwrap_or_default();
+    // Payload identity also enables live output; routing uses the event route.
+    let event_payload_id = ctx.params.gremlin_id.clone().unwrap_or_default();
     let mut tool_ctx = AgentLoopRuntime {
         cwd: cwd.clone(),
         extra_env,
         base_env: ctx.params.base_env.clone(),
         sandbox,
-        audit_log,
         allowed_tools: opts.tool_filter.map(|s| s.to_vec()),
         task_fn: None,
-        audit_lock: Some(Arc::new(std::sync::Mutex::new(()))),
+        turn: 0,
         id_prefix: String::new(),
-        message_prefix: message_prefix.clone(),
-        corr_id: ctx.params.output_corr_id.clone().unwrap_or_else(|| {
-            super::run_context::execution_corr_id(&message_prefix, &interactive)
-        }),
+        event_payload_id: event_payload_id.clone(),
+        route: EventRoute::new(
+            ctx.params.output_corr_id.clone(),
+            EventContext {
+                model: model.id().map(str::to_owned),
+                task_kind: None,
+            },
+        ),
         discovered_skills: ctx.params.discovered_skills.clone(),
         path_context: ctx.params.path_context.clone(),
-        root_raw_stream_path: raw_path.clone(),
     };
     let tool_defs = tools::tool_definitions(
         opts.tool_filter,
@@ -1028,8 +823,6 @@ pub(crate) async fn run_agent_loop(
         opts.tool_filter.map(|f| f.to_vec()),
         cancel.clone(),
         tool_ctx.clone(),
-        ctx.prefix.clone(),
-        model_name.clone(),
         idle_timeout,
         max_turns,
         ctx.completion_nudge_budget,
@@ -1041,7 +834,7 @@ pub(crate) async fn run_agent_loop(
     tool_ctx.task_fn = Some(runner);
 
     // Live output is routed by run id, independently of operator commands.
-    let wants_events = !message_prefix.is_empty();
+    let wants_events = !event_payload_id.is_empty();
     let done = ctx
         .params
         .done
@@ -1057,11 +850,9 @@ pub(crate) async fn run_agent_loop(
         &tool_defs,
         &cancel,
         &opts,
-        &prefix,
+        "",
         max_turns,
         idle_timeout,
-        &mut raw,
-        &mut captured,
         false,
         done.as_ref(),
         ctx.reminder_budget,
@@ -1070,17 +861,13 @@ pub(crate) async fn run_agent_loop(
         ctx.prepopulated_conversation.clone(),
         wants_events,
         "",
-        "",
-        "",
-        "",
     )
     .await;
     result
 }
 
-/// Nested agent loop — same logic as the parent loop but without raw transcript
-/// writes, captured-event pushes, or final/summary stream emissions.
-/// Stream events (think, text, tool, result, turn metrics) are emitted.
+/// Nested agent loop — same logic as the parent loop without final/summary
+/// emissions. Stream events and turn metrics retain the Task route.
 /// Used by the Task tool.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_loop_nested(
@@ -1090,8 +877,7 @@ pub(crate) async fn run_agent_loop_nested(
     tool_ctx: &AgentLoopRuntime,
     cancel: &CancelToken,
     tool_filter: Option<&[String]>,
-    prefix: &str,
-    id_chain: &str,
+    task_id: &str,
     idle_timeout: f64,
     max_turns: usize,
     completion_nudge_budget: usize,
@@ -1100,9 +886,6 @@ pub(crate) async fn run_agent_loop_nested(
     extra: Option<serde_json::Value>,
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
-    parent_id: &str,
-    parent_call: &str,
-    kind: &str,
 ) -> Result<CompletedRun, ClientError> {
     let opts = LoopOpts {
         extra,
@@ -1114,6 +897,7 @@ pub(crate) async fn run_agent_loop_nested(
         preserve_reasoning_in_history,
         preamble: None,
         single_turn: false,
+        compaction: false,
     };
     // Nested loops never expose LoadSkill even when the parent has skills.
     // `tool_definitions(…, false, …)` omits skills-gated tools from the
@@ -1121,97 +905,19 @@ pub(crate) async fn run_agent_loop_nested(
     // the dispatch/handler layers so a sub-agent cannot emit SkillLoaded
     // attributed to the parent run.
     let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full);
-    // Open a per-task raw stream file when the root stream path is available.
-    // Derive the sibling filename from the root stream stem and the task id
-    // chain, e.g. stream-implement.task.0001.jsonl.  Create exclusively; if
-    // the name already exists, insert a numbered suffix (-0001, -0002, …)
-    // between the chain and .jsonl and retry (bounded).  The suffix uses a
-    // leading hyphen so it can never collide with a real id-chain segment
-    // (all segments are dot-separated hex).
-    let mut raw: Option<std::fs::File> = match &tool_ctx.root_raw_stream_path {
-        Some(root) => {
-            let stem = match root.file_stem() {
-                Some(s) => s,
-                None => {
-                    return Err(ClientError::Runtime {
-                        message: format!(
-                            "task: root raw stream path has no file stem: {}",
-                            root.display()
-                        ),
-                    });
-                }
-            };
-            let parent_dir = root.parent().unwrap_or(std::path::Path::new("."));
-            let base = format!("{}.task.{}.jsonl", stem.to_string_lossy(), id_chain);
-            let candidate = parent_dir.join(&base);
-
-            // Try `create_new` in a bounded retry loop.  This avoids the
-            // TOCTOU gap between a separate exists check and the open.
-            const MAX_SUFFIX: u64 = 1000;
-            let mut current = candidate;
-            let mut suffix: u64 = 0;
-            let file = loop {
-                match std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&current)
-                {
-                    Ok(f) => break f,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        suffix += 1;
-                        if suffix > MAX_SUFFIX {
-                            return Err(ClientError::Runtime {
-                                message: format!(
-                                    "task: exhausted {MAX_SUFFIX} suffix retries for \
-                                     raw stream file (base {})",
-                                    current.display()
-                                ),
-                            });
-                        }
-                        current = parent_dir.join(format!(
-                            "{}.task.{}-{:04}.jsonl",
-                            stem.to_string_lossy(),
-                            id_chain,
-                            suffix
-                        ));
-                    }
-                    Err(e) => {
-                        return Err(ClientError::Runtime {
-                            message: format!(
-                                "task: failed to create raw stream file {}: {e}",
-                                current.display()
-                            ),
-                        });
-                    }
-                }
-            };
-            Some(file)
-        }
-        None => None,
-    };
-    let mut captured: Option<Vec<serde_json::Value>> = None;
     let mut nested_tool_ctx = tool_ctx.clone();
     nested_tool_ctx.discovered_skills = None;
-    // Nested loops keep the parent's stream (so their `ToolResult` events reach
-    // the parent TUI) via the same `message_prefix`.
-    // Prefix this task's tool call IDs with its chain so two tasks that reuse a
+    // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
-    nested_tool_ctx.id_prefix = if id_chain.is_empty() {
-        String::new()
+    nested_tool_ctx.id_prefix = format!("{task_id}.");
+    let wants_events = !nested_tool_ctx.event_payload_id.is_empty();
+    if wants_events {
+        nested_tool_ctx.route.emit(EventKind::info(format!(
+            "task: begin (max_turns={max_turns})"
+        )));
     } else {
-        format!("{id_chain}.")
-    };
-    let wants_events = !nested_tool_ctx.message_prefix.is_empty();
-    log::info!("{prefix}task: begin (max_turns={max_turns})");
-    if !nested_tool_ctx.message_prefix.is_empty() {
-        emit_corr_event(
-            &nested_tool_ctx.corr_id,
-            EventKind::LogLine {
-                id: nested_tool_ctx.message_prefix.clone(),
-                line: format!("{prefix}task: begin (max_turns={max_turns})"),
-            },
-        );
+        log::info!("task: begin (max_turns={max_turns})");
     }
     let result = run_agent_loop_core(
         false,
@@ -1223,11 +929,9 @@ pub(crate) async fn run_agent_loop_nested(
         &tool_defs,
         cancel,
         &opts,
-        prefix,
+        "",
         max_turns,
         idle_timeout,
-        &mut raw,
-        &mut captured,
         true,
         None,
         0,
@@ -1235,21 +939,13 @@ pub(crate) async fn run_agent_loop_nested(
         InteractiveSession::unattached(),
         prepopulated_conversation,
         wants_events,
-        parent_id,
-        parent_call,
-        kind,
-        id_chain,
+        task_id,
     )
     .await;
-    log::info!("{prefix}task: end");
-    if !nested_tool_ctx.message_prefix.is_empty() {
-        emit_corr_event(
-            &nested_tool_ctx.corr_id,
-            EventKind::LogLine {
-                id: nested_tool_ctx.message_prefix.clone(),
-                line: format!("{prefix}task: end"),
-            },
-        );
+    if wants_events {
+        nested_tool_ctx.route.emit(EventKind::info("task: end"));
+    } else {
+        log::info!("task: end");
     }
     result
 }
@@ -1297,8 +993,6 @@ pub(crate) async fn run_agent_loop_core(
     prefix: &str,
     max_turns: usize,
     idle_timeout: f64,
-    raw: &mut Option<std::fs::File>,
-    captured: &mut Option<Vec<serde_json::Value>>,
     nested: bool,
     done: Option<&DoneAssessment>,
     reminder_budget: usize,
@@ -1306,9 +1000,6 @@ pub(crate) async fn run_agent_loop_core(
     interactive: InteractiveSession,
     prepopulated_conversation: Box<dyn Conversation>,
     wants_events: bool,
-    parent_id: &str,
-    parent_call: &str,
-    kind: &str,
     chain: &str,
 ) -> Result<CompletedRun, ClientError> {
     let mut state = LoopState::new(
@@ -1321,12 +1012,23 @@ pub(crate) async fn run_agent_loop_core(
         interactive,
         max_turns,
         opts.preserve_reasoning_in_history,
-        &tool_ctx.message_prefix,
-        tool_ctx.corr_id.clone(),
+        &tool_ctx.event_payload_id,
+        tool_ctx.route.clone(),
     );
+    // Model selection owns attribution; the loop and its tools share it unchanged.
     state.defer_done = defer_done;
     state.usage_baseline = usage_baseline;
     let loop_start = Instant::now();
+    // Nested runs also change prompt rendering and stream resets, skip stage
+    // completion checks, and leave aggregate usage and final emission to the parent.
+    let resolution = RunResolution {
+        tool_ctx,
+        cancel,
+        nested,
+        done,
+        loop_start,
+        prefix,
+    };
     let turn_retry_backoff = crate::config::turn_retry_backoff();
     let timeout_retry_backoff = crate::config::timeout_retry_backoff();
     while state.remaining_turns > 0 {
@@ -1354,9 +1056,6 @@ pub(crate) async fn run_agent_loop_core(
                 idle_timeout,
                 nested,
                 wants_events,
-                parent_id,
-                parent_call,
-                kind,
                 chain,
                 &turn_retry_backoff,
                 &timeout_retry_backoff,
@@ -1401,119 +1100,72 @@ pub(crate) async fn run_agent_loop_core(
             tool_calls.len(),
         );
 
-        let turn_stats = turn_stats(state.turn_num, turn_usage.as_ref());
-        let totals = state.fold_turn_usage(turn_usage.as_ref());
+        let mut turn = CompletedTurn {
+            turn_stats: turn_stats(state.turn_num, turn_usage.as_ref()),
+            text,
+            reasoning,
+            reasoning_items,
+            tool_calls,
+            first_token,
+            last_token,
+            turn_start,
+            turn_usage,
+        };
+        let totals = state.fold_turn_usage(turn.turn_usage.as_ref());
 
         // ── Emit cumulative token usage ─────
         // Nested loops fold into the parent's totals; only the outer loop
         // reports so usage is never double-counted.
         if !nested {
-            let (last_prompt, last_cached) = turn_stats
+            let (last_prompt, last_cached) = turn
+                .turn_stats
                 .as_ref()
                 .map(|ts| (ts.prompt_tokens, ts.cached_input_tokens))
                 .unwrap_or((None, None));
-            emit_corr_event(
-                &state.corr_id,
-                EventKind::TokenUsage {
-                    id: state.message_prefix.clone(),
-                    usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
-                    cost_usd: None,
-                    last_prompt_tokens: last_prompt,
-                    last_cached_input_tokens: last_cached,
-                },
-            );
+            state.route.emit(EventKind::TokenUsage {
+                usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
+                cost_usd: None,
+                last_prompt_tokens: last_prompt,
+                last_cached_input_tokens: last_cached,
+            });
         }
 
-        emit_turn_stats(prefix, state.turn_num, turn_stats.as_ref(), &totals);
+        emit_turn_stats(prefix, state.turn_num, turn.turn_stats.as_ref(), &totals);
 
-        state
-            .emit_turn_artifacts(
-                tool_ctx,
-                cancel,
-                nested,
-                &text,
-                &reasoning,
-                &tool_calls,
-                turn_stats,
-                &totals,
-                first_token,
-                last_token,
-                turn_start,
-                turn_usage.as_ref(),
-                raw,
-                captured,
-                prefix,
-                wants_events,
-                parent_id,
-                parent_call,
-                kind,
-                chain,
-            )
+        turn_flow::emit_turn_artifacts(&mut state, &turn, cancel, &totals, prefix, wants_events)
             .await?;
 
         state.turn_num += 1;
         state.turn_retries = 0;
         state.timeout_retries = 0;
 
-        match state
-            .handle_done_decision(
-                tool_ctx,
-                cancel,
-                nested,
-                &text,
-                &reasoning_items,
-                &tool_calls,
-                done,
-                captured,
-                loop_start,
-                prefix,
-            )
-            .await?
-        {
+        match turn_flow::handle_done_decision(&mut state, &turn, &resolution).await? {
             DoneDecision::Accepted(run) => return Ok(*run),
             DoneDecision::RetryNeeded => continue,
             DoneDecision::NotDone => {}
         }
 
         // Done handled — filter it out before execution.
-        let tool_calls: Vec<ToolCall> = tool_calls
-            .into_iter()
-            .filter(|tc| !tools::is_completion(tc.function.name.as_str()))
-            .collect();
+        turn.tool_calls
+            .retain(|tc| !tools::is_completion(tc.function.name.as_str()));
 
-        if tool_calls.is_empty() {
-            match state
-                .handle_empty_turn(
-                    nested,
-                    &text,
-                    &reasoning,
-                    &reasoning_items,
-                    done,
-                    tool_ctx.cwd.as_deref(),
-                    turn_usage.as_ref().and_then(|u| u.input_tokens),
-                    loop_start,
-                    raw,
-                    captured,
-                    prefix,
-                    cancel,
-                )
-                .await?
-            {
+        if turn.tool_calls.is_empty() {
+            match turn_flow::handle_empty_turn(&mut state, &turn, &resolution).await? {
                 EmptyTurnAction::ContinueLoop => continue,
                 EmptyTurnAction::ReturnRun(run) => return Ok(*run),
             }
         }
 
         state.commit_turn_to_history(
-            &text,
-            &reasoning_items,
-            &tool_calls,
-            turn_usage.as_ref().and_then(|u| u.input_tokens),
+            &turn.text,
+            &turn.reasoning_items,
+            &turn.tool_calls,
+            turn.turn_usage.as_ref().and_then(|u| u.input_tokens),
             origin,
         );
 
         state
-            .execute_tools(&tool_calls, tool_ctx, prefix, cancel, raw, captured, nested)
+            .execute_tools(&turn.tool_calls, tool_ctx, prefix, cancel)
             .await?;
     }
 
@@ -1582,58 +1234,6 @@ pub(crate) async fn run_agent_loop_core(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn assistant_text_event(text: &str) -> serde_json::Value {
-    serde_json::json!({
-        "type": "assistant",
-        "message": {"content": [{"type": "text", "text": text}]}
-    })
-}
-
-pub(crate) fn tool_use_event(id: &str, name: &str, input: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "type": "assistant",
-        "message": {
-            "content": [{
-                "type": "tool_use",
-                "id": id,
-                "name": name,
-                "input": input
-            }]
-        }
-    })
-}
-
-pub(crate) fn tool_result_event(
-    id: &str,
-    content: &str,
-    exit_code: Option<i32>,
-) -> serde_json::Value {
-    let mut msg = serde_json::json!({
-        "type": "user",
-        "message": {
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": id,
-                "content": content
-            }]
-        }
-    });
-    if let Some(code) = exit_code {
-        msg["message"]["content"][0]["exit_code"] = serde_json::json!(code);
-    }
-    msg
-}
-
-fn write_raw(raw: &mut Option<std::fs::File>, evt: &serde_json::Value) {
-    if let Some(f) = raw {
-        if let Ok(line) = serde_json::to_string(evt) {
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
-        }
-    }
-}
-
 /// Emit a structured per-turn token/cache log line for every completed turn.
 ///
 /// This is always logged regardless of the telemetry gate; timing and output
@@ -1661,6 +1261,7 @@ pub(crate) fn loop_opts(filter: Option<&[String]>) -> LoopOpts<'_> {
         preserve_reasoning_in_history: false,
         preamble: None,
         single_turn: false,
+        compaction: false,
     }
 }
 
@@ -1673,10 +1274,7 @@ pub(crate) fn loop_opts_preserve_reasoning(filter: Option<&[String]>) -> LoopOpt
 }
 
 #[cfg(test)]
-pub(crate) fn test_ctx(
-    cwd: Option<std::path::PathBuf>,
-    raw_path: Option<std::path::PathBuf>,
-) -> RunContext {
+pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
     let conv: Box<dyn crate::clients::conversation::Conversation> =
         Box::new(crate::clients::conversation::ConversationStub::new("hi"));
     RunContext {
@@ -1684,14 +1282,11 @@ pub(crate) fn test_ctx(
             prompt: "hi".into(),
             label: "t".into(),
             model: Some("mock".into()),
-            raw_path,
-            capture_events: true,
             cwd,
             idle_timeout: Some(0.05),
             prepopulated_conversation: conv.clone(),
-            ..crate::clients::backend::RunParams::empty()
+            ..crate::clients::backend::RunParams::empty(CorrId::new().with_run("agent-loop-test"))
         },
-        prefix: "[t] ".into(),
         idle_timeout: 0.05,
         expected_artifact_paths: vec![],
         reminder_budget: 0,
@@ -1707,16 +1302,17 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         extra_env: None,
         base_env: None,
         sandbox: crate::clients::tools::SandboxMode::Roots(vec![]),
-        audit_log: None,
         allowed_tools: None,
         task_fn: None,
-        audit_lock: Some(std::sync::Arc::new(std::sync::Mutex::new(()))),
+        turn: 0,
         id_prefix: String::new(),
-        message_prefix: String::new(),
-        corr_id: CorrId::new(),
+        event_payload_id: String::new(),
+        route: EventRoute::new(
+            CorrId::new().with_run("agent-loop-tool-test"),
+            EventContext::default(),
+        ),
         discovered_skills: None,
         path_context: PathContext::default(),
-        root_raw_stream_path: None,
     }
 }
 
@@ -1731,8 +1327,8 @@ mod tests {
     use super::*;
     use crate::clients::agent::scripted::{
         bash_call, done_call, finished_turn, named_mock, read_call, reply_turn,
-        request_tool_results, run_context, scripted_turn, task_call, task_selector, write_call,
-        ContextProbe, LoopFixture, PendingTransport, Scripted, ScriptedModel,
+        request_tool_results, scripted_turn, task_call, task_selector, write_call, ContextProbe,
+        LoopFixture, PendingTransport, Scripted, ScriptedModel,
     };
     use crate::clients::conversation::ConversationStub;
     use crate::clients::format::{assistant_tool_message, key_arg};
@@ -1763,36 +1359,20 @@ mod tests {
         );
     }
 
-    fn captured_content(event: &serde_json::Value) -> &str {
-        event["message"]["content"][0]["content"].as_str().unwrap()
-    }
-
-    fn first_tool_result(events: &[serde_json::Value]) -> &str {
-        captured_content(captured_kind(events, "tool_result")[0])
-    }
-
-    fn captured_kind<'a>(
-        events: &'a [serde_json::Value],
-        kind: &str,
-    ) -> Vec<&'a serde_json::Value> {
+    fn tool_results(events: &[EventKind]) -> Vec<(&str, &str, &str)> {
         events
             .iter()
-            .filter(|event| event["message"]["content"][0]["type"] == kind)
+            .filter_map(|event| match event {
+                EventKind::ToolResult {
+                    id, name, output, ..
+                } => Some((id.as_str(), name.as_str(), output.as_str())),
+                _ => None,
+            })
             .collect()
     }
 
-    fn assert_tool_fields(
-        events: &[serde_json::Value],
-        kind: &str,
-        field: &str,
-        expected: &[&str],
-    ) {
-        assert_equals(
-            captured_kind(events, kind)
-                .iter()
-                .map(|event| &event["message"]["content"][0][field]),
-            expected.iter().copied(),
-        );
+    fn first_tool_result(events: &[EventKind]) -> &str {
+        tool_results(events)[0].2
     }
 
     pub(super) use crate::clients::agent::scripted::run_test_loop;
@@ -1818,8 +1398,15 @@ mod tests {
             1,
             false,
             "context-test",
-            CorrId::new(),
+            EventRoute::new(
+                CorrId::new().with_run("context-test"),
+                EventContext::default(),
+            ),
         );
+        state.route.context = EventContext {
+            model: Some("effective-model".into()),
+            task_kind: Some("Implement".into()),
+        };
         let mut opts = loop_opts(None);
         opts.extra = Some(serde_json::json!({"thinking": {"type": "adaptive"}}));
         opts.temperature = Some(0.5);
@@ -1830,7 +1417,9 @@ mod tests {
             .unwrap();
         let context = state.conv.request_context().expect("resolved context");
         let attribution = context.usage_attribution.as_ref().unwrap();
-        assert_eq!(attribution.corr_id, state.corr_id);
+        assert_eq!(attribution.route.corr_id, state.route.corr_id);
+        // Validate compaction attribution plumbing here, not the event-emission path.
+        assert_eq!(attribution.route.context, state.route.context);
         assert_eq!(attribution.agent_id, "context-test");
         assert_eq!(context.model, "effective-model");
         assert_eq!(context.system.as_deref(), Some("system"));
@@ -1894,24 +1483,6 @@ mod tests {
             let err = ProviderError::from_http_response(status, message);
             assert!(matches!(default_classify(err), ClientError::Runtime { .. }));
         }
-    }
-
-    #[test]
-    fn event_shapes() {
-        let text = assistant_text_event("hello");
-        assert_eq!(text["type"], "assistant");
-        assert_eq!(text["message"]["content"][0]["text"], "hello");
-
-        let tool = tool_use_event("id42", "Bash", &serde_json::json!({"command": "ls"}));
-        assert_equals(
-            ["type", "name", "id"].map(|key| &tool["message"]["content"][0][key]),
-            ["tool_use", "Bash", "id42"],
-        );
-
-        let result = tool_result_event("id42", "ok", None);
-        assert_eq!(result["type"], "user");
-        assert_eq!(result["message"]["content"][0]["tool_use_id"], "id42");
-        assert_eq!(result["message"]["content"][0]["content"], "ok");
     }
 
     #[test]
@@ -2167,7 +1738,7 @@ mod tests {
         let model = inner.clone().erase("oversized-prompt");
         let prompt = "x".repeat(10_000);
 
-        let result = run_test_loop(model, &prompt, test_ctx(None, None)).await;
+        let result = run_test_loop(model, &prompt, test_ctx(None)).await;
 
         match result {
             Err(ClientError::PromptTooLarge { limit, actual }) => {
@@ -2244,7 +1815,8 @@ mod tests {
 
     #[tokio::test]
     async fn loop_tool_then_text() {
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("loop_tool_then_text");
+        let (_sub, mut bus_rx) = subscribe_run("loop_tool_then_text");
         let target = fixture.path.join("out.txt");
         let result = fixture
             .finish_tools("write", [write_call("c1", &target, "hello")], "wrote it")
@@ -2252,9 +1824,9 @@ mod tests {
         assert_eq!(result.exit_code, 0);
         assert_text(&result, "wrote it");
         assert_file(&target, "hello");
-        let events = result.events.unwrap();
-        assert!(!captured_kind(&events, "tool_use").is_empty());
-        assert!(!captured_kind(&events, "tool_result").is_empty());
+        let events = drain_kinds(&mut bus_rx);
+        assert!(!tool_results(&events).is_empty());
+        assert!(events.iter().any(|event| matches!(event, EventKind::TurnComplete { tool_calls, .. } if !tool_calls.is_empty())));
     }
 
     fn reasoning_text(content: &AssistantContent) -> Option<&str> {
@@ -2263,10 +1835,6 @@ mod tests {
             AssistantContent::Text(t) if t.text == "thinking" => Some(&t.text),
             _ => None,
         }
-    }
-
-    fn captured_id(event: &serde_json::Value) -> &serde_json::Value {
-        &event["message"]["content"][0]["tool_use_id"]
     }
 
     macro_rules! first_matching {
@@ -2418,8 +1986,42 @@ mod tests {
         assert_turns(&result, 1, "turn_num must exclude the retried attempt");
     }
 
+    #[tokio::test]
+    async fn agent_logs_omit_stage_and_model_prefixes() {
+        let run = format!("prefix-cleanup-{}", uuid::Uuid::new_v4());
+        let (_subscription, mut rx) = subscribe_run(&run);
+        let mut fixture = LoopFixture::new();
+        fixture.model = ScriptedModel::from_turns("m1", [reply_turn("hello", "done")]);
+        fixture.configure(|ctx| {
+            ctx.params.label = "impl".into();
+            ctx.params.model = Some("m1".into());
+            ctx.params.gremlin_id = Some(run.clone());
+            ctx.params.output_corr_id = CorrId::new().with_run(&run);
+        });
+        let result = fixture.finish("finish").await;
+        assert_text(&result, "hello");
+        let mut lines = Vec::new();
+        let mut saw_text = false;
+        for event in drain_events(&mut rx) {
+            if let EventKind::StreamChunk { text } = event.kind() {
+                assert_eq!(event.corr_id(), &CorrId::new().with_run(&run));
+                assert_eq!(event.context().model.as_deref(), Some("m1"));
+                assert_eq!(event.context().task_kind, None);
+                saw_text |= text == "hello";
+            }
+            if let EventKind::LogLine { line, .. } = event.kind() {
+                assert_eq!(event.context().model.as_deref(), Some("m1"));
+                assert!(!line.contains("[impl]"), "{line}");
+                assert!(!line.contains("[m1]"), "{line}");
+                lines.push(line.clone());
+            }
+        }
+        assert!(saw_text, "assistant prose must reach the stream");
+        assert!(!lines.is_empty(), "tool and lifecycle logs must remain");
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn invocation_route_survives_stream_retry_and_target_change() {
+    async fn top_level_context_and_route_survive_stream_retry_and_target_change() {
         use rig_core::test_utils::MockStreamEvent as E;
 
         let run = format!("native-route-{}", uuid::Uuid::new_v4());
@@ -2437,15 +2039,25 @@ mod tests {
         );
         // Headless producers are independent of whichever interactive target is current.
         let mut fixture = LoopFixture::new();
-        fixture.configure(|ctx| *ctx = test_ctx(None, None));
-        fixture.script([
-            vec![E::text("before retry"), E::error("http://429: slow down")],
-            scripted_turn([E::text("after retry"), done_call("done", "done")]),
-        ]);
+        let file = fixture.file("route.txt", "route fixture contents");
+        let cwd = fixture.path.clone();
+        fixture.configure(|ctx| *ctx = test_ctx(Some(cwd)));
+        fixture.model = ScriptedModel::from_turns(
+            "actual-request-model",
+            [
+                vec![E::text("before retry"), E::error("http://429: slow down")],
+                scripted_turn([E::text("after retry"), read_call("read-route", &file)]),
+                reply_turn("after retry", "done"),
+            ],
+        );
+        let expected_context = EventContext {
+            model: Some("actual-request-model".to_string()),
+            task_kind: None,
+        };
         fixture.configure(|ctx| {
             ctx.params.gremlin_id = Some(run);
-            ctx.params.output_corr_id = Some(route.clone());
-            assert_eq!(ctx.params.clone().output_corr_id, Some(route.clone()));
+            ctx.params.output_corr_id = route.clone();
+            assert_eq!(ctx.params.clone().output_corr_id, route.clone());
         });
         let handle = fixture.spawn("finish");
         let mut saw_retry = false;
@@ -2454,22 +2066,35 @@ mod tests {
                 panic!("expected invocation output envelope");
             };
             assert_eq!(event.corr_id(), &route);
+            assert_eq!(event.context(), &expected_context, "{event:?}");
             saw_retry =
                 matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("retry:"));
         }
         let successor = sessions.next_session();
         assert_ne!(successor.snapshot().stage_run_id(), route.stage_run_id());
         assert_text(&advance_loop(handle, 3).await.unwrap(), "after retry");
-        assert_eq!(fixture.model.requests().len(), 2);
+        assert_eq!(fixture.model.requests().len(), 3);
         let mut saw_usage = false;
-        let mut saw_text = false;
+        let mut saw_stream_chunk = false;
+        let mut saw_tool_output = false;
+        let mut saw_turn_complete = false;
+        let mut saw_model_call_usage = false;
         for event in drain_events(&mut rx) {
             assert_eq!(event.corr_id(), &route);
+            assert_eq!(event.context(), &expected_context, "{event:?}");
             saw_usage |= matches!(event.kind(), EventKind::TokenUsage { .. });
-            saw_text |= matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("after retry"));
+            saw_stream_chunk |= matches!(event.kind(), EventKind::StreamChunk { text } if text.contains("after retry"));
+            saw_tool_output |= matches!(event.kind(),
+                EventKind::ToolResult { name, output, .. }
+                    if name == "Read" && output.contains("route fixture contents"));
+            saw_turn_complete |= matches!(event.kind(), EventKind::TurnComplete { text, .. } if text.contains("after retry"));
+            saw_model_call_usage |= matches!(event.kind(), EventKind::ModelCallUsage { .. });
         }
-        assert!(saw_text, "retried text must retain the invocation route");
         assert!(saw_usage, "late usage must retain the invocation route");
+        assert!(saw_stream_chunk, "missing retried StreamChunk");
+        assert!(saw_tool_output, "missing successful Read ToolResult");
+        assert!(saw_turn_complete, "missing retried TurnComplete");
+        assert!(saw_model_call_usage, "missing late ModelCallUsage");
     }
 
     fn usage_tokens(usage: &UsageStats) -> [Option<u64>; 5] {
@@ -2682,13 +2307,14 @@ mod tests {
 
     #[tokio::test]
     async fn loop_bash_tool_uses_cwd() {
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("loop_bash_tool_uses_cwd");
+        let (_sub, mut bus_rx) = subscribe_run("loop_bash_tool_uses_cwd");
         fixture.file("marker.txt", "in-worktree");
 
-        let result = fixture
+        let _result = fixture
             .finish_tools("where am i", [bash_call("c1", "pwd; ls")], "saw it")
             .await;
-        let events = result.events.unwrap();
+        let events = drain_kinds(&mut bus_rx);
         let content = first_tool_result(&events);
         assert_contains(content, fixture.path.to_str().unwrap());
         assert_contains(content, "marker.txt");
@@ -2696,54 +2322,79 @@ mod tests {
 
     #[tokio::test]
     async fn loop_filtered_tool_refused() {
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("loop_filtered_tool_refused");
+        let (_sub, mut bus_rx) = subscribe_run("loop_filtered_tool_refused");
         let target = fixture.path.join("must-not-exist.txt");
         fixture.script_tools([write_call("c1", &target, "nope")], "blocked");
         let filter = ["Read".to_string()];
-        let result = fixture
+        let _result = fixture
             .run_with_opts("write", loop_opts(Some(&filter)))
             .await;
         assert!(!target.exists());
-        assert_contains(first_tool_result(&result.events.unwrap()), "unknown tool");
+        assert_contains(first_tool_result(&drain_kinds(&mut bus_rx)), "unknown tool");
         // Denied calls appear in history as tool results.
         fixture.assert_request_text(1, "Write");
     }
 
     #[tokio::test]
-    async fn loop_writes_audit_jsonl() {
-        let mut fixture = LoopFixture::new();
-        let path = fixture.path.clone();
+    async fn sandbox_denial_reaches_tool_result() {
+        let mut fixture = LoopFixture::new().identified("sandbox-denial-tool-result");
+        let (_sub, mut bus_rx) = subscribe_run("sandbox-denial-tool-result");
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("denied.txt");
         fixture
-            .configure(|ctx| *ctx = run_context(Some(path.clone()), Some(path.join("run.jsonl"))));
-        let target = fixture.path.join("out.txt");
-        fixture
-            .finish_tools("write", [write_call("c1", &target, "x")], "ok")
+            .finish_tools(
+                "write outside sandbox",
+                [write_call("denied", &target, "no")],
+                "blocked",
+            )
             .await;
-        let audit = fixture.path.join("run.audit.jsonl");
-        assert!(audit.exists());
-        let entry: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&audit).unwrap()).unwrap();
-        assert_eq!(entry["tool"], "Write");
-        assert_eq!(entry["status"], "ok");
+        assert!(!target.exists());
+        let events = drain_kinds(&mut bus_rx);
+        let output = first_tool_result(&events);
+        assert_contains(output, "sandbox");
+        assert_contains(output, "outside sandbox");
     }
 
     #[tokio::test]
     async fn loop_concurrent_multi_tool_in_one_turn() {
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("loop_concurrent_multi_tool_in_one_turn");
+        let (_sub, mut bus_rx) = subscribe_run("loop_concurrent_multi_tool_in_one_turn");
         let calls = [
             read_call("c1", fixture.file("a.txt", "alpha")),
             read_call("c2", fixture.file("b.txt", "beta")),
         ];
         let result = fixture.finish_tools("read both", calls, "both read").await;
         assert_text(&result, "both read");
-        let events = result.events.unwrap();
-        assert_tool_fields(&events, "tool_use", "id", &["c1", "c2"]);
+        let events = drain_kinds(&mut bus_rx);
+        assert_equals(
+            tool_results(&events).iter().map(|result| result.0),
+            ["c1", "c2"],
+        );
+        assert_equals(
+            tool_results(&events).iter().map(|result| result.1),
+            ["Read", "Read"],
+        );
+        assert_turn_calls(
+            &events,
+            &[
+                format_tool_call_parts(
+                    "Read",
+                    &serde_json::json!({"file_path": fixture.path.join("a.txt")}),
+                ),
+                format_tool_call_parts(
+                    "Read",
+                    &serde_json::json!({"file_path": fixture.path.join("b.txt")}),
+                ),
+            ],
+        );
         assert_result_contents(&events, &["alpha", "beta"]);
     }
 
     #[tokio::test]
     async fn loop_concurrent_mixed_tools_with_failure() {
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("loop_concurrent_mixed_tools_with_failure");
+        let (_sub, mut bus_rx) = subscribe_run("loop_concurrent_mixed_tools_with_failure");
         let write_file = fixture.path.join("out.txt");
         let calls = [
             read_call("r1", fixture.file("readme.txt", "before")),
@@ -2752,22 +2403,51 @@ mod tests {
         ];
         let result = fixture.finish_tools("mix", calls, "done").await;
         assert_text(&result, "done");
-        let events = result.events.unwrap();
-        assert_tool_fields(&events, "tool_use", "name", &["Read", "Write", "Bash"]);
-        assert_result_contents(&events, &["before", "OK", "[exit 1]"]);
-        assert_eq!(
-            captured_content(captured_kind(&events, "tool_result")[1]),
-            "OK"
+        let events = drain_kinds(&mut bus_rx);
+        assert_equals(
+            tool_results(&events).iter().map(|result| result.1),
+            ["Read", "Write", "Bash"],
         );
-        assert_tool_fields(&events, "tool_result", "tool_use_id", &["r1", "w1", "b1"]);
+        assert_result_contents(&events, &["before", "OK", "[exit 1]"]);
+        assert_eq!(tool_results(&events)[1].2, "OK");
+        assert_equals(
+            tool_results(&events).iter().map(|result| result.0),
+            ["r1", "w1", "b1"],
+        );
+        assert_turn_calls(
+            &events,
+            &[
+                format_tool_call_parts(
+                    "Read",
+                    &serde_json::json!({"file_path": fixture.path.join("readme.txt")}),
+                ),
+                format_tool_call_parts(
+                    "Write",
+                    &serde_json::json!({"file_path": write_file, "content": "mixed"}),
+                ),
+                format_tool_call_parts("Bash", &serde_json::json!({"command": "exit 1"})),
+            ],
+        );
         assert_file(&write_file, "mixed");
     }
 
-    fn assert_result_contents(events: &[serde_json::Value], expected: &[&str]) {
-        let results = captured_kind(events, "tool_result");
+    fn assert_turn_calls(events: &[EventKind], expected: &[String]) {
+        // TurnComplete carries ordered display titles, not provider call IDs.
+        let calls = events
+            .iter()
+            .find_map(|event| match event {
+                EventKind::TurnComplete { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .expect("missing tool-call turn completion");
+        assert_eq!(calls, expected);
+    }
+
+    fn assert_result_contents(events: &[EventKind], expected: &[&str]) {
+        let results = tool_results(events);
         assert_eq!(results.len(), expected.len());
         for (result, text) in results.iter().zip(expected) {
-            assert_contains(captured_content(result), text);
+            assert_contains(result.2, text);
         }
     }
 
@@ -2835,7 +2515,8 @@ mod tests {
 
     #[tokio::test]
     async fn completion_nudge_then_done() {
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("completion_nudge_then_done");
+        let (_sub, mut bus_rx) = subscribe_run("completion_nudge_then_done");
         fixture.nudge_budget(1);
         let turns = [
             text_turn("thinking..."),
@@ -2844,20 +2525,16 @@ mod tests {
         let result = fixture.run("do it", turns).await;
         assert_text(&result, "all done");
         assert_eq!(fixture.model.requests().len(), 2);
-        let events = result.events.unwrap();
-        assert!(
-            events.iter().any(|e| e["type"] == "reminder"
-                && e["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("call the Done tool"))),
-            "completion nudge must appear in captured events"
-        );
+        let events = drain_kinds(&mut bus_rx);
+        assert!(events.iter().any(|event| matches!(event, EventKind::LogLine { line, .. } if line.starts_with("empty turn — nudging agent"))));
+        fixture.assert_request_text(1, "call the Done tool");
     }
 
     #[tokio::test]
     async fn mixed_done_with_other_tools_is_rejected() {
         let _env = crate::test_support::EnvGuard::lock();
-        let mut fixture = LoopFixture::new();
+        let mut fixture = LoopFixture::new().identified("mixed_done_with_other_tools_is_rejected");
+        let (_sub, mut bus_rx) = subscribe_run("mixed_done_with_other_tools_is_rejected");
         let target = fixture.path.join("out.txt");
 
         let turns = [
@@ -2871,16 +2548,12 @@ mod tests {
         let result = fixture.run("write", turns).await;
         assert_file(&target, "hello");
         assert_text(&result, "done");
-        let events = result.events.unwrap();
+        let events = drain_kinds(&mut bus_rx);
         assert!(
-            !captured_kind(&events, "tool_result")
+            !tool_results(&events)
                 .iter()
-                .any(|e| captured_id(e) == "done1"),
-            "mixed-turn Done does not produce a captured tool result — the rejection is in history only"
-        );
-        assert!(
-            !events.iter().any(|e| captured_id(e) == "c1"),
-            "mixed-turn Write must not appear in captured events"
+                .any(|result| result.0 == "done1" || result.0 == "c1"),
+            "mixed-turn calls are rejected in history without tool results"
         );
     }
 
@@ -3204,7 +2877,7 @@ mod tests {
         assert!(events.iter().all(|e| !matches!(e, EventKind::Done { .. })));
         assert!(events
             .iter()
-            .any(|e| matches!(e, EventKind::PromptRequest { .. })));
+            .any(|e| matches!(e, EventKind::TokenUsage { .. })));
     }
 
     #[tokio::test]
@@ -3368,7 +3041,11 @@ mod tests {
         // then finishes, parent turn 2 finishes.
         fixture.script([
             scripted_turn([task_call("t1", "Scout", "go")]),
-            scripted_turn([bash_call("call_0", "echo hello-from-child")]),
+            scripted_turn([
+                MockStreamEvent::reasoning("child thinking"),
+                MockStreamEvent::text("child speaking"),
+                bash_call("call_0", "echo hello-from-child"),
+            ]),
             finished_turn("call_1", "child done"),
             finished_turn("t2", "parent done"),
         ]);
@@ -3376,7 +3053,50 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), fixture.finish("go"))
             .await
             .expect("nested Task must not stall on a bounded stream");
+        fn assert_no_dump_files(directory: &std::path::Path) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    assert_no_dump_files(&path);
+                } else {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    assert!(
+                        !(name.ends_with(".jsonl")
+                            && (name.starts_with("stream-") || name.contains(".task."))),
+                        "unexpected stream dump: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert_no_dump_files(&fixture.path);
+
         let events = drain_kinds(&mut bus_rx);
+        first_matching!(events,
+            EventKind::StreamChunk { text } if text == "child speaking" => (),
+            "child prose must use ordinary stream events");
+        first_matching!(events,
+            EventKind::ReasoningChunk { text } if text == "child thinking" => (),
+            "child reasoning must use ordinary stream events");
+        first_matching!(events,
+            EventKind::TurnComplete { text, .. } if text == "child speaking" => (),
+            "child turn must use ordinary completion events");
+
+        let lines = events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::LogLine { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.starts_with("think:") && !line.starts_with("text:")),
+            "reasoning and prose belong only in their structured stream events"
+        );
+        assert!(lines.iter().any(|line| line.starts_with("tool: Bash")));
+        assert!(lines.iter().any(|line| line.starts_with("result:")));
 
         // The child's live Bash output must reach the parent stream, carrying
         // the task-chain prefix rather than the raw provider id.
@@ -3555,3 +3275,6 @@ mod tests {
 
 #[cfg(test)]
 mod input_tests;
+
+#[cfg(test)]
+mod task_corr_tests;

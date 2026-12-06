@@ -41,14 +41,8 @@ pub(crate) async fn run_exec(
     let _attempt = gremlin.state.read_str("attempt");
     let loop_iter = gremlin.loop_iter.clone();
 
-    let msg = format!("[{}] exec: preparing", exec.name);
-    emit_corr_event(
-        &invocation.corr_id(),
-        EventKind::LogLine {
-            id: gremlin.id.to_string(),
-            line: msg,
-        },
-    );
+    let msg = "exec: preparing".to_string();
+    emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
 
     // Compute checkout keys from outputs_map + filepath interpolation map.
     let checkout_keys = collect_checkout_keys(
@@ -86,21 +80,12 @@ pub(crate) async fn run_exec(
     prepared.env = gremlin.env.clone();
     prepared.base_env = gremlin.runtime_config.base_process_env.clone();
     prepared.gremlin_id = Some(gremlin.id.to_string());
-    prepared.output_corr_id = Some(invocation.corr_id());
+    prepared.output_corr_id = invocation.corr_id();
 
     if !prepared.cmds.is_empty() {
-        log::info!(
-            "[{}] exec: running {} command(s)",
-            prepared.name,
-            prepared.cmds.len()
-        );
-        let exec_id = gremlin.id.to_string();
         emit_corr_event(
             &invocation.corr_id(),
-            EventKind::LogLine {
-                id: exec_id.clone(),
-                line: format!("exec {}: streaming output started", prepared.name),
-            },
+            EventKind::info(format!("exec: running {} command(s)", prepared.cmds.len())),
         );
         // `run_shell` runs the commands and hands the result to
         // `process_shell_result`, which is what classifies the exit status: a

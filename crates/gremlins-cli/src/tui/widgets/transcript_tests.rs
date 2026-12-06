@@ -1,5 +1,6 @@
 use super::*;
 use crate::tui::widgets::test_support::*;
+use gremlins::events::{CorrId, EventContext, EventKind};
 
 // Shared prompt/answer/title setup formerly repeated by the reasoning commit,
 // exactly-once, short-display, and FIFO-isolation tests.
@@ -885,7 +886,16 @@ fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() 
         transcript.reconcile_tool_result("c1", "Bash(run)", output);
         transcript.reconcile_tool_result("c1", "Bash(run)", "duplicate");
         transcript.push_tool_output_chunk("c1", "Bash(run)", "late chunk");
-        transcript.push_task_progress("c1", "Scout", "Bash(run)", "", "late", None, None);
+        assert!(transcript.apply_task_event(
+            &CorrId::new().with_task("1.abcd").with_launch("c1"),
+            &EventContext {
+                task_kind: Some("Scout".into()),
+                ..Default::default()
+            },
+            &EventKind::StreamChunk {
+                text: "late".into()
+            },
+        ));
         assert!(transcript.tools.is_empty());
         assert!(transcript.tool_calls_by_id.is_empty());
         transcript.reconcile_tool_calls(&["Bash(run)".into()]);
@@ -920,24 +930,6 @@ fn empty_authoritative_tool_result_preserves_chunk_history() {
         lines,
         vec!["◆ Bash(run)", "    retained partial", "◆ Read(file)"]
     );
-}
-
-#[test]
-fn authoritative_task_result_preserves_progress_title_not_progress_body() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_task_progress(
-        "t1",
-        "Scout",
-        "Task(find)",
-        "thinking",
-        "progress",
-        None,
-        None,
-    );
-    let title = transcript.tools["t1"].title().unwrap().to_string();
-    transcript.reconcile_tool_result("t1", "Task(find)", "final answer");
-    let lines: Vec<String> = transcript_rows(&transcript);
-    assert_eq!(lines, vec![format!("◆ {title}"), "    final answer".into()]);
 }
 
 #[test]

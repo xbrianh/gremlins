@@ -17,6 +17,7 @@ use super::ChatGptBackend;
 use crate::clients::backend::{Backend, RunParams};
 use crate::clients::chatgpt_auth::{store_dir, ACCESS_TOKEN_ENV};
 use crate::clients::interactive::InteractiveSession;
+use crate::events::CorrId;
 use crate::test_support::EnvGuard;
 
 const TASK_SPEC: &str = "chatgpt/gpt-5.3-codex";
@@ -76,7 +77,7 @@ async fn run(backend: &dyn Backend, cwd: &Path) {
         prompt: prompt.into(),
         prepopulated_conversation: crate::conversation::new_blank_conversation(prompt, false, None),
         cwd: Some(cwd.to_owned()),
-        ..RunParams::empty()
+        ..RunParams::empty(CorrId::new().with_run("chatgpt-run-test"))
     };
     let completed = tokio::time::timeout(
         Duration::from_secs(10),

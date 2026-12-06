@@ -4,7 +4,7 @@ use super::{
     transport::ReplyEnvelope,
     DaemonSession, Execution, SessionEvent, SessionRequest,
 };
-use gremlins::events::EventKind;
+use gremlins::events::{CorrId, EventKind};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -39,7 +39,10 @@ impl Reader {
 impl Opening {
     fn accept(self, run: &str) -> Reader {
         assert_eq!(self.session, "owner");
-        assert_eq!(self.request, json!({"op":"watch", "scope":"run", "id":run}));
+        assert_eq!(
+            self.request,
+            json!({"op":"watch", "corr":gremlins::events::CorrId::new().with_run(run).to_string()})
+        );
         let (tx, rx) = mpsc::channel(16);
         let task = tokio::spawn(std::future::pending());
         let reader = Reader {
@@ -109,16 +112,24 @@ impl Fixture {
     }
     async fn chunk(&mut self, reader: &mpsc::Sender<Value>, run: &str, turn: &str) {
         reader
-            .send(json!({"type":"stream_chunk", "text":"early", "run_id":run,
-            "stage_type":"agent", "stage_run_id":"execution", "correlation_turn":turn,
-            "turn":"lower-priority", "chat_turn":"lowest-priority"}))
+            .send(
+                json!({"ts":1, "seq":1, "corr_id":format!("r:{run}:x:execution:q:{turn}:y:agent"),
+                "event":{"type":"stream_chunk", "text":"early"}}),
+            )
             .await
             .unwrap();
-        let SessionEvent::Chat((event, actual_turn, execution)) = self.event().await else {
+        let SessionEvent::Chat((event, actual_turn, execution, context)) = self.event().await
+        else {
             unreachable!()
         };
         assert!(matches!(event, EventKind::StreamChunk { text } if text == "early"));
         assert_eq!(actual_turn.as_deref(), Some(turn));
+        let context = context.unwrap();
+        assert_eq!(
+            context.corr_id.to_string(),
+            format!("r:{run}:x:execution:q:{turn}:y:agent")
+        );
+        assert_eq!(context.context, gremlins::events::EventContext::default());
         let Some(super::ChatRoute::Execution(execution)) = execution else {
             panic!("expected execution route")
         };
@@ -166,21 +177,19 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
             .unwrap();
         assert!(matches!(f.event().await,
             SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
-                Some(super::ChatRoute::Discontinuity { run_id }))) if run_id == "reserved"));
+                Some(super::ChatRoute::Discontinuity { run_id }), None)) if run_id == "reserved"));
     }
     reader
-        .send(json!({"type":"done", "run_id":"other", "text":"foreign"}))
+        .send(json!({"ts":1, "seq":1, "corr_id":"r:other", "event":{"type":"stream_chunk", "text":"foreign"}}))
         .await
         .unwrap();
     reader
-        .send(
-            json!({"type":"stream_chunk", "text":"fallback", "run_id":"reserved",
-        "turn":"one"}),
-        )
+        .send(json!({"ts":1, "seq":1, "corr_id":"r:reserved:q:one",
+                "event":{"type":"stream_chunk", "text":"fallback"}}))
         .await
         .unwrap();
     assert!(matches!(f.event().await,
-        SessionEvent::Chat((EventKind::StreamChunk { text }, Some(turn), _))
+        SessionEvent::Chat((EventKind::StreamChunk { text }, Some(turn), _, Some(_)))
         if text == "fallback" && turn == "one"));
     assert!(!first.is_finished());
     ack(reply, "reserved");
@@ -220,7 +229,7 @@ async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity()
             .try_send(SessionEvent::Raw(json!({"type":"filler"})))
             .unwrap();
     }
-    old.send(json!({"type":"stream_chunk", "text":"obsolete", "run_id":"reserved"}))
+    old.send(json!({"ts":1, "seq":1, "corr_id":"r:reserved", "event":{"type":"stream_chunk", "text":"obsolete"}}))
         .await
         .unwrap();
     ack(reply, "confirmed");
@@ -286,7 +295,7 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
     let mut f = Fixture::new();
     let id = f
         .session
-        .open_watch_async(json!("watch"), "run".into(), None, None);
+        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
     let opening = bounded(f.opens.recv()).await.unwrap();
     bounded(f.session.close_subscription(id)).await;
     assert!(opening.reply.is_closed());
@@ -295,10 +304,10 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
 
     let id = f
         .session
-        .open_watch_async(json!("watch"), "run".into(), None, None);
+        .open_watch_async(json!("watch"), CorrId::new().with_run("run"));
     let opening = bounded(f.opens.recv()).await.unwrap();
     let (tx, rx) = mpsc::channel(2);
-    tx.send(json!({"type":"stream_chunk", "run_id":"run", "text":"hello"}))
+    tx.send(json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stream_chunk", "text":"hello"}}))
         .await
         .unwrap();
     opening
@@ -312,7 +321,7 @@ async fn subscription_handshake_cancellation_ordering_and_errors() {
     bounded(f.session.close_subscription(id)).await;
     let failed = f
         .session
-        .open_watch_async(json!("bad"), "run".into(), None, None);
+        .open_watch_async(json!("bad"), CorrId::new().with_run("run"));
     bounded(f.opens.recv())
         .await
         .unwrap()

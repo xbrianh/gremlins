@@ -16,10 +16,10 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | File | Role |
 |---|---|
 | `mod.rs` | Hub: module declarations, accept loop (`run_supervisor`, `handle_connection`), `dispatch_op`, `ok_response`/`error_response`, and all pub(crate) re-exports. |
-| (event bus) | `gremlins-magic-bus` supplies generic `Bus<P>` primitives. `gremlins::events` owns `EventKind`, the global `Bus<EventKind>`, `init_bus`, `start_log_forwarder`, subscription helpers, emitters, and usage stats. |
+| (event bus) | `gremlins-magic-bus` supplies generic `Bus<P>` primitives. `gremlins::events` owns `EventKind`, the global `Bus<EventKind>`, `init_bus`, subscription helpers, emitters, and usage stats. |
 | `connection.rs` | Supervisor-local `SharedWriter` socket writes and closure-based `ConnectionGuard` connection accounting. |
 | `rpc.rs` | `ReplyWriter`: request-local reply correlation over `connection.rs`'s `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
-| `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, `reap_client_for`, and `LogRelay`. |
+| `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, and `reap_client_for`. |
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
 | `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
@@ -37,8 +37,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 ### Daemon lifecycle
 
 1. `gremlins serve` calls `run_supervisor`, which binds the Unix-domain
-   socket, initializes the event bus and connection counter, explicitly calls
-   `gremlins::events::start_log_forwarder`, and enters the accept loop.
+   socket, initializes the event bus and connection counter, and enters the accept loop.
 2. Each connection spawns `handle_connection`, which reads JSON-line
    requests, dispatches via `dispatch_op`, and writes JSON-line responses.
 3. Session-bearing connections (`handle_session_main`) additionally spawn
@@ -135,8 +134,8 @@ without creating a run. Closed/torn-down sessions reject replacement.
   Chat input requires the trusted owning session, not a request-supplied session id.
 - **The domain event bus is global.** `gremlins::events::init_bus` constructs a
   single `Bus<EventKind>` on first access without starting background tasks.
-  Subscribers filter by run id via `subscribe_run`. `start_log_forwarder` is
-  explicit; production callers are only daemon supervisor startup and `drag::run`.
+  Subscribers filter by run id via `subscribe_run`. Log lines carry an explicit
+  severity; the event layer does not forward them into the `log` crate.
   The generic `gremlins-magic-bus` crate has no singleton policy.
 
 ## Where to look for…
@@ -145,7 +144,7 @@ without creating a run. Closed/torn-down sessions reject replacement.
 |---|---|
 | Add a new op handler | Add a function in the appropriate `ops/` sub-module, wire it in `dispatch_op` (`mod.rs`). |
 | Change child launch/stop | `run_registry.rs::RunRegistry::launch_child` / `stop_and_reap` |
-| Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, `start_log_forwarder`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
+| Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
 | Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |
 | Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input`, `run_registry.rs::ControllerClaim` |

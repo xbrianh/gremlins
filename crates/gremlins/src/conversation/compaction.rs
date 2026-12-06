@@ -14,6 +14,7 @@ use rig_core::completion::Message;
 use serde::Serialize;
 
 use crate::clients::protocol::CompactionBlock;
+use crate::events::CorrId;
 
 /// Compute a cut index so `to_compact = &history[..cut]` and
 /// `kept = &history[cut..]`. The cut lands on a completed-turn boundary:
@@ -275,6 +276,7 @@ pub(crate) async fn run_local_compaction(
     to_compact: &[Message],
     instructions: Option<&str>,
     system_prompt: Option<&str>,
+    corr_id: &CorrId,
 ) -> Option<(Message, Option<u64>, Option<u64>)> {
     let summarization_instructions = instructions.unwrap_or(DEFAULT_LOCAL_COMPACTION_PROMPT);
 
@@ -312,6 +314,7 @@ pub(crate) async fn run_local_compaction(
         LOCAL_COMPACTION_PROMPT,
         preamble,
         Some(LOCAL_COMPACTION_MAX_TOKENS),
+        corr_id,
     )
     .await
     {
@@ -380,7 +383,80 @@ fn summary_looks_truncated(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::completion::message::{AssistantContent, AssistantMessage, Text, UserContent};
+    use crate::clients::{
+        agent::scripted::{scripted_turn, Scripted},
+        backend::{Backend, ClientError, RunParams},
+        protocol::CompletedRun,
+        InteractiveSession,
+    };
+    use rig_core::{
+        completion::message::{AssistantContent, AssistantMessage, Text, UserContent},
+        driver::DynModel,
+        operation::Completion,
+        test_utils::MockStreamEvent,
+    };
+
+    #[async_trait::async_trait]
+    impl Backend for Scripted {
+        async fn run(
+            &self,
+            _: RunParams,
+            _: InteractiveSession,
+        ) -> Result<CompletedRun, ClientError> {
+            panic!("local compaction uses make_model, not Backend::run")
+        }
+
+        fn model(&self) -> &str {
+            "local-compaction-test"
+        }
+
+        fn build_model(&self, _: &str) -> Option<DynModel<Completion>> {
+            Some(self.clone().erase(self.model()))
+        }
+
+        fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+            Some(Default::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn real_local_compaction_usage_retains_caller_corr_id() {
+        use crate::events::{CorrId, EventKind};
+        let corr_id = CorrId::new()
+            .with_run(uuid::Uuid::new_v4().to_string())
+            .with_stage("implement")
+            .with_stage_run_id("local-compaction-owner")
+            .with_attempt(2)
+            .with_turn(7)
+            .with_turn_token("caller-turn");
+        let spec = format!("model://anthropic/{}", corr_id.run().unwrap());
+        let backend = std::sync::Arc::new(Scripted::new([scripted_turn([MockStreamEvent::text(
+            "A complete local summary.",
+        )])]));
+        crate::clients::client::install_test_backend(&spec, backend);
+        let run_prefix = CorrId::new().with_run(corr_id.run().unwrap());
+        let mut subscriptions =
+            [run_prefix.clone(), run_prefix.with_stage("implement")].map(|prefix| {
+                crate::events::init_bus()
+                    .subscribe(gremlins_magic_bus::SubscriberRegistration::lossless(prefix))
+                    .unwrap()
+            });
+        let history = [Message::user("Summarize this history.")];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_local_compaction(&spec, &history, None, None, &corr_id),
+        )
+        .await
+        .expect("real local compaction must finish")
+        .expect("real local compaction must succeed");
+        for (_subscription, receiver) in &mut subscriptions {
+            let mut usage = std::iter::from_fn(|| receiver.try_recv().ok())
+                .filter(|event| matches!(event.kind(), EventKind::ModelCallUsage { .. }))
+                .peekable();
+            assert!(usage.peek().is_some(), "missing run/stage usage");
+            assert!(usage.all(|event| event.corr_id() == &corr_id));
+        }
+    }
 
     /// Build a simple user message with one text block.
     fn user_msg<S: Into<String>>(s: S) -> Message {

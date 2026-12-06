@@ -44,9 +44,18 @@ impl<P> Subscription<P> {
 
 struct BusState<P> {
     subscribers: Vec<Subscription<P>>,
+    last_seq: u64,
 }
 
 impl<P> BusState<P> {
+    fn stamp(&mut self, event: &mut DispatchEvent<P>) {
+        self.last_seq = self
+            .last_seq
+            .checked_add(1)
+            .expect("bus sequence exhausted");
+        event.set_seq(self.last_seq);
+    }
+
     // Return ownership so filters and mailboxes are destroyed after unlocking.
     fn remove(&mut self, id: u64) -> Option<Subscription<P>> {
         let index = self.subscribers.iter().position(|entry| entry.id == id)?;
@@ -84,6 +93,7 @@ impl<P: Clone + Send + 'static> Bus<P> {
         Self {
             state: Arc::new(Mutex::new(BusState {
                 subscribers: Vec::new(),
+                last_seq: 0,
             })),
             next_id: AtomicU64::new(1),
         }
@@ -145,10 +155,13 @@ impl<P: Clone + Send + 'static> Bus<P> {
         drop(removed);
     }
 
+    /// Assign a bus-local sequence under the routing lock, even without matches.
+    /// Every matching subscriber receives the same sequence and context.
     /// Fan out synchronously. Never blocks; backpressured subscribers drop
     /// events when full. This is the path for log-shaped records.
-    pub fn emit(&self, event: DispatchEvent<P>) {
-        let state = self.state.lock().expect("bus state poisoned");
+    pub fn emit(&self, mut event: DispatchEvent<P>) {
+        let mut state = self.state.lock().expect("bus state poisoned");
+        state.stamp(&mut event);
         for subscription in &state.subscribers {
             if subscription.matches(&event) {
                 subscription.mailbox.try_send(event.clone());
@@ -165,9 +178,10 @@ impl<P: Clone + Send + 'static> Bus<P> {
     /// resumed tasks can send out of order when multiple permits are available.
     /// Cancellation can drop pending bounded deliveries.
     /// Direct `Subscriber::send` calls bypass this bus ordering contract.
-    pub async fn emit_async(&self, event: DispatchEvent<P>) {
+    pub async fn emit_async(&self, mut event: DispatchEvent<P>) {
         let pending = {
-            let state = self.state.lock().expect("bus state poisoned");
+            let mut state = self.state.lock().expect("bus state poisoned");
+            state.stamp(&mut event);
             let mut pending = Vec::new();
             let waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&waker);
@@ -222,7 +236,7 @@ mod tests {
     async fn producer_stage_type_survives_live_prefix_routing() {
         let bus = Bus::new();
         let base = CorrId::new()
-            .with_run("parent:child")
+            .with_run("parent.child")
             .with_stage("build")
             .with_stage_run_id("exec");
         // Ordinary payloads need no invocation boundaries. Metadata is per event:
@@ -269,7 +283,7 @@ mod tests {
             let ids = [
                 base.clone(),
                 CorrId::new()
-                    .with_run("parent:child")
+                    .with_run("parent.child")
                     .with_stage("build")
                     .with_stage_run_id("exec"),
                 base.clone().with_run("parentish"),
@@ -304,7 +318,7 @@ mod tests {
                         bus.emit(event.clone());
                     }
                 }
-                // Only the first two match: parent and parent:child share the exact
+                // Only the first two match: parent and parent.child share the exact
                 // build/exec stage identity. parentish is not a run descendant;
                 // test and exec:child differ from the exact stage/stage-run filters,
                 // and the unscoped event has no matching run.
@@ -400,6 +414,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_routing_uses_only_dot_boundaries_and_keeps_colons_opaque() {
+        for asynchronous in [false, true] {
+            for policy in 0..3 {
+                let bus = Bus::new();
+                let mut subscriptions: Vec<_> = ["parent", "parent:child", "parent.child"]
+                    .into_iter()
+                    .map(|run| {
+                        let prefix = CorrId::new().with_run(run);
+                        let registration = match policy {
+                            0 => SubscriberRegistration::lossless(prefix),
+                            1 => SubscriberRegistration::backpressured(prefix, 16),
+                            _ => SubscriberRegistration::lag_tolerant(prefix, 16),
+                        };
+                        bus.subscribe(registration).unwrap()
+                    })
+                    .collect();
+                let runs = [
+                    "parent",
+                    "parent.child",
+                    "parent.child.grand",
+                    "parent:child",
+                    "parent:child.grand",
+                    "parent:child:grand",
+                    "parentish",
+                    "parent.child:grand",
+                    "parent:childish",
+                ];
+                for (index, run) in runs.into_iter().enumerate() {
+                    let event =
+                        DispatchEvent::new(CorrId::new().with_run(run), Payload(index as u64));
+                    if asynchronous {
+                        bus.emit_async(event).await;
+                    } else {
+                        bus.emit(event);
+                    }
+                }
+                // Colons are literal: exact colon values and their dot descendants
+                // route, but neither colon extensions nor partial values do.
+                let expected: &[&[u64]] = &[&[0, 1, 2, 7], &[3, 4], &[1, 2]];
+                for ((_, rx), expected) in subscriptions.iter_mut().zip(expected) {
+                    for value in *expected {
+                        assert_eq!(rx.try_recv().unwrap().kind(), &Payload(*value));
+                    }
+                    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stage_run_filters_route_exactly_without_changing_run_filters() {
         for asynchronous in [false, true] {
             let bus: Bus<Payload> = Bus::new();
@@ -417,7 +481,7 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
-            let base = CorrId::new().with_run("parent:child").with_stage("build");
+            let base = CorrId::new().with_run("parent.child").with_stage("build");
             let events = [
                 base.clone().with_stage_run_id("exec"),
                 base.clone().with_stage_run_id("exec:child"),

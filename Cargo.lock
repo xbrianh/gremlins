@@ -1260,6 +1260,7 @@ dependencies = [
  "crossterm",
  "env_logger",
  "gremlins",
+ "gremlins-magic-bus",
  "json5",
  "libc",
  "log",

@@ -1,11 +1,11 @@
 # clients/tools/ — agent tool invocation framework
 
 The tools module is the dispatch and containment layer for every agent-side
-tool call. It owns gate/validate/audit/dispatch, the `ToolHandler` trait,
+tool call. It owns gate/validate/dispatch, the `ToolHandler` trait,
 the handler registry, and the per-tool sandbox enforcement. The module is
 structured so that the runtime (AgentLoopRuntime, ToolOutcome, sandbox
-mode) is cleanly separated from dispatch policy (filtering, capping,
-auditing) and from individual tool implementations (in `handlers/`).
+mode) is cleanly separated from dispatch policy (filtering, capping) and
+from individual tool implementations (in `handlers/`).
 
 ## File map
 
@@ -14,14 +14,14 @@ auditing) and from individual tool implementations (in `handlers/`).
 | `mod.rs` | Module declarations and crate-internal re-exports. Centralizes the public surface the agent loop and executor consume. |
 | `defaults.rs` | Global `ToolRegistry` singleton (`OnceLock`), plus forwarding helpers (`max_per_message`, `display_truncation`, `is_completion`, `title_detail`, `title_uses_secondaries`, `secondary_args`) that look up a tool by name and delegate to its trait method. |
 | `definitions.rs` | Produces model-facing `ToolDefinition` JSON schemas from `ToolSpec` tables. Handles tool filtering, skills-gated omission, and the `{TASK_MAX_PER_TURN}` / `{MAX_CONCURRENT_TOOLS}` placeholder substitution. |
-| `dispatch.rs` | The main tool-call pipeline: `invoke_with_conversation` is the single entry point. Sequence: skills-gated gate → tool-filter gate → JSON parse → handler auto-repair → schema validation → sandbox check → handler invoke → audit write → output cap. |
+| `dispatch.rs` | The main tool-call pipeline: `invoke_with_conversation` is the single entry point. Sequence: skills-gated gate → tool-filter gate → JSON parse → handler auto-repair → schema validation → sandbox check → handler invoke → output cap. |
 | `registry.rs` | `ToolHandler` trait (the interface every handler implements) and `ToolRegistry` (name→handler map). Also contains presentation helpers (`str_detail`, `push_u64_arg`, `push_str_arg`) shared by handlers and the agent loop. |
-| `runtime.rs` | `ToolOutcome` (prose text + optional structured exit code), `SandboxMode` (Roots vs AllowAll), `AgentLoopRuntime` (the per-stage context: cwd, env, sandbox, audit log, tool filter, task callback, telemetry channels, skills, id prefix, log channel), `AgentLoopTelemetry` (stream events + live tool-output sender), `ToolOutputLine` (one live-display chunk), and `TaskFn` (the callback type for spawning nested agent loops). |
-| `sandbox.rs` | Path containment enforcement. `check_tool` delegates per-tool sandbox checks to each handler via `sandbox_check()`. `bash_check` does pre-flight static analysis of shell commands — it splits on `;`/`&&`/`||`, tracks simulated `cd` state, strips heredocs and subshells, and validates every path-looking token against canonical containment roots. Also contains the audit logging path (`audit_log_path`), the audit entry writer, and the `check_ln_symlink` defense-in-depth check. |
+| `runtime.rs` | `ToolOutcome` (prose text + optional structured exit code), `SandboxMode` (Roots vs AllowAll), `AgentLoopRuntime` (the per-stage context: cwd, env, sandbox, tool filter, task callback, telemetry channels, skills, id prefix, log channel), `AgentLoopTelemetry` (stream events + live tool-output sender), `ToolOutputLine` (one live-display chunk), and `TaskFn` (the callback type for spawning nested agent loops). |
+| `sandbox.rs` | Path containment enforcement. `check_tool` delegates per-tool sandbox checks to each handler via `sandbox_check()`. `bash_check` does pre-flight static analysis of shell commands — it splits on `;`/`&&`/`||`, tracks simulated `cd` state, strips heredocs and subshells, and validates every path-looking token against canonical containment roots. Also contains the `check_ln_symlink` defense-in-depth check. |
 | `schema.rs` | Argument validation. `validate_tool_args` checks required fields and types against each tool's `ToolSpec` parameter schema, plus Edit-nested constraints (non-empty edits array, no legacy `replacement`, required `old_string`/`new_string`, integer scope fields). |
 | `tool_specs.rs` | `ToolSpec` and `FieldSpec` tables — the single source of truth for every tool's name, description, parameter names/types/descriptions/requiredness, and per-field validation flags. Also `ToolMode` (Full vs NoTools), `MAX_CONCURRENT_TOOLS` (8), `TASK_MAX_PER_TURN` (8), and `always_available()` (Task + Done). |
-| `util.rs` | Small helpers: `preview_str` (display escaping), `result_status` (ok/error classification for audit), `blocking_string` (spawn_blocking wrapper), `parse_args` (JSON parse with error message), `req_str` (required string field extraction), `truncate_to_bytes` (UTF-8-safe truncation). |
-| `tests.rs` | Integration tests covering the full dispatch pipeline: tool filtering, sandbox enforcement, output capping, audit logging, argument validation, Bash streaming/timeout/sandbox, Grep/Glob context behavior, and the Edit batched-edit machinery. |
+| `util.rs` | Small helpers: `preview_str` (display escaping), `blocking_string` (spawn_blocking wrapper), `parse_args` (JSON parse with error message), `req_str` (required string field extraction), `truncate_to_bytes` (UTF-8-safe truncation). |
+| `tests.rs` | Integration tests covering the full dispatch pipeline: tool filtering, sandbox enforcement, output capping, argument validation, Bash streaming/timeout/sandbox, Grep/Glob context behavior, and the Edit batched-edit machinery. |
 
 ## Architecture
 
@@ -35,8 +35,7 @@ Every tool call flows through `dispatch::invoke_with_conversation`:
 2. **Tool-filter gate** — when `allowed_tools` is set, only explicitly listed
    tools pass. `always_available` (Task, Done),
    and skills-gated-in-skills-session bypass the filter.
-3. **JSON parse** — parse args; invalid JSON returns an error and writes an
-   audit entry.
+3. **JSON parse** — parse args; invalid JSON returns an error.
 4. **Auto-repair** — handlers with `repair_args()` get a chance to fix common
    argument malformations before validation (only Edit implements this).
 5. **Schema validation** — `validate_tool_args` checks required fields and
@@ -47,9 +46,7 @@ Every tool call flows through `dispatch::invoke_with_conversation`:
    splitting, cd tracking, path-token validation).
 7. **Handler invoke** — the handler's `invoke()` runs the tool. Fan-out tools
    (Task) receive the parent conversation for seeding child loops.
-8. **Audit** — writes a JSONL entry with timestamp, tool name, key argument,
-   and ok/error status.
-9. **Output cap** — for tools with `output_cap() == true` (Read, Bash, Grep,
+8. **Output cap** — for tools with `output_cap() == true` (Read, Bash, Grep,
    Glob, Landscape, WebSearch), the output is truncated to
    `max_tool_output_bytes()` with a per-tool marker suffix if it exceeds the
    budget.
@@ -105,8 +102,6 @@ compatibility with the old hand-written schema.
   completion detection, fan-out capping, display truncation, and filter
   bypass all use trait hooks, not name comparisons. When a tool is filtered
   out, the model sees "unknown tool", not a mode-revealing message.
-- **Audit is best-effort.** The audit log is written under an `Arc<Mutex<()>>`
-  and the write is skipped (not panicked) if the mutex is poisoned.
 - **Sandbox roots are canonicalized once per check.** `bash_check` resolves
   roots once at the top and reuses them for every token.
 - **Output capping is per-tool.** `Edit`, `Write`, `Done`, `Task`,

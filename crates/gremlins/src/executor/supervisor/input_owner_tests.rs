@@ -64,7 +64,7 @@ impl Fixture {
             .unwrap()
     }
     fn request(&self) -> Value {
-        json!({"op":"input", "id":"owner", "stage":"build", "stage_run_id":"execution", "req_id":"bind"})
+        json!({"op":"input", "target":"r:owner:s:build:x:execution", "nonce":7, "req_id":"bind"})
     }
 }
 
@@ -311,7 +311,10 @@ async fn detach_releases_controller_before_original_receipt_settles() {
         })
         .await;
     });
-    assert_eq!(frames.recv().await.unwrap()["type"], "input_bound");
+    assert_eq!(
+        frames.recv().await.unwrap(),
+        json!({"type":"input_bound", "target":"r:owner:s:build:x:execution", "req_id":"bind"})
+    );
     for command in [
         json!({"cmd":"message","req_id":"fix","text":"correct"}),
         json!({"cmd":"detach"}),

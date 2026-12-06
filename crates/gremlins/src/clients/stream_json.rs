@@ -1,5 +1,7 @@
 use serde_json::Value;
 
+use crate::events::LogLevel;
+
 /// Parse a stream-json line and extract state updates.
 /// Returns None if the line is not valid JSON or not a relevant event.
 pub(crate) fn decode_line(line: &[u8]) -> Option<Value> {
@@ -44,26 +46,16 @@ pub(crate) struct StreamState {
     pub(crate) api_error_status: Option<i32>,
 }
 
-/// Emit a stream-json event to stderr (via `log`).
-/// When `on_log` is provided, it is also called with each formatted log line.
+/// Emit formatted stream-json lines through `on_log`, falling back to the logger.
 /// The caller owns bus emission and captures the producer's stage run identity.
-pub(crate) fn emit_event(
-    prefix: &str,
-    evt: &Value,
-    on_log: Option<&(dyn Fn(String) + Send + Sync)>,
-) {
+pub(crate) fn emit_event(evt: &Value, on_log: Option<&(dyn Fn(LogLevel, String) + Send + Sync)>) {
     use super::format::trunc;
 
-    let log_info = |msg: String| {
-        log::info!("{msg}");
+    let log_line = |level: LogLevel, msg: String| {
         if let Some(ref cb) = on_log {
-            cb(msg);
-        }
-    };
-    let log_warn = |msg: String| {
-        log::warn!("{msg}");
-        if let Some(ref cb) = on_log {
-            cb(msg);
+            cb(level, msg);
+        } else {
+            log::log!(log::Level::from(level), "{msg}");
         }
     };
 
@@ -72,13 +64,9 @@ pub(crate) fn emit_event(
     match evt_type {
         "system" => {
             if evt.get("subtype").and_then(|v| v.as_str()) == Some("init") {
-                let model = evt.get("model").and_then(|v| v.as_str()).unwrap_or("?");
                 let cwd = evt.get("cwd").and_then(|v| v.as_str()).unwrap_or("?");
-                let msg = format!(
-                    "{}using client model={} cwd={} reasoning_effort={}",
-                    prefix, model, cwd, "default"
-                );
-                log_info(msg);
+                let msg = format!("using client cwd={cwd} reasoning_effort=default");
+                log_line(LogLevel::Info, msg);
             }
         }
         "assistant" => {
@@ -91,19 +79,19 @@ pub(crate) fn emit_event(
                     match c.get("type").and_then(|v| v.as_str()) {
                         Some("text") => {
                             let text = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            let msg = format!("{}text: {}", prefix, trunc(text, 200));
-                            log_info(msg);
+                            let msg = format!("text: {}", trunc(text, 200));
+                            log_line(LogLevel::Info, msg);
                         }
                         Some("thinking") => {
                             let thinking = c.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
-                            let msg = format!("{}think: {}", prefix, trunc(thinking, 200));
-                            log_info(msg);
+                            let msg = format!("think: {}", trunc(thinking, 200));
+                            log_line(LogLevel::Info, msg);
                         }
                         Some("tool_use") => {
                             let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                             let arg = tool_arg(c);
-                            let msg = format!("{}tool: {} {}", prefix, name, trunc(&arg, 200));
-                            log_info(msg);
+                            let msg = format!("tool: {} {}", name, trunc(&arg, 200));
+                            log_line(LogLevel::Info, msg);
                         }
                         _ => {}
                     }
@@ -121,11 +109,11 @@ pub(crate) fn emit_event(
                         let is_error = c.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                         let body = tool_result_body(c.get("content").unwrap_or(&Value::Null));
                         if is_error {
-                            let msg = format!("{}result ERROR: {}", prefix, trunc(&body, 200));
-                            log_warn(msg);
+                            let msg = format!("result ERROR: {}", trunc(&body, 200));
+                            log_line(LogLevel::Warn, msg);
                         } else {
-                            let msg = format!("{}result: {}", prefix, trunc(&body, 200));
-                            log_info(msg);
+                            let msg = format!("result: {}", trunc(&body, 200));
+                            log_line(LogLevel::Info, msg);
                         }
                     }
                 }
@@ -142,8 +130,8 @@ pub(crate) fn emit_event(
                 .get("num_turns")
                 .and_then(|v| v.as_i64())
                 .map_or("?".to_string(), |t| t.to_string());
-            let msg = format!("{prefix}final: subtype={subtype} turns={turns} cost={cost_str}");
-            log_info(msg);
+            let msg = format!("final: subtype={subtype} turns={turns} cost={cost_str}");
+            log_line(LogLevel::Info, msg);
         }
         _ => {}
     }
@@ -188,7 +176,7 @@ mod tests {
     #[test]
     fn forwards_each_formatted_line_to_the_producer_callback() {
         let lines = Mutex::new(Vec::new());
-        let on_log = |line| lines.lock().unwrap().push(line);
+        let on_log = |level, line| lines.lock().unwrap().push((level, line));
         for evt in [
             serde_json::json!({"type": "system", "subtype": "init", "model": "model", "cwd": "/work"}),
             serde_json::json!({"type": "assistant", "message": {"content": [
@@ -197,21 +185,29 @@ mod tests {
                 {"type": "tool_use", "name": "Read", "input": {"file_path": "file.rs"}}
             ]}}),
             serde_json::json!({"type": "user", "message": {"content": [
-                {"type": "tool_result", "is_error": true, "content": "failed"}
+                {"type": "tool_result", "is_error": true, "content": "failed"},
+                {"type": "tool_result", "content": "ok"}
             ]}}),
             serde_json::json!({"type": "result", "subtype": "success", "num_turns": 1, "total_cost_usd": 0.5}),
         ] {
-            emit_event("[run] ", &evt, Some(&on_log));
+            emit_event(&evt, Some(&on_log));
         }
         assert_eq!(
             *lines.lock().unwrap(),
             [
-                "[run] using client model=model cwd=/work reasoning_effort=default",
-                "[run] text: hello",
-                "[run] think: consider",
-                "[run] tool: Read file.rs",
-                "[run] result ERROR: failed",
-                "[run] final: subtype=success turns=1 cost=0.5",
+                (
+                    LogLevel::Info,
+                    "using client cwd=/work reasoning_effort=default".into()
+                ),
+                (LogLevel::Info, "text: hello".into()),
+                (LogLevel::Info, "think: consider".into()),
+                (LogLevel::Info, "tool: Read file.rs".into()),
+                (LogLevel::Warn, "result ERROR: failed".into()),
+                (LogLevel::Info, "result: ok".into()),
+                (
+                    LogLevel::Info,
+                    "final: subtype=success turns=1 cost=0.5".into()
+                ),
             ]
         );
     }

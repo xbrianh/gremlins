@@ -1,7 +1,7 @@
 //! Headless tests; included as a child of `request_usage` by the parent module.
 use super::*;
 use crate::clients::backends::anthropic::capture_compaction;
-use crate::events::{subscribe_run, ReceiverHalf, TryRecvError};
+use crate::events::{subscribe_run, CorrId, EventContext, ReceiverHalf, TryRecvError};
 use futures::{stream, StreamExt};
 use rig_core::message::Origin;
 use rig_core::streaming::Relayed;
@@ -33,7 +33,12 @@ fn done(corr: &CorrId, chain: &str, response: CompletionResponse) -> UsageStream
             "headless",
             Box::pin(stream::iter([Ok(Relayed::Done(Arc::new(response)))])),
         ),
-        RequestUsage::new(corr, "provider", "model", chain),
+        RequestUsage::new(
+            &EventRoute::new(corr.clone(), EventContext::default()),
+            "provider",
+            "model",
+            chain,
+        ),
     )
 }
 
@@ -57,10 +62,46 @@ fn published_for_case(
 }
 
 #[test]
+fn request_context_survives_drop_for_completion_and_compaction() {
+    for compaction in [false, true] {
+        let corr = corr();
+        let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
+        let context = EventContext {
+            model: Some("selected-model".into()),
+            task_kind: Some("Implement".into()),
+        };
+        let route = EventRoute::new(corr.clone(), context.clone());
+        let mut owner = RequestUsage::new(&route, "provider", "selected-model", "child");
+        drop(route);
+        if compaction {
+            owner.mark_compaction();
+        }
+        drop(owner);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.corr_id(), &corr);
+        assert_eq!(event.context(), &context);
+        let EventKind::ModelCallUsage { usage } = event.into_kind() else {
+            panic!("expected request accounting");
+        };
+        assert_eq!(usage.model, "selected-model");
+        assert_eq!(
+            usage.request_kind,
+            if compaction { "compaction" } else { "" }
+        );
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn compaction_cancelled_before_response_keeps_request_kind() {
     let corr = corr();
     let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let mut owner = RequestUsage::new(&corr, "anthropic", "model", "");
+    let mut owner = RequestUsage::new(
+        &EventRoute::new(corr.clone(), EventContext::default()),
+        "anthropic",
+        "model",
+        "",
+    );
     owner.mark_compaction();
     drop(owner);
     let record = published(&mut rx, &corr);
@@ -116,7 +157,12 @@ fn compaction_capture_cases() {
         } else {
             ("model", "")
         };
-        let mut owner = RequestUsage::new(&corr, "anthropic", model, chain);
+        let mut owner = RequestUsage::new(
+            &EventRoute::new(corr.clone(), EventContext::default()),
+            "anthropic",
+            model,
+            chain,
+        );
         owner.mark_compaction();
         capture_compaction(&mut owner, &raw, true);
         drop(owner);
@@ -163,7 +209,12 @@ async fn final_observation_is_request_local_and_only_available_after_drop() {
     while stream.next().await.is_some() {}
     assert!(observation.take().is_none());
     empty(&mut rx);
-    let mut unrelated = RequestUsage::new(&corr, "provider", "model", "same-chain");
+    let mut unrelated = RequestUsage::new(
+        &EventRoute::new(corr.clone(), EventContext::default()),
+        "provider",
+        "model",
+        "same-chain",
+    );
     unrelated.capture_usage(&Usage::new().input_tokens(999), &json!({}), false, false);
     drop(unrelated);
     drop(stream);
@@ -215,7 +266,12 @@ fn empty_for_case(case: &str, rx: &mut ReceiverHalf<EventKind>) {
 async fn aborting_pending_task_publishes_one_incomplete_request() {
     let corr = corr();
     let (sub, mut rx) = subscribe_run(corr.run().unwrap());
-    let usage = RequestUsage::new(&corr, "provider", "model", "[task.aborted]");
+    let usage = RequestUsage::new(
+        &EventRoute::new(corr.clone(), EventContext::default()),
+        "provider",
+        "model",
+        "[task.aborted]",
+    );
     let id = usage.record.as_ref().unwrap().request_id.clone();
     let (ready, started) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -539,4 +595,38 @@ async fn stream_wire_usage_cases() {
             assert_successive_requests(&case, &records);
         }
     }
+}
+
+#[test]
+fn local_compaction_stream_keeps_tokens_without_counting_a_turn() {
+    let corr = corr();
+    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
+    let mut owner = RequestUsage::new(
+        &EventRoute::new(corr.clone(), EventContext::default()),
+        "provider",
+        "model",
+        "",
+    );
+    owner.mark_compaction();
+    let mut usage = Usage::default();
+    usage.input_tokens = Some(30);
+    usage.output_tokens = Some(7);
+    let mut stream = UsageStream::new(
+        Streamed::relay(
+            "headless",
+            Box::pin(stream::iter([Ok(Relayed::Done(Arc::new(response(
+                usage,
+                json!({}),
+            ))))])),
+        ),
+        owner,
+    );
+    futures::executor::block_on(async { while stream.next().await.is_some() {} });
+    drop(stream);
+    let record = published(&mut rx, &corr);
+    assert_eq!(record.request_kind, "compaction");
+    assert!(record.completed);
+    assert_eq!(record.usage.turns, 0);
+    assert_eq!(record.usage.prompt_tokens, Some(30));
+    assert_eq!(record.usage.completion_tokens, Some(7));
 }

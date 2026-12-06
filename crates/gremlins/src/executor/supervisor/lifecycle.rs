@@ -10,15 +10,9 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
 
 use crate::events::{
-    emit_event, init_bus, CorrId, EventKind, ReceiverHalf, Recv, Subscriber, SubscriberRegistration,
+    emit_corr_event, init_bus, CorrId, EventKind, ReceiverHalf, Recv, Subscriber,
+    SubscriberRegistration,
 };
-
-/// Best-effort relay of a child's log into the parent's event bus.
-#[derive(Clone)]
-pub(crate) struct LogRelay {
-    pub parent_id: String,
-    pub prefix: String,
-}
 
 /// Set up log and interactive channels on a gremlin. Returns the
 /// interactive handle, owned log writer, and the log-writer bus subscriber
@@ -26,7 +20,6 @@ pub(crate) struct LogRelay {
 #[allow(clippy::type_complexity)]
 pub(crate) fn setup_gremlin_channels(
     gremlin: &mut Gremlin,
-    relay: Option<LogRelay>,
 ) -> (InteractiveHandle, LogWriter, Subscriber<EventKind>) {
     let (sessions, interactive_handle) = if gremlin.state.read_str("kind") == "chat" {
         InteractiveSessionFactory::for_chat()
@@ -41,15 +34,14 @@ pub(crate) fn setup_gremlin_channels(
     let store = gremlin.state.store_handle();
     let run_id = gremlin.id.to_string();
 
-    // Subscribe to the bus with a run-scoped prefix so the log writer
-    // only receives events for this gremlin.
+    // The run prefix includes descendants; persist their original records too.
     let (log_sub, log_rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
             CorrId::new().with_run(&run_id),
         ))
         .expect("lossless subscription cannot fail");
 
-    let log_writer = spawn_log_writer(log_rx, store, relay, run_id);
+    let log_writer = spawn_log_writer(log_rx, store, run_id);
     (interactive_handle, log_writer, log_sub)
 }
 
@@ -94,11 +86,10 @@ pub(crate) async fn run_gremlin_task(
 /// Persist and publish failures before the terminal state is exposed.
 pub(super) fn record_run_error(id: &str, store: &super::run_registry::StoreHandle, detail: &str) {
     store.record_stage_error("other", detail);
-    log::error!("gremlin {id}: {detail}");
-    emit_event(EventKind::LogLine {
-        id: id.to_string(),
-        line: format!("error: {detail}"),
-    });
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::log_line(crate::events::LogLevel::Error, format!("error: {detail}")),
+    );
 }
 
 pub(crate) struct LogWriter {
@@ -118,7 +109,6 @@ impl LogWriter {
 fn spawn_log_writer(
     mut log_rx: ReceiverHalf<EventKind>,
     store: Arc<dyn state::StateStore + Send + Sync>,
-    relay: Option<LogRelay>,
     run_id: String,
 ) -> LogWriter {
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -133,17 +123,17 @@ fn spawn_log_writer(
             };
 
         // A single long-lived blocking writer drains a channel of stamped
-        // whole events, so the async task never blocks on the synchronous
+        // JSONL records, so the async task never blocks on the synchronous
         // `StateBlob` handle and no blocking-pool job is spawned per line.
         let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let writer = file.map(|file| {
             tokio::task::spawn_blocking(move || {
-                while let Some(stamped) = write_rx.blocking_recv() {
+                while let Some(record) = write_rx.blocking_recv() {
                     let mut guard = match file.lock() {
                         Ok(guard) => guard,
                         Err(_) => return,
                     };
-                    if guard.write_all(stamped.as_bytes()).is_err() || guard.flush().is_err() {
+                    if guard.write_all(record.as_bytes()).is_err() || guard.flush().is_err() {
                         return;
                     }
                 }
@@ -156,37 +146,16 @@ fn spawn_log_writer(
                 result = log_rx.recv() => {
                     match result {
                         Recv::Event(dispatch) => {
-                            // Use the event's captured timestamp so the persisted
-                            // record matches the emit time, not the receive time.
-                            let ts =
-                                crate::executor::state::stamp_from_epoch_millis(dispatch.ts().wall_millis());
-                            let line = match dispatch.kind() {
-                                // Skip descendant log lines (e.g. `parent:child`):
-                                // the run-scoped subscription matches them via
-                                // ancestor matching, but they are re-emitted with
-                                // a prefix through the LogRelay pathway. Writing
-                                // them here too would double-deliver each line.
-                                EventKind::LogLine { id, line } => {
-                                    if *id != run_id {
-                                        continue;
-                                    }
-                                    line
-                                }
-                                _ => continue,
+                            let Some(record) = crate::log_record::LogRecord::for_run(&dispatch, &run_id) else {
+                                continue;
                             };
-                            let mut stamped = String::new();
-                            for part in line.split('\n') {
-                                use std::fmt::Write;
-                                let _ = writeln!(stamped, "{ts} {part}");
-                                if let Some(relay) = &relay {
-                                    emit_event(EventKind::LogLine {
-                                        id: relay.parent_id.clone(),
-                                        line: format!("{}{}", relay.prefix, part),
-                                    });
-                                }
-                            }
                             if writer.is_some() {
-                                let _ = write_tx.send(stamped);
+                                match record.encode_line() {
+                                    Ok(line) => {
+                                        let _ = write_tx.send(line);
+                                    }
+                                    Err(error) => log::error!("log writer: failed to encode event: {error}"),
+                                }
                             }
                         }
                         Recv::Lagged(_) => {
@@ -223,41 +192,5 @@ pub(crate) fn reap_client_for(id: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use state::StateStore;
-
-    #[tokio::test]
-    async fn log_writer_close_drains_and_joins() {
-        let id = format!("log-close-{}", state::token_hex(8));
-        let store =
-            Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
-        let (sub, rx) = init_bus()
-            .subscribe(SubscriberRegistration::lossless(
-                CorrId::new().with_run(&id),
-            ))
-            .unwrap();
-        let writer = spawn_log_writer(rx, store.clone(), None, id.clone());
-        let finished = writer.task.abort_handle();
-        for n in 0..100 {
-            emit_event(EventKind::LogLine {
-                id: id.clone(),
-                line: format!("line {n}"),
-            });
-        }
-        drop(sub);
-        writer.close().await;
-        assert!(finished.is_finished());
-        use std::io::Read;
-        let mut content = String::new();
-        store
-            .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
-            .unwrap()
-            .read_to_string(&mut content)
-            .unwrap();
-        assert_eq!(content.lines().count(), 100);
-        for (n, line) in content.lines().enumerate() {
-            assert!(line.ends_with(&format!(" line {n}")));
-        }
-    }
-}
+#[path = "lifecycle_tests.rs"]
+mod tests;

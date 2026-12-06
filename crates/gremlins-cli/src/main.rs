@@ -24,6 +24,7 @@ use gremlins::schemas::bootstrap;
 use serde_json::{json, Value};
 
 mod daemon_client;
+mod daemon_logging;
 use daemon_client::SessionRequest;
 mod display;
 mod presentation;
@@ -152,6 +153,12 @@ enum Cmds {
     Log {
         /// Gremlin id whose log to follow.
         id: String,
+        /// Print structured log records as JSON lines.
+        #[arg(long)]
+        json: bool,
+        /// Filter log records by correlation ID.
+        #[arg(long)]
+        corr: Option<String>,
     },
     /// Send input only to known run and stage invocation IDs.
     ///
@@ -297,25 +304,21 @@ async fn start_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 mod copilot_cli_tests;
 
 async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
-    // Compute the default log level from the parsed command and flag.
-    // `serve` (the executor daemon) keeps `info` — its stderr goes to
-    // executor.log, not the terminal. Every other command defaults to
-    // `warn` (silent for info) unless -v/-vv raises it.
-    let default_level = match &cli.command {
-        Some(Cmds::Serve { .. }) => "info",
-        _ => match cli.verbose {
+    if matches!(&cli.command, Some(Cmds::Serve { .. })) {
+        daemon_logging::install();
+    } else {
+        let default_level = match cli.verbose {
             0 => "warn",
             1 => "info",
             _ => "debug",
-        },
-    };
-
-    env_logger::Builder::from_env(
-        env_logger::Env::new().filter_or("GREMLINS_LOG_LEVEL", default_level),
-    )
-    .format_timestamp_millis()
-    .write_style(env_logger::WriteStyle::Never)
-    .init();
+        };
+        env_logger::Builder::from_env(
+            env_logger::Env::new().filter_or("GREMLINS_LOG_LEVEL", default_level),
+        )
+        .format_timestamp_millis()
+        .write_style(env_logger::WriteStyle::Never)
+        .init();
+    }
 
     let result = match cli.command {
         Some(Cmds::Launch {
@@ -356,7 +359,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             )
             .await
         }
-        Some(Cmds::Log { id }) => log_gremlin(&id).await,
+        Some(Cmds::Log { id, json, corr }) => log_gremlin(&id, json, corr.as_deref()).await,
         Some(Cmds::Debug { id, stage_run_id }) => debug_gremlin(&id, &stage_run_id).await,
         Some(Cmds::Watch {
             id,
@@ -482,33 +485,25 @@ async fn serve_daemon(lock_fd: i32) -> Result<(), String> {
     // releases the lock.
     let _lock = GremlinsDaemonLock::from_inherited_fd(lock_fd, &state_root)?;
 
+    let _log_writer = daemon_logging::start(&state_root).map_err(|e| e.to_string())?;
     let listener = socket::bind_socket(&state_root)?;
 
     // Signal the parent CLI that we are ready. This must be the first
     // and only output on stdout — the parent reads this line as a
     // deterministic readiness signal.
     println!("ready");
+    daemon_logging::redirect_stderr(&state_root);
 
-    // Redirect stderr to the executor log file so debug logs persist.
-    // After this point all log output goes to the log file.
-    let log_path = state_root.join("executor.log");
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        use std::os::fd::IntoRawFd;
-        let fd = file.into_raw_fd();
-        unsafe { libc::dup2(fd, 2) };
-        unsafe { libc::close(fd) };
-    }
-
-    log::info!(
+    log::info!(target: "gremlins_cli",
         "executor: listening on {}",
         socket::socket_path(&state_root).display()
     );
 
-    supervisor::run_supervisor(listener, state_root, _lock).await;
+    supervisor::run_supervisor(listener, state_root).await;
+    // Drain the log worker before releasing the daemon lock so no other
+    // CLI can observe partial logs or start a new daemon mid-write.
+    drop(_log_writer);
+    drop(_lock);
     Ok(())
 }
 
@@ -1018,7 +1013,7 @@ async fn artifact_cmd(
 }
 
 /// Read the run log directly; terminal output follows until the run ends.
-async fn log_gremlin(id: &str) -> Result<(), String> {
+async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
     validate_gremlin_id(id).map_err(|_| {
@@ -1027,7 +1022,12 @@ async fn log_gremlin(id: &str) -> Result<(), String> {
 
     let follow = std::io::stdout().is_terminal();
 
-    let (mut follower, initial) = daemon_client::LogFollow::start(id, None)?;
+    let format = if json {
+        daemon_client::Format::Json
+    } else {
+        daemon_client::Format::Text
+    };
+    let (mut follower, initial) = daemon_client::LogFollow::start(id, None, format, corr)?;
     for line in initial {
         println!("{line}");
     }

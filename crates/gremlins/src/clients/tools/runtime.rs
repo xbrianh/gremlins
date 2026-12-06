@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::clients::conversation::Conversation;
 use crate::clients::path_context::PathContext;
-use crate::events::{emit_corr_event_async, CorrId, EventKind};
+use crate::events::{EventKind, EventRoute};
 use crate::task_kind::TaskKind;
 
 type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send>>;
@@ -37,22 +37,19 @@ impl ToolOutcome {
     }
 }
 
+pub(crate) struct TaskLaunch {
+    pub(crate) kind: TaskKind,
+    pub(crate) prompt: String,
+    /// Original provider tool-call ID, without the display prefix.
+    pub(crate) raw_tool_call_id: String,
+    pub(crate) turn: usize,
+}
+
 /// Callback that `invoke` calls for Task tool invocations.
 ///
-/// The third parameter carries the parent's conversation.
 /// Fork receives a clone of the parent conversation; Scout/Implement
 /// receive a fresh conversation seeded from the parent's contexts.
-pub(crate) type TaskFn = Arc<
-    dyn Fn(
-            TaskKind,
-            String,
-            Box<dyn Conversation>,
-            String, // parent tool-call id (with id_prefix applied)
-            String, // formatted tool call for title row
-        ) -> ToolFuture
-        + Send
-        + Sync,
->;
+pub(crate) type TaskFn = Arc<dyn Fn(TaskLaunch, Box<dyn Conversation>) -> ToolFuture + Send + Sync>;
 
 /// How tool-path sandboxing is applied for a stage's agent loop.
 ///
@@ -83,10 +80,10 @@ pub(crate) struct AgentLoopRuntime {
     pub extra_env: Option<HashMap<String, String>>,
     pub(crate) base_env: Option<HashMap<String, String>>,
     pub(crate) sandbox: SandboxMode,
-    pub(crate) audit_log: Option<PathBuf>,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) task_fn: Option<TaskFn>,
-    pub(crate) audit_lock: Option<Arc<std::sync::Mutex<()>>>,
+    /// Turn of the loop currently dispatching tools.
+    pub(crate) turn: usize,
     /// Prefix prepended to tool call IDs emitted on the shared event stream.
     ///
     /// Nested Task conversations run on the parent's stream but reuse raw
@@ -95,10 +92,11 @@ pub(crate) struct AgentLoopRuntime {
     /// loop sets its own task-chain prefix to keep IDs unique. Empty at the top
     /// level, so top-level IDs are unchanged.
     pub(crate) id_prefix: String,
-    /// Run-scoped payload id (gremlin_id). Empty in tests / naked runs.
-    pub(crate) message_prefix: String,
+    /// Structured event payload id (gremlin_id), independent of `route.corr_id` routing.
+    /// A nonempty value also enables live output. Empty in tests / naked runs.
+    pub(crate) event_payload_id: String,
     /// Event attribution, independent of payload and nested tool-call IDs.
-    pub(crate) corr_id: CorrId,
+    pub(crate) route: EventRoute,
     /// Discovered skills for this session. Session-bound so concurrent chat
     /// sessions resolve their own project's skills instead of a shared slot.
     /// When `None`, skills-gated tools (Mischief, WebSearch) are rejected at
@@ -111,12 +109,6 @@ pub(crate) struct AgentLoopRuntime {
     /// Populated by the chat supervisor from the operator prompt and project
     /// root; empty for headless pipelines.
     pub(crate) path_context: PathContext,
-    /// The outer stage's raw-stream path, carried independently of
-    /// `audit_log`.  Each nested task loop derives its own transcript path
-    /// from this stem + the task id chain.  `None` when there is no root
-    /// stream (naked runs / tests) — in that case no per-task files are
-    /// created.
-    pub(crate) root_raw_stream_path: Option<PathBuf>,
 }
 
 impl AgentLoopRuntime {
@@ -124,15 +116,13 @@ impl AgentLoopRuntime {
     /// The chunk id carries `id_prefix` so nested
     /// task loops keep their IDs unique on the shared stream.
     pub(crate) async fn emit_output(&self, id: &str, name: &str, call: &str, text: &str) {
-        emit_corr_event_async(
-            &self.corr_id,
-            EventKind::ToolOutputChunk {
+        self.route
+            .emit_async(EventKind::ToolOutputChunk {
                 id: format!("{}{}", self.id_prefix, id),
                 name: name.to_string(),
                 call: call.to_string(),
                 text: text.to_string(),
-            },
-        )
-        .await;
+            })
+            .await;
     }
 }

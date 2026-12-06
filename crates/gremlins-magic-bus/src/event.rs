@@ -39,6 +39,13 @@ impl Timestamp {
     }
 }
 
+/// Optional descriptive metadata; it does not participate in correlation matching.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventContext {
+    pub model: Option<String>,
+    pub task_kind: Option<String>,
+}
+
 /// A single event dispatched across the bus.
 ///
 /// `P` is the domain-specific payload; the bus does not interpret it.
@@ -47,6 +54,8 @@ pub struct DispatchEvent<P> {
     corr_id: CorrId,
     kind: P,
     ts: Timestamp,
+    context: EventContext,
+    seq: u64,
 }
 
 impl<P> DispatchEvent<P> {
@@ -55,12 +64,39 @@ impl<P> DispatchEvent<P> {
             corr_id,
             kind,
             ts: Timestamp::now(),
+            context: EventContext::default(),
+            seq: 0,
         }
     }
 
     /// Build an event with an explicit timestamp (useful for tests and replay).
     pub fn with_timestamp(corr_id: CorrId, kind: P, ts: Timestamp) -> Self {
-        Self { corr_id, kind, ts }
+        Self {
+            corr_id,
+            kind,
+            ts,
+            context: EventContext::default(),
+            seq: 0,
+        }
+    }
+
+    pub fn with_context(mut self, context: EventContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    pub fn context(&self) -> &EventContext {
+        &self.context
+    }
+
+    /// Bus-local emission sequence, starting at one. Zero means not yet emitted.
+    /// Direct subscriber sends do not assign a sequence.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(crate) fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
     }
 
     pub fn corr_id(&self) -> &CorrId {

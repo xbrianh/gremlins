@@ -30,7 +30,10 @@ fn reconnecting(
 }
 
 fn frame(text: u64) -> Value {
-    json!({"type":"log", "id":"run", "text":text.to_string()})
+    record(
+        "r:run",
+        json!({"type":"log_line", "level":"info", "line":text.to_string()}),
+    )
 }
 
 async fn next(rx: &mut mpsc::Receiver<Value>) -> Value {
@@ -77,7 +80,7 @@ async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
     outbox.push_notice("reconnected", "ready");
     outbox.enqueue_or_hold(frame(1), false).unwrap();
     outbox.enqueue_or_hold(frame(2), false).unwrap();
-    let terminal = json!({"type":"ended", "id":"run"});
+    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
     outbox.enqueue_or_hold(terminal.clone(), true).unwrap();
 
     assert!(rx.try_recv().is_err());
@@ -277,7 +280,7 @@ async fn reopening_preserves_notice_order_after_queued_output() {
     settle().await;
     drop(tx);
     settle().await;
-    let terminal = json!({"type":"ended", "id":"run"});
+    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
     live_tx.send(terminal.clone()).await.unwrap();
     for value in 0..CAPACITY as u64 {
         assert_eq!(next(&mut rx).await, frame(value));
@@ -362,7 +365,7 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     for value in 3..=CAPACITY as u64 + 2 {
         tx.send(frame(value)).await.unwrap();
     }
-    let terminal = json!({"type":"ended", "id":"run"});
+    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
     tx.send(terminal.clone()).await.unwrap();
     settle().await;
     for value in 3..=CAPACITY as u64 + 2 {
@@ -417,73 +420,208 @@ async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open(
 }
 
 #[test]
-fn watch_request_preserves_selectors() {
-    for (case, stage, invocation) in [
-        ("run", None, None),
-        ("stage", Some("stage"), None),
-        ("invocation", None, Some("invocation")),
-        ("stage_and_invocation", Some("stage"), Some("invocation")),
+fn watch_selector_constructs_only_run_stage_and_invocation() {
+    for (stage, invocation, expected) in [
+        (None, None, "r:run"),
+        (Some("stage"), None, "r:run:s:stage"),
+        (None, Some("invocation"), "r:run:x:invocation"),
+        (
+            Some("stage"),
+            Some("invocation"),
+            "r:run:s:stage:x:invocation",
+        ),
     ] {
-        let request = watch_request(
-            "run".into(),
-            stage.map(str::to_owned),
-            invocation.map(str::to_owned),
-        )
-        .unwrap();
-        let mut expected = json!({"op":"watch", "scope":"run", "id":"run"});
-        if let Some(stage) = stage {
-            expected["stage"] = json!(stage);
-        }
-        if let Some(invocation) = invocation {
-            expected["stage_run_id"] = json!(invocation);
-        }
-        assert_eq!(request, expected, "{case}");
+        let corr = watch_selector(String::from("run"), stage, invocation);
+        assert_eq!(corr.to_string(), expected);
+        assert_eq!(
+            watch_request(corr).unwrap(),
+            json!({"op":"watch", "corr":expected})
+        );
+    }
+    let corr = watch_selector("run:escaped", Some("stage:escaped"), Some("inv:escaped"));
+    let parsed = CorrId::from_str(&corr.to_string()).unwrap();
+    assert_eq!(parsed.run(), Some("run:escaped"));
+    assert_eq!(parsed.stage(), Some("stage:escaped"));
+    assert_eq!(parsed.stage_run_id(), Some("inv:escaped"));
+    assert!(parsed.task().is_none());
+    assert!(parsed.tool().is_none());
+    assert!(parsed.turn_token().is_none());
+    assert!(parsed.stage_type().is_none());
+}
+
+#[test]
+fn request_corr_parses_strings_without_requiring_watch_scope() {
+    for selector in [
+        "",
+        "r:run",
+        "s:stage",
+        "x:invocation",
+        "r:run:s:stage:x:invocation",
+    ] {
+        let request = json!({"op":"watch", "corr":selector, "extra":true});
+        assert_eq!(
+            request_corr(&request).unwrap().to_string(),
+            CorrId::from_str(selector).unwrap().to_string()
+        );
+    }
+    for request in [
+        Value::Null,
+        json!([]),
+        json!("r:run"),
+        json!({}),
+        json!({"op":"watch", "id":"run"}),
+        json!({"corr":null}),
+        json!({"corr":42}),
+        json!({"corr":false}),
+        json!({"corr":[]}),
+        json!({"corr":{"r":"run"}}),
+        json!({"corr":"not-a-corr"}),
+        json!({"corr":"r:"}),
+        json!({"corr":"r:run:x:"}),
+    ] {
+        assert!(request_corr(&request).is_none(), "{request}");
     }
 }
 
 #[test]
+fn watch_request_preserves_selectors() {
+    for selector in ["", "s:stage", "x:invocation"] {
+        assert!(watch_request(CorrId::from_str(selector).unwrap()).is_err());
+    }
+    for selector in [
+        "r:run",
+        "r:run:s:stage",
+        "r:run:x:invocation",
+        "r:run:s:stage:x:invocation",
+    ] {
+        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
+        assert_eq!(request, json!({"op":"watch", "corr":selector}));
+    }
+    let corr = CorrId::new()
+        .with_run("run")
+        .with_stage("stage:escaped")
+        .with_task("task.child")
+        .with_turn(3)
+        .with_tool("tool")
+        .with_attempt(2)
+        .with_stage_run_id("invocation")
+        .with_turn_token("token")
+        .with_stage_type("agent");
+    let expected = corr.to_string();
+    assert_eq!(
+        watch_request(corr).unwrap(),
+        json!({"op":"watch", "corr":expected})
+    );
+}
+
+fn record(corr: &str, event: Value) -> Value {
+    let frame = json!({"ts":1, "seq":1, "corr_id":corr, "event":event});
+    gremlins::log_record::LogRecord::from_value(&frame).unwrap();
+    frame
+}
+
+#[test]
 fn subscription_terminal_matches_run_and_scope() {
-    let run = watch_request("r".into(), None, None).unwrap();
-    let stage = watch_request("r".into(), Some("s".into()), None).unwrap();
-    let exact = watch_request("r".into(), Some("s".into()), Some("i".into())).unwrap();
-    let invocation = watch_request("r".into(), None, Some("i".into())).unwrap();
-    let boundary = json!({"type":"stage_boundary", "id":"r", "run_id":"r",
-        "stage":"s", "stage_run_id":"i", "active":false});
+    let run = watch_request(CorrId::new().with_run("A")).unwrap();
+    let stage = watch_request(CorrId::new().with_run("A").with_stage("s")).unwrap();
+    let exact = watch_request(
+        CorrId::new()
+            .with_run("A")
+            .with_stage("s")
+            .with_stage_run_id("inv"),
+    )
+    .unwrap();
+    let invocation = watch_request(CorrId::new().with_run("A").with_stage_run_id("inv")).unwrap();
+    let boundary = record(
+        "r:A:s:s:x:inv:y:agent",
+        json!({"type":"stage_boundary",
+        "stage":"s", "stage_run_id":"inv", "stage_type":"agent", "active":false}),
+    );
     assert!(!subscription_terminal(&run, &boundary));
     assert!(!subscription_terminal(&stage, &boundary));
     assert!(subscription_terminal(&exact, &boundary));
     assert!(subscription_terminal(&invocation, &boundary));
     for (key, value) in [
-        ("id", json!("other")),
-        ("run_id", json!("other")),
         ("stage", json!("other")),
         ("stage_run_id", json!("other")),
-        ("correlation_stage", json!("other")),
         ("active", json!(true)),
     ] {
         let mut foreign = boundary.clone();
-        foreign[key] = value;
-        assert!(!subscription_terminal(&exact, &foreign), "{foreign}");
+        foreign["event"][key] = value;
+        assert!(!subscription_terminal(&exact, &foreign));
     }
-    for kind in [
-        "run_completed",
-        "run_failed",
-        "run_stopped",
-        "run_removed",
-        "ended",
+    for corr in [
+        "r:B:s:s:x:inv:y:agent",
+        "r:A:s:other:x:inv:y:agent",
+        "r:A:s:s:x:sibling:y:agent",
     ] {
-        assert!(subscription_terminal(
-            &exact,
-            &json!({"type":kind,"id":"r"})
-        ));
-        assert!(!subscription_terminal(
-            &exact,
-            &json!({"type":kind,"id":"other"})
-        ));
+        let mut foreign = boundary.clone();
+        foreign["corr_id"] = json!(corr);
+        assert!(!subscription_terminal(&exact, &foreign));
     }
-    for key in ["correlation_turn", "turn", "chat_turn"] {
-        let mut ended = json!({"type":"ended", "id":"r"});
-        ended[key] = json!("turn");
-        assert!(!subscription_terminal(&run, &ended));
+    for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
+        for request in [&run, &stage, &exact, &invocation] {
+            let event = json!({"type":kind, "exit_code":0});
+            assert!(subscription_terminal(
+                request,
+                &record("r:A", event.clone())
+            ));
+            assert!(!subscription_terminal(request, &record("r:B", event)));
+            assert!(!subscription_terminal(
+                request,
+                &json!({"type":kind, "run_id":"A"})
+            ));
+        }
     }
+    let ended = json!({"type":"ended", "reason":"done"});
+    assert!(subscription_terminal(&exact, &record("r:A", ended.clone())));
+    assert!(!subscription_terminal(
+        &exact,
+        &record("r:B", ended.clone())
+    ));
+    assert!(!subscription_terminal(&run, &record("r:A:q:t1", ended)));
+}
+
+#[test]
+fn malformed_request_corr_never_terminates() {
+    let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
+    let boundary = record(
+        "r:A:s:s:x:inv",
+        json!({"type":"stage_boundary", "stage":"s", "stage_run_id":"inv",
+            "stage_type":"agent", "active":false}),
+    );
+    for request in [
+        json!({"op":"watch"}),
+        json!({"op":"watch", "scope":"run", "id":"A", "stage_run_id":"inv"}),
+        json!({"op":"watch", "corr":null}),
+        json!({"op":"watch", "corr":42}),
+        json!({"op":"watch", "corr":"r:"}),
+        json!({"op":"watch", "corr":"not-a-corr"}),
+        json!({"op":"watch", "corr":"r:A:x:"}),
+        json!({"op":"watch", "corr":""}),
+        json!({"op":"watch", "corr":"x:inv"}),
+    ] {
+        assert!(!subscription_terminal(&request, &terminal), "{request}");
+        assert!(!subscription_terminal(&request, &boundary), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn invocation_stream_ends_only_on_its_runs_completion() {
+    let request = watch_request(CorrId::new().with_run("A").with_stage_run_id("inv")).unwrap();
+    let (tx, initial, _) = connection();
+    let (mut watch, mut rx) = spawn_with_terminal(
+        "A".into(),
+        initial,
+        || async { Err("unexpected reconnect".into()) },
+        move |frame| subscription_terminal(&request, frame),
+    );
+    let foreign = record("r:B", json!({"type":"run_completed", "exit_code":0}));
+    tx.send(foreign.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, foreign);
+    let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
+    tx.send(terminal.clone()).await.unwrap();
+    assert_eq!(next(&mut rx).await, terminal);
+    assert_closed(&mut rx).await;
+    watch.cancel().await;
 }

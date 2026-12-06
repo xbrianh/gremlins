@@ -256,14 +256,12 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
 }
 
 fn accounting_context(cwd: Option<std::path::PathBuf>, run: &str, execution: &str) -> RunContext {
-    let mut ctx = test_ctx(cwd, None);
+    let mut ctx = test_ctx(cwd);
     ctx.params.gremlin_id = Some(run.to_owned());
-    ctx.params.output_corr_id = Some(
-        CorrId::new()
-            .with_run(run)
-            .with_stage("plan")
-            .with_stage_run_id(execution),
-    );
+    ctx.params.output_corr_id = CorrId::new()
+        .with_run(run)
+        .with_stage("plan")
+        .with_stage_run_id(execution);
     ctx
 }
 
@@ -352,8 +350,8 @@ async fn delegated_run(
     let cancel = CancelToken::new();
     let mut runtime = test_tool_ctx();
     runtime.cwd = Some(dir.to_owned());
-    runtime.message_prefix = run.to_owned();
-    runtime.corr_id = CorrId::new()
+    runtime.event_payload_id = run.to_owned();
+    runtime.route.corr_id = CorrId::new()
         .with_run(run)
         .with_stage("plan")
         .with_stage_run_id("execution");
@@ -363,8 +361,6 @@ async fn delegated_run(
         None,
         cancel.clone(),
         runtime.clone(),
-        "[plan]".into(),
-        "parent".into(),
         5.0,
         1,
         0,
@@ -373,8 +369,6 @@ async fn delegated_run(
         None,
         false,
     ));
-    let mut raw = None;
-    let mut captured = None;
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         run_agent_loop_core(
@@ -390,8 +384,6 @@ async fn delegated_run(
             "[plan]",
             2,
             5.0,
-            &mut raw,
-            &mut captured,
             false,
             None,
             0,
@@ -399,9 +391,6 @@ async fn delegated_run(
             InteractiveSession::unattached(),
             crate::conversation::new_blank_conversation("hi", false, None),
             true,
-            "",
-            "",
-            "",
             "",
         ),
     )

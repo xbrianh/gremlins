@@ -163,7 +163,7 @@ where
         biased;
         _ = bound.closed() => false,
         _ = bound.sender.closed() => false,
-        result = tokio::time::timeout(WRITE_TIMEOUT, write(input_rules::input_bound(&bound.identity, request))) => matches!(result, Ok(Ok(()))),
+        result = tokio::time::timeout(WRITE_TIMEOUT, write(input_rules::input_bound(request))) => matches!(result, Ok(Ok(()))),
     };
     if acknowledged {
         serve_pending_io(

@@ -31,4 +31,11 @@ Write findings as markdown to `{filepath}` using this structure:
 
 End with a 2–4 sentence overall summary.
 
+## Finish in one write
+
+Do all of your analysis and checking **before** you write the file. Then write `{filepath}` **once**. Once it is written, the review is finished; stop.
+
+- Do not write the file and then re-check the diff. Rereading after writing does not give you new information, because you can only see the diff.
+- Do not rewrite the file to rephrase, reorder, or re-check findings. Rewrite it only if you notice a finding that is clearly wrong, and then stop.
+
 **Reminder: review the diff above. Do not read source files, do not run tools, do not look at anything outside the <diff> block.**

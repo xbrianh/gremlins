@@ -7,8 +7,8 @@ use super::{
     stream::Opened,
     Execution, SessionEvent,
 };
-use gremlins::events::EventKind;
 use gremlins::executor::socket;
+use gremlins::log_record::LogRecord;
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -124,10 +124,10 @@ impl SocketConnection {
                 if replies.0.lock().unwrap().resolve(response) {
                     continue;
                 }
-                let event = match serde_json::from_value::<EventKind>(frame.clone()) {
+                let event = match LogRecord::from_value(&frame) {
                     // Chat display is sourced exclusively from its passive watch.
-                    Ok(event) if event.is_chat_event() => continue,
-                    Ok(event) => SessionEvent::Bus(event),
+                    Ok(record) if record.event.is_chat_event() => continue,
+                    Ok(record) => SessionEvent::Bus(record),
                     Err(_) => SessionEvent::Raw(frame),
                 };
                 if !events_open {
@@ -248,10 +248,19 @@ impl Drop for SocketConnection {
 /// The first returned frame is the acknowledgment, for caller-side validation.
 /// One buffered reader survives the handshake, preserving coalesced live frames.
 pub(crate) async fn open_stream(session: String, mut request: Value) -> Result<Opened, String> {
-    request
+    let object = request
         .as_object_mut()
-        .ok_or("request must be a JSON object")?
-        .insert("session_id".into(), json!(session));
+        .ok_or("request must be a JSON object")?;
+    object.insert("session_id".into(), json!(session));
+    if object.get("op").and_then(Value::as_str) == Some("watch") {
+        object.insert(
+            "req_id".into(),
+            json!(format!(
+                "client-{}",
+                NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
+            )),
+        );
+    }
     let mut stream =
         socket::connect_session_socket(&gremlins::config::state_root(), &session).await?;
     socket::write_json_line(&mut stream, &request).await?;
@@ -298,6 +307,24 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel(1);
         (SocketConnection::new(client, None, tx), server, rx)
+    }
+
+    #[tokio::test]
+    async fn event_records_retain_identity_and_chat_events_are_dropped() {
+        let (connection, mut server, mut events) = connection();
+        server.write_all(b"{\"ts\":1,\"seq\":2,\"corr_id\":\"r:A:q:t1\",\"event\":{\"type\":\"stream_chunk\",\"text\":\"hidden\"}}\n").await.unwrap();
+        server.write_all(b"{\"ts\":3,\"seq\":4,\"corr_id\":\"r:A\",\"event\":{\"type\":\"run_started\",\"definition\":\"test\",\"stage\":\"impl\"}}\n").await.unwrap();
+        let SessionEvent::Bus(record) = bounded(events.recv()).await.unwrap() else {
+            panic!("expected a decoded event record");
+        };
+        assert_eq!(record.corr_id.run(), Some("A"));
+        assert_eq!(record.seq, 4);
+        assert!(matches!(
+            record.event,
+            gremlins::events::EventKind::RunStarted { .. }
+        ));
+        assert!(events.try_recv().is_err());
+        connection.close().await;
     }
 
     #[tokio::test]

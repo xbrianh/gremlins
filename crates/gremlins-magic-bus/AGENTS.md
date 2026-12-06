@@ -210,14 +210,6 @@ in-flight deliveries are released, the receiver drains buffered events and obser
 Global wiring lives in `gremlins::events` (`crates/gremlins/src/events/concrete.rs`):
 
 - `init_bus()` — one-time construction only; no background tasks.
-- `start_log_forwarder()` — explicitly starts the lag-tolerant `LogLine` → `log`
-  consumer once per process. Production calls belong only in daemon supervisor
-  startup (`supervisor/mod.rs::run_supervisor`) and `drag`'s `run`. Start it inside
-  a Tokio runtime that lives for the process lifetime. Calls outside a runtime
-  warn without consuming initialization, allowing a later in-runtime retry.
-- `emit_event(EventKind)` — maps run-bearing event kinds onto a run-scoped
-  `CorrId::new().with_run(id)` so per-gremlin subscribers see only their own
-  run; other kinds use the empty `CorrId` and reach only wildcard-compatible filters.
 - `subscribe_all()` — the connection-forwarder subscription.
 
 ## Where to look
@@ -228,4 +220,4 @@ Global wiring lives in `gremlins::events` (`crates/gremlins/src/events/concrete.
 | Change how events are matched | `corr_id.rs::matches_prefix` |
 | Add a field to a correlation id | `corr_id.rs` (struct, builders/accessors, FIELD_SEGMENTS tag/accessor table, parser) |
 | Add an event variant | `gremlins::events::EventKind` (`crates/gremlins/src/events/event_kind.rs`) |
-| Change global bus wiring | `crates/gremlins/src/events/concrete.rs` (`init_bus`, `start_log_forwarder`, subscriptions, emitters) |
+| Change global bus wiring | `crates/gremlins/src/events/concrete.rs` (`init_bus`, subscriptions, emitters) |

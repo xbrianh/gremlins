@@ -4,28 +4,23 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use super::input_wire::{self, Command, Descriptor};
-use crate::clients::execution_input::{Delivery, ExecutionIdentity};
+use crate::clients::execution_input::Delivery;
 
 fn is_chat(request: &Value) -> bool {
     request.get("op").and_then(Value::as_str) == Some("chat")
 }
 
 pub(super) fn chat_preflight(request: &Value) -> Result<(), String> {
-    if [
-        "id",
-        "nonce",
-        "stage",
-        "stage_id",
-        "execution_id",
-        "stage_run_id",
-    ]
-    .iter()
-    .any(|key| request.get(key).is_some())
+    if request
+        .get("target")
+        .is_some_and(|target| !target.is_string())
     {
-        return Err("top-level stage-run selectors are not supported; use target with id, nonce, and stage_run_id".into());
+        return Err(
+            "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value".into(),
+        );
     }
-    if let Some(message) = input_wire::retired_target_message(request) {
-        return Err(message);
+    if request.get("target").is_none() && request.get("nonce").is_some() {
+        return Err("missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'".into());
     }
     if request
         .get("text")
@@ -38,31 +33,9 @@ pub(super) fn chat_preflight(request: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn descriptor(request: &Value) -> Result<Descriptor<'_>, String> {
+pub(super) fn descriptor(request: &Value) -> Result<Descriptor, String> {
     if is_chat(request) {
         chat_preflight(request)?;
-        if let Some(target) = request.get("target") {
-            let target = target.as_object().ok_or("target must be an object")?;
-            if target
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-            {
-                return Err("target.id is required".into());
-            }
-            if target.get("nonce").and_then(Value::as_u64).unwrap_or(0) == 0 {
-                return Err("target.nonce is required".into());
-            }
-            if target
-                .get("stage_run_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .is_none()
-            {
-                return Err("target.stage_run_id is required".into());
-            }
-        }
     }
     input_wire::descriptor(request, |id| {
         crate::executor::gremlin::validate_gremlin_id(id)
@@ -83,9 +56,8 @@ pub(super) fn error(request: &Value, message: &str) -> Value {
     frame
 }
 
-pub(super) fn input_bound(identity: &ExecutionIdentity, request: &Value) -> Value {
-    json!({"type":"input_bound", "id":identity.run_id,
-        "stage":identity.stage_name, "stage_run_id":identity.stage_run_id,
+pub(super) fn input_bound(request: &Value) -> Value {
+    json!({"type":"input_bound", "target":request.get("target"),
         "req_id":request.get("req_id")})
 }
 
@@ -182,7 +154,7 @@ mod tests {
     use super::*;
 
     fn request() -> Value {
-        json!({"op":"input", "req_id":"r", "id":"run", "stage_run_id":"invocation", "nonce":7})
+        json!({"op":"input", "req_id":"r", "target":"r:run:x:invocation", "nonce":7})
     }
 
     fn chat(target: Value) -> Value {
@@ -233,19 +205,16 @@ mod tests {
 
     #[test]
     fn chat_preflight_preserves_precedence_even_without_target() {
-        for key in [
-            "id",
-            "nonce",
-            "stage",
-            "stage_id",
-            "execution_id",
-            "stage_run_id",
-        ] {
-            let mut request = chat(json!({"execution_id":null}));
-            request[key] = Value::Null;
-            request["text"] = Value::Null;
-            assert_eq!(chat_preflight(&request).unwrap_err(),
-                "top-level stage-run selectors are not supported; use target with id, nonce, and stage_run_id");
+        let request = json!({"op":"chat", "nonce":7, "text":null});
+        let expected = "missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'";
+        assert_eq!(chat_preflight(&request).unwrap_err(), expected);
+        assert_eq!(descriptor(&request).unwrap_err(), expected);
+        for target in [Value::Null, json!(42), json!(false), json!([])] {
+            let request = json!({"op":"chat", "target":target, "text":null});
+            let expected =
+                "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value";
+            assert_eq!(chat_preflight(&request).unwrap_err(), expected);
+            assert_eq!(descriptor(&request).unwrap_err(), expected);
         }
         for text in [
             Value::Null,
@@ -262,44 +231,107 @@ mod tests {
         }
         assert!(chat_preflight(&json!({"op":"chat", "text":" \n "})).is_ok());
         assert!(chat_preflight(&json!({"op":"chat", "text":"fix", "context":"x"})).is_ok());
-        assert_eq!(
-            descriptor(&chat(Value::Null)).unwrap_err(),
-            "target must be an object"
-        );
-        assert_eq!(
-            descriptor(&chat(json!({}))).unwrap_err(),
-            "target.id is required"
-        );
-        assert_eq!(
-            descriptor(&chat(json!({"id":"bad/id"}))).unwrap_err(),
-            "target.nonce is required"
-        );
-        assert_eq!(
-            descriptor(&chat(json!({"id":"bad/id", "nonce":7}))).unwrap_err(),
-            "target.stage_run_id is required"
-        );
     }
 
     #[test]
-    fn retired_aliases_on_every_route() {
-        for key in ["stage_id", "execution_id"] {
-            let top = format!("retired '{key}' field; use 'stage_run_id'");
-            let nested = format!("target.{key} is retired; use target.stage_run_id");
-            let mut inline = request();
-            inline[key] = Value::Null;
-            assert_eq!(descriptor(&inline).unwrap_err(), top);
-            let mut targeted = json!({"op":"input", "target":{}});
-            targeted["target"][key] = Value::Null;
-            assert_eq!(descriptor(&targeted).unwrap_err(), nested);
-            targeted["op"] = json!("chat");
-            assert_eq!(chat_preflight(&targeted).unwrap_err(), nested);
-            assert_eq!(descriptor(&targeted).unwrap_err(), nested);
-            for request in [inline, targeted] {
-                let error = PendingReceipts::new().command(&request).unwrap_err();
-                assert_eq!(
-                    error["message"],
-                    input_wire::retired_target_message(&request).unwrap()
-                );
+    fn legacy_keys_are_unsupported_descriptor_fields_not_chat_preflight_errors() {
+        let object = "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value";
+        for key in ["id", "stage", "stage_id", "execution_id", "stage_run_id"] {
+            for target in [
+                None,
+                Some(json!({"id":"run", "nonce":7})),
+                Some(json!("r:run:x:invocation")),
+            ] {
+                for value in [Value::Null, json!("old")] {
+                    let mut request = json!({"op":"chat", "text":"fix", "nonce":7});
+                    if let Some(target) = &target {
+                        request["target"] = target.clone();
+                    }
+                    request[key] = value;
+                    if target.as_ref().is_some_and(Value::is_string) {
+                        assert!(chat_preflight(&request).is_ok());
+                        assert_eq!(
+                            descriptor(&request).unwrap_err(),
+                            format!("unsupported input field '{key}'")
+                        );
+                    } else {
+                        let expected = if target.is_none() {
+                            "missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'"
+                        } else {
+                            object
+                        };
+                        assert_eq!(chat_preflight(&request).unwrap_err(), expected);
+                        assert_eq!(descriptor(&request).unwrap_err(), expected);
+                    }
+                }
+            }
+            let mut input = request();
+            input[key] = Value::Null;
+            assert_eq!(
+                descriptor(&input).unwrap_err(),
+                format!("unsupported input field '{key}'")
+            );
+        }
+        for target in [
+            json!({}),
+            json!({"id":"run", "stage_run_id":"invocation", "nonce":7}),
+            json!({"execution_id":null}),
+        ] {
+            let mut request = chat(target);
+            request["text"] = Value::Null;
+            assert_eq!(chat_preflight(&request).unwrap_err(), object);
+            assert_eq!(descriptor(&request).unwrap_err(), object);
+            request["op"] = json!("input");
+            request.as_object_mut().unwrap().remove("text");
+            assert_eq!(
+                descriptor(&request).unwrap_err(),
+                "missing or invalid 'target'; use 'target' CorrId string"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_fields_and_targets_preserve_request_ids_in_error_frames() {
+        for op in ["input", "chat"] {
+            let mut base = json!({"op":op, "req_id":"r", "target":"r:run:x:invocation", "nonce":7});
+            if op == "chat" {
+                base["text"] = json!("fix");
+            }
+            let mut invalid = Vec::new();
+            for key in ["id", "stage", "stage_id", "execution_id", "stage_run_id"] {
+                let mut request = base.clone();
+                request[key] = Value::Null;
+                invalid.push(request);
+            }
+            for target in [
+                Value::Null,
+                json!(false),
+                json!(true),
+                json!(3),
+                json!(1.5),
+                json!([]),
+                json!({}),
+                json!({"id":"run", "stage_run_id":"invocation"}),
+            ] {
+                let mut request = base.clone();
+                request["target"] = target;
+                invalid.push(request);
+            }
+            for request in invalid {
+                let message = descriptor(&request).unwrap_err();
+                let frame = error(&request, &message);
+                assert_eq!(frame["type"], "error");
+                assert_eq!(frame["req_id"], "r");
+                let message = frame["message"].as_str().unwrap();
+                if let Some(key) = ["id", "stage", "stage_id", "execution_id", "stage_run_id"]
+                    .into_iter()
+                    .find(|key| request.get(key).is_some())
+                {
+                    assert_eq!(message, format!("unsupported input field '{key}'"));
+                } else {
+                    assert!(message.contains("use 'target' CorrId string"), "{frame}");
+                }
+                assert!(frame.get("target").is_none());
             }
         }
     }
@@ -308,43 +340,166 @@ mod tests {
     fn descriptor_validation_table_and_canonical_id_precedence() {
         for (request, message) in [
             (json!(null), "input request must be an object"),
-            (json!({"extra":true}), "unsupported input field 'extra'"),
+            (json!([]), "input request must be an object"),
             (
-                json!({"target":null}),
-                "target must be a flat descriptor object",
-            ),
-            (
-                json!({"target":{"target":{}}}),
-                "target must be a flat descriptor object",
-            ),
-            (
-                json!({"target":{},"id":null}),
-                "'id' conflicts with target descriptor",
-            ),
-            (
-                json!({"target":{"extra":true}}),
-                "unsupported input target field 'extra'",
+                json!({"extra":true, "nonce":0}),
+                "unsupported input field 'extra'",
             ),
             (json!({"nonce":0}), "missing or invalid 'nonce'"),
-            (json!({}), "missing or invalid 'id'"),
-            (json!({"id":"run"}), "missing or invalid 'stage_run_id'"),
             (
-                json!({"id":"run", "stage_run_id":"s", "stage":null}),
-                "missing or invalid 'stage'",
+                json!({}),
+                "missing or invalid 'target'; use 'target' CorrId string",
+            ),
+            (
+                json!({"target":null}),
+                "missing or invalid 'target'; use 'target' CorrId string",
+            ),
+            (
+                json!({"target":" "}),
+                "missing or invalid 'target'; use 'target' CorrId string",
+            ),
+            (
+                json!({"target":"x:invocation"}),
+                "target CorrId requires 'r' segment",
+            ),
+            (
+                json!({"target":"r:run"}),
+                "target CorrId requires 'x' segment",
+            ),
+            (
+                json!({"target":"r:run:s:build"}),
+                "target CorrId requires 'x' segment",
+            ),
+            (
+                json!({"target":"x:invocation:r:run"}),
+                "invalid target CorrId 'x:invocation:r:run': segment tags out of order",
+            ),
+            (
+                json!({"target":"r:run:r:other:x:invocation"}),
+                "invalid target CorrId 'r:run:r:other:x:invocation': duplicate segment tag",
+            ),
+            (
+                json!({"target":"r:run:k:task:x:invocation"}),
+                "unsupported target CorrId segment 'k'",
+            ),
+            (
+                chat(Value::Null),
+                "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value",
+            ),
+            (chat(json!("r:run")), "target CorrId requires 'x' segment"),
+            (
+                chat(json!("r:run:x:invocation")),
+                "missing or invalid 'nonce'",
             ),
         ] {
             assert_eq!(descriptor(&request).unwrap_err(), message, "{request}");
         }
-        let expected = crate::executor::gremlin::validate_gremlin_id("bad/id")
-            .unwrap_err()
-            .to_string();
-        for request in [
-            json!({"id":"bad/id"}),
-            json!({"target":{"id":"bad/id"}}),
-            chat(json!({"id":"bad/id", "nonce":7, "stage_run_id":"s"})),
-        ] {
-            assert_eq!(descriptor(&request).unwrap_err(), expected);
+        for run in ["bad/id", "bad..id", " bad ", "bad:run"] {
+            let expected = crate::executor::gremlin::validate_gremlin_id(run)
+                .unwrap_err()
+                .to_string();
+            for with_execution in [false, true] {
+                let mut target = crate::events::CorrId::new().with_run(run);
+                if with_execution {
+                    target = target.with_stage_run_id("invocation");
+                }
+                for request in [
+                    json!({"op":"input", "target":target.to_string()}),
+                    chat(json!(target.to_string())),
+                ] {
+                    // Canonical run validation wins over missing x and chat nonce.
+                    assert_eq!(descriptor(&request).unwrap_err(), expected, "{request}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn descriptors_own_targets_and_validate_optional_nonce() {
+        for stage in [None, Some(" build:α\\ ")] {
+            let mut target = crate::events::CorrId::new().with_run("run_1.child-2");
+            if let Some(stage) = stage {
+                target = target.with_stage(stage);
+            }
+            target = target.with_stage_run_id(" invocation:β\\ ");
+            for nonce in [None, Some(1), Some(u64::MAX)] {
+                for op in ["input", "chat"] {
+                    let mut request = request();
+                    request["op"] = json!(op);
+                    request["target"] = json!(target.to_string());
+                    request.as_object_mut().unwrap().remove("nonce");
+                    if let Some(nonce) = nonce {
+                        request["nonce"] = json!(nonce);
+                    }
+                    if op == "chat" {
+                        request["text"] = json!("fix");
+                    }
+                    if op == "chat" && nonce.is_none() {
+                        assert_eq!(
+                            descriptor(&request).unwrap_err(),
+                            "missing or invalid 'nonce'"
+                        );
+                        continue;
+                    }
+                    let actual = descriptor(&request).unwrap();
+                    drop(request);
+                    assert_eq!(actual.run_id(), "run_1.child-2");
+                    assert_eq!(actual.stage_run_id(), " invocation:β\\ ");
+                    assert_eq!(actual.stage(), stage);
+                    assert_eq!(actual.nonce, nonce);
+                }
+            }
+        }
+        for nonce in [
+            Value::Null,
+            json!(false),
+            json!(true),
+            json!("1"),
+            json!(0),
+            json!(-1),
+            json!(1.0),
+            json!(1.5),
+            json!([]),
+            json!({}),
+            json!(18446744073709551616.0_f64),
+        ] {
+            for op in ["input", "chat"] {
+                let mut request = chat(json!("r:bad/id"));
+                request["op"] = json!(op);
+                if op == "input" {
+                    request.as_object_mut().unwrap().remove("text");
+                }
+                request["nonce"] = nonce.clone();
+                assert_eq!(
+                    descriptor(&request).unwrap_err(),
+                    "missing or invalid 'nonce'",
+                    "{request}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn input_bound_echoes_only_original_target_and_request_id() {
+        let target = r"r:run:s: build\:α\\ :x: invocation\:β\\ ";
+        for req_id in [
+            Value::Null,
+            json!(" padded "),
+            json!(42),
+            json!({"nested":[1, false]}),
+        ] {
+            let request = json!({"target":target, "req_id":req_id, "nonce":7,
+                "id":"old", "stage":"old", "stage_id":"old",
+                "execution_id":"old", "stage_run_id":"old", "extra":true});
+            assert_eq!(
+                input_bound(&request),
+                json!({"type":"input_bound", "target":target, "req_id":req_id})
+            );
+        }
+        assert_eq!(
+            input_bound(&json!({})),
+            json!({"type":"input_bound", "target":null, "req_id":null})
+        );
     }
 
     #[test]

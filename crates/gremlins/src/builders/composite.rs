@@ -165,7 +165,8 @@ pub struct ParallelBuilder {
 }
 
 impl ParallelBuilder {
-    /// Start building a parallel group with the given name.
+    /// Start building a parallel group with a nonempty ASCII alphanumeric,
+    /// `-` or `_` component name.
     pub fn new(name: impl Into<String>) -> Self {
         ParallelBuilder {
             name: name.into(),
@@ -273,7 +274,7 @@ impl ParallelBuilder {
         // Fill names for unnamed children before validating them.
         crate::builders::definition::fill_builder_names(&mut self.body);
 
-        // Validate child names.
+        // Validate group and child names.
         let child_names: Vec<String> = self.body.iter().map(|c| c.name().to_string()).collect();
         validate_child_names(&name, &child_names).map_err(|msg| SchemaError::Stage {
             name: name.clone(),
@@ -295,5 +296,37 @@ impl ParallelBuilder {
             fork: self.fork,
             join: self.join,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builders::exec::ExecBuilder;
+
+    #[test]
+    fn parallel_builder_validates_group_names() {
+        for name in ["", "a.b", "a:b", "a/b", "a\\b", "a b", "café"] {
+            let err = ParallelBuilder::new(name)
+                .stage(ExecBuilder::new("child").cmd("true").build().unwrap())
+                .build()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("parallel group name"),
+                "{name:?}: {err}"
+            );
+        }
+        assert!(ParallelBuilder::new("Group_1-A")
+            .stage(ExecBuilder::new("child").cmd("true").build().unwrap())
+            .build()
+            .is_ok());
+    }
+
+    #[test]
+    fn parallel_builder_validates_overridden_group_name() {
+        assert!(ParallelBuilder::new("valid")
+            .name("invalid.name")
+            .build()
+            .is_err());
     }
 }

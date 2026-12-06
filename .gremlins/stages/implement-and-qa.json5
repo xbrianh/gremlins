@@ -89,6 +89,7 @@
     },
     // ── parallel reviews ─────────────────────────────────────────────
     {
+      name: "reviews",
       type: "parallel",
       fork: {
         cmds: ['git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD'],

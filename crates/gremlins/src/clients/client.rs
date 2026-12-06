@@ -20,6 +20,7 @@ use crate::clients::backend::{Backend, ClientError, RunParams};
 use crate::clients::backends;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
+use crate::events::CorrId;
 
 use super::agent::agent_loop::{run_agent_loop, LoopOpts, RunContext};
 use super::cancel::CancelToken;
@@ -356,6 +357,7 @@ pub(crate) async fn run_naked(
     prompt: &str,
     preamble: String,
     max_tokens: Option<u64>,
+    corr_id: &CorrId,
 ) -> Result<String, ClientError> {
     let task_model = resolve_model(spec)
         .await
@@ -363,7 +365,7 @@ pub(crate) async fn run_naked(
 
     let cancel = CancelToken::new(); // inert — single turn, no interactive
 
-    let mut params = RunParams::empty();
+    let mut params = RunParams::empty(corr_id.clone());
     params.model = Some(spec.to_string());
 
     let mut conv: Box<dyn Conversation> = Box::new(
@@ -373,7 +375,6 @@ pub(crate) async fn run_naked(
 
     let ctx = RunContext {
         params,
-        prefix: String::new(),
         idle_timeout: crate::config::stream_idle_timeout(),
         expected_artifact_paths: vec![],
         reminder_budget: 0,
@@ -391,6 +392,7 @@ pub(crate) async fn run_naked(
         preserve_reasoning_in_history: task_model.preserve_reasoning.unwrap_or(false),
         preamble: Some(preamble),
         single_turn: true,
+        compaction: true,
     };
 
     let completed = run_agent_loop(

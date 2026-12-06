@@ -393,6 +393,7 @@ impl InteractiveSession {
     pub fn unattached() -> Self {
         Self::default()
     }
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> DebugTarget {
         self.target.clone()
     }

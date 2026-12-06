@@ -736,7 +736,7 @@ async fn launched_inherited_branch(sandbox: &Sandbox) -> (TestRegistry, String) 
     let parent_id = response["id"].as_str().unwrap();
     drained_run(&registry, parent_id).await;
 
-    (registry, format!("{parent_id}:branch"))
+    (registry, format!("{parent_id}.fanout.1.branch"))
 }
 
 #[tokio::test]

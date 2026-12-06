@@ -73,10 +73,11 @@ fn scripted(held: bool, write_after_hold: bool, held_tools: bool, extra: usize) 
 }
 
 fn context(dir: &std::path::Path, run: &str) -> RunContext {
-    let mut ctx = test_ctx(Some(dir.to_owned()), None);
+    let mut ctx = test_ctx(Some(dir.to_owned()));
     ctx.idle_timeout = 30.0;
     ctx.params.idle_timeout = Some(30.0);
     ctx.params.gremlin_id = Some(run.into());
+    ctx.params.output_corr_id = crate::events::CorrId::new().with_run(run);
     ctx.params.system_prompt = Some("Keep these system instructions unchanged.".into());
     ctx.prepopulated_conversation = new_blank_conversation(PROMPT, false, None);
     ctx
@@ -199,7 +200,9 @@ async fn wait_for_tool_batch(dir: &std::path::Path) {
 #[tokio::test]
 async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
     let transport = scripted(false, false, true, 0);
-    let mut f = Fixture::new("input-held-tool-correction");
+    let run = format!("input-held-tool-correction-{}", uuid::Uuid::new_v4());
+    let (_subscription, mut events) = crate::events::subscribe_run(&run);
+    let mut f = Fixture::new(&run);
     let mut agent = tokio::spawn(f.run(&transport));
     wait_for_tool_batch(f.dir.path()).await;
     let sender = f.sender();
@@ -226,6 +229,23 @@ async fn held_tool_correction_waits_for_batch_without_repeating_side_effects() {
     assert!(rendered.contains("completed"));
     assert!(rendered.find("completed").unwrap() < rendered.find("[operator]:").unwrap());
     assert!(rendered.contains("effect"));
+    let expected = crate::events::EventContext {
+        model: Some("input-test".to_string()),
+        task_kind: None,
+    };
+    let mut saw_operator = false;
+    while let Ok(event) = events.try_recv() {
+        assert_eq!(
+            event.corr_id(),
+            &crate::events::CorrId::new().with_run(&run)
+        );
+        assert_eq!(event.context(), &expected, "{event:?}");
+        saw_operator |= matches!(
+            event.kind(),
+            crate::events::EventKind::OperatorMessage { .. }
+        );
+    }
+    assert!(saw_operator);
 }
 
 #[tokio::test]

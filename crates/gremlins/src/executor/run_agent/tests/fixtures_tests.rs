@@ -21,9 +21,8 @@ async fn render_conversation(params: &mut RunParams) -> Vec<Message> {
 
 fn emit_usage(params: &RunParams, usage: UsageStats) {
     emit_corr_event(
-        params.output_corr_id.as_ref().unwrap(),
+        &params.output_corr_id,
         EventKind::TokenUsage {
-            id: params.gremlin_id.clone().unwrap(),
             last_prompt_tokens: usage.prompt_tokens,
             last_cached_input_tokens: usage.cached_input_tokens,
             usage,
@@ -41,6 +40,7 @@ fn completed(text: &str, usage: Option<UsageStats>) -> CompletedRun {
 
 pub(super) enum UsageMode {
     Command(bool),
+    Foreign,
     Native(Option<InputRegistry>),
     Reported,
     Capture,
@@ -87,7 +87,7 @@ impl Backend for UsageBackend {
             record_tokens(&self.baselines, params.usage_baseline.as_ref());
             let first_turn = self.locals.lock().unwrap().is_empty();
             let correction = inputs.filter(|_| first_turn).map(|inputs| {
-                let corr = params.output_corr_id.as_ref().unwrap();
+                let corr = &params.output_corr_id;
                 let run = corr.run().unwrap();
                 let invocation = corr.stage_run_id().unwrap();
                 let (_, sender) = inputs
@@ -117,7 +117,7 @@ impl Backend for UsageBackend {
             use crate::clients::agent::task_models::sync_factory;
             let factory = sync_factory(move |_| Ok(task_model(child.clone())));
             let prompt = params.prompt.clone();
-            let mut ctx = test_ctx(params.cwd.clone(), None);
+            let mut ctx = test_ctx(params.cwd.clone());
             ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
             ctx.params = params;
             ctx.idle_timeout = 5.0;
@@ -143,6 +143,17 @@ impl Backend for UsageBackend {
         }
         let succeeds = matches!(self.outcome, CmdOutcome::Success);
         match self.mode {
+            UsageMode::Foreign => {
+                emit_corr_event(
+                    &CorrId::new().with_run("another-run"),
+                    EventKind::TokenUsage {
+                        usage: prompt_usage(9999),
+                        last_prompt_tokens: Some(9999),
+                        last_cached_input_tokens: None,
+                        cost_usd: None,
+                    },
+                );
+            }
             UsageMode::Command(true) => {
                 let snapshots = [cmd_usage(1, 5, 2, 1), cmd_usage(2, 11, 7, 3)];
                 for usage in snapshots.into_iter().skip(usize::from(succeeds)) {
@@ -151,7 +162,7 @@ impl Backend for UsageBackend {
             }
             UsageMode::Reported => {
                 record_tokens(&self.baselines, params.usage_baseline.as_ref());
-                let corr = params.output_corr_id.as_ref().unwrap();
+                let corr = &params.output_corr_id;
                 // Live snapshots may be corrected or include Task usage. Only the
                 // final request record is durable, as with the native stream guard.
                 emit_usage(&params, prompt_usage(4));
@@ -202,7 +213,7 @@ impl Backend for UsageBackend {
 
     fn name(&self) -> &'static str {
         match self.mode {
-            UsageMode::Command(_) => "cmd",
+            UsageMode::Command(_) | UsageMode::Foreign => "cmd",
             _ => "unknown",
         }
     }

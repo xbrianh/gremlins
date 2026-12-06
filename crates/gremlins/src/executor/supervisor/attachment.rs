@@ -15,106 +15,6 @@ use crate::executor::gremlin::validate_gremlin_id;
 use crate::executor::socket;
 use tokio::net::unix::OwnedReadHalf;
 
-// ── Wire types ──────────────────────────────────────────────────────────
-
-/// Lifecycle and lag frames for a watch subscriber.
-#[derive(Debug, serde::Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum RunEvent {
-    StageBoundary {
-        id: String,
-        stage_run_id: String,
-        stage: String,
-        stage_type: String,
-        active: bool,
-    },
-    StageTransition {
-        id: String,
-        stage: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sub_stage: Option<String>,
-    },
-    RunCompleted {
-        id: String,
-        exit_code: i32,
-    },
-    RunFailed {
-        id: String,
-        exit_code: i32,
-        error: Option<String>,
-    },
-    RunStopped {
-        id: String,
-    },
-    Lagged {
-        skipped: u64,
-    },
-}
-
-impl RunEvent {
-    fn from_kind(kind: &EventKind) -> Option<Self> {
-        match kind {
-            EventKind::StageBoundary {
-                id,
-                stage_run_id,
-                stage,
-                stage_type,
-                active,
-            } => Some(Self::StageBoundary {
-                id: id.clone(),
-                stage_run_id: stage_run_id.clone(),
-                stage: stage.clone(),
-                stage_type: stage_type.clone(),
-                active: *active,
-            }),
-            EventKind::StageTransition {
-                id,
-                stage,
-                sub_stage,
-            } => Some(Self::StageTransition {
-                id: id.clone(),
-                stage: stage.clone(),
-                sub_stage: sub_stage.clone(),
-            }),
-            EventKind::RunCompleted { id, exit_code } => Some(Self::RunCompleted {
-                id: id.clone(),
-                exit_code: *exit_code,
-            }),
-            EventKind::RunFailed {
-                id,
-                exit_code,
-                error,
-            } => Some(Self::RunFailed {
-                id: id.clone(),
-                exit_code: *exit_code,
-                error: error.clone(),
-            }),
-            EventKind::RunStopped { id } => Some(Self::RunStopped { id: id.clone() }),
-            _ => None,
-        }
-    }
-}
-
-/// Watch display frames retain the bus wire schema; lifecycle frames remain RunEvent.
-fn run_display_kind(kind: &EventKind) -> bool {
-    kind.is_chat_event()
-        || matches!(
-            kind,
-            EventKind::StreamReset
-                | EventKind::SkillLoaded { .. }
-                | EventKind::ExecOutput { .. }
-                | EventKind::LogLine { .. }
-        )
-}
-
-fn run_kind_frame(kind: &EventKind) -> Option<Value> {
-    if run_display_kind(kind) {
-        serde_json::to_value(kind).ok()
-    } else {
-        RunEvent::from_kind(kind).and_then(|event| serde_json::to_value(event).ok())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchEffect {
     None,
@@ -127,15 +27,9 @@ enum WatchEffect {
 fn watch_parent_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEffect {
     let corr = dispatch.corr_id();
     match dispatch.kind() {
-        EventKind::RunStarted { id, .. }
-            if corr.run() == filter.run() && filter.run() == Some(id.as_str()) =>
-        {
-            WatchEffect::RunStarted
-        }
-        EventKind::RunCompleted { id, .. }
-        | EventKind::RunFailed { id, .. }
-        | EventKind::RunStopped { id }
-            if corr.run() == filter.run() && filter.run() == Some(id.as_str()) =>
+        EventKind::RunStarted { .. } if corr.run() == filter.run() => WatchEffect::RunStarted,
+        EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } | EventKind::RunStopped {}
+            if corr.run() == filter.run() =>
         {
             WatchEffect::RunEnded
         }
@@ -152,14 +46,12 @@ fn watch_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEf
     let corr = dispatch.corr_id();
     match dispatch.kind() {
         EventKind::StageBoundary {
-            id,
             stage,
             stage_run_id,
             active: false,
             ..
         } if corr.matches_prefix(filter)
             && filter.stage_run_id() == Some(stage_run_id.as_str())
-            && corr.run() == Some(id.as_str())
             && corr.stage() == Some(stage.as_str())
             && corr.stage_run_id() == Some(stage_run_id.as_str()) =>
         {
@@ -188,17 +80,12 @@ async fn forward_watch(
             Ok(terminal)
         }
         Recv::Lagged(skipped) => {
-            let frame = serde_json::to_value(RunEvent::Lagged { skipped })
-                .map_err(|error| error.to_string())?;
+            let frame = serde_json::json!({"type": "lagged", "skipped": skipped});
             writer.write_json_line(&frame).await?;
             Ok(false)
         }
         Recv::Closed => Ok(true),
     }
-}
-
-pub(super) fn retired_target_error(request: &Value) -> Option<Value> {
-    super::input_wire::retired_target_message(request).map(|message| error_response(&message))
 }
 
 // ── Read-only, correlation-filtered watch ─────────────────────────────
@@ -208,89 +95,34 @@ fn watch_filter(request: &Value) -> Result<CorrId, String> {
         .as_object()
         .ok_or("watch request must be an object")?;
     for key in fields.keys() {
-        if !matches!(
-            key.as_str(),
-            "op" | "id" | "session_id" | "req_id" | "scope" | "stage" | "stage_run_id"
-        ) {
+        if !matches!(key.as_str(), "op" | "corr" | "session_id" | "req_id") {
             return Err(format!("unsupported watch field '{key}'"));
         }
     }
-    let id = request
-        .get("id")
+    let corr = request
+        .get("corr")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or("missing or invalid 'id' field")?;
+        .filter(|corr| !corr.is_empty())
+        .ok_or("missing or invalid 'corr' field")?;
+    let filter = CorrId::try_parse(corr).map_err(|error| format!("invalid watch corr: {error}"))?;
+    let id = filter.run().ok_or("watch corr must include a run")?;
     validate_gremlin_id(id).map_err(|_| format!("invalid gremlin id {id:?}"))?;
-    if let Some(scope) = request.get("scope") {
-        if scope.as_str() != Some("run") {
-            return Err("watch scope must be 'run'".into());
-        }
-    }
-    let mut filter = CorrId::new().with_run(id);
-    for key in ["stage", "stage_run_id"] {
-        if let Some(value) = request.get(key) {
-            let value = value
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("'{key}' must be a nonempty string"))?;
-            filter = if key == "stage" {
-                filter.with_stage(value)
-            } else {
-                filter.with_stage_run_id(value)
-            };
-        }
-    }
     Ok(filter)
 }
 
 fn watch_frame(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> Option<Value> {
-    let corr = dispatch.corr_id();
-    if !corr.matches_prefix(filter) {
+    if !watch_selector_matches(dispatch, filter) {
         return None;
     }
-    // A matching watch selector always includes a run.
-    debug_assert!(corr.run().is_some());
-    let run = corr
-        .run()
-        .filter(|run| event_run_id_matches(dispatch.kind(), run))?;
-    if matches!(dispatch.kind(), EventKind::PromptRequest { .. }) {
-        return None;
-    }
-    let mut frame = if matches!(dispatch.kind(), EventKind::RunStarted { .. }) {
-        serde_json::to_value(dispatch.kind()).ok()?
-    } else {
-        run_kind_frame(dispatch.kind())?
-    };
-    frame["run_id"] = serde_json::json!(run);
-    if let Some(stage) = corr.stage() {
-        // Display transitions can name an enclosing stage. Keep that payload
-        // intact and expose the leaf invocation route separately when needed.
-        if frame.get("stage").is_some_and(|value| value != stage) {
-            frame["correlation_stage"] = serde_json::json!(stage);
-        } else {
-            frame["stage"] = serde_json::json!(stage);
-        }
-    }
-    if let Some(stage_run_id) = corr.stage_run_id() {
-        frame["stage_run_id"] = serde_json::json!(stage_run_id);
-    }
-    apply_watch_stage_type_fallback(&mut frame, corr);
-    if let Some(turn) = corr.turn_token() {
-        frame["correlation_turn"] = serde_json::json!(turn);
-    }
-    Some(frame)
+    serde_json::to_value(crate::log_record::LogRecordRef::from(dispatch)).ok()
 }
 
-fn apply_watch_stage_type_fallback(frame: &mut Value, corr: &CorrId) {
-    if frame.get("stage_type").is_none() {
-        if let Some(stage_type) = corr.stage_type() {
-            frame["stage_type"] = serde_json::json!(stage_type);
-        }
-    }
+fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
+    dispatch.corr_id().matches_prefix(filter)
 }
 
 fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
-    dispatch.corr_id().matches_prefix(filter)
+    watch_selector_matches(dispatch, filter)
         || matches!(
             watch_parent_effect(dispatch, filter),
             WatchEffect::RunStarted | WatchEffect::RunEnded
@@ -305,10 +137,6 @@ pub(crate) async fn handle_watch(
     reader: BufReader<OwnedReadHalf>,
     writer: &SharedWriter,
 ) {
-    if let Some(error) = retired_target_error(request) {
-        let _ = writer.write_json_line(&error).await;
-        return;
-    }
     let filter = match watch_filter(request) {
         Ok(selection) => selection,
         Err(error) => {
@@ -342,11 +170,9 @@ async fn stream_watch(
     filter: &CorrId,
     mut rx: ReceiverHalf<EventKind>,
 ) {
-    let id = filter.run().expect("validated watch id");
     if writer
         .write_json_line(&serde_json::json!({
-            "type": "watched", "id": id, "scope": "run",
-            "stage": filter.stage(), "stage_run_id": filter.stage_run_id(),
+            "type": "watched", "corr": filter.to_string(),
         }))
         .await
         .is_err()
@@ -357,9 +183,8 @@ async fn stream_watch(
         tokio::select! {
             biased;
             command = socket::read_json_line(&mut reader) => {
-                if let Ok(Some(command)) = command {
-                    let error = retired_target_error(&command).unwrap_or_else(||
-                        error_response("watch is read-only; commands are not accepted"));
+                if let Ok(Some(_)) = command {
+                    let error = error_response("watch is read-only; commands are not accepted");
                     let _ = writer.write_json_line(&error).await;
                 }
                 break;
@@ -376,38 +201,98 @@ async fn stream_watch(
     }
 }
 
-/// Returns `true` when `kind` carries an id matching `target`.
-/// Every `EventKind` variant must appear in one arm — nothing falls through.
-fn event_run_id_matches(kind: &EventKind, target: &str) -> bool {
-    match kind {
-        EventKind::RunStarted { id, .. }
-        | EventKind::RunCompleted { id, .. }
-        | EventKind::RunFailed { id, .. }
-        | EventKind::RunStopped { id }
-        | EventKind::RunRemoved { id }
-        | EventKind::TokenUsage { id, .. }
-        | EventKind::StageTransition { id, .. }
-        | EventKind::Bail { id, .. }
-        | EventKind::LogLine { id, .. }
-        | EventKind::StageBoundary { id, .. }
-        | EventKind::ExecOutput { id, .. }
-        | EventKind::SkillLoaded { id, .. }
-        | EventKind::OperatorMessage { id, .. }
-        | EventKind::PromptRequest { id, .. } => id == target,
-        // Variants that carry no per-run id: match everything.
-        EventKind::ModelCallUsage { .. }
-        | EventKind::TurnStarted { .. }
-        | EventKind::StreamChunk { .. }
-        | EventKind::ReasoningChunk { .. }
-        | EventKind::TurnComplete { .. }
-        | EventKind::ToolOutputChunk { .. }
-        | EventKind::ToolResult { .. }
-        | EventKind::StreamReset
-        | EventKind::Done { .. }
-        | EventKind::Ended { .. }
-        | EventKind::Error { .. }
-        | EventKind::SystemWarning { .. }
-        | EventKind::TaskProgress { .. } => true,
+#[cfg(test)]
+mod corr_only_tests {
+    use super::*;
+
+    #[test]
+    fn corr_only_preserves_all_selectors() {
+        let filter = CorrId::new()
+            .with_run("watch-test")
+            .with_stage("worker")
+            .with_task("task.child")
+            .with_turn(2)
+            .with_tool("tool")
+            .with_attempt(3)
+            .with_stage_run_id("invocation")
+            .with_turn_token("token")
+            .with_stage_type("agent");
+        let request = serde_json::json!({
+            "op": "watch", "corr": filter.to_string(),
+            "session_id": "sess-test", "req_id": "request",
+        });
+        assert_eq!(watch_filter(&request).unwrap(), filter);
+    }
+
+    #[test]
+    fn corr_only_rejects_invalid_and_runless_selectors() {
+        for corr in [
+            Value::Null,
+            serde_json::json!(7),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("not-a-correlation"),
+            serde_json::json!("s:worker"),
+            serde_json::json!("r:../invalid"),
+        ] {
+            let request = serde_json::json!({"op": "watch", "corr": corr});
+            assert!(watch_filter(&request).is_err(), "{request}");
+        }
+        assert!(watch_filter(&serde_json::json!({"op": "watch"})).is_err());
+    }
+
+    #[test]
+    fn corr_only_rejects_legacy_and_unknown_fields() {
+        for field in [
+            "id",
+            "scope",
+            "stage",
+            "stage_run_id",
+            "stage_id",
+            "execution_id",
+            "target",
+            "replay",
+            "unknown",
+        ] {
+            for value in [
+                Value::Null,
+                serde_json::json!(false),
+                serde_json::json!("old"),
+            ] {
+                let mut request = serde_json::json!({"op": "watch", "corr": "r:watch-test"});
+                request[field] = value;
+                assert!(watch_filter(&request).is_err(), "{request}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn corr_only_acknowledges_exact_filter() {
+        let filter = CorrId::new()
+            .with_run("watch-test")
+            .with_stage_type("agent");
+        let bus = crate::events::Bus::<EventKind>::new();
+        let (_sub, rx) = bus
+            .subscribe(SubscriberRegistration::lag_tolerant(filter.clone(), 16))
+            .unwrap();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (read, write) = server.into_split();
+        let expected = serde_json::json!({"type": "watched", "corr": filter.to_string()});
+        let task = tokio::spawn(async move {
+            stream_watch(BufReader::new(read), &SharedWriter::new(write), &filter, rx).await;
+        });
+        let mut reader = BufReader::new(client);
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            socket::read_json_line(&mut reader),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame, expected);
+        drop(reader);
+        task.await.unwrap();
     }
 }
 

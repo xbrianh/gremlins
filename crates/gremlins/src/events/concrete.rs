@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::EventKind;
+use super::{EventContext, EventKind};
 use gremlins_magic_bus::{
     Bus, CorrId, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegistration,
 };
@@ -12,6 +12,27 @@ use gremlins_magic_bus::{
 // ---------------------------------------------------------------------------
 
 static BUS: OnceLock<Bus<EventKind>> = OnceLock::new();
+
+/// A producer's captured correlation identity and descriptive context.
+#[derive(Clone, Debug)]
+pub(crate) struct EventRoute {
+    pub(crate) corr_id: CorrId,
+    pub(crate) context: EventContext,
+}
+
+impl EventRoute {
+    pub(crate) fn new(corr_id: CorrId, context: EventContext) -> Self {
+        Self { corr_id, context }
+    }
+
+    pub(crate) fn emit(&self, kind: EventKind) {
+        emit_corr_event_with_context(&self.corr_id, self.context.clone(), kind);
+    }
+
+    pub(crate) async fn emit_async(&self, kind: EventKind) {
+        emit_corr_event_async_with_context(&self.corr_id, self.context.clone(), kind).await;
+    }
+}
 
 /// Initialize the process-wide bus without starting any background tasks.
 pub fn init_bus() -> &'static Bus<EventKind> {
@@ -54,7 +75,7 @@ pub fn subscribe_run_lag_tolerant(
 ///
 /// The chat turn is the sole consumer of a run's stream events. A bounded
 /// buffer caps daemon memory for a runaway chat while an awaited send (see
-/// [`emit_run_event_async`]) applies backpressure to the agent loop instead
+/// [`emit_corr_event_async`]) applies backpressure to the agent loop instead
 /// of dropping live stream events.
 pub fn subscribe_run_backpressured(
     id: &str,
@@ -68,68 +89,119 @@ pub fn subscribe_run_backpressured(
         .expect("backpressured subscription cannot fail")
 }
 
-pub fn emit_event(event: EventKind) {
-    // Run-bearing events carry a run-scoped correlation id so per-gremlin
-    // subscribers (subscribed with a `r:<id>` prefix) receive only their own
-    // run's events; everything else keeps an empty id and reaches all
-    // subscribers.
-    let corr_id = match &event {
-        EventKind::RunStarted { id, .. }
-        | EventKind::RunCompleted { id, .. }
-        | EventKind::RunFailed { id, .. }
-        | EventKind::RunStopped { id }
-        | EventKind::RunRemoved { id }
-        | EventKind::TokenUsage { id, .. }
-        | EventKind::StageTransition { id, .. }
-        | EventKind::Bail { id, .. }
-        | EventKind::LogLine { id, .. }
-        | EventKind::PromptRequest { id, .. }
-        | EventKind::StageBoundary { id, .. }
-        | EventKind::ExecOutput { id, .. }
-        | EventKind::SkillLoaded { id, .. }
-        | EventKind::OperatorMessage { id, .. } => {
-            if id.is_empty() {
-                CorrId::new()
-            } else {
-                CorrId::new().with_run(id.as_str())
-            }
-        }
-        _ => CorrId::new(),
-    };
-    init_bus().emit(DispatchEvent::new(corr_id, event));
+fn checked(corr_id: &CorrId, event: EventKind) -> DispatchEvent<EventKind> {
+    debug_assert!(
+        corr_id.run().is_some() || corr_id.daemon().is_some(),
+        "emitted events require a run or daemon CorrId"
+    );
+    DispatchEvent::new(corr_id.clone(), event)
 }
 
 /// Emit at the producer with its captured correlation identity.
 pub fn emit_corr_event(corr_id: &CorrId, event: EventKind) {
-    init_bus().emit(DispatchEvent::new(corr_id.clone(), event));
+    let event = checked(corr_id, event);
+    init_bus().emit(event);
+}
+
+/// Emit with descriptive context and the producer's captured correlation identity.
+pub fn emit_corr_event_with_context(corr_id: &CorrId, context: EventContext, kind: EventKind) {
+    let event = checked(corr_id, kind).with_context(context);
+    init_bus().emit(event);
+}
+
+/// Await delivery with descriptive context and the producer's captured identity.
+pub async fn emit_corr_event_async_with_context(
+    corr_id: &CorrId,
+    context: EventContext,
+    kind: EventKind,
+) {
+    let event = checked(corr_id, kind).with_context(context);
+    init_bus().emit_async(event).await;
 }
 
 /// Await delivery using the producer's captured correlation identity.
 pub async fn emit_corr_event_async(corr_id: &CorrId, event: EventKind) {
-    init_bus()
-        .emit_async(DispatchEvent::new(corr_id.clone(), event))
-        .await;
+    let event = checked(corr_id, event);
+    init_bus().emit_async(event).await;
 }
 
-/// Emit an event tagged with a specific run id so per-run subscribers
-/// (subscribed with an `r:<id>` prefix) receive it.
-///
-/// Stream events (`Ready`, `StreamChunk`, `ToolResult`, …) carry no `id`
-/// field of their own, so [`emit_event`] would route them with an empty
-/// correlation id and no per-run subscriber would ever match. The agent-loop
-/// stream-event hook knows the run it belongs to and supplies the id here.
-///
-/// Delivery is asynchronous so a backpressured subscriber (the chat turn)
-/// applies backpressure to the agent loop instead of silently dropping live
-/// stream events; lossless and lag-tolerant subscribers still deliver
-/// synchronously under the hood.
-pub async fn emit_run_event_async(id: &str, event: EventKind) {
-    let corr_id = if id.is_empty() {
-        CorrId::new()
-    } else {
-        CorrId::new().with_run(id)
-    };
-    init_bus()
-        .emit_async(DispatchEvent::new(corr_id, event))
-        .await;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Recv;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "emitted events require a run or daemon CorrId")]
+    fn route_preserves_run_identity_assertion() {
+        EventRoute::new(CorrId::new(), EventContext::default()).emit(EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
+            line: String::new(),
+        });
+    }
+
+    #[test]
+    fn checked_accepts_daemon_identity() {
+        let corr_id = CorrId::new().with_daemon("logging");
+        let event = checked(
+            &corr_id,
+            EventKind::LogLine {
+                level: crate::events::LogLevel::Info,
+                line: "daemon diagnostic".into(),
+            },
+        );
+        assert_eq!(event.corr_id(), &corr_id);
+    }
+
+    #[tokio::test]
+    async fn emit_helpers_preserve_context_and_default_legacy_events() {
+        let corr_id = CorrId::new()
+            .with_run("context-emit-helpers")
+            .with_stage("implement")
+            .with_stage_run_id("context-invocation")
+            .with_attempt(2);
+        let (_subscription, mut events) = subscribe_run(corr_id.run().unwrap());
+        let context = EventContext {
+            model: Some("provider/model".into()),
+            task_kind: Some("implement".into()),
+        };
+        let kind = || EventKind::LogLine {
+            level: crate::events::LogLevel::Info,
+            line: "context test".into(),
+        };
+        let route = EventRoute::new(corr_id.clone(), context.clone());
+        route.emit(kind());
+        route.emit_async(kind()).await;
+        emit_corr_event_with_context(&corr_id, context.clone(), kind());
+        emit_corr_event_async_with_context(&corr_id, context.clone(), kind()).await;
+        emit_corr_event(&corr_id, kind());
+        emit_corr_event_async(&corr_id, kind()).await;
+
+        let mut previous_seq = 0;
+        for expected in [
+            context.clone(),
+            context.clone(),
+            context.clone(),
+            context,
+            EventContext::default(),
+            EventContext::default(),
+        ] {
+            let received = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap();
+            let Recv::Event(event) = received else {
+                panic!("expected emitted event, got {received:?}");
+            };
+            assert_eq!(event.corr_id(), &corr_id);
+            assert_eq!(event.context(), &expected);
+            match event.kind() {
+                EventKind::LogLine { line, .. } => {
+                    assert_eq!(line, "context test");
+                }
+                other => panic!("expected LogLine, got {other:?}"),
+            }
+            assert!(event.seq() > previous_seq);
+            previous_seq = event.seq();
+        }
+    }
 }

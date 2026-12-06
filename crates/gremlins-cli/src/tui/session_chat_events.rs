@@ -121,9 +121,7 @@ pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
         .filter(|id| !id.is_empty())
     {
         let old_target = app.session_chat_target();
-        let new_target = super::app::Target::Run {
-            run_id: id.to_owned(),
-        };
+        let new_target = super::app::Target::from_run(id);
         screen_app::sync_app_state(live_area, app);
         live_area.migrate_target(&old_target, new_target.clone());
         app.migrate_chat_run_id(id.to_owned());
@@ -140,6 +138,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     event: gremlins::events::EventKind,
     turn: Option<String>,
     execution: Option<crate::daemon_client::Execution>,
+    context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
     let session_chat = app.session_chat_target();
     if turn.is_none() {
@@ -174,39 +173,11 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         }
     }
 
-    if let gremlins::events::EventKind::TaskProgress {
-        parent_id,
-        chain,
-        kind,
-        call,
-        reasoning,
-        text,
-        stats,
-        totals,
-        ..
-    } = &event
-    {
-        log::debug!(
-            "TaskProgress parent_id={parent_id} kind={kind} chain={chain} reasoning_len={} text_len={}",
-            reasoning.len(), text.len()
-        );
-        let stats_json = stats
-            .as_ref()
-            .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-        let totals_json = totals
-            .as_ref()
-            .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
+    if context.as_ref().is_some_and(|context| {
         live_area.with_target_transcript(&session_chat, |transcript, _| {
-            transcript.push_task_progress(
-                parent_id,
-                kind,
-                call,
-                reasoning,
-                text,
-                stats_json.as_ref(),
-                totals_json.as_ref(),
-            );
-        });
+            super::route_task_event(transcript, context, &event)
+        })
+    }) {
         return Ok(());
     }
 
@@ -363,7 +334,6 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.push_transcript_line(full);
             });
         }
-        gremlins::events::EventKind::TaskProgress { .. } => unreachable!("handled above"),
         _ => {}
     }
     Ok(())

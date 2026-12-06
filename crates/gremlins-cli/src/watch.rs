@@ -3,7 +3,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 
-use crate::daemon_client::{DaemonSession, SessionEvent};
+use crate::daemon_client::{stream::watch_selector, DaemonSession, SessionEvent};
 use gremlins::executor::gremlin::validate_gremlin_id;
 use serde_json::{json, Value};
 
@@ -64,14 +64,8 @@ async fn observe(
     let events = session.take_events();
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
-    let subscription = match session
-        .open_watch(
-            id.to_owned(),
-            stage.map(str::to_owned),
-            stage_run_id.map(str::to_owned),
-        )
-        .await
-    {
+    let corr = watch_selector(id, stage, stage_run_id);
+    let subscription = match session.open_watch(corr.clone()).await {
         Ok(subscription) => subscription,
         Err(error) => {
             if !write_frame(&mut output, &json!({"type":"error", "message":error}))? {
@@ -84,8 +78,7 @@ async fn observe(
     if !write_frame(
         &mut output,
         &json!({
-            "type":"watched", "scope":"run", "id":id,
-            "stage":stage, "stage_run_id":stage_run_id
+            "type":"watched", "corr":corr.to_string()
         }),
     )? {
         return Ok(());

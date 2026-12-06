@@ -115,11 +115,9 @@ pub(crate) const FORK_TRANSIENT: [&str; 15] = [
 /// A validated gremlin id.
 ///
 /// The only way to obtain one is [`validate_gremlin_id`], so a `GremlinId` in
-/// hand is proof that the value is safe for use as a path component after
-/// applying [`state::state_safe_id`] (which encodes `:` as `=` for filesystem
-/// safety on macOS): each colon-separated component is `[A-Za-z0-9_-]+`, the
-/// string is never empty, never contains `..`, never starts or ends with `:`,
-/// and never contains `::`.
+/// hand is proof that the value is safe for use as a path component without
+/// encoding: each dot-separated component is `[A-Za-z0-9_-]+`. The string is
+/// never empty, never starts or ends with `.`, and never contains `..` or `:`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GremlinId(String);
 
@@ -149,11 +147,10 @@ impl std::fmt::Display for GremlinId {
 
 /// Validate `id` as a gremlin identifier and return it typed.
 ///
-/// The `:` character separates hierarchy levels (e.g. `parent:child`).
-/// `:` may NOT appear at the start, at the end, or consecutively (`::`).
-/// Each colon-separated component must be non-empty and match
-/// `[A-Za-z0-9_-]+`. `..` is rejected anywhere in the full string.
-/// The empty string is rejected too.
+/// The `.` character separates hierarchy levels (e.g. `parent.child`).
+/// Each dot-separated component must be non-empty and match `[A-Za-z0-9_-]+`.
+/// Leading, trailing, and consecutive dots are rejected, as are colons and
+/// the empty string.
 pub fn validate_gremlin_id(id: &str) -> Result<GremlinId, String> {
     state::validate_gremlin_id_format(id)
         .map_err(|e| format!("gremlin_id contains illegal characters: {id:?}: {e}"))?;
@@ -1187,14 +1184,8 @@ impl Gremlin {
         );
         let child_gremlin_id = validate_gremlin_id(child_id).map_err(RunError::Message)?;
 
-        // Reject child IDs whose state_safe_id form would collide with the
-        // parent's attempt directory naming scheme (<parent_id>-NNNN). This
-        // guard is belt-and-suspenders now that state_safe_id reversibly
-        // encodes `:` as `=`: a hierarchical child like `parent:0001`
-        // encodes to `parent=0001`, not `parent-0001`. Still, a literal
-        // `parent-0001` and the safe form of `parent:0001` would NOT collide
-        // on disk, so this guard only catches accidental `-` vs `:` confusion
-        // in the id string itself.
+        // Reject accidental `-` vs `.` confusion: `parent-0001` conflicts
+        // with the parent's attempt naming scheme, unlike `parent.0001`.
         if !parent_id.is_empty() {
             let parent_prefix = format!("{parent_id}-");
             if let Some(suffix) = child_id.strip_prefix(&parent_prefix) {
@@ -1239,8 +1230,6 @@ impl Gremlin {
         // Give each fork a fresh workdir so fork commands never see
         // stale state from a prior run (e.g. leftover git worktree
         // metadata after a bail and cleanup).
-        // Use state_safe_id so `:` in hierarchical ids doesn't break
-        // filesystem paths (macOS maps `:` to `/` at the POSIX layer).
         let child_workdir = match &self.workdir {
             Some(WorkDir::Temp(_)) => {
                 let temp = tempfile::TempDir::new().map_err(|e| {
@@ -1251,7 +1240,7 @@ impl Gremlin {
             _ => {
                 let path = config::work_root().join(format!(
                     "{}-{}",
-                    state::state_safe_id(child_gremlin_id.as_str()),
+                    child_gremlin_id.as_str(),
                     state::token_hex(4)
                 ));
                 std::fs::create_dir_all(&path).map_err(|e| {
@@ -2085,16 +2074,16 @@ mod tests {
 
     #[test]
     fn gremlin_id_cases() {
-        let cases: [(&str, &[&str], bool); 6] = [
-            ("accepts_safe_ids", &["abc", "a-b_c9", "A1"], true),
+        let cases: [(&str, &[&str], bool); 7] = [
+            ("accepts_safe_ids", &["abc", "a-b_c9", "A1", "a.b"], true),
             (
                 "rejects_traversal_and_junk",
-                &["", "..", "a..b", "a/b", "a b", "a.b"],
+                &["", "..", "a..b", "a/b", "a b", ".a", "a."],
                 false,
             ),
             (
                 "accepts_hierarchical_ids",
-                &["parent:child", "a:b:c", "plan:build", "x:x:x:x"],
+                &["parent.child", "a.b.c", "plan.build", "x.x.x.x"],
                 true,
             ),
             (
@@ -2107,7 +2096,8 @@ mod tests {
                 &["a:..:b", "..:a", "a:.."],
                 false,
             ),
-            ("rejects_empty_component", &[":a", "a::b", "a:"], false),
+            ("rejects_empty_component", &[".a", "a..b", "a."], false),
+            ("rejects_colon_ids", &["P:C", "a:b:c", "a.b:c"], false),
         ];
         for (name, ids, accepted) in cases {
             for &id in ids {

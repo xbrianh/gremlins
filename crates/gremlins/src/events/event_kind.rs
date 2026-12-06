@@ -8,6 +8,40 @@ use serde::{Deserialize, Serialize};
 
 use super::stats::{ModelCallUsage, TurnStats, UsageStats};
 
+/// Severity of a log line on the event bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    /// Converts a logging severity, excluding trace messages from the event bus.
+    pub fn from_log(level: log::Level) -> Option<Self> {
+        match level {
+            log::Level::Error => Some(Self::Error),
+            log::Level::Warn => Some(Self::Warn),
+            log::Level::Info => Some(Self::Info),
+            log::Level::Debug => Some(Self::Debug),
+            log::Level::Trace => None,
+        }
+    }
+}
+
+impl From<LogLevel> for log::Level {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+        }
+    }
+}
+
 /// Every event kind that flows through the bus.
 ///
 /// Tagged with `"type"` so the wire envelope for the socket forwarder matches
@@ -17,27 +51,21 @@ use super::stats::{ModelCallUsage, TurnStats, UsageStats};
 pub enum EventKind {
     // ── From DaemonEvent ──────────────────────────────────────────────
     #[serde(rename = "run_started")]
-    RunStarted {
-        id: String,
-        definition: String,
-        stage: String,
-    },
+    RunStarted { definition: String, stage: String },
     #[serde(rename = "run_completed")]
-    RunCompleted { id: String, exit_code: i32 },
+    RunCompleted { exit_code: i32 },
     #[serde(rename = "run_failed")]
     RunFailed {
-        id: String,
         exit_code: i32,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
     #[serde(rename = "run_stopped")]
-    RunStopped { id: String },
+    RunStopped {},
     #[serde(rename = "run_removed")]
-    RunRemoved { id: String },
+    RunRemoved {},
     #[serde(rename = "token_usage")]
     TokenUsage {
-        id: String,
         #[serde(flatten)]
         usage: UsageStats,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,19 +77,14 @@ pub enum EventKind {
     },
     #[serde(rename = "stage_transition")]
     StageTransition {
-        id: String,
         stage: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sub_stage: Option<String>,
     },
     #[serde(rename = "log_line")]
-    LogLine { id: String, line: String },
+    LogLine { level: LogLevel, line: String },
     #[serde(rename = "bail")]
-    Bail { id: String, reason: String },
-
-    /// Serialized CompletionRequest for prompt-debug dumps.
-    #[serde(rename = "prompt_request")]
-    PromptRequest { id: String, json: String },
+    Bail { reason: String },
 
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
@@ -108,32 +131,10 @@ pub enum EventKind {
     Ended { reason: String },
     #[serde(rename = "stream_reset")]
     StreamReset,
-    #[serde(rename = "task_progress")]
-    TaskProgress {
-        /// The parent tool-call id (prefixed if nested) identifying which TUI slot this updates.
-        parent_id: String,
-        /// The task chain (e.g. "a3f1" or "a3f1.b72e").
-        chain: String,
-        /// Task kind as string: "Scout", "Implement", or "Fork".
-        kind: String,
-        /// Formatted tool call (e.g. `Task(kind="Scout")`) for the title row.
-        call: String,
-        /// Streamed reasoning delta (empty when not a reasoning chunk).
-        reasoning: String,
-        /// Streamed text delta (empty when not a text chunk).
-        text: String,
-        /// Per-turn token stats (present in turn-summary events).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stats: Option<TurnStats>,
-        /// Conversation-wide cumulative totals (present in turn-summary events).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        totals: Option<UsageStats>,
-    },
 
     // ── Stage-stream protocol ─────────────────────────────────────────
     #[serde(rename = "stage_boundary")]
     StageBoundary {
-        id: String,
         // Legacy boundaries predate stage-run identities; new producers always supply one.
         #[serde(default)]
         stage_run_id: String,
@@ -145,7 +146,6 @@ pub enum EventKind {
     // ── Exec output (stdout/stderr from exec stages) ───────────────────
     #[serde(rename = "exec_output")]
     ExecOutput {
-        id: String,
         is_stderr: bool,
         text: String,
         ts: String,
@@ -155,12 +155,12 @@ pub enum EventKind {
     /// Emitted by the LoadSkill tool handler when a skill is successfully
     /// activated. The name is the canonical skill identifier.
     #[serde(rename = "skill_loaded")]
-    SkillLoaded { id: String, name: String },
+    SkillLoaded { name: String },
 
     // ── Operator messages ─────────────────────────────────────────────
     /// An operator message (correction) was delivered to the execution.
     #[serde(rename = "operator_message")]
-    OperatorMessage { id: String, text: String },
+    OperatorMessage { text: String },
 
     // ── Chat error / warning ──────────────────────────────────────────
     #[serde(rename = "error")]
@@ -178,6 +178,19 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Creates a log-line event with the given severity.
+    pub fn log_line(level: LogLevel, line: impl Into<String>) -> Self {
+        Self::LogLine {
+            level,
+            line: line.into(),
+        }
+    }
+
+    /// Creates an informational log-line event.
+    pub fn info(line: impl Into<String>) -> Self {
+        Self::log_line(LogLevel::Info, line)
+    }
+
     /// Returns `true` for events that are part of the chat streaming protocol.
     /// OperatorMessage is included so that a listener watching stream events
     /// also receives the delivered-message notification.
@@ -190,7 +203,6 @@ impl EventKind {
                 | EventKind::ToolOutputChunk { .. }
                 | EventKind::ToolResult { .. }
                 | EventKind::TurnComplete { .. }
-                | EventKind::TaskProgress { .. }
                 | EventKind::Done { .. }
                 | EventKind::Ended { .. }
                 | EventKind::Error { .. }
@@ -200,7 +212,7 @@ impl EventKind {
     }
 
     /// Returns `true` for events that should NOT be forwarded on the control socket.
-    /// Includes all chat stream events (prompt requests, skill loaded, operator messages).
+    /// Includes all chat stream events, skill-loaded events and operator messages.
     ///
     /// Exec output events are intentionally excluded so the TUI receives them
     /// via the control socket for stage-specific transcript routing.
@@ -214,12 +226,10 @@ impl EventKind {
                 | EventKind::ReasoningChunk { .. }
                 | EventKind::ToolOutputChunk { .. }
                 | EventKind::ToolResult { .. }
-                | EventKind::TaskProgress { .. }
                 | EventKind::TurnComplete { .. }
                 | EventKind::Done { .. }
                 | EventKind::StreamReset
                 | EventKind::Ended { .. }
-                | EventKind::PromptRequest { .. }
                 | EventKind::SkillLoaded { .. }
                 | EventKind::Error { .. }
                 | EventKind::SystemWarning { .. }
@@ -230,8 +240,59 @@ impl EventKind {
 
 #[cfg(test)]
 mod tests {
-    use super::EventKind;
+    use super::{EventKind, LogLevel};
     use crate::events::ModelCallUsage;
+
+    #[test]
+    fn log_levels_convert_in_both_directions() {
+        for (external, internal) in [
+            (log::Level::Error, LogLevel::Error),
+            (log::Level::Warn, LogLevel::Warn),
+            (log::Level::Info, LogLevel::Info),
+            (log::Level::Debug, LogLevel::Debug),
+        ] {
+            assert_eq!(LogLevel::from_log(external), Some(internal));
+            let converted: log::Level = internal.into();
+            assert_eq!(converted, external);
+            assert_eq!(LogLevel::from_log(converted), Some(internal));
+        }
+        assert_eq!(LogLevel::from_log(log::Level::Trace), None);
+    }
+
+    #[test]
+    fn log_line_constructor_preserves_levels_and_payloads() {
+        for level in [
+            LogLevel::Error,
+            LogLevel::Warn,
+            LogLevel::Info,
+            LogLevel::Debug,
+        ] {
+            for line in ["", "hello", "first\nsecond 🦀"] {
+                for event in [
+                    EventKind::log_line(level, line),
+                    EventKind::log_line(level, line.to_owned()),
+                ] {
+                    assert!(matches!(
+                        &event,
+                        EventKind::LogLine { level: actual, line: text }
+                            if *actual == level && text == line
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn info_constructor_accepts_borrowed_and_owned_lines() {
+        for line in ["", "hello", "first\nsecond 🦀"] {
+            for event in [EventKind::info(line), EventKind::info(line.to_owned())] {
+                assert!(matches!(
+                    &event,
+                    EventKind::LogLine { level: LogLevel::Info, line: text } if text == line
+                ));
+            }
+        }
+    }
 
     #[test]
     fn active_producer_events_round_trip_with_stream_classification() {
@@ -248,6 +309,44 @@ mod tests {
             assert_eq!(serde_json::to_value(&event).unwrap(), wire);
             assert!(event.is_stream_event());
             assert_eq!(event.is_chat_event(), chat);
+        }
+    }
+
+    #[test]
+    fn lifecycle_and_log_line_round_trip_without_payload_id() {
+        for wire in [
+            serde_json::json!({"type": "run_completed", "exit_code": 0}),
+            serde_json::json!({"type": "run_stopped"}),
+            serde_json::json!({"type": "log_line", "level": "info", "line": "hello"}),
+        ] {
+            let event: EventKind = serde_json::from_value(wire.clone()).unwrap();
+            let encoded = serde_json::to_value(&event).unwrap();
+            assert!(encoded.get("id").is_none());
+            assert_eq!(encoded, wire);
+            let decoded: EventKind = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn log_line_requires_a_known_level() {
+        for (name, expected) in [
+            ("error", super::LogLevel::Error),
+            ("warn", super::LogLevel::Warn),
+            ("info", super::LogLevel::Info),
+            ("debug", super::LogLevel::Debug),
+        ] {
+            let wire = serde_json::json!({"type": "log_line", "level": name, "line": "hello"});
+            let event: EventKind = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(&event, EventKind::LogLine { level, .. } if *level == expected));
+            assert_eq!(serde_json::to_value(event).unwrap(), wire);
+        }
+        for wire in [
+            serde_json::json!({"type": "log_line", "line": "hello"}),
+            serde_json::json!({"type": "log_line", "level": "trace", "line": "hello"}),
+            serde_json::json!({"type": "log_line", "level": null, "line": "hello"}),
+        ] {
+            assert!(serde_json::from_value::<EventKind>(wire).is_err());
         }
     }
 
@@ -320,10 +419,9 @@ mod tests {
     }
 
     #[test]
-    fn stage_boundary_accepts_legacy_payload_and_preserves_new_identity() {
+    fn stage_boundary_preserves_invocation_payload() {
         let legacy = serde_json::json!({
             "type": "stage_boundary",
-            "id": "run",
             "stage": "agent",
             "stage_type": "agent",
             "active": true

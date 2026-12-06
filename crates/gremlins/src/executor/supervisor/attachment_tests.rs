@@ -1,5 +1,28 @@
 use super::*;
 use crate::events::{Bus, CorrId, ReceiverHalf, Subscriber, SubscriberRegistration};
+use crate::{executor::gremlin::Gremlin, log_record::LogRecord};
+use serde_json::json;
+
+fn corr(value: &str) -> CorrId {
+    CorrId::try_parse(value).unwrap()
+}
+fn chunk(text: &str) -> EventKind {
+    EventKind::StreamChunk { text: text.into() }
+}
+fn record(frame: &Value) -> LogRecord {
+    LogRecord::decode(&frame.to_string()).unwrap()
+}
+fn completed() -> EventKind {
+    EventKind::RunCompleted { exit_code: 0 }
+}
+fn assert_record(frame: &Value, corr: &CorrId, kind: &EventKind) {
+    assert_eq!(&record(frame).corr_id, corr);
+    assert_eq!(frame["event"], json!(kind));
+}
+type Dispatch = DispatchEvent<EventKind>;
+type WatchReader = BufReader<tokio::net::UnixStream>;
+type WatchTask = tokio::task::JoinHandle<()>;
+type ServerReader = BufReader<tokio::net::unix::OwnedReadHalf>;
 
 struct WatchFixture {
     bus: Bus<EventKind>,
@@ -50,6 +73,11 @@ async fn receive(rx: &mut ReceiverHalf<EventKind>, name: &str) -> DispatchEvent<
     event
 }
 
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(2), future)
+        .await
+        .unwrap()
+}
 async fn read_watch_frame(reader: &mut BufReader<tokio::net::UnixStream>) -> Value {
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -61,39 +89,123 @@ async fn read_watch_frame(reader: &mut BufReader<tokio::net::UnixStream>) -> Val
     .unwrap()
 }
 
-#[test]
-fn watch_rejects_invalid_selectors_without_broadening() {
-    for invalid in [
-        serde_json::json!(null),
-        serde_json::json!(""),
-        serde_json::json!(7),
-        serde_json::json!({}),
-    ] {
-        for key in ["id", "stage", "stage_run_id", "scope"] {
-            let mut request = serde_json::json!({"id": "watch-test"});
-            request[key] = invalid.clone();
-            assert!(watch_filter(&request).is_err(), "{request}");
+async fn assert_watched(reader: &mut WatchReader, selection: &str) {
+    assert_eq!(
+        read_watch_frame(reader).await,
+        json!({"type": "watched", "corr": selection})
+    );
+}
+fn watch_connection() -> (WatchReader, ServerReader, SharedWriter) {
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let (read, write) = server.into_split();
+    (
+        BufReader::new(client),
+        BufReader::new(read),
+        SharedWriter::new(write),
+    )
+}
+fn start_watch(registry: Arc<RunRegistry>, request: Value) -> (WatchReader, WatchTask) {
+    let (client, reader, writer) = watch_connection();
+    let task = tokio::spawn(async move {
+        handle_watch(&request, &registry, reader, &writer).await;
+    });
+    (client, task)
+}
+fn watch_registry() -> Arc<RunRegistry> {
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    Arc::new(RunRegistry::new(shutdown))
+}
+async fn registered_watch(id: &str) -> (tempfile::TempDir, Arc<RunRegistry>, Gremlin) {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = watch_registry();
+    let gremlin = super::super::chat::create_chat_gremlin(
+        id,
+        &crate::model_uri::ModelURI::parse("cmd/echo").unwrap(),
+        "helpful",
+        dir.path(),
+        &Default::default(),
+    )
+    .unwrap();
+    let gremlin = registry
+        .register_chat_gremlin(id.into(), gremlin, super::super::CancelToken::new())
+        .await;
+    (dir, registry, gremlin)
+}
+async fn acknowledged_watch(
+    registry: &Arc<RunRegistry>,
+    selection: &str,
+) -> (WatchReader, WatchTask) {
+    let (mut reader, task) =
+        start_watch(registry.clone(), json!({"op": "watch", "corr": selection}));
+    assert_watched(&mut reader, selection).await;
+    (reader, task)
+}
+#[tokio::test]
+async fn watch_rejections_return_error_frames() {
+    let mut requests = vec![
+        json!({"op": "watch"}),
+        json!({"id": "watch-test", "scope": "conversation"}),
+        json!({"id": "watch-test", "target": {}}),
+        json!({"op": "watch", "corr": "r:P", "id": "P"}),
+        json!({"op": "watch", "corr": "r:P", "scope": "run"}),
+    ];
+    let invalid_fields = json!({
+        "corr": [null, 7, {}, "", "not-a-correlation", "s:impl", "r:bad/id"],
+        "id stage stage_run_id scope": [null, "", 7, {}],
+        "stage_id execution_id target": [null, false, "old", {"stage_id": "old"}, {"execution_id": "old"}],
+        "replay": [true, false],
+    });
+    for (fields, values) in invalid_fields.as_object().unwrap() {
+        for field in fields.split_whitespace() {
+            for value in values.as_array().unwrap() {
+                if field == "target" && !value.is_object() {
+                    continue;
+                }
+                let mut request = json!({"op": "watch", "corr": "r:watch-test"});
+                request[field] = value.clone();
+                requests.push(request);
+            }
         }
     }
-    assert!(
-        watch_filter(&serde_json::json!({"id": "watch-test", "scope": "conversation"})).is_err()
-    );
-    assert!(watch_filter(&serde_json::json!({"id": "watch-test", "target": {}})).is_err());
-    assert!(
-        retired_target_error(&serde_json::json!({"target": {"execution_id": "old"}})).is_some()
-    );
-}
-
-#[test]
-fn watch_rejects_replay_true_and_false() {
-    for replay in [true, false] {
-        assert_eq!(
-            watch_filter(&serde_json::json!({"id": "watch-test", "replay": replay})).unwrap_err(),
-            "unsupported watch field 'replay'"
-        );
+    let registry = watch_registry();
+    for request in requests {
+        let expected = watch_filter(&request).unwrap_err();
+        let (mut reader, task) = start_watch(registry.clone(), request.clone());
+        let frame = read_watch_frame(&mut reader).await;
+        assert_eq!(frame, error_response(&expected), "{request}");
+        within(task).await.unwrap();
+        for field in ["stage_id", "execution_id", "target", "replay"] {
+            if request.get(field).is_some() && request.get("id").is_none() {
+                assert_eq!(expected, format!("unsupported watch field '{field}'"));
+            }
+        }
     }
 }
+#[tokio::test]
+async fn open_watch_rejects_commands_with_execution_id_as_read_only() {
+    use tokio::io::AsyncWriteExt;
 
+    let (_dir, registry, _gremlin) = registered_watch("watch-test").await;
+    for command in [
+        json!({"cmd": "pause", "execution_id": "old"}),
+        json!({"cmd": "message", "text": "hello"}),
+        json!({"cmd": "resume"}),
+    ] {
+        let (mut reader, task) = acknowledged_watch(&registry, "r:watch-test").await;
+        reader
+            .get_mut()
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_watch_frame(&mut reader).await,
+            error_response("watch is read-only; commands are not accepted"),
+            "{command}"
+        );
+        within(task).await.unwrap();
+    }
+    registry.stop_run("watch-test").await;
+}
 #[tokio::test]
 async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
     for stage_type in [
@@ -119,18 +231,18 @@ async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
         fixture.chunk(&corr, "live");
         let event = receive(&mut rx, "chunk").await;
         let live = fixture.frame(&event);
-        assert_eq!(live["type"], "stream_chunk");
-        assert_eq!(live["text"], "live");
+        assert_eq!(live["event"]["type"], "stream_chunk");
+        assert_eq!(live["event"]["text"], "live");
         assert!(live.get("sequence").is_none());
-        assert_eq!(live.get("stage_type").and_then(Value::as_str), stage_type);
-        assert_eq!(live["run_id"], "running-watch");
-        assert_eq!(live["stage"], "worker");
-        assert_eq!(live["stage_run_id"], "one");
-        assert_eq!(live["correlation_turn"], "caller-turn");
+        assert_eq!(record(&live).corr_id.stage_type(), stage_type);
+        assert_eq!(record(&live).corr_id.run().unwrap(), "running-watch");
+        assert_eq!(record(&live).corr_id.stage().unwrap(), "worker");
+        assert_eq!(record(&live).corr_id.stage_run_id().unwrap(), "one");
+        assert_eq!(record(&live).corr_id.turn_token().unwrap(), "caller-turn");
         for unrelated in [
             untyped.clone().with_stage("other"),
             untyped.clone().with_stage_run_id("two"),
-            untyped.clone().with_run("running-watch:child"),
+            untyped.clone().with_run("running-watch.child"),
         ] {
             fixture.chunk(&unrelated, "unknown");
             let event = receive(&mut rx, "chunk").await;
@@ -138,7 +250,6 @@ async fn watch_live_chunks_use_corr_type_without_boundary_evidence() {
         }
     }
 }
-
 #[tokio::test]
 async fn watch_untyped_tool_preserves_tool_and_run_identity() {
     let corr = CorrId::new()
@@ -159,13 +270,12 @@ async fn watch_untyped_tool_preserves_tool_and_run_identity() {
     );
     let event = receive(&mut rx, "tool result").await;
     let frame = fixture.frame(&event);
-    assert_eq!(frame["id"], "tool-42");
-    assert_eq!(frame["run_id"], "unknown-watch");
-    assert_eq!(frame["stage_run_id"], "one");
-    assert_eq!(frame["correlation_turn"], "turn");
+    assert_eq!(frame["event"]["id"], "tool-42");
+    assert_eq!(record(&frame).corr_id.run().unwrap(), "unknown-watch");
+    assert_eq!(record(&frame).corr_id.stage_run_id().unwrap(), "one");
+    assert_eq!(record(&frame).corr_id.turn_token().unwrap(), "turn");
     assert!(frame.get("stage_type").is_none());
 }
-
 #[tokio::test]
 async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
     let filter = CorrId::new().with_run("closed-watch");
@@ -176,7 +286,6 @@ async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
         fixture.emit(
             &corr.clone().with_stage_type("agent"),
             EventKind::StageBoundary {
-                id: "closed-watch".into(),
                 stage: "worker".into(),
                 stage_run_id: "one".into(),
                 stage_type: "exec".into(),
@@ -185,29 +294,22 @@ async fn watch_boundary_payload_type_wins_without_classifying_later_chunks() {
         );
         let event = receive(&mut rx, "boundary").await;
         assert_eq!(event.corr_id().stage_type(), Some("agent"));
-        assert_eq!(fixture.frame(&event)["stage_type"], "exec");
+        assert_eq!(fixture.frame(&event)["event"]["stage_type"], "exec");
         fixture.chunk(&corr, "unclassified");
         let event = receive(&mut rx, "chunk").await;
         assert!(fixture.frame(&event).get("stage_type").is_none());
     }
 }
-
 #[tokio::test]
 async fn watch_boundaries_never_supply_missing_corr_type() {
     let filter = CorrId::new().with_run("metadata-watch");
     let corr = filter.clone().with_stage("worker").with_stage_run_id("one");
-    for (run, stage, invocation) in [
-        ("metadata-watch", "worker", "one"),
-        ("other", "worker", "one"),
-        ("metadata-watch", "container", "one"),
-        ("metadata-watch", "worker", "other"),
-    ] {
+    for (stage, invocation) in [("worker", "one"), ("container", "one"), ("worker", "other")] {
         let fixture = WatchFixture::new(filter.clone());
         let (_sub, mut rx) = fixture.subscribe(16);
         fixture.emit(
             &corr,
             EventKind::StageBoundary {
-                id: run.into(),
                 stage: stage.into(),
                 stage_run_id: invocation.into(),
                 stage_type: "agent".into(),
@@ -216,18 +318,12 @@ async fn watch_boundaries_never_supply_missing_corr_type() {
         );
         let event = receive(&mut rx, "boundary").await;
         assert!(event.corr_id().stage_type().is_none());
-        // Valid boundaries retain their payload type; mismatched run ids are rejected.
-        if run == "metadata-watch" {
-            assert_eq!(fixture.frame(&event)["stage_type"], "agent");
-        } else {
-            assert!(watch_frame(&event, &filter).is_none());
-        }
+        assert_eq!(fixture.frame(&event)["event"]["stage_type"], "agent");
         fixture.chunk(&corr, "chunk");
         let event = receive(&mut rx, "chunk").await;
         assert!(fixture.frame(&event).get("stage_type").is_none());
     }
 }
-
 #[tokio::test]
 async fn stream_watch_first_frame_is_watched_without_replay() {
     let filter = CorrId::new().with_run("live-watch");
@@ -246,13 +342,12 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
     assert_eq!(
         watched,
         serde_json::json!({
-            "type": "watched", "id": "live-watch", "scope": "run",
-            "stage": null, "stage_run_id": null,
+            "type": "watched", "corr": "r:live-watch",
         })
     );
     let chunk = read_watch_frame(&mut reader).await;
-    assert_eq!(chunk["type"], "stream_chunk");
-    assert_eq!(chunk["text"], "queued live chunk");
+    assert_eq!(chunk["event"]["type"], "stream_chunk");
+    assert_eq!(chunk["event"]["text"], "queued live chunk");
     assert!(chunk.get("sequence").is_none());
     drop(reader);
     tokio::time::timeout(std::time::Duration::from_secs(2), task)
@@ -260,77 +355,174 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
         .unwrap()
         .unwrap();
 }
-
+async fn send(writer: &SharedWriter, filter: &CorrId, dispatch: Dispatch) -> bool {
+    forward_watch(writer, filter, Recv::Event(dispatch))
+        .await
+        .unwrap()
+}
+fn lifecycle_events() -> impl Iterator<Item = (EventKind, WatchEffect)> {
+    use WatchEffect::{RunEnded, RunStarted};
+    let events: [EventKind; 4] = serde_json::from_value(json!([
+        {"type": "run_started", "definition": "test", "stage": "build"},
+        {"type": "run_stopped"}, {"type": "run_completed", "exit_code": 0},
+        {"type": "run_failed", "exit_code": 1, "error": null},
+    ]))
+    .unwrap();
+    events
+        .into_iter()
+        .zip([RunStarted, RunEnded, RunEnded, RunEnded])
+}
+async fn queue_route(
+    fixture: &WatchFixture,
+    writer: &SharedWriter,
+    expected: &mut Vec<Dispatch>,
+    dispatch: Dispatch,
+    matches: bool,
+) {
+    assert_eq!(watch_accepts(&dispatch, &fixture.filter), matches);
+    assert_eq!(watch_frame(&dispatch, &fixture.filter).is_some(), matches);
+    assert_eq!(watch_effect(&dispatch, &fixture.filter), WatchEffect::None);
+    if matches {
+        expected.push(dispatch.clone());
+    } else {
+        assert!(!send(writer, &fixture.filter, dispatch.clone()).await);
+    }
+    fixture.bus.emit(dispatch);
+}
+async fn check_watch_request_routing() {
+    let (_dir, registry, _gremlin) = registered_watch("P").await;
+    let bus = crate::events::init_bus();
+    for (selection, event_corr, kind) in [
+        ("r:P:x:inv", "r:P:s:impl:x:inv", chunk("selected")),
+        ("r:P", "r:P.fanout.1.C", EventKind::info("fanout log")),
+    ] {
+        let (mut reader, task) = acknowledged_watch(&registry, selection).await;
+        for id in "r:other:s:impl:x:inv r:Prefix:s:impl:x:inv r:P:s:impl:x:other".split_whitespace()
+        {
+            if id != "r:P:s:impl:x:other" || selection == "r:P:x:inv" {
+                bus.emit(Dispatch::new(corr(id), kind.clone()));
+            }
+        }
+        let quiet = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            socket::read_json_line(&mut reader),
+        )
+        .await
+        .is_err();
+        assert!(quiet, "non-matching events leaked into watch {selection}");
+        bus.emit(Dispatch::new(corr(event_corr), kind.clone()));
+        let frame = read_watch_frame(&mut reader).await;
+        assert_record(&frame, &corr(event_corr), &kind);
+        bus.emit(Dispatch::new(corr("r:P"), completed()));
+        within(task).await.unwrap();
+    }
+    registry.stop_run("P").await;
+}
+#[tokio::test]
+async fn watch_routes_selectors_descendants_and_completion_by_correlation() {
+    check_watch_request_routing().await;
+    for selection in ["r:P", "r:P.child", "r:P.child.grandchild", "r:P:x:inv"] {
+        let filter = corr(selection);
+        let fixture = WatchFixture::new(filter.clone());
+        let (_sub, mut rx) = fixture.subscribe(64);
+        let selected_run = filter.run().unwrap();
+        let descendant_prefix = format!("{selected_run}.");
+        let (mut reader, _read, writer) = watch_connection();
+        let mut expected = Vec::new();
+        for run in "other Prefix P.childish P P.child P.child.grandchild".split_whitespace() {
+            for invocation in ["inv", "other"] {
+                let id = corr(&format!("r:{run}:s:impl:x:{invocation}"));
+                let matches = (run == selected_run || run.starts_with(&descendant_prefix))
+                    && filter.stage_run_id().is_none_or(|id| id == invocation);
+                for kind in [
+                    EventKind::info("first line\nsecond line\n"),
+                    chunk("first line\nsecond line\n"),
+                ] {
+                    let dispatch = Dispatch::new(id.clone(), kind);
+                    queue_route(&fixture, &writer, &mut expected, dispatch, matches).await;
+                }
+            }
+            for kind in lifecycle_events()
+                .map(|(kind, _)| kind)
+                .chain([EventKind::RunRemoved {}])
+            {
+                // Exact lifecycle is tested below; descendants must never end the watch.
+                if Some(run) == filter.run() {
+                    continue;
+                }
+                let matches =
+                    run.starts_with(&descendant_prefix) && filter.stage_run_id().is_none();
+                let dispatch = Dispatch::new(CorrId::new().with_run(run), kind);
+                queue_route(&fixture, &writer, &mut expected, dispatch, matches).await;
+            }
+        }
+        // Exact completion is a queue/wire sentinel: rejected events cannot hide after it.
+        fixture.emit(&filter, completed());
+        expected.push(Dispatch::new(filter.clone(), completed()));
+        let count = expected.len();
+        for (index, expected) in expected.into_iter().enumerate() {
+            let dispatch = within(receive(&mut rx, "routed event")).await;
+            assert_eq!(dispatch.corr_id(), expected.corr_id());
+            assert_eq!(json!(dispatch.kind()), json!(expected.kind()));
+            assert_eq!(send(&writer, &filter, dispatch).await, index + 1 == count);
+            let frame = read_watch_frame(&mut reader).await;
+            assert_record(&frame, expected.corr_id(), expected.kind());
+        }
+    }
+}
 #[tokio::test]
 async fn watch_terminal_identity_and_restart_rules() {
     let fixture = WatchFixture::new(CorrId::new());
     let (_sub, mut rx) = fixture.subscribe_lossless();
     let stage = CorrId::new().with_run("parent").with_stage("build");
     let exact = stage.clone().with_stage_run_id("chosen");
-    for (
-        name,
-        (run, corr_stage, invocation),
-        (payload_run, payload_stage, payload_invocation),
-        expected,
-    ) in [
+    for (name, (run, corr_stage, invocation), (payload_stage, payload_invocation), expected) in [
         (
             "exact",
             ("parent", "build", "chosen"),
-            ("parent", "build", "chosen"),
+            ("build", "chosen"),
             WatchEffect::InvocationClosed,
         ),
         (
             "child",
-            ("parent:child", "build", "chosen"),
-            ("parent:child", "build", "chosen"),
+            ("parent.child", "build", "chosen"),
+            ("build", "chosen"),
             WatchEffect::InvocationClosed,
         ),
         (
             "childish_other_invocation",
-            ("parent:childish", "build", "other"),
-            ("parent:childish", "build", "chosen"),
+            ("parent.childish", "build", "other"),
+            ("build", "chosen"),
             WatchEffect::None,
         ),
         (
             "foreign",
             ("foreign", "build", "chosen"),
-            ("foreign", "build", "chosen"),
-            WatchEffect::None,
-        ),
-        (
-            "payload_run_mismatch",
-            ("parent", "build", "chosen"),
-            ("other", "build", "chosen"),
-            WatchEffect::None,
-        ),
-        (
-            "child_payload_parent",
-            ("parent:child", "build", "chosen"),
-            ("parent", "build", "chosen"),
+            ("build", "chosen"),
             WatchEffect::None,
         ),
         (
             "correlation_stage_mismatch",
             ("parent", "other", "chosen"),
-            ("parent", "build", "chosen"),
+            ("build", "chosen"),
             WatchEffect::None,
         ),
         (
             "payload_stage_mismatch",
             ("parent", "build", "chosen"),
-            ("parent", "other", "chosen"),
+            ("other", "chosen"),
             WatchEffect::None,
         ),
         (
             "correlation_invocation_mismatch",
             ("parent", "build", "other"),
-            ("parent", "build", "chosen"),
+            ("build", "chosen"),
             WatchEffect::None,
         ),
         (
             "payload_invocation_mismatch",
             ("parent", "build", "chosen"),
-            ("parent", "build", "other"),
+            ("build", "other"),
             WatchEffect::None,
         ),
     ] {
@@ -340,7 +532,6 @@ async fn watch_terminal_identity_and_restart_rules() {
                 .with_stage(corr_stage)
                 .with_stage_run_id(invocation),
             EventKind::StageBoundary {
-                id: payload_run.into(),
                 stage: payload_stage.into(),
                 stage_run_id: payload_invocation.into(),
                 stage_type: "agent".into(),
@@ -353,29 +544,19 @@ async fn watch_terminal_identity_and_restart_rules() {
         assert_eq!(watch_effect(&dispatch, &exact), expected, "{name}");
         assert_eq!(watch_effect(&dispatch, &stage), WatchEffect::None, "{name}");
     }
-    for (corr_run, payload_run, matches) in [
-        ("parent", "parent", true),
-        ("foreign", "parent", false),
-        ("parent", "foreign", false),
-        ("parent:child", "parent:child", false),
-        ("parent:child", "parent", false),
-        ("parent", "parent:child", false),
+    for (corr_run, matches) in [
+        ("parent", true),
+        ("foreign", false),
+        ("parent.child", false),
     ] {
         for kind in [
             EventKind::RunStarted {
-                id: payload_run.into(),
                 definition: "test".into(),
                 stage: "build".into(),
             },
-            EventKind::RunStopped {
-                id: payload_run.into(),
-            },
-            EventKind::RunCompleted {
-                id: payload_run.into(),
-                exit_code: 0,
-            },
+            EventKind::RunStopped {},
+            EventKind::RunCompleted { exit_code: 0 },
             EventKind::RunFailed {
-                id: payload_run.into(),
                 exit_code: 1,
                 error: None,
             },
@@ -394,6 +575,37 @@ async fn watch_terminal_identity_and_restart_rules() {
             for filter in [&exact, &stage] {
                 assert_eq!(watch_effect(&dispatch, filter), expected);
             }
+            if matches {
+                let frame = watch_frame(&dispatch, &CorrId::new().with_run("parent")).unwrap();
+                assert_eq!(record(&frame).corr_id.run().unwrap(), "parent");
+                assert!(frame.get("id").is_none());
+            }
+        }
+    }
+}
+#[test]
+fn watch_records_preserve_dispatch_envelope() {
+    let filter = corr("r:P");
+    let corr = corr("r:P:s:impl:k:2.a3f1:x:inv:q:t1:y:agent");
+    for event in [chunk("hello"), completed()] {
+        let dispatch = DispatchEvent::new(corr.clone(), event).with_context(
+            gremlins_magic_bus::EventContext {
+                model: Some("m1".into()),
+                task_kind: Some("implement".into()),
+            },
+        );
+        let frame = watch_frame(&dispatch, &filter).unwrap();
+        let decoded = record(&frame);
+        assert_eq!(decoded.corr_id, corr);
+        assert_eq!(decoded.seq, dispatch.seq());
+        assert_eq!(decoded.ts, dispatch.ts().wall_millis());
+        assert_eq!(decoded.model.as_deref(), Some("m1"));
+        assert_eq!(decoded.task_kind.as_deref(), Some("implement"));
+        assert_eq!(frame["event"], json!(dispatch.kind()));
+        for key in "run_id stage stage_run_id stage_type correlation_stage correlation_turn"
+            .split_whitespace()
+        {
+            assert!(frame.get(key).is_none(), "unexpected {key}");
         }
     }
 }

@@ -1,7 +1,75 @@
 use super::{LineFollower, ReadNew};
+use gremlins::events::CorrId;
 use gremlins::executor::{gremlin::Gremlin, state::StateError};
-use gremlins::GremlinBlobReader;
-use std::io;
+use gremlins::{log_record::LogRecord, GremlinBlobReader};
+use std::{collections::VecDeque, io, str::FromStr};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Json,
+}
+
+impl Format {
+    pub fn render(self, record: &LogRecord, owner: &str, mut emit: impl FnMut(String)) {
+        match self {
+            Self::Text => record.render_text_lines(owner).for_each(emit),
+            Self::Json => {
+                emit(serde_json::to_string(record).expect("decoded log record must serialize"));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LogFilter(Option<CorrId>);
+
+impl LogFilter {
+    fn parse(owner: &str, filter: Option<&str>) -> Result<Self, String> {
+        filter
+            .map(|value| {
+                let corr = CorrId::from_str(value)
+                    .map_err(|error| format!("invalid correlation filter {value:?}: {error}"))?;
+                if corr.daemon().is_some() {
+                    return Err(format!(
+                        "correlation filter {value:?} is daemon-scoped and outside this gremlin's log"
+                    ));
+                }
+                match corr.run() {
+                    None => Ok(corr.with_run(owner)),
+                    Some(run) if gremlins::run_identity::relative_run(owner, run).is_some() => {
+                        Ok(corr)
+                    }
+                    Some(_) => Err(format!(
+                        "correlation filter {value:?} is outside this gremlin's log"
+                    )),
+                }
+            })
+            .transpose()
+            .map(Self)
+    }
+
+    fn admits(&self, record: &LogRecord) -> bool {
+        match &self.0 {
+            Some(filter) => record.corr_id.matches_prefix(filter),
+            None => true,
+        }
+    }
+}
+
+fn emit_record(
+    raw_line: &str,
+    format: Format,
+    owner: &str,
+    filter: &LogFilter,
+    sink: impl FnMut(String),
+) {
+    if let Ok(record) = LogRecord::decode(raw_line) {
+        if filter.admits(&record) {
+            format.render(&record, owner, sink);
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
@@ -21,10 +89,18 @@ pub struct LogFollow {
     follower: Option<LineFollower<GremlinBlobReader>>,
     ended: bool,
     tail: Option<usize>,
+    format: Format,
+    filter: LogFilter,
 }
 
 impl LogFollow {
-    pub fn start(id: &str, tail: Option<usize>) -> Result<(Self, Vec<String>), String> {
+    pub fn start(
+        id: &str,
+        tail: Option<usize>,
+        format: Format,
+        filter: Option<&str>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let filter = LogFilter::parse(id, filter)?;
         let gremlin = Gremlin::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
@@ -32,18 +108,49 @@ impl LogFollow {
             follower: None,
             ended: false,
             tail,
+            format,
+            filter,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
     }
 
+    fn emit(&self, raw_line: &str, sink: impl FnMut(String)) {
+        emit_record(raw_line, self.format, self.id(), &self.filter, sink);
+    }
+
     fn open(&mut self) -> Result<Vec<String>, String> {
         match self.gremlin.open_log() {
-            Ok(blob) => {
-                let (follower, lines) = LineFollower::tail(blob, self.tail.unwrap_or(usize::MAX))
-                    .map_err(|error| error.to_string())?;
+            Ok(blob) if self.tail.is_none() => {
+                let (follower, lines) =
+                    LineFollower::tail(blob, usize::MAX).map_err(|error| error.to_string())?;
                 self.follower = Some(follower);
-                Ok(lines)
+                let mut rendered = Vec::new();
+                for line in lines {
+                    self.emit(&line, |line| rendered.push(line));
+                }
+                Ok(rendered)
+            }
+            Ok(blob) => {
+                // Rendered tails cannot use raw-record counts: one record can
+                // produce many lines or none. Scan once, retaining only the tail.
+                let tail = self.tail.expect("unbounded tail handled above");
+                let mut lines = VecDeque::new();
+                let follower = LineFollower::scan(blob, |record| {
+                    // Still scan to EOF so subsequent ticks see only new records.
+                    if tail == 0 {
+                        return;
+                    }
+                    self.emit(&record, |line| {
+                        if lines.len() == tail {
+                            lines.pop_front();
+                        }
+                        lines.push_back(line);
+                    });
+                })
+                .map_err(|error| error.to_string())?;
+                self.follower = Some(follower);
+                Ok(lines.into_iter().collect())
             }
             Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
@@ -63,7 +170,17 @@ impl LogFollow {
             follower
                 .read_new()
                 .map(|read| match read {
-                    ReadNew::Lines(lines) => lines,
+                    ReadNew::Lines(lines) => {
+                        let mut rendered = Vec::new();
+                        for line in lines {
+                            self.emit(&line, |line| rendered.push(line));
+                        }
+                        rendered
+                    }
+                    ReadNew::Truncated if self.format == Format::Json => {
+                        eprintln!("[log truncated; restarting]");
+                        Vec::new()
+                    }
                     ReadNew::Truncated => vec!["[log truncated; restarting]".into()],
                 })
                 .map_err(|error| error.to_string())
@@ -93,7 +210,176 @@ impl LogFollow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gremlins::events::EventKind;
     use std::{fs, io::Write, process::Command};
+
+    fn render(
+        lines: Vec<String>,
+        format: Format,
+        owner: &str,
+        filter: Option<&str>,
+    ) -> Vec<String> {
+        let filter = LogFilter::parse(owner, filter).unwrap();
+        let mut rendered = Vec::new();
+        for line in lines {
+            emit_record(&line, format, owner, &filter, |line| rendered.push(line));
+        }
+        rendered
+    }
+
+    #[test]
+    fn log_filter_parsing_and_scope() {
+        assert!(LogFilter::parse("P", None).unwrap().0.is_none());
+        let scoped = LogFilter::parse("P", Some("s:a")).unwrap();
+        assert_eq!(scoped.0.as_ref().unwrap().run(), Some("P"));
+        for run in ["P", "P.g.1.C"] {
+            let value = format!("r:{run}");
+            let filter = LogFilter::parse("P", Some(&value)).unwrap();
+            assert_eq!(filter.0.as_ref().unwrap().run(), Some(run));
+        }
+        for value in ["r:Q", "r:Pother", "r:P-other"] {
+            assert_eq!(
+                LogFilter::parse("P", Some(value)).unwrap_err(),
+                format!("correlation filter {value:?} is outside this gremlin's log")
+            );
+        }
+        assert_eq!(
+            LogFilter::parse("P", Some("d:config")).unwrap_err(),
+            "correlation filter \"d:config\" is daemon-scoped and outside this gremlin's log"
+        );
+        let value = "not-a-correlation-filter";
+        let error = CorrId::from_str(value).unwrap_err();
+        assert_eq!(
+            LogFilter::parse("P", Some(value)).unwrap_err(),
+            format!("invalid correlation filter {value:?}: {error}")
+        );
+    }
+
+    #[test]
+    fn log_filter_admits_exact_fields_and_run_descendants() {
+        let scoped = LogFilter::parse("P", Some("s:a")).unwrap();
+        let child = LogFilter::parse("P", Some("r:P.g.1.C")).unwrap();
+        let all = LogFilter::parse("P", None).unwrap();
+        for (run, stage, admitted, child_admitted) in [
+            ("P", "a", true, false),
+            ("P.g.1.C", "a", true, true),
+            ("P.g.1.C.child", "a", true, true),
+            ("P.g.1.Cother", "a", true, false),
+            ("Pother", "a", false, false),
+            ("Q", "a", false, false),
+            ("P", "a.child", false, false),
+            ("P", "b", false, false),
+        ] {
+            let record = LogRecord::decode(&correlated_log(run, stage, "line")).unwrap();
+            assert_eq!(scoped.admits(&record), admitted, "{run} {stage}");
+            assert_eq!(child.admits(&record), child_admitted, "{run} {stage}");
+            assert!(all.admits(&record));
+        }
+        let unscoped = LogRecord::decode(&log("line")).unwrap();
+        assert!(all.admits(&unscoped));
+        assert!(!scoped.admits(&unscoped));
+    }
+
+    fn record(event: EventKind) -> String {
+        serde_json::to_string(&LogRecord {
+            ts: 1234,
+            seq: 1,
+            corr_id: gremlins::events::CorrId::new(),
+            model: None,
+            task_kind: None,
+            event,
+        })
+        .unwrap()
+    }
+
+    fn log(line: &str) -> String {
+        record(EventKind::LogLine {
+            level: gremlins::events::LogLevel::Info,
+            line: line.into(),
+        })
+    }
+
+    fn text(line: &str) -> String {
+        LogRecord::decode(&log(line))
+            .unwrap()
+            .render_text("gr-render-test")
+            .remove(0)
+    }
+
+    #[test]
+    fn multiline_stream_invalid_and_rendered_tail() {
+        in_sandbox("multiline_stream_invalid_and_rendered_tail", || {
+            let dir = gremlins::config::state_root().join("gr-render-test-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"gr-render-test"}"#).unwrap();
+            let multiline = log("one\ntwo");
+            let stream = record(EventKind::StreamChunk {
+                text: "hidden".into(),
+            });
+            fs::write(dir.join("log"), format!("{multiline}\n{stream}\ninvalid\n")).unwrap();
+            let (_, all) = LogFollow::start("gr-render-test", None, Format::Text, None).unwrap();
+            assert_eq!(all, vec![text("one"), text("two")]);
+            let (mut follow, initial) =
+                LogFollow::start("gr-render-test", Some(1), Format::Text, None).unwrap();
+            assert_eq!(initial, vec![text("two")]);
+            let (_, json) = LogFollow::start("gr-render-test", None, Format::Json, None).unwrap();
+            assert_eq!(json, vec![multiline, stream.clone()]);
+            let (mut json_follow, json_tail) =
+                LogFollow::start("gr-render-test", Some(1), Format::Json, None).unwrap();
+            assert_eq!(json_tail, vec![stream]);
+            let (mut zero_text, empty) =
+                LogFollow::start("gr-render-test", Some(0), Format::Text, None).unwrap();
+            assert!(empty.is_empty());
+            let (mut zero_json, empty) =
+                LogFollow::start("gr-render-test", Some(0), Format::Json, None).unwrap();
+            assert!(empty.is_empty());
+            let mut writer = fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("log"))
+                .unwrap();
+            let next = log("three\nfour");
+            writeln!(writer, "{next}").unwrap();
+            assert_eq!(zero_json.tick().lines, vec![next]);
+            assert_eq!(zero_text.tick().lines, vec![text("three"), text("four")]);
+            assert_eq!(follow.tick().lines, vec![text("three"), text("four")]);
+            let appended = json_follow.tick().lines;
+            assert_eq!(appended.len(), 1);
+            assert!(LogRecord::decode(&appended[0]).is_ok());
+            fs::write(dir.join("log"), "").unwrap();
+            assert_eq!(follow.tick().lines, vec!["[log truncated; restarting]"]);
+            assert!(json_follow.tick().lines.is_empty());
+            writeln!(writer, "{}", log("five")).unwrap();
+            assert_eq!(follow.tick().lines, vec![text("five")]);
+            let resumed = json_follow.tick().lines;
+            assert_eq!(resumed.len(), 1);
+            assert!(LogRecord::decode(&resumed[0]).is_ok());
+        });
+    }
+
+    #[test]
+    fn large_multiline_record_keeps_only_rendered_tail() {
+        in_sandbox("large_multiline_record_keeps_only_rendered_tail", || {
+            let dir = gremlins::config::state_root().join("gr-large-tail-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"gr-large-tail"}"#).unwrap();
+            let body = (0..10_000)
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let hidden = record(EventKind::StreamChunk {
+                text: "hidden".into(),
+            });
+            fs::write(
+                dir.join("log"),
+                format!("{}\n{hidden}\ninvalid\n", log(&body)),
+            )
+            .unwrap();
+            let (mut follow, initial) =
+                LogFollow::start("gr-large-tail", Some(2), Format::Text, None).unwrap();
+            assert_eq!(initial, vec![text("9998"), text("9999")]);
+            assert!(follow.tick().lines.is_empty());
+        });
+    }
 
     // The library's env/sandbox helpers are cfg(test)-private, so isolate its
     // process-global state-root cache in a child test process.
@@ -130,7 +416,7 @@ mod tests {
     }
 
     fn follows_run() {
-        assert!(LogFollow::start("gr-missing", None).is_err());
+        assert!(LogFollow::start("gr-missing", None, Format::Text, None).is_err());
         let root = gremlins::config::state_root();
         let dir = root.join("gr-follow-test-0001");
         fs::create_dir_all(&dir).unwrap();
@@ -144,7 +430,8 @@ mod tests {
             r#"{"default_model":"cmd/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
         )
         .unwrap();
-        let (mut follow, initial) = LogFollow::start("gr-follow-test", None).unwrap();
+        let (mut follow, initial) =
+            LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
         assert!(initial.is_empty());
         assert_eq!(follow.id(), "gr-follow-test");
         assert_eq!(
@@ -158,16 +445,18 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        writeln!(writer, "one\ntwo").unwrap();
+        let first = format!("{}\n", log("one\ntwo"));
+        write!(writer, "{first}").unwrap();
         assert_eq!(
             follow.tick(),
             Tick {
-                lines: vec!["one".into(), "two".into()],
+                lines: vec![text("one"), text("two")],
                 end: None
             }
         );
         assert_eq!(follow.tick(), Tick::default());
-        writeln!(writer, "last").unwrap();
+        let last = log("last");
+        writeln!(writer, "{last}").unwrap();
         drop(writer);
         let mut gremlin = Gremlin::from("gr-follow-test").unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -176,20 +465,31 @@ mod tests {
         assert!(gremlin.is_finished(), "run did not finish: {result:?}");
         // Exec failures finish the run with code 1 and may append diagnostics.
         let log = fs::read_to_string(&path).unwrap();
-        let remaining = log.strip_prefix("one\ntwo\n").unwrap();
-        assert!(remaining.starts_with("last\n"));
+        let remaining = log.strip_prefix(&first).unwrap();
+        assert!(remaining.starts_with(&last));
         assert_eq!(
             follow.tick(),
             Tick {
-                lines: remaining.lines().map(str::to_owned).collect(),
+                lines: render(
+                    remaining.lines().map(str::to_owned).collect(),
+                    Format::Text,
+                    "gr-follow-test",
+                    None
+                ),
                 end: Some(End::Finished(Some(1)))
             }
         );
         assert_eq!(follow.tick(), Tick::default(), "completed follow must stop");
-        let (mut finished, initial) = LogFollow::start("gr-follow-test", None).unwrap();
+        let (mut finished, initial) =
+            LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
         assert_eq!(
-            format!("{}\n", initial.join("\n")).as_bytes(),
-            fs::read(path).unwrap()
+            initial,
+            render(
+                log.lines().map(str::to_owned).collect(),
+                Format::Text,
+                "gr-follow-test",
+                None
+            )
         );
         assert_eq!(
             finished.tick(),
@@ -202,12 +502,154 @@ mod tests {
     }
 
     #[test]
+    fn rendering_preserves_empty_parts_and_carriage_returns() {
+        assert_eq!(
+            render(vec![log("")], Format::Text, "gr-render-test", None),
+            vec![text("")]
+        );
+        assert_eq!(
+            render(
+                vec![log("first\r\n\n")],
+                Format::Text,
+                "gr-render-test",
+                None
+            ),
+            vec![text("first\r"), text(""), text("")]
+        );
+    }
+
+    fn render_record(format: Format, record: &LogRecord) -> Vec<String> {
+        let mut lines = Vec::new();
+        format.render(record, "gr-render-test", |line| lines.push(line));
+        lines
+    }
+
+    #[test]
+    fn formats_delegate_and_skip_invalid_records() {
+        let message = LogRecord::decode(&log("one\ntwo")).unwrap();
+        let structured = LogRecord::decode(&record(EventKind::StreamChunk {
+            text: "hidden".into(),
+        }))
+        .unwrap();
+        assert_eq!(
+            render_record(Format::Text, &message),
+            message.render_text("gr-render-test")
+        );
+        assert!(render_record(Format::Text, &structured).is_empty());
+        for record in [&message, &structured] {
+            assert_eq!(
+                render_record(Format::Json, record),
+                vec![serde_json::to_string(record).unwrap()]
+            );
+        }
+        for format in [Format::Text, Format::Json] {
+            let valid = serde_json::to_string(&message).unwrap();
+            assert_eq!(
+                render(
+                    vec!["invalid".into(), valid, String::new()],
+                    format,
+                    "gr-render-test",
+                    None
+                ),
+                render_record(format, &message)
+            );
+        }
+    }
+
+    fn correlated_log(run: &str, stage: &str, line: &str) -> String {
+        serde_json::to_string(&LogRecord {
+            ts: 1234,
+            seq: 1,
+            corr_id: CorrId::new().with_run(run).with_stage(stage),
+            model: None,
+            task_kind: None,
+            event: EventKind::LogLine {
+                level: gremlins::events::LogLevel::Info,
+                line: line.into(),
+            },
+        })
+        .unwrap()
+    }
+
+    fn rendered_records(records: &[String], format: Format, owner: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for record in records {
+            format.render(&LogRecord::decode(record).unwrap(), owner, |line| {
+                lines.push(line)
+            });
+        }
+        lines
+    }
+
+    #[test]
+    fn correlation_filters_initial_tail_and_ticks() {
+        in_sandbox("correlation_filters_initial_tail_and_ticks", || {
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let path = dir.join("log");
+            let records = [
+                correlated_log("P", "a", "parent a"),
+                correlated_log("P", "b", "parent b"),
+                correlated_log("P", "a.child", "not exact stage a"),
+                correlated_log("P.g.1.C", "a", "child first\nchild last"),
+                correlated_log("P.g.1.C", "b", "child b"),
+            ];
+            for format in [Format::Text, Format::Json] {
+                fs::write(&path, format!("{}\n", records.join("\n"))).unwrap();
+                let expected =
+                    rendered_records(&[records[0].clone(), records[3].clone()], format, "P");
+                let (mut all, initial) = LogFollow::start("P", None, format, Some("s:a")).unwrap();
+                assert_eq!(initial, expected, "exact stage filter: {format:?}");
+                let (mut tail, initial) =
+                    LogFollow::start("P", Some(1), format, Some("s:a")).unwrap();
+                assert_eq!(initial, vec![expected.last().unwrap().clone()]);
+                let (_, child) = LogFollow::start("P", None, format, Some("r:P.g.1.C")).unwrap();
+                assert_eq!(child, rendered_records(&records[3..], format, "P"));
+
+                let invalid = "not-a-correlation-filter";
+                let error = LogFollow::start("P", None, format, Some(invalid))
+                    .err()
+                    .expect("invalid filter must fail");
+                assert!(error.contains("invalid correlation filter"), "{error}");
+                assert!(error.contains(invalid), "{error}");
+                for outside in ["r:Q", "r:Pother"] {
+                    let error = LogFollow::start("P", None, format, Some(outside))
+                        .err()
+                        .expect("outside run must fail");
+                    assert!(error.contains(outside), "{error}");
+                    assert!(error.contains("outside this gremlin's log"), "{error}");
+                }
+
+                let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                writeln!(writer, "{}", correlated_log("P", "a.child", "ignored")).unwrap();
+                assert_eq!(all.tick(), Tick::default());
+                assert_eq!(tail.tick(), Tick::default());
+                let appended = correlated_log("P.g.1.C", "a", "new first\nnew last");
+                writeln!(writer, "{appended}").unwrap();
+                let expected = rendered_records(&[appended], format, "P");
+                for follow in [&mut all, &mut tail] {
+                    assert_eq!(
+                        follow.tick(),
+                        Tick {
+                            lines: expected.clone(),
+                            end: None
+                        }
+                    );
+                    assert_eq!(follow.tick(), Tick::default());
+                }
+            }
+        });
+    }
+
+    #[test]
     fn read_error_ends_follow_once() {
         in_sandbox("read_error_ends_follow_once", || {
             let error_dir = gremlins::config::state_root().join("gr-follow-error-0001");
             fs::create_dir_all(&error_dir).unwrap();
             fs::write(error_dir.join("state.json"), r#"{"id":"gr-follow-error"}"#).unwrap();
-            let (mut failed, _) = LogFollow::start("gr-follow-error", Some(200)).unwrap();
+            let (mut failed, _) =
+                LogFollow::start("gr-follow-error", Some(200), Format::Text, None).unwrap();
             fs::create_dir(error_dir.join("log")).unwrap();
             let errors = failed.tick();
             assert!(errors.lines.is_empty());

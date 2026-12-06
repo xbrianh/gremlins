@@ -21,7 +21,7 @@ fn identity_running_turn(app: &mut App, target: &Target, turn: &str) {
 }
 
 fn identity_target(id: &str) -> Target {
-    Target::Run { run_id: id.into() }
+    Target::from_run(id)
 }
 
 fn identity_live_area(app: &App) -> LiveArea<TestBackend> {
@@ -56,6 +56,7 @@ fn identity_event(
         &mut SessionChatInterrupt::default(),
         event,
         turn.map(str::to_owned),
+        None,
         None,
     )
     .unwrap();
@@ -205,6 +206,7 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
                     event,
                     None,
                     Some(crate::daemon_client::ChatRoute::Discontinuity { run_id: id.into() }),
+                    None,
                 )
                 .unwrap();
             } else {

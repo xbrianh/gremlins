@@ -34,7 +34,7 @@ impl Backend for BailBackend {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as E};
 
         assert!(params.defer_done);
-        let corr = params.output_corr_id.as_ref().unwrap();
+        let corr = &params.output_corr_id;
         if self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
             let journal = config::state_root().join("gr-test-0001/native_accounting.json");
@@ -92,7 +92,7 @@ impl Backend for BailBackend {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         let prompt = params.prompt.clone();
-        let mut ctx = test_ctx(params.cwd.clone(), None);
+        let mut ctx = test_ctx(params.cwd.clone());
         ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
         ctx.params = params;
         // If the queued bail is lost this model completes instead, failing the assertion.

@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::clients::client::Client as LlmClient;
 use crate::clients::conversation::Conversation;
 use crate::config;
+use crate::events::CorrId;
 
 use super::super::session_task::SessionTaskHandle;
 use super::super::{error_response, ok_response};
@@ -117,7 +118,16 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
     let mut conv = reconstruct_compaction_conversation(verbatim_history, request_context, backend);
     let system_prompt = manual_compaction_system(conv.request_context());
 
-    match conv.compact(system_prompt.as_deref(), None).await {
+    let corr_id = match register_compaction_route(&gremlin, client.provider() != "cmd") {
+        Ok(corr_id) => corr_id,
+        Err(error) => {
+            session_task.reinsert_gremlin(&id, gremlin).await;
+            return error_response(&format!(
+                "failed to register compaction accounting: {error}"
+            ));
+        }
+    };
+    match conv.compact(system_prompt.as_deref(), None, &corr_id).await {
         Some(report) => {
             let messages = conv.committed_history();
             // Convert the error to a `String` inside the match arm so no
@@ -144,6 +154,25 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
             ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
         }
     }
+}
+
+/// Manual compaction is its own invocation. Summary usage is routed to the
+/// run's accounting collector, which rejects unregistered stage runs, so the
+/// invocation must be registered before the summary request starts.
+fn register_compaction_route(
+    gremlin: &crate::executor::gremlin::Gremlin,
+    native: bool,
+) -> Result<CorrId, crate::executor::state::StateError> {
+    let stage_run_id = uuid::Uuid::new_v4().to_string();
+    if native {
+        gremlin
+            .ensure_accounting()?
+            .register_execution(&stage_run_id, "compact")?;
+    }
+    Ok(CorrId::new()
+        .with_run(gremlin.id.as_str())
+        .with_stage("compact")
+        .with_stage_run_id(stage_run_id))
 }
 
 fn manual_compaction_system(
@@ -271,8 +300,11 @@ mod tests {
         let history = history();
         let mut conv =
             reconstruct_compaction_conversation(history.clone(), Some(restored), backend.clone());
-        conv.set_local_summarizer(|_, _, _, _| panic!("server context must be reused"));
-        let report = conv.compact(None, None).await.unwrap();
+        conv.set_local_summarizer(|_, _, _, _, _| panic!("server context must be reused"));
+        let report = conv
+            .compact(None, None, &CorrId::new().with_run("chat-test"))
+            .await
+            .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Server));
         let calls = backend.0.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -295,14 +327,21 @@ mod tests {
             let expected = serde_json::to_value(&retained).unwrap();
             let mut conv =
                 reconstruct_compaction_conversation(history(), Some(retained), backend.clone());
-            conv.set_local_summarizer(|_, messages, _, system| {
+            conv.set_local_summarizer(|_, messages, _, system, _| {
                 assert!(!messages.is_empty());
                 assert!(system.is_none() || system == Some("retained system"));
                 Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
             });
             let prompt = manual_compaction_system(conv.request_context());
             assert_eq!(prompt, system);
-            let report = conv.compact(prompt.as_deref(), None).await.unwrap();
+            let report = conv
+                .compact(
+                    prompt.as_deref(),
+                    None,
+                    &CorrId::new().with_run("chat-test"),
+                )
+                .await
+                .unwrap();
             assert!(matches!(report.strategy, CompactionStrategy::Local));
             assert!(backend.0.lock().unwrap().is_empty());
             assert_eq!(
@@ -316,7 +355,7 @@ mod tests {
     async fn manual_reconstruction_without_context_skips_server_and_falls_back_locally() {
         let backend = Arc::new(ManualBackend::default());
         let mut conv = reconstruct_compaction_conversation(history(), None, backend.clone());
-        conv.set_local_summarizer(|_, messages, _, system| {
+        conv.set_local_summarizer(|_, messages, _, system, _| {
             assert_eq!(
                 system,
                 Some(crate::executor::supervisor::chat_system_prompt::chat_system_prompt())
@@ -325,9 +364,39 @@ mod tests {
             Box::pin(async { Some((Message::assistant("local manual summary"), None, None)) })
         });
         let system = manual_compaction_system(conv.request_context());
-        let report = conv.compact(system.as_deref(), None).await.unwrap();
+        let report = conv
+            .compact(
+                system.as_deref(),
+                None,
+                &CorrId::new().with_run("chat-test"),
+            )
+            .await
+            .unwrap();
         assert!(matches!(report.strategy, CompactionStrategy::Local));
         assert!(backend.0.lock().unwrap().is_empty());
         assert!(conv.request_context().is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_usage_is_accepted_by_live_collector() {
+        let (_sandbox, gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
+            .land(None)
+            .random_id()
+            .build();
+        // A prior chat turn left the collector live.
+        let collector = gremlin.ensure_accounting().unwrap();
+        let corr = register_compaction_route(&gremlin, true).unwrap();
+        assert!(corr.stage_run_id().is_some());
+        let mut usage = crate::clients::request_usage::RequestUsage::new(
+            &crate::events::EventRoute::new(corr, Default::default()),
+            "provider",
+            "model",
+            "",
+        );
+        usage.mark_compaction();
+        drop(usage);
+        collector.flush().await.unwrap();
+        // Not sticky: later flushes stay healthy.
+        gremlin.flush_accounting().await.unwrap();
     }
 }

@@ -1,9 +1,9 @@
 use super::defaults::global_registry;
 use super::runtime::{AgentLoopRuntime, ToolOutcome};
-use super::sandbox::{audit, audit_key_arg, check_tool};
+use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
 use super::tool_specs::always_available;
-use super::util::{parse_args, result_status};
+use super::util::parse_args;
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::util::req_str;
 use crate::core::paths::resolve;
@@ -38,38 +38,20 @@ pub(crate) async fn invoke_with_conversation(
             return ToolOutcome::text(format!("Error: unknown tool {name}"));
         }
     }
-    let ka = audit_key_arg(args_json);
-    let invalid_args = |message: String| {
-        audit(
-            ctx.audit_log.as_deref(),
-            ctx.audit_lock.as_deref(),
-            name,
-            &ka,
-            "error",
-        );
-        ToolOutcome::text(message)
-    };
     let mut args = match parse_args(args_json) {
         Ok(args) => args,
-        Err(_) => return invalid_args("Error: invalid arguments".into()),
+        Err(_) => return ToolOutcome::text("Error: invalid arguments"),
     };
     let repaired_json = match handler.map(|h| h.repair_args(&mut args)) {
-        Some(Err(err)) => return invalid_args(err),
+        Some(Err(err)) => return ToolOutcome::text(err),
         Some(Ok(true)) => Some(args.to_string()),
         _ => None,
     };
     let args_json = repaired_json.as_deref().unwrap_or(args_json);
     if let Some(err) = validate_tool_args(name, &args) {
-        return invalid_args(err);
+        return ToolOutcome::text(err);
     }
     if let Some(err) = check_tool(name, ctx, &args) {
-        audit(
-            ctx.audit_log.as_deref(),
-            ctx.audit_lock.as_deref(),
-            name,
-            &ka,
-            "denied",
-        );
         return ToolOutcome::text(err);
     }
 
@@ -92,13 +74,6 @@ pub(crate) async fn invoke_with_conversation(
             return ToolOutcome::text(format!("Error: unknown tool {name}"));
         }
     };
-    audit(
-        ctx.audit_log.as_deref(),
-        ctx.audit_lock.as_deref(),
-        name,
-        &ka,
-        result_status(&outcome.output),
-    );
     outcome.output = cap_output(name, outcome.output);
     outcome
 }

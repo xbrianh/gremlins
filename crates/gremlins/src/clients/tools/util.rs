@@ -9,15 +9,6 @@ pub(crate) fn preview_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Classify a tool result as "ok" or "error" for audit logging.
-pub(crate) fn result_status(res: &str) -> &'static str {
-    if res.starts_with("Error:") || res.starts_with("[exit") || res.starts_with("[timeout]") {
-        "error"
-    } else {
-        "ok"
-    }
-}
-
 /// Run a blocking closure on the tokio blocking thread pool.
 pub(crate) async fn blocking_string(f: impl FnOnce() -> String + Send + 'static) -> String {
     match tokio::task::spawn_blocking(f).await {

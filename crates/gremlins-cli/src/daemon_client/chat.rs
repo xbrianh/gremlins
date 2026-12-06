@@ -4,8 +4,8 @@ use super::{
     transport::SessionTransport,
     ChatEvent, SessionEvent,
 };
-use super::{ChatRoute, Execution};
-use gremlins::events::EventKind;
+use super::{ChatContext, ChatRoute, Execution};
+use gremlins::events::{CorrId, EventKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::{
@@ -239,7 +239,7 @@ impl ChatWatch {
             .transport
             .open_subscription(
                 session.to_owned(),
-                json!({"op":"watch", "scope":"run", "id":run}),
+                stream::watch_request(CorrId::new().with_run(run))?,
             )
             .await
         {
@@ -276,7 +276,10 @@ impl ChatWatch {
                         return Err("session_chat watch retired".into());
                     }
                     transport
-                        .open_subscription(session, json!({"op":"watch", "scope":"run", "id":run}))
+                        .open_subscription(
+                            session,
+                            stream::watch_request(CorrId::new().with_run(run))?,
+                        )
                         .await
                 }
             });
@@ -302,57 +305,95 @@ impl ChatWatch {
         Ok(())
     }
 }
-fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
-    let turn = ["correlation_turn", "turn", "chat_turn"]
-        .into_iter()
-        .find_map(|key| frame[key].as_str().map(str::to_owned));
-    let gap = matches!(frame["type"].as_str(), Some("lagged" | "reconnected"));
-    if !gap && frame["type"] == "system_warning" && turn.is_none() {
+pub(crate) fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
+    if matches!(frame["type"].as_str(), Some("lagged" | "reconnected")) {
+        return Some((
+            EventKind::SystemWarning {
+                turn: None,
+                message: DISCONTINUITY_NOTICE.into(),
+            },
+            None,
+            Some(ChatRoute::Discontinuity {
+                run_id: run.to_owned(),
+            }),
+            None,
+        ));
+    }
+    let record = gremlins::log_record::LogRecord::from_value(&frame).ok()?;
+    let corr = &record.corr_id;
+    if corr.run() != Some(run) || !record.event.is_chat_event() {
         return None;
     }
-    if !gap && frame["run_id"].as_str() != Some(run) {
+    let turn = corr.turn_token().map(str::to_owned);
+    if matches!(record.event, EventKind::SystemWarning { .. }) && turn.is_none() {
         return None;
     }
-    let field = |key: &str| frame[key].as_str().filter(|s| !s.trim().is_empty());
-    let route = if gap {
-        Some(ChatRoute::Discontinuity {
-            run_id: run.to_owned(),
-        })
-    } else {
-        field("run_id")
-            .zip(field("stage_run_id"))
-            .filter(|_| frame["stage_type"] == "agent")
-            .map(|(run_id, stage_run_id)| {
-                ChatRoute::Execution(Execution {
-                    run_id: run_id.to_owned(),
-                    stage_run_id: stage_run_id.to_owned(),
-                    nonce: 0,
-                })
+    let route = corr
+        .stage_run_id()
+        .filter(|_| corr.stage_type() == Some("agent"))
+        .map(|invocation| {
+            ChatRoute::Execution(Execution {
+                run_id: run.to_owned(),
+                stage_run_id: invocation.to_owned(),
+                nonce: 0,
             })
-    };
-    let event = if gap {
-        Some(EventKind::SystemWarning {
-            turn: None,
-            message: DISCONTINUITY_NOTICE.into(),
-        })
-    } else {
-        serde_json::from_value::<EventKind>(frame).ok()
-    };
-    event
-        .filter(|event| gap || event.is_chat_event())
-        .map(|event| (event, if gap { None } else { turn }, route))
+        });
+    let context = ChatContext::from_record(&record);
+    Some((record.event, turn, route, Some(context)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_transport::{bounded, FakeTransport};
     use super::*;
+    use gremlins::events::EventContext;
     use std::sync::{atomic::AtomicBool, Mutex as StdMutex};
+
+    #[test]
+    fn records_route_from_correlation_identity_only() {
+        let frame = json!({"ts":1, "seq":2,
+            "corr_id":"r:A:s:impl:x:inv:q:t1:y:agent",
+            "event":{"type":"stream_chunk", "text":"hello"}});
+        let (event, turn, route, context) = forward_frame(frame.clone(), "A").unwrap();
+        let context = context.unwrap();
+        assert_eq!(context.corr_id.to_string(), "r:A:s:impl:x:inv:q:t1:y:agent");
+        assert_eq!(context.context, EventContext::default());
+        assert!(matches!(event, EventKind::StreamChunk { text } if text == "hello"));
+        assert_eq!(turn.as_deref(), Some("t1"));
+        assert!(
+            matches!(route, Some(ChatRoute::Execution(Execution { run_id, stage_run_id, .. }))
+            if run_id == "A" && stage_run_id == "inv")
+        );
+        assert!(forward_frame(frame, "B").is_none());
+        assert!(forward_frame(
+            json!({"type":"stream_chunk", "text":"old", "run_id":"A"}),
+            "A"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn records_preserve_model_and_task_kind() {
+        let frame = json!({"ts":1, "seq":2, "corr_id":"r:A:q:t1",
+            "model":"provider/model", "task_kind":"review",
+            "event":{"type":"stream_chunk", "text":"hello"}});
+        let (_, _, _, context) = forward_frame(frame, "A").unwrap();
+        let context = context.unwrap();
+        assert_eq!(context.corr_id.to_string(), "r:A:q:t1");
+        assert_eq!(
+            context.context,
+            EventContext {
+                model: Some("provider/model".into()),
+                task_kind: Some("review".into()),
+            }
+        );
+    }
 
     #[test]
     fn discontinuities_forward_without_execution_identity() {
         for kind in ["lagged", "reconnected"] {
-            let (event, turn, route) = forward_frame(json!({"type":kind}), "run").unwrap();
+            let (event, turn, route, context) = forward_frame(json!({"type":kind}), "run").unwrap();
+            assert!(context.is_none());
             assert!(
                 matches!(event, EventKind::SystemWarning { turn: None, message } if message == DISCONTINUITY_NOTICE)
             );
@@ -413,7 +454,7 @@ mod tests {
             .unwrap();
         assert!(
             matches!(event, SessionEvent::Chat((EventKind::SystemWarning { .. }, None,
-            Some(ChatRoute::Discontinuity { run_id }))) if run_id == "run")
+            Some(ChatRoute::Discontinuity { run_id }), None)) if run_id == "run")
         );
         frames.lock().unwrap().take();
         let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
@@ -422,7 +463,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             event,
-            SessionEvent::Chat((_, None, Some(ChatRoute::Discontinuity { .. })))
+            SessionEvent::Chat((_, None, Some(ChatRoute::Discontinuity { .. }), None))
         ));
         assert_eq!(requests.lock().unwrap().len(), 4);
         watch.close().await;

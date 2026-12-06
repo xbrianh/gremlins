@@ -10,29 +10,96 @@ use unicode_width::UnicodeWidthStr;
 /// The session chat is an aggregate run; `/clear` replaces its run identity.
 /// An invocation is pinned by run id, stage, and stage-run id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Target {
-    /// An aggregate run conversation, distinct from any invocation.
-    Run { run_id: String },
-    /// A pinned invocation, never a replacement with the same stage name.
-    Invocation {
-        run_id: String,
-        stage: String,
-        stage_run_id: String,
-    },
+pub struct Target(gremlins::events::CorrId);
+
+impl std::ops::Deref for Target {
+    type Target = gremlins::events::CorrId;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Target {
+    pub fn from_run(run: impl Into<String>) -> Self {
+        Self(crate::daemon_client::stream::watch_selector(
+            run, None, None,
+        ))
+    }
+
+    pub fn invocation(
+        run: impl Into<String>,
+        stage: impl Into<String>,
+        stage_run_id: impl Into<String>,
+    ) -> Self {
+        let stage = stage.into();
+        let stage_run_id = stage_run_id.into();
+        Self(crate::daemon_client::stream::watch_selector(
+            run,
+            (!stage.is_empty()).then_some(stage.as_str()),
+            Some(&stage_run_id),
+        ))
+    }
+
+    /// Retain only the run, stage and invocation selector segments.
+    pub fn project(corr: &gremlins::events::CorrId) -> Option<Self> {
+        Some(Self(crate::daemon_client::stream::watch_selector(
+            corr.run()?,
+            corr.stage(),
+            corr.stage_run_id(),
+        )))
+    }
+
+    pub fn invocation_parts(&self) -> Option<(Option<&str>, &str)> {
+        Some((self.stage(), self.stage_run_id()?))
+    }
+
+    pub fn selects(&self, event: &Self) -> bool {
+        if self.invocation_parts().is_some() {
+            self.run() == event.run()
+                && self.stage() == event.stage()
+                && self.stage_run_id() == event.stage_run_id()
+        } else {
+            event.matches_prefix(self)
+        }
+    }
+
     /// Short label for display in the info bar.
     #[allow(dead_code)] // Retained as part of the app-facing Target interface.
     pub fn label(&self) -> String {
-        match self {
-            Target::Run { run_id } => run_id.clone(),
-            Target::Invocation {
-                run_id,
-                stage,
-                stage_run_id,
-            } => format!("{run_id}:{stage}:{stage_run_id}"),
+        let run = self.run().unwrap_or_default();
+        match self.invocation_parts() {
+            Some((stage, id)) => format!("{run}:{}:{id}", stage.unwrap_or_default()),
+            None => run.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::Target;
+
+    #[test]
+    fn invocation_parts_and_labels_preserve_optional_stage() {
+        let aggregate = Target::from_run("run");
+        assert_eq!(aggregate.invocation_parts(), None);
+        assert_eq!(aggregate.label(), "run");
+
+        let stage_only = Target::project(&"r:run:s:review".parse().unwrap()).unwrap();
+        assert_eq!(stage_only.invocation_parts(), None);
+        assert_eq!(stage_only.label(), "run");
+
+        let invocation = Target::invocation("run", "review", "attempt");
+        assert_eq!(
+            invocation.invocation_parts(),
+            Some((Some("review"), "attempt"))
+        );
+        assert_eq!(invocation.label(), "run:review:attempt");
+
+        let unnamed = Target::invocation("run", "", "attempt");
+        assert_eq!(unnamed.stage(), None);
+        assert_eq!(unnamed.invocation_parts(), Some((None, "attempt")));
+        assert_eq!(unnamed.label(), "run::attempt");
     }
 }
 
@@ -47,11 +114,7 @@ pub struct LiveExecution {
 
 impl LiveExecution {
     pub fn target(&self) -> Target {
-        Target::Invocation {
-            run_id: self.run_id.clone(),
-            stage: self.stage.clone(),
-            stage_run_id: self.stage_run_id.clone(),
-        }
+        Target::invocation(&self.run_id, &self.stage, &self.stage_run_id)
     }
 
     pub fn key(&self) -> String {

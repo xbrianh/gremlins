@@ -353,7 +353,7 @@ impl Backend for AnthropicBackend {
         let req = http::Request::from_parts(parts, body);
         let mut accounting = context.usage_attribution.as_ref().map(|owner| {
             let mut usage = crate::clients::request_usage::RequestUsage::new(
-                &owner.corr_id,
+                &owner.route,
                 "anthropic",
                 &context.model,
                 &owner.agent_id,
@@ -581,7 +581,7 @@ impl AnthropicBackend {
 mod tests {
     use super::*;
     use crate::clients::cancel::CancelToken;
-    use crate::events::CorrId;
+    use crate::events::{CorrId, EventContext, EventRoute};
     use crate::test_support::EnvGuard;
 
     fn captured_compaction(
@@ -590,13 +590,22 @@ mod tests {
     ) -> crate::events::ModelCallUsage {
         let corr = CorrId::new().with_run(uuid::Uuid::new_v4().to_string());
         let (_subscription, mut rx) = crate::events::subscribe_run(corr.run().unwrap());
+        let route = EventRoute::new(
+            corr,
+            EventContext {
+                model: Some("model".into()),
+                task_kind: Some("Scout".into()),
+            },
+        );
         let mut accounting =
-            crate::clients::request_usage::RequestUsage::new(&corr, "anthropic", "model", "agent");
+            crate::clients::request_usage::RequestUsage::new(&route, "anthropic", "model", "agent");
         accounting.mark_compaction();
         capture_compaction(&mut accounting, raw, success);
         drop(accounting);
-        let crate::events::EventKind::ModelCallUsage { usage } = rx.try_recv().unwrap().into_kind()
-        else {
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.corr_id(), &route.corr_id);
+        assert_eq!(event.context(), &route.context);
+        let crate::events::EventKind::ModelCallUsage { usage } = event.into_kind() else {
             panic!("expected compaction accounting");
         };
         usage
@@ -736,7 +745,13 @@ mod tests {
         let (_subscription, mut usage_rx) = crate::events::subscribe_run(corr.run().unwrap());
         let context = crate::clients::compaction::ResolvedRequestContext {
             usage_attribution: Some(crate::clients::compaction::UsageAttribution {
-                corr_id: corr.clone(),
+                route: EventRoute::new(
+                    corr.clone(),
+                    EventContext {
+                        model: Some("claude-sonnet-4-6".into()),
+                        task_kind: Some("Scout".into()),
+                    },
+                ),
                 agent_id: "parent/child".into(),
             }),
             provider: "anthropic".into(),
@@ -830,6 +845,11 @@ mod tests {
             };
             assert!(message.contains("HTTP 503"));
             let event = usage_rx.try_recv().expect("failed request accounting");
+            assert_eq!(event.corr_id(), &corr);
+            assert_eq!(
+                event.context(),
+                &context.usage_attribution.as_ref().unwrap().route.context
+            );
             let crate::events::EventKind::ModelCallUsage { usage } = event.into_kind() else {
                 panic!("expected compaction accounting");
             };
@@ -845,6 +865,10 @@ mod tests {
             .try_recv()
             .expect("compaction publishes accounting");
         assert_eq!(event.corr_id(), &corr);
+        assert_eq!(
+            event.context(),
+            &context.usage_attribution.as_ref().unwrap().route.context
+        );
         let crate::events::EventKind::ModelCallUsage { usage } = event.into_kind() else {
             panic!("expected compaction accounting");
         };

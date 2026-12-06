@@ -22,8 +22,6 @@ pub struct RunParams {
     pub prompt: String,
     pub label: String,
     pub model: Option<String>,
-    pub raw_path: Option<PathBuf>,
-    pub capture_events: bool,
     pub on_timeout_prompt: Option<String>,
     pub max_retries: usize,
     pub cwd: Option<PathBuf>,
@@ -37,7 +35,7 @@ pub struct RunParams {
     pub system_prompt: Option<String>,
     pub gremlin_id: Option<String>,
     /// Immutable invocation route for output, independent of the live debugger target.
-    pub(crate) output_corr_id: Option<CorrId>,
+    pub(crate) output_corr_id: CorrId,
     /// Base process environment for tool sandboxing.
     /// When set, replaces `std::env::vars()` as the base for bash tool env.
     pub base_env: Option<HashMap<String, String>>,
@@ -81,15 +79,13 @@ impl RunParams {
     /// with the actual conversation before running; the blank value here only
     /// satisfies the struct invariant so every field can start from a real
     /// default.
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn empty(output_corr_id: CorrId) -> Self {
         Self {
             defer_done: false,
             usage_baseline: None,
             prompt: String::new(),
             label: String::new(),
             model: None,
-            raw_path: None,
-            capture_events: false,
             on_timeout_prompt: None,
             max_retries: 0,
             cwd: None,
@@ -100,7 +96,7 @@ impl RunParams {
             done: None,
             system_prompt: None,
             gremlin_id: None,
-            output_corr_id: None,
+            output_corr_id,
             base_env: None,
             allow_all: false,
             task_models: None,
@@ -121,8 +117,6 @@ impl Clone for RunParams {
             prompt: self.prompt.clone(),
             label: self.label.clone(),
             model: self.model.clone(),
-            raw_path: self.raw_path.clone(),
-            capture_events: self.capture_events,
             on_timeout_prompt: self.on_timeout_prompt.clone(),
             max_retries: self.max_retries,
             cwd: self.cwd.clone(),

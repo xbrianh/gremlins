@@ -122,13 +122,9 @@ impl WatchSeeds {
         if subscription.is_some_and(|id| !self.seeds.contains_key(&id)) {
             return;
         }
-        if frame["type"] != "stage_boundary" {
-            return;
-        }
-        let Some(invocation) = super::protocol::invocation_from_frame(frame) else {
+        let Some((execution, _)) = super::app::lifecycle::boundary(frame) else {
             return;
         };
-        let execution = LiveExecution::from(invocation);
         for seed in self.seeds.values_mut() {
             seed.observe(&execution);
         }
@@ -194,9 +190,7 @@ fn fetch_active_invocations(
 ) {
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
-        let run_id = match &selector {
-            Target::Run { run_id } | Target::Invocation { run_id, .. } => run_id.clone(),
-        };
+        let run_id = selector.run().unwrap_or_default().to_owned();
         // Even failed reads complete the seed window; bus frames remain authoritative.
         let invocations = store_queries::store_read("active invocations", || {
             gremlins::executor::gremlin::Gremlin::from(&run_id)
@@ -229,7 +223,7 @@ mod tests {
     use std::{ffi::OsString, sync::MutexGuard, time::Duration};
 
     fn run(id: &str) -> Target {
-        Target::Run { run_id: id.into() }
+        Target::from_run(id)
     }
 
     fn execution(run_id: &str, stage_run_id: &str) -> LiveExecution {
@@ -248,8 +242,10 @@ mod tests {
         active: bool,
     ) -> serde_json::Value {
         json!({
-            "type": "stage_boundary", "run_id": run_id, "stage": "work",
-            "stage_type": stage_type, "stage_run_id": stage_run_id, "active": active
+            "ts": 1, "seq": 1,
+            "corr_id": format!("r:{run_id}:s:work:k:2.a3f1:x:{stage_run_id}:y:{stage_type}"),
+            "event": {"type": "stage_boundary", "stage": "work",
+            "stage_type": stage_type, "stage_run_id": stage_run_id, "active": active}
         })
     }
 
@@ -750,7 +746,7 @@ mod tests {
         }
 
         fn persist(&self, id: &str, stage_run_id: &str) {
-            let dir = gremlins::config::state_root().join(format!("{}-0001", id.replace(':', "=")));
+            let dir = gremlins::config::state_root().join(format!("{id}-0001"));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("state.json"),
@@ -773,9 +769,9 @@ mod tests {
     async fn persisted_run_without_frames_is_seeded_once_and_does_not_read_child() {
         let sandbox = Sandbox::new();
         sandbox.persist("parent", "parent-invocation");
-        sandbox.persist("parent:child", "child-invocation");
+        sandbox.persist("parent.child", "child-invocation");
         assert_eq!(
-            gremlins::executor::gremlin::Gremlin::from("parent:child")
+            gremlins::executor::gremlin::Gremlin::from("parent.child")
                 .unwrap()
                 .active_invocations()
                 .len(),

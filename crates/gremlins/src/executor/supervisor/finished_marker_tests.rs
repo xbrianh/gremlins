@@ -10,7 +10,7 @@ use std::{
 
 use serde_json::{Map, Value};
 
-use crate::events::{emit_event, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{BlobMode, MissingArtifact, StateBlob, StateData, StateError, StateStore},
@@ -147,10 +147,13 @@ impl GremlinDefinition for WritingDefinition {
     fn goto(&mut self, _: &str) {}
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError> {
         for i in 0.. {
-            emit_event(EventKind::LogLine {
-                id: self.id.clone(),
-                line: format!("accepted-{i}"),
-            });
+            emit_corr_event(
+                &CorrId::new().with_run(&self.id),
+                EventKind::LogLine {
+                    level: crate::events::LogLevel::Info,
+                    line: format!("accepted-{i}"),
+                },
+            );
             self.accepted
                 .store(i + 1, std::sync::atomic::Ordering::SeqCst);
             if !self.stop && i == 31 {
@@ -212,8 +215,16 @@ async fn race(stop: bool) {
         let mut log = String::new();
         std::io::Read::read_to_string(&mut store.open("log", BlobMode::Read).unwrap(), &mut log)
             .unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
+            .filter_map(|record| match record.event {
+                EventKind::LogLine { line, .. } => Some(line),
+                _ => None,
+            })
+            .collect();
         for i in 0..count {
-            assert!(log.contains(&format!("accepted-{i}\n")), "missing {i}");
+            assert!(lines.contains(&format!("accepted-{i}")), "missing {i}");
         }
         assert_eq!(store.state_tree()["exit_code"], if stop { 1 } else { 0 });
         assert_eq!(

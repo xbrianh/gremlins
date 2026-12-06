@@ -98,7 +98,6 @@ impl StageInvocation {
         emit_corr_event(
             &self.corr_id,
             EventKind::StageBoundary {
-                id: self.run_id.clone(),
                 stage: self.name.clone(),
                 stage_run_id: self.stage_run_id.clone(),
                 stage_type: self.stage_type.clone(),
@@ -253,7 +252,6 @@ mod tests {
                 panic!("missing boundary after persistence failure");
             };
             let EventKind::StageBoundary {
-                id,
                 stage,
                 stage_run_id,
                 stage_type,
@@ -262,7 +260,7 @@ mod tests {
             else {
                 panic!("expected stage boundary");
             };
-            assert_eq!(id, &identity.run_id);
+            assert_eq!(event.corr_id().run(), Some(identity.run_id.as_str()));
             assert_eq!(stage, &identity.stage_name);
             assert_eq!(stage_run_id, &identity.stage_run_id);
             assert_eq!(stage_type, "agent");

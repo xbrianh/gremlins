@@ -1,21 +1,25 @@
 mod line_follower;
 mod log_follow;
 pub use line_follower::{LineFollower, ReadNew};
-pub use log_follow::{End, LogFollow, Tick};
+pub use log_follow::{End, Format, LogFollow, Tick};
 pub(crate) mod chat;
 mod native_input;
 mod pending;
-mod stream;
+mod replay;
+mod replay_reader;
+#[cfg(test)]
+mod replay_tests;
+pub(crate) mod stream;
 mod transport;
 mod types;
 mod watch;
-pub(crate) use types::{ChatEvent, ChatRoute, Execution};
+pub(crate) use types::{ChatContext, ChatEvent, ChatRoute, Execution};
 #[cfg(test)]
 mod chat_integration_tests;
 #[cfg(test)]
 mod test_transport;
 
-use gremlins::events::EventKind;
+use gremlins::log_record::LogRecord;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -32,7 +36,7 @@ use transport::{BoxFuture, ReplyEnvelope, SessionTransport, SocketConnection, Tr
 const EVENT_CAPACITY: usize = 256;
 #[derive(Debug)]
 pub(crate) enum SessionEvent {
-    Bus(EventKind),
+    Bus(LogRecord),
     Chat(ChatEvent),
     Raw(Value),
     Subscription {
@@ -568,24 +572,27 @@ impl DaemonSession {
         }
         self.enqueue_input(execution, command).await?.await
     }
-    pub(crate) async fn open_watch(
-        &self,
-        id: String,
-        stage: Option<String>,
-        stage_run_id: Option<String>,
-    ) -> Result<u64, String> {
-        self.subscribe(stream::watch_request(id, stage, stage_run_id)?)
-            .await
+    pub(crate) async fn open_watch(&self, corr: gremlins::events::CorrId) -> Result<u64, String> {
+        self.subscribe(stream::watch_request(corr)?).await
     }
-    pub(crate) fn open_watch_async(
+    #[allow(dead_code)] // Live-only async handshake exercised by transport regression tests.
+    pub(crate) fn open_watch_async(&self, tag: Value, corr: gremlins::events::CorrId) -> u64 {
+        self.start_subscription(Some(tag), stream::watch_request(corr))
+            .0
+    }
+    pub(crate) fn open_watch_async_with_replay(
         &self,
         tag: Value,
-        id: String,
-        stage: Option<String>,
-        stage_run_id: Option<String>,
+        corr: gremlins::events::CorrId,
+        n: usize,
     ) -> u64 {
-        self.start_subscription(Some(tag), stream::watch_request(id, stage, stage_run_id))
-            .0
+        let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
+        let transport = self.transport.clone();
+        let events = self.sender.clone();
+        self.spawn_subscription(id, move |closed| {
+            replay::run((id, tag), corr, n, transport, events, closed)
+        });
+        id
     }
     async fn subscribe(&self, request: Value) -> Result<u64, String> {
         let (id, ready) = self.start_subscription(None, Ok(request));
@@ -603,75 +610,65 @@ impl DaemonSession {
     ) -> (u64, tokio::sync::oneshot::Receiver<Result<(), String>>) {
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         let (ready, receiver) = tokio::sync::oneshot::channel();
-        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         let transport = self.transport.clone();
         let events = self.sender.clone();
-        let mut subscriptions = self.subscriptions.lock().unwrap();
+        self.spawn_subscription(id, move |closed| async move {
+            let opened = async {
+                if closed {
+                    return Err("session closed".to_owned());
+                }
+                stream::open(transport, request?).await
+            }
+            .await;
+            let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
+            // Stream ownership is already guarded while event delivery waits.
+            // Opened must reach the consumer before any subscription frame.
+            if let Some(tag) = tag {
+                let _ = events
+                    .send(SessionEvent::SubscriptionOpened {
+                        id,
+                        tag,
+                        result: result.clone(),
+                    })
+                    .await;
+            }
+            let _ = ready.send(result);
+            if let Ok((mut stream, mut rx)) = opened {
+                while let Some(frame) = rx.recv().await {
+                    if events
+                        .send(SessionEvent::Subscription { id, frame })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = events
+                    .send(SessionEvent::SubscriptionCompleted { id })
+                    .await;
+                stream.cancel().await;
+            }
+        });
+        (id, receiver)
+    }
+    fn spawn_subscription<F, Fut>(&self, id: u64, future: F)
+    where
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         let closed = self.closed.load(Ordering::SeqCst);
+        let mut subscriptions = self.subscriptions.lock().unwrap();
+        // Recheck under the lock in case close drained subscriptions while we waited.
+        let future = future(closed || self.closed.load(Ordering::SeqCst));
         let forward = tokio::spawn(async move {
-            let operation = async {
-                let opened = async {
-                    if closed {
-                        return Err("session closed".to_owned());
-                    }
-                    let request = request?;
-                    let session = transport.state().await.session_id;
-                    let initial = transport
-                        .open_subscription(session.clone(), request.clone())
-                        .await?;
-                    let identity = request["id"].as_str().unwrap_or_default().to_owned();
-                    let terminal_request = request.clone();
-                    let (stream, rx) = stream::spawn_with_terminal(
-                        identity,
-                        initial,
-                        move || {
-                            let transport = transport.clone();
-                            let session = session.clone();
-                            let request = request.clone();
-                            async move { transport.open_subscription(session, request).await }
-                        },
-                        move |frame| stream::subscription_terminal(&terminal_request, frame),
-                    );
-                    Ok((stream, rx))
-                }
-                .await;
-                let result = opened.as_ref().map(|_| ()).map_err(Clone::clone);
-                // Stream ownership is already guarded while event delivery waits.
-                // Opened must reach the consumer before any subscription frame.
-                if let Some(tag) = tag {
-                    let _ = events
-                        .send(SessionEvent::SubscriptionOpened {
-                            id,
-                            tag,
-                            result: result.clone(),
-                        })
-                        .await;
-                }
-                let _ = ready.send(result);
-                if let Ok((mut stream, mut rx)) = opened {
-                    while let Some(frame) = rx.recv().await {
-                        if events
-                            .send(SessionEvent::Subscription { id, frame })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    let _ = events
-                        .send(SessionEvent::SubscriptionCompleted { id })
-                        .await;
-                    stream.cancel().await;
-                }
-            };
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => {},
-                _ = operation => {},
+                _ = future => {},
             }
         });
         subscriptions.insert(id, Subscription { cancel, forward });
-        (id, receiver)
     }
     pub(crate) async fn close_subscription(&self, id: u64) {
         let subscription = self.subscriptions.lock().unwrap().remove(&id);
