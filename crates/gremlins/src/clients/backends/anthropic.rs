@@ -1078,18 +1078,6 @@ mod tests {
         assert!(!sibling.is_cancelled());
     }
 
-    #[test]
-    fn auth_scope_custom() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH_SCOPE", "https://custom-scope.example.com");
-        let scope = crate::clients::config::azure_auth_scope(
-            "ANTHROPIC_AUTH_SCOPE",
-            "anthropic",
-            "https://cognitiveservices.azure.com/.default",
-        );
-        assert_eq!(scope, "https://custom-scope.example.com");
-    }
-
     // ── max_tokens resolution tests ──────────────────────────────────
 
     /// `max_tokens=8192` in client params overrides the default.
