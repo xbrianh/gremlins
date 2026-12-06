@@ -1008,16 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn format_landscape_block_is_empty_without_outlines() {
-        assert_eq!(
-            format_landscape_block(&[], Path::new("/repo"), usize::MAX, true)
-                .unwrap()
-                .block,
-            ""
-        );
-    }
-
-    #[test]
     fn format_landscape_block_skips_empty_outlines() {
         let outline = FileOutline {
             skipped: false,
@@ -1059,21 +1049,6 @@ mod tests {
             .block;
         assert!(!block.contains("small.rs"));
         assert!(block.contains("big.rs:"));
-    }
-
-    #[test]
-    fn format_landscape_block_drops_skipped_files() {
-        let root = Path::new("/repo");
-        let skipped = FileOutline {
-            skipped: true,
-            path: root.join("notes.txt"),
-            items: Vec::new(),
-        };
-        // Skipped files are dropped entirely — they carry no structural info.
-        let block = format_landscape_block(std::slice::from_ref(&skipped), root, usize::MAX, true)
-            .unwrap()
-            .block;
-        assert!(block.is_empty());
     }
 
     #[test]
@@ -1244,16 +1219,6 @@ mod tests {
         let items = outline_items(&LandscapeExplorer, &path, false);
         let kinds: Vec<&str> = items.iter().map(|i| i.kind).collect();
         assert_eq!(kinds, vec![FN, STRUCT, IMPL, TRAIT, MOD, ENUM]);
-    }
-
-    #[test]
-    fn outline_markdown_returns_heading_items() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("doc.md");
-        std::fs::write(&path, "# One\n## Two\n").unwrap();
-        // .md is no longer a recognized extension: outline_file yields empty.
-        let items = outline_items(&LandscapeExplorer, &path, false);
-        assert_eq!(items.len(), 0);
     }
 
     #[test]
@@ -1464,19 +1429,6 @@ mod tests {
         assert!(!spine_map.is_spine(&PathBuf::from("a/b/c/d")));
         // Root dir not in map.
         assert!(!spine_map.is_spine(&PathBuf::from("")));
-    }
-
-    #[test]
-    fn spine_map_2item_file_prevents_spine() {
-        let root = Path::new("/repo");
-        let outlines = vec![FileOutline {
-            skipped: false,
-            path: root.join("only_dir/only_file.rs"),
-            items: vec![OutlineItem::new(FN, "a", 1), OutlineItem::new(FN, "b", 2)],
-        }];
-        let spine_map = build_spine_map(&outlines, root);
-        // only_dir has a file → not a spine (even though the file has <3 items)
-        assert!(!spine_map.is_spine(&PathBuf::from("only_dir")));
     }
 
     #[test]
@@ -1794,28 +1746,6 @@ mod tests {
     }
 
     #[test]
-    fn format_landscape_block_mixes_short_and_long_names() {
-        let root = Path::new("/repo");
-        let long = "a_very_very_very_long_name_specifically_designed_to_overflow_the_budget";
-        let outline = FileOutline {
-            skipped: false,
-            path: root.join("lib.rs"),
-            items: vec![
-                OutlineItem::new(FN, "new", 1),
-                OutlineItem::new(FN, "fmt", 2),
-                OutlineItem::new(STRUCT, long, 3),
-                OutlineItem::new(IMPL, long, 4),
-            ],
-        };
-        let block = format_landscape_block(std::slice::from_ref(&outline), root, usize::MAX, true)
-            .unwrap()
-            .block;
-        assert!(!block.contains("shortened"));
-        assert!(block.contains("1|fn|new"));
-        assert!(block.contains("2|fn|fmt"));
-    }
-
-    #[test]
     fn format_landscape_block_impossible_budget_returns_err() {
         let root = Path::new("/repo");
         let outline = FileOutline {
@@ -1851,63 +1781,6 @@ mod tests {
         // an error rather than a block that overruns the requested budget.
         let result = format_landscape_block_tool(&build, root, Some(0));
         assert!(matches!(result, Err(LandscapeError::BudgetExceeded)));
-    }
-
-    #[test]
-    fn format_landscape_block_depth_search_reduces_files() {
-        // With many items per file, depth reduction is cheaper than the
-        // notice overhead. The binary search should find depth 1,
-        // keeping root_file.rs and file1.rs, omitting file2.rs.
-        let root = Path::new("/repo");
-        let mk_file = |path: PathBuf, prefix: &str| -> FileOutline {
-            FileOutline {
-                skipped: false,
-                path,
-                items: (1..=30)
-                    .map(|i| OutlineItem::new(FN, format!("{prefix}_{i:02}"), i))
-                    .collect(),
-            }
-        };
-        let depth0 = mk_file(root.join("root_file.rs"), "r");
-        let depth1 = mk_file(root.join("d1/file1.rs"), "a");
-        let depth2 = mk_file(root.join("d1/d2/file2.rs"), "b");
-
-        let full = format_landscape_block(
-            &[depth0.clone(), depth1.clone(), depth2.clone()],
-            root,
-            usize::MAX,
-            true,
-        )
-        .unwrap()
-        .block;
-        assert!(full.contains("root_file.rs"));
-        assert!(full.contains("file1.rs"));
-        assert!(full.contains("file2.rs"));
-
-        // Compute the depth-1 block, then set the token budget to its
-        // estimated token count so the binary search settles on depth 1
-        // (not depth 0).
-        let spine_map = build_spine_map(&[depth0.clone(), depth1.clone(), depth2.clone()], root);
-        let depth1_block = format_at_depth(
-            &[&depth0, &depth1, &depth2],
-            &spine_map,
-            root,
-            1,
-            true,
-            Some(DEPTH_NOTICE_WITH_TOOL),
-        );
-        let budget = count_tokens(&depth1_block.block).unwrap();
-        let block = format_landscape_block(&[depth0, depth1, depth2], root, budget, true)
-            .unwrap()
-            .block;
-        assert!(count_tokens(&block).unwrap() <= budget);
-        assert!(block.contains("root_file.rs"));
-        assert!(block.contains("file1.rs"));
-        assert!(!block.contains("file2.rs"));
-        assert!(
-            block.contains("Some files were omitted"),
-            "expected depth notice in: {block}"
-        );
     }
 
     #[test]

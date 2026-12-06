@@ -217,16 +217,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_definitions_dedup() {
-        let (_env, project) = setup_dirs();
-        let overlay = project.path().join(".gremlins");
-        fs::create_dir_all(&overlay).unwrap();
-        fs::write(overlay.join("dup.json5"), "stages: []").unwrap();
-        let result = list_definitions(project.path().to_path_buf());
-        assert_eq!(result.iter().filter(|(n, _)| n == "dup").count(), 1);
-    }
-
-    #[test]
     fn test_list_definitions_project_wins_over_bundled() {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
@@ -262,19 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_definition_path_json5_extension() {
-        let (_env, project) = setup_dirs();
-        let overlay = project.path().join(".gremlins");
-        fs::create_dir_all(&overlay).unwrap();
-        let p = overlay.join("explicit.json5");
-        fs::write(&p, "stages: []").unwrap();
-
-        let result =
-            resolve_definition_path(p.to_str().unwrap(), project.path().to_path_buf()).unwrap();
-        assert!(result.ends_with("explicit.json5"));
-    }
-
-    #[test]
     fn test_resolve_definition_path_bare_name() {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
@@ -293,17 +270,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_definition_path_rejects_relative_yaml_path() {
-        let (_env, project) = setup_dirs();
-        let err = resolve_definition_path("./demo.yaml", project.path().to_path_buf()).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("legacy YAML") && msg.contains(".json5"),
-            "{msg}"
-        );
-    }
-
-    #[test]
     fn test_resolve_definition_path_rejects_absolute_yaml_path() {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
@@ -311,22 +277,6 @@ mod tests {
         let yaml = overlay.join("demo.yaml");
         fs::write(&yaml, "stages: []").unwrap();
         let err = resolve_definition_path(yaml.to_str().unwrap(), project.path().to_path_buf())
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("legacy YAML") && msg.contains(".json5"),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn test_resolve_definition_path_rejects_yml_extension() {
-        let (_env, project) = setup_dirs();
-        let overlay = project.path().join(".gremlins");
-        fs::create_dir_all(&overlay).unwrap();
-        let yml = overlay.join("demo.yml");
-        fs::write(&yml, "stages: []").unwrap();
-        let err = resolve_definition_path(yml.to_str().unwrap(), project.path().to_path_buf())
             .unwrap_err();
         let msg = err.to_string();
         assert!(

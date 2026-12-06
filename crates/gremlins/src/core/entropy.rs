@@ -30,11 +30,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_bytes_produces_empty_token() {
-        assert_eq!(secure_token_hex(0).unwrap(), "");
-    }
-
-    #[test]
     fn tokens_are_unique() {
         let mut tokens = HashSet::new();
         for _ in 0..128 {

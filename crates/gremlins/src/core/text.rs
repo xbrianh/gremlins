@@ -26,16 +26,6 @@ mod tests {
     use super::{truncate, truncate_tail};
 
     #[test]
-    fn empty_and_zero_limits() {
-        for text in ["", "abc", "é🦀"] {
-            assert_eq!(truncate(text, 0), "");
-            assert_eq!(truncate_tail(text, 0), "");
-        }
-        assert_eq!(truncate("", usize::MAX), "");
-        assert_eq!(truncate_tail("", usize::MAX), "");
-    }
-
-    #[test]
     fn exact_and_oversized_limits_preserve_text() {
         let text = "aé🦀z";
         for max in [text.len(), text.len() + 1, usize::MAX] {

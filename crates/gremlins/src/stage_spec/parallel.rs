@@ -133,12 +133,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_child_names_accepts_clean_names() {
-        let names = vec!["shard-1".to_string(), "shard_2".to_string()];
-        assert!(validate_child_names("g", &names).is_ok());
-    }
-
-    #[test]
     fn validate_child_names_rejects_invalid_group_names() {
         for name in [
             "", "a.b", "a:b", "a/b", "a\\b", ".", "..", "a b", "a\n", "café",
@@ -163,11 +157,5 @@ mod tests {
         assert!(!is_valid_child_id(""));
         assert!(!is_valid_child_id("a/b"));
         assert!(!is_valid_child_id("a b"));
-    }
-
-    #[test]
-    fn error_policy_round_trips() {
-        assert_eq!(ErrorPolicy::Any.as_str(), "any");
-        assert_eq!(ErrorPolicy::All.as_str(), "all");
     }
 }

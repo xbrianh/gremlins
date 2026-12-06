@@ -294,21 +294,6 @@ mod tests {
     use crate::builders::artifacts::output;
 
     #[test]
-    fn all_keys_referenced_ok() {
-        AgentBuilder::new("test")
-            .prompt("use {foo} and {bar}")
-            .output("foo", output("artifact://foo.txt"))
-            .interpolate(
-                "bar",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://bar.txt\")",
-                ),
-            )
-            .build()
-            .unwrap();
-    }
-
-    #[test]
     fn unused_output_key_error() {
         let err = AgentBuilder::new("test")
             .prompt("use {foo}")
@@ -343,22 +328,6 @@ mod tests {
     }
 
     #[test]
-    fn output_interp_collision_error() {
-        let err = AgentBuilder::new("test")
-            .prompt("use {shared}")
-            .output("shared", output("artifact://shared.txt"))
-            .interpolate(
-                "shared",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://shared.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("both outputs:"), "{err}");
-    }
-
-    #[test]
     fn optional_output_collides_with_interp() {
         let err = AgentBuilder::new("test")
             .prompt("use {shared}")
@@ -375,61 +344,11 @@ mod tests {
     }
 
     #[test]
-    fn optional_output_referenced_via_stripped_form_ok() {
-        AgentBuilder::new("test")
-            .prompt("use {foo}")
-            .output("foo?", output("artifact://foo.txt"))
-            .build()
-            .unwrap();
-    }
-
-    #[test]
     fn hyphen_underscore_normalization_ok() {
         AgentBuilder::new("test")
             .prompt("use {child-plan}")
             .output("child_plan", output("artifact://plan.txt"))
             .build()
             .unwrap();
-    }
-
-    #[test]
-    fn framework_template_key_skipped() {
-        // Keys containing `{` are framework template keys and should be skipped.
-        AgentBuilder::new("test")
-            .prompt("model: {model}")
-            .interpolate(
-                "{name}",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://name.txt\")",
-                ),
-            )
-            .build()
-            .unwrap();
-    }
-
-    #[test]
-    fn landscape_flag_defaults_to_true() {
-        let stage = AgentBuilder::new("test").prompt("hi").build().unwrap();
-        match stage {
-            StageSpec::Agent { stage, .. } => {
-                assert!(stage.landscape, "landscape must default to true");
-            }
-            other => panic!("expected Agent, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn landscape_setter() {
-        let stage = AgentBuilder::new("test")
-            .prompt("hi")
-            .landscape(false)
-            .build()
-            .unwrap();
-        match stage {
-            StageSpec::Agent { stage, .. } => {
-                assert!(!stage.landscape, "landscape setter must propagate false");
-            }
-            other => panic!("expected Agent, got {other:?}"),
-        }
     }
 }

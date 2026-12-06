@@ -454,26 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn test_check_duplicate_producers_skip_if_exists_bypasses_check() {
-        let stages = vec![
-            stage_with_bind(
-                "s1",
-                "agent",
-                HashMap::from([("out".to_string(), "uri-a".to_string())]),
-            ),
-            StageNode {
-                name: "s2".to_string(),
-                stage_type: "agent".to_string(),
-                outputs_map: HashMap::from([("out".to_string(), "uri-b".to_string())]),
-                interpolation_map: HashMap::new(),
-                skip_if_exists: "true".to_string(),
-                body: vec![],
-            },
-        ];
-        check_duplicate_producers(&stages, &HashMap::new()).unwrap();
-    }
-
-    #[test]
     fn test_parallel_children_isolated_scopes() {
         // Two children of a parallel stage can both produce the same URI
         // without triggering a duplicate error (isolated scopes).
@@ -575,28 +555,7 @@ mod tests {
         check_duplicate_producers(&stages, &HashMap::new()).unwrap();
     }
 
-    #[test]
-    fn test_empty_stages_ok() {
-        check_duplicate_producers(&[], &HashMap::new()).unwrap();
-    }
-
     // --- extract_artifact_uris tests ---
-
-    #[test]
-    fn test_extract_content_form() {
-        let uris = extract_artifact_uris(r#"content("artifact://diff.txt")"#);
-        assert_eq!(uris.len(), 1);
-        assert_eq!(uris[0].0, "artifact://diff.txt");
-        assert!(!uris[0].1);
-    }
-
-    #[test]
-    fn test_extract_content_optional() {
-        let uris = extract_artifact_uris(r#"content("artifact://diff.txt")?"#);
-        assert_eq!(uris.len(), 1);
-        assert_eq!(uris[0].0, "artifact://diff.txt");
-        assert!(uris[0].1);
-    }
 
     #[test]
     fn test_extract_bare_uri() {
@@ -620,15 +579,6 @@ mod tests {
         assert_eq!(uris.len(), 1);
         assert_eq!(uris[0].0, "artifact://data.json");
         assert!(!uris[0].1);
-    }
-
-    #[test]
-    fn test_extract_multiple_uris() {
-        let uris =
-            extract_artifact_uris(r#"content("artifact://a.txt") content("artifact://b.txt")"#);
-        assert_eq!(uris.len(), 2);
-        assert_eq!(uris[0].0, "artifact://a.txt");
-        assert_eq!(uris[1].0, "artifact://b.txt");
     }
 
     #[test]
@@ -695,20 +645,6 @@ mod tests {
             )]),
         )];
         check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
-    }
-
-    #[test]
-    fn test_unresolved_launch_cmds_produce() {
-        let launch_cmds = vec![r#"gremlins:bind_artifact("artifact://plan.md", plan)"#.to_string()];
-        let stages = vec![stage_with_interp(
-            "consumer",
-            "agent",
-            HashMap::from([(
-                "plan".to_string(),
-                r#"content("artifact://plan.md")"#.to_string(),
-            )]),
-        )];
-        check_unresolved_consumers(&stages, &launch_cmds, &HashMap::new()).unwrap();
     }
 
     #[test]

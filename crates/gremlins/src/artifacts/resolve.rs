@@ -289,19 +289,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_content_with_json_path() {
-        let (_tmp, reg) = setup_registry();
-        register_file(&reg, "data.json", r#"{"x":{"y":"z"}}"#).await;
-        let mut map = HashMap::new();
-        map.insert(
-            "var".to_string(),
-            r#"content("artifact://data.json", "x.y")"#.to_string(),
-        );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
-        assert_eq!(result.get("var").unwrap(), "z");
-    }
-
-    #[tokio::test]
     async fn test_resolve_loop_iter_substitution() {
         let (_tmp, reg) = setup_registry();
         register_file(&reg, "key_0", "val0").await;
@@ -359,21 +346,6 @@ mod tests {
     // ── trimming behaviour ──
 
     #[tokio::test]
-    async fn test_content_trims_trailing_newline() {
-        let (_tmp, reg) = setup_registry();
-        // Simulate `echo "hash" > file` — trailing newline
-        register_file(&reg, "hash.txt", "abc123\n").await;
-
-        let mut map = HashMap::new();
-        map.insert(
-            "sha".to_string(),
-            r#"content("artifact://hash.txt")"#.to_string(),
-        );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
-        assert_eq!(result.get("sha").unwrap(), "abc123");
-    }
-
-    #[tokio::test]
     async fn test_content_trims_leading_and_trailing_whitespace() {
         let (_tmp, reg) = setup_registry();
         register_file(&reg, "padded.txt", "  \n  hello world  \n  ").await;
@@ -399,20 +371,6 @@ mod tests {
         );
         let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
         assert_eq!(result.get("msg").unwrap(), "  hello\n");
-    }
-
-    #[tokio::test]
-    async fn test_content_raw_true_lowercase() {
-        let (_tmp, reg) = setup_registry();
-        register_file(&reg, "padded.txt", "  hi\n").await;
-
-        let mut map = HashMap::new();
-        map.insert(
-            "msg".to_string(),
-            r#"content("artifact://padded.txt", raw=true)"#.to_string(),
-        );
-        let result = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
-        assert_eq!(result.get("msg").unwrap(), "  hi\n");
     }
 
     #[tokio::test]

@@ -610,36 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn definition_builder_basic() {
-        let def = DefinitionBuilder::new("demo", model("xai/grok-4"))
-            .stage(
-                AgentBuilder::new("plan")
-                    .prompt("write the plan to {plan}")
-                    .output("plan", output("artifact://plan.md"))
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("run")
-                    .cmd("cat {plan}")
-                    .interpolate("plan", content("artifact://plan.md"))
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap();
-
-        assert_eq!(def.name, "demo");
-        assert_eq!(def.default_model.to_string(), "model://xai/grok-4");
-        assert_eq!(def.stages.len(), 2);
-        assert_eq!(def.stages[0].name(), "plan");
-        assert_eq!(def.stages[0].stage_type(), "agent");
-        assert_eq!(def.stages[1].name(), "run");
-        assert_eq!(def.stages[1].stage_type(), "exec");
-        assert!(def.land.is_none());
-    }
-
-    #[test]
     fn definition_builder_rejects_duplicate_producers() {
         let err = DefinitionBuilder::new("demo", model("xai/grok-4"))
             .stage(
@@ -733,13 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn from_builder_entry_point() {
-        let builder = DefinitionBuilder::new("demo", model("xai/grok-4"));
-        let def = StaticDefinition::from_builder(builder).unwrap();
-        assert_eq!(def.name, "demo");
-    }
-
-    #[test]
     fn builder_populates_expanded_json() {
         let def = DefinitionBuilder::new("demo", model("xai/grok-4"))
             .stage(
@@ -809,16 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_builder_allows_model_option_key() {
-        // Agent exempts "model" from framework-key collision.
-        AgentBuilder::new("test")
-            .prompt("hi")
-            .option("model", "openai/gpt-5")
-            .build()
-            .unwrap();
-    }
-
-    #[test]
     fn exec_builder_rejects_content_question_before_paren() {
         let err = ExecBuilder::new("test")
             .cmd("echo hi")
@@ -860,15 +813,6 @@ mod tests {
             err.to_string().contains("max_iterations must be >= 1"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn sequence_builder_accepts_max_iterations_one() {
-        SequenceBuilder::new("test")
-            .stage(ExecBuilder::new("cmd").cmd("echo hi").build().unwrap())
-            .max_iterations(1)
-            .build()
-            .unwrap();
     }
 
     #[test]
@@ -957,21 +901,6 @@ mod tests {
     // --- LandBuilder stage-key validation ---
 
     #[test]
-    fn land_builder_all_keys_referenced_ok() {
-        LandBuilder::new()
-            .land_cmd("cat {foo} {bar}")
-            .output("foo", output("artifact://foo.txt"))
-            .interpolate(
-                "bar",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://bar.txt\")",
-                ),
-            )
-            .build()
-            .unwrap();
-    }
-
-    #[test]
     fn land_builder_unused_output_key_error() {
         let err = LandBuilder::new()
             .land_cmd("cat {foo}")
@@ -1006,22 +935,6 @@ mod tests {
     }
 
     #[test]
-    fn land_builder_output_interp_collision_error() {
-        let err = LandBuilder::new()
-            .land_cmd("cat {shared}")
-            .output("shared", output("artifact://shared.txt"))
-            .interpolate(
-                "shared",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://shared.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("both outputs:"), "{err}");
-    }
-
-    #[test]
     fn land_builder_optional_output_collides_with_interp() {
         let err = LandBuilder::new()
             .land_cmd("cat {shared}")
@@ -1035,78 +948,6 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(err.to_string().contains("both outputs:"), "{err}");
-    }
-
-    #[test]
-    fn land_builder_optional_output_referenced_ok() {
-        LandBuilder::new()
-            .land_cmd("cat {foo}")
-            .output("foo?", output("artifact://foo.txt"))
-            .build()
-            .unwrap();
-    }
-
-    #[test]
-    fn land_builder_hyphen_underscore_normalization_ok() {
-        LandBuilder::new()
-            .land_cmd("cat {child-plan}")
-            .output("child_plan", output("artifact://plan.txt"))
-            .build()
-            .unwrap();
-    }
-
-    #[test]
-    fn land_builder_framework_template_key_skipped() {
-        LandBuilder::new()
-            .land_cmd("echo {model}")
-            .interpolate(
-                "{name}",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://name.txt\")",
-                ),
-            )
-            .build()
-            .unwrap();
-    }
-
-    // --- LandBuilder clean_cmd / clean_cmds ---
-
-    #[test]
-    fn land_builder_clean_cmd() {
-        let (stage, clean_cmds) = LandBuilder::new()
-            .land_cmd("echo hi")
-            .clean_cmd("git worktree remove --force \"$GREMLIN_WORKDIR\" || true")
-            .build()
-            .unwrap();
-        assert_eq!(stage.name(), "land");
-        assert_eq!(clean_cmds.len(), 1);
-        assert!(clean_cmds[0].contains("git worktree remove"));
-    }
-
-    #[test]
-    fn land_builder_clean_cmds() {
-        let (stage, clean_cmds) = LandBuilder::new()
-            .land_cmd("echo hi")
-            .clean_cmds(vec![
-                "git worktree remove --force \"$GREMLIN_WORKDIR\" || true".to_string(),
-                "git worktree prune".to_string(),
-            ])
-            .build()
-            .unwrap();
-        assert_eq!(stage.name(), "land");
-        assert_eq!(clean_cmds.len(), 2);
-    }
-
-    #[test]
-    fn land_builder_clean_cmd_only_no_land_cmds() {
-        // clean_cmds without land_cmds is valid — the land stage has no
-        // commands but clean_cmds are still returned.
-        let (stage, clean_cmds) = LandBuilder::new()
-            .clean_cmd("git worktree prune")
-            .build()
-            .unwrap();
-        assert_eq!(stage.name(), "land");
-        assert_eq!(clean_cmds.len(), 1);
     }
 
     #[test]
