@@ -107,28 +107,30 @@ async fn receive_events(
                 continue;
             }
         };
-        let frame = match event {
-            Some(SessionEvent::Subscription { id, frame }) if id == subscription => frame,
+        let frames = match event {
+            Some(SessionEvent::Subscription { id, frames }) if id == subscription => frames,
             Some(SessionEvent::SubscriptionCompleted { id }) if id == subscription => {
                 return Ok(());
             }
             Some(_) => continue,
             None => return Ok(()),
         };
-        let kind = frame
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or("malformed watch frame: missing string type")?;
-        // Preserve all JSON fields, including unknown fields.
-        if !write_frame(output, &frame)? {
-            return Ok(());
-        }
-        if kind == "error" {
-            return Err(frame
-                .get("message")
+        for frame in frames {
+            let kind = frame
+                .get("type")
                 .and_then(Value::as_str)
-                .unwrap_or("malformed watch error: missing message")
-                .to_owned());
+                .ok_or("malformed watch frame: missing string type")?;
+            // Preserve all JSON fields, including unknown fields.
+            if !write_frame(output, &frame)? {
+                return Ok(());
+            }
+            if kind == "error" {
+                return Err(frame
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("malformed watch error: missing message")
+                    .to_owned());
+            }
         }
     }
 }
@@ -141,11 +143,14 @@ mod tests {
     async fn stream_without_checkpoint_succeeds_on_completion_or_eof() {
         for completed in [false, true] {
             let (sender, events) = tokio::sync::mpsc::channel(4);
-            let frame = json!({"type":"event", "extra":{"x":1}});
+            let frames = vec![
+                json!({"type":"event", "extra":{"x":1}}),
+                json!({"type":"future_frame", "extra":{"x":2}}),
+            ];
             sender
                 .send(SessionEvent::Subscription {
                     id: 7,
-                    frame: frame.clone(),
+                    frames: frames.clone(),
                 })
                 .await
                 .unwrap();
@@ -162,7 +167,10 @@ mod tests {
                 receive_events(events, 7, &mut output, || false).await,
                 Ok(())
             );
-            assert_eq!(String::from_utf8(output).unwrap(), format!("{frame}\n"));
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                format!("{}\n{}\n", frames[0], frames[1])
+            );
         }
     }
 
@@ -173,7 +181,7 @@ mod tests {
         sender
             .send(SessionEvent::Subscription {
                 id: 7,
-                frame: frame.clone(),
+                frames: vec![frame.clone()],
             })
             .await
             .unwrap();
@@ -183,6 +191,33 @@ mod tests {
             Err("watch failed".into())
         );
         assert_eq!(String::from_utf8(output).unwrap(), format!("{frame}\n"));
+    }
+
+    #[tokio::test]
+    async fn error_in_middle_of_batch_stops_before_later_frames() {
+        let (sender, events) = tokio::sync::mpsc::channel(1);
+        let first = json!({"type":"event", "extra":{"x":1}});
+        let error = json!({"type":"error", "message":"watch failed", "extra":true});
+        sender
+            .send(SessionEvent::Subscription {
+                id: 7,
+                frames: vec![
+                    first.clone(),
+                    error.clone(),
+                    json!({"type":"event", "extra":{"x":2}}),
+                ],
+            })
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        assert_eq!(
+            receive_events(events, 7, &mut output, || false).await,
+            Err("watch failed".into())
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{first}\n{error}\n")
+        );
     }
 
     #[test]

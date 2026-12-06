@@ -59,7 +59,7 @@ run()
 | `Bus(EventKind)` | Update run/stage lifecycle and pipeline state. |
 | `Chat(ChatEvent)` | Apply session-chat display events to their owning turn and target, even when another conversation is selected. |
 | `Raw(Value)` | Handle raw protocol notifications, including authoritative session-chat identity acknowledgments. |
-| `Subscription { id, frame }` | Route passive watch output only to the currently owning subscription. Reject stale IDs. |
+| `Subscription { id, frames }` | Process every frame in order in the same loop iteration. Route passive watch output only to the currently owning subscription. Reject stale IDs. |
 
 There are no separate daemon bus, raw, chat, watch, or delivery receivers in the UI. Local operation-result channels may carry completed requests, model queries, status refreshes, resets, and command receipts; these are not daemon notification streams. Command receipts remain distinct from bus output.
 

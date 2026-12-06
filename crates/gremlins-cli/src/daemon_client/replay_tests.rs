@@ -5,7 +5,10 @@ use super::{
 };
 use gremlins::events::CorrId;
 use serde_json::{json, Value};
-use std::{fs, future::Future, io::Write, path::PathBuf, process::Command, time::Duration};
+use std::{
+    collections::VecDeque, fs, future::Future, io::Write, path::PathBuf, process::Command,
+    time::Duration,
+};
 use tokio::sync::mpsc;
 const RUN: &str = "gr-replay-test";
 type Wire = mpsc::Sender<Value>;
@@ -80,6 +83,7 @@ struct Fixture {
     opens: mpsc::UnboundedReceiver<Opening>,
     events: mpsc::Receiver<SessionEvent>,
     id: u64,
+    pending: VecDeque<Value>,
 }
 impl Fixture {
     fn new(finished: bool, records: &[Value]) -> Self {
@@ -107,6 +111,7 @@ impl Fixture {
             session,
             opens,
             id: 0,
+            pending: VecDeque::new(),
         };
         fixture.append(records);
         fixture
@@ -131,9 +136,25 @@ impl Fixture {
             n,
         );
     }
-    async fn frame(&mut self) -> Value {
+    async fn batch(&mut self) -> Vec<Value> {
+        assert!(self.pending.is_empty(), "unconsumed batch frames");
         match bounded(self.events.recv()).await.unwrap() {
-            SessionEvent::Subscription { id, frame } if id == self.id => frame,
+            SessionEvent::Subscription { id, frames } if id == self.id => {
+                assert!(!frames.is_empty(), "empty subscription batch");
+                frames
+            }
+            other => panic!("expected subscription batch: {other:?}"),
+        }
+    }
+    async fn frame(&mut self) -> Value {
+        if let Some(frame) = self.pending.pop_front() {
+            return frame;
+        }
+        match bounded(self.events.recv()).await.unwrap() {
+            SessionEvent::Subscription { id, frames } if id == self.id => {
+                self.pending.extend(frames);
+                self.pending.pop_front().expect("empty subscription batch")
+            }
             SessionEvent::SubscriptionOpened { id, tag, result } if id == self.id => {
                 assert_eq!(tag, json!("replay"));
                 json!(result.is_ok())
@@ -148,6 +169,11 @@ impl Fixture {
         }
     }
     async fn quiet(&mut self) {
+        assert!(
+            self.pending.is_empty(),
+            "unexpected buffered frames: {:?}",
+            self.pending
+        );
         let event = tokio::time::timeout(Duration::from_millis(40), self.events.recv()).await;
         assert!(event.is_err());
     }
@@ -161,17 +187,12 @@ impl Fixture {
         opening.reply.send(Ok((rx, task))).unwrap();
         (tx, handle)
     }
-    async fn watch(&mut self, n: usize, tail: &[Value]) -> (Wire, tokio::task::AbortHandle) {
+    async fn watch(&mut self, n: usize) -> (Wire, tokio::task::AbortHandle) {
         self.start(n, "");
         let wire = self.accept().await;
         self.frames(&[json!(true)]).await;
-        self.frames(tail).await;
+        self.quiet().await;
         wire
-    }
-    async fn deliver(&mut self, wire: &Wire, records: &[Value]) {
-        send(wire, records).await;
-        self.append(records);
-        self.frames(records).await;
     }
     async fn close(mut self) {
         self.quiet().await;
@@ -179,6 +200,49 @@ impl Fixture {
         fs::remove_dir_all(dir()).unwrap();
     }
 }
+fn large_lines(range: std::ops::RangeInclusive<u64>) -> Vec<Value> {
+    range
+        .map(|seq| {
+            let mut value = line(seq);
+            value["event"]["line"] = json!("x".repeat(4096));
+            value
+        })
+        .collect()
+}
+scenario!(live_large_history_is_one_batch, async {
+    let initial = large_lines(1..=40);
+    let mut f = Fixture::new(false, &initial);
+    let (wire, _) = f.watch(20).await;
+    // Controls remain observable while the initial tail is held.
+    send(&wire, &[notice()]).await;
+    f.frames(&[notice()]).await;
+    f.quiet().await;
+    let catchup = large_lines(41..=120);
+    assert!(serde_json::to_vec(&catchup).unwrap().len() > 3 * 64 * 1024);
+    f.append(&catchup);
+    send(&wire, &[line(121)]).await;
+    f.quiet().await; // Even multiple disk chunks stay held until the boundary.
+    f.append(&[line(121), line(122)]);
+    let mut expected = initial[20..].to_vec();
+    expected.extend(catchup);
+    assert_eq!(f.batch().await, expected);
+    assert_eq!(f.batch().await, vec![line(121)]);
+    f.quiet().await; // Disk records after the boundary are not replayed.
+    send(&wire, &[terminal()]).await;
+    f.frames(&[terminal(), json!("completed")]).await;
+    f.close().await;
+});
+scenario!(finished_large_tail_is_one_batch, async {
+    let records = large_lines(1..=100);
+    assert!(serde_json::to_vec(&records).unwrap().len() > 3 * 64 * 1024);
+    let mut f = Fixture::new(true, &records);
+    f.start(100, "");
+    f.frames(&[json!(true)]).await;
+    assert_eq!(f.batch().await, records);
+    f.frames(&[json!("completed")]).await;
+    assert!(f.opens.try_recv().is_err());
+    f.close().await;
+});
 scenario!(finished_tail_and_source_errors, async {
     let mut f = Fixture::new(true, &[]);
     for n in [10, 0] {
@@ -237,18 +301,22 @@ scenario!(finished_tail_and_source_errors, async {
 scenario!(overlap_key_and_gap, async {
     for (seq, ts, suffix) in [(2, 1, ""), (1, 2, ""), (1, 1, ":s:other")] {
         let mut f = Fixture::new(false, &[line(1)]);
-        let (wire, _) = f.watch(1, &[line(1)]).await;
+        let (wire, _) = f.watch(1).await;
         send(&wire, &[line(1)]).await;
         f.quiet().await;
         let candidate = [record(seq, ts, suffix)];
-        f.deliver(&wire, &candidate).await;
+        send(&wire, &candidate).await;
+        f.append(&candidate);
+        assert_eq!(f.batch().await, vec![line(1)]);
+        f.frames(&candidate).await;
         f.close().await;
     }
     let mut f = Fixture::new(false, &lines(1..=5));
-    let (wire, _) = f.watch(3, &lines(3..=5)).await;
+    let (wire, _) = f.watch(3).await;
     send(&wire, &[line(4), line(5), line(8)]).await;
     f.append(&lines(6..=8));
-    f.frames(&lines(6..=8)).await;
+    assert_eq!(f.batch().await, lines(3..=7));
+    f.frames(&[line(8)]).await;
     let mut opaque = line(5);
     opaque["extension"] = json!({"opaque":[1,2,3]});
     let mut foreign = line(9);
@@ -262,7 +330,7 @@ scenario!(late_log_and_early_endings_hold_raw, async {
     // A terminal closes WatchStream before the absent disk boundary arrives.
     for ending in 0..3 {
         let mut f = Fixture::new(false, &[]);
-        let (wire, _) = f.watch(3, &[]).await;
+        let (wire, _) = f.watch(3).await;
         assert!(!dir().join("log").exists());
         let mut opaque = line(1);
         opaque["extension"] = json!([1, 2, 3]);
@@ -272,13 +340,13 @@ scenario!(late_log_and_early_endings_hold_raw, async {
         f.frames(&[notice()]).await;
         f.quiet().await;
         f.append(&lines(1..=2));
-        f.frames(&lines(1..=2)).await;
         f.quiet().await;
         match ending {
             0 => f.append(&[line(3), line(5)]),
             1 => fs::write(dir().join("finished"), "").unwrap(),
             _ => send(&wire, &[terminal()]).await,
         }
+        assert_eq!(f.batch().await, lines(1..=2));
         f.frames(&held).await;
         if ending < 2 {
             f.quiet().await; // Neither disk EOF nor finished marker ends the live wire.
@@ -295,7 +363,7 @@ scenario!(cancellation_interrupts_handshake_and_wait, async {
     bounded(f.session.close_subscription(f.id)).await;
     assert!(opening.reply.is_closed());
     f.quiet().await;
-    let (wire, reader) = f.watch(1, &[line(1)]).await;
+    let (wire, reader) = f.watch(1).await;
     send(&wire, &[line(3)]).await;
     f.quiet().await;
     bounded(f.session.close_subscription(f.id)).await;
@@ -331,8 +399,11 @@ scenario!(ack_gates_snapshot_and_burst, async {
     ));
     let task = tokio::spawn(run);
     f.frames(&[json!(true)]).await;
-    f.frames(&lines(8..=10)).await;
-    f.deliver(&wire, &[line(11)]).await;
+    f.quiet().await;
+    send(&wire, &[line(11)]).await;
+    f.append(&[line(11)]);
+    assert_eq!(f.batch().await, lines(8..=10));
+    f.frames(&[line(11)]).await;
     f.quiet().await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());

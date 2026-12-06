@@ -16,11 +16,13 @@ mod notice_tests;
 fn send_frame(
     id: u64,
     events: &mpsc::Sender<SessionEvent>,
-    frame: Value,
+    frames: Vec<Value>,
 ) -> impl Future<Output = ()> + Send + 'static {
     let events = events.clone();
     async move {
-        let _ = events.send(SessionEvent::Subscription { id, frame }).await;
+        if !frames.is_empty() {
+            let _ = events.send(SessionEvent::Subscription { id, frames }).await;
+        }
     }
 }
 
@@ -29,6 +31,7 @@ struct Replay<'a> {
     events: &'a mpsc::Sender<SessionEvent>,
     rx: mpsc::Receiver<Value>,
     held: VecDeque<Value>,
+    history: Vec<Value>,
     ended: bool,
 }
 impl<'a> Replay<'a> {
@@ -38,12 +41,13 @@ impl<'a> Replay<'a> {
             events,
             rx,
             held: VecDeque::new(),
+            history: Vec::new(),
             ended: false,
         }
     }
 
     fn send(&self, frame: Value) -> impl Future<Output = ()> + Send + 'static {
-        send_frame(self.id, self.events, frame)
+        send_frame(self.id, self.events, vec![frame])
     }
 
     async fn error(&self, error: String) {
@@ -69,11 +73,17 @@ impl<'a> Replay<'a> {
         }
     }
 
-    async fn history(&mut self, records: Vec<LogRecord>) {
-        for record in records {
-            let send = self.send(serde_json::to_value(record).unwrap());
-            self.during(send).await;
-        }
+    fn history(&mut self, records: Vec<LogRecord>) {
+        self.history.extend(
+            records
+                .into_iter()
+                .map(|record| serde_json::to_value(record).unwrap()),
+        );
+    }
+
+    async fn flush_history(&mut self) {
+        let frames = std::mem::take(&mut self.history);
+        self.during(send_frame(self.id, self.events, frames)).await;
     }
 
     async fn await_boundary(&mut self, reader: &Reader) -> Option<Value> {
@@ -111,7 +121,7 @@ impl<'a> Replay<'a> {
             if let Some(end) = end {
                 records.truncate(end);
             }
-            self.history(records).await;
+            self.history(records);
             // Drain available history, but never wait for disk writes after wire closure.
             if end.is_some() || (eof && (self.ended || boundary.is_none() || gremlin.is_finished()))
             {
@@ -125,16 +135,21 @@ impl<'a> Replay<'a> {
     }
 
     async fn pass_through(&mut self, boundary: Option<Value>) {
-        if let Some(frame) = boundary {
-            self.send(frame).await;
-        }
         // After F, even identical keys and opaque fields belong to the live stream.
-        while let Some(frame) = self.held.pop_front() {
-            self.send(frame).await;
+        let mut frames: Vec<_> = boundary.into_iter().chain(self.held.drain(..)).collect();
+        while let Ok(frame) = self.rx.try_recv() {
+            frames.push(frame);
         }
+        send_frame(self.id, self.events, frames).await;
         while !self.ended {
             match self.rx.recv().await {
-                Some(frame) => self.send(frame).await,
+                Some(frame) => {
+                    let mut frames = vec![frame];
+                    while let Ok(frame) = self.rx.try_recv() {
+                        frames.push(frame);
+                    }
+                    send_frame(self.id, self.events, frames).await;
+                }
                 None => self.ended = true,
             }
         }
@@ -142,7 +157,9 @@ impl<'a> Replay<'a> {
 
     async fn forward(&mut self, reader: &mut Reader, gremlin: &Gremlin) -> Result<(), String> {
         let boundary = self.await_boundary(reader).await;
-        self.catch_up(reader, gremlin, boundary.as_ref()).await?;
+        let result = self.catch_up(reader, gremlin, boundary.as_ref()).await;
+        self.flush_history().await;
+        result?;
         self.pass_through(boundary).await;
         Ok(())
     }
@@ -154,7 +171,7 @@ impl<'a> Replay<'a> {
         }
         let source = Gremlin::from(gremlin.id.as_str()).map_err(|e| e.to_string())?;
         let (mut reader, tail) = self.during(Reader::open(source, corr, n)).await?;
-        self.history(tail).await;
+        self.history(tail);
         self.forward(&mut reader, gremlin).await
     }
 }
@@ -208,9 +225,11 @@ pub(super) async fn run(
     };
     match source {
         Source::Finished(reader, tail) => {
-            for record in tail {
-                send_frame(id, &events, serde_json::to_value(record).unwrap()).await;
-            }
+            let frames = tail
+                .into_iter()
+                .map(|record| serde_json::to_value(record).unwrap())
+                .collect();
+            send_frame(id, &events, frames).await;
             drop(reader);
         }
         Source::Live(gremlin, mut watch, rx) => {
