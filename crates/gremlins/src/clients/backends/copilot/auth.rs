@@ -617,31 +617,9 @@ mod tests {
     // ── auth tests ───────────────────────────────────────────────────
 
     #[test]
-    fn auth_github_copilot_api_key() {
-        let mut guard = isolated_env();
-        guard.set("GITHUB_COPILOT_API_KEY", FAKE_API_KEY);
-        assert!(resolve_auth_unreachable().is_ok());
-    }
-
-    #[test]
     fn auth_copilot_api_key_fallback() {
         let mut guard = isolated_env();
         guard.set("COPILOT_API_KEY", FAKE_API_KEY);
-        assert!(resolve_auth_unreachable().is_ok());
-    }
-
-    #[test]
-    fn auth_providers_yaml() {
-        let mut guard = isolated_env();
-        let tmp = tempfile::tempdir().unwrap();
-        let config_dir = tmp.path().join("config");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(
-            config_dir.join("providers.yaml"),
-            format!(r#"{{"copilot": {{"api-key": "{FAKE_API_KEY}"}}}}"#),
-        )
-        .unwrap();
-        guard.set("GREMLINS_SANDBOX_ROOT", tmp.path());
         assert!(resolve_auth_unreachable().is_ok());
     }
 

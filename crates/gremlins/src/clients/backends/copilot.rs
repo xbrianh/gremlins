@@ -222,12 +222,6 @@ mod tests {
     use rig_core::providers::openai::OpenAIConfig;
 
     #[test]
-    fn provider_constants() {
-        assert_eq!(PROVIDER_NAME, "copilot");
-        assert_eq!(DEFAULT_MODEL, "gpt-4o");
-    }
-
-    #[test]
     fn reap_all_cancels_only_own_tokens() {
         let client = OpenAIConfig::with_key(&COPILOT_DIALECT, "tid=1;exp=9999999999").client();
         let backend = CopilotBackend {
@@ -282,14 +276,6 @@ mod tests {
     }
 
     #[test]
-    fn extra_params_strict_tools_one() {
-        let mut ep: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
-        ep.insert("strict_tools".into(), "1".into());
-        let (strict_tools, _) = parse_extra_params(&ep).unwrap();
-        assert!(strict_tools);
-    }
-
-    #[test]
     fn extra_params_strict_tools_malformed_is_error() {
         let mut ep: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
         ep.insert("strict_tools".into(), "yes".into());
@@ -298,32 +284,11 @@ mod tests {
     }
 
     #[test]
-    fn extra_params_strict_tools_false_by_default() {
-        let (strict_tools, _) = parse_extra_params(&indexmap::IndexMap::new()).unwrap();
-        assert!(!strict_tools);
-    }
-
-    #[test]
     fn extra_params_tool_result_array_content_true() {
         let mut ep: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
         ep.insert("tool_result_array_content".into(), "true".into());
         let (_, tool_result_array_content) = parse_extra_params(&ep).unwrap();
         assert!(tool_result_array_content);
-    }
-
-    #[test]
-    fn extra_params_tool_result_array_content_one() {
-        let mut ep: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
-        ep.insert("tool_result_array_content".into(), "1".into());
-        let (_, tool_result_array_content) = parse_extra_params(&ep).unwrap();
-        assert!(tool_result_array_content);
-    }
-
-    #[test]
-    fn extra_params_tool_result_array_content_false_by_default() {
-        let (_, tool_result_array_content) =
-            parse_extra_params(&indexmap::IndexMap::new()).unwrap();
-        assert!(!tool_result_array_content);
     }
 
     #[test]

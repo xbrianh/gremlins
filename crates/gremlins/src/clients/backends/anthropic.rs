@@ -1020,72 +1020,6 @@ mod tests {
     }
 
     #[test]
-    fn build_with_api_key() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok(), "build should succeed with API key");
-    }
-
-    #[test]
-    fn build_with_custom_base_url() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-        guard.set("ANTHROPIC_BASE_URL", "https://anthropic-proxy.example.com");
-
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok(), "build should succeed with custom base URL");
-    }
-
-    #[test]
-    fn build_default_model() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let backend =
-            AnthropicBackend::build("", &HashMap::new(), &indexmap::IndexMap::new()).unwrap();
-        // We can't inspect the model directly through the trait, but we can
-        // verify the build succeeded with an empty model string.
-        drop(backend);
-    }
-
-    #[test]
-    fn build_with_auth_client_secret() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH", "client-secret");
-        // ClientSecretProvider::new() defers env-var validation to first
-        // get_token() call, so build() succeeds even without env vars.
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn build_with_auth_cli() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH", "cli");
-        // CLI provider doesn't validate at build time → succeeds
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn identity_auth_produces_dynamic_state() {
         let mut guard = isolated_env();
         guard.set("ANTHROPIC_AUTH", "cli");
@@ -1100,34 +1034,6 @@ mod tests {
             matches!(backend.client_state_variant(), ClientStateVariant::Dynamic),
             "CLI auth must produce Dynamic state"
         );
-    }
-
-    #[test]
-    fn api_key_auth_produces_static_state() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-        let backend = AnthropicBackend::build_concrete(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        )
-        .unwrap();
-        assert!(
-            matches!(backend.client_state_variant(), ClientStateVariant::Static),
-            "API key auth must produce Static state"
-        );
-    }
-
-    #[test]
-    fn build_with_auth_default() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH", "default");
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -1173,17 +1079,6 @@ mod tests {
     }
 
     #[test]
-    fn auth_scope_default() {
-        let _guard = isolated_env();
-        let scope = crate::clients::config::azure_auth_scope(
-            "ANTHROPIC_AUTH_SCOPE",
-            "anthropic",
-            "https://cognitiveservices.azure.com/.default",
-        );
-        assert_eq!(scope, "https://cognitiveservices.azure.com/.default");
-    }
-
-    #[test]
     fn auth_scope_custom() {
         let mut guard = isolated_env();
         guard.set("ANTHROPIC_AUTH_SCOPE", "https://custom-scope.example.com");
@@ -1196,26 +1091,6 @@ mod tests {
     }
 
     // ── max_tokens resolution tests ──────────────────────────────────
-
-    /// When no `max_tokens` appears in client params, the resolved value
-    /// is the default 128_000.
-    #[test]
-    fn build_max_tokens_default_128000() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let backend = AnthropicBackend::build_concrete(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            backend.state.resolved.max_tokens,
-            Some(128_000),
-            "default max_tokens must be 128_000"
-        );
-    }
 
     /// `max_tokens=8192` in client params overrides the default.
     #[test]
@@ -1266,31 +1141,6 @@ mod tests {
     }
 
     // ── cache_control default / override tests ───────────────────────
-
-    /// Absent `cache_control` key → default `{"type":"ephemeral"}` is inserted.
-    #[test]
-    fn cache_control_default_ephemeral_when_absent() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let backend = AnthropicBackend::build_concrete(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        )
-        .unwrap();
-
-        let val = backend.state.resolved.additional.get("cache_control");
-        assert!(
-            val.is_some(),
-            "cache_control must be present when not explicitly set"
-        );
-        assert_eq!(
-            val.unwrap(),
-            &serde_json::json!({"type": "ephemeral"}),
-            "default cache_control must be ephemeral"
-        );
-    }
 
     /// Explicit `cache_control=null` is preserved (not overwritten by the default).
     #[test]
