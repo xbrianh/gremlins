@@ -42,6 +42,13 @@ impl RequestUsage {
             .request_kind = "compaction".into();
     }
 
+    /// Compaction summaries consume tokens but are never agent turns.
+    pub(crate) fn is_compaction(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|record| record.request_kind == "compaction")
+    }
+
     pub(crate) fn capture_usage(
         &mut self,
         usage: &Usage,
@@ -135,8 +142,9 @@ impl Drop for UsageStream {
         let partial = self.stream.partial();
         let completed =
             self.ended && !self.failed && partial.error.is_none() && partial.aborted.is_none();
+        let completed_turn = !self.usage.is_compaction();
         self.usage
-            .capture_usage(&partial.usage, &partial.raw, completed, true);
+            .capture_usage(&partial.usage, &partial.raw, completed, completed_turn);
         *self.observation.0.lock().unwrap() = Some(partial.usage);
     }
 }

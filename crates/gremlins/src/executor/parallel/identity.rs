@@ -24,6 +24,20 @@ struct ParallelTry<'a> {
     ordinal: u64,
 }
 
+/// Strip trailing generated `-resume-<4 hex>` suffixes (possibly stacked),
+/// leaving user-chosen names that merely contain `-resume-` intact.
+fn base_attempt(mut attempt: &str) -> &str {
+    const SUFFIX: usize = "-resume-".len() + 4;
+    while attempt.len() >= SUFFIX {
+        let (head, tail) = attempt.split_at(attempt.len() - SUFFIX);
+        match tail.strip_prefix("-resume-") {
+            Some(hex) if hex.bytes().all(|b| b.is_ascii_hexdigit()) => attempt = head,
+            _ => break,
+        }
+    }
+    attempt
+}
+
 pub(super) fn resolve_try(
     state: &dyn StateStore,
     usage_scope: &str,
@@ -31,7 +45,7 @@ pub(super) fn resolve_try(
     group: &str,
 ) -> Result<u64, RunError> {
     let attempt = state.read_str("attempt");
-    let attempt = attempt.split("-resume-").next().unwrap_or(&attempt);
+    let attempt = base_attempt(&attempt);
     let tries = state.read_field("parallel_tries");
     let previous = tries.as_ref().and_then(|v| v.get(usage_scope));
     // Read projections, not whole typed records: legacy/partial entries can
@@ -90,5 +104,23 @@ mod tests {
         let parent = child_id("P", "fanout", 1, "C");
         let grandchild = child_id(&parent, "inner", 2, "D");
         assert_eq!(grandchild, "P.fanout.1.C.inner.2.D");
+    }
+
+    #[test]
+    fn base_attempt_strips_only_generated_resume_suffixes() {
+        assert_eq!(
+            base_attempt("fanout-resume-check-11111111"),
+            "fanout-resume-check-11111111"
+        );
+        assert_ne!(
+            base_attempt("fanout-resume-check-11111111"),
+            base_attempt("fanout-resume-check-22222222")
+        );
+        assert_eq!(
+            base_attempt("fanout-resume-check-11111111-resume-ab12-resume-CD34"),
+            "fanout-resume-check-11111111"
+        );
+        assert_eq!(base_attempt("group-abcd-resume-12345"), "group-abcd-resume-12345");
+        assert_eq!(base_attempt("group-abcd-resume-zz12"), "group-abcd-resume-zz12");
     }
 }

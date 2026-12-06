@@ -596,3 +596,37 @@ async fn stream_wire_usage_cases() {
         }
     }
 }
+
+#[test]
+fn local_compaction_stream_keeps_tokens_without_counting_a_turn() {
+    let corr = corr();
+    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
+    let mut owner = RequestUsage::new(
+        &EventRoute::new(corr.clone(), EventContext::default()),
+        "provider",
+        "model",
+        "",
+    );
+    owner.mark_compaction();
+    let mut usage = Usage::default();
+    usage.input_tokens = Some(30);
+    usage.output_tokens = Some(7);
+    let mut stream = UsageStream::new(
+        Streamed::relay(
+            "headless",
+            Box::pin(stream::iter([Ok(Relayed::Done(Arc::new(response(
+                usage,
+                json!({}),
+            ))))])),
+        ),
+        owner,
+    );
+    futures::executor::block_on(async { while stream.next().await.is_some() {} });
+    drop(stream);
+    let record = published(&mut rx, &corr);
+    assert_eq!(record.request_kind, "compaction");
+    assert!(record.completed);
+    assert_eq!(record.usage.turns, 0);
+    assert_eq!(record.usage.prompt_tokens, Some(30));
+    assert_eq!(record.usage.completion_tokens, Some(7));
+}

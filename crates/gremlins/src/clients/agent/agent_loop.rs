@@ -242,12 +242,15 @@ impl LoopState {
 
         // Phase 2: launch the model stream, handling pre-stream errors and
         // retry inline (each path returns early).
-        let usage = crate::clients::request_usage::RequestUsage::new(
+        let mut usage = crate::clients::request_usage::RequestUsage::new(
             &self.route,
             self.conv.request_provider().unwrap_or_default(),
             model.id().unwrap_or_default(),
             chain,
         );
+        if opts.compaction {
+            usage.mark_compaction();
+        }
         let response = match model.stream(builder) {
             Ok(s) => s,
             Err(e) => {
@@ -894,6 +897,7 @@ pub(crate) async fn run_agent_loop_nested(
         preserve_reasoning_in_history,
         preamble: None,
         single_turn: false,
+        compaction: false,
     };
     // Nested loops never expose LoadSkill even when the parent has skills.
     // `tool_definitions(…, false, …)` omits skills-gated tools from the
@@ -1257,6 +1261,7 @@ pub(crate) fn loop_opts(filter: Option<&[String]>) -> LoopOpts<'_> {
         preserve_reasoning_in_history: false,
         preamble: None,
         single_turn: false,
+        compaction: false,
     }
 }
 

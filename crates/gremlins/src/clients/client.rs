@@ -392,6 +392,7 @@ pub(crate) async fn run_naked(
         preserve_reasoning_in_history: task_model.preserve_reasoning.unwrap_or(false),
         preamble: Some(preamble),
         single_turn: true,
+        compaction: true,
     };
 
     let completed = run_agent_loop(

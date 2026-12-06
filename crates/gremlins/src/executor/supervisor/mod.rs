@@ -41,7 +41,7 @@ use tokio::sync::watch;
 
 pub(crate) use self::rpc::ReplyWriter as SharedWriter;
 use crate::events::{init_bus, subscribe_all, Recv};
-use crate::executor::socket::{self, GremlinsDaemonLock};
+use crate::executor::socket;
 
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
@@ -96,13 +96,9 @@ pub(crate) fn valid_id(request: &Value) -> Result<&str, Value> {
     Ok(id)
 }
 
-/// Run the accept loop. The `_lock` file holds the executor's exclusive advisory
-/// flock for the lifetime of the supervisor.
-pub async fn run_supervisor(
-    listener: UnixListener,
-    state_root: PathBuf,
-    _lock: GremlinsDaemonLock,
-) {
+/// Run the accept loop. The caller must hold the executor's daemon lock for
+/// the duration of this call (and through any post-shutdown cleanup).
+pub async fn run_supervisor(listener: UnixListener, state_root: PathBuf) {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown_tx));
     accept_loop(listener, state_root, registry, shutdown_rx).await;

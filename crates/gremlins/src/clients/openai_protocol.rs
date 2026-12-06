@@ -289,6 +289,7 @@ pub(crate) async fn run_with_agent_loop(
             preserve_reasoning_in_history: false,
             preamble: None,
             single_turn: false,
+            compaction: false,
         },
         interactive,
     )

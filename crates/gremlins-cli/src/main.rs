@@ -499,7 +499,11 @@ async fn serve_daemon(lock_fd: i32) -> Result<(), String> {
         socket::socket_path(&state_root).display()
     );
 
-    supervisor::run_supervisor(listener, state_root, _lock).await;
+    supervisor::run_supervisor(listener, state_root).await;
+    // Drain the log worker before releasing the daemon lock so no other
+    // CLI can observe partial logs or start a new daemon mid-write.
+    drop(_log_writer);
+    drop(_lock);
     Ok(())
 }
 

@@ -47,4 +47,7 @@ pub(crate) struct LoopOpts<'a> {
     /// completions (local compaction, etc.) where the conversation has no
     /// record_turn support and budgets are zero.
     pub(crate) single_turn: bool,
+    /// Requests are local compaction summaries: accounted as
+    /// `request_kind = "compaction"` without counting an agent turn.
+    pub(crate) compaction: bool,
 }

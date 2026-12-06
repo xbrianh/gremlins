@@ -30,6 +30,11 @@ impl LogFilter {
             .map(|value| {
                 let corr = CorrId::from_str(value)
                     .map_err(|error| format!("invalid correlation filter {value:?}: {error}"))?;
+                if corr.daemon().is_some() {
+                    return Err(format!(
+                        "correlation filter {value:?} is daemon-scoped and outside this gremlin's log"
+                    ));
+                }
                 match corr.run() {
                     None => Ok(corr.with_run(owner)),
                     Some(run) if gremlins::run_identity::relative_run(owner, run).is_some() => {
@@ -238,6 +243,10 @@ mod tests {
                 format!("correlation filter {value:?} is outside this gremlin's log")
             );
         }
+        assert_eq!(
+            LogFilter::parse("P", Some("d:config")).unwrap_err(),
+            "correlation filter \"d:config\" is daemon-scoped and outside this gremlin's log"
+        );
         let value = "not-a-correlation-filter";
         let error = CorrId::from_str(value).unwrap_err();
         assert_eq!(
