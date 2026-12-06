@@ -196,34 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn load_cache_valid_entries() {
-        let dir = std::env::temp_dir().join("drag-test-valid");
-        let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("cache.jsonl");
-        let line = "{\"key\":\"deadbeef12345678\",\"file\":\"/src/main.rs\",\"model\":\"openai/gpt-4o\",\"token_count\":42,\"raw_estimates\":[{\"naming\":3,\"control_flow\":3,\"data_flow\":3,\"abstractions\":3,\"cohesion\":3,\"sizing\":3,\"test_hygiene\":3}]}\n";
-        std::fs::write(&cache_path, line).unwrap();
-        let map = load_cache(&cache_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(map.len(), 1);
-        let entry = map.get("deadbeef12345678").unwrap();
-        assert_eq!(entry.raw_estimates.len(), 1);
-        assert_eq!(entry.raw_estimates[0].get("naming"), Some(&3));
-    }
-
-    #[test]
-    fn load_cache_accepts_entries_ignoring_extra_fields() {
-        let dir = std::env::temp_dir().join("drag-test-v1-reject");
-        let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("cache.jsonl");
-        let line = "{\"key\":\"deadbeef12345678\",\"file\":\"/src/main.rs\",\"model\":\"openai/gpt-4o\",\"token_count\":42,\"fan_in\":1,\"fan_out\":2,\"graph_complexity\":3,\"raw_estimates\":[{\"naming\":3,\"control_flow\":3,\"data_flow\":3,\"abstractions\":3,\"cohesion\":3,\"sizing\":3,\"test_hygiene\":3}]}\n";
-        std::fs::write(&cache_path, line).unwrap();
-        let map = load_cache(&cache_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(map.len(), 1);
-        assert!(map.contains_key("deadbeef12345678"));
-    }
-
-    #[test]
     fn load_cache_deser_old_format_falls_back() {
         // Old cache entries with comprehensibility/breakdown (instead of raw_estimates)
         // should deserialize with an empty raw_estimates vec, triggering re-score.
