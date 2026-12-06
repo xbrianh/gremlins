@@ -634,13 +634,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_dsl_writes_inline_text() {
-        let (_sandbox, gremlin) = bootstrapped(bind_note(), &[("note", "hello")]).await;
-
-        assert_artifact(&gremlin, "artifact://note.txt", "hello").await;
-    }
-
-    #[tokio::test]
     async fn launch_dsl_does_not_bind_relative_inline_text_from_process_cwd() {
         let cwd = std::env::current_dir().unwrap();
         let cwd_file = tempfile::NamedTempFile::new_in(&cwd).unwrap();

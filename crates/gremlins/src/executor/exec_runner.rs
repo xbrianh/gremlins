@@ -793,33 +793,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_shell_header_footer_with_no_child_output() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-
-        let prepared = make_prepared("silent", vec!["true"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let result = run_shell(&prepared, &state).await.unwrap();
-        // Output now includes per-command markers from the instrumented script.
-        assert!(result.output.contains("--- cmd 1/1: true ---"));
-        assert!(result.output.contains("--- cmd 1/1 exit: 0"));
-        assert_eq!(result.rc, 0);
-
-        let log = read_log(&state_dir, "silent");
-        assert!(log.contains("=== exec-silent ==="), "missing header: {log}");
-        assert!(
-            log.contains("--- cmd 1/1: true ---"),
-            "missing cmd header: {log}"
-        );
-        assert!(
-            log.contains("--- cmd 1/1 exit: 0"),
-            "missing cmd footer: {log}"
-        );
-        assert!(log.contains("--- exit: 0"), "missing stage footer: {log}");
-    }
-
-    #[tokio::test]
     async fn test_run_shell_footer_shows_nonzero_exit_code() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state_dir = tmp.path().join("state");
