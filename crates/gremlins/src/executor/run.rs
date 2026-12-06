@@ -22,7 +22,7 @@ use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::parallel::run_parallel;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
-use crate::executor::stage_boundary::{stage_key, StageInvocation};
+use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state;
 use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
@@ -68,11 +68,13 @@ async fn run_stage_scoped(
     enclosing_task_models: Option<&IndexMap<String, String>>,
     invocation: Option<StageInvocation>,
 ) -> Result<(), RunError> {
+    let stage_usage_path = sequences.join("/");
+    let invocation_path = stage_path(sequences, stage.name());
     // Every dispatched stage gets boundaries, including stages omitted from display state.
     let invocation = invocation.unwrap_or_else(|| {
         StageInvocation::new(
             gremlin.id.as_str(),
-            stage.name(),
+            &invocation_path,
             stage.stage_type(),
             None,
             gremlin.state.store_handle(),
@@ -89,7 +91,6 @@ async fn run_stage_scoped(
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
-    let stage_usage_path = sequences.join("/");
     let saved_model_path = gremlin.state.read_str("model_stage_path");
     let model_path = stage_key(
         &gremlin.state.read_str("model_stage_prefix"),
@@ -373,7 +374,7 @@ impl Gremlin {
     }
 
     fn stage_corr_id(&self, stage: &ExecutorStage) -> CorrId {
-        self.run_corr_id().with_stage(stage.name())
+        self.run_corr_id().with_stage(stage_path(&[], stage.name()))
     }
 
     async fn run_announced_stage(
@@ -933,7 +934,10 @@ mod tests {
             assert!(!events.is_empty());
             assert!(events.iter().all(|event| {
                 event.corr_id().run() == Some(gremlin.id.as_str())
-                    && event.corr_id().stage() == Some(stage)
+                    && event
+                        .corr_id()
+                        .stage()
+                        .is_some_and(|path| CorrId::is_self_or_descendant(path, stage))
             }));
             let transitions: Vec<_> = events
                 .iter()
@@ -1002,7 +1006,7 @@ mod tests {
             assert!(has_log(&failed, "child stage failed:"));
             assert!(has_log(&failed, "error:"));
             assert!(!has_log(
-                &execution_events(&events, "bad"),
+                &execution_events(&events, "failed.bad"),
                 "child stage failed:"
             ));
         }

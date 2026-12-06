@@ -146,7 +146,9 @@ mod tests {
             "gremlins info RUN",
             "`watch` emits JSONL",
             "It is live and read-only, opens no TUI, acquires no input lease, and accepts no input commands",
-            "`--stage NAME` filters by stage name and `--stage-run-id ID` by exact invocation; these filters can be combined",
+            "`--stage NAME` filters by dot-separated stage path and its subtree",
+            "`inspect` includes `inspect.plan`, not `inspection`",
+            "`--stage-run-id ID` filters by exact invocation; these filters can be combined",
             "`watch` follows live output only; it shows nothing that happened before it attached",
             "Actual frames include `watched`, `run_started`, `stage_boundary`, `stage_transition`, `stream_chunk`, `reasoning_chunk`, `tool_output_chunk`, `tool_result`, `exec_output`, and `run_completed`, `run_failed`, `run_stopped`",
             "Display/lifecycle frames describe output and identity, not input readiness or a writable capability",
@@ -169,6 +171,7 @@ mod tests {
             );
         }
         for obsolete in [
+            "`--stage NAME` filters by stage name",
             "--snapshot",
             "Event frames carry `sequence`",
             "replay_checkpoint",

@@ -311,7 +311,10 @@ impl Trace {
         boundaries
     }
     fn nested(&self, leaf: &str, kind: &str) -> Vec<&Event> {
-        self.pairs(&[(0, 3, OUTER, "sequence"), (1, 2, leaf, kind)])
+        self.pairs(&[
+            (0, 3, OUTER, "sequence"),
+            (1, 2, &format!("{OUTER}.{leaf}"), kind),
+        ])
     }
     fn envelopes(&self, pair: &[&Event]) {
         let (mut streams, mut logs) = ([false; 2], 0);
@@ -427,16 +430,16 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
         .max_iterations(2)
         .stage(streams("leaf", "", 0)));
     let mut fx = Fixture::new(stage, false).await;
-    let [mut leaf, mut other] = fx.subscriptions(["leaf", "absent"]);
+    let [mut leaf, mut other] = fx.subscriptions(["repeat.leaf", "absent"]);
     let events = fx.success().await;
     let all = events.pairs(&[(0, 5, "repeat", "sequence")]);
     let leaf_events = events.drain(&mut leaf);
     let leaves = leaf_events.select(is_boundary);
     assert_eq!(leaves.len(), 4);
     for pair in leaves.chunks(2) {
-        leaf_events.pair(pair, "leaf", "exec");
+        leaf_events.pair(pair, "repeat.leaf", "exec");
         let invocation = leaf_events.filtered(|e| e.corr_id() == pair[0].corr_id());
-        invocation.envelopes(&invocation.stage_pair("leaf", "exec"));
+        invocation.envelopes(&invocation.stage_pair("repeat.leaf", "exec"));
     }
     assert_ne!(stage_run(leaves[0]), stage_run(leaves[2]));
     let mut ids = HashSet::new();
@@ -448,24 +451,32 @@ async fn repeated_leaf_has_distinct_stage_run_filters_inside_one_sequence_pair()
     fx.assert_excluded(leaves[0].corr_id().clone()).await;
     // Captured live events use the same stage run prefix for both halves.
     let exact = leaf_events.filtered(|e| e.corr_id().matches_prefix(leaves[0].corr_id()));
-    exact.envelopes(&exact.stage_pair("leaf", "exec"));
+    exact.envelopes(&exact.stage_pair("repeat.leaf", "exec"));
 }
 #[tokio::test]
 async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_route() {
     let stage = sequence(OUTER, [sequence("inner", [exec("leaf", "true")])]);
     let mut fx = Fixture::new(stage, false).await;
-    let [mut leaf, mut outer] = fx.subscriptions(["leaf", OUTER]);
+    let [mut leaf, mut outer] = fx.subscriptions(["outer.inner.leaf", OUTER]);
     let events = fx.success().await;
     let transition = single(&events.select(is_transition));
     assert_kind!(transition, {
         "type": "stage_transition", "stage": OUTER, "sub_stage": "leaf"
     });
     let leaf_events = events.drain(&mut leaf);
-    let pair = leaf_events.stage_pair("leaf", "exec");
+    let pair = leaf_events.stage_pair("outer.inner.leaf", "exec");
     events.routed_between(&pair, transition);
     assert_eq!(leaf_events.select(is_transition).len(), 1);
     let outer_events = events.drain(&mut outer);
-    assert!(outer_events.select(is_transition).is_empty());
+    assert_eq!(
+        single(&outer_events.select(is_transition)).corr_id(),
+        transition.corr_id()
+    );
+    outer_events.pairs(&[
+        (0, 5, OUTER, "sequence"),
+        (1, 4, "outer.inner", "sequence"),
+        (2, 3, "outer.inner.leaf", "exec"),
+    ]);
     // Exact invocation filtering must include the captured transition and exclude reruns.
     let exact_trace = events.filtered(|e| e.corr_id().matches_prefix(transition.corr_id()));
     let exact = single(&exact_trace.select(is_transition));
@@ -478,6 +489,40 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
     fx.assert_excluded(transition.corr_id().clone()).await;
 }
 #[tokio::test]
+async fn sequence_paths_match_boundary_payloads_and_isolate_prefix_subscriptions() {
+    let stages = ["inspect", "other"].map(|name| sequence(name, [exec("plan", "true")]));
+    let (_sandbox, mut g) = GremlinBuilder::new(stages).random_id().build();
+    let mut bus = Subscription::for_run(&g);
+    let mut inspect = Subscription::new(
+        CorrId::new()
+            .with_run(g.id.to_string())
+            .with_stage("inspect"),
+    );
+    for _ in 0..2 {
+        let node = g.definition.next_stage().await.unwrap();
+        run_stage(&node, &mut g).await.unwrap();
+    }
+    let events = Trace::new(g.id.to_string(), bus.drain());
+    events.pairs(&[
+        (0, 3, "inspect", "sequence"),
+        (1, 2, "inspect.plan", "exec"),
+        (4, 7, "other", "sequence"),
+        (5, 6, "other.plan", "exec"),
+    ]);
+    for event in events.select(is_boundary) {
+        assert_eq!(payload(event)["stage"], event.corr_id().stage().unwrap());
+    }
+    let inspected = events.drain(&mut inspect);
+    inspected.pairs(&[
+        (0, 3, "inspect", "sequence"),
+        (1, 2, "inspect.plan", "exec"),
+    ]);
+    assert!(inspected
+        .events
+        .iter()
+        .all(|event| matches!(event.corr_id().stage(), Some("inspect" | "inspect.plan"))));
+}
+#[tokio::test]
 async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
     let mut fx = Fixture::with_ready(guarded("skip", "must-not-run")).await;
     fx.success().await.stage_pair("skip", "sequence");
@@ -487,15 +532,17 @@ async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
     // Leaves have no skip guard; the smallest supported guard is a sequence.
     let stages = [guarded("guarded", "skipped"), exec("sibling", "true")];
     let mut fx = Fixture::with_ready(sequence(OUTER, stages)).await;
-    let [mut skipped, mut sibling] = fx.subscriptions(["skipped", "sibling"]);
+    let [mut skipped, mut sibling] = fx.subscriptions(["outer.guarded.skipped", "outer.sibling"]);
     let events = fx.success().await;
     events.pairs(&[
         (0, 5, OUTER, "sequence"),
-        (1, 2, "guarded", "sequence"),
-        (3, 4, "sibling", "exec"),
+        (1, 2, "outer.guarded", "sequence"),
+        (3, 4, "outer.sibling", "exec"),
     ]);
     assert!(events.drain(&mut skipped).select(is_boundary).is_empty());
-    events.drain(&mut sibling).stage_pair("sibling", "exec");
+    events
+        .drain(&mut sibling)
+        .stage_pair("outer.sibling", "exec");
 }
 #[tokio::test]
 async fn exec_and_preparation_failures_close_leaf_and_enclosing_sequence() {
@@ -563,7 +610,8 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
         let events = &fx.trace.events;
         let active = observer.active_invocations();
         let mut expected = active_boundaries(events);
-        expected.retain(|_, entry| entry["stage"] == OUTER || entry["stage"] == name);
+        let path = format!("{OUTER}.{name}");
+        expected.retain(|_, entry| entry["stage"] == OUTER || entry["stage"] == path);
         let entries = active.iter().map(|a| {
             let value = json!({"stage": a.stage, "stage_type": a.stage_type});
             (a.stage_run_id.clone(), value)

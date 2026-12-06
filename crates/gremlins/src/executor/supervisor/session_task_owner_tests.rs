@@ -96,6 +96,98 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
 }
 
 #[tokio::test]
+async fn nested_stage_input_requires_exact_path_and_session_close_releases_binding() {
+    use crate::clients::execution_input::{ExecutionIdentity, InputRegistry};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let gremlin = create_chat_gremlin(
+        "nested-owner",
+        &ModelURI::parse("cmd/echo").unwrap(),
+        "helpful",
+        dir.path(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    gremlin
+        .state
+        .patch(&[], json!({"kind": "pipeline"}).as_object().unwrap());
+    let _gremlin = registry
+        .register_chat_gremlin("nested-owner".into(), gremlin, CancelToken::new())
+        .await;
+    let inputs = InputRegistry::default();
+    registry
+        .get_run_interactive("nested-owner")
+        .await
+        .unwrap()
+        .0
+        .set_input_registry(inputs.clone());
+    let (mut inbox, _revoker) = inputs.register_with_nonce(
+        ExecutionIdentity {
+            run_id: "nested-owner".into(),
+            stage_name: "inspect.plan".into(),
+            stage_run_id: "execution".into(),
+        },
+        Some(7),
+        |_| {},
+    );
+    let session = spawn_session_task(
+        dir.path().into(),
+        "sess-nested-owner".into(),
+        registry.clone(),
+        None,
+    );
+    let request = |stage: &str| {
+        json!({
+            "op": "input",
+            "target": format!("r:nested-owner:s:{stage}:x:execution"),
+            "nonce": 7,
+            "req_id": "bind"
+        })
+    };
+    for stage in ["plan", "other.plan"] {
+        let error = session.bind_input(&request(stage)).await.err().unwrap();
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("no matching live input registration"),
+            "{stage}: {error}"
+        );
+    }
+    let bound = session.bind_input(&request("inspect.plan")).await.unwrap();
+    assert_eq!(bound.sender.nonce(), Some(7));
+    assert!(registry
+        .claim_controller("nested-owner", "execution")
+        .is_err());
+
+    session.mark_closed().await;
+    tokio::time::timeout(Duration::from_secs(5), bound.closed())
+        .await
+        .unwrap();
+    assert_eq!(
+        bound
+            .enqueue(|_| panic!("closed binding must not dispatch"))
+            .err()
+            .as_deref(),
+        Some("input binding is closed")
+    );
+    assert!(matches!(
+        inbox.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let rebound = bind_global(&request("inspect.plan"), &registry)
+        .await
+        .unwrap();
+    assert!(!rebound.sender.is_closed());
+    drop(rebound);
+    session.teardown(true).await;
+    registry.stop_run("nested-owner").await;
+}
+
+#[tokio::test]
 async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);

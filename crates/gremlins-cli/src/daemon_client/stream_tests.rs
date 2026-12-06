@@ -583,6 +583,123 @@ fn subscription_terminal_matches_run_and_scope() {
 }
 
 #[test]
+fn invocation_terminal_matches_stage_subtrees_and_exact_invocations() {
+    for (selector, identity, stage, invocation, expected) in [
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect:x:inv",
+            "inspect",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect.plan:x:inv",
+            "inspect.plan",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspector:x:inv",
+            "inspector",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect.plan:x:inv",
+            "r:RUN:s:inspect.plan:x:inv",
+            "inspect.plan",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect.plan:x:inv",
+            "r:RUN:s:inspect:x:inv",
+            "inspect",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect.plan:x:inv",
+            "r:RUN:s:inspect.planner:x:inv",
+            "inspect.planner",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect.plan:x:inv.child",
+            "inspect.plan",
+            "inv.child",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect.plan:x:inv",
+            "inspector",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN.child:s:inspect.plan:x:inv",
+            "inspect.plan",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect:k:review:x:inv",
+            "r:RUN:s:inspect.plan:k:review.fix:x:inv",
+            "inspect.plan",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect:k:review:x:inv",
+            "r:RUN:s:inspect.plan:k:reviewer:x:inv",
+            "inspect.plan",
+            "inv",
+            false,
+        ),
+    ] {
+        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
+        let boundary = record(
+            identity,
+            json!({"type":"stage_boundary", "stage":stage,
+            "stage_run_id":invocation, "stage_type":"agent", "active":false}),
+        );
+        assert_eq!(
+            subscription_terminal(&request, &boundary),
+            expected,
+            "{selector} {identity}"
+        );
+    }
+}
+
+#[test]
+fn descendant_run_completion_does_not_end_parent_subtree_watch() {
+    for selector in ["r:RUN", "r:RUN:s:inspect", "r:RUN:s:inspect:x:inv"] {
+        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
+        for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
+            for run in ["RUN.child", "RUN.child.grand", "RUNner"] {
+                assert!(
+                    !subscription_terminal(
+                        &request,
+                        &record(&format!("r:{run}"), json!({"type":kind, "exit_code":0}))
+                    ),
+                    "{selector} {run} {kind}"
+                );
+            }
+            assert!(subscription_terminal(
+                &request,
+                &record("r:RUN", json!({"type":kind, "exit_code":0}))
+            ));
+        }
+    }
+}
+
+#[test]
 fn malformed_request_corr_never_terminates() {
     let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
     let boundary = record(

@@ -146,6 +146,7 @@ impl ExecBuilder {
     /// Consume the builder and produce a [`StageSpec::Exec`].
     pub fn build(self) -> Result<StageSpec, SchemaError> {
         let name = self.name.clone();
+        crate::definition::r#static::loader::validate_stage_name(&name)?;
 
         crate::artifacts::resolve::validate_interpolation_map(&self.interpolation_map, &name)
             .map_err(|msg| SchemaError::Stage {

@@ -168,7 +168,8 @@ gremlins watch RUN --snapshot
 ```
 
 `watch` emits JSONL, not a TUI. It is live and read-only: it takes no input
-lease and accepts no input commands. `--stage NAME` filters by stage name;
+lease and accepts no input commands. `--stage PATH` filters by dot-separated
+stage path and its subtree: `inspect` includes `inspect.plan`, not `inspection`.
 `--stage-run-id ID` filters by exact invocation (the filters can be combined).
 Without `--snapshot`, watch follows live output. With `--snapshot`, it replays
 retained history and exits at `replay_checkpoint`, even while the run stays live.
@@ -246,9 +247,9 @@ description lives in the CLI dispatch table.
 | `land` | Land a finished gremlin onto the current branch, then clean up |
 | `rm` | Delete a gremlin's state directory and worktree |
 | `close` | Mark a gremlin as closed (hidden from default view) |
-| `log` | Tail the gremlin's log file |
+| `log RUN [--corr PREFIX] [--json]` | Read log history with optional correlation filtering and JSON output |
 | `info <run>` | Show run details |
-| `watch <run> [--stage NAME] [--stage-run-id ID] [--snapshot]` | Read-only JSONL observation; snapshot exits at replay checkpoint |
+| `watch <run> [--stage PATH] [--stage-run-id ID] [--snapshot]` | Read-only JSONL observation; stage filter includes the path's subtree; snapshot exits at replay checkpoint |
 | `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
 | `ack` | Acknowledge a gremlin waiting for human input |
 | `skip` | Skip a gremlin waiting for human input |
@@ -256,6 +257,18 @@ description lives in the CLI dispatch table.
 | `prompt-for-assistant` | Print the assistant setup prompt to stdout |
 | `artifacts` | Inspect artifact keys and bindings |
 | `clean` | Clean finished gremlin state directories |
+
+For example, filter log history to a stage subtree:
+
+```sh
+gremlins log RUN --corr 'r:RUN:s:inspect' --json
+```
+
+Correlation fields `r` (run), `s` (stage path), and `k` (task) include
+dot-boundary descendants: `inspect` matches `inspect.plan`, not `inspection`.
+Other fields, including `x` (invocation), match exactly; omitted fields are
+wildcards. A run filter includes child runs. Correlation filtering is CLI-only;
+TUI `/log` remains unfiltered.
 
 ### `queue` sub-subcommands
 

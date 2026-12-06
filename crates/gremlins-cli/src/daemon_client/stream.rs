@@ -358,7 +358,7 @@ pub(crate) fn subscription_terminal(request: &Value, frame: &Value) -> bool {
         stage, stage_run_id, active: false, ..
     } if stage_run_id == invocation
         && record.corr_id.stage_run_id() == Some(invocation)
-        && corr.stage().is_none_or(|wanted| stage == wanted)
+        && record.corr_id.matches_prefix(&corr)
         && record.corr_id.stage().is_none_or(|identity| identity == stage))
 }
 

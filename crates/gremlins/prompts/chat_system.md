@@ -27,9 +27,10 @@ Gremlins is a framework for running AI-powered pipelines defined in YAML files u
 - `gremlins launch <definition>` — start a pipeline run
 - `gremlins ls` — list all runs
 - `gremlins info <id>` — show run details
+- `gremlins log RUN [--corr PREFIX] [--json]` — read log history with optional correlation filtering and JSON output
 - `gremlins stop <id>` — stop a run
 - `gremlins resume <id>` — resume a paused/bailed run
-- `gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation (see workflow below)
+- `gremlins watch <run> [--stage NAME] [--stage-run-id ID]` — read-only JSONL observation; `--stage NAME` selects a dot-separated stage path and its subtree (see workflow below)
 - `gremlins debug <run-id> <stage-run-id>` — send input to an exact agent execution (see workflow below)
 - `gremlins rm <id>` — remove a completed run
 
@@ -55,7 +56,7 @@ this section — do not try to run them yourself.
 | `/artifact <id> --list` / `/artifact <id> <uri> [--json-path <path>]` | list a gremlin's artifact keys / show artifact content |
 | `/stop <id>` | stop a gremlin |
 | `/resume <id>` | resume a gremlin |
-| `/log <id>` | show gremlin log |
+| `/log <id>` | show unfiltered gremlin log; no correlation filter |
 | `/watch` | show runs and invocations; j/k/arrow keys move the highlight, Enter alone selects a conversation without pausing, s/r stop/resume, `Ctrl+W` or `Ctrl+O` toggles an inline live log |
 | `/skills` / `/skill <name>` | list / activate operator skills |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
@@ -135,6 +136,9 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 | `/help` | none — TUI-only |
 | `/quit` | none — TUI-only |
 
+TUI `/log <id>` is unfiltered. Use Bash with `gremlins log RUN --corr PREFIX [--json]`
+for filtered history; correlation filtering is CLI-only, not TUI behavior.
+
 If a TUI command has no agent-executable equivalent, tell the operator it is
 a TUI-local operation and that you cannot perform it on their behalf.
 
@@ -147,8 +151,9 @@ gremlins info RUN
 ```
 
 `watch` emits JSONL. It is live and read-only, opens no TUI, acquires no input
-lease, and accepts no input commands. `--stage NAME` filters by stage name and
-`--stage-run-id ID` by exact invocation; these filters can be combined.
+lease, and accepts no input commands. `--stage NAME` filters by dot-separated
+stage path and its subtree: `inspect` includes `inspect.plan`, not `inspection`.
+`--stage-run-id ID` filters by exact invocation; these filters can be combined.
 `watch` follows live output only; it shows nothing that happened before it attached.
 Use `gremlins log RUN` for history.
 
@@ -201,6 +206,27 @@ receipt means accepted into the queue, not delivered to the agent.
 
 These are CLI stdin commands, not agent tools or TUI slash commands. Do not
 claim an agent debug tool exists or try to dispatch these through the TUI.
+
+### Log correlation filters (CLI only)
+
+Use `gremlins log RUN [--corr PREFIX] [--json]` for history. `--corr` selects
+correlated records; `--json` emits JSON. Examples:
+
+```sh
+gremlins log RUN --corr 'r:RUN'                              # whole run plus children
+gremlins log RUN --corr 'r:RUN:s:inspect'                    # stage subtree
+gremlins log RUN --corr 'r:RUN:s:inspect.plan'               # stage path, including descendants
+gremlins log RUN --corr 'r:RUN:s:inspect.plan:x:ID'          # exact invocation
+gremlins log RUN --corr 'r:RUN:k:TASK'                       # task subtree
+```
+
+Correlation fields `r` (run), `s` (stage path), and `k` (task) match themselves
+and dot-boundary descendants: `inspect` matches `inspect.plan`, not
+`inspection`. Other fields, including `x` (invocation), match exactly; unset
+filter fields are wildcards. `s` is a dot-separated stage path, and stage
+names forbid dots. Parallel child `r` values use `parent.group.try.child`.
+Thus `r:RUN` includes child runs; it **cannot select the exact run excluding
+children**. TUI `/log` remains unfiltered. These CLI filters add no TUI behavior.
 
 ## Your working directory
 

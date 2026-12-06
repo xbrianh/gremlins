@@ -11,10 +11,13 @@ pub(super) fn task_row_key(corr: &CorrId) -> Option<TaskRowKey> {
     let tool = corr.launch()?;
     // Each task appends its launching turn and hex id to its parent lineage.
     let parent = task
-        .rsplit_once('.')
-        .and_then(|(head, _)| head.rsplit_once('.'))
+        .rsplit_once(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+        .and_then(|(head, _)| head.rsplit_once(gremlins_magic_bus::HIERARCHY_SEPARATOR))
         .map(|(parent, _)| parent);
-    Some(parent.map_or_else(|| tool.to_owned(), |parent| format!("{parent}.{tool}")))
+    Some(parent.map_or_else(
+        || tool.to_owned(),
+        |parent| format!("{parent}{}{tool}", gremlins_magic_bus::HIERARCHY_SEPARATOR),
+    ))
 }
 
 pub(super) struct TaskRow {

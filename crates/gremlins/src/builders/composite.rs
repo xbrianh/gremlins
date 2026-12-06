@@ -100,6 +100,7 @@ impl SequenceBuilder {
     /// Consume the builder and produce a [`StageSpec::Sequence`].
     pub fn build(mut self) -> Result<StageSpec, SchemaError> {
         let name = self.name.clone();
+        crate::definition::r#static::loader::validate_stage_name(&name)?;
 
         if self.body.is_empty() {
             return Err(SchemaError::Stage {
@@ -116,7 +117,7 @@ impl SequenceBuilder {
         }
 
         // Fill names for unnamed children (same as the YAML path).
-        crate::builders::definition::fill_builder_names(&mut self.body);
+        crate::builders::definition::fill_builder_names(&mut self.body)?;
 
         let mut attrs = StageAttrs::new(self.name);
         attrs.stage_type = "sequence".to_string();
@@ -251,6 +252,7 @@ impl ParallelBuilder {
     /// Consume the builder and produce a [`StageSpec::Parallel`].
     pub fn build(mut self) -> Result<StageSpec, SchemaError> {
         let name = self.name.clone();
+        crate::definition::r#static::loader::validate_stage_name(&name)?;
 
         // Reject max_concurrent(0) — YAML rejects it, and the executor
         // silently treats zero as unlimited.
@@ -272,7 +274,7 @@ impl ParallelBuilder {
         }
 
         // Fill names for unnamed children before validating them.
-        crate::builders::definition::fill_builder_names(&mut self.body);
+        crate::builders::definition::fill_builder_names(&mut self.body)?;
 
         // Validate group and child names.
         let child_names: Vec<String> = self.body.iter().map(|c| c.name().to_string()).collect();
@@ -312,7 +314,11 @@ mod tests {
                 .build()
                 .unwrap_err();
             assert!(
-                err.to_string().contains("parallel group name"),
+                err.to_string().contains(if name.contains('.') {
+                    "hierarchy separator"
+                } else {
+                    "parallel group name"
+                }),
                 "{name:?}: {err}"
             );
         }

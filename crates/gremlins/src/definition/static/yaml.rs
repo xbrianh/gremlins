@@ -854,7 +854,7 @@ fn json_children(
         })?;
         children.push(stage_from_json(child_map, settings, effective_profile)?);
     }
-    fill_builder_names(&mut children);
+    fill_builder_names(&mut children)?;
     Ok(children)
 }
 
@@ -1144,6 +1144,91 @@ model-profiles:
   ],
 }
 "#;
+
+    fn stage_name_fixture(stage_type: &str, name: &str) -> Value {
+        let child = serde_json::json!({"type": "exec", "name": "child", "cmds": ["true"]});
+        match stage_type {
+            "agent" => serde_json::json!({"type": "agent", "name": name, "prompt": ["hello\n"]}),
+            "exec" => serde_json::json!({"type": "exec", "name": name, "cmds": ["true"]}),
+            "sequence" | "parallel" => {
+                serde_json::json!({"type": stage_type, "name": name, "body": [child]})
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn loaders_reject_hierarchy_separator_in_stage_names_at_any_depth() {
+        let sandbox = Sandbox::new();
+        let nesting_paths: &[&[&str]] = &[
+            &[],
+            &["sequence"],
+            &["parallel"],
+            &["sequence", "sequence"],
+            &["sequence", "parallel"],
+            &["parallel", "sequence"],
+            &["parallel", "parallel"],
+            &[
+                "sequence", "parallel", "sequence", "parallel", "sequence", "parallel", "sequence",
+                "parallel",
+            ],
+        ];
+        for stage_type in ["agent", "exec", "sequence", "parallel"] {
+            for name in [".", ".leading", "trailing.", "parent.child", "a..b"] {
+                for nesting in nesting_paths {
+                    let mut stage = stage_name_fixture(stage_type, name);
+                    for (depth, container) in nesting.iter().enumerate() {
+                        stage = serde_json::json!({
+                            "type": container,
+                            "name": format!("container-{depth}"),
+                            "body": [stage],
+                        });
+                    }
+                    let definition = serde_json::json!({
+                        "default_model": "cmd/echo",
+                        "stages": [stage],
+                    });
+                    let json = serde_json::to_string(&definition).unwrap();
+                    let path = write_definition(&sandbox, &json);
+                    for (loader, result) in [
+                        ("file", StaticDefinition::from_json5_file(&path, None, None)),
+                        (
+                            "expanded",
+                            StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None),
+                        ),
+                    ] {
+                        let context =
+                            format!("{loader}: {stage_type} {name:?} nested in {nesting:?}");
+                        let error = result.expect_err(&context).to_string();
+                        assert!(
+                            error.contains(name),
+                            "{context}: error must include offending name: {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repository_overlay_definitions_load() {
+        let _sandbox = Sandbox::new();
+        let overlay = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.gremlins");
+        let mut paths: Vec<_> = fs::read_dir(&overlay)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json5"))
+            .collect();
+        paths.sort();
+        assert!(
+            !paths.is_empty(),
+            "repository overlay must contain definitions"
+        );
+        for path in paths {
+            StaticDefinition::from_json5_file(&path, Some("cmd/echo"), None)
+                .unwrap_or_else(|error| panic!("{} must load: {error}", path.display()));
+        }
+    }
 
     fn write_definition(sandbox: &Sandbox, json5: &str) -> PathBuf {
         let overlay = sandbox.path().join("project").join(".gremlins");
@@ -1532,7 +1617,12 @@ model-profiles:
                 assert!(result.is_ok(), "{result:?}");
             } else {
                 let err = result.unwrap_err().to_string();
-                assert!(err.contains("parallel group name"), "{name:?}: {err}");
+                let expected = if name.contains('.') {
+                    "hierarchy separator"
+                } else {
+                    "parallel group name"
+                };
+                assert!(err.contains(expected), "{name:?}: {err}");
             }
         }
     }

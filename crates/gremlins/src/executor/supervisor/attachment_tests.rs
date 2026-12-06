@@ -583,6 +583,63 @@ async fn watch_terminal_identity_and_restart_rules() {
         }
     }
 }
+#[tokio::test]
+async fn nested_stage_watch_routes_structural_paths_and_closes_exact_invocation() {
+    let filter = watch_filter(&json!({"op":"watch", "corr":"r:P:s:inspect.plan:x:inv"})).unwrap();
+    let fixture = WatchFixture::new(CorrId::new().with_run("P"));
+    let (_sub, mut rx) = fixture.subscribe_lossless();
+    let (mut reader, _read, writer) = watch_connection();
+    for (stage, invocation, matches) in [
+        ("inspect.plan", "inv", true),
+        ("inspect.plan.verify", "inv", true),
+        ("inspect.planning", "inv", false),
+        ("other.plan", "inv", false),
+        ("plan", "inv", false),
+        ("inspect.plan", "other", false),
+    ] {
+        let identity = CorrId::new()
+            .with_run("P")
+            .with_stage(stage)
+            .with_stage_run_id(invocation);
+        let dispatch = Dispatch::new(identity.clone(), chunk("nested"));
+        assert_eq!(watch_accepts(&dispatch, &filter), matches, "{identity}");
+        assert_eq!(watch_frame(&dispatch, &filter).is_some(), matches);
+        assert!(!send(&writer, &filter, dispatch).await);
+        if matches {
+            assert_record(
+                &read_watch_frame(&mut reader).await,
+                &identity,
+                &chunk("nested"),
+            );
+        }
+    }
+    for (corr_stage, payload_stage, invocation, active, closes) in [
+        ("inspect.plan", "plan", "inv", false, false),
+        ("plan", "inspect.plan", "inv", false, false),
+        ("other.plan", "other.plan", "inv", false, false),
+        ("inspect.plan", "inspect.plan", "other", false, false),
+        ("inspect.plan", "inspect.plan", "inv", true, false),
+        ("inspect.plan", "inspect.plan", "inv", false, true),
+    ] {
+        let identity = CorrId::new()
+            .with_run("P")
+            .with_stage(corr_stage)
+            .with_stage_run_id(invocation);
+        let kind = EventKind::StageBoundary {
+            stage: payload_stage.into(),
+            stage_run_id: invocation.into(),
+            stage_type: "agent".into(),
+            active,
+        };
+        fixture.emit(&identity, kind.clone());
+        let dispatch = within(receive(&mut rx, "nested boundary")).await;
+        assert_eq!(send(&writer, &filter, dispatch).await, closes);
+        if identity.matches_prefix(&filter) {
+            assert_record(&read_watch_frame(&mut reader).await, &identity, &kind);
+        }
+    }
+}
+
 #[test]
 fn watch_records_preserve_dispatch_envelope() {
     let filter = corr("r:P");

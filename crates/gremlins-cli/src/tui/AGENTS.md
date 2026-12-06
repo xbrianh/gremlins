@@ -67,7 +67,11 @@ Watch streams are live-only. The daemon client owns reconnect and visible lagged
 
 ### Store-backed log follow
 
-`/log <id>` starts `daemon_client::LogFollow`, owned locally by the event loop.
+`/log <id>` remains an unfiltered log view; it accepts no correlation flags.
+For filtered history use CLI `gremlins log RUN --corr 'r:RUN:s:inspect'`
+(the `inspect` stage subtree), or add `--json` for structured records. This
+adds no TUI behavior or new slash command. `/log <id>` starts
+`daemon_client::LogFollow`, owned locally by the event loop.
 It opens the run once with `Gremlin::from(id)` and uses its typed `open_log`,
 `is_finished`, and `exit_code` accessors for tailing and appended lines.
 The TUI only renders returned lines and ending status: it never opens a log

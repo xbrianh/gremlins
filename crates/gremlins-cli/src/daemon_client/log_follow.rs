@@ -256,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn log_filter_admits_exact_fields_and_run_descendants() {
+    fn log_filter_admits_stage_and_run_descendants() {
         let scoped = LogFilter::parse("P", Some("s:a")).unwrap();
         let child = LogFilter::parse("P", Some("r:P.g.1.C")).unwrap();
         let all = LogFilter::parse("P", None).unwrap();
@@ -267,7 +267,7 @@ mod tests {
             ("P.g.1.Cother", "a", true, false),
             ("Pother", "a", false, false),
             ("Q", "a", false, false),
-            ("P", "a.child", false, false),
+            ("P", "a.child", true, false),
             ("P", "b", false, false),
         ] {
             let record = LogRecord::decode(&correlated_log(run, stage, "line")).unwrap();
@@ -278,6 +278,44 @@ mod tests {
         let unscoped = LogRecord::decode(&log("line")).unwrap();
         assert!(all.admits(&unscoped));
         assert!(!scoped.admits(&unscoped));
+    }
+
+    #[test]
+    fn log_filter_admits_dot_hierarchies_but_exact_invocations() {
+        for (filter, correlation, admitted) in [
+            ("r:RUN", "r:RUN", true),
+            ("r:RUN", "r:RUN.child", true),
+            ("r:RUN", "r:RUN.child.grandchild", true),
+            ("r:RUN", "r:RUNner", false),
+            ("s:inspect", "r:RUN/s:inspect", true),
+            ("s:inspect", "r:RUN/s:inspect.plan", true),
+            ("s:inspect", "r:RUN/s:inspector", false),
+            ("s:inspect.plan", "r:RUN/s:inspect.plan", true),
+            ("s:inspect.plan", "r:RUN/s:inspect.plan.detail", true),
+            ("s:inspect.plan", "r:RUN/s:inspect", false),
+            ("s:inspect.plan", "r:RUN/s:inspect.planner", false),
+            ("x:invoke", "r:RUN/x:invoke", true),
+            ("x:invoke", "r:RUN/x:invoke.child", false),
+            ("x:invoke", "r:RUN/x:invoker", false),
+            ("k:task", "r:RUN/k:task", true),
+            ("k:task", "r:RUN/k:task.child", true),
+            ("k:task", "r:RUN/k:task.child.grandchild", true),
+            ("k:task", "r:RUN/k:tasker", false),
+            ("k:task.child", "r:RUN/k:task", false),
+        ] {
+            let scoped = LogFilter::parse("RUN", Some(filter)).unwrap();
+            let mut record = LogRecord::decode(&log("line")).unwrap();
+            record.corr_id = if let Some(field) = correlation.strip_prefix("r:RUN/") {
+                CorrId::from_str(field).unwrap().with_run("RUN")
+            } else {
+                CorrId::from_str(correlation).unwrap()
+            };
+            assert_eq!(
+                scoped.admits(&record),
+                admitted,
+                "filter {filter}, correlation {correlation}"
+            );
+        }
     }
 
     fn record(event: EventKind) -> String {
@@ -591,16 +629,19 @@ mod tests {
             let records = [
                 correlated_log("P", "a", "parent a"),
                 correlated_log("P", "b", "parent b"),
-                correlated_log("P", "a.child", "not exact stage a"),
+                correlated_log("P", "a.child", "stage a descendant"),
                 correlated_log("P.g.1.C", "a", "child first\nchild last"),
                 correlated_log("P.g.1.C", "b", "child b"),
             ];
             for format in [Format::Text, Format::Json] {
                 fs::write(&path, format!("{}\n", records.join("\n"))).unwrap();
-                let expected =
-                    rendered_records(&[records[0].clone(), records[3].clone()], format, "P");
+                let expected = rendered_records(
+                    &[records[0].clone(), records[2].clone(), records[3].clone()],
+                    format,
+                    "P",
+                );
                 let (mut all, initial) = LogFollow::start("P", None, format, Some("s:a")).unwrap();
-                assert_eq!(initial, expected, "exact stage filter: {format:?}");
+                assert_eq!(initial, expected, "stage subtree filter: {format:?}");
                 let (mut tail, initial) =
                     LogFollow::start("P", Some(1), format, Some("s:a")).unwrap();
                 assert_eq!(initial, vec![expected.last().unwrap().clone()]);
@@ -622,7 +663,7 @@ mod tests {
                 }
 
                 let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
-                writeln!(writer, "{}", correlated_log("P", "a.child", "ignored")).unwrap();
+                writeln!(writer, "{}", correlated_log("P", "another", "ignored")).unwrap();
                 assert_eq!(all.tick(), Tick::default());
                 assert_eq!(tail.tick(), Tick::default());
                 let appended = correlated_log("P.g.1.C", "a", "new first\nnew last");

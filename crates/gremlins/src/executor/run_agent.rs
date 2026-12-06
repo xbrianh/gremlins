@@ -1034,7 +1034,11 @@ mod tests {
                 };
                 *model = Some(ModelURI::parse(spec).unwrap());
             }
-            let invocation = StageInvocation::enter(self.gremlin.id.as_str(), node.name(), "agent");
+            let invocation = StageInvocation::enter(
+                self.gremlin.id.as_str(),
+                &crate::executor::stage_boundary::stage_path(&[], node.name()),
+                "agent",
+            );
             (node, invocation)
         }
 
@@ -1746,7 +1750,11 @@ mod tests {
         let spec = format!("cmd/{}", replacement.unwrap_or("run-agent-old-default"));
         install_test_backend(&spec, backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();
-        let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
+        let invocation = StageInvocation::enter(
+            gremlin.id.as_str(),
+            &crate::executor::stage_boundary::stage_path(&[], node.name()),
+            "agent",
+        );
         let error = fixture.execute(&node, &invocation, "").await.unwrap_err();
         assert!(error.to_string().contains(CAPTURED), "case {name}: {error}");
         let params = backend.captured.lock().unwrap().take().unwrap();

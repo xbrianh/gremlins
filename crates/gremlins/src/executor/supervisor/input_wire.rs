@@ -198,6 +198,21 @@ mod tests {
     }
 
     #[test]
+    fn nested_stage_descriptor_preserves_exact_identity() {
+        for stage in ["plan", "chat", "inspect.plan", "inspect.deep.plan"] {
+            let target = CorrId::new()
+                .with_run("run")
+                .with_stage(stage)
+                .with_stage_run_id("invocation");
+            let actual = decode(&json!({"op":"input", "target":target.to_string()})).unwrap();
+            assert_eq!(actual.target, target);
+            assert_eq!(actual.stage(), Some(stage));
+            assert_eq!(actual.run_id(), "run");
+            assert_eq!(actual.stage_run_id(), "invocation");
+        }
+    }
+
+    #[test]
     fn descriptor_field_and_required_segment_errors() {
         for (request, error) in [
             (json!(null), "input request must be an object"),

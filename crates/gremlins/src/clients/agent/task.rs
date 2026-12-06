@@ -1224,7 +1224,9 @@ mod tests {
         let mut result_ids = HashSet::new();
         while let Ok(event) = rx.try_recv() {
             let task_id = event.corr_id().task().expect("nested task id");
-            let segment_count = task_id.split('.').count();
+            let segment_count = task_id
+                .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+                .count();
             let nested = segment_count > 2;
             let launch = if nested {
                 "recursive-task"
@@ -1261,8 +1263,14 @@ mod tests {
             }
         }
         assert_eq!(chains.len(), 2, "both levels must emit progress");
-        let parent_chain = chains.iter().find(|id| id.split('.').count() == 2).unwrap();
-        let child_chain = chains.iter().find(|id| id.split('.').count() == 4).unwrap();
+        let parent_chain = chains
+            .iter()
+            .find(|id| id.split(gremlins_magic_bus::HIERARCHY_SEPARATOR).count() == 2)
+            .unwrap();
+        let child_chain = chains
+            .iter()
+            .find(|id| id.split(gremlins_magic_bus::HIERARCHY_SEPARATOR).count() == 4)
+            .unwrap();
         assert!(child_chain.starts_with(&format!("{parent_chain}.")));
         assert_eq!(
             nested_text_chains,
@@ -1706,7 +1714,9 @@ mod tests {
             let lines = drain_log(&mut log_rx);
             let segments = task_ids(&lines);
             assert_eq!(segments.len(), 1, "get {segments:?} from {lines:?}");
-            let parts: Vec<_> = segments[0].split('.').collect();
+            let parts: Vec<_> = segments[0]
+                .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+                .collect();
             assert_eq!(parts.len(), 2);
             assert_eq!(parts[0], "7");
         }
@@ -1735,7 +1745,10 @@ mod tests {
                 assert!(!line.contains("[model]"), "{line:?}");
             }
             let (parent, child) = (&segments[0], &segments[1]);
-            assert_eq!(child.split('.').count(), 4);
+            assert_eq!(
+                child.split(gremlins_magic_bus::HIERARCHY_SEPARATOR).count(),
+                4
+            );
             assert!(
                 child.starts_with(&format!("{parent}.")),
                 "child {child} should extend parent {parent}"

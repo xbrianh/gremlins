@@ -19,11 +19,25 @@ pub(crate) struct StageNode {
     pub body: Vec<StageNode>,
 }
 
+pub(crate) fn validate_stage_name(name: &str) -> Result<(), SchemaError> {
+    if name.contains(gremlins_magic_bus::HIERARCHY_SEPARATOR) {
+        return Err(SchemaError::Stage {
+            name: name.to_string(),
+            msg: format!(
+                "stage names must not contain the hierarchy separator '{}'",
+                gremlins_magic_bus::HIERARCHY_SEPARATOR
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn fill_names(stages: &mut [StageEntry]) -> Result<(), SchemaError> {
     let mut used: HashSet<String> = HashSet::new();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     for stage in stages.iter() {
         if let Some(ref name) = stage.name {
+            validate_stage_name(name)?;
             if !name.is_empty() {
                 let count = name_counts.entry(name.clone()).or_insert(0);
                 *count += 1;
@@ -78,6 +92,7 @@ pub fn fill_names(stages: &mut [StageEntry]) -> Result<(), SchemaError> {
             let m = *count;
             candidate = format!("{stage_type}-{m}");
         }
+        validate_stage_name(&candidate)?;
         stage.name = Some(candidate.clone());
         used.insert(candidate);
     }

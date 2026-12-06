@@ -511,7 +511,7 @@ impl DefinitionBuilder {
         }
 
         // Run name-filling pass first (same as the YAML path).
-        fill_builder_names(&mut self.stages);
+        fill_builder_names(&mut self.stages)?;
 
         // Build the node list for validation, including land.
         let mut nodes: Vec<StageNode> = self.stages.iter().map(StageSpec::to_stage_node).collect();
@@ -570,14 +570,12 @@ impl StaticDefinition {
 /// Mirrors the YAML path: unnamed stages get auto-generated names based on
 /// their stage type, and duplicate explicit names are disambiguated with
 /// `-N` suffixes.
-pub(crate) fn fill_builder_names(stages: &mut [StageSpec]) {
+pub(crate) fn fill_builder_names(stages: &mut [StageSpec]) -> Result<(), SchemaError> {
     let mut entries: Vec<StageEntry> = stages.iter().map(|s| s.to_stage_entry()).collect();
-    // fill_names is infallible for well-formed stages.
-    if loader::fill_names(&mut entries).is_ok() {
-        for (stage, entry) in stages.iter_mut().zip(&entries) {
-            if let Some(name) = &entry.name {
-                stage.set_name(name.clone());
-            }
+    loader::fill_names(&mut entries)?;
+    for (stage, entry) in stages.iter_mut().zip(&entries) {
+        if let Some(name) = &entry.name {
+            stage.set_name(name.clone());
         }
     }
 
@@ -585,11 +583,12 @@ pub(crate) fn fill_builder_names(stages: &mut [StageSpec]) {
     for stage in stages.iter_mut() {
         match stage {
             StageSpec::Sequence { body, .. } | StageSpec::Parallel { body, .. } => {
-                fill_builder_names(body);
+                fill_builder_names(body)?;
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +606,73 @@ mod tests {
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
+    }
+
+    #[test]
+    fn stage_builders_reject_hierarchy_separator() {
+        for name in [".", "parent.child", ".leading", "trailing.", "a..b"] {
+            let results = [
+                AgentBuilder::new(name).prompt("work").build(),
+                ExecBuilder::new(name).cmd("true").build(),
+                SequenceBuilder::new(name)
+                    .stage(ExecBuilder::new("child").cmd("true").build().unwrap())
+                    .build(),
+                ParallelBuilder::new(name)
+                    .stage(ExecBuilder::new("child").cmd("true").build().unwrap())
+                    .build(),
+            ];
+            for result in results {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(name), "{error}");
+                assert!(error.contains("hierarchy separator"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn definition_builder_rejects_invalid_names_at_any_depth() {
+        let leaf = ExecBuilder::new("leaf").cmd("true").build().unwrap();
+        let stages = [
+            leaf.clone(),
+            AgentBuilder::new("agent").prompt("work").build().unwrap(),
+            SequenceBuilder::new("sequence")
+                .stage(leaf.clone())
+                .build()
+                .unwrap(),
+            ParallelBuilder::new("parallel")
+                .stage(leaf)
+                .build()
+                .unwrap(),
+        ];
+        for mut stage in stages {
+            stage.set_name("offending.name".to_string());
+            for depth in 0..8 {
+                let error = DefinitionBuilder::new("demo", model("stub/default"))
+                    .stage(stage.clone())
+                    .build()
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("offending.name"), "depth {depth}: {error}");
+                let mut wrapper = SequenceBuilder::new("wrapper")
+                    .stage(ExecBuilder::new("placeholder").cmd("true").build().unwrap())
+                    .build()
+                    .unwrap();
+                if let StageSpec::Sequence { body, .. } = &mut wrapper {
+                    *body = vec![stage];
+                }
+                stage = wrapper;
+            }
+            let error = SequenceBuilder::new("outer")
+                .stage(stage.clone())
+                .build()
+                .unwrap_err();
+            assert!(error.to_string().contains("offending.name"));
+            let error = ParallelBuilder::new("outer")
+                .stage(stage)
+                .build()
+                .unwrap_err();
+            assert!(error.to_string().contains("offending.name"));
+        }
     }
 
     #[test]

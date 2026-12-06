@@ -978,12 +978,15 @@ fn is_file_artifact(data_uri: &str) -> bool {
 /// Public entry point used by both [`StateData::new`]/[`StateData::open`] and
 /// [`super::gremlin::validate_gremlin_id`].
 pub(crate) fn validate_gremlin_id_format(id: &str) -> Result<(), StateError> {
-    if !id.split('.').all(|comp| {
-        !comp.is_empty()
-            && comp
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    }) {
+    if !id
+        .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+        .all(|comp| {
+            !comp.is_empty()
+                && comp
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
         return Err(StateError::Other(format!("invalid gremlin id {id:?}")));
     }
     Ok(())

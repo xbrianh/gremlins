@@ -286,7 +286,7 @@ fn help_text() -> Vec<String> {
         "  /artifact <id> <uri> [--json-path <path>] — show artifact content".to_string(),
         "  /stop <id>       — stop a gremlin".to_string(),
         "  /resume <id>     — resume a gremlin".to_string(),
-        "  /log <id>        — tail and follow until the run ends".to_string(),
+        "  /log <id>        — tail and follow unfiltered until the run ends (CLI: gremlins log ID --corr PREFIX)".to_string(),
         "  /watch           — show runs; ↑/↓ move, Enter selects chat, Ctrl+W/Ctrl+O toggles log"
             .to_string(),
         "  /model           — show, set (/model <spec>), or clear (/model clear) the TUI chat model"
