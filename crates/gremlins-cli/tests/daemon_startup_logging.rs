@@ -97,9 +97,16 @@ fn real_startup_and_command_lines_are_persisted_once() {
         std::thread::sleep(Duration::from_millis(20));
     };
     let daemon = fs::read_to_string(state_root.join("executor.log")).unwrap();
+    // The launch request may reload config and legitimately re-warn; only
+    // the buffered startup section (before the listen line) must hold it once.
+    let listen_idx = daemon
+        .lines()
+        .position(|line| line.contains("executor: listening on"))
+        .expect("daemon logs listen line");
     let startup: Vec<_> = daemon
         .lines()
         .enumerate()
+        .take(listen_idx)
         .filter(|(_, line)| line.contains("produces an empty prefix"))
         .collect();
     assert_eq!(startup.len(), 1, "{daemon}");
