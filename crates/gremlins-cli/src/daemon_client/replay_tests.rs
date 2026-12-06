@@ -5,710 +5,338 @@ use super::{
 };
 use gremlins::events::CorrId;
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::Write,
-    path::PathBuf,
-    process::Command,
-    str::FromStr,
-    sync::{atomic::AtomicBool, Arc, Mutex},
-    time::Duration,
-};
+use std::{fs, future::Future, io::Write, path::PathBuf, process::Command, time::Duration};
 use tokio::sync::mpsc;
-
 const RUN: &str = "gr-replay-test";
+type Wire = mpsc::Sender<Value>;
 
-// State-root is process-global in the library. Never change its environment in
-// the test runner; use the same child-process isolation as log_follow tests.
-fn sandbox(name: &str, test: impl std::future::Future<Output = ()>) {
-    const CHILD: &str = "GREMLINS_REPLAY_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().unwrap();
-        let completed = root.path().join("completed");
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("daemon_client::replay_tests::{name}"),
-                "--nocapture",
-            ])
-            .env(CHILD, &completed)
-            .env("GREMLINS_SANDBOX_ROOT", root.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && completed.is_file(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    tokio::runtime::Runtime::new().unwrap().block_on(test);
-    fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
+// State-root is process-global; each scenario runs in an isolated subprocess.
+macro_rules! scenario {
+    ($name:ident, $body:expr) => {
+        #[test]
+        fn $name() {
+            if let Some(completed) = std::env::var_os("GREMLINS_REPLAY_CHILD") {
+                tokio::runtime::Runtime::new().unwrap().block_on($body);
+                fs::write(completed, b"completed").unwrap();
+            } else {
+                let root = tempfile::tempdir().unwrap();
+                let completed = root.path().join("completed");
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        concat!("daemon_client::replay_tests::", stringify!($name)),
+                        "--nocapture",
+                    ])
+                    .env("GREMLINS_REPLAY_CHILD", &completed)
+                    .env("GREMLINS_SANDBOX_ROOT", root.path())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output);
+                assert!(completed.is_file(), "child did not complete: {output:?}");
+            }
+        }
+    };
 }
-
-fn state(finished: bool) -> PathBuf {
-    let dir = gremlins::config::state_root().join(format!("{RUN}-0001"));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("state.json"),
-        json!({"id":RUN,"exit_code":if finished {Some(0)} else {None}}).to_string(),
-    )
-    .unwrap();
-    if finished {
-        fs::write(dir.join("finished"), b"").unwrap();
-    }
-    dir
+fn dir() -> PathBuf {
+    gremlins::config::state_root().join(format!("{RUN}-0001"))
 }
-fn record(seq: u64, ts: u64, corr: &str, text: &str) -> Value {
-    json!({"seq":seq,"ts":ts,"corr_id":corr,"event":{"type":"log_line","level":"info","line":text}})
+fn record(seq: u64, ts: u64, suffix: &str) -> Value {
+    json!({"seq":seq,"ts":ts,"corr_id":format!("r:{RUN}{suffix}"),"event":{"type":"log_line","level":"info","line":"one\ntwo"}})
 }
 fn line(seq: u64) -> Value {
-    record(seq, seq, &format!("r:{RUN}"), &seq.to_string())
+    record(seq, seq, "")
 }
-fn append(dir: &std::path::Path, records: &[Value]) {
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("log"))
-        .unwrap();
-    for record in records {
-        writeln!(file, "{record}").unwrap();
+fn lines(range: std::ops::RangeInclusive<u64>) -> Vec<Value> {
+    range.map(line).collect()
+}
+fn terminal() -> Value {
+    json!({"seq":99,"ts":99,"corr_id":format!("r:{RUN}"),"event":{"type":"ended","reason":"done"}})
+}
+fn notice() -> Value {
+    json!({"type":"lagged","id":RUN,"message":"fence"})
+}
+async fn send(wire: &Wire, frames: &[Value]) {
+    for frame in frames {
+        wire.send(frame.clone()).await.unwrap();
     }
-    file.flush().unwrap();
+}
+async fn until(mut ready: impl FnMut() -> bool) {
+    bounded(async {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+async fn pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
 }
 struct Fixture {
     session: DaemonSession,
     opens: mpsc::UnboundedReceiver<Opening>,
     events: mpsc::Receiver<SessionEvent>,
+    id: u64,
 }
 impl Fixture {
-    fn new() -> Self {
-        let (requests, _) = mpsc::unbounded_channel();
-        let (opens_tx, opens) = mpsc::unbounded_channel();
-        let (operations, _) = mpsc::unbounded_channel();
-        let transport = Arc::new(FakeTransport {
-            session_id: "owner",
-            requests,
-            opens: opens_tx,
-            operations,
-            closed: AtomicBool::new(false),
-            before_write: Mutex::new(None),
-            write_entered: tokio::sync::Notify::new(),
-        });
-        let mut session = DaemonSession::from_transport(transport, "reserved".into());
-        let events = session.take_events();
-        Self {
+    fn new(finished: bool, records: &[Value]) -> Self {
+        fs::create_dir_all(dir()).unwrap();
+        let state = json!({"id":RUN,"exit_code":finished.then_some(0)});
+        fs::write(dir().join("state.json"), state.to_string()).unwrap();
+        if finished {
+            fs::write(dir().join("finished"), "").unwrap();
+        }
+        let (tx, opens) = mpsc::unbounded_channel();
+        let mut session = DaemonSession::from_transport(
+            std::sync::Arc::new(FakeTransport {
+                session_id: "owner",
+                requests: mpsc::unbounded_channel().0,
+                opens: tx,
+                operations: mpsc::unbounded_channel().0,
+                closed: false.into(),
+                before_write: None.into(),
+                write_entered: tokio::sync::Notify::new(),
+            }),
+            "reserved".into(),
+        );
+        let fixture = Self {
+            events: session.take_events(),
             session,
             opens,
-            events,
+            id: 0,
+        };
+        fixture.append(records);
+        fixture
+    }
+    fn append(&self, records: &[Value]) {
+        if !records.is_empty() {
+            self.text(&records.iter().map(|r| format!("{r}\n")).collect::<String>());
         }
     }
-    fn start(&self, n: usize) -> u64 {
-        self.session
-            .open_watch_async_with_replay(json!("replay"), CorrId::new().with_run(RUN), n)
+    fn text(&self, text: &str) {
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir().join("log"))
+            .unwrap();
+        log.write_all(text.as_bytes()).unwrap();
     }
-    async fn event(&mut self) -> SessionEvent {
-        bounded(self.events.recv()).await.unwrap()
-    }
-    async fn opened(&mut self, id: u64, success: bool) {
-        match self.event().await {
-            SessionEvent::SubscriptionOpened {
-                id: actual,
-                tag,
-                result,
-            } => {
-                assert_eq!(actual, id);
-                assert_eq!(tag, json!("replay"));
-                assert_eq!(result.is_ok(), success, "{result:?}");
-            }
-            other => panic!("expected opened, got {other:?}"),
-        }
-    }
-    async fn frame(&mut self, id: u64) -> Value {
-        match self.event().await {
-            SessionEvent::Subscription { id: actual, frame } => {
-                assert_eq!(actual, id);
-                frame
-            }
-            other => panic!("expected frame, got {other:?}"),
-        }
-    }
-    async fn completed(&mut self, id: u64) {
-        assert!(
-            matches!(self.event().await, SessionEvent::SubscriptionCompleted { id: actual } if actual == id)
+    fn start(&mut self, n: usize, suffix: &str) {
+        self.id = self.session.open_watch_async_with_replay(
+            json!("replay"),
+            format!("r:{RUN}{suffix}").parse().unwrap(),
+            n,
         );
     }
-    async fn accept(&mut self) -> (mpsc::Sender<Value>, tokio::task::AbortHandle) {
+    async fn frame(&mut self) -> Value {
+        match bounded(self.events.recv()).await.unwrap() {
+            SessionEvent::Subscription { id, frame } if id == self.id => frame,
+            SessionEvent::SubscriptionOpened { id, tag, result } if id == self.id => {
+                assert_eq!(tag, json!("replay"));
+                json!(result.is_ok())
+            }
+            SessionEvent::SubscriptionCompleted { id } if id == self.id => json!("completed"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    async fn frames(&mut self, expected: &[Value]) {
+        for frame in expected {
+            assert_eq!(&self.frame().await, frame);
+        }
+    }
+    async fn quiet(&mut self) {
+        let event = tokio::time::timeout(Duration::from_millis(40), self.events.recv()).await;
+        assert!(event.is_err());
+    }
+    async fn accept(&mut self) -> (Wire, tokio::task::AbortHandle) {
         let opening = bounded(self.opens.recv()).await.unwrap();
-        assert_eq!(opening.session, "owner");
-        assert_eq!(opening.request["op"], "watch");
+        let request = (opening.session.as_str(), opening.request["op"].as_str());
+        assert_eq!(request, ("owner", Some("watch")));
         let (tx, rx) = mpsc::channel(32);
         let task = tokio::spawn(std::future::pending());
         let handle = task.abort_handle();
         opening.reply.send(Ok((rx, task))).unwrap();
         (tx, handle)
     }
-    async fn quiet(&mut self) {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), self.events.recv())
-                .await
-                .is_err()
-        );
+    async fn watch(&mut self, n: usize, tail: &[Value]) -> (Wire, tokio::task::AbortHandle) {
+        self.start(n, "");
+        let wire = self.accept().await;
+        self.frames(&[json!(true)]).await;
+        self.frames(tail).await;
+        wire
+    }
+    async fn deliver(&mut self, wire: &Wire, records: &[Value]) {
+        send(wire, records).await;
+        self.append(records);
+        self.frames(records).await;
+    }
+    async fn close(mut self) {
+        self.quiet().await;
+        self.session.close().await;
+        fs::remove_dir_all(dir()).unwrap();
     }
 }
-
-#[test]
-fn finished_tail_counts_matching_records_and_skips_malformed() {
-    sandbox(
-        "finished_tail_counts_matching_records_and_skips_malformed",
-        async {
-            let dir = state(true);
-            let corr = format!("r:{RUN}:s:wanted");
-            let a = record(1, 1, &corr, "one\ntwo");
-            let b = record(3, 3, &corr, "three");
-            let c = record(5, 5, &corr, "five\nsix");
-            let d = record(7, 7, &corr, "seven");
-            let e = record(8, 8, &corr, "eight");
-            append(
-                &dir,
-                &[
-                    a.clone(),
-                    record(2, 2, &format!("r:{RUN}:s:other"), "excluded"),
-                    b,
-                    record(4, 4, &format!("r:{RUN}:s:other"), "excluded"),
-                    c.clone(),
-                    record(6, 6, &format!("r:{RUN}:s:other"), "excluded"),
-                    d.clone(),
-                    e.clone(),
-                ],
-            );
-            writeln!(
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(dir.join("log"))
-                    .unwrap(),
-                "malformed\n{{}}"
-            )
-            .unwrap();
-            let mut f = Fixture::new();
-            let id = f.session.open_watch_async_with_replay(
-                json!("replay"),
-                CorrId::from_str(&corr).unwrap(),
-                3,
-            );
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, c);
-            assert_eq!(f.frame(id).await, d);
-            assert_eq!(f.frame(id).await, e);
-            f.completed(id).await;
-            assert!(
-                f.opens.try_recv().is_err(),
-                "finished replay must not open watch"
-            );
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn finished_missing_log_is_empty_and_zero_tail_is_empty() {
-    sandbox(
-        "finished_missing_log_is_empty_and_zero_tail_is_empty",
-        async {
-            let dir = state(true);
-            let mut f = Fixture::new();
-            let id = f.start(10);
-            f.opened(id, true).await;
-            f.completed(id).await;
-            append(&dir, &[line(1)]);
-            let id = f.start(0);
-            f.opened(id, true).await;
-            f.completed(id).await;
-            assert!(f.opens.try_recv().is_err());
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn watch_open_error_is_reported_without_tail() {
-    sandbox("watch_open_error_is_reported_without_tail", async {
-        let dir = state(false);
-        append(&dir, &[line(1)]);
-        let mut f = Fixture::new();
-        let id = f.start(10);
-        let opening = bounded(f.opens.recv()).await.unwrap();
-        opening.reply.send(Err("test open failure".into())).unwrap();
-        f.opened(id, false).await;
-        f.quiet().await;
-        f.session.close().await;
-    });
-}
-
-#[test]
-fn unreadable_log_reports_open_error() {
-    sandbox("unreadable_log_reports_open_error", async {
-        let dir = state(true);
-        fs::create_dir(dir.join("log")).unwrap();
-        let mut f = Fixture::new();
-        let id = f.start(10);
-        f.opened(id, false).await;
-        f.quiet().await;
-        assert!(f.opens.try_recv().is_err());
-        f.session.close().await;
-    });
-}
-
-#[test]
-fn running_tail_read_waits_for_ack_capacity() {
-    sandbox("running_tail_read_waits_for_ack_capacity", async {
-        use std::{future::Future, task::Poll};
-
-        let dir = state(false);
-        append(&dir, &[line(1)]);
-        let mut f = Fixture::new();
-        let (events, receiver) = mpsc::channel(1);
-        f.events = receiver;
-        events
-            .send(SessionEvent::SubscriptionCompleted { id: 999 })
-            .await
-            .unwrap();
-        let id = 123;
-        let mut run = Box::pin(super::replay::run(
-            (id, json!("replay")),
-            CorrId::new().with_run(RUN),
-            10,
-            f.session.transport.clone(),
-            events,
-            false,
-        ));
-        // Advance through the watch request, then accept the watched ack.
-        std::future::poll_fn(|cx| {
-            assert!(run.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
+scenario!(finished_tail_and_source_errors, async {
+    let mut f = Fixture::new(true, &[]);
+    for n in [10, 0] {
+        f.start(n, "");
+        f.frames(&[json!(true), json!("completed")]).await;
+        f.append(&[line(1)]);
+    }
+    let b = record(3, 3, ":s:wanted");
+    let mut c = b.clone();
+    c["event"]["line"] = json!("same key, distinct record");
+    let mut foreign = line(4);
+    foreign["corr_id"] = json!("r:another-run");
+    f.append(&[
+        record(1, 1, ":s:wanted"),
+        b.clone(),
+        record(2, 2, ":s:other"),
+        b.clone(),
+        foreign,
+        c.clone(),
+        json!({}),
+    ]);
+    f.text("malformed\n");
+    f.start(3, ":s:wanted");
+    f.frames(&[json!(true), b.clone(), b, c, json!("completed")])
         .await;
-        let (_wire, _) = f.accept().await;
-        // The next poll reaches SubscriptionOpened delivery, blocked by the
-        // occupied event slot. No timer or scheduler timing is involved.
-        std::future::poll_fn(|cx| {
-            assert!(run.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        append(&dir, &[line(2)]);
-        f.completed(999).await;
-        let task = tokio::spawn(run);
-        f.opened(id, true).await;
-        assert_eq!(f.frame(id).await, line(1));
-        assert_eq!(f.frame(id).await, line(2));
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        f.session.close().await;
-    });
-}
-
-#[test]
-fn running_burst_queued_before_snapshot_exceeds_tail_without_stalling() {
-    sandbox(
-        "running_burst_queued_before_snapshot_exceeds_tail_without_stalling",
-        async {
-            use std::{future::Future, task::Poll};
-
-            let dir = state(false);
-            append(&dir, &(1..=10).map(line).collect::<Vec<_>>());
-            let mut f = Fixture::new();
-            let (events, receiver) = mpsc::channel(1);
-            f.events = receiver;
-            events
-                .send(SessionEvent::SubscriptionCompleted { id: 999 })
-                .await
-                .unwrap();
-            let id = 123;
-            let mut run = Box::pin(super::replay::run(
-                (id, json!("replay")),
-                CorrId::new().with_run(RUN),
-                3,
-                f.session.transport.clone(),
-                events,
-                false,
-            ));
-            std::future::poll_fn(|cx| {
-                assert!(run.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-            let (wire, _) = f.accept().await;
-            std::future::poll_fn(|cx| {
-                assert!(run.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-            // SubscriptionOpened is blocked, so all ten frames precede the scan.
-            for seq in 1..=10 {
-                wire.send(line(seq)).await.unwrap();
-            }
-            bounded(async {
-                while wire.capacity() != wire.max_capacity() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
-            f.completed(999).await;
-            let task = tokio::spawn(run);
-            f.opened(id, true).await;
-            for seq in 8..=10 {
-                assert_eq!(f.frame(id).await, line(seq));
-            }
-            append(&dir, &[line(11)]);
-            wire.send(line(11)).await.unwrap();
-            assert_eq!(f.frame(id).await, line(11));
-            f.quiet().await;
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn running_ack_precedes_tail_and_dedup_uses_seq_ts_and_corr() {
-    sandbox(
-        "running_ack_precedes_tail_and_dedup_uses_seq_ts_and_corr",
-        async {
-            let dir = state(false);
-            let original = line(1);
-            append(&dir, std::slice::from_ref(&original));
-            let mut f = Fixture::new();
-            let id = f.start(1);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, original);
-            wire.send(original).await.unwrap();
-            let different_ts = record(1, 99, &format!("r:{RUN}"), "different timestamp");
-            append(&dir, std::slice::from_ref(&different_ts));
-            wire.send(different_ts.clone()).await.unwrap();
-            assert_eq!(f.frame(id).await, different_ts);
-            let different_corr = record(1, 99, &format!("r:{RUN}:s:other"), "different corr");
-            wire.send(different_corr.clone()).await.unwrap();
-            assert_eq!(f.frame(id).await, different_corr);
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn running_overlap_replays_tail_then_live_records_once() {
-    sandbox(
-        "running_overlap_replays_tail_then_live_records_once",
-        async {
-            let dir = state(false);
-            append(&dir, &(1..=10).map(line).collect::<Vec<_>>());
-            let mut f = Fixture::new();
-            let id = f.start(3);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            for seq in 8..=10 {
-                assert_eq!(f.frame(id).await, line(seq));
-            }
-            // Observe the entire tail before introducing overlapping live frames.
-            for seq in 9..=12 {
-                wire.send(line(seq)).await.unwrap();
-            }
-            append(&dir, &[line(11), line(12)]);
-            for seq in 11..=12 {
-                assert_eq!(f.frame(id).await, line(seq));
-            }
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn running_gap_replays_missing_records_before_live_boundary_once() {
-    sandbox(
-        "running_gap_replays_missing_records_before_live_boundary_once",
-        async {
-            let dir = state(false);
-            append(&dir, &(1..=5).map(line).collect::<Vec<_>>());
-            let mut f = Fixture::new();
-            let id = f.start(3);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            for seq in 3..=5 {
-                assert_eq!(f.frame(id).await, line(seq));
-            }
-            // Observe the entire tail before introducing the live boundary.
-            wire.send(line(8)).await.unwrap();
-            append(&dir, &[line(6), line(7), line(8)]);
-            for seq in 6..=8 {
-                assert_eq!(f.frame(id).await, line(seq));
-            }
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn catchup_stops_before_first_unseen_frame_then_releases_held_frames() {
-    sandbox(
-        "catchup_stops_before_first_unseen_frame_then_releases_held_frames",
-        async {
-            let dir = state(false);
-            append(&dir, &[line(1)]);
-            let mut f = Fixture::new();
-            let id = f.start(1);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, line(1));
-            append(&dir, &[line(2)]);
-            wire.send(line(3)).await.unwrap();
-            wire.send(line(4)).await.unwrap();
-            // A notice must bypass the pending disk boundary, not wait for F.
-            let notice = json!({"type":"lagged","id":RUN,"message":"test notice"});
-            wire.send(notice.clone()).await.unwrap();
-            // Catch-up records may be emitted while waiting; the notice must still
-            // arrive without the boundary record ever having been persisted.
-            let first = f.frame(id).await;
-            if first == line(2) {
-                assert_eq!(f.frame(id).await, notice);
-            } else {
-                assert_eq!(first, notice);
-            }
-            append(&dir, &[line(3), line(5)]);
-            if first != line(2) {
-                assert_eq!(f.frame(id).await, line(2));
-            }
-            assert_eq!(f.frame(id).await, line(3));
-            assert_eq!(f.frame(id).await, line(4));
-            f.quiet().await; // line 5 is beyond F and must not leak from disk.
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn held_frame_with_snapshot_key_is_preserved_verbatim_after_boundary() {
-    sandbox(
-        "held_frame_with_snapshot_key_is_preserved_verbatim_after_boundary",
-        async {
-            let dir = state(false);
-            append(&dir, &[line(1)]);
-            let mut f = Fixture::new();
-            let id = f.start(1);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, line(1));
-            let mut repeated = line(1);
-            repeated["extension"] = json!({"opaque": [1, 2, 3]});
-            wire.send(line(3)).await.unwrap();
-            wire.send(repeated.clone()).await.unwrap();
-            let notice = json!({"type":"lagged","id":RUN,"message":"held frames queued"});
-            wire.send(notice.clone()).await.unwrap();
-            assert_eq!(f.frame(id).await, notice);
-            append(&dir, &[line(2), line(3)]);
-            assert_eq!(f.frame(id).await, line(2));
-            assert_eq!(f.frame(id).await, line(3));
-            assert_eq!(f.frame(id).await, repeated);
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn running_missing_log_appearing_later_replays_gap_before_boundary() {
-    sandbox(
-        "running_missing_log_appearing_later_replays_gap_before_boundary",
-        async {
-            let dir = state(false);
-            assert!(!dir.join("log").exists());
-            let mut f = Fixture::new();
-            let id = f.start(3);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            f.quiet().await;
-            wire.send(line(3)).await.unwrap();
-            let notice = json!({"type":"lagged","id":RUN,"message":"boundary queued"});
-            wire.send(notice.clone()).await.unwrap();
-            assert_eq!(f.frame(id).await, notice);
-            f.quiet().await;
-            append(&dir, &[line(1), line(2), line(3)]);
-            for seq in 1..=3 {
-                assert_eq!(f.frame(id).await, line(seq));
-            }
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn finished_before_boundary_drains_remaining_log_and_held_frames() {
-    sandbox(
-        "finished_before_boundary_drains_remaining_log_and_held_frames",
-        async {
-            let dir = state(false);
-            append(&dir, &[line(1)]);
-            let mut f = Fixture::new();
-            let id = f.start(1);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, line(1));
-            wire.send(line(3)).await.unwrap();
-            wire.send(line(4)).await.unwrap();
-            append(&dir, &[line(2)]);
-            fs::write(dir.join("finished"), b"").unwrap();
-            assert_eq!(f.frame(id).await, line(2));
-            assert_eq!(f.frame(id).await, line(3));
-            assert_eq!(f.frame(id).await, line(4));
-            f.quiet().await;
-            // Finishing on disk is only a catch-up fallback, not a wire EOF.
-            wire.send(line(5)).await.unwrap();
-            assert_eq!(f.frame(id).await, line(5));
-            let terminal = json!({"seq":6,"ts":6,"corr_id":format!("r:{RUN}"),
-                "event":{"type":"ended","reason":"done"}});
-            wire.send(terminal.clone()).await.unwrap();
-            assert_eq!(f.frame(id).await, terminal);
-            f.completed(id).await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn closed_wire_drains_history_and_held_frames_without_waiting_for_log() {
-    sandbox(
-        "closed_wire_drains_history_and_held_frames_without_waiting_for_log",
-        async {
-            let dir = state(false);
-            append(&dir, &[line(1)]);
-            let mut f = Fixture::new();
-            let id = f.start(1);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, line(1));
-            append(&dir, &[line(2)]);
-            let terminal = json!({"seq":3,"ts":3,"corr_id":format!("r:{RUN}"),
-            "event":{"type":"ended","reason":"done"}});
-            wire.send(line(3)).await.unwrap();
-            wire.send(terminal.clone()).await.unwrap();
-            assert_eq!(f.frame(id).await, line(2));
-            assert_eq!(f.frame(id).await, line(3));
-            assert_eq!(f.frame(id).await, terminal);
-            f.completed(id).await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn cancellation_interrupts_handshake_and_waiting_boundary() {
-    sandbox(
-        "cancellation_interrupts_handshake_and_waiting_boundary",
-        async {
-            let dir = state(false);
-            append(&dir, &[line(1)]);
-            let mut f = Fixture::new();
-            let id = f.start(1);
+    assert!(f.opens.try_recv().is_err());
+    f.close().await;
+    for mode in 0..3 {
+        let mut f = Fixture::new(mode == 0, &[]);
+        if mode == 2 {
+            f.append(&[line(1)]);
+        } else {
+            fs::create_dir(dir().join("log")).unwrap();
+        }
+        f.start(10, "");
+        let _wire = if mode == 1 {
+            Some(f.accept().await)
+        } else {
+            None
+        };
+        if mode == 2 {
             let opening = bounded(f.opens.recv()).await.unwrap();
-            bounded(f.session.close_subscription(id)).await;
-            assert!(opening.reply.is_closed());
-            f.quiet().await;
-            let id = f.start(1);
-            let (wire, reader) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, line(1));
-            wire.send(line(3)).await.unwrap();
-            f.quiet().await;
-            bounded(f.session.close_subscription(id)).await;
-            bounded(async {
-                while !reader.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
-            append(&dir, &[line(2), line(3)]);
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn running_unreadable_log_is_acknowledged_before_scan_error() {
-    sandbox(
-        "running_unreadable_log_is_acknowledged_before_scan_error",
-        async {
-            let dir = state(false);
-            fs::create_dir(dir.join("log")).unwrap();
-            let mut f = Fixture::new();
-            let id = f.start(10);
-            let (_wire, _) = f.accept().await;
-            // A successful wire open is acknowledged even when the subsequent
-            // tail scan fails; it must not be turned into an open failure.
-            f.opened(id, true).await;
-            let error = f.frame(id).await;
+            opening.reply.send(Err("open failed".into())).unwrap();
+        }
+        f.frames(&[json!(mode == 1)]).await;
+        if mode == 1 {
+            let error = f.frame().await;
             assert_eq!(error["type"], "error");
-            assert!(error["message"].as_str().is_some_and(|s| !s.is_empty()));
-            f.completed(id).await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn joined_stream_preserves_duplicate_keys_scope_and_raw_fields() {
-    sandbox(
-        "joined_stream_preserves_duplicate_keys_scope_and_raw_fields",
-        async {
-            let dir = state(false);
-            append(&dir, &[line(1)]);
-            let mut f = Fixture::new();
-            let id = f.start(1);
-            let (wire, _) = f.accept().await;
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, line(1));
-            append(&dir, &[line(2)]);
-            wire.send(line(2)).await.unwrap();
-            assert_eq!(f.frame(id).await, line(2));
-            // Joining ends replay policy, including deduplication and prefix
-            // filtering. No decode/re-encode may discard extension fields.
-            let mut extended = line(2);
-            extended["extension"] = json!({"opaque": [1, 2, 3]});
-            let outside = record(9, 9, "r:another-run", "wire owns scope");
-            for frame in [line(1), line(2), line(2), extended, outside] {
-                wire.send(frame.clone()).await.unwrap();
-                assert_eq!(f.frame(id).await, frame);
-            }
-            f.quiet().await;
-            f.session.close().await;
-        },
-    );
-}
-
-#[test]
-fn finished_tail_preserves_records_with_identical_keys() {
-    sandbox(
-        "finished_tail_preserves_records_with_identical_keys",
-        async {
-            let dir = state(true);
-            let first = line(1);
-            let second = record(1, 1, &format!("r:{RUN}"), "same key, distinct record");
-            append(&dir, &[first.clone(), first.clone(), second.clone()]);
-            let mut f = Fixture::new();
-            let id = f.start(3);
-            f.opened(id, true).await;
-            assert_eq!(f.frame(id).await, first);
-            assert_eq!(f.frame(id).await, first);
-            assert_eq!(f.frame(id).await, second);
-            f.completed(id).await;
-            assert!(f.opens.try_recv().is_err());
-            f.session.close().await;
-        },
-    );
-}
+            assert!(!error["message"].as_str().unwrap().is_empty());
+            f.frames(&[json!("completed")]).await;
+        }
+        assert!(f.opens.try_recv().is_err());
+        f.close().await;
+    }
+});
+scenario!(overlap_key_and_gap, async {
+    for (seq, ts, suffix) in [(2, 1, ""), (1, 2, ""), (1, 1, ":s:other")] {
+        let mut f = Fixture::new(false, &[line(1)]);
+        let (wire, _) = f.watch(1, &[line(1)]).await;
+        send(&wire, &[line(1)]).await;
+        f.quiet().await;
+        let candidate = [record(seq, ts, suffix)];
+        f.deliver(&wire, &candidate).await;
+        f.close().await;
+    }
+    let mut f = Fixture::new(false, &lines(1..=5));
+    let (wire, _) = f.watch(3, &lines(3..=5)).await;
+    send(&wire, &[line(4), line(5), line(8)]).await;
+    f.append(&lines(6..=8));
+    f.frames(&lines(6..=8)).await;
+    let mut opaque = line(5);
+    opaque["extension"] = json!({"opaque":[1,2,3]});
+    let mut foreign = line(9);
+    foreign["corr_id"] = json!("r:another-run");
+    let raw = [line(4), line(8), line(8), opaque, foreign];
+    send(&wire, &raw).await;
+    f.frames(&raw).await;
+    f.close().await;
+});
+scenario!(late_log_and_early_endings_hold_raw, async {
+    // A terminal closes WatchStream before the absent disk boundary arrives.
+    for ending in 0..3 {
+        let mut f = Fixture::new(false, &[]);
+        let (wire, _) = f.watch(3, &[]).await;
+        assert!(!dir().join("log").exists());
+        let mut opaque = line(1);
+        opaque["extension"] = json!([1, 2, 3]);
+        let held = [line(3), line(4), opaque];
+        send(&wire, &held).await;
+        send(&wire, &[notice()]).await;
+        f.frames(&[notice()]).await;
+        f.quiet().await;
+        f.append(&lines(1..=2));
+        f.frames(&lines(1..=2)).await;
+        f.quiet().await;
+        match ending {
+            0 => f.append(&[line(3), line(5)]),
+            1 => fs::write(dir().join("finished"), "").unwrap(),
+            _ => send(&wire, &[terminal()]).await,
+        }
+        f.frames(&held).await;
+        if ending < 2 {
+            f.quiet().await; // Neither disk EOF nor finished marker ends the live wire.
+            send(&wire, &[terminal()]).await;
+        }
+        f.frames(&[terminal(), json!("completed")]).await;
+        f.close().await;
+    }
+});
+scenario!(cancellation_interrupts_handshake_and_wait, async {
+    let mut f = Fixture::new(false, &[line(1)]);
+    f.start(1, "");
+    let opening = bounded(f.opens.recv()).await.unwrap();
+    bounded(f.session.close_subscription(f.id)).await;
+    assert!(opening.reply.is_closed());
+    f.quiet().await;
+    let (wire, reader) = f.watch(1, &[line(1)]).await;
+    send(&wire, &[line(3)]).await;
+    f.quiet().await;
+    bounded(f.session.close_subscription(f.id)).await;
+    until(|| reader.is_finished()).await;
+    f.append(&lines(2..=3));
+    f.close().await;
+});
+scenario!(ack_gates_snapshot_and_burst, async {
+    let mut f = Fixture::new(false, &lines(1..=9));
+    let (events, receiver) = mpsc::channel(1);
+    f.events = receiver;
+    events
+        .try_send(SessionEvent::SubscriptionCompleted { id: 999 })
+        .unwrap();
+    f.id = 123;
+    let mut run = Box::pin(super::replay::run(
+        (f.id, json!("replay")),
+        CorrId::new().with_run(RUN),
+        3,
+        f.session.transport.clone(),
+        events,
+        false,
+    ));
+    pending(run.as_mut()).await;
+    let (wire, _) = f.accept().await;
+    pending(run.as_mut()).await;
+    f.append(&[line(10)]); // Snapshot must wait for ack capacity.
+    send(&wire, &lines(1..=10)).await;
+    until(|| wire.capacity() == wire.max_capacity()).await;
+    assert!(matches!(
+        bounded(f.events.recv()).await,
+        Some(SessionEvent::SubscriptionCompleted { id: 999 })
+    ));
+    let task = tokio::spawn(run);
+    f.frames(&[json!(true)]).await;
+    f.frames(&lines(8..=10)).await;
+    f.deliver(&wire, &[line(11)]).await;
+    f.quiet().await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let (_events, receiver) = mpsc::channel(1);
+    f.events = receiver;
+    f.close().await;
+});

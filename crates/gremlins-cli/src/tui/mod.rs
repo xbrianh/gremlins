@@ -34,9 +34,7 @@ mod attachment_replay_tests;
 #[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
-mod task_event_tests;
-#[cfg(test)]
-mod task_routing_tests;
+mod task_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
