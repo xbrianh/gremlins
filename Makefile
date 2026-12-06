@@ -9,12 +9,19 @@ RUSTC_WRAPPER =
 CARGO_TARGET_DIR = $(shell pwd)/target
 CARGO_HOME = $(shell pwd)/.cargo-home
 
-.PHONY: test test-cli test-bus check fmt fmt-check clippy build release autoformat test-overlay-tools
+.PHONY: test test-rust test-drag test-cli test-bus check fmt fmt-check clippy build release autoformat test-overlay-tools
 
 # --- Test ---
 
-test:
-	cargo test -q -p gremlins --lib -p gremlins-landscape
+# Runs every test suite. Gremlin verify stages rely on this being complete:
+# --workspace (not a -p list) so new crates can never be silently skipped.
+test: test-rust test-overlay-tools
+
+test-rust:
+	cargo test -q --workspace
+
+test-drag:
+	cargo test -q -p drag
 
 test-cli:
 	cargo test -q -p gremlins-cli
