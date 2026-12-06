@@ -120,7 +120,13 @@ mod tests {
             base_attempt("fanout-resume-check-11111111-resume-ab12-resume-CD34"),
             "fanout-resume-check-11111111"
         );
-        assert_eq!(base_attempt("group-abcd-resume-12345"), "group-abcd-resume-12345");
-        assert_eq!(base_attempt("group-abcd-resume-zz12"), "group-abcd-resume-zz12");
+        assert_eq!(
+            base_attempt("group-abcd-resume-12345"),
+            "group-abcd-resume-12345"
+        );
+        assert_eq!(
+            base_attempt("group-abcd-resume-zz12"),
+            "group-abcd-resume-zz12"
+        );
     }
 }

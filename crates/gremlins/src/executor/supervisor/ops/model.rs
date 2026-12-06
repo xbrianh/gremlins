@@ -122,7 +122,9 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         Ok(corr_id) => corr_id,
         Err(error) => {
             session_task.reinsert_gremlin(&id, gremlin).await;
-            return error_response(&format!("failed to register compaction accounting: {error}"));
+            return error_response(&format!(
+                "failed to register compaction accounting: {error}"
+            ));
         }
     };
     match conv.compact(system_prompt.as_deref(), None, &corr_id).await {

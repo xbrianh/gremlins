@@ -60,10 +60,15 @@ mod tests {
 
     #[test]
     fn corr_id_line_breaks_are_escaped_reversibly() {
-        let corr = CorrId::new().with_run("r").with_stage("build\nsecond\r:x\\y");
+        let corr = CorrId::new()
+            .with_run("r")
+            .with_stage("build\nsecond\r:x\\y");
         let event = DispatchEvent::new(
             corr.clone(),
-            EventKind::LogLine { level: LogLevel::Info, line: "msg".into() },
+            EventKind::LogLine {
+                level: LogLevel::Info,
+                line: "msg".into(),
+            },
         );
         let mut output = Vec::new();
         write_event(&mut output, LevelFilter::Info, &event);
