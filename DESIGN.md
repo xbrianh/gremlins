@@ -1155,13 +1155,10 @@ itself or descendants at a `.` separator boundary: `r:ab` matches `r:ab.child`,
 but not `r:abc` or `r:ab:child`. All other fields (including `d` and opaque
 `x`) match exactly, even when their values contain dots. Every set filter
 field must match; an unset (`None`) field is a wildcard for that field only,
-including events where that field is absent. Stage type is descriptive metadata,
-not input authority or a liveness guarantee.
+including events where that field is absent.
 
 A run prefix never matches daemon events. The empty `CorrId::new()` is an
 all-events subscription prefix matching both roots, not a producer identity.
-String values are nonempty; `:` and `\` are escaped as `\:` and `\\` in the
-tagged form.
 
 Use the CLI to filter stored log records:
 

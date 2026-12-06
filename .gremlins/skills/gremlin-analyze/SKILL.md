@@ -23,12 +23,9 @@ recommendations.
   The log also records `tool:` (tool invocations with args) and
   `result:` (tool results, truncated) lines.
 - **Focused logs**: Use `gremlins log RUN --corr 'r:RUN:s:inspect'` for a stage
-  subtree, `--corr 'r:RUN:s:inspect.plan:x:ID'` for one exact invocation, or
-  `--corr 'r:RUN:k:TASK'` for a task subtree.
-  `r`, `s`, and `k` match dot-boundary descendants; other fields are exact and
-  unset fields are wildcards. `--corr 'r:RUN'` includes child runs (parallel IDs
-  are `parent.group.try.child`); there is no exact-run-without-children filter.
-  Stage paths use dots, but individual stage names forbid dots. TUI `/log` is unfiltered.
+  subtree or `--corr 'r:RUN:s:inspect.plan:x:ID'` for one exact invocation.
+  Stage paths use dots and match dot-boundary descendants; invocation IDs match
+  exactly. Unset fields are wildcards.
 - **Aggregate usage from logs**: Search for all `"type":"turn_stats"` lines across stages and
   sum their per-turn `stats` deltas to cross-check against `state.json` totals.
 - **Definition**: Read the `.gremlins/<name>.yaml` definition file. Map it out: stage types, prompts

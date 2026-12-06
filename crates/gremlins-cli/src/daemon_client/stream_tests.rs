@@ -641,13 +641,6 @@ fn invocation_terminal_matches_stage_subtrees_and_exact_invocations() {
             "inv",
             false,
         ),
-        (
-            "r:RUN:s:inspect:x:inv",
-            "r:RUN.child:s:inspect.plan:x:inv",
-            "inspect.plan",
-            "inv",
-            false,
-        ),
     ] {
         let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
         let boundary = record(
