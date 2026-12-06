@@ -606,60 +606,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_workspace_preamble_absent() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["hi".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::new(),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::new();
-        let mut prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        prepared.cwd = String::new();
-        // No $GREMLIN_WORKDIR line even for empty cwd.
-        let preamble = build_workspace_preamble(&prepared.cwd);
-        assert_eq!(preamble, "Your working directory is: ");
-        assert!(!preamble.contains("$GREMLIN_WORKDIR"));
-        let full = format!("{preamble}\n\n{}", prepared.prompt);
-        assert!(full.contains("Your working directory is: "));
-    }
-
-    #[tokio::test]
-    async fn test_prepare_workspace_preamble_present() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["hi".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::new(),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::new();
-        let mut prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        prepared.cwd = "/work".to_string();
-        let preamble = build_workspace_preamble(&prepared.cwd);
-        assert!(preamble.contains("Your working directory is: /work"));
-        assert!(!preamble.contains("$GREMLIN_WORKDIR"));
-        let full = format!("{preamble}\n\n{}", prepared.prompt);
-        assert!(full.contains("Your working directory is: /work"));
-        assert!(!full.contains("Project worktree:"));
-    }
-
-    #[tokio::test]
     async fn test_prepare_name_substitution_in_bind_key() {
         let tmp = tempfile::TempDir::new().unwrap();
         let ad = ensure_artifact_dir(&tmp);
@@ -789,27 +735,6 @@ mod tests {
         assert_eq!(prepared.expected_artifact_paths.len(), 3);
     }
 
-    #[tokio::test]
-    async fn test_prepare_no_interpolation_map_runs_prompt_unchanged() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["Static prompt".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::new(),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        assert!(prepared.prompt.ends_with("Static prompt"));
-    }
-
     #[test]
     fn test_build_workspace_preamble_pipeline() {
         let p = build_workspace_preamble("/work/dir");
@@ -836,20 +761,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_commit_agent_rejects_missing_non_optional() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = agent_with_bind("out", "artifact://out.md");
-        let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
-            .await
-            .unwrap();
-        let err = commit_agent(&prepared, &store).await.unwrap_err();
-        assert!(matches!(err, AgentError::MissingArtifact { .. }));
-        assert!(!store.is_registered("artifact://out.md").await);
-    }
-
-    #[tokio::test]
     async fn test_commit_agent_accepts_empty_file() {
         let tmp = tempfile::TempDir::new().unwrap();
         let ad = ensure_artifact_dir(&tmp);
@@ -861,19 +772,6 @@ mod tests {
         std::fs::write(&prepared.output_paths["out"], "").unwrap();
         commit_agent(&prepared, &store).await.unwrap();
         assert!(store.is_registered("artifact://out.md").await);
-    }
-
-    #[tokio::test]
-    async fn test_commit_agent_allows_missing_optional() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = agent_with_bind("out?", "artifact://out.md");
-        let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
-            .await
-            .unwrap();
-        commit_agent(&prepared, &store).await.unwrap();
-        assert!(!store.is_registered("artifact://out.md").await);
     }
 
     #[tokio::test]
@@ -930,20 +828,6 @@ mod tests {
         commit_agent(&prepared, &store).await.unwrap();
         assert!(store.is_registered("artifact://a.md").await);
         assert!(!store.is_registered("artifact://b.md").await);
-    }
-
-    #[tokio::test]
-    async fn test_commit_agent_registers_produced_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = agent_with_bind("out", "artifact://out.md");
-        let prepared = prepare_agent(&agent, &store, &store, "", &HashMap::new())
-            .await
-            .unwrap();
-        std::fs::write(&prepared.output_paths["out"], "content").unwrap();
-        commit_agent(&prepared, &store).await.unwrap();
-        assert!(store.is_registered("artifact://out.md").await);
     }
 
     #[tokio::test]

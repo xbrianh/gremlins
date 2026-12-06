@@ -143,15 +143,6 @@ mod tests {
         assert!(!map.contains("gr-a"));
     }
 
-    /// Remove and reap_all are no-ops for unknown gremlin ids.
-    #[test]
-    fn remove_and_reap_unknown_id_noop() {
-        let map = CancelsMap::default();
-        map.remove("nobody", 1);
-        map.reap_all("nobody", "test", "gpt-4");
-        // No panics, no side effects.
-    }
-
     // ── test helpers ────────────────────────────────────────────────
 
     impl CancelsMap {

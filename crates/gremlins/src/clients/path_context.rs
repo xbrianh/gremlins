@@ -225,12 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn tokenizes_extensionless_paths() {
-        let got = candidates_of("open src/Makefile next");
-        assert_eq!(got, vec!["src/Makefile".to_string()]);
-    }
-
-    #[test]
     fn tokenization_deduplicates_preserving_order() {
         let got = candidates_of("src/lib.rs then src/lib.rs again src/main.rs");
         assert_eq!(

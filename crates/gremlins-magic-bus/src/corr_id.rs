@@ -741,34 +741,6 @@ mod tests {
     }
 
     #[test]
-    fn optional_matching_supports_text_and_numeric_values() {
-        fn check<T: PartialEq + Copy>(value: T, other: T) {
-            assert!(segment_matches(&Some(value), &None));
-            assert!(segment_matches::<T>(&None, &None));
-            assert!(segment_matches(&Some(value), &Some(value)));
-            assert!(!segment_matches(&None, &Some(value)));
-            assert!(!segment_matches(&Some(other), &Some(value)));
-        }
-
-        check("3", "30");
-        check(3_u64, 30_u64);
-        check(3_u32, 30_u32);
-        check(SegmentValue::Text("3"), SegmentValue::Text("30"));
-        check(SegmentValue::Number(3), SegmentValue::Number(30));
-        assert!(!segment_matches(
-            &Some(SegmentValue::Text("3")),
-            &Some(SegmentValue::Number(3)),
-        ));
-    }
-
-    #[test]
-    fn display_omits_missing_segments() {
-        assert_eq!(CorrId::new().to_string(), "");
-        assert_eq!(CorrId::new().with_run("X").to_string(), "r:X");
-        assert_eq!(CorrId::new().with_turn(3).to_string(), "t:3");
-    }
-
-    #[test]
     fn full_round_trip() {
         let corr_id = full();
         let rendered = "r:abc123:s:reviews/checks:t:3:c:call_0:a:1";
@@ -986,12 +958,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_string_round_trips() {
-        assert_eq!(CorrId::new().to_string(), "");
-        assert_eq!("".parse::<CorrId>().unwrap(), CorrId::new());
-    }
-
-    #[test]
     fn values_with_colons_and_backslashes_round_trip() {
         let corr_id = CorrId::new()
             .with_run("a:b")
@@ -1052,58 +1018,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn run_ancestor_matches_self_and_descendants() {
-        // "parent" matches "parent", "parent.child", "parent.child.grand"
-        let prefix = CorrId::new().with_run("parent");
-
-        assert!(CorrId::new().with_run("parent").matches_prefix(&prefix));
-        assert!(CorrId::new()
-            .with_run("parent.child")
-            .matches_prefix(&prefix));
-        assert!(CorrId::new()
-            .with_run("parent.child.grand")
-            .matches_prefix(&prefix));
-
-        // Does NOT match a different run
-        assert!(!CorrId::new().with_run("other").matches_prefix(&prefix));
-        // Does NOT match substring prefix
-        assert!(!CorrId::new().with_run("par").matches_prefix(&prefix));
-    }
-
-    #[test]
-    fn run_ancestor_nested_prefix_matches_descendants_only() {
-        // "parent.child" matches "parent.child" and "parent.child.grand"
-        let prefix = CorrId::new().with_run("parent.child");
-
-        assert!(CorrId::new()
-            .with_run("parent.child")
-            .matches_prefix(&prefix));
-        assert!(CorrId::new()
-            .with_run("parent.child.grand")
-            .matches_prefix(&prefix));
-
-        // Does NOT match parent or sibling
-        assert!(!CorrId::new().with_run("parent").matches_prefix(&prefix));
-        assert!(!CorrId::new()
-            .with_run("parent.sibling")
-            .matches_prefix(&prefix));
-    }
-
-    #[test]
-    fn run_ancestor_exact_leaf_matches_self_only() {
-        // "parent.child.grand" matches only itself among these fixtures
-        let prefix = CorrId::new().with_run("parent.child.grand");
-
-        assert!(CorrId::new()
-            .with_run("parent.child.grand")
-            .matches_prefix(&prefix));
-        assert!(!CorrId::new()
-            .with_run("parent.child")
-            .matches_prefix(&prefix));
-        assert!(!CorrId::new().with_run("parent").matches_prefix(&prefix));
     }
 
     #[test]

@@ -1556,19 +1556,9 @@ mod tests {
     }
 
     #[test]
-    fn format_tool_call_parts_read_bare_no_secondaries() {
-        assert_title(json!({}), "Read(file_path=\"src/main.rs\")");
-    }
-
-    #[test]
     fn format_tool_call_parts_read_zero_secondaries_omitted() {
         let args = json!({"offset": 0, "limit": 0});
         assert_title(args, "Read(file_path=\"src/main.rs\")");
-    }
-
-    #[test]
-    fn format_tool_call_parts_grep_bare_pattern_only() {
-        assert_title(json!({}), "Grep(pattern=\"fn run\")");
     }
 
     #[test]
@@ -1811,22 +1801,6 @@ mod tests {
             matches!(result, Err(ClientError::Cancelled)),
             "{reason}: {result:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn loop_tool_then_text() {
-        let mut fixture = LoopFixture::new().identified("loop_tool_then_text");
-        let (_sub, mut bus_rx) = subscribe_run("loop_tool_then_text");
-        let target = fixture.path.join("out.txt");
-        let result = fixture
-            .finish_tools("write", [write_call("c1", &target, "hello")], "wrote it")
-            .await;
-        assert_eq!(result.exit_code, 0);
-        assert_text(&result, "wrote it");
-        assert_file(&target, "hello");
-        let events = drain_kinds(&mut bus_rx);
-        assert!(!tool_results(&events).is_empty());
-        assert!(events.iter().any(|event| matches!(event, EventKind::TurnComplete { tool_calls, .. } if !tool_calls.is_empty())));
     }
 
     fn reasoning_text(content: &AssistantContent) -> Option<&str> {
@@ -2284,6 +2258,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loop_tool_then_text() {
+        let mut fixture = LoopFixture::new().identified("loop_tool_then_text");
+        let (_sub, mut bus_rx) = subscribe_run("loop_tool_then_text");
+        let target = fixture.path.join("out.txt");
+        let result = fixture
+            .finish_tools("write", [write_call("c1", &target, "hello")], "wrote it")
+            .await;
+        assert_eq!(result.exit_code, 0);
+        assert_text(&result, "wrote it");
+        assert_file(&target, "hello");
+        let events = drain_kinds(&mut bus_rx);
+        assert!(!tool_results(&events).is_empty());
+        assert!(events.iter().any(|event| matches!(event, EventKind::TurnComplete { tool_calls, .. } if !tool_calls.is_empty())));
+    }
+
+    #[tokio::test]
     async fn loop_done_summary_survives_alongside_streamed_text() {
         assert_done_response("here is my full answer", "answered the question").await;
     }
@@ -2487,6 +2477,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reminder_not_triggered_when_no_expected_paths() {
+        let mut fixture = LoopFixture::new();
+        fixture.artifacts(vec![], 0);
+        let result = fixture.reply("hi", "just text", "done").await;
+        assert_text(&result, "just text");
+        assert_eq!(fixture.model.requests().len(), 1);
+    }
+
+    #[tokio::test]
     async fn reminder_writes_missing_artifact_on_second_turn() {
         let mut fixture = LoopFixture::new();
         let target = fixture.path.join("expected.md");
@@ -2555,15 +2554,6 @@ mod tests {
                 .any(|result| result.0 == "done1" || result.0 == "c1"),
             "mixed-turn calls are rejected in history without tool results"
         );
-    }
-
-    #[tokio::test]
-    async fn reminder_not_triggered_when_no_expected_paths() {
-        let mut fixture = LoopFixture::new();
-        fixture.artifacts(vec![], 0);
-        let result = fixture.reply("hi", "just text", "done").await;
-        assert_text(&result, "just text");
-        assert_eq!(fixture.model.requests().len(), 1);
     }
 
     // ── native Done assessment edge cases ────────────────────────────

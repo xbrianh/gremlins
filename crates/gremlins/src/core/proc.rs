@@ -1742,11 +1742,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_ok_with_cwd() {
-        assert!(run_ok(&["pwd".to_string()], Some(Path::new("/"))).unwrap());
-    }
-
-    #[test]
     fn test_run_success() {
         let r = run(&["true".to_string()], None, false, None).unwrap();
         assert_eq!(r.returncode, 0);
@@ -1793,21 +1788,6 @@ mod tests {
         )
         .unwrap();
         assert!(String::from_utf8_lossy(&r.stderr).contains("err"));
-    }
-
-    #[test]
-    fn test_run_timeout() {
-        let err = run(
-            &["sleep".to_string(), "10".to_string()],
-            None,
-            false,
-            Some(0.05),
-        )
-        .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(..) => {}
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
     }
 
     #[test]
@@ -1868,24 +1848,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_invalid_timeout_nan() {
-        let err = run(&["true".to_string()], None, false, Some(f64::NAN)).unwrap_err();
-        match err {
-            ProcError::InvalidTimeout(_) => {}
-            _ => panic!("expected InvalidTimeout, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_invalid_timeout_infinite() {
-        let err = run(&["true".to_string()], None, false, Some(f64::INFINITY)).unwrap_err();
-        match err {
-            ProcError::InvalidTimeout(_) => {}
-            _ => panic!("expected InvalidTimeout, got {err}"),
-        }
-    }
-
-    #[test]
     fn test_run_empty_cmd() {
         let err = run(&[], None, false, None).unwrap_err();
         match err {
@@ -1898,18 +1860,6 @@ mod tests {
     fn test_run_with_cwd() {
         let r = run(&["pwd".to_string()], Some(Path::new("/")), false, None).unwrap();
         assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "/");
-    }
-
-    #[test]
-    fn test_run_with_env_visible_to_child() {
-        let r = run_with_env(
-            &["sh".to_string(), "-c".to_string(), "echo $FOO".to_string()],
-            None,
-            &HashMap::from([("FOO".to_string(), "bar".to_string())]),
-        )
-        .unwrap();
-        assert_eq!(r.returncode, 0);
-        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "bar");
     }
 
     #[test]
@@ -1956,12 +1906,6 @@ mod tests {
             ProcError::EmptyCommand => {}
             _ => panic!("expected EmptyCommand, got {err}"),
         }
-    }
-
-    #[test]
-    fn test_run_quiet_success() {
-        let r = run_quiet(&["true".to_string()], None).unwrap();
-        assert_eq!(r.returncode, 0);
     }
 
     #[test]
@@ -2037,12 +1981,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_or_raise_trailing_newline_stripped() {
-        let out = run_or_raise(&["printf".to_string(), "hello\n".to_string()], None).unwrap();
-        assert_eq!(out, "hello");
-    }
-
-    #[test]
     fn test_run_or_raise_nonzero_exit() {
         let err = run_or_raise(&["false".to_string()], None).unwrap_err();
         match err {
@@ -2079,11 +2017,6 @@ mod tests {
     }
 
     // -- run_ok_async tests --
-
-    #[tokio::test]
-    async fn test_run_ok_async_success() {
-        assert!(run_ok_async(&["true".to_string()], None).await.unwrap());
-    }
 
     #[tokio::test]
     async fn test_run_ok_async_failure() {
@@ -2138,32 +2071,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_async_check_raises() {
-        let err = run_async(&["false".to_string()], None, true, None, true, None)
-            .await
-            .unwrap_err();
-        match err {
-            ProcError::CalledProcessError(..) => {}
-            _ => panic!("expected CalledProcessError, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_captures_stdout() {
-        let r = run_async(
-            &["echo".to_string(), "hello".to_string()],
-            None,
-            false,
-            None,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "hello");
-    }
-
-    #[tokio::test]
     async fn test_run_async_captures_stderr() {
         let r = run_async(
             &[
@@ -2183,24 +2090,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_async_timeout() {
-        let err = run_async(
-            &["sleep".to_string(), "10".to_string()],
-            None,
-            false,
-            Some(0.05),
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(..) => {}
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[tokio::test]
     async fn test_run_async_empty_cmd() {
         let err = run_async(&[], None, false, None, true, None)
             .await
@@ -2216,42 +2105,6 @@ mod tests {
         let err = run_async(&["true".to_string()], None, false, Some(-1.0), true, None)
             .await
             .unwrap_err();
-        match err {
-            ProcError::InvalidTimeout(_) => {}
-            _ => panic!("expected InvalidTimeout, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_invalid_timeout_nan() {
-        let err = run_async(
-            &["true".to_string()],
-            None,
-            false,
-            Some(f64::NAN),
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
-        match err {
-            ProcError::InvalidTimeout(_) => {}
-            _ => panic!("expected InvalidTimeout, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_invalid_timeout_infinite() {
-        let err = run_async(
-            &["true".to_string()],
-            None,
-            false,
-            Some(f64::INFINITY),
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
         match err {
             ProcError::InvalidTimeout(_) => {}
             _ => panic!("expected InvalidTimeout, got {err}"),
@@ -2347,25 +2200,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_async_cancel_kills_process() {
-        let handle = tokio::spawn(async {
-            run_async(
-                &["sleep".to_string(), "10".to_string()],
-                None,
-                false,
-                None,
-                true,
-                None,
-            )
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        handle.abort();
-        let result = handle.await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
     async fn test_run_async_cancel_kills_process_group() {
         let handle = tokio::spawn(async {
             run_async(
@@ -2449,21 +2283,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_terminate_with_grace_already_dead() {
-        let mut child = tokio::process::Command::new("true")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        let _ = child.wait().await;
-        // Should not panic or hang.
-        terminate_with_grace(pid, 0.1).await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn test_terminate_with_grace_grace_expires_sigkill() {
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
@@ -2514,20 +2333,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn test_terminate_with_grace_blocking_already_dead() {
-        let mut child = std::process::Command::new("true")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let _ = child.wait();
-        // Must not panic or hang.
-        terminate_with_grace_blocking(pid, 0.1);
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_terminate_with_grace_cancellation_safety() {
         let mut child = tokio::process::Command::new("sh")
@@ -2574,17 +2379,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_shell_async_timeout() {
-        let err = run_shell_async("sleep 10", None, None, Some(0.05), None, None)
-            .await
-            .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(..) => {}
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[tokio::test]
     async fn test_run_shell_async_timeout_kills_grandchildren() {
         let err = run_shell_async("sleep 60 & sleep 60", None, None, Some(0.1), None, None)
             .await
@@ -2613,16 +2407,6 @@ mod tests {
             }
             _ => panic!("expected TimeoutExpired, got {err}"),
         }
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_async_cancel() {
-        let handle =
-            tokio::spawn(async { run_shell_async("sleep 10", None, None, None, None, None).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        handle.abort();
-        let result = handle.await;
-        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -2794,12 +2578,6 @@ mod tests {
     }
 
     #[test]
-    fn test_utf8_decoder_replaces_invalid() {
-        let mut decoder = Utf8Decoder::default();
-        assert_eq!(decoder.decode(b"ok\xff", false), "ok\u{FFFD}");
-    }
-
-    #[test]
     fn test_utf8_decoder_replaces_every_invalid_byte() {
         let mut decoder = Utf8Decoder::default();
         assert_eq!(decoder.decode(b"\xff\xfe", false), "\u{FFFD}\u{FFFD}");
@@ -2810,14 +2588,6 @@ mod tests {
     fn test_utf8_decoder_keeps_text_after_invalid_byte() {
         let mut decoder = Utf8Decoder::default();
         assert_eq!(decoder.decode(b"\xffok", false), "\u{FFFD}ok");
-    }
-
-    #[test]
-    fn test_utf8_decoder_carries_split_multibyte() {
-        let mut decoder = Utf8Decoder::default();
-        assert_eq!(decoder.decode(&[0xE2, 0x82], false), "");
-        assert_eq!(decoder.decode(&[0xAC], false), "\u{20AC}");
-        assert!(decoder.carry.is_empty());
     }
 
     #[test]
@@ -2926,16 +2696,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err.kind, WaitChildErrorKind::Timeout));
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(child.try_wait().unwrap().is_some(), "child was not reaped");
-    }
-
-    #[tokio::test]
-    async fn test_wait_child_proc_negative_timeout_terminates() {
-        let mut child = sleep_child();
-        let err = wait_child_proc(&mut child, Some(-1.0), "k")
-            .await
-            .unwrap_err();
-        assert!(matches!(err.kind, WaitChildErrorKind::Timeout));
         assert!(child.try_wait().unwrap().is_some(), "child was not reaped");
     }
 

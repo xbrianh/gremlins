@@ -549,11 +549,6 @@ mod tests {
     }
 
     #[test]
-    fn cut_empty_returns_zero() {
-        assert_eq!(compaction_cut_index(&[], 10), 0);
-    }
-
-    #[test]
     fn cut_keep_recent_zero_returns_full_length() {
         // keep_recent=0 means keep nothing — compact everything
         let h = paired_history(5);

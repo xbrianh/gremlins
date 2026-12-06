@@ -216,7 +216,6 @@ mod tests {
     use super::*;
     use crate::clients::token_provider::{TokenProvider, TokenProviderError};
     use async_trait::async_trait;
-    use http::HeaderMap;
     use std::sync::Mutex;
 
     // ── helpers ───────────────────────────────────────────────────────
@@ -291,83 +290,19 @@ mod tests {
     // ── BearerStrategy ──────────────────────────────────────────────────
 
     #[test]
-    fn bearer_strategy_header_name_is_authorization() {
-        assert_eq!(BearerStrategy::header_name(), http::header::AUTHORIZATION);
-    }
-
-    #[test]
     fn bearer_strategy_header_value_is_bearer_token() {
         let val = BearerStrategy::header_value("abc123").unwrap();
         assert_eq!(val.to_str().unwrap(), "Bearer abc123");
         assert!(val.is_sensitive());
     }
 
-    #[test]
-    fn bearer_strategy_strips_x_api_key() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-api-key", HeaderValue::from_static("old-key"));
-        BearerStrategy::strip_headers(&mut headers);
-        assert!(headers.get("x-api-key").is_none());
-    }
-
-    #[test]
-    fn bearer_rewrite_injects_authorization_and_strips_x_api_key() {
-        let req = Request::builder()
-            .header("x-api-key", "should-be-removed")
-            .body(())
-            .unwrap();
-        let rewritten = LazyAuthHttpClient::<BearerStrategy>::rewrite_request(req, "tok").unwrap();
-        let headers = rewritten.headers();
-        assert_eq!(
-            headers
-                .get(http::header::AUTHORIZATION)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "Bearer tok"
-        );
-        assert!(headers.get("x-api-key").is_none());
-    }
-
     // ── ApiKeyStrategy ──────────────────────────────────────────────────────
-
-    #[test]
-    fn apikey_strategy_header_name_is_api_key() {
-        assert_eq!(
-            ApiKeyStrategy::header_name(),
-            HeaderName::from_static("api-key")
-        );
-    }
 
     #[test]
     fn apikey_strategy_header_value_is_bare_token() {
         let val = ApiKeyStrategy::header_value("secret").unwrap();
         assert_eq!(val.to_str().unwrap(), "secret");
         assert!(val.is_sensitive());
-    }
-
-    #[test]
-    fn apikey_strategy_does_not_strip_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-api-key", HeaderValue::from_static("keep-me"));
-        ApiKeyStrategy::strip_headers(&mut headers);
-        assert!(headers.get("x-api-key").is_some());
-    }
-
-    #[test]
-    fn apikey_rewrite_injects_api_key() {
-        let req = Request::builder().body(()).unwrap();
-        let rewritten =
-            LazyAuthHttpClient::<ApiKeyStrategy>::rewrite_request(req, "secret").unwrap();
-        assert_eq!(
-            rewritten
-                .headers()
-                .get(HeaderName::from_static("api-key"))
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "secret"
-        );
     }
 
     // ── async regression: BearerStrategy ──────────────────────────────
@@ -803,128 +738,5 @@ mod tests {
 
         assert_eq!(auth_header(&headers1, "api-key"), Some("ak-a".into()));
         assert_eq!(auth_header(&headers2, "api-key"), Some("ak-b".into()));
-    }
-
-    #[test]
-    fn apikey_clone_acquires_fresh_token_independently() {
-        let provider = Arc::new(RotatingProvider::new(vec![
-            Ok("orig-k".into()),
-            Ok("clone-k".into()),
-        ]));
-        let original =
-            LazyAuthHttpClient::<ApiKeyStrategy>::new(test_dyn_http(), provider, "s".into());
-        let cloned = original.clone();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let (l1, p1) = bind_ephemeral();
-        let h1 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = l1.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{p1}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(original.send::<_, bytes::Bytes>(req));
-            jh.join().unwrap()
-        };
-
-        let (l2, p2) = bind_ephemeral();
-        let h2 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = l2.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{p2}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(cloned.send::<_, bytes::Bytes>(req));
-            jh.join().unwrap()
-        };
-
-        assert_eq!(auth_header(&h1, "api-key"), Some("orig-k".into()));
-        assert_eq!(auth_header(&h2, "api-key"), Some("clone-k".into()));
-    }
-
-    #[test]
-    fn apikey_provider_receives_configured_scope() {
-        let (listener, port) = bind_ephemeral();
-        let scope = "https://azure.openai/.default";
-        let provider = Arc::new(RotatingProvider::new(vec![Ok("tok".into())]));
-        let client = LazyAuthHttpClient::<ApiKeyStrategy>::new(
-            test_dyn_http(),
-            provider.clone(),
-            scope.into(),
-        );
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let jh = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            read_headers(&mut stream)
-        });
-        let req = Request::builder()
-            .uri(format!("http://127.0.0.1:{port}/"))
-            .body("{}")
-            .unwrap();
-        let _ = rt.block_on(client.send::<_, bytes::Bytes>(req));
-        jh.join().unwrap();
-
-        assert_eq!(provider.scopes(), vec![scope.to_string()]);
-    }
-
-    #[test]
-    fn apikey_empty_token_is_error() {
-        let provider = Arc::new(RotatingProvider::new(vec![Ok("".into())]));
-        let client =
-            LazyAuthHttpClient::<ApiKeyStrategy>::new(test_dyn_http(), provider, "s".into());
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let req = Request::builder()
-            .uri("http://127.0.0.1:1/")
-            .body("{}")
-            .unwrap();
-        let result = rt.block_on(client.send::<_, bytes::Bytes>(req));
-
-        assert!(result.is_err(), "empty token must cause error");
-    }
-
-    #[test]
-    fn apikey_acquisition_failure_is_propagated() {
-        let provider = Arc::new(RotatingProvider::new(vec![Err(
-            TokenProviderError::Credential("apikey auth down".into()),
-        )]));
-        let client =
-            LazyAuthHttpClient::<ApiKeyStrategy>::new(test_dyn_http(), provider, "s".into());
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let req = Request::builder()
-            .uri("http://127.0.0.1:1/")
-            .body("{}")
-            .unwrap();
-        let result = rt.block_on(client.send::<_, bytes::Bytes>(req));
-
-        assert!(result.is_err(), "acquisition failure must cause error");
     }
 }

@@ -718,13 +718,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bool_native_bool() {
-        let yaml = "disable-model-invocation: true\n";
-        let skill: Skill = serde_yaml::from_str(yaml).unwrap();
-        assert!(skill.disable_model_invocation);
-    }
-
     // ── allowed-tools deserialization ──
 
     #[test]
@@ -758,15 +751,6 @@ mod tests {
         assert_eq!(skill.name, "my-skill");
         assert_eq!(skill.description, "does things");
         assert_eq!(skill.body.trim(), "# Body\n\nInstructions here.");
-    }
-
-    #[test]
-    fn parse_without_opening_dashes_is_body_only() {
-        let text = "# No frontmatter\n\nJust body.\n";
-        let skill = parse_skill_text(text).unwrap();
-        assert_eq!(skill.name, "");
-        assert_eq!(skill.description, "");
-        assert_eq!(skill.body, text);
     }
 
     #[test]

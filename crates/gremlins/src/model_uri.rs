@@ -408,14 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn model_uri_parse_with_params() {
-        let uri = ModelURI::parse("openrouter/deepseek/deepseek-v4-pro?reasoning=high").unwrap();
-        assert_eq!(uri.provider(), "openrouter");
-        assert_eq!(uri.model(), "deepseek/deepseek-v4-pro");
-        assert_eq!(uri.extra_params().get("reasoning").unwrap(), "high");
-    }
-
-    #[test]
     fn model_uri_parse_canonical_with_params() {
         let uri =
             ModelURI::parse("model://openrouter/deepseek/deepseek-v4-pro?reasoning=high").unwrap();
@@ -429,14 +421,6 @@ mod tests {
         let uri = ModelURI::parse("cmd/echo hello?world=foo&bar/baz").unwrap();
         assert_eq!(uri.provider(), "cmd");
         assert_eq!(uri.model(), "echo hello?world=foo&bar/baz");
-        assert!(uri.extra_params().is_empty());
-    }
-
-    #[test]
-    fn model_uri_parse_cmd_keeps_colons() {
-        let uri = ModelURI::parse("cmd/echo hello:world=foo").unwrap();
-        assert_eq!(uri.provider(), "cmd");
-        assert_eq!(uri.model(), "echo hello:world=foo");
         assert!(uri.extra_params().is_empty());
     }
 

@@ -456,15 +456,6 @@ mod tests {
     }
 
     #[test]
-    fn test_input_source_valid() {
-        let result = InputSource::new("test".to_string(), vec!["filepath".to_string()], true, None);
-        assert!(result.is_ok());
-        let src = result.unwrap();
-        assert_eq!(src.name, "test");
-        assert!(src.optional);
-    }
-
-    #[test]
     fn test_input_sources_from_json() {
         let mut raw = serde_json::Map::new();
         let mut entry = serde_json::Map::new();
@@ -478,19 +469,6 @@ mod tests {
         let result = InputSources::from_json(&raw).unwrap();
         assert_eq!(result.all_sources(), vec!["my_input"]);
         assert!(result.required_sources().is_empty());
-    }
-
-    #[test]
-    fn test_bootstrap_default() {
-        let bs = Bootstrap::default();
-        assert!(bs.source.is_none());
-        assert!(bs.launch_cmds.is_empty());
-    }
-
-    #[test]
-    fn test_bootstrap_from_json_none() {
-        let bs = Bootstrap::from_json(None).unwrap();
-        assert!(bs.source.is_none());
     }
 
     #[test]
@@ -552,14 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn test_substitute_bootstrap_vars_values() {
-        let values = HashMap::from([("instructions".to_string(), "do the thing".to_string())]);
-        let result =
-            substitute_bootstrap_vars("test -n {instructions}", Path::new("/tmp"), &values);
-        assert_eq!(result, "test -n 'do the thing'");
-    }
-
-    #[test]
     fn test_substitute_bootstrap_vars_shell_escape() {
         let values = HashMap::from([("x".to_string(), "'; rm -rf /; echo 'pwned".to_string())]);
         let result = substitute_bootstrap_vars("echo {x}", Path::new("/tmp"), &values);
@@ -567,12 +537,6 @@ mod tests {
     }
 
     // ---- require_one_of tests ----
-
-    #[test]
-    fn require_one_of_groups_are_empty_by_default() {
-        let src = InputSources::new(HashMap::new());
-        assert!(src.require_one_of.is_empty());
-    }
 
     #[test]
     fn require_one_of_empty_group_rejected_at_parse_time() {

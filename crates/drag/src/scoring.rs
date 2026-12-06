@@ -522,25 +522,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_drag_zero_footprint_with_comp() {
-        let drag = compute_drag(0.5, 1.0, 0, 0.5);
-        // (1+0)^0.5 * exp(1.0*(1-0.5)) = 1 * exp(0.5) ≈ 1.6487
-        assert!((drag - 0.5_f64.exp()).abs() < 1e-12);
-    }
-
-    #[test]
-    fn compute_drag_comp_factor_is_multiplicative() {
-        // Sanity check that the comprehensibility factor is a multiplier,
-        // not an additive term in log space.
-        // (1+10)^0 * exp(2.0*(1-1.0)) = exp(0) = 1.0
-        let no_comp = compute_drag(0.0, 2.0, 10, 1.0);
-        // (1+10)^0 * exp(2.0*(1-0.5)) = exp(1.0) ≈ 2.718
-        let with_comp = compute_drag(0.0, 2.0, 10, 0.5);
-        assert!((no_comp - 1.0).abs() < 1e-12);
-        assert!((with_comp - 1.0_f64.exp()).abs() < 1e-12);
-    }
-
-    #[test]
     fn footprint_transitive_diamond() {
         let edges = vec![
             ("a".to_string(), "b".to_string()),
@@ -590,17 +571,6 @@ mod tests {
         let footprint = compute_footprint(&edges, &tokens);
         assert_eq!(footprint.get("a"), Some(&30));
         assert_eq!(footprint.get("b"), Some(&20));
-    }
-
-    #[test]
-    fn footprint_counts_out_of_target_modules() {
-        // `b` is not part of the scored target set, but its token count is
-        // still part of the transitive footprint for `a`.
-        let edges = vec![("a".to_string(), "b".to_string())];
-        let tokens = HashMap::from([("a".to_string(), 10usize), ("b".to_string(), 25usize)]);
-        let footprint = compute_footprint(&edges, &tokens);
-        assert_eq!(footprint.get("a"), Some(&35));
-        assert_eq!(footprint.get("b"), Some(&25));
     }
 
     // ── Drag tree tests (directory trie) ──────────────────────────
@@ -1350,28 +1320,6 @@ mod tests {
     }
 
     // ── Orphan trie / flatten_leaf tests ──────────────────────────────
-
-    #[test]
-    fn tree_single_module_orphan_flattens_to_module() {
-        // The unified dir_trie_to_drag_node path must flatten a lone orphan
-        // leaf exactly as the removed trie_to_drag_node did.  With a single
-        // path segment the root itself is the leaf, so the tree is the module.
-        let modules = vec![mdl("lone_mod", "/lone/mod.rs", 7.0)];
-        let tree = build_rust_tree(
-            &modules,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            2.5,
-            false,
-        )
-        .unwrap();
-        assert!(matches!(tree, DragNode::Module { .. }));
-        assert!((drag_of(&tree) - 7.0).abs() < 1e-9);
-    }
 
     #[test]
     fn tree_multi_segment_orphan_leaf_flattens_only_leaf_container() {

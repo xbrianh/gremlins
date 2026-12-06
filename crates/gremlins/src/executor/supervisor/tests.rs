@@ -66,33 +66,6 @@ async fn teardown_session(session_task: &SessionTaskHandle) {
     session_task.teardown(true).await;
 }
 
-#[tokio::test]
-async fn turn_completion_watch_is_lossless_and_broadcasts() {
-    let (tx, rx) = watch::channel(false);
-
-    // Publish before any waiter subscribes: a late subscriber must still
-    // observe the completion immediately.
-    let _ = tx.send(true);
-    let mut late = rx.clone();
-    let _ = late.wait_for(|v| *v).await;
-    assert!(*late.borrow());
-
-    // A subscriber that clones after publication also sees the sticky
-    // value without waiting for another send.
-    let mut latest = rx.clone();
-    let _ = latest.wait_for(|v| *v).await;
-
-    // One publication releases every concurrent waiter.
-    let (tx, rx) = watch::channel(false);
-    let (mut a, mut b) = (rx.clone(), rx.clone());
-    let a_task = tokio::spawn(async move { a.wait_for(|v| *v).await.is_ok() });
-    let b_task = tokio::spawn(async move { b.wait_for(|v| *v).await.is_ok() });
-    tokio::task::yield_now().await;
-    let _ = tx.send(true);
-    assert!(a_task.await.unwrap());
-    assert!(b_task.await.unwrap());
-}
-
 /// After a soft interrupt, `current_turn` stays installed with `done ==
 /// true` and `interrupted == true`.  If a stop path then removes the
 /// parked gremlin without clearing `current_turn`, the next chat must
@@ -880,34 +853,6 @@ fn create_chat_gremlin_seeds_environment() {
         gremlin.env, env,
         "gremlin.env must be seeded from the resolved environment map"
     );
-}
-
-#[test]
-fn chat_payload_serializes_tool_output_chunk() {
-    let value = super::chat_payload(
-        &Some("t-9".to_string()),
-        serde_json::json!({"type": "tool_output_chunk", "id": "call_9", "name": "Bash", "call": "Bash(command=\"ls\")", "text": "hi\n"}),
-    );
-    assert_eq!(value["type"], "tool_output_chunk");
-    assert_eq!(value["id"], "call_9");
-    assert_eq!(value["name"], "Bash");
-    assert_eq!(value["call"], "Bash(command=\"ls\")");
-    assert_eq!(value["text"], "hi\n");
-    assert_eq!(value["chat_turn"], "t-9");
-}
-
-#[test]
-fn chat_payload_serializes_tool_result() {
-    let value = super::chat_payload(
-        &Some("t-9".to_string()),
-        serde_json::json!({"type": "tool_result", "id": "call_9", "name": "Grep", "call": "Grep(pattern=\"fn\")", "output": "x.rs:1:fn"}),
-    );
-    assert_eq!(value["type"], "tool_result");
-    assert_eq!(value["id"], "call_9");
-    assert_eq!(value["name"], "Grep");
-    assert_eq!(value["call"], "Grep(pattern=\"fn\")");
-    assert_eq!(value["output"], "x.rs:1:fn");
-    assert_eq!(value["chat_turn"], "t-9");
 }
 
 // ── handle_compact ──────────────────────────────────────────

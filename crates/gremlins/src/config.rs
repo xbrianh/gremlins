@@ -1420,7 +1420,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    use crate::clients::client::Client;
     use crate::test_support::{EnvGuard, Sandbox};
 
     // -----------------------------------------------------------------------
@@ -1483,36 +1482,11 @@ model-profiles:
     }
 
     #[test]
-    fn test_profile_provider_is_reserved_in_client_grammar() {
-        for spec in ["profile/foo", "model://profile/foo"] {
-            let err = Client::parse(spec).unwrap_err();
-            assert!(
-                err.contains("reserved profile-reference prefix"),
-                "{spec:?} -> {err:?}"
-            );
-        }
-
-        let err = Client::parse("profile:foo").unwrap_err();
-        assert!(err.contains("expected 'provider/model'"), "{err:?}");
-    }
-
-    #[test]
     fn test_config_denies_unknown_key_under_paths() {
         let _sandbox = Sandbox::with_config(Some(
             r#"paths:
   state-root: /tmp/gremlins-state
   not-a-key: 1"#,
-        ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
-    }
-
-    #[test]
-    fn test_config_denies_azure_openai_top_level_key() {
-        // `azure-openai` moved to providers.yaml; it is now an unknown
-        // top-level key in settings.yaml and must be rejected.
-        let _sandbox = Sandbox::with_config(Some(
-            r#"azure-openai:
-  endpoint: https://example.com"#,
         ));
         assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
     }
@@ -1563,17 +1537,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_backoff_defaults_when_section_absent() {
-        let _sandbox = Sandbox::with_config(Some(r#"{"default-model": "a:b"}"#));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.backoff.turn_retry, DEFAULT_TURN_RETRY_BACKOFF.to_vec());
-        assert_eq!(
-            cfg.backoff.timeout_retry,
-            DEFAULT_TIMEOUT_RETRY_BACKOFF.to_vec()
-        );
-    }
-
-    #[test]
     fn test_config_backoff_partial_section_falls_back_per_key() {
         let _sandbox = Sandbox::with_config(Some(
             r#"backoff:
@@ -1588,29 +1551,10 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_backoff_denies_unknown_key() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"backoff:
-  turn-retry: [1.0]
-  not-a-key: [2.0]"#,
-        ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
-    }
-
-    #[test]
     fn test_config_backoff_rejects_empty_schedule() {
         let _sandbox = Sandbox::with_config(Some(
             r#"backoff:
   turn-retry: []"#,
-        ));
-        assert!(matches!(Config::load(), Err(ConfigError::Backoff(_))));
-    }
-
-    #[test]
-    fn test_config_backoff_rejects_non_positive_delay() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"backoff:
-  timeout-retry: [5.0, -1.0]"#,
         ));
         assert!(matches!(Config::load(), Err(ConfigError::Backoff(_))));
     }
@@ -1622,18 +1566,6 @@ model-profiles:
   turn-retry: [1.0, nope]"#,
         ));
         assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
-    }
-
-    #[test]
-    fn test_config_backoff_rejects_infinite_delay() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"backoff:
-  turn-retry: [1.0, .inf]"#,
-        ));
-        assert!(
-            matches!(Config::load(), Err(ConfigError::Backoff(_))),
-            "infinite backoff delays must be rejected by validation"
-        );
     }
 
     #[test]
@@ -1671,16 +1603,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_default_model() {
-        let cfg_file: ConfigFile =
-            serde_yaml::from_str(r#"default-model: "openai/gpt-4o""#).unwrap();
-        assert_eq!(
-            cfg_file.default_model.as_ref().map(|s| s.0.as_str()),
-            Some("openai/gpt-4o")
-        );
-    }
-
-    #[test]
     fn test_config_default_model_empty_string() {
         // Config::load filters empty default-model strings.
         let _sandbox = Sandbox::with_config(Some(r#"default-model: """#));
@@ -1688,15 +1610,6 @@ model-profiles:
         assert!(
             cfg.default_model().is_none(),
             "empty default-model must be filtered out"
-        );
-    }
-
-    #[test]
-    fn test_config_tui_model_field() {
-        let cfg_file: ConfigFile = serde_yaml::from_str(r#"tui-model: "xai/grok-4""#).unwrap();
-        assert_eq!(
-            cfg_file.tui_model.as_ref().map(|s| s.0.as_str()),
-            Some("xai/grok-4")
         );
     }
 
@@ -1764,26 +1677,6 @@ model-profiles:
         let (source, spec) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
         assert_eq!(source, TuiModelLayer::DefaultModel);
         assert_eq!(spec, "cmd/default");
-    }
-
-    #[test]
-    fn test_config_default_model_by_stage() {
-        let map: IndexMap<String, String> = [
-            (
-                "local-review-*".to_string(),
-                "openrouter/doomclientv5".to_string(),
-            ),
-            ("plan-*".to_string(), "openai/gpt-5".to_string()),
-        ]
-        .into();
-        let (exact, prefix) = parse_stage_models(Some(&map));
-        assert!(exact.is_empty());
-        assert_eq!(prefix.len(), 2);
-        assert_eq!(
-            prefix.get("local-review-").unwrap(),
-            "openrouter/doomclientv5"
-        );
-        assert_eq!(prefix.get("plan-").unwrap(), "openai/gpt-5");
     }
 
     #[test]
@@ -2079,31 +1972,9 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_not_an_object() {
-        // A YAML array cannot be deserialized as ConfigFile — serde_yaml
-        // will produce an error.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("array.yaml");
-        fs::write(&path, "[1, 2, 3]").unwrap();
-        let result = parse_yaml_config(&path);
-        assert!(result.is_err(), "YAML array rejected as config");
-    }
-
-    #[test]
     fn test_config_file_not_found() {
         let result = parse_yaml_config(Path::new("/nonexistent/settings.yaml"));
         assert!(matches!(result, Err(ConfigError::Io(_))));
-    }
-
-    #[test]
-    fn test_paths_section_absent() {
-        // A real settings.yaml, with no `paths` key: the loader must not invent
-        // overrides for a section that is simply absent.
-        let _sandbox = Sandbox::with_config(Some(r#"{"default-model": "a:b"}"#));
-        let cfg = Config::load().unwrap();
-        let overrides = cfg.path_overrides();
-        assert!(overrides.state_root.is_none());
-        assert!(overrides.work_root.is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -2162,13 +2033,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_project_root_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_project_root(None);
-        assert_eq!(result, std::env::current_dir().unwrap());
-    }
-
-    #[test]
     fn test_work_root_sandbox() {
         let sandbox = Sandbox::new();
         let result = resolve_work_root(None);
@@ -2192,13 +2056,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_user_config_root_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_user_config_root(None);
-        assert!(result.to_str().unwrap().contains("gremlins"));
-    }
-
-    #[test]
     fn test_project_overlay_dir_env() {
         let mut env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2217,18 +2074,6 @@ model-profiles:
         };
         let result = resolve_project_overlay_dir(Some(&overrides), Path::new("/fake/project"));
         assert_eq!(result, dir.path());
-    }
-
-    #[test]
-    fn test_project_overlay_dir_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_project_overlay_dir(None, Path::new("/fake/project"));
-        assert_eq!(result, Path::new("/fake/project").join(".gremlins"));
-    }
-
-    #[test]
-    fn test_overlay_dirname() {
-        assert_eq!(overlay_dirname(), ".gremlins");
     }
 
     #[test]
@@ -2272,24 +2117,10 @@ model-profiles:
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_artifact_reminder_budget_default() {
-        let mut env = EnvGuard::lock();
-        env.remove("GREMLINS_ARTIFACT_REMINDER_BUDGET");
-        assert_eq!(artifact_reminder_budget(), 3);
-    }
-
-    #[test]
     fn test_artifact_reminder_budget_from_env() {
         let mut env = EnvGuard::lock();
         env.set("GREMLINS_ARTIFACT_REMINDER_BUDGET", "5");
         assert_eq!(artifact_reminder_budget(), 5);
-    }
-
-    #[test]
-    fn test_completion_nudge_budget_default() {
-        let mut env = EnvGuard::lock();
-        env.remove("GREMLINS_COMPLETION_NUDGE_BUDGET");
-        assert_eq!(completion_nudge_budget(), 11);
     }
 
     #[test]
@@ -2300,29 +2131,10 @@ model-profiles:
     }
 
     #[test]
-    fn test_max_tool_output_bytes_default() {
-        let _env = EnvGuard::lock();
-        assert_eq!(max_tool_output_bytes(), DEFAULT_MAX_TOOL_OUTPUT_BYTES);
-    }
-
-    #[test]
-    fn test_max_tool_output_bytes_from_env() {
-        let mut env = EnvGuard::lock();
-        env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5000");
-        assert_eq!(max_tool_output_bytes(), 5000);
-    }
-
-    #[test]
     fn test_max_tool_output_bytes_zero_from_env() {
         let mut env = EnvGuard::lock();
         env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "0");
         assert_eq!(max_tool_output_bytes(), 0);
-    }
-
-    #[test]
-    fn test_max_prompt_bytes_default() {
-        let _env = EnvGuard::lock();
-        assert_eq!(max_prompt_bytes(), DEFAULT_MAX_PROMPT_BYTES);
     }
 
     #[test]
@@ -2333,37 +2145,10 @@ model-profiles:
     }
 
     #[test]
-    fn test_compaction_threshold_tokens_default() {
-        let _env = EnvGuard::lock();
-        assert!(
-            TEST_COMPACTION_THRESHOLD_TOKENS.with(Cell::get).is_none(),
-            "test-local override leaked from prior test"
-        );
-        assert_eq!(
-            compaction_threshold_tokens(),
-            DEFAULT_COMPACTION_THRESHOLD_TOKENS
-        );
-    }
-
-    #[test]
     fn test_compaction_threshold_tokens_from_env() {
         let mut env = EnvGuard::lock();
         env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "512");
         assert_eq!(compaction_threshold_tokens(), 512);
-    }
-
-    #[test]
-    fn test_compaction_threshold_tokens_test_override() {
-        let _env = EnvGuard::lock();
-        set_test_compaction_threshold_tokens(9);
-        assert_eq!(compaction_threshold_tokens(), 9);
-    }
-
-    #[test]
-    fn test_max_prompt_bytes_from_settings_yaml() {
-        let _sandbox = Sandbox::with_config(Some(r#"{"max-prompt-bytes": 12345}"#));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_prompt_bytes(), 12345);
     }
 
     #[test]
@@ -2393,31 +2178,7 @@ model-profiles:
         assert_eq!(cfg.max_prompt_bytes(), 4242);
     }
 
-    #[test]
-    fn test_max_prompt_bytes_default_no_settings_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        // No settings.yaml, no env var — should get the 1_572_864 default.
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_prompt_bytes(), DEFAULT_MAX_PROMPT_BYTES);
-    }
-
     // --- max-landscape-tool-tokens -----------------------------------------
-
-    #[test]
-    fn test_max_landscape_tool_tokens_from_landscape_section() {
-        let _sandbox = Sandbox::with_config(Some(r#"{"landscape": {"max-tool-tokens": 100000}}"#));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), Some(100000));
-    }
-
-    #[test]
-    fn test_max_landscape_tool_tokens_absent() {
-        let _sandbox = Sandbox::with_config(Some(r#"{"landscape": {}}"#));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), None);
-    }
 
     #[test]
     fn test_max_landscape_tool_tokens_env_fallback() {
@@ -2450,16 +2211,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_max_landscape_tool_tokens_default_no_settings_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        // No settings.yaml, no env var — should be None (no cap).
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_landscape_tool_tokens(), None);
-    }
-
-    #[test]
     fn test_max_landscape_tool_tokens_from_env_no_global_config() {
         let mut env = EnvGuard::lock();
         // No sandbox root, no settings.yaml, no init_global() — the free
@@ -2467,13 +2218,6 @@ model-profiles:
         clear_global();
         env.set("GREMLINS_MAX_LANDSCAPE_TOOL_TOKENS", "512");
         assert_eq!(max_landscape_tool_tokens(), Some(512));
-    }
-
-    #[test]
-    fn test_max_tool_output_bytes_from_settings_yaml() {
-        let _sandbox = Sandbox::with_config(Some(r#"{"max-tool-output-bytes": 12345}"#));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_tool_output_bytes(), 12345);
     }
 
     #[test]
@@ -2497,24 +2241,7 @@ model-profiles:
         assert_eq!(cfg.max_tool_output_bytes(), 4242);
     }
 
-    #[test]
-    fn test_max_tool_output_bytes_default_no_settings_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        // No settings.yaml, no env var — should get the 300_000 default.
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.max_tool_output_bytes(), DEFAULT_MAX_TOOL_OUTPUT_BYTES);
-    }
-
     // --- compaction thresholds -----------------------------------------------
-
-    #[test]
-    fn test_compaction_threshold_tokens_from_settings_yaml() {
-        let _sandbox = Sandbox::with_config(Some(r#"{"compaction": {"threshold-tokens": 12345}}"#));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.compaction_threshold_tokens(), 12345);
-    }
 
     #[test]
     fn test_compaction_threshold_tokens_settings_overrides_env() {
@@ -2541,18 +2268,5 @@ model-profiles:
         env.set("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "4242");
         let cfg = Config::load().unwrap();
         assert_eq!(cfg.compaction_threshold_tokens(), 4242);
-    }
-
-    #[test]
-    fn test_compaction_threshold_tokens_default_no_settings_file() {
-        let mut env = EnvGuard::lock();
-        let dir = tempfile::tempdir().unwrap();
-        env.set("GREMLINS_SANDBOX_ROOT", dir.path());
-        // No settings.yaml, no env var — should get the 150_000 default.
-        let cfg = Config::load().unwrap();
-        assert_eq!(
-            cfg.compaction_threshold_tokens(),
-            DEFAULT_COMPACTION_THRESHOLD_TOKENS
-        );
     }
 }

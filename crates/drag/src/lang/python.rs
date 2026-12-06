@@ -519,8 +519,8 @@ mod tests {
     #[test]
     fn import_extractor_absolute_imports() {
         // Run the embedded Python script on a small fixture.
-        let tmp = std::env::temp_dir().join("drag_py_test_abs");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let fixture = tempfile::tempdir().unwrap();
+        let tmp = fixture.path();
         std::fs::create_dir_all(tmp.join("mypkg")).unwrap();
         std::fs::write(
             tmp.join("mypkg").join("__init__.py"),
@@ -530,20 +530,18 @@ mod tests {
         std::fs::write(tmp.join("mypkg").join("core.py"), "import mypkg.utils\n").unwrap();
         std::fs::write(tmp.join("mypkg").join("utils.py"), "# leaf module\n").unwrap();
 
-        let edges = python_dependency_graph(&tmp, &tmp.join("mypkg")).unwrap();
+        let edges = python_dependency_graph(tmp, &tmp.join("mypkg")).unwrap();
 
         // mypkg → mypkg.core (from mypkg/__init__.py: `from mypkg.core import run`)
         assert!(edges.contains(&("mypkg".to_string(), "mypkg.core".to_string())));
         // mypkg.core → mypkg.utils (from mypkg/core.py: `import mypkg.utils`)
         assert!(edges.contains(&("mypkg.core".to_string(), "mypkg.utils".to_string())));
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn import_extractor_relative_imports() {
-        let tmp = std::env::temp_dir().join("drag_py_test_rel");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let fixture = tempfile::tempdir().unwrap();
+        let tmp = fixture.path();
         std::fs::create_dir_all(tmp.join("pkg").join("sub")).unwrap();
         std::fs::write(tmp.join("pkg").join("__init__.py"), "").unwrap();
         std::fs::write(
@@ -558,13 +556,11 @@ mod tests {
         .unwrap();
         std::fs::write(tmp.join("pkg").join("core.py"), "# top-level\n").unwrap();
 
-        let edges = python_dependency_graph(&tmp, &tmp.join("pkg")).unwrap();
+        let edges = python_dependency_graph(tmp, &tmp.join("pkg")).unwrap();
 
         // pkg.sub → pkg.sub.helper (relative import: `from . import helper`)
         assert!(edges.contains(&("pkg.sub".to_string(), "pkg.sub.helper".to_string())));
         // pkg.sub.helper → pkg.core (relative import: `from .. import core`)
         assert!(edges.contains(&("pkg.sub.helper".to_string(), "pkg.core".to_string())));
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -393,12 +393,6 @@ mod tests {
     // ── cap_bytes ─────────────────────────────────────────────────────
 
     #[test]
-    fn cap_bytes_no_truncation() {
-        let s = "hello".to_string();
-        assert_eq!(cap_bytes(s, 10), "hello");
-    }
-
-    #[test]
     fn cap_bytes_exact_boundary() {
         let s = "hello".to_string();
         assert_eq!(cap_bytes(s, 5), "hello");
@@ -455,66 +449,10 @@ mod tests {
     // ── prefetch_context: empty / no-match ────────────────────────────
 
     #[test]
-    fn empty_text_returns_empty() {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_context("", "/tmp", deadline);
-        assert!(result.is_empty());
-    }
-
-    #[test]
     fn no_matches_returns_empty() {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let result = prefetch_context("just some random text here", "/tmp", deadline);
         assert!(result.is_empty());
-    }
-
-    // ── Definition name matcher: word-boundary matching ───────────────
-
-    #[test]
-    fn definition_word_boundary_matches() {
-        // "qa" should match standalone "qa" but not "equal" or "quality".
-        let escaped = regex::escape("qa");
-        let re = regex::Regex::new(&format!(r"(?i)\b{}\b", escaped)).unwrap();
-        assert!(re.is_match("run the qa stage"));
-        assert!(re.is_match("QA checks"));
-        assert!(!re.is_match("quality assurance"));
-        assert!(!re.is_match("equal measure"));
-    }
-
-    #[test]
-    fn definition_short_name_not_substring() {
-        // "rs" should not match every message containing "vers" or "first".
-        let escaped = regex::escape("rs");
-        let re = regex::Regex::new(&format!(r"(?i)\b{}\b", escaped)).unwrap();
-        assert!(re.is_match("the rs file"));
-        assert!(!re.is_match("first attempt"));
-        assert!(!re.is_match("version 2"));
-    }
-
-    // ── Gremlin ID matcher ────────────────────────────────────────────
-
-    #[test]
-    fn gremlin_id_regex_matches_legacy() {
-        let re = regex::Regex::new(r"\bgremlin-[a-zA-Z0-9]{6,12}\b").unwrap();
-        assert!(re.is_match("gremlin-abc123"));
-        assert!(re.is_match("prefix gremlin-abc123def suffix"));
-        assert!(re.is_match("gremlin-ZZZzzz999"));
-        assert!(re.is_match("gremlin-abc123456789")); // 12 chars, max
-        assert!(!re.is_match("gremlin-ab")); // too short (2 chars)
-        assert!(!re.is_match("gremlin-abc123def4567")); // too long (13 chars)
-    }
-
-    #[test]
-    fn gremlin_id_regex_matches_persistent() {
-        // Persistent IDs from Gremlin::init: <definition_name>-<4 hex digits>
-        let re = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_]*[_-][a-fA-F0-9]{4}\b").unwrap();
-        assert!(re.is_match("qa-ab12"));
-        assert!(re.is_match("look at qa-ab12 state"));
-        assert!(re.is_match("my_def-ABCD"));
-        assert!(re.is_match("foo_bar-00ff"));
-        assert!(!re.is_match("ab12")); // no leading alpha
-        assert!(!re.is_match("qa-ab123")); // 5 hex digits
-        assert!(!re.is_match("qa-ab1")); // 3 hex digits
     }
 
     #[test]

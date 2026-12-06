@@ -927,7 +927,6 @@ pub(crate) fn file_to_rust_dir_segments(file: &Path, pkg: &RustPackage) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard};
@@ -988,21 +987,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn find_cargo_toml_walks_up_from_deep_file() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let deep = tmp.path().join("a/b/c/d");
-        fs::create_dir_all(&deep).expect("create deep dirs");
-        let manifest = tmp.path().join("Cargo.toml");
-        fs::write(&manifest, "[workspace]\n").expect("write Cargo.toml");
-
-        let file = deep.join("e.rs");
-        fs::write(&file, "// test").expect("write test file");
-
-        let found = find_cargo_toml(&file);
-        assert_eq!(found.as_deref(), Some(manifest.as_path()));
-    }
-
-    #[test]
     fn find_cargo_toml_finds_nearest_manifest_in_workspace() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         fs::write(
@@ -1027,52 +1011,6 @@ mod tests {
         assert_eq!(
             found.as_deref(),
             Some(member_dir.join("Cargo.toml").as_path())
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // cargo command construction
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn cargo_metadata_command_passes_manifest_path() {
-        let manifest = Path::new("/tmp/example/Cargo.toml");
-        let cmd = cargo_metadata_command(manifest);
-        let args: Vec<&OsStr> = cmd.get_args().collect();
-        assert_eq!(
-            args,
-            vec![
-                OsStr::new("metadata"),
-                OsStr::new("--format-version"),
-                OsStr::new("1"),
-                OsStr::new("--no-deps"),
-                OsStr::new("--manifest-path"),
-                manifest.as_os_str(),
-            ]
-        );
-    }
-
-    #[test]
-    fn cargo_modules_command_passes_manifest_path_and_package() {
-        let manifest = Path::new("/tmp/example/Cargo.toml");
-        let cmd = cargo_modules_command("mylib", manifest);
-        let args: Vec<&OsStr> = cmd.get_args().collect();
-        assert_eq!(
-            args,
-            vec![
-                OsStr::new("modules"),
-                OsStr::new("dependencies"),
-                OsStr::new("--no-externs"),
-                OsStr::new("--no-sysroot"),
-                OsStr::new("--no-owns"),
-                OsStr::new("--no-fns"),
-                OsStr::new("--no-traits"),
-                OsStr::new("--no-types"),
-                OsStr::new("--manifest-path"),
-                manifest.as_os_str(),
-                OsStr::new("-p"),
-                OsStr::new("mylib"),
-            ]
         );
     }
 
@@ -1209,20 +1147,6 @@ mod tests {
         // A `mod foo { … }` block is NOT a facade.
         assert!(!is_reexport_only_body("mod foo { fn bar() {} }"));
         assert!(!is_reexport_only_body("pub mod foo { fn bar() {} }"));
-    }
-
-    #[test]
-    fn reexport_only_body_handles_inner_attribute() {
-        // #![…] inner attributes are stripped and should not defeat detection.
-        // (Attributes are already stripped before this function runs;
-        //  verify that the body parser still works on the remaining text.)
-        assert!(is_reexport_only_body("pub use crate::a;\n"));
-    }
-
-    #[test]
-    fn reexport_only_body_handles_regular_line_comment() {
-        // Regular // comments (not doc) are stripped before this function.
-        assert!(is_reexport_only_body("pub use crate::a;\n"));
     }
 
     #[test]

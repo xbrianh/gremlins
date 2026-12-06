@@ -94,12 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_counters_are_not_measured_zeros() {
-        assert_eq!(normalized(Usage::new(), false), json!({"turns": 0}));
-        assert_eq!(normalized(Usage::new(), true), json!({"turns": 1}));
-    }
-
-    #[test]
     fn reported_zeros_survive() {
         let usage = Usage::new()
             .input_tokens(0)

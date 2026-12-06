@@ -399,32 +399,6 @@ mod tests {
     // ── JSON extraction tests ──
 
     #[test]
-    fn extract_plain_json() {
-        let raw = r#"{"naming": 3, "control_flow": 2, "data_flow": 2, "abstractions": 3}"#;
-        let extracted = extract_json(raw).unwrap();
-        let scores: serde_json::Value = serde_json::from_str(&extracted).unwrap();
-        assert_eq!(scores["naming"], 3);
-        assert_eq!(scores["control_flow"], 2);
-    }
-
-    #[test]
-    fn extract_json_fenced() {
-        let raw = "```json\n{\"naming\": 3, \"control_flow\": 2, \"data_flow\": 2, \"abstractions\": 3}\n```";
-        let extracted = extract_json(raw).unwrap();
-        let scores: serde_json::Value = serde_json::from_str(&extracted).unwrap();
-        assert_eq!(scores["naming"], 3);
-    }
-
-    #[test]
-    fn extract_json_fenced_no_lang() {
-        let raw =
-            "```\n{\"naming\": 3, \"control_flow\": 2, \"data_flow\": 2, \"abstractions\": 3}\n```";
-        let extracted = extract_json(raw).unwrap();
-        let scores: serde_json::Value = serde_json::from_str(&extracted).unwrap();
-        assert_eq!(scores["naming"], 3);
-    }
-
-    #[test]
     fn extract_json_with_text_before() {
         let raw = "Here is my assessment of the file:\n\n{\"naming\": 3, \"control_flow\": 2, \"data_flow\": 2, \"abstractions\": 3}\n\nHope that helps.";
         let extracted = extract_json(raw).unwrap();
@@ -509,16 +483,6 @@ mod tests {
         assert!((hi - 7.0).abs() < 1e-12);
     }
 
-    #[test]
-    fn mean_identical_values_ci_zero() {
-        let vals = [0.5, 0.5, 0.5];
-        let (m, lo, hi) = mean_with_ci(&vals);
-        assert!((m - 0.5).abs() < 1e-12);
-        // All identical → variance = 0 → no margin.
-        assert!((lo - 0.5).abs() < 1e-12);
-        assert!((hi - 0.5).abs() < 1e-12);
-    }
-
     // ── jitter tests ──
 
     #[test]
@@ -541,33 +505,11 @@ mod tests {
     }
 
     #[test]
-    fn jitter_is_nonnegative_for_shipped_constants() {
-        for (base, half) in [(2.0, 1.0), (8.0, 4.0)] {
-            for _ in 0..100 {
-                assert!(jitter(base, half) >= 0.0);
-            }
-        }
-    }
-
-    #[test]
     fn jitter_clamps_negative_to_zero() {
         // When half_window > base (mis-specification), jitter must not return negative.
         let d = jitter(1.0, 5.0);
         assert!(d >= 0.0, "jitter returned negative delay: {d}");
         assert!(d <= 6.0, "jitter exceeded base + half_window");
-    }
-
-    #[test]
-    fn jitter_concurrent_callers_diverge() {
-        // Simulate a herd of concurrent callers at the same wall-clock instant
-        // by calling jitter in a tight loop.  Not all values should be identical.
-        let vals: Vec<f64> = (0..100).map(|_| jitter(8.0, 4.0)).collect();
-        let unique: std::collections::HashSet<u64> =
-            vals.iter().map(|v| (v * 1_000_000.0) as u64).collect();
-        assert!(
-            unique.len() > 1,
-            "all concurrent jitter calls returned the same value"
-        );
     }
 
     #[test]

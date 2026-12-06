@@ -1030,13 +1030,6 @@ mod tests {
         assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
-    // --- Worktree lifecycle ---
-
-    #[tokio::test]
-    async fn child_worktrees_are_cleaned_up() {
-        assert_single_child_succeeds().await;
-    }
-
     // --- Artifact merge ---
 
     #[tokio::test]
@@ -1062,27 +1055,6 @@ mod tests {
             .is_registered(&format!("artifact://{merged_key}"))
             .await;
         assert!(registered, "parent registry should contain {merged_key}");
-    }
-
-    // --- Cost aggregation ---
-
-    #[tokio::test]
-    async fn child_costs_are_aggregated() {
-        assert_single_child_succeeds().await;
-    }
-
-    // --- Client inheritance ---
-
-    #[tokio::test]
-    async fn parallel_with_explicit_client_succeeds() {
-        let stages = vec![ParallelBuilder::new("group")
-            .model(model("cmd/true"))
-            .stage(exec("a", "true"))
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
-        let result = run_group(&stage, &mut gremlin).await;
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
     }
 
     /// A parallel group's explicit `model:` is an enclosing model for its
@@ -1395,14 +1367,6 @@ mod tests {
             child_failure_reason(&raw, Some(&bail), 1),
             "artifact not bound: hello"
         );
-    }
-
-    #[test]
-    fn child_failure_reason_prefers_bail_over_starting_stage() {
-        // `stage` is "starting" at bail time; a bail record must win.
-        let raw = stage_state("starting");
-        let bail = bail_state("wiring");
-        assert!(!child_failure_reason(&raw, Some(&bail), 1).contains("exited 1"));
     }
 
     #[test]

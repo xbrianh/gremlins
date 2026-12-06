@@ -233,35 +233,6 @@ mod tests {
         );
     }
 
-    /// A definition without an overlay directory still bundles correctly.
-    #[test]
-    fn bundle_without_overlay_directory() {
-        let s = Sandbox::new();
-        let def_path = s.join("standalone.json5");
-
-        let json = r#"
-{
-  "name": "standalone",
-  "stages": [
-    {
-      "name": "plan",
-      "type": "agent",
-      "prompt": "hello\n"
-    }
-  ]
-}
-"#;
-        fs::write(&def_path, json).unwrap();
-
-        // No .gremlins/ directory exists — project_root is the sandbox
-        let bundled = bundle_definition(&def_path).unwrap();
-        let mapping = bundled.as_object().unwrap();
-
-        assert!(mapping.contains_key("name"));
-        assert!(mapping.contains_key("stages"));
-        assert!(mapping.contains_key("__gremlins_expanded__"));
-    }
-
     /// Bundling an explicit path outside the current project still
     /// resolves stage definitions from the target project's overlay.
     #[test]

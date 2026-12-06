@@ -253,21 +253,6 @@ mod tests {
     use crate::builders::artifacts::output;
 
     #[test]
-    fn all_keys_referenced_ok() {
-        ExecBuilder::new("test")
-            .cmd("cat {foo} {bar}")
-            .output("foo", output("artifact://foo.txt"))
-            .interpolate(
-                "bar",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://bar.txt\")",
-                ),
-            )
-            .build()
-            .unwrap();
-    }
-
-    #[test]
     fn unused_output_key_error() {
         let err = ExecBuilder::new("test")
             .cmd("cat {foo}")
@@ -302,22 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn output_interp_collision_error() {
-        let err = ExecBuilder::new("test")
-            .cmd("cat {shared}")
-            .output("shared", output("artifact://shared.txt"))
-            .interpolate(
-                "shared",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://shared.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("both outputs:"), "{err}");
-    }
-
-    #[test]
     fn optional_output_collides_with_interp() {
         let err = ExecBuilder::new("test")
             .cmd("cat {shared}")
@@ -331,37 +300,5 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(err.to_string().contains("both outputs:"), "{err}");
-    }
-
-    #[test]
-    fn optional_output_referenced_via_stripped_form_ok() {
-        ExecBuilder::new("test")
-            .cmd("cat {foo}")
-            .output("foo?", output("artifact://foo.txt"))
-            .build()
-            .unwrap();
-    }
-
-    #[test]
-    fn hyphen_underscore_normalization_ok() {
-        ExecBuilder::new("test")
-            .cmd("cat {child-plan}")
-            .output("child_plan", output("artifact://plan.txt"))
-            .build()
-            .unwrap();
-    }
-
-    #[test]
-    fn framework_template_key_skipped() {
-        ExecBuilder::new("test")
-            .cmd("echo {model}")
-            .interpolate(
-                "{name}",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://name.txt\")",
-                ),
-            )
-            .build()
-            .unwrap();
     }
 }

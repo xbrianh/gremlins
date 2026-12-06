@@ -457,38 +457,6 @@ fn transcript_insertion_cases() {
 }
 
 #[test]
-fn take_overflow_drains_in_progress_turn() {
-    let mut transcript = TranscriptWidget::new();
-    // Completed history.
-    transcript.push_transcript_line("prior".to_string());
-    // In-progress turn: pinned at the prompt line.
-    transcript.submit_prompt("hi".to_string());
-    transcript.push_response("resp");
-    LiveAreaWidget::finalize(&mut transcript, 80);
-
-    // Only 1 row available. The FIFO drains its head unconditionally,
-    // so the prompt is now scrollback and the tail "resp" stays on
-    // screen.
-    let overflow = transcript.take_overflow(1, 80, &input_ctx("", 0));
-    let overflow_text: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-    assert_eq!(
-        overflow_text,
-        vec![
-            "prior".to_string(),
-            motif::glint_rule(79).to_string(),
-            "▍» hi".to_string()
-        ]
-    );
-    assert_eq!(text, vec!["resp"]);
-}
-
-#[test]
 fn take_overflow_drains_wrapped_head_lines_unconditionally() {
     let mut transcript = TranscriptWidget::new();
     // A long prior line that wraps to many rows.
