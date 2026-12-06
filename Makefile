@@ -9,7 +9,7 @@ RUSTC_WRAPPER =
 CARGO_TARGET_DIR = $(shell pwd)/target
 CARGO_HOME = $(shell pwd)/.cargo-home
 
-.PHONY: test test-rust test-drag test-cli test-bus check fmt fmt-check clippy build release autoformat test-overlay-tools
+.PHONY: test test-rust test-drag test-cli test-bus check fmt fmt-check clippy build release autoformat test-overlay-tools test-audit test-audit-redundancy test-audit-mutants
 
 # --- Test ---
 
@@ -62,6 +62,23 @@ release:
 
 test-overlay-tools:
 	bats .gremlins/bin/tests/
+
+# --- Test audit (coverage, redundancy, mutation) ---
+# Per-test coverage, redundancy report, and cargo-mutants "worthless test" report.
+# Output: target/test-audit/. Pass options via AUDIT_ARGS, e.g.
+#   make test-audit AUDIT_ARGS="-p gremlins-landscape"
+#   make test-audit-redundancy                 (coverage + redundancy only, no mutants)
+# Needs: rustup component add llvm-tools-preview; cargo install --locked cargo-mutants
+AUDIT_ARGS ?=
+
+test-audit:
+	python3 scripts/test_audit.py $(AUDIT_ARGS)
+
+test-audit-redundancy:
+	python3 scripts/test_audit.py coverage redundancy $(AUDIT_ARGS)
+
+test-audit-mutants:
+	python3 scripts/test_audit.py mutants $(AUDIT_ARGS)
 
 # --- Install ---
 

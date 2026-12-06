@@ -21,3 +21,4 @@ ratatui-src/
 
 # drag cache files
 *.jsonl
+*.profraw

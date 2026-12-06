@@ -22,9 +22,5 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq bats
       - name: Check (fmt + clippy + compile)
         run: make check
-      - name: Test (Rust)
+      - name: Test (all)
         run: make test
-      - name: Test (CLI)
-        run: make test-cli
-      - name: Test (Overlay Tools)
-        run: make test-overlay-tools
