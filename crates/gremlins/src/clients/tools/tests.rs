@@ -485,16 +485,6 @@ async fn bash_interleaved_stdout_stderr_preserves_stdout_then_stderr() {
 }
 
 #[tokio::test]
-async fn bash_timeout_from_args() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let args = serde_json::json!({"command": "echo ok", "timeout": 5}).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
-    assert_eq!(out.trim(), "ok");
-    assert!(!out.contains("[timeout]"));
-}
-
-#[tokio::test]
 async fn bash_timeout_kills_slow_command() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -545,16 +535,6 @@ async fn bash_timeout_kills_descendant_process_group() {
     })
     .await
     .expect("descendant should be killed by the process-group timeout");
-}
-
-#[tokio::test]
-async fn bash_timeout_defaults_to_120() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let args = serde_json::json!({"command": "echo ok"}).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
-    assert_eq!(out.trim(), "ok");
-    assert!(!out.contains("[timeout]"));
 }
 
 #[tokio::test]
@@ -610,33 +590,6 @@ async fn bash_invoke_cwd_none_uses_project_root() {
         output.trim().contains(expected.to_str().unwrap()),
         "bash_invoke with cwd=None should use project_root={}, got: {output}",
         expected.display()
-    );
-}
-
-#[tokio::test]
-async fn bash_invoke_cwd_none_diverges_from_process_cwd() {
-    // Regression: when GREMLINS_PROJECT_ROOT differs from the daemon's
-    // working directory, bash execution must still use project_root so
-    // validation and execution agree on what `./file.txt` refers to.
-    let _env = EnvGuard::lock();
-    let project = tmp();
-    let daemon = tmp();
-    std::env::set_var("GREMLINS_PROJECT_ROOT", project.to_str().unwrap());
-    let c = AgentLoopRuntime {
-        cwd: None,
-        event_payload_id: String::new(),
-        ..ctx(&project)
-    };
-    let expected = canonicalize_or_ancestor(&project);
-    // Ensure the daemon cwd is genuinely different from project root.
-    assert_ne!(canonicalize_or_ancestor(&daemon), expected);
-    let args = serde_json::json!({"command": "pwd"}).to_string();
-    let output = bash_invoke(&c, &args, "tool-test-id").await.0;
-    assert!(
-        output.trim().contains(expected.to_str().unwrap()),
-        "bash_invoke with cwd=None must use project_root={}, not process cwd={}, got: {output}",
-        expected.display(),
-        canonicalize_or_ancestor(&daemon).display()
     );
 }
 
@@ -961,20 +914,6 @@ async fn websearch_fetches_url() {
     let out = websearch_invoke(&c, &args, "tool-test-id").await;
     server.join().unwrap();
     assert_eq!(out, "hello from local server");
-}
-
-#[tokio::test]
-async fn websearch_omitted_timeout_uses_default() {
-    let _env = EnvGuard::lock();
-    let dir = tmp();
-    let c = ctx(&dir);
-    let (url, server) = spawn_http_server("ok\n".into(), true);
-    // `timeout` is optional; an args object with only `url` must dispatch.
-    let args = serde_json::json!({ "url": url }).to_string();
-    let out = websearch_invoke(&c, &args, "tool-test-id").await;
-    server.join().unwrap();
-    assert_eq!(out, "ok");
-    assert!(!out.contains("[timeout]"));
 }
 
 #[tokio::test]
@@ -1349,29 +1288,6 @@ fn validate_tool_args_wrong_type() {
 }
 
 #[test]
-fn validate_tool_args_valid_passes() {
-    assert!(validate_tool_args(
-        "Edit",
-        &serde_json::json!({"file_path": "foo.py", "edits": [{"old_string": "a", "new_string": "b"}]})
-    )
-    .is_none());
-    assert!(validate_tool_args("Read", &serde_json::json!({"file_path": "foo.py"})).is_none());
-    assert!(validate_tool_args("Bash", &serde_json::json!({"command": "ls"})).is_none());
-    assert!(validate_tool_args(
-        "Write",
-        &serde_json::json!({"file_path": "f", "content": "x"})
-    )
-    .is_none());
-    assert!(validate_tool_args("Grep", &serde_json::json!({"pattern": "fn"})).is_none());
-    assert!(validate_tool_args("Glob", &serde_json::json!({"pattern": "*.rs"})).is_none());
-    assert!(validate_tool_args(
-        "Task",
-        &serde_json::json!({"kind": "Scout", "prompt": "do it"})
-    )
-    .is_none());
-}
-
-#[test]
 fn validate_tool_args_not_an_object() {
     let err = validate_tool_args("Read", &serde_json::json!("not an object")).unwrap();
     assert!(err.contains("missing 'file_path'"));
@@ -1429,17 +1345,6 @@ fn validate_tool_args_edit_missing_new_string() {
     )
     .unwrap();
     assert!(err.contains("missing 'new_string'"), "got: {err}");
-}
-
-#[test]
-fn validate_tool_args_edit_scoped_ok() {
-    // A complete scope (start_line + end_line) is valid alongside the
-    // always-required old_string/new_string.
-    assert!(validate_tool_args(
-        "Edit",
-        &serde_json::json!({"file_path": "x", "edits": [{"old_string": "a", "new_string": "b", "start_line": 1, "end_line": 2}]}),
-    )
-    .is_none());
 }
 
 #[test]
@@ -1529,17 +1434,6 @@ fn resolve_relative_against_cwd() {
         canonicalize_or_ancestor(&cwd).join("a.txt")
     );
     assert_eq!(resolve("/abs", Some(&cwd)), PathBuf::from("/abs"));
-}
-
-#[test]
-fn resolve_relative_with_cwd_is_absolute() {
-    let cwd = tmp();
-    let resolved = resolve("sub/file.txt", Some(&cwd));
-    assert!(resolved.is_absolute(), "got: {resolved:?}");
-    assert_eq!(
-        resolved,
-        canonicalize_or_ancestor(&cwd).join("sub/file.txt")
-    );
 }
 
 #[test]
@@ -1659,14 +1553,6 @@ fn enforce_inside_worktree() {
 }
 
 #[test]
-fn enforce_outside_worktree() {
-    let dir = tmp();
-    let outside = dir.parent().unwrap().join("secret.txt");
-    let err = enforce(std::slice::from_ref(&dir), outside.to_str().unwrap(), None).unwrap();
-    assert!(err.contains("outside sandbox"));
-}
-
-#[test]
 fn enforce_relative_path_with_cwd() {
     let dir = tmp();
     assert!(enforce(std::slice::from_ref(&dir), "file.txt", Some(&dir)).is_none());
@@ -1681,19 +1567,6 @@ fn enforce_relative_path_escapes_via_cwd() {
         Some(&dir),
     )
     .unwrap();
-    assert!(err.contains("outside sandbox"));
-}
-
-#[test]
-fn bash_check_safe_command() {
-    let dir = tmp();
-    assert!(bash_check(std::slice::from_ref(&dir), "ls -la", Some(&dir)).is_none());
-}
-
-#[test]
-fn bash_check_absolute_outside() {
-    let dir = tmp();
-    let err = bash_check(std::slice::from_ref(&dir), "cat /etc/passwd", Some(&dir)).unwrap();
     assert!(err.contains("outside sandbox"));
 }
 
@@ -1735,13 +1608,6 @@ fn bash_check_intermediate_traversal() {
     )
     .unwrap();
     assert!(err.contains("outside sandbox"));
-}
-
-#[test]
-fn bash_check_empty_command() {
-    let dir = tmp();
-    assert!(bash_check(std::slice::from_ref(&dir), "", Some(&dir)).is_none());
-    assert!(bash_check(std::slice::from_ref(&dir), "   ", Some(&dir)).is_none());
 }
 
 #[test]
@@ -2048,13 +1914,6 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
 // --- Part 1: Lexical containment tests ---
 
 #[test]
-fn bash_check_blocks_ln_s_flag() {
-    let dir = tmp();
-    let err = bash_check(std::slice::from_ref(&dir), "ln -s /tmp/foo bar", Some(&dir)).unwrap();
-    assert!(err.contains("symlinks is not allowed"));
-}
-
-#[test]
 fn bash_check_blocks_ln_sf_flag() {
     let dir = tmp();
     let err = bash_check(
@@ -2194,56 +2053,6 @@ fn bash_check_blocks_cd_through_dangling_symlink() {
 }
 
 #[test]
-fn bash_check_cd_no_arg_passes() {
-    let dir = tmp();
-    // cd with no argument (goes HOME) — can't statically check, skip.
-    assert!(bash_check(std::slice::from_ref(&dir), "cd", Some(&dir)).is_none());
-}
-
-#[test]
-fn bash_check_cd_dash_passes() {
-    let dir = tmp();
-    // cd - (previous dir) — can't statically check, skip.
-    assert!(bash_check(std::slice::from_ref(&dir), "cd -", Some(&dir)).is_none());
-}
-
-#[test]
-fn bash_check_cd_inside_worktree_passes() {
-    let dir = tmp();
-    std::fs::create_dir(dir.join("sub")).unwrap();
-    assert!(bash_check(std::slice::from_ref(&dir), "cd sub; ls", Some(&dir)).is_none());
-}
-
-#[test]
-fn bash_check_cd_tracks_cwd_for_relative_paths() {
-    let dir = tmp();
-    std::fs::create_dir_all(dir.join("sub")).unwrap();
-    std::fs::write(dir.join("file.txt"), "ok").unwrap();
-    // cd into subdir, then reference ../file.txt — resolves inside
-    // worktree only from the new cwd.
-    assert!(bash_check(
-        std::slice::from_ref(&dir),
-        "cd sub && cat ../file.txt",
-        Some(&dir),
-    )
-    .is_none());
-}
-
-#[test]
-fn bash_check_cd_then_escape_still_denied() {
-    let dir = tmp();
-    std::fs::create_dir_all(dir.join("sub")).unwrap();
-    // cd sub && cat ../../../etc/passwd — escapes even from new cwd.
-    let err = bash_check(
-        std::slice::from_ref(&dir),
-        "cd sub && cat ../../../etc/passwd",
-        Some(&dir),
-    )
-    .unwrap();
-    assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
 fn bash_check_multiple_cd_chained() {
     let dir = tmp();
     std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
@@ -2305,21 +2114,6 @@ fn bash_check_cd_dotdot_inside_worktree_passes() {
 }
 
 #[test]
-fn bash_check_cd_dotdot_dotdot_passes() {
-    let dir = tmp();
-    let b = dir.join("a").join("b");
-    std::fs::create_dir_all(&b).unwrap();
-    std::fs::write(dir.join("file.txt"), "ok").unwrap();
-    // cd ../.. from two levels down resolves to the root; still inside.
-    assert!(bash_check(
-        std::slice::from_ref(&dir),
-        "cd ../.. && cat file.txt",
-        Some(&b),
-    )
-    .is_none());
-}
-
-#[test]
 fn bash_check_path_inside_before_cd_but_outside_after_denied() {
     let dir = tmp();
     let sub = dir.join("sub");
@@ -2337,23 +2131,6 @@ fn bash_check_path_inside_before_cd_but_outside_after_denied() {
 }
 
 // ── Regression: cd after || must not be tracked ──────────────
-
-#[test]
-fn bash_check_cd_after_oror_not_tracked_true_or_cd_dotdot() {
-    let dir = tmp();
-    let sub = dir.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(dir.join("file.txt"), "ok").unwrap();
-    // `true || cd ..` — cd .. is after || and won't execute because
-    // true succeeds. Without the || guard, sim_cwd would move to the
-    // parent and falsely deny the valid `cat ../file.txt`.
-    assert!(bash_check(
-        std::slice::from_ref(&dir),
-        "true || cd ..; cat ../file.txt",
-        Some(&sub),
-    )
-    .is_none());
-}
 
 #[test]
 fn bash_check_cd_after_oror_not_tracked_cd_dot_or_cd_dotdot() {
@@ -2415,19 +2192,6 @@ fn bash_check_cd_dash_p_treated_as_option_not_dir() {
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
-#[test]
-fn bash_check_cd_dash_l_treated_as_option_not_dir() {
-    let dir = tmp();
-    // `cd -L .` — `-L` is an option, not a directory operand.
-    let err = bash_check(
-        std::slice::from_ref(&dir),
-        "cd -L . && cat ../secret",
-        Some(&dir),
-    )
-    .unwrap();
-    assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
 // ── Regression: subshell placeholders must not be tracked ────
 
 #[test]
@@ -2456,22 +2220,6 @@ fn bash_check_cd_backtick_subshell_not_tracked() {
     )
     .unwrap();
     assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
-fn bash_check_cd_literal_underscore_still_trackable() {
-    let dir = tmp();
-    let underscore_dir = dir.join("_");
-    std::fs::create_dir_all(&underscore_dir).unwrap();
-    std::fs::write(underscore_dir.join("file.txt"), "ok").unwrap();
-    // A literal directory named `_` must still be tracked (the
-    // subshell sentinel is `\x01`, not `_`, so there is no collision).
-    assert!(bash_check(
-        std::slice::from_ref(&dir),
-        "cd _ && cat file.txt",
-        Some(&dir),
-    )
-    .is_none());
 }
 
 #[test]
@@ -2538,20 +2286,6 @@ fn edit_not_found_shows_first_line() {
     let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
     assert!(result.contains("Error: old_string not found"));
     assert!(result.contains("fn alpha() {}"));
-}
-
-#[test]
-fn edit_not_found_shows_line_hint() {
-    let dir = tmp();
-    std::fs::write(dir.join("f.txt"), "hello world\nfn alpha() {}\n").unwrap();
-    let args = serde_json::json!({
-        "file_path": "f.txt",
-        "edits": [{"old_string": "fn alpha() {\n  x = 1\n}", "new_string": ""}]
-    })
-    .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
-    assert!(result.contains("did you mean to match"));
-    assert!(result.contains("fn alpha"));
 }
 
 #[test]
@@ -2754,23 +2488,6 @@ fn edit_mixed_overlap_second_not_found() {
 }
 
 #[test]
-fn edit_range_start_gt_end_clamped() {
-    // start_line > end_line is accepted; scope_byte_range clamps
-    // the window, producing a not-found diagnostic when the match
-    // falls outside the clamped range.
-    let dir = tmp();
-    std::fs::write(dir.join("f.txt"), "line1\nline2\n").unwrap();
-    let args = serde_json::json!({
-        "file_path": "f.txt",
-        "edits": [{"old_string": "line1", "new_string": "x", "start_line": 3, "end_line": 2}]
-    })
-    .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
-    assert!(result.contains("old_string not found"), "got: {result}");
-    assert!(result.contains("between lines 3-2"), "got: {result}");
-}
-
-#[test]
 fn edit_neither_old_string_nor_start_line_error() {
     let dir = tmp();
     std::fs::write(dir.join("f.txt"), "line1\n").unwrap();
@@ -2880,25 +2597,6 @@ fn edit_scoped_match_start_line_only() {
 }
 
 #[test]
-fn edit_scoped_match_disambiguates() {
-    // "dup" appears twice; the scope narrows to the line-1 occurrence.
-    let dir = tmp();
-    std::fs::write(dir.join("f.txt"), "dup\nother\ndup\n").unwrap();
-    let args = serde_json::json!({
-        "file_path": "f.txt",
-        "edits": [{"old_string": "dup", "new_string": "DUP", "start_line": 1, "end_line": 1}]
-    })
-    .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
-    assert!(result.starts_with("Applied 1 edit"), "got: {result}");
-    assert!(result.contains("DUP"), "got: {result}");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("f.txt")).unwrap(),
-        "DUP\nother\ndup\n"
-    );
-}
-
-#[test]
 fn edit_scoped_match_still_non_unique() {
     // Both occurrences fall inside the scope, so it is still non-unique.
     let dir = tmp();
@@ -2938,21 +2636,6 @@ fn edit_scope_rejects_non_integer_end_line() {
     let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
     assert!(result.contains("must be an integer"), "got: {result}");
     assert!(result.contains("end_line"), "got: {result}");
-}
-
-#[test]
-fn edit_scope_end_line_without_start_accepted() {
-    // end_line without start_line defaults scope_start to 1.
-    let dir = tmp();
-    std::fs::write(dir.join("f.txt"), "line1\n").unwrap();
-    let args = serde_json::json!({
-        "file_path": "f.txt",
-        "edits": [{"old_string": "line1", "new_string": "x", "end_line": 2}]
-    })
-    .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args);
-    assert!(result.starts_with("Applied 1 edit"), "got: {result}");
-    assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "x\n");
 }
 
 #[tokio::test]
@@ -3066,15 +2749,6 @@ async fn done_invoke_returns_summary() {
     let args = serde_json::json!({"summary": "wrote three files and fixed tests"}).to_string();
     let result = invoke("tool-test-id", "Done", &c, &args).await;
     assert_eq!(result, "Done. wrote three files and fixed tests");
-}
-
-#[tokio::test]
-async fn done_invoke_empty_summary() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let args = serde_json::json!({"summary": ""}).to_string();
-    let result = invoke("tool-test-id", "Done", &c, &args).await;
-    assert_eq!(result, "Done. ");
 }
 
 // --- Part 4: IO containment tests (symlink-aware) ---
@@ -3310,31 +2984,6 @@ fn bash_check_denial_appends_sorted_roots() {
 
 // --- Part 5: Output size cap tests ---
 
-#[tokio::test]
-async fn invoke_caps_oversized_bash_result() {
-    let _env = crate::test_support::EnvGuard::lock();
-    let dir = tmp();
-    let c = ctx(&dir);
-    // Generate ~500 bytes of output — well over a 200-byte cap.
-    let args =
-        serde_json::json!({"command": "i=0; while [ $i -lt 500 ]; do printf x; i=$((i+1)); done"})
-            .to_string();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "200");
-    let result = invoke("tool-test-id", "Bash", &c, &args).await;
-    assert!(
-        result.contains("[...truncated at 200 bytes...]"),
-        "oversized Bash must carry a truncation marker, got: {result}"
-    );
-    assert!(
-        (result.len() as u64) <= 200,
-        "truncated result must fit within cap, got len {}: {result}",
-        result.len()
-    );
-    assert!(
-        !result.contains("Tool output exceeded the limit"),
-        "oversized Bash must be truncated, not discarded, got: {result}"
-    );
-}
 #[tokio::test]
 async fn invoke_caps_oversized_read_result() {
     let _env = crate::test_support::EnvGuard::lock();

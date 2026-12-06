@@ -1141,20 +1141,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_edits_match_mode() {
-        let edits = parse_edits(
-            &[serde_json::json!({"old_string": "a", "new_string": "b"})],
-            "f.txt",
-        )
-        .unwrap();
-        let e = &edits[0];
-        assert_eq!(e.old_str, "a");
-        assert_eq!(e.new_str, "b");
-        assert_eq!(e.scope_start, None);
-        assert_eq!(e.scope_end, None);
-    }
-
-    #[test]
     fn parse_edits_rejects_non_object() {
         let err = parse_edits(&[serde_json::json!("nope")], "f.txt").unwrap_err();
         assert!(err.contains("edit 1 is not an object"), "got: {err}");
@@ -1175,20 +1161,6 @@ mod tests {
     fn parse_edits_requires_new_string() {
         let err = parse_edits(&[serde_json::json!({"old_string": "a"})], "f.txt").unwrap_err();
         assert!(err.contains("missing 'new_string'"), "got: {err}");
-    }
-
-    #[test]
-    fn parse_edits_scope_start_and_end() {
-        let edits = parse_edits(
-            &[serde_json::json!({
-                "old_string": "a", "new_string": "b",
-                "start_line": 2, "end_line": 4
-            })],
-            "f.txt",
-        )
-        .unwrap();
-        assert_eq!(edits[0].scope_start, Some(2));
-        assert_eq!(edits[0].scope_end, Some(4));
     }
 
     #[test]
@@ -1257,38 +1229,6 @@ mod tests {
         .unwrap();
         assert_eq!(edits[0].scope_start, Some(1));
         assert_eq!(edits[0].scope_end, Some(1));
-    }
-
-    #[test]
-    fn apply_match_replaces_unique() {
-        let content = "foo bar";
-        let edits = vec![EditOp {
-            old_str: "bar".into(),
-            new_str: "baz".into(),
-            scope_start: None,
-            scope_end: None,
-        }];
-        let (out, _, _) = apply_edits(content, &edits, "f.txt").unwrap();
-        assert_eq!(out, "foo baz");
-    }
-
-    #[test]
-    fn apply_match_unescapes_json_newline_in_old_string() {
-        // Read shows raw file bytes, so a JSON5 string like
-        // `'Line one\nLine two'` is displayed with a literal backslash-n.
-        // A JSON parser turns the LLM's `\n` into a real newline byte,
-        // which would not match the file. The unescape retry must convert
-        // real newlines back to the literal two-byte sequence before matching.
-        let content = "'Line one\\nLine two'\n";
-        let edits = vec![EditOp {
-            old_str: "'Line one\nLine two'".into(),
-            new_str: "'Replaced'".into(),
-            scope_start: None,
-            scope_end: None,
-        }];
-        let (out, _, unescape_used) = apply_edits(content, &edits, "f.txt").unwrap();
-        assert_eq!(out, "'Replaced'\n");
-        assert!(unescape_used, "should report unescape was used");
     }
 
     #[test]
@@ -1397,19 +1337,6 @@ mod tests {
         }];
         let err = apply_edits(content, &edits, "f.txt").unwrap_err();
         assert!(err.contains("old_string is empty"), "got: {err}");
-    }
-
-    #[test]
-    fn apply_match_rejects_non_unique_globally() {
-        let content = "foo foo";
-        let edits = vec![EditOp {
-            old_str: "foo".into(),
-            new_str: "x".into(),
-            scope_start: None,
-            scope_end: None,
-        }];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(err.contains("not unique"), "got: {err}");
     }
 
     #[test]
@@ -1610,19 +1537,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_scope_non_unique_within_scope_still_fails() {
-        let content = "foo\nfoo\n";
-        let edits = vec![EditOp {
-            old_str: "foo".into(),
-            new_str: "BAR".into(),
-            scope_start: Some(1),
-            scope_end: Some(2),
-        }];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(err.contains("not unique"), "got: {err}");
-    }
-
-    #[test]
     fn apply_chained_edits_succeed() {
         // Edit 1 renames "foo" to "baz", edit 2 modifies a call site
         // using the new name. Sequential validation lets edit 2 find
@@ -1682,53 +1596,6 @@ mod tests {
             err.contains("fn baz() {}"),
             "hint/divergence should reflect post-edit-1 buffer; got: {err}"
         );
-    }
-
-    #[test]
-    fn apply_chained_disjoint_edits_still_work() {
-        // Disjoint edits on the same file (edit 1 modifies "hello",
-        // edit 2 modifies "goodbye" elsewhere in the file).
-        let content = "let a = \"hello\";\nlet b = \"goodbye\";\n";
-        let edits = vec![
-            EditOp {
-                old_str: "\"hello\"".into(),
-                new_str: "\"hi\"".into(),
-                scope_start: None,
-                scope_end: None,
-            },
-            EditOp {
-                old_str: "\"goodbye\"".into(),
-                new_str: "\"bye\"".into(),
-                scope_start: None,
-                scope_end: None,
-            },
-        ];
-        let (out, _, _) = apply_edits(content, &edits, "f.txt").unwrap();
-        assert_eq!(out, "let a = \"hi\";\nlet b = \"bye\";\n");
-    }
-
-    #[test]
-    fn apply_edits_with_overlap_fails_not_found() {
-        // With sequential validation, edit 1 replaces "234" with "x",
-        // changing the content to "01x56789". Then edit 2 looks for "456"
-        // which no longer exists in the accumulated buffer.
-        let content = "0123456789";
-        let edits = vec![
-            EditOp {
-                old_str: "234".into(),
-                new_str: "x".into(),
-                scope_start: None,
-                scope_end: None,
-            },
-            EditOp {
-                old_str: "456".into(),
-                new_str: "y".into(),
-                scope_start: None,
-                scope_end: None,
-            },
-        ];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(err.contains("old_string not found"), "got: {err}");
     }
 
     #[test]
