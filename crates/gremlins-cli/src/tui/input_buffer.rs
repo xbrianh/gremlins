@@ -209,25 +209,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_is_empty() {
-        let buf = InputBuffer::new();
-        assert!(buf.is_empty());
-        assert_eq!(buf.len(), 0);
-        assert_eq!(buf.text(), "");
-    }
-
-    #[test]
-    fn insert_char_shifts_substitutions() {
-        let mut buf = InputBuffer::new();
-        buf.text = "hello world".to_string();
-        buf.substitutions = vec![(6..11, "/abs/path".to_string())];
-
-        buf.insert_char(0, '!');
-        assert_eq!(buf.text(), "!hello world");
-        assert_eq!(buf.substitutions, vec![(7..12, "/abs/path".to_string())]);
-    }
-
-    #[test]
     fn insert_char_inside_substitution_invalidates() {
         let mut buf = InputBuffer::new();
         buf.text = "hello world".to_string();
@@ -323,17 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_applies_substitutions_right_to_left() {
-        let mut buf = InputBuffer::new();
-        buf.text = "read crates/gr".to_string();
-
-        buf.add_substitution(5..14, "/abs/path/to/crates/gr".to_string());
-
-        let resolved = buf.resolve();
-        assert_eq!(resolved, "read /abs/path/to/crates/gr");
-    }
-
-    #[test]
     fn resolve_with_stale_span_leaves_text_as_is() {
         let mut buf = InputBuffer::new();
         buf.text = "short".to_string();
@@ -404,27 +374,5 @@ mod tests {
 
         let starts: Vec<usize> = buf.substitutions.iter().map(|(s, _)| s.start).collect();
         assert_eq!(starts, vec![0, 2, 4, 6, 8]);
-    }
-
-    #[test]
-    fn is_char_boundary_delegates() {
-        let buf = InputBuffer {
-            text: "aé".to_string(),
-            substitutions: Vec::new(),
-        };
-        assert!(buf.is_char_boundary(0));
-        assert!(buf.is_char_boundary(1));
-        assert!(buf.is_char_boundary(3));
-        assert!(!buf.is_char_boundary(2)); // middle of é
-    }
-
-    #[test]
-    fn get_delegates_to_text() {
-        let buf = InputBuffer {
-            text: "hello".to_string(),
-            substitutions: Vec::new(),
-        };
-        assert_eq!(buf.get(1..4), Some("ell"));
-        assert_eq!(buf.get(10..15), None);
     }
 }

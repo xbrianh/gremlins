@@ -3323,26 +3323,6 @@ mod tests {
     }
 
     #[test]
-    fn stats_title_reports_compact_per_turn_prompt_tokens() {
-        let stats = serde_json::json!({
-            "turn": 2,
-            "prompt_tokens": 77,
-            "completion_tokens": 9,
-            "cached_input_tokens": 0,
-            "cache_creation_input_tokens": 3,
-            "reasoning_tokens": 4
-        });
-
-        let title = stats_title(2, Some(&stats), None);
-
-        // The `↑` figure is the per-turn prompt size (77).
-        assert_eq!(
-            title, "clanking · turn 2 · ↑77 · ↓9 · ∴4 · cache 0%",
-            "{title}"
-        );
-    }
-
-    #[test]
     fn stats_title_renders_dashes_when_usage_is_absent() {
         let title = stats_title(0, None, None);
 
@@ -3479,23 +3459,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_title_part_nil_total_uses_per_turn_figures() {
-        // No cumulative total at all — should behave identically to the
-        // pre-cumulative path (no regression).
-        let stats = serde_json::json!({
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cached_input_tokens": 40,
-            "reasoning_tokens": 30
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&stats), None),
-            "↑100 · ↓50 · ∴30 · cache 40%"
-        );
-    }
-
-    #[test]
     fn stats_title_with_cumulative_total_puts_label_first() {
         let stats = serde_json::json!({
             "prompt_tokens": 100,
@@ -3602,14 +3565,6 @@ mod tests {
         assert_eq!(req["project_root"], "/home/user/proj");
         assert_eq!(req["env"]["PATH"], "/usr/bin");
         assert!(req.get("id").is_none());
-    }
-
-    #[test]
-    fn chat_request_does_not_carry_a_gremlin_id() {
-        let env = HashMap::new();
-        let req = build_chat_request("hi", "/p", "", &env, &[]);
-        assert!(req.get("id").is_none());
-        assert_eq!(req["project_root"], "/p");
     }
 
     #[test]

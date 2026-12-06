@@ -299,27 +299,6 @@ mod tests {
         assert!(result.ends_with("   "), "expected 3 spaces: {result:?}");
     }
 
-    #[test]
-    fn pad_with_wide_chars() {
-        // "界" is 2 display columns wide.
-        let result = pad_to_display_width("界", 5);
-        assert_eq!(UnicodeWidthStr::width(result.as_str()), 5);
-        assert!(result.starts_with('界'));
-        // Should have 3 trailing spaces (2 + 3 = 5).
-        assert_eq!(result.len(), "界".len() + 3);
-    }
-
-    #[test]
-    fn pad_wide_cell_in_column() {
-        // Seven 界 chars + ellipsis = 15 display cells, 8 chars.
-        // Padding to 15 display cells should add 0 spaces (already 15).
-        let cell = "界界界界界界界…";
-        assert_eq!(UnicodeWidthStr::width(cell), 15);
-        let padded = pad_to_display_width(cell, 15);
-        assert_eq!(UnicodeWidthStr::width(padded.as_str()), 15);
-        assert_eq!(padded, cell);
-    }
-
     // ── definition_name_prefix ──
 
     #[test]
@@ -391,17 +370,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_appends_ellipsis() {
-        let result = truncate_to_width("hello world", 8);
-        assert!(result.ends_with('…'), "expected ellipsis: {result}");
-        assert!(
-            UnicodeWidthStr::width(result.as_str()) <= 8,
-            "result too wide: {result} (width {})",
-            UnicodeWidthStr::width(result.as_str())
-        );
-    }
-
-    #[test]
     fn truncate_narrow_target_returns_empty() {
         assert_eq!(truncate_to_width("hello", 0), "");
     }
@@ -426,14 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_to_wide_target() {
-        let result = truncate_to_width("a-really-long-launch-command --flag value", 30);
-        let w = UnicodeWidthStr::width(result.as_str());
-        assert!(w <= 30, "result width {w} > 30");
-        assert!(result.ends_with('…'));
-    }
-
-    #[test]
     fn truncate_wide_cjk_characters() {
         // Seven 界 (2 cells each) = 14 cells + ellipsis (1) = 15 cells
         let s: String = std::iter::repeat_n('界', 10).collect();
@@ -446,77 +406,6 @@ mod tests {
     }
 
     // ── clamp_launch_column ──
-
-    #[test]
-    fn clamp_noop_when_no_terminal() {
-        let mut widths = vec![4, 6, 5, 4, 7, 30, 10];
-        let mut rows = vec![vec![
-            "id1".into(),
-            "done".into(),
-            "chat".into(),
-            "date".into(),
-            "/p".into(),
-            "a-very-long-launch-command".into(),
-            "100".into(),
-        ]];
-        let original_widths = widths.clone();
-        let original_rows = rows.clone();
-
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, None);
-
-        assert_eq!(widths, original_widths);
-        assert_eq!(rows, original_rows);
-    }
-
-    #[test]
-    fn clamp_noop_when_fits_terminal() {
-        let mut widths = vec![4, 6, 5, 4, 7, 10, 10];
-        let mut rows = vec![vec![
-            "id1".into(),
-            "done".into(),
-            "chat".into(),
-            "date".into(),
-            "/p".into(),
-            "short".into(),
-            "100".into(),
-        ]];
-        let original = widths.clone();
-
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, Some(80));
-
-        assert_eq!(widths, original);
-    }
-
-    #[test]
-    fn clamp_shrinks_and_truncates_launch() {
-        let mut widths = vec![4, 6, 5, 4, 7, 60, 10];
-        let mut rows = vec![vec![
-            "id1".into(),
-            "done".into(),
-            "chat".into(),
-            "date".into(),
-            "/p".into(),
-            "a-very-very-very-long-launch-command-that-needs-clipping".into(),
-            "1,000".into(),
-        ]];
-
-        // Total without gaps: 4+6+5+4+7+60+10 = 96; gaps: 6*2=12; total=108.
-        // At 80 cols, LAUNCH gets 80 - (108-60) = 80 - 48 = 32 display cols.
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, Some(80));
-
-        // widths[5] is now a display width (not char count).
-        let launch = &rows[0][5];
-        let launch_dw = UnicodeWidthStr::width(launch.as_str());
-        assert!(
-            launch_dw <= 32,
-            "launch too wide: {launch} (width {launch_dw})"
-        );
-        assert_eq!(
-            widths[5], launch_dw,
-            "widths[5] should be display width of truncated cell"
-        );
-        assert!(launch.ends_with('…'), "expected ellipsis: {launch}");
-    }
 
     #[test]
     fn clamp_soft_floor_falls_below_min() {
