@@ -32,6 +32,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
         live_executions: EXECUTIONS.get_or_init(HashMap::new),
         watch_selection: None,
         watch_following: None,
+        watch_tree: None,
         watch_follow_error: None,
         completion_preview: None,
         history_search: None,

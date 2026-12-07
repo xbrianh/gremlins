@@ -25,7 +25,9 @@ mod protocol;
 mod render_context;
 pub mod screen;
 mod screen_app;
+mod stage_tree;
 mod stream_pane;
+mod text;
 pub mod theme;
 pub mod widgets;
 
@@ -35,6 +37,8 @@ mod attachment_replay_tests;
 mod identity_tests;
 #[cfg(test)]
 mod task_tests;
+#[cfg(test)]
+mod watch_tree_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -785,8 +789,12 @@ fn abort_watch_follow(session: &Arc<DaemonSession>, handle: &mut Option<u64>) {
     }
 }
 
-/// Close the watch stream pane: release the follow socket and clear the
-/// rendered log tail.
+/// Route Watch navigation without changing run-selection semantics.
+fn move_watch_cursor(app: &mut App, delta: i32) {
+    app.watch_cursor_move(delta);
+}
+
+/// Close the watch stream pane: release the follow socket and clear the log tail.
 fn close_watch_follow<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
@@ -795,6 +803,7 @@ fn close_watch_follow<B: ratatui::backend::Backend>(
 ) {
     abort_watch_follow(session, watch_follow_handle);
     app.watch_following = None;
+    app.watch_tree = None;
     app.watch_follow_error = None;
     live_area.clear_watch_stream();
 }
@@ -869,6 +878,13 @@ fn handle_store_result<B: ratatui::backend::Backend>(
                 app.ensure_watch_selection();
             }
         }
+        store_queries::ResultEvent::WatchDefinition {
+            subscription,
+            id,
+            definition,
+        } => {
+            app.apply_watch_definition(*watch_follow_handle == Some(subscription), &id, definition);
+        }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
                 transcript.push_transcript_block(lines)
@@ -903,6 +919,7 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     id: String,
     watch_follow_handle: &mut Option<u64>,
     watch_follow_selector: &mut Option<(u64, Target)>,
+    store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
 ) {
     let execution = app.live_executions.get(&id).cloned();
     let Some(id) = app.watch_run_id(&id).map(str::to_owned) else {
@@ -910,6 +927,7 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
     };
     close_watch_follow(app, live_area, session, watch_follow_handle);
     app.watch_following = Some(id.clone());
+    app.watch_tree = Some(stage_tree::StageTree::new(id.clone()));
     if let Some(view) = live_area.runs_view_mut() {
         view.watch_pending = true;
         view.watch_execution = execution.clone();
@@ -923,6 +941,7 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
         (*selector).clone(),
         1000,
     );
+    store_queries::fetch_watch_definition(store_tx, subscription, id);
     *watch_follow_handle = Some(subscription);
     *watch_follow_selector = Some((subscription, selector));
 }
@@ -964,6 +983,9 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
         return;
     }
     app.observe_lifecycle_frame(frame);
+    if let Some(tree) = &mut app.watch_tree {
+        tree.observe(frame);
+    }
     live_area.push_watch_line(frame.to_string());
 }
 
@@ -1707,6 +1729,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     selected,
                                     &mut watch_follow_handle,
                                     &mut watch_follow_selector,
+                                    &store_tx,
                                 ).await;
                             }
                         }
@@ -1736,6 +1759,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         selected,
                                         &mut watch_follow_handle,
                                         &mut watch_follow_selector,
+                                        &store_tx,
                                     ).await;
                                 }
                                 WatchKeyAction::ExitToChat => {
@@ -2224,13 +2248,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
-                            app.watch_move(1);
+                            move_watch_cursor(&mut app, 1);
                         }
                         KeyCode::Char('k')
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
-                            app.watch_move(-1);
+                            move_watch_cursor(&mut app, -1);
                         }
                         KeyCode::Char('s')
                             if key.modifiers.is_empty()
@@ -2297,7 +2321,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             if app.screen == Screen::Runs {
-                                app.watch_move(-1);
+                                move_watch_cursor(&mut app, -1);
                             } else if app.screen.is_chat() {
                                 if let Some(entry) = app.history_up().map(|s| s.to_string()) {
                                     app.replace_input(&entry);
@@ -2316,7 +2340,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             if app.screen == Screen::Runs {
-                                app.watch_move(1);
+                                move_watch_cursor(&mut app, 1);
                             } else if app.screen.is_chat() && app.history_cursor.is_some() {
                                 let entry = app.history_down().unwrap_or("").to_string();
                                 app.replace_input(&entry);

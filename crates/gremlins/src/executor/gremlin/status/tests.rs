@@ -381,6 +381,73 @@ fn definition_bytes_revision_is_authoritative_and_legacy_is_exact() {
     }
 }
 
+#[tokio::test]
+async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
+    use crate::definition::{ExecutorStage, GremlinDefinition};
+
+    let _sandbox = Sandbox::new();
+    let store = create("gr-snapshot", json!({}));
+    let saved = json!({
+        "name": "saved", "default_model": "cmd/true",
+        "stages": [
+            {"name": "inspect", "type": "sequence", "body": [
+                {"name": "plan", "type": "exec", "options": {"cmds": ["true"]}},
+                {"name": "investigate", "type": "exec", "options": {"cmds": ["true"]}}
+            ]},
+            {"name": "publish", "type": "exec", "options": {"cmds": ["true"]}}
+        ]
+    });
+    store
+        .initialize_definition(&serde_json::to_vec(&saved).unwrap())
+        .unwrap();
+    store
+        .open("definition.json", BlobMode::Write)
+        .unwrap()
+        .write_all(b"stale")
+        .unwrap();
+    let gremlin = Gremlin::from("gr-snapshot").unwrap();
+    let before = store.state_tree();
+    let mut definition = gremlin.definition_snapshot().unwrap();
+    assert_eq!(definition.name(), "saved");
+    let inspect = definition.next_stage().await.unwrap();
+    assert_eq!(inspect.name(), "inspect");
+    assert_eq!(inspect.stage_type(), "sequence");
+    let expanded = definition.to_expanded_json();
+    assert_eq!(expanded["stages"][0]["body"][0]["name"], "plan");
+    assert_eq!(expanded["stages"][0]["body"][1]["name"], "investigate");
+    assert_eq!(definition.next_stage().await.unwrap().name(), "publish");
+    assert!(matches!(
+        definition.next_stage().await.unwrap(),
+        ExecutorStage::Done
+    ));
+    assert_eq!(
+        gremlin
+            .definition_snapshot()
+            .unwrap()
+            .next_stage()
+            .await
+            .unwrap()
+            .name(),
+        "inspect"
+    );
+    assert_eq!(store.state_tree(), before);
+}
+
+#[test]
+fn definition_snapshot_rejects_corrupt_saved_bytes() {
+    let _sandbox = Sandbox::new();
+    let store = create("gr-corrupt-snapshot", json!({}));
+    store.initialize_definition(b"not a definition").unwrap();
+    let gremlin = Gremlin::from("gr-corrupt-snapshot").unwrap();
+    assert_eq!(gremlin.definition_bytes().unwrap(), b"not a definition");
+    let error = gremlin.definition_snapshot().unwrap_err();
+    assert!(matches!(
+        error,
+        crate::executor::gremlin::DefinitionSnapshotError::Parse(_)
+    ));
+    assert!(error.to_string().starts_with("failed to parse definition:"));
+}
+
 #[test]
 fn definition_errors_preserve_caller_specific_context() {
     for (error, persisted) in [

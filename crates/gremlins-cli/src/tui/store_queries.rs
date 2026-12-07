@@ -26,10 +26,38 @@ pub(super) enum ResultEvent {
         selector: Target,
         executions: Vec<super::render_context::LiveExecution>,
     },
+    WatchDefinition {
+        subscription: u64,
+        id: String,
+        definition: Result<Box<gremlins::definition::StaticDefinition>, String>,
+    },
     Output {
         target: Target,
         lines: Vec<String>,
     },
+}
+
+pub(super) fn fetch_watch_definition(
+    sender: &mpsc::UnboundedSender<ResultEvent>,
+    subscription: u64,
+    id: String,
+) {
+    let sender = sender.clone();
+    tokio::task::spawn_blocking(move || {
+        let definition = store_read("watch definition", || {
+            Gremlin::from(&id)
+                .map_err(|error| error.to_string())?
+                .definition_snapshot()
+                .map(Box::new)
+                .map_err(|error| error.to_string())
+        })
+        .and_then(|result| result);
+        let _ = sender.send(ResultEvent::WatchDefinition {
+            subscription,
+            id,
+            definition,
+        });
+    });
 }
 
 pub(super) fn fetch_runs(sender: &mpsc::UnboundedSender<ResultEvent>, generation: u64) {

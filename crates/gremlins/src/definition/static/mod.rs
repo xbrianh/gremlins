@@ -224,6 +224,11 @@ impl StaticDefinition {
         }
     }
 
+    /// The expanded, ordered stages of this definition.
+    pub fn stages(&self) -> &[StageSpec] {
+        &self.stages
+    }
+
     /// The clean commands to run during `gremlins clean`.
     pub fn clean_cmds(&self) -> &[String] {
         &self.clean_cmds

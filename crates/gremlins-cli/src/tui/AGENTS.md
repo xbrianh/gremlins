@@ -85,7 +85,7 @@ reissuing `/log` selects the latest attempt after a resume.
 
 ## Conversation and Input Rules
 
-- **Selection is passive.** Watch → Up/Down → Enter selects a conversation. Highlighting rows and toggling an inline pane do not change the selected conversation or send commands.
+- **Selection is passive.** Watch → Up/Down → Enter selects a conversation. Ctrl-O opens/closes the selected run's inline follow: its stage tree replaces the run table, with pending/running/done status and a ▶ on the deepest running stage. Direct fork children appear beneath their parallel stage without expanding their stages. While following, Up/Down moves a path-stable stage cursor, independently of the running marker; without a follow it moves between runs. The stream still shows the whole run regardless of the cursor. Esc closes the pane first; Ctrl-W retains its existing behavior. Neither the cursor nor the pane changes input routing or sends run controls. Definition-load failures leave a root-only tree and show an error in the stream header.
 - **Targets are identities.** `Target::Run` aggregates a run's invocations; `Target::Invocation` selects one exact `stage_run_id`. Exact viewers reject siblings and never follow a replacement merely because the stage name matches.
 - **Session chat remains background-owned.** Its live subscription is independent of the selected-target watch. Returning through Watch Enter reuses session chat rather than opening duplicate output readers.
 - **Output is not input capability.** Tagged agent events may identify an execution and enable the composer as a UI hint. `DaemonSession::input()` still validates the exact execution; stale executions, unsupported backends, and competing controllers can reject binding.

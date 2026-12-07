@@ -32,6 +32,31 @@ impl std::fmt::Display for DefinitionReadError {
     }
 }
 
+/// Failure to read or parse a saved definition snapshot.
+#[derive(Debug)]
+pub enum DefinitionSnapshotError {
+    Read(DefinitionReadError),
+    Parse(crate::definition::DefinitionError),
+}
+
+impl std::fmt::Display for DefinitionSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => error.fmt(f),
+            Self::Parse(error) => write!(f, "failed to parse definition: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DefinitionSnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => Some(error),
+            Self::Parse(error) => Some(error),
+        }
+    }
+}
+
 pub(crate) fn definition_bytes_from_store(
     store: &dyn StateStore,
 ) -> Result<Vec<u8>, DefinitionReadError> {

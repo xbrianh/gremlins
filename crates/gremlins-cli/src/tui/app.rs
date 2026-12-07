@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use gremlins::definition::StaticDefinition;
 use gremlins::events::CorrId;
 use gremlins::executor::gremlin::RunListing;
 
@@ -92,6 +93,7 @@ pub struct App {
     pub watch_selection: Option<String>,
     /// Gremlin whose inline watch stream pane is open, if any.
     pub watch_following: Option<String>,
+    pub watch_tree: Option<super::stage_tree::StageTree>,
     /// Error from the current watch follow, if the dedicated socket died
     /// while the run is still reported as running.
     pub watch_follow_error: Option<String>,
@@ -187,6 +189,7 @@ impl App {
             conversations: Conversations::default(),
             watch_selection: None,
             watch_following: None,
+            watch_tree: None,
             watch_follow_error: None,
             input_history: Vec::new(),
             history_cursor: None,
@@ -601,6 +604,36 @@ impl App {
             .unwrap_or(true);
         if stale {
             self.watch_selection = Some(ids[0].clone());
+        }
+    }
+
+    pub fn apply_watch_definition(
+        &mut self,
+        subscription_ok: bool,
+        id: &str,
+        result: Result<Box<StaticDefinition>, String>,
+    ) {
+        if !subscription_ok || self.watch_following.as_deref() != Some(id) {
+            return;
+        }
+        if let Some(tree) = &mut self.watch_tree {
+            match result {
+                Ok(definition) => tree.load(&definition),
+                Err(error) => {
+                    tree.fail_load();
+                    self.watch_follow_error = Some(error);
+                }
+            }
+        }
+    }
+
+    pub fn watch_cursor_move(&mut self, delta: i32) {
+        if self.watch_following.is_some() {
+            if let Some(tree) = &mut self.watch_tree {
+                tree.move_cursor(delta);
+            }
+        } else {
+            self.watch_move(delta);
         }
     }
 

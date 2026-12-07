@@ -1,0 +1,256 @@
+use super::*;
+use gremlins::{definition::StaticDefinition, executor::gremlin::Gremlin};
+use ratatui::backend::TestBackend;
+use serde_json::{json, Value};
+use std::{fs, process::Command, time::Duration};
+use tokio::{io::BufReader, net::UnixListener};
+
+type TestArea = LiveArea<TestBackend>;
+
+fn definition_bytes() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "__gremlins_expanded__": true, "name":"saved", "default_model":"cmd/true",
+        "stages":[
+            {"name":"inspect", "type":"sequence", "body":[
+                {"name":"plan", "type":"exec", "options":{"cmds":["true"]}},
+                {"name":"investigate", "type":"exec", "options":{"cmds":["true"]}}
+            ]},
+            {"name":"publish", "type":"agent", "options":{"prompt":"Publish"}}
+        ]
+    }))
+    .unwrap()
+}
+
+fn fixture() -> (App, TestArea) {
+    let mut app = App::new();
+    app.on_run_started("run".into(), "saved".into(), String::new());
+    app.on_run_started("other".into(), "saved".into(), String::new());
+    app.show_runs();
+    app.watch_selection = Some("run".into());
+    app.watch_following = Some("run".into());
+    app.watch_tree = Some(stage_tree::StageTree::new("run".into()));
+    let mut live = LiveArea::with_backend(TestBackend::new(120, 40), 120, 40);
+    live.show_runs();
+    (app, live)
+}
+
+fn rendered(app: &App, live: &mut TestArea) -> String {
+    screen_app::compose(live, app, None).unwrap();
+    live.backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn frame(stage: &str, event: Value) -> Value {
+    json!({"ts":1,"seq":1,"corr_id":format!("r:run:s:{stage}:x:inv:y:exec"),"event":event})
+}
+
+#[test]
+fn down_moves_stage_cursor_only_while_following_and_stream_remains_run_wide() {
+    let (mut app, mut live) = fixture();
+    app.watch_tree
+        .as_mut()
+        .unwrap()
+        .load(&StaticDefinition::deserialize_owned(&definition_bytes()).unwrap());
+    move_watch_cursor(&mut app, 1); // Down dispatches to the stage cursor.
+    assert_eq!(app.watch_selection.as_deref(), Some("run"));
+    assert_eq!(
+        app.watch_tree.as_ref().unwrap().cursor,
+        stage_tree::RowKey::Stage("inspect".into())
+    );
+    let boundary = frame(
+        "publish",
+        json!({"type":"stage_boundary","stage":"publish","stage_run_id":"inv","stage_type":"exec","active":true}),
+    );
+    apply_watch_frame(&mut app, &mut live, &boundary, 7, &Some(7));
+    assert_eq!(
+        app.watch_tree.as_ref().unwrap().cursor,
+        stage_tree::RowKey::Stage("inspect".into())
+    );
+    assert_eq!(
+        app.watch_tree.as_ref().unwrap().current_stage(),
+        Some("publish")
+    );
+    let output = frame(
+        "publish",
+        json!({"type":"stream_chunk","text":"publish output outside cursor\n"}),
+    );
+    apply_watch_frame(&mut app, &mut live, &output, 7, &Some(7));
+    let before = rendered(&app, &mut live);
+    assert!(before.contains("publish output outside cursor"), "{before}");
+    move_watch_cursor(&mut app, 1);
+    let after = rendered(&app, &mut live);
+    assert!(after.contains("publish output outside cursor"), "{after}");
+    assert_eq!(after.matches("publish output outside cursor").count(), 1);
+    assert_eq!(app.watch_selection.as_deref(), Some("run"));
+    app.watch_following = None;
+    app.watch_tree = None;
+    let ids = app.watch_ids();
+    app.watch_selection = Some(ids[0].clone());
+    move_watch_cursor(&mut app, 1);
+    assert_eq!(app.watch_selection.as_ref(), Some(&ids[1]));
+}
+
+#[test]
+fn saved_definition_and_store_result_ownership() {
+    const CHILD: &str = "GREMLINS_WATCH_TREE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let completed = root.path().join("completed");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tui::watch_tree_tests::saved_definition_and_store_result_ownership",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && completed.is_file(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), store_results())
+            .await
+            .unwrap();
+    });
+    fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
+}
+
+async fn session() -> (Arc<DaemonSession>, tokio::task::JoinHandle<()>) {
+    use gremlins::executor::socket;
+    let root = gremlins::config::state_root();
+    let control = UnixListener::bind(socket::socket_path(&root)).unwrap();
+    let listener = UnixListener::bind(socket::session_socket_path(&root, "tree-owner")).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = control.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let version = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+        assert_eq!(version["op"], "version");
+        socket::write_json_line(reader.get_mut(), &json!({"version":gremlins::VERSION}))
+            .await
+            .unwrap();
+        let create = socket::read_json_line(&mut reader).await.unwrap().unwrap();
+        socket::write_json_line(reader.get_mut(), &json!({"type":"session_created","req_id":create["req_id"],"session_id":"tree-owner","chat_run_id":"reserved"})).await.unwrap();
+        let (_stream, _) = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    (
+        Arc::new(DaemonSession::connect(false).await.unwrap()),
+        server,
+    )
+}
+
+async fn store_results() {
+    gremlins::config::init_global().unwrap();
+    let root = gremlins::config::state_root();
+    let dir = root.join("gr-tree-0001");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("state.json"), json!({"id":"gr-tree"}).to_string()).unwrap();
+    fs::write(dir.join("definition.json"), definition_bytes()).unwrap();
+    let saved = Gremlin::from("gr-tree")
+        .unwrap()
+        .definition_snapshot()
+        .unwrap();
+    let (session, server) = session().await;
+    let (mut app, mut live) = fixture();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut pending = false;
+    let mut seeds = watch_seed::WatchSeeds::default();
+    let mut handle = Some(8);
+    let mut apply = |app: &mut App,
+                     live: &mut TestArea,
+                     handle: &mut Option<u64>,
+                     subscription,
+                     id: &str,
+                     definition| {
+        handle_store_result(
+            store_queries::ResultEvent::WatchDefinition {
+                subscription,
+                id: id.into(),
+                definition,
+            },
+            app,
+            live,
+            &session,
+            handle,
+            &tx,
+            &mut pending,
+            0,
+            &mut seeds,
+        );
+    };
+    apply(
+        &mut app,
+        &mut live,
+        &mut handle,
+        8,
+        "run",
+        Ok(Box::new(saved)),
+    );
+    assert_eq!(
+        app.watch_tree
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.depth))
+            .collect::<Vec<_>>(),
+        [
+            ("", 0),
+            ("inspect", 1),
+            ("inspect.plan", 2),
+            ("inspect.investigate", 2),
+            ("publish", 1)
+        ]
+    );
+    for (following, current) in [
+        (None, None),
+        (Some("other"), Some(8)),
+        (Some("run"), Some(9)),
+    ] {
+        app.watch_following = following.map(str::to_owned);
+        app.watch_tree = following.map(|id| stage_tree::StageTree::new(id.into()));
+        handle = current;
+        for definition in [
+            Ok(Box::new(
+                StaticDefinition::deserialize_owned(&definition_bytes()).unwrap(),
+            )),
+            Err("stale error".into()),
+        ] {
+            apply(&mut app, &mut live, &mut handle, 8, "run", definition);
+            assert!(app.watch_follow_error.is_none());
+            if let Some(tree) = &app.watch_tree {
+                assert_eq!(tree.rows.len(), 1);
+            }
+        }
+    }
+    fs::write(dir.join("definition.json"), b"corrupt definition").unwrap();
+    let error = Gremlin::from("gr-tree")
+        .unwrap()
+        .definition_snapshot()
+        .unwrap_err()
+        .to_string();
+    apply(
+        &mut app,
+        &mut live,
+        &mut handle,
+        9,
+        "run",
+        Err(error.clone()),
+    );
+    assert_eq!(app.watch_tree.as_ref().unwrap().rows.len(), 1);
+    assert_eq!(app.watch_follow_error.as_deref(), Some(error.as_str()));
+    assert!(rendered(&app, &mut live).contains("stream error"));
+    session.close().await;
+    server.abort();
+}
