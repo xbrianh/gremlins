@@ -30,6 +30,7 @@ use crate::{
     events::{CorrId, DispatchEvent, EventKind, EventKind::*},
     test_support::{assert_contains, position, within, Sandbox, Subscription},
 };
+use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde_json::{json, to_value, Map, Value};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::Notify;
@@ -313,7 +314,7 @@ impl Trace {
     fn nested(&self, leaf: &str, kind: &str) -> Vec<&Event> {
         self.pairs(&[
             (0, 3, OUTER, "sequence"),
-            (1, 2, &format!("{OUTER}.{leaf}"), kind),
+            (1, 2, &format!("{OUTER}{HIERARCHY_SEPARATOR}{leaf}"), kind),
         ])
     }
     fn envelopes(&self, pair: &[&Event]) {

@@ -17,12 +17,15 @@ pub(crate) fn stage_key(scope: &str, name: &str) -> String {
 
 /// Structural bus identity, independent of artifact scopes and loop iterations.
 pub(crate) fn stage_path(sequences: &[&str], name: &str) -> String {
-    sequences
-        .iter()
-        .copied()
-        .chain(std::iter::once(name))
-        .collect::<Vec<_>>()
-        .join(&gremlins_magic_bus::HIERARCHY_SEPARATOR.to_string())
+    let capacity =
+        sequences.iter().map(|segment| segment.len()).sum::<usize>() + sequences.len() + name.len();
+    let mut path = String::with_capacity(capacity);
+    for segment in sequences {
+        path.push_str(segment);
+        path.push(gremlins_magic_bus::HIERARCHY_SEPARATOR);
+    }
+    path.push_str(name);
+    path
 }
 
 /// Captured before dispatch; dropping the guard also closes aborted futures.

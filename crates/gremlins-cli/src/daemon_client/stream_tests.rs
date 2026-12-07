@@ -450,6 +450,33 @@ fn watch_selector_constructs_only_run_stage_and_invocation() {
 }
 
 #[test]
+fn stage_only_watch_selects_nonterminal_subtree_records() {
+    let request = watch_request(watch_selector("RUN", Some("inspect"), None)).unwrap();
+    assert_eq!(request, json!({"op":"watch", "corr":"r:RUN:s:inspect"}));
+    let selector = request_corr(&request).unwrap();
+    assert!(selector.stage_run_id().is_none());
+    let mut forwarded = Vec::new();
+    for stage in ["inspect", "inspect.plan", "inspector"] {
+        let frame = record(
+            &CorrId::new().with_run("RUN").with_stage(stage).to_string(),
+            json!({"type":"stream_chunk", "text":stage}),
+        );
+        assert!(!subscription_terminal(&request, &frame));
+        let record = gremlins::log_record::LogRecord::from_value(&frame).unwrap();
+        if record.corr_id.matches_prefix(&selector) {
+            forwarded.push(frame);
+        }
+    }
+    assert_eq!(
+        forwarded
+            .iter()
+            .map(|frame| frame["event"]["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["inspect", "inspect.plan"]
+    );
+}
+
+#[test]
 fn request_corr_parses_strings_without_requiring_watch_scope() {
     for selector in [
         "",

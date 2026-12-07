@@ -318,6 +318,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn documented_combined_prefixes_select_stage_and_invocation() {
+        for (prefix, stages, invocations) in [
+            ("r:RUN", [true, true, true], [true, true]),
+            ("r:RUN:s:inspect", [true, true, false], [true, true]),
+            ("r:RUN:s:inspect.plan", [false, true, false], [true, true]),
+            (
+                "r:RUN:s:inspect.plan:x:ID",
+                [false, true, false],
+                [true, false],
+            ),
+            ("r:RUN:k:TASK", [true, true, true], [true, true]),
+        ] {
+            let filter = LogFilter::parse("RUN", Some(prefix)).unwrap();
+            for run in ["RUN", "RUN.group.1.child", "OTHER"] {
+                for (stage, stage_matches) in ["inspect", "inspect.plan", "other.plan"]
+                    .into_iter()
+                    .zip(stages)
+                {
+                    for (invocation, invocation_matches) in
+                        ["ID", "OTHER"].into_iter().zip(invocations)
+                    {
+                        for task in ["TASK", "TASK.child", "TASKer"] {
+                            let mut record = LogRecord::decode(&log("line")).unwrap();
+                            record.corr_id = CorrId::new()
+                                .with_run(run)
+                                .with_stage(stage)
+                                .with_task(task)
+                                .with_stage_run_id(invocation);
+                            let expected = run != "OTHER"
+                                && stage_matches
+                                && invocation_matches
+                                && (prefix != "r:RUN:k:TASK" || task != "TASKer");
+                            assert_eq!(
+                                filter.admits(&record),
+                                expected,
+                                "prefix {prefix}, record {}",
+                                record.corr_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn record(event: EventKind) -> String {
         serde_json::to_string(&LogRecord {
             ts: 1234,
