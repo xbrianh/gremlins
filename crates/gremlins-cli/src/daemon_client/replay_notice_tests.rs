@@ -37,68 +37,87 @@ async fn pass_through_batches_boundary_held_and_queued_frames() {
     assert!(receiver.try_recv().is_err());
 }
 
-#[test]
-fn catchup_failure_flushes_history() {
-    if std::env::var_os("GREMLINS_REPLAY_FAILURE_CHILD").is_none() {
-        let root = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon_client::replay::notice_tests::catchup_failure_flushes_history",
-                "--nocapture",
-            ])
-            .env("GREMLINS_REPLAY_FAILURE_CHILD", "1")
-            .env("GREMLINS_SANDBOX_ROOT", root.path())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        return;
-    }
-    let dir = gremlins::config::state_root().join("gr-replay-failure-0001");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("state.json"),
-        r#"{"id":"gr-replay-failure","exit_code":null}"#,
-    )
-    .unwrap();
-    let gremlin = gremlins::executor::gremlin::Gremlin::from("gr-replay-failure").unwrap();
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(failure(gremlin, dir.join("log")));
-}
+#[tokio::test]
+async fn catchup_failure_flushes_history() {
+    use super::super::{replay_reader::with_scripted, test_transport::FakeTransport};
+    use gremlins::{events::CorrId, log_record::LogRecord};
+    use std::sync::Arc;
 
-async fn failure(gremlin: gremlins::executor::gremlin::Gremlin, log: std::path::PathBuf) {
-    use super::Reader;
-    use gremlins::events::CorrId;
-    let corr = CorrId::new().with_run(gremlin.id.as_str());
-    let (mut reader, tail) = Reader::open(
-        gremlins::executor::gremlin::Gremlin::from(gremlin.id.as_str()).unwrap(),
-        corr,
-        10,
+    // Unique state, no process-global environment mutation or child test binary.
+    let root = gremlins::config::state_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("gr-replay-failure-")
+        .tempdir_in(&root)
+        .unwrap();
+    let run = dir.path().file_name().unwrap().to_str().unwrap();
+    let state = root.join(format!("{run}-0001"));
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(
+        state.join("state.json"),
+        json!({"id":run,"exit_code":null}).to_string(),
     )
-    .await
     .unwrap();
-    assert!(tail.is_empty());
-    // The absent log can become unreadable after the snapshot succeeds.
-    std::fs::create_dir(log).unwrap();
-    let (events, mut receiver) = mpsc::channel(4);
-    let (wire, rx) = mpsc::channel(4);
-    let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{}", gremlin.id),"event":{"type":"log_line","level":"info","line":"collected"}});
+    let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{run}"),"event":{"type":"log_line","level":"info","line":"collected"}});
     let history = vec![record(1), record(2)];
-    let boundary = record(3);
-    wire.send(boundary).await.unwrap();
-    let mut output = Replay::new(7, &events, rx);
-    output.history = history.clone();
-    let error = output.forward(&mut reader, &gremlin).await.unwrap_err();
-    assert!(!error.is_empty());
-    output.error(error.clone()).await;
-    assert!(matches!(receiver.recv().await,
-        Some(SessionEvent::Subscription { id: 7, frames }) if frames == history));
-    assert!(matches!(receiver.recv().await,
-        Some(SessionEvent::Subscription { id: 7, frames })
-        if frames == vec![json!({"type":"error", "message":error})]));
-    assert!(
-        receiver.try_recv().is_err(),
-        "boundary must not pass through a failed catchup"
+    let decode = |value: &serde_json::Value| LogRecord::from_value(value).unwrap();
+    let (events, mut receiver) = mpsc::channel(4);
+    let (opens, mut openings) = mpsc::unbounded_channel();
+    let transport = Arc::new(FakeTransport {
+        session_id: "owner",
+        requests: mpsc::unbounded_channel().0,
+        opens,
+        operations: mpsc::unbounded_channel().0,
+        closed: false.into(),
+        before_write: None.into(),
+        write_entered: tokio::sync::Notify::new(),
+    });
+    let replay = super::run(
+        (7, json!("replay")),
+        CorrId::new().with_run(run),
+        10,
+        transport,
+        events,
+        false,
     );
+    let replay = with_scripted(
+        vec![decode(&history[0])],
+        vec![
+            Ok((vec![decode(&history[1])], false)),
+            Err("injected read failure".into()),
+        ],
+        replay,
+    );
+    let wire = async {
+        let opening = openings.recv().await.unwrap();
+        let (sender, rx) = mpsc::channel(4);
+        let task = tokio::spawn(std::future::pending());
+        opening.reply.send(Ok((rx, task))).unwrap();
+        // Keep the live wire open until production replay reports completion.
+        let _sender = sender;
+        assert!(matches!(
+            receiver.recv().await,
+            Some(SessionEvent::SubscriptionOpened {
+                id: 7,
+                result: Ok(()),
+                ..
+            })
+        ));
+        assert!(matches!(receiver.recv().await,
+            Some(SessionEvent::Subscription { id: 7, frames }) if frames == history));
+        assert!(matches!(receiver.recv().await,
+            Some(SessionEvent::Subscription { id: 7, frames })
+            if frames == vec![json!({"type":"error","message":"injected read failure"})]));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(SessionEvent::SubscriptionCompleted { id: 7 })
+        ));
+        assert!(receiver.recv().await.is_none());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(replay, wire);
+    })
+    .await
+    .expect("timed out waiting for production replay failure");
+    std::fs::remove_dir_all(state).unwrap();
 }

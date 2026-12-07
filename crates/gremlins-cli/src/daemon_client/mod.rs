@@ -701,8 +701,11 @@ async fn forward_subscription_frames(
 ) {
     while let Some(frame) = rx.recv().await {
         let mut frames = vec![frame];
-        while let Ok(frame) = rx.try_recv() {
-            frames.push(frame);
+        // Bound the drain to frames queued now, even if producers keep refilling.
+        for _ in 0..rx.len() {
+            if let Ok(frame) = rx.try_recv() {
+                frames.push(frame);
+            }
         }
         if events
             .send(SessionEvent::Subscription { id, frames })

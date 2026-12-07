@@ -20,6 +20,7 @@ fn send_frame(
 ) -> impl Future<Output = ()> + Send + 'static {
     let events = events.clone();
     async move {
+        debug_assert!(!frames.is_empty(), "empty subscription batch");
         if !frames.is_empty() {
             let _ = events.send(SessionEvent::Subscription { id, frames }).await;
         }
@@ -82,8 +83,28 @@ impl<'a> Replay<'a> {
     }
 
     async fn flush_history(&mut self) {
-        let frames = std::mem::take(&mut self.history);
-        self.during(send_frame(self.id, self.events, frames)).await;
+        if !self.history.is_empty() {
+            let frames = std::mem::take(&mut self.history);
+            self.during(send_frame(self.id, self.events, frames)).await;
+        }
+    }
+
+    async fn queued_boundary(&mut self, reader: &Reader) -> Option<Value> {
+        // Only inspect the queue present now; a busy producer cannot defer history.
+        for _ in 0..self.rx.len() {
+            match self.rx.try_recv() {
+                Ok(frame) => self.receive(Some(frame)).await,
+                Err(_) => break,
+            }
+        }
+        while let Some(frame) = self.held.pop_front() {
+            if let Ok(record) = LogRecord::from_value(&frame) {
+                if !reader.contains(&record) {
+                    return Some(frame);
+                }
+            }
+        }
+        None
     }
 
     async fn await_boundary(&mut self, reader: &Reader) -> Option<Value> {
@@ -136,17 +157,25 @@ impl<'a> Replay<'a> {
 
     async fn pass_through(&mut self, boundary: Option<Value>) {
         // After F, even identical keys and opaque fields belong to the live stream.
+        // Boundary, held records, and already queued live frames intentionally share
+        // a batch: their delivery order is unchanged, with no extra redraw.
         let mut frames: Vec<_> = boundary.into_iter().chain(self.held.drain(..)).collect();
-        while let Ok(frame) = self.rx.try_recv() {
-            frames.push(frame);
+        for _ in 0..self.rx.len() {
+            if let Ok(frame) = self.rx.try_recv() {
+                frames.push(frame);
+            }
         }
-        send_frame(self.id, self.events, frames).await;
+        if !frames.is_empty() {
+            send_frame(self.id, self.events, frames).await;
+        }
         while !self.ended {
             match self.rx.recv().await {
                 Some(frame) => {
                     let mut frames = vec![frame];
-                    while let Ok(frame) = self.rx.try_recv() {
-                        frames.push(frame);
+                    for _ in 0..self.rx.len() {
+                        if let Ok(frame) = self.rx.try_recv() {
+                            frames.push(frame);
+                        }
                     }
                     send_frame(self.id, self.events, frames).await;
                 }
@@ -156,7 +185,18 @@ impl<'a> Replay<'a> {
     }
 
     async fn forward(&mut self, reader: &mut Reader, gremlin: &Gremlin) -> Result<(), String> {
-        let boundary = self.await_boundary(reader).await;
+        let boundary = match self.queued_boundary(reader).await {
+            Some(boundary) => Some(boundary),
+            None => {
+                // An idle wire is not a replay boundary. Read to a finite disk cut
+                // and publish the snapshot now, then retain overlap deduplication
+                // while waiting for the first genuinely new wire record.
+                let result = self.catch_up(reader, gremlin, None).await;
+                self.flush_history().await;
+                result?;
+                self.await_boundary(reader).await
+            }
+        };
         let result = self.catch_up(reader, gremlin, boundary.as_ref()).await;
         self.flush_history().await;
         result?;
@@ -166,8 +206,10 @@ impl<'a> Replay<'a> {
 
     async fn live(&mut self, gremlin: &Gremlin, corr: CorrId, n: usize) -> Result<(), String> {
         // Preserve controls already queued by alternate transports before scanning.
-        while let Ok(frame) = self.rx.try_recv() {
-            self.receive(Some(frame)).await;
+        for _ in 0..self.rx.len() {
+            if let Ok(frame) = self.rx.try_recv() {
+                self.receive(Some(frame)).await;
+            }
         }
         let source = Gremlin::from(gremlin.id.as_str()).map_err(|e| e.to_string())?;
         let (mut reader, tail) = self.during(Reader::open(source, corr, n)).await?;
@@ -225,11 +267,13 @@ pub(super) async fn run(
     };
     match source {
         Source::Finished(reader, tail) => {
-            let frames = tail
+            let frames: Vec<_> = tail
                 .into_iter()
                 .map(|record| serde_json::to_value(record).unwrap())
                 .collect();
-            send_frame(id, &events, frames).await;
+            if !frames.is_empty() {
+                send_frame(id, &events, frames).await;
+            }
             drop(reader);
         }
         Source::Live(gremlin, mut watch, rx) => {

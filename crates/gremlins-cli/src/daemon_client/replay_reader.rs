@@ -43,6 +43,10 @@ impl Reader {
         corr: CorrId,
         n: usize,
     ) -> Result<(Reader, Vec<LogRecord>), String> {
+        #[cfg(test)]
+        if let Ok(Some(source)) = SCRIPTED.try_with(|source| source.borrow_mut().take()) {
+            return Ok(source);
+        }
         let (requests, receiver) = mpsc::channel(1);
         let (ready, snapshot) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -52,6 +56,7 @@ impl Reader {
                 gremlin,
                 corr,
                 follower: None,
+                cut: None,
                 cancelled: stop,
             }
             .run(n, ready, receiver);
@@ -76,7 +81,11 @@ impl Reader {
             .send(reply)
             .await
             .map_err(|_| "log reader stopped".to_owned())?;
-        result.await.map_err(|_| "log reader stopped".to_owned())?
+        let (records, eof) = result
+            .await
+            .map_err(|_| "log reader stopped".to_owned())??;
+        self.keys.extend(records.iter().map(key));
+        Ok((records, eof))
     }
 
     pub(super) fn contains(&self, record: &LogRecord) -> bool {
@@ -89,6 +98,7 @@ struct Worker {
     corr: CorrId,
     follower: Option<LineFollower<GremlinBlobReader>>,
     cancelled: Arc<AtomicBool>,
+    cut: Option<u64>,
 }
 
 impl Worker {
@@ -157,10 +167,15 @@ impl Worker {
         let Some(follower) = self.follower.as_mut() else {
             return Ok((Vec::new(), true));
         };
-        let end = follower.end_position().map_err(|e| e.to_string())?;
+        // Keep one finite disk cut across chunks, even while writers append.
+        let end = match self.cut {
+            Some(end) => end,
+            None => follower.end_position().map_err(|e| e.to_string())?,
+        };
         let (lines, eof) = follower
             .read_chunk(CHUNK_BYTES, end)
             .map_err(|e| e.to_string())?;
+        self.cut = (!eof).then_some(end);
         Ok((matching(lines, &self.corr).collect(), eof))
     }
 }
@@ -170,4 +185,37 @@ fn matching(lines: Vec<String>, corr: &CorrId) -> impl Iterator<Item = LogRecord
         .into_iter()
         .filter_map(|line| LogRecord::decode(&line).ok())
         .filter(|record| record.corr_id.matches_prefix(corr))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static SCRIPTED: std::cell::RefCell<Option<(Reader, Vec<LogRecord>)>>;
+}
+
+/// Scope a deterministic disk reader to a single production replay task.
+#[cfg(test)]
+pub(super) async fn with_scripted<T>(
+    tail: Vec<LogRecord>,
+    reads: Vec<Batch>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let (requests, mut receiver) = mpsc::channel::<oneshot::Sender<Batch>>(1);
+    let keys = tail.iter().map(key).collect();
+    let worker = tokio::spawn(async move {
+        for batch in reads {
+            let Some(reply) = receiver.recv().await else {
+                return;
+            };
+            let _ = reply.send(batch);
+        }
+    });
+    let reader = Reader {
+        requests,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        keys,
+        _worker: worker,
+    };
+    SCRIPTED
+        .scope(std::cell::RefCell::new(Some((reader, tail))), work)
+        .await
 }
