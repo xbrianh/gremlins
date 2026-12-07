@@ -49,7 +49,7 @@ fn frame(stage: &str, event: Value) -> Value {
 }
 
 #[test]
-fn down_moves_stage_cursor_only_while_following_and_stream_remains_run_wide() {
+fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_stream() {
     let (mut app, mut live) = fixture();
     app.watch_tree
         .as_mut()
@@ -80,11 +80,21 @@ fn down_moves_stage_cursor_only_while_following_and_stream_remains_run_wide() {
     );
     apply_watch_frame(&mut app, &mut live, &output, 7, &Some(7));
     let before = rendered(&app, &mut live);
-    assert!(before.contains("publish output outside cursor"), "{before}");
+    assert!(
+        !before.contains("publish output outside cursor"),
+        "{before}"
+    );
+    apply_watch_frame(
+        &mut app,
+        &mut live,
+        &json!({"type":"lagged","dropped":42}),
+        7,
+        &Some(7),
+    );
+    assert!(rendered(&app, &mut live).contains("stream discontinuity"));
     move_watch_cursor(&mut app, 1);
     let after = rendered(&app, &mut live);
-    assert!(after.contains("publish output outside cursor"), "{after}");
-    assert_eq!(after.matches("publish output outside cursor").count(), 1);
+    assert!(!after.contains("publish output outside cursor"), "{after}");
     assert_eq!(app.watch_selection.as_deref(), Some("run"));
     app.watch_following = None;
     app.watch_tree = None;

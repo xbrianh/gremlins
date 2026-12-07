@@ -1460,14 +1460,27 @@ impl RunsView {
                     .add_modifier(Modifier::BOLD),
             ),
         ];
-        if let Some(selected) = ctx.watch_selection {
+        let selected = ctx.watch_tree.and_then(|tree| match &tree.cursor {
+            crate::tui::stage_tree::RowKey::Stage(path)
+            | crate::tui::stage_tree::RowKey::Child(path) => Some(path.as_str()),
+            _ => None,
+        });
+        header_spans.push(Span::styled(
+            "  stage: ",
+            Style::default().fg(DEFAULT_THEME.subtle),
+        ));
+        header_spans.push(Span::styled(
+            selected.unwrap_or("(all)").to_string(),
+            Style::default().fg(DEFAULT_THEME.chrome),
+        ));
+        let current = ctx
+            .watch_tree
+            .and_then(|tree| tree.current_stage())
+            .or_else(|| (!status.1.is_empty()).then_some(status.1));
+        if let Some(current) = current.filter(|current| Some(*current) != selected) {
             header_spans.push(Span::styled(
-                "  selected: ",
+                format!("  current: {current}"),
                 Style::default().fg(DEFAULT_THEME.subtle),
-            ));
-            header_spans.push(Span::styled(
-                selected.to_string(),
-                Style::default().fg(DEFAULT_THEME.chrome),
             ));
         }
 
@@ -1480,11 +1493,6 @@ impl RunsView {
                     "failed" => Style::default().fg(DEFAULT_THEME.danger),
                     _ => Style::default().fg(DEFAULT_THEME.text),
                 },
-            ),
-            Span::styled("  stage: ", Style::default().fg(DEFAULT_THEME.subtle)),
-            Span::styled(
-                status.1.to_string(),
-                Style::default().fg(DEFAULT_THEME.subtle),
             ),
         ]);
 
@@ -1696,6 +1704,45 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    #[test]
+    fn stream_header_distinguishes_cursor_from_current_stage() {
+        use crate::tui::stage_tree::{RowKey, RowKind, StageKind, StageRow, StageTree, Status};
+
+        let app = App::new();
+        let mut tree = StageTree::new("run".into());
+        tree.rows.push(StageRow {
+            key: RowKey::Stage("inspect.plan".into()),
+            connectors: vec![],
+            path: "inspect.plan".into(),
+            name: "plan".into(),
+            kind: RowKind::Stage(StageKind::Exec),
+            depth: 2,
+            status: Status::Running,
+        });
+        let view = RunsView::new();
+        for (cursor, selected, show_current) in [
+            (RowKey::Stage("publish".into()), "publish", true),
+            (RowKey::Root, "(all)", true),
+            (RowKey::Stage("inspect.plan".into()), "inspect.plan", false),
+        ] {
+            tree.cursor = cursor;
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_selection = Some("unrelated-run");
+            ctx.watch_tree = Some(&tree);
+            let area = Rect::new(0, 0, 120, 10);
+            let mut buf = Buffer::empty(area);
+            view.render_stream(area, &mut buf, &ctx, "run");
+            let text = dump_buffer(&buf);
+            assert!(text.contains(&format!("stage: {selected}")), "{text}");
+            assert_eq!(
+                text.contains("current: inspect.plan"),
+                show_current,
+                "{text}"
+            );
+            assert!(!text.contains("unrelated-run"), "{text}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod bus_events;
 mod chat_context;
 mod chat_prefetch;
 mod store_queries;
+mod watch_log;
 mod watch_seed;
 use crate::daemon_client::{DaemonSession, SessionRequest};
 pub mod commands;
@@ -986,7 +987,9 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     if let Some(tree) = &mut app.watch_tree {
         tree.observe(frame);
     }
-    live_area.push_watch_line(frame.to_string());
+    if kind == "lagged" {
+        live_area.push_watch_line(frame.to_string());
+    }
 }
 
 /// What a `Ctrl+W` press should do given the current app state.
@@ -1543,6 +1546,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
     // ── Log follow state ──────────────────────────────────────────
     let mut log_follow: Option<crate::daemon_client::LogFollow> = None;
+    let mut watch_log = watch_log::WatchLog::default();
+    let (watch_log_tx, mut watch_log_rx) = mpsc::unbounded_channel();
     let mut frame_tick = tokio::time::interval(Duration::from_millis(200));
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated follow for the inline watch stream pane.
@@ -1578,13 +1583,18 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             log_follow.as_ref().map(crate::daemon_client::LogFollow::id),
         )?;
 
+        watch_log.reconcile(&app, watch_follow_handle, &watch_log_tx);
         tokio::select! {
+            Some(event) = watch_log_rx.recv() => {
+                watch_log.apply(event, live_area);
+            }
             Some(event) = store_rx.recv() => {
                 handle_store_result(event, &mut app, live_area, session,
                     &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
                     status_generation, &mut watch_seeds);
             }
-            _ = frame_tick.tick(), if log_follow.is_some() => {
+            _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() => {
+                watch_log.tick(live_area);
                 if let Some(follow) = log_follow.as_mut() {
                     let crate::daemon_client::Tick { lines, end } = follow.tick();
                     for line in lines {
@@ -2664,7 +2674,7 @@ mod attachment_tests {
     }
 
     #[test]
-    fn subscription_batch_watched_then_records_renders_every_line() {
+    fn subscription_batch_updates_pending_without_rendering_records() {
         let mut app = App::new();
         let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
         app.show_runs();
@@ -2696,13 +2706,9 @@ mod attachment_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        let mut previous = 0;
         for index in 0..N {
             let line = format!("batch line {index:02}");
-            assert_eq!(rendered.matches(&line).count(), 1, "{rendered}");
-            let position = rendered.find(&line).unwrap();
-            assert!(position >= previous, "batch lines out of order: {rendered}");
-            previous = position;
+            assert!(!rendered.contains(&line), "{rendered}");
         }
     }
 
