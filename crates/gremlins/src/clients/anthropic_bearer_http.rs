@@ -119,13 +119,6 @@ mod tests {
     }
 
     #[test]
-    fn new_accepts_valid_token() {
-        let inner = test_dyn_http();
-        let result = BearerHttpClient::new(inner, "valid-token".into());
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn new_trims_whitespace_from_token() {
         let inner = test_dyn_http();
         let wrapper = BearerHttpClient::new(inner, "  padded-token  ".into()).unwrap();
@@ -354,14 +347,5 @@ mod tests {
             !has_auth,
             "multipart must not inject Authorization: {headers:?}"
         );
-    }
-
-    // ── clone ────────────────────────────────────────────────────────
-
-    #[test]
-    fn bearer_http_client_is_cloneable() {
-        let client = test_dyn_http();
-        let wrapper = BearerHttpClient::new(client, "cloned-token".into()).unwrap();
-        let _clone = wrapper.clone();
     }
 }

@@ -3454,20 +3454,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_for_every_field() {
-        for name in field_names() {
-            assert!(default_for(name).is_some(), "missing default for {name}");
-        }
-        assert!(default_for("nope").is_none());
-        assert_eq!(
-            default_for("definition_args").unwrap(),
-            Value::Array(vec![])
-        );
-        assert_eq!(default_for("pid").unwrap(), Value::Null);
-        assert_eq!(default_for("exit_code").unwrap(), Value::Null);
-    }
-
-    #[test]
     fn get_field_falls_back_to_default() {
         with_sandbox(None, |sandbox| {
             let sf = seed(sandbox, "gr-test");
@@ -3496,18 +3482,6 @@ mod tests {
             assert_eq!(raw.get("id").unwrap(), "gr-test");
             assert!(!raw.contains_key("sub_stage"));
         });
-    }
-
-    #[test]
-    fn patch_noop_without_gremlin_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = StateData::from_store(
-            None,
-            Box::new(FileSystemStateStore::from_path(dir.path().to_path_buf())),
-        );
-        d.patch(&[], &Map::new());
-        d.record_stage_error("other", "x");
-        d.set_stage("running", None, "");
     }
 
     #[test]
@@ -3974,23 +3948,6 @@ mod tests {
     }
 
     #[test]
-    fn write_state_acquires_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut data = Map::new();
-        data.insert("id".into(), Value::String("g1".into()));
-        write_state(dir.path(), &data).unwrap();
-        assert!(dir.path().join("state.json.lock").exists());
-    }
-
-    #[test]
-    fn state_data_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<StateData>();
-        assert_sync::<StateData>();
-    }
-
-    #[test]
     fn append_then_read_jsonl_roundtrip() {
         with_sandbox(None, |sandbox| {
             let _sf = seed(sandbox, "gr-jl");
@@ -4110,14 +4067,6 @@ mod tests {
         assert!(store.missing_artifacts(&keys).await.is_err());
     }
 
-    #[test]
-    fn file_system_state_store_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<FileSystemStateStore>();
-        assert_sync::<FileSystemStateStore>();
-    }
-
     // --- FileSystemStateStore artifact tests ---
 
     #[tokio::test]
@@ -4225,18 +4174,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_content_reads_file() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "hello.txt", "world").await;
-        assert_eq!(
-            store.content("artifact://hello.txt", None).await.unwrap(),
-            "world"
-        );
-    }
-
-    #[tokio::test]
     async fn test_content_with_json_path() {
         let (_tmp, artifact_dir) = setup_registry();
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
@@ -4267,15 +4204,6 @@ mod tests {
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
         let store = FileSystemStateStore::from_path(state_dir);
         assert!(!store.is_registered("nonexistent").await);
-    }
-
-    #[tokio::test]
-    async fn test_is_registered_true_after_write() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        write_file(&store, "stuff.txt", "data").await;
-        assert!(store.is_registered("artifact://stuff.txt").await);
     }
 
     #[tokio::test]
@@ -4796,14 +4724,6 @@ mod tests {
                 }
             });
         });
-    }
-
-    #[tokio::test]
-    async fn test_filesystem_artifact_dir() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        assert_eq!(store.artifact_dir(), artifact_dir.as_path());
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@
 //! without creating a dependency cycle.
 
 #[cfg(test)]
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 #[cfg(test)]
 use crate::events::{add_opt, UsageStats};
@@ -49,21 +49,4 @@ pub(crate) fn add_usage_stats(baseline: &UsageStats, delta: &UsageStats) -> Usag
         reasoning_tokens: add_opt(baseline.reasoning_tokens, delta.reasoning_tokens),
         turns: baseline.turns + delta.turns,
     }
-}
-
-/// Build a chat JSON line, tagged with the client's turn id for stale-event filtering.
-#[cfg(test)]
-pub(crate) fn chat_payload(turn: &Option<String>, fields: Value) -> Value {
-    let mut obj = match fields {
-        Value::Object(obj) => obj,
-        other => {
-            let mut m = Map::new();
-            m.insert("value".to_string(), other);
-            m
-        }
-    };
-    if let Some(t) = turn {
-        obj.insert("chat_turn".to_string(), Value::String(t.clone()));
-    }
-    Value::Object(obj)
 }

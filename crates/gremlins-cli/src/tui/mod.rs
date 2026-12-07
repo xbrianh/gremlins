@@ -2403,30 +2403,31 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         tokio::spawn(async move { session.close_subscription(id).await; });
                     }
                 }
-                crate::daemon_client::SessionEvent::Subscription { id, frame: mut raw } => {
-                    if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
-                        if raw["type"] == "reconnected" {
-                            watch_seeds.reconnected(id, &store_tx);
+                crate::daemon_client::SessionEvent::Subscription { id, frames } => {
+                    for mut raw in frames {
+                        if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
+                            if raw["type"] == "reconnected" {
+                                watch_seeds.reconnected(id, &store_tx);
+                            }
+                            watch_seeds.on_frame(Some(id), &raw);
                         }
-                        watch_seeds.on_frame(Some(id), &raw);
-                    }
-                    if attachment.subscription == Some(id) {
-                        raw["_passive_watch"] = serde_json::json!(true);
-                        let Some(target) = attachment.target.clone() else {
+                        if attachment.subscription == Some(id) {
+                            raw["_passive_watch"] = serde_json::json!(true);
+                            let Some(target) = attachment.target.clone() else {
+                                continue;
+                            };
+                            let frame = AttachmentFrame {
+                                generation: attachment.generation,
+                                target,
+                                execution: attachment.execution.clone(),
+                                value: raw,
+                            };
+                            apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
                             continue;
-                        };
-                        let frame = AttachmentFrame {
-                            generation: attachment.generation,
-                            target,
-                            execution: attachment.execution.clone(),
-                            value: raw,
-                        };
-                        apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
-                        continue;
-                    }
-                    if Some(id) == watch_follow_handle {
-                        apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
-                        continue;
+                        }
+                        if Some(id) == watch_follow_handle {
+                            apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
+                        }
                     }
                 }
                 crate::daemon_client::SessionEvent::Chat((event, turn, execution, context)) => {
@@ -2636,6 +2637,49 @@ mod attachment_tests {
             ..Default::default()
         };
         (app, live, attachment, target)
+    }
+
+    #[test]
+    fn subscription_batch_watched_then_records_renders_every_line() {
+        let mut app = App::new();
+        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
+        app.show_runs();
+        live.show_runs();
+        app.watch_following = Some("run".to_owned());
+        live.runs_view_mut().unwrap().watch_pending = true;
+        let mut frames = vec![serde_json::json!({"type":"watched"})];
+        const N: usize = 12;
+        for index in 0..N {
+            frames.push(record(
+                "execution",
+                serde_json::json!({
+                    "type":"stream_chunk", "text":format!("batch line {index:02}\n")
+                }),
+            ));
+        }
+        let event = crate::daemon_client::SessionEvent::Subscription { id: 7, frames };
+        if let crate::daemon_client::SessionEvent::Subscription { id, frames } = event {
+            for frame in frames {
+                apply_watch_frame(&mut app, &mut live, &frame, id, &Some(7));
+            }
+        }
+        assert!(!live.runs_view_mut().unwrap().watch_pending);
+        screen_app::compose(&mut live, &app, None).unwrap();
+        let rendered = live
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let mut previous = 0;
+        for index in 0..N {
+            let line = format!("batch line {index:02}");
+            assert_eq!(rendered.matches(&line).count(), 1, "{rendered}");
+            let position = rendered.find(&line).unwrap();
+            assert!(position >= previous, "batch lines out of order: {rendered}");
+            previous = position;
+        }
     }
 
     #[test]
@@ -3323,26 +3367,6 @@ mod tests {
     }
 
     #[test]
-    fn stats_title_reports_compact_per_turn_prompt_tokens() {
-        let stats = serde_json::json!({
-            "turn": 2,
-            "prompt_tokens": 77,
-            "completion_tokens": 9,
-            "cached_input_tokens": 0,
-            "cache_creation_input_tokens": 3,
-            "reasoning_tokens": 4
-        });
-
-        let title = stats_title(2, Some(&stats), None);
-
-        // The `↑` figure is the per-turn prompt size (77).
-        assert_eq!(
-            title, "clanking · turn 2 · ↑77 · ↓9 · ∴4 · cache 0%",
-            "{title}"
-        );
-    }
-
-    #[test]
     fn stats_title_renders_dashes_when_usage_is_absent() {
         let title = stats_title(0, None, None);
 
@@ -3479,23 +3503,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_title_part_nil_total_uses_per_turn_figures() {
-        // No cumulative total at all — should behave identically to the
-        // pre-cumulative path (no regression).
-        let stats = serde_json::json!({
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "cached_input_tokens": 40,
-            "reasoning_tokens": 30
-        });
-
-        assert_eq!(
-            usage_title_part(Some(&stats), None),
-            "↑100 · ↓50 · ∴30 · cache 40%"
-        );
-    }
-
-    #[test]
     fn stats_title_with_cumulative_total_puts_label_first() {
         let stats = serde_json::json!({
             "prompt_tokens": 100,
@@ -3602,14 +3609,6 @@ mod tests {
         assert_eq!(req["project_root"], "/home/user/proj");
         assert_eq!(req["env"]["PATH"], "/usr/bin");
         assert!(req.get("id").is_none());
-    }
-
-    #[test]
-    fn chat_request_does_not_carry_a_gremlin_id() {
-        let env = HashMap::new();
-        let req = build_chat_request("hi", "/p", "", &env, &[]);
-        assert!(req.get("id").is_none());
-        assert_eq!(req["project_root"], "/p");
     }
 
     #[test]

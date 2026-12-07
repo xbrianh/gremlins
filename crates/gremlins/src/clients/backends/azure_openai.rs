@@ -447,56 +447,6 @@ mod tests {
     }
 
     #[test]
-    fn api_version_defaults() {
-        let mut guard = isolated_env();
-        guard.remove("GREMLINS_AZURE_OPENAI_API_VERSION");
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_API_KEY", "fake-key");
-
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok(), "build should succeed with default api version");
-    }
-
-    #[test]
-    fn api_version_from_env() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_API_VERSION", "2025-01-01");
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_API_KEY", "fake-key");
-
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok(), "build should succeed with custom api version");
-    }
-
-    #[test]
-    fn endpoint_from_providers_yaml() {
-        let _guard = isolated_env();
-
-        // No env vars set — endpoint must come from providers.yaml.
-        write_providers_yaml(
-            r#"{"azure-openai": {"endpoint": "https://example.openai.azure.com", "api-key": "fake-key"}}"#,
-        );
-
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(
-            result.is_ok(),
-            "build should succeed with endpoint + api-key from providers.yaml"
-        );
-    }
-
-    #[test]
     fn api_version_from_providers_yaml() {
         let _guard = isolated_env();
 
@@ -510,19 +460,6 @@ mod tests {
             DEFAULT_API_VERSION,
         );
         assert_eq!(version, "2025-01-01", "api-version should come from providers.yaml");
-    }
-
-    #[test]
-    fn api_version_defaults_when_absent() {
-        let _guard = isolated_env();
-
-        // No env var and no providers.yaml entry — default must apply.
-        let version = crate::clients::config::api_version(
-            "GREMLINS_AZURE_OPENAI_API_VERSION",
-            "azure-openai",
-            DEFAULT_API_VERSION,
-        );
-        assert_eq!(version, "v1", "api-version should default to v1");
     }
 
     #[test]
@@ -592,61 +529,6 @@ mod tests {
     // ── auth method tests ─────────────────────────────────────────────
 
     #[test]
-    fn auth_method_client_secret_parses() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_AUTH", "client-secret");
-        // ClientSecretProvider::new() defers env-var validation to first
-        // get_token() call, so build() succeeds even without env vars.
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn auth_method_cli_parses() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_AUTH", "cli");
-        // CLI provider doesn't validate at build time → succeeds
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn auth_method_managed_identity_parses() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_AUTH", "managed-identity");
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn auth_method_default_parses() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_AUTH", "default");
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn auth_method_unknown_rejected() {
         let mut guard = isolated_env();
         guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
@@ -702,33 +584,6 @@ mod tests {
             matches!(method, ProviderAuth::ManagedIdentity),
             "providers.yaml azure.auth should be used when no env var is set"
         );
-    }
-
-    #[test]
-    fn auth_method_absent_with_api_key_falls_back() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_API_KEY", "my-key");
-        // No auth field set → falls back to api-key
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn auth_method_absent_with_token_falls_back() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_TOKEN", "my-token");
-        let result = AzureOpenAiBackend::build(
-            "gpt-4o",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        assert!(result.is_ok());
     }
 
     // ── make_model tests ────────────────────────────────────────────

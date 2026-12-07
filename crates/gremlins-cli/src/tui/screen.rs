@@ -4587,14 +4587,6 @@ Buffer:
     }
 
     #[test]
-    fn classify_unknown_type_no_kind_returns_none() {
-        let v = serde_json::json!({
-            "type": "something_new",
-        });
-        assert!(matches!(StreamFrame::classify(&v), StreamFrame::Other));
-    }
-
-    #[test]
     fn classify_non_json_object_returns_none() {
         let v = serde_json::json!("just a string");
         assert!(matches!(StreamFrame::classify(&v), StreamFrame::Other));

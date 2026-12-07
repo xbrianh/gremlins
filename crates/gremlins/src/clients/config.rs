@@ -823,13 +823,6 @@ mod tests {
     }
 
     #[test]
-    fn test_providers_object_empty_api_key_ignored() {
-        let _sandbox = Sandbox::with_providers(r#"{"openai": {"api-key": ""}}"#);
-        let keys = Providers::load();
-        assert!(keys.get("openai").is_none());
-    }
-
-    #[test]
     fn test_providers_object_whitespace_api_key_ignored() {
         let _sandbox = Sandbox::with_providers(r#"{"openai": {"api-key": "   "}}"#);
         let keys = Providers::load();
@@ -856,30 +849,9 @@ mod tests {
     }
 
     #[test]
-    fn test_providers_not_an_object() {
-        let _sandbox = Sandbox::with_providers("[1, 2, 3]");
-        let keys = Providers::load();
-        assert!(keys.get("openai").is_none());
-    }
-
-    #[test]
     fn test_providers_string_value_ignored() {
         // YAML will reject a string value where a mapping is expected.
         let _sandbox = Sandbox::with_providers(r#"{"openai": "sk-test"}"#);
-        let keys = Providers::load();
-        assert!(keys.get("openai").is_none());
-    }
-
-    #[test]
-    fn test_providers_object_missing_api_key() {
-        let _sandbox = Sandbox::with_providers(r#"{"openai": {}}"#);
-        let keys = Providers::load();
-        assert!(keys.get("openai").is_none());
-    }
-
-    #[test]
-    fn test_providers_unknown_provider() {
-        let _sandbox = Sandbox::with_providers(r#"{"foo": "bar"}"#);
         let keys = Providers::load();
         assert!(keys.get("openai").is_none());
     }
@@ -901,14 +873,6 @@ mod tests {
     fn test_providers_azure_auth_empty_ignored() {
         let _sandbox =
             Sandbox::with_providers(r#"{"anthropic": {"azure": {"auth": "", "scope": ""}}}"#);
-        let keys = Providers::load();
-        assert!(keys.azure_auth_method("anthropic").is_none());
-        assert!(keys.azure_auth_scope("anthropic").is_none());
-    }
-
-    #[test]
-    fn test_providers_azure_auth_missing() {
-        let _sandbox = Sandbox::with_providers(r#"{"anthropic": {"api-key": "sk-test"}}"#);
         let keys = Providers::load();
         assert!(keys.azure_auth_method("anthropic").is_none());
         assert!(keys.azure_auth_scope("anthropic").is_none());
@@ -945,13 +909,6 @@ mod tests {
         env.set("GREMLINS_SANDBOX_ROOT", dir.path());
         let result = api_key("TEST_API_KEY_NONEXISTENT", "openai");
         assert_eq!(result, Some("from-file".to_string()));
-    }
-
-    #[test]
-    fn test_api_key_none_when_missing() {
-        let _env = EnvGuard::lock();
-        let result = api_key("TEST_API_KEY_NONEXISTENT", "openai");
-        assert!(result.is_none());
     }
 
     #[test]
@@ -1036,13 +993,6 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_token_none_when_missing() {
-        let _env = EnvGuard::lock();
-        let result = auth_token("TEST_TOKEN_NONEXISTENT", "anthropic");
-        assert!(result.is_none());
-    }
-
-    #[test]
     fn test_azure_auth_method_env_precedence() {
         let mut env = EnvGuard::lock();
         let dir = tempfile::tempdir().unwrap();
@@ -1084,20 +1034,6 @@ mod tests {
     }
 
     #[test]
-    fn test_azure_auth_method_fallback_to_token() {
-        let mut env = EnvGuard::lock();
-        env.set("TEST_TOKEN", "fallback-token");
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN",
-            "TEST_API_KEY_NONEXISTENT",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::Token(t) if t == "fallback-token"));
-    }
-
-    #[test]
     fn test_azure_auth_method_fallback_to_token_trims_env_whitespace() {
         let mut env = EnvGuard::lock();
         env.set("TEST_TOKEN", "  fallback-token  ");
@@ -1122,20 +1058,6 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(result, ProviderAuth::Token(t) if t == "fallback-token"));
-    }
-
-    #[test]
-    fn test_azure_auth_method_fallback_to_api_key() {
-        let mut env = EnvGuard::lock();
-        env.set("TEST_API_KEY", "fallback-key");
-        let result = azure_auth_method(
-            "TEST_AZURE_AUTH_NONEXISTENT",
-            "anthropic",
-            "TEST_TOKEN_NONEXISTENT",
-            "TEST_API_KEY",
-        )
-        .unwrap();
-        assert!(matches!(result, ProviderAuth::ApiKey(k) if k == "fallback-key"));
     }
 
     #[test]

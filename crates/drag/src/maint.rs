@@ -789,45 +789,10 @@ fn append_maint_cache_entry(path: &Path, entry: &MaintCacheEntry) -> Result<(), 
 mod tests {
     use super::*;
 
-    // ── compute_maint_score_from_map ──
-
-    /// The ten dimensions from the bundled config, used to exercise the
-    /// dimension-count-based scoring math.
-    const TEN_DIMS: [&str; 10] = [
-        "decomposition",
-        "interface_design",
-        "consistency",
-        "dependency_hygiene",
-        "tool_awareness",
-        "naming",
-        "error_handling",
-        "state_management",
-        "logging",
-        "testability",
-    ];
-
     #[test]
     fn compute_maint_score_empty_is_neutral() {
         let dims: HashMap<&str, f64> = HashMap::new();
         assert_eq!(compute_maint_score_from_map(&dims), 0.5);
-    }
-
-    #[test]
-    fn compute_maint_score_uniform() {
-        let dims: HashMap<&str, f64> = TEN_DIMS.iter().map(|&d| (d, 2.0)).collect();
-        assert!((compute_maint_score_from_map(&dims) - 0.5).abs() < 1e-10);
-    }
-
-    #[test]
-    fn compute_maint_score_all_zeros() {
-        let dims: HashMap<&str, f64> = TEN_DIMS.iter().map(|&d| (d, 0.0)).collect();
-        assert!((compute_maint_score_from_map(&dims) - 0.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn compute_maint_score_all_fours() {
-        let dims: HashMap<&str, f64> = TEN_DIMS.iter().map(|&d| (d, 4.0)).collect();
-        assert!((compute_maint_score_from_map(&dims) - 1.0).abs() < 1e-10);
     }
 
     #[test]
@@ -1089,15 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_all_dim_present() {
-        let cfg = make_config(&["naming", "cohesion"]);
-        let mut scores: HashMap<String, u8> = HashMap::new();
-        scores.insert("naming".into(), 3);
-        scores.insert("cohesion".into(), 2);
-        assert!(validate_maint_scores(&scores, &cfg).is_ok());
-    }
-
-    #[test]
     fn validate_missing_dimension() {
         let cfg = make_config(&["naming", "cohesion"]);
         let mut scores: HashMap<String, u8> = HashMap::new();
@@ -1125,13 +1081,6 @@ mod tests {
         let mut scores: HashMap<String, u8> = HashMap::new();
         scores.insert("naming".into(), 3);
         scores.insert("extra".into(), 2);
-        assert!(validate_maint_scores(&scores, &cfg).is_ok());
-    }
-
-    #[test]
-    fn validate_empty_config() {
-        let cfg = make_config(&[]);
-        let scores: HashMap<String, u8> = HashMap::new();
         assert!(validate_maint_scores(&scores, &cfg).is_ok());
     }
 

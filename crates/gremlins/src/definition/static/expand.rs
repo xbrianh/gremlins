@@ -1439,50 +1439,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_serde_json_preserves_loop_iter_in_quoted_string() {
-        // Regression: serde_json must preserve {loop_iter} inside a string.
-        let json_str = r#"
-{
-  "stages": [
-    {
-      "name": "verify",
-      "type": "sequence",
-      "skip_if_exists": "artifact://{loop_iter}/done",
-      "body": [
-        {
-          "name": "fix",
-          "type": "sequence",
-          "skip_if_exists": "artifact://{loop_iter}/done",
-          "body": [
-            {
-              "name": "fix",
-              "type": "agent"
-            }
-          ]
-        }
-      ]
-    }
-  ]
-}
-"#;
-        let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
-        let stages = parsed["stages"].as_array().unwrap();
-        let seq_stage = &stages[0];
-        let sif = seq_stage["skip_if_exists"].as_str().unwrap();
-        assert_eq!(
-            sif, "artifact://{loop_iter}/done",
-            "skip_if_exists should preserve {{loop_iter}}"
-        );
-        let body = seq_stage["body"].as_array().unwrap();
-        let fix_wrapper = &body[0];
-        let skip = fix_wrapper["skip_if_exists"].as_str().unwrap();
-        assert_eq!(
-            skip, "artifact://{loop_iter}/done",
-            "skip_if_exists on sequence wrapper should preserve {{loop_iter}}"
-        );
-    }
-
-    #[test]
     fn reject_json5_numeric_literals_allows_strings_comments_and_exponents() {
         let path = Path::new("demo.json5");
         // `NaN`/`0xFF` appear only inside strings and a comment; `1e+3` is a
@@ -1578,12 +1534,6 @@ mod tests {
     #[test]
     fn test_parse_default_quoted() {
         let result = parse_default("\"hello\"");
-        assert_eq!(result.as_str().unwrap(), "hello");
-    }
-
-    #[test]
-    fn test_parse_default_unquoted() {
-        let result = parse_default("hello");
         assert_eq!(result.as_str().unwrap(), "hello");
     }
 

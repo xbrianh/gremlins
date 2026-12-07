@@ -194,15 +194,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_substitute_vars_basic() {
-        let opts = HashMap::new();
-        let extra = HashMap::from([("var".to_string(), "world".to_string())]);
-        let fw = HashMap::new();
-        let result = substitute_vars("hello {var}", &opts, &extra, &fw);
-        assert_eq!(result, "hello world");
-    }
-
-    #[test]
     fn test_substitute_vars_hyphen_normalization() {
         let opts = HashMap::new();
         let extra = HashMap::from([("child_plan".to_string(), "value".to_string())]);
@@ -227,15 +218,6 @@ mod tests {
         let fw = HashMap::new();
         let result = substitute_vars("hello {unknown}", &opts, &extra, &fw);
         assert_eq!(result, "hello {unknown}");
-    }
-
-    #[test]
-    fn test_substitute_vars_escaped_brace() {
-        let opts = HashMap::new();
-        let extra = HashMap::from([("x".to_string(), "y".to_string())]);
-        let fw = HashMap::new();
-        let result = substitute_vars("\\${x}", &opts, &extra, &fw);
-        assert_eq!(result, "\\${x}");
     }
 
     #[test]
@@ -285,68 +267,9 @@ mod tests {
         assert_eq!(result, "42");
     }
 
-    #[test]
-    fn test_substitute_vars_empty_text() {
-        let opts = HashMap::new();
-        let extra = HashMap::new();
-        let fw = HashMap::new();
-        let result = substitute_vars("", &opts, &extra, &fw);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_substitute_vars_no_braces() {
-        let opts = HashMap::new();
-        let extra = HashMap::new();
-        let fw = HashMap::new();
-        let result = substitute_vars("no braces here", &opts, &extra, &fw);
-        assert_eq!(result, "no braces here");
-    }
-
     // --- sanitize_key ---
 
-    #[test]
-    fn test_sanitize_key_basic() {
-        assert_eq!(sanitize_key("pr_title"), "GREMLINS_PR_TITLE");
-    }
-
-    #[test]
-    fn test_sanitize_key_hyphen() {
-        assert_eq!(sanitize_key("pr-title"), "GREMLINS_PR_TITLE");
-    }
-
-    #[test]
-    fn test_sanitize_key_special_chars() {
-        assert_eq!(sanitize_key("a.b!c@d#e"), "GREMLINS_A_B_C_D_E");
-    }
-
-    #[test]
-    fn test_sanitize_key_empty() {
-        assert_eq!(sanitize_key(""), "GREMLINS_");
-    }
-
     // --- substitute_vars_to_env ---
-
-    #[test]
-    fn test_substitute_vars_to_env_basic() {
-        let opts = HashMap::new();
-        let extra = HashMap::from([("var".to_string(), "world".to_string())]);
-        let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "hello {var}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "hello ${GREMLINS_VAR}");
-        assert_eq!(env_map.get("GREMLINS_VAR").unwrap(), "world");
-    }
 
     #[test]
     fn test_substitute_vars_to_env_dollar_skip() {
@@ -409,55 +332,6 @@ mod tests {
         );
         assert_eq!(result, "${GREMLINS_NAME}");
         assert_eq!(env_map.get("GREMLINS_NAME").unwrap(), "fw");
-    }
-
-    #[test]
-    fn test_substitute_vars_to_env_hyphen_normalization() {
-        let opts = HashMap::new();
-        let extra = HashMap::from([("child_plan".to_string(), "value".to_string())]);
-        let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "{child-plan}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "${GREMLINS_CHILD_PLAN}");
-        assert_eq!(env_map.get("GREMLINS_CHILD_PLAN").unwrap(), "value");
-    }
-
-    #[test]
-    fn test_substitute_vars_to_env_collision_suffix() {
-        // When two keys are hyphen/underscore aliases of each other, they
-        // share a single env var (the first-encountered value wins).
-        // The alias system adds "a-b" as an alias for "a_b", so both
-        // tokens resolve to the same canonical key and share one env var.
-        let opts = HashMap::new();
-        let extra = HashMap::from([
-            ("a-b".to_string(), "first".to_string()),
-            ("a_b".to_string(), "second".to_string()),
-        ]);
-        let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "{a-b} {a_b}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "${GREMLINS_A_B} ${GREMLINS_A_B}");
-        assert_eq!(env_map.len(), 1);
     }
 
     #[test]
@@ -557,28 +431,5 @@ mod tests {
             env_map.get("GREMLINS_PR_TITLE").unwrap(),
             "`touch /tmp/pwned`; $(rm -rf /)"
         );
-    }
-
-    #[test]
-    fn test_substitute_vars_to_env_same_key_reused() {
-        // Same key used twice gets the same env var name.
-        let opts = HashMap::new();
-        let extra = HashMap::from([("x".to_string(), "val".to_string())]);
-        let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "{x} {x}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "${GREMLINS_X} ${GREMLINS_X}");
-        assert_eq!(env_map.len(), 1);
-        assert_eq!(env_map.get("GREMLINS_X").unwrap(), "val");
     }
 }

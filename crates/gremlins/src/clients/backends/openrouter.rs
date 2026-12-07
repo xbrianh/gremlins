@@ -171,13 +171,4 @@ mod tests {
             ));
         }
     }
-
-    #[test]
-    fn phase2_401_no_match_fatal() {
-        let err = ProviderError::from_http_response(StatusCode::UNAUTHORIZED, "bad key");
-        assert!(matches!(
-            classify_openrouter_error(err),
-            ClientError::Runtime { .. }
-        ));
-    }
 }

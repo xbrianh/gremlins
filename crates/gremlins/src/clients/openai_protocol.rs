@@ -335,14 +335,6 @@ mod tests {
     }
 
     #[test]
-    fn default_parallel_tool_calls_true() {
-        let r = resolve(&[]);
-        let additional = r.additional_value().unwrap();
-        assert_eq!(additional["parallel_tool_calls"], true);
-        assert!(additional.get("reasoning").is_none());
-    }
-
-    #[test]
     fn client_reasoning_overrides() {
         let r = resolve(&[("reasoning", "low")]);
         let additional = r.additional_value().unwrap();

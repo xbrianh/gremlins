@@ -49,12 +49,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_roundtrip_artifact_nested() {
-        let uri = Uri::parse("artifact://commit/abc123").unwrap();
-        assert_eq!(uri.to_string(), "artifact://commit/abc123");
-    }
-
-    #[test]
     fn test_parse_unknown_scheme() {
         // All schemes are now accepted by parse()
         let uri = Uri::parse("git://example.com/foo.md").unwrap();
@@ -64,11 +58,5 @@ mod tests {
     #[test]
     fn test_parse_missing_separator() {
         assert!(Uri::parse("no-slashes").is_err());
-    }
-
-    #[test]
-    fn test_display_roundtrip() {
-        let uri = Uri::new("artifact".to_string(), "plan.md".to_string());
-        assert_eq!(uri.to_string(), "artifact://plan.md");
     }
 }

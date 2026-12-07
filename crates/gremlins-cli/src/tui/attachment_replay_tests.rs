@@ -1,7 +1,7 @@
 use super::*;
 use crate::daemon_client::SessionEvent;
 use gremlins::executor::socket;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{fs, process::Command, time::Duration};
 use tokio::{io::BufReader, net::UnixListener};
 
@@ -110,7 +110,7 @@ async fn finished_attachment() {
     )
     .await;
     let owner = attachment.subscription.unwrap();
-    let mut frames = 0;
+    let mut frame_count = 0;
     loop {
         match receiver.recv().await.unwrap() {
             SessionEvent::SubscriptionOpened { id, tag, result } => {
@@ -118,23 +118,24 @@ async fn finished_attachment() {
                 assert_eq!(tag, json!({"kind":"attachment"}));
                 result.unwrap();
             }
-            SessionEvent::Subscription { id, frame } => {
+            SessionEvent::Subscription { id, frames } => {
                 assert_eq!(id, owner);
-                let mut value: Value = frame;
-                value["_passive_watch"] = json!(true);
-                let generation = attachment.generation;
-                apply_attachment_frame(
-                    &mut app,
-                    &mut live,
-                    &mut attachment,
-                    AttachmentFrame {
-                        generation,
-                        target: Target::from_run("gr-tui-replay"),
-                        execution: None,
-                        value,
-                    },
-                );
-                frames += 1;
+                for mut value in frames {
+                    value["_passive_watch"] = json!(true);
+                    let generation = attachment.generation;
+                    apply_attachment_frame(
+                        &mut app,
+                        &mut live,
+                        &mut attachment,
+                        AttachmentFrame {
+                            generation,
+                            target: Target::from_run("gr-tui-replay"),
+                            execution: None,
+                            value,
+                        },
+                    );
+                    frame_count += 1;
+                }
             }
             SessionEvent::SubscriptionCompleted { id } => {
                 assert_eq!(id, owner);
@@ -143,7 +144,7 @@ async fn finished_attachment() {
             other => panic!("unexpected session event: {other:?}"),
         }
     }
-    assert_eq!(frames, 2);
+    assert_eq!(frame_count, 2);
     screen_app::compose(&mut live, &app, None).unwrap();
     let rendered = live
         .backend()

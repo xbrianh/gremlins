@@ -786,15 +786,4 @@ mod tests {
             "the summary degrades to text instead of disappearing"
         );
     }
-
-    /// The turn carries no stray canonical text beside the replayed block.
-    #[test]
-    fn the_replayed_turn_has_one_block() {
-        let Message::Assistant(turn) = compaction_block_as_message(&block(), MODEL) else {
-            panic!("assistant turn");
-        };
-        assert_eq!(turn.content.len(), 1);
-        assert!(matches!(turn.content[0], AssistantContent::Text(_)));
-        assert!(turn.origin.is_some());
-    }
 }

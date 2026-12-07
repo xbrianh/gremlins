@@ -21,7 +21,7 @@ mod turn_runner;
 pub(crate) use self::payload::PromptMsg;
 pub(crate) use super::chat_handle::ChatGremlinHandle;
 #[cfg(test)]
-pub(crate) use payload::{add_usage_stats, chat_payload, usage_stats_from_state};
+pub(crate) use payload::{add_usage_stats, usage_stats_from_state};
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;

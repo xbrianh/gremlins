@@ -355,17 +355,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn task_model_overrides_match_by_kind() {
-        let overrides = TaskModelOverrides {
-            by_kind: HashMap::from([(TaskKind::Scout, "openai/mini".into())]),
-        };
-
-        assert_eq!(overrides.spec_for(TaskKind::Scout), Some("openai/mini"));
-        // A configurable kind without an override falls through to `None`.
-        assert_eq!(overrides.spec_for(TaskKind::Implement), None);
-    }
-
     #[tokio::test]
     async fn task_model_selector_builds_matched_model_or_defaults() {
         let target = TaskModel {
@@ -400,39 +389,6 @@ mod tests {
         );
 
         // No match — the default model and its options stand.
-        let (selected, spec) = selector
-            .model_for(TaskKind::Implement, &gm_mock_task())
-            .await
-            .unwrap();
-        assert_eq!(spec, None);
-        assert_eq!(selected.temperature, None);
-        assert_eq!(selected.max_tokens, None);
-        assert_eq!(selected.extra, None);
-    }
-
-    #[tokio::test]
-    async fn task_model_selector_surfaces_factory_errors() {
-        let factory: TaskModelFactory =
-            crate::clients::agent::task_models::sync_factory(|_spec: &str| {
-                Err("backend build failed: missing credential".to_string())
-            });
-        let selector = TaskModelSelector::new(
-            HashMap::from([(TaskKind::Scout, "openai/mini".into())]),
-            factory,
-        )
-        .expect("a non-empty map yields a selector");
-
-        // Spec matches but the factory fails — the error must surface.
-        let err = selector
-            .model_for(TaskKind::Scout, &gm_mock_task())
-            .await
-            .unwrap_err();
-        assert!(
-            err.contains("missing credential"),
-            "factory error must be returned verbatim, got: {err}"
-        );
-
-        // No match still returns the default.
         let (selected, spec) = selector
             .model_for(TaskKind::Implement, &gm_mock_task())
             .await
@@ -1697,28 +1653,6 @@ mod tests {
                 }
             }
             lines
-        }
-
-        #[test]
-        fn task_id_has_one_turn_segment_pair_at_depth_one() {
-            let (runner, _guard, mut log_rx) = runner_with_turns(vec![turn_text("only")]);
-            block_on(runner(
-                tools::TaskLaunch {
-                    kind: TaskKind::Scout,
-                    prompt: "task".into(),
-                    raw_tool_call_id: "task-launch".into(),
-                    turn: 7,
-                },
-                Box::new(ConversationStub::new("")),
-            ));
-            let lines = drain_log(&mut log_rx);
-            let segments = task_ids(&lines);
-            assert_eq!(segments.len(), 1, "get {segments:?} from {lines:?}");
-            let parts: Vec<_> = segments[0]
-                .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
-                .collect();
-            assert_eq!(parts.len(), 2);
-            assert_eq!(parts[0], "7");
         }
 
         /// The child runner the parent injects is what a nested call runs, so

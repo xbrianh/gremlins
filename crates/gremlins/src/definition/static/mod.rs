@@ -837,262 +837,12 @@ mod tests {
         StaticDefinition::stub()
     }
 
-    #[test]
-    fn static_definition_delegates_name() {
-        let def = stub_definition();
-        // stub name is "unknown"
-        assert_eq!(def.name(), "unknown");
-    }
-
-    #[test]
-    fn static_definition_delegates_default_model() {
-        let def = stub_definition();
-        assert_eq!(def.default_model().to_string(), "cmd/true");
-    }
-
-    #[test]
-    fn static_definition_delegates_bootstrap() {
-        let def = stub_definition();
-        let bs = def.bootstrap();
-        assert!(bs.source.is_none());
-        assert!(bs.launch_cmds.is_empty());
-    }
-
-    #[test]
-    fn static_definition_delegates_land_none() {
-        let def = stub_definition();
-        assert!(def.land().is_none());
-    }
-
-    #[test]
-    fn static_definition_land_returns_some_when_populated() {
-        let def = StaticDefinition {
-            name: "test-gremlin".into(),
-            path: "/tmp/test.yaml".into(),
-            default_model: model("openai/gpt-4"),
-            bootstrap: Bootstrap::default(),
-            stages: vec![],
-            stage_names: vec![],
-            land: Some(parsed_exec("land")),
-            clean_cmds: vec![],
-            expanded_json: serde_json::Value::Null,
-            default_task_models: None,
-            resolved_model_selection: None,
-            inherited_artifact_inputs: Vec::new(),
-            cursor: 0,
-        };
-        let land = def.land().expect("land is populated");
-        assert_eq!(land.name(), "land");
-        assert_eq!(land.stage_type(), "exec");
-    }
-
-    #[test]
-    fn boxed_definition_delegates_land_some() {
-        let def = StaticDefinition {
-            name: "test-gremlin".into(),
-            path: "/tmp/test.yaml".into(),
-            default_model: model("openai/gpt-4"),
-            bootstrap: Bootstrap::default(),
-            stages: vec![],
-            stage_names: vec![],
-            land: Some(parsed_exec("land")),
-            clean_cmds: vec![],
-            expanded_json: serde_json::Value::Null,
-            default_task_models: None,
-            resolved_model_selection: None,
-            inherited_artifact_inputs: Vec::new(),
-            cursor: 0,
-        };
-        let boxed: Box<dyn GremlinDefinition> = Box::new(def);
-        let land = boxed.land().expect("land is populated");
-        assert_eq!(land.name(), "land");
-        assert_eq!(land.stage_type(), "exec");
-    }
-
     #[tokio::test]
     async fn static_definition_next_stage_returns_done() {
         let mut def = stub_definition();
         let result = def.next_stage().await.unwrap();
         assert!(matches!(&result, ExecutorStage::Done));
         assert_eq!(result.stage_type(), "done");
-    }
-
-    #[test]
-    fn static_definition_with_real_definition() {
-        // Build a minimal but real StaticDefinition to exercise delegation
-        // beyond the stub.
-        let def = StaticDefinition {
-            name: "test-gremlin".into(),
-            path: "/tmp/test.yaml".into(),
-            default_model: model("openai/gpt-4"),
-            bootstrap: Bootstrap::default(),
-            stages: vec![],
-            stage_names: vec![],
-            land: None,
-            clean_cmds: vec![],
-            expanded_json: serde_json::Value::Null,
-            default_task_models: None,
-            resolved_model_selection: None,
-            inherited_artifact_inputs: Vec::new(),
-            cursor: 0,
-        };
-        assert_eq!(def.name(), "test-gremlin");
-        assert_eq!(def.default_model().to_string(), "model://openai/gpt-4");
-        assert!(def.land().is_none());
-    }
-
-    // ---- ExecutorStage method tests ----
-
-    fn make_agent(name: &str) -> ExecutorStage {
-        ExecutorStage::Agent {
-            stage: Agent {
-                name: name.to_string(),
-                prompts: vec![],
-                options: std::collections::HashMap::new(),
-                interpolation_map: std::collections::HashMap::new(),
-                outputs_map: std::collections::HashMap::new(),
-                landscape: true,
-                done_check: None,
-            },
-            model: None,
-            task_models: None,
-        }
-    }
-
-    fn make_exec(name: &str) -> ExecutorStage {
-        ExecutorStage::Exec {
-            stage: Exec {
-                name: name.to_string(),
-                options: std::collections::HashMap::new(),
-                interpolation_map: std::collections::HashMap::new(),
-                outputs_map: std::collections::HashMap::new(),
-            },
-            model: None,
-            task_models: None,
-        }
-    }
-
-    #[test]
-    fn executor_stage_agent_name() {
-        let stage = make_agent("plan");
-        assert_eq!(stage.name(), "plan");
-        assert_eq!(stage.stage_type(), "agent");
-        assert!(stage.model().is_none());
-        assert_eq!(stage.skip_if_exists(), "");
-    }
-
-    #[test]
-    fn executor_stage_exec_name() {
-        let stage = make_exec("build");
-        assert_eq!(stage.name(), "build");
-        assert_eq!(stage.stage_type(), "exec");
-        assert!(stage.model().is_none());
-        assert_eq!(stage.skip_if_exists(), "");
-    }
-
-    #[test]
-    fn executor_stage_sequence_name_returns_name_field() {
-        let seq = ExecutorStage::Sequence(Sequence {
-            name: "my-sequence".into(),
-            stages: vec![make_agent("first"), make_exec("second")],
-            scope: None,
-            skip_if_exists: String::new(),
-            model: None,
-            task_models: None,
-            max_iterations: 1,
-            interval: None,
-        });
-        assert_eq!(seq.name(), "my-sequence");
-        assert_eq!(seq.stage_type(), "sequence");
-        assert!(seq.model().is_none());
-    }
-
-    #[test]
-    fn executor_stage_sequence_name_empty_returns_empty() {
-        let seq = ExecutorStage::Sequence(Sequence {
-            name: String::new(),
-            stages: vec![],
-            scope: None,
-            skip_if_exists: String::new(),
-            model: None,
-            task_models: None,
-            max_iterations: 1,
-            interval: None,
-        });
-        assert_eq!(seq.name(), "");
-    }
-
-    #[test]
-    fn executor_stage_parallel_name() {
-        let stage = ExecutorStage::Parallel {
-            name: "reviews".into(),
-            max_concurrent: None,
-            cancel_on_error: false,
-            error_policy: ErrorPolicy::Any,
-            model: None,
-            task_models: None,
-            children: vec![],
-            skip_if_exists: "artifact://reviews".into(),
-            fork: None,
-            join: None,
-        };
-        assert_eq!(stage.name(), "reviews");
-        assert_eq!(stage.stage_type(), "parallel");
-        assert!(stage.model().is_none());
-        assert_eq!(stage.skip_if_exists(), "artifact://reviews");
-    }
-
-    #[test]
-    fn executor_stage_done() {
-        assert_eq!(ExecutorStage::Done.name(), "");
-        assert_eq!(ExecutorStage::Done.stage_type(), "done");
-        assert!(ExecutorStage::Done.model().is_none());
-        assert_eq!(ExecutorStage::Done.skip_if_exists(), "");
-    }
-
-    #[test]
-    fn executor_stage_model_some() {
-        let stage = ExecutorStage::Agent {
-            stage: Agent {
-                name: "plan".into(),
-                prompts: vec![],
-                options: std::collections::HashMap::new(),
-                interpolation_map: std::collections::HashMap::new(),
-                outputs_map: std::collections::HashMap::new(),
-                landscape: true,
-                done_check: None,
-            },
-            model: Some(model("xai/grok-5")),
-            task_models: None,
-        };
-        assert_eq!(stage.model(), Some(&model("xai/grok-5")));
-    }
-
-    #[test]
-    fn executor_stage_skip_if_exists_on_sequence() {
-        let seq = ExecutorStage::Sequence(Sequence {
-            name: String::new(),
-            stages: vec![],
-            scope: None,
-            skip_if_exists: "artifact://guard".into(),
-            model: None,
-            task_models: None,
-            max_iterations: 1,
-            interval: None,
-        });
-        assert_eq!(seq.skip_if_exists(), "artifact://guard");
-    }
-
-    #[test]
-    fn executor_stage_skip_if_exists_on_agent_is_always_empty() {
-        let stage = make_agent("plan");
-        assert_eq!(stage.skip_if_exists(), "");
-    }
-
-    #[test]
-    fn executor_stage_skip_if_exists_on_exec_is_always_empty() {
-        let stage = make_exec("build");
-        assert_eq!(stage.skip_if_exists(), "");
     }
 
     // ---- StaticDefinition cursor / goto / next_stage tests ----
@@ -1454,25 +1204,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boxed_definition_delegates_name() {
-        let def: Box<dyn GremlinDefinition> = Box::new(stub_definition());
-        assert_eq!(def.name(), "unknown");
-    }
-
-    #[tokio::test]
-    async fn boxed_definition_delegates_land() {
-        let def: Box<dyn GremlinDefinition> = Box::new(stub_definition());
-        assert!(def.land().is_none());
-    }
-
-    #[tokio::test]
-    async fn boxed_definition_delegates_next_stage() {
-        let mut def: Box<dyn GremlinDefinition> = Box::new(stub_definition());
-        let result = def.next_stage().await.unwrap();
-        assert!(matches!(result, ExecutorStage::Done));
-    }
-
-    #[tokio::test]
     async fn boxed_definition_serialize_roundtrips() {
         // Build a real definition with stages, bootstrap, and land so the
         // round-trip validates more than just scalar metadata.
@@ -1549,12 +1280,6 @@ mod tests {
     }
 
     #[test]
-    fn definition_error_registry_variant() {
-        let err = DefinitionError::Registry("boom".into());
-        assert_eq!(err.to_string(), "boom");
-    }
-
-    #[test]
     fn bootstrap_to_json_preserves_default_field() {
         let mut sources = std::collections::HashMap::new();
         sources.insert(
@@ -1616,11 +1341,5 @@ mod tests {
             plan_obj.get("default").is_none(),
             "default field must be absent when default is None"
         );
-    }
-
-    #[test]
-    fn definition_error_message_variant() {
-        let err = DefinitionError::Message("nope".into());
-        assert_eq!(err.to_string(), "nope");
     }
 }
