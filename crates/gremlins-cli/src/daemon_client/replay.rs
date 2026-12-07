@@ -16,11 +16,14 @@ mod notice_tests;
 fn send_frame(
     id: u64,
     events: &mpsc::Sender<SessionEvent>,
-    frame: Value,
+    frames: Vec<Value>,
 ) -> impl Future<Output = ()> + Send + 'static {
     let events = events.clone();
     async move {
-        let _ = events.send(SessionEvent::Subscription { id, frame }).await;
+        debug_assert!(!frames.is_empty(), "empty subscription batch");
+        if !frames.is_empty() {
+            let _ = events.send(SessionEvent::Subscription { id, frames }).await;
+        }
     }
 }
 
@@ -29,6 +32,7 @@ struct Replay<'a> {
     events: &'a mpsc::Sender<SessionEvent>,
     rx: mpsc::Receiver<Value>,
     held: VecDeque<Value>,
+    history: Vec<Value>,
     ended: bool,
 }
 impl<'a> Replay<'a> {
@@ -38,12 +42,13 @@ impl<'a> Replay<'a> {
             events,
             rx,
             held: VecDeque::new(),
+            history: Vec::new(),
             ended: false,
         }
     }
 
     fn send(&self, frame: Value) -> impl Future<Output = ()> + Send + 'static {
-        send_frame(self.id, self.events, frame)
+        send_frame(self.id, self.events, vec![frame])
     }
 
     async fn error(&self, error: String) {
@@ -69,11 +74,37 @@ impl<'a> Replay<'a> {
         }
     }
 
-    async fn history(&mut self, records: Vec<LogRecord>) {
-        for record in records {
-            let send = self.send(serde_json::to_value(record).unwrap());
-            self.during(send).await;
+    fn history(&mut self, records: Vec<LogRecord>) {
+        self.history.extend(
+            records
+                .into_iter()
+                .map(|record| serde_json::to_value(record).unwrap()),
+        );
+    }
+
+    async fn flush_history(&mut self) {
+        if !self.history.is_empty() {
+            let frames = std::mem::take(&mut self.history);
+            self.during(send_frame(self.id, self.events, frames)).await;
         }
+    }
+
+    async fn queued_boundary(&mut self, reader: &Reader) -> Option<Value> {
+        // Only inspect the queue present now; a busy producer cannot defer history.
+        for _ in 0..self.rx.len() {
+            match self.rx.try_recv() {
+                Ok(frame) => self.receive(Some(frame)).await,
+                Err(_) => break,
+            }
+        }
+        while let Some(frame) = self.held.pop_front() {
+            if let Ok(record) = LogRecord::from_value(&frame) {
+                if !reader.contains(&record) {
+                    return Some(frame);
+                }
+            }
+        }
+        None
     }
 
     async fn await_boundary(&mut self, reader: &Reader) -> Option<Value> {
@@ -98,20 +129,27 @@ impl<'a> Replay<'a> {
         &mut self,
         reader: &mut Reader,
         gremlin: &Gremlin,
-        boundary: Option<&Value>,
+        boundary: &mut Option<Value>,
     ) -> Result<(), String> {
-        let boundary = boundary
-            .and_then(|frame| LogRecord::from_value(frame).ok())
-            .map(|record| key(&record));
         loop {
             let (mut records, eof) = self.during(reader.read()).await?;
+            // Inspect arrivals against the previous cut, before these disk records
+            // become overlap. The first new raw frame owns the live boundary.
+            if boundary.is_none() {
+                *boundary = self.queued_boundary(reader).await;
+            }
+            let boundary_key = boundary
+                .as_ref()
+                .and_then(|frame| LogRecord::from_value(frame).ok())
+                .map(|record| key(&record));
             let end = records
                 .iter()
-                .position(|record| boundary.as_ref() == Some(&key(record)));
+                .position(|record| boundary_key.as_ref() == Some(&key(record)));
             if let Some(end) = end {
                 records.truncate(end);
             }
-            self.history(records).await;
+            reader.remember(&records);
+            self.history(records);
             // Drain available history, but never wait for disk writes after wire closure.
             if end.is_some() || (eof && (self.ended || boundary.is_none() || gremlin.is_finished()))
             {
@@ -125,36 +163,62 @@ impl<'a> Replay<'a> {
     }
 
     async fn pass_through(&mut self, boundary: Option<Value>) {
-        if let Some(frame) = boundary {
-            self.send(frame).await;
-        }
         // After F, even identical keys and opaque fields belong to the live stream.
-        while let Some(frame) = self.held.pop_front() {
-            self.send(frame).await;
+        // Boundary, held records, and already queued live frames intentionally share
+        // a batch: their delivery order is unchanged, with no extra redraw.
+        let mut frames: Vec<_> = boundary.into_iter().chain(self.held.drain(..)).collect();
+        for _ in 0..self.rx.len() {
+            if let Ok(frame) = self.rx.try_recv() {
+                frames.push(frame);
+            }
+        }
+        if !frames.is_empty() {
+            send_frame(self.id, self.events, frames).await;
         }
         while !self.ended {
             match self.rx.recv().await {
-                Some(frame) => self.send(frame).await,
+                Some(frame) => {
+                    let mut frames = vec![frame];
+                    for _ in 0..self.rx.len() {
+                        if let Ok(frame) = self.rx.try_recv() {
+                            frames.push(frame);
+                        }
+                    }
+                    send_frame(self.id, self.events, frames).await;
+                }
                 None => self.ended = true,
             }
         }
     }
 
     async fn forward(&mut self, reader: &mut Reader, gremlin: &Gremlin) -> Result<(), String> {
-        let boundary = self.await_boundary(reader).await;
-        self.catch_up(reader, gremlin, boundary.as_ref()).await?;
+        let mut boundary = self.queued_boundary(reader).await;
+        let result = self.catch_up(reader, gremlin, &mut boundary).await;
+        self.flush_history().await;
+        result?;
+        if boundary.is_none() {
+            // Publish an idle wire's finite disk cut before waiting for live data.
+            boundary = self.await_boundary(reader).await;
+            if boundary.is_some() {
+                let result = self.catch_up(reader, gremlin, &mut boundary).await;
+                self.flush_history().await;
+                result?;
+            }
+        }
         self.pass_through(boundary).await;
         Ok(())
     }
 
     async fn live(&mut self, gremlin: &Gremlin, corr: CorrId, n: usize) -> Result<(), String> {
         // Preserve controls already queued by alternate transports before scanning.
-        while let Ok(frame) = self.rx.try_recv() {
-            self.receive(Some(frame)).await;
+        for _ in 0..self.rx.len() {
+            if let Ok(frame) = self.rx.try_recv() {
+                self.receive(Some(frame)).await;
+            }
         }
         let source = Gremlin::from(gremlin.id.as_str()).map_err(|e| e.to_string())?;
         let (mut reader, tail) = self.during(Reader::open(source, corr, n)).await?;
-        self.history(tail).await;
+        self.history(tail);
         self.forward(&mut reader, gremlin).await
     }
 }
@@ -208,8 +272,12 @@ pub(super) async fn run(
     };
     match source {
         Source::Finished(reader, tail) => {
-            for record in tail {
-                send_frame(id, &events, serde_json::to_value(record).unwrap()).await;
+            let frames: Vec<_> = tail
+                .into_iter()
+                .map(|record| serde_json::to_value(record).unwrap())
+                .collect();
+            if !frames.is_empty() {
+                send_frame(id, &events, frames).await;
             }
             drop(reader);
         }

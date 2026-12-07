@@ -2403,30 +2403,31 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         tokio::spawn(async move { session.close_subscription(id).await; });
                     }
                 }
-                crate::daemon_client::SessionEvent::Subscription { id, frame: mut raw } => {
-                    if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
-                        if raw["type"] == "reconnected" {
-                            watch_seeds.reconnected(id, &store_tx);
+                crate::daemon_client::SessionEvent::Subscription { id, frames } => {
+                    for mut raw in frames {
+                        if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
+                            if raw["type"] == "reconnected" {
+                                watch_seeds.reconnected(id, &store_tx);
+                            }
+                            watch_seeds.on_frame(Some(id), &raw);
                         }
-                        watch_seeds.on_frame(Some(id), &raw);
-                    }
-                    if attachment.subscription == Some(id) {
-                        raw["_passive_watch"] = serde_json::json!(true);
-                        let Some(target) = attachment.target.clone() else {
+                        if attachment.subscription == Some(id) {
+                            raw["_passive_watch"] = serde_json::json!(true);
+                            let Some(target) = attachment.target.clone() else {
+                                continue;
+                            };
+                            let frame = AttachmentFrame {
+                                generation: attachment.generation,
+                                target,
+                                execution: attachment.execution.clone(),
+                                value: raw,
+                            };
+                            apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
                             continue;
-                        };
-                        let frame = AttachmentFrame {
-                            generation: attachment.generation,
-                            target,
-                            execution: attachment.execution.clone(),
-                            value: raw,
-                        };
-                        apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
-                        continue;
-                    }
-                    if Some(id) == watch_follow_handle {
-                        apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
-                        continue;
+                        }
+                        if Some(id) == watch_follow_handle {
+                            apply_watch_frame(&mut app, live_area, &raw, id, &watch_follow_handle);
+                        }
                     }
                 }
                 crate::daemon_client::SessionEvent::Chat((event, turn, execution, context)) => {
@@ -2636,6 +2637,49 @@ mod attachment_tests {
             ..Default::default()
         };
         (app, live, attachment, target)
+    }
+
+    #[test]
+    fn subscription_batch_watched_then_records_renders_every_line() {
+        let mut app = App::new();
+        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
+        app.show_runs();
+        live.show_runs();
+        app.watch_following = Some("run".to_owned());
+        live.runs_view_mut().unwrap().watch_pending = true;
+        let mut frames = vec![serde_json::json!({"type":"watched"})];
+        const N: usize = 12;
+        for index in 0..N {
+            frames.push(record(
+                "execution",
+                serde_json::json!({
+                    "type":"stream_chunk", "text":format!("batch line {index:02}\n")
+                }),
+            ));
+        }
+        let event = crate::daemon_client::SessionEvent::Subscription { id: 7, frames };
+        if let crate::daemon_client::SessionEvent::Subscription { id, frames } = event {
+            for frame in frames {
+                apply_watch_frame(&mut app, &mut live, &frame, id, &Some(7));
+            }
+        }
+        assert!(!live.runs_view_mut().unwrap().watch_pending);
+        screen_app::compose(&mut live, &app, None).unwrap();
+        let rendered = live
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let mut previous = 0;
+        for index in 0..N {
+            let line = format!("batch line {index:02}");
+            assert_eq!(rendered.matches(&line).count(), 1, "{rendered}");
+            let position = rendered.find(&line).unwrap();
+            assert!(position >= previous, "batch lines out of order: {rendered}");
+            previous = position;
+        }
     }
 
     #[test]

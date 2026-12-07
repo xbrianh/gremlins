@@ -41,7 +41,8 @@ pub(crate) enum SessionEvent {
     Raw(Value),
     Subscription {
         id: u64,
-        frame: Value,
+        /// Nonempty, in delivery order.
+        frames: Vec<Value>,
     },
     SubscriptionCompleted {
         id: u64,
@@ -634,15 +635,7 @@ impl DaemonSession {
             }
             let _ = ready.send(result);
             if let Ok((mut stream, mut rx)) = opened {
-                while let Some(frame) = rx.recv().await {
-                    if events
-                        .send(SessionEvent::Subscription { id, frame })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+                forward_subscription_frames(id, &mut rx, &events).await;
                 let _ = events
                     .send(SessionEvent::SubscriptionCompleted { id })
                     .await;
@@ -701,6 +694,29 @@ impl DaemonSession {
         self.transport.close().await;
     }
 }
+async fn forward_subscription_frames(
+    id: u64,
+    rx: &mut mpsc::Receiver<Value>,
+    events: &mpsc::Sender<SessionEvent>,
+) {
+    while let Some(frame) = rx.recv().await {
+        let mut frames = vec![frame];
+        // Bound the drain to frames queued now, even if producers keep refilling.
+        for _ in 0..rx.len() {
+            if let Ok(frame) = rx.try_recv() {
+                frames.push(frame);
+            }
+        }
+        if events
+            .send(SessionEvent::Subscription { id, frames })
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 fn check(response: &Value) -> Result<(), String> {
     if response["type"] == "error" {
         Err(response["message"]
@@ -709,5 +725,60 @@ fn check(response: &Value) -> Result<(), String> {
             .to_owned())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod subscription_forwarder_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prequeued_frames_form_one_ordered_batch() {
+        let (sender, mut rx) = mpsc::channel(3);
+        let expected = vec![json!({"seq": 1}), json!({"seq": 2}), json!({"seq": 3})];
+        for frame in &expected {
+            sender.send(frame.clone()).await.unwrap();
+        }
+        drop(sender);
+        let (events, mut received) = mpsc::channel(4);
+
+        forward_subscription_frames(7, &mut rx, &events).await;
+
+        match received.try_recv().unwrap() {
+            SessionEvent::Subscription { id, frames } => {
+                assert_eq!(id, 7);
+                assert_eq!(frames, expected);
+            }
+            event => panic!("unexpected event: {event:?}"),
+        }
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn single_frame_is_forwarded_without_waiting_for_more() {
+        let (sender, mut rx) = mpsc::channel(3);
+        let (events, mut received) = mpsc::channel(4);
+        sender.send(json!({"seq": 1})).await.unwrap();
+        let forwarder = tokio::spawn(async move {
+            forward_subscription_frames(9, &mut rx, &events).await;
+        });
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), received.recv())
+            .await
+            .expect("forwarder waited for more frames")
+            .unwrap();
+        match event {
+            SessionEvent::Subscription { id, frames } => {
+                assert_eq!(id, 9);
+                assert_eq!(frames, vec![json!({"seq": 1})]);
+            }
+            event => panic!("unexpected event: {event:?}"),
+        }
+        drop(sender);
+        forwarder.await.unwrap();
+        assert!(received.recv().await.is_none());
     }
 }
