@@ -1,5 +1,6 @@
 //! Persisted parallel child identities and try allocation.
 
+use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde::Serialize;
 
 use crate::executor::state::StateStore;
@@ -12,7 +13,7 @@ pub(super) fn done_uri(scope: &str, child_name: &str) -> String {
 
 /// Build a descendant identity from structural ancestry and a persisted try.
 pub(super) fn child_id(parent: &str, group_name: &str, ordinal: u64, child: &str) -> String {
-    format!("{parent}.{group_name}.{ordinal}.{child}")
+    format!("{parent}{HIERARCHY_SEPARATOR}{group_name}{HIERARCHY_SEPARATOR}{ordinal}{HIERARCHY_SEPARATOR}{child}")
 }
 
 /// Write-only record; reads use projections to preserve legacy/partial entries.

@@ -40,7 +40,7 @@ use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::stage_boundary::StageInvocation;
+use crate::executor::stage_boundary::{stage_path, StageInvocation};
 use crate::executor::state::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
@@ -341,7 +341,7 @@ async fn run_turn(
     }
     let invocation = StageInvocation::new(
         id,
-        stage.name(),
+        &stage_path(&[], stage.name()),
         stage.stage_type(),
         runner.turn.as_deref(),
         gremlin.state.store_handle(),

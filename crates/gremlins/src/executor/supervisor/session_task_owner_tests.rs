@@ -96,6 +96,142 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
 }
 
 #[tokio::test]
+async fn nested_stage_input_requires_exact_path() {
+    use crate::{
+        builders::{agent::AgentBuilder, composite::SequenceBuilder},
+        clients::{
+            backend::{Backend, ClientError, RunParams},
+            client::install_test_backend,
+            execution_input::{Delivery, InputCommand},
+            interactive::InteractiveSession,
+            protocol::CompletedRun,
+        },
+        events::{emit_corr_event, EventKind},
+        executor::test_harness::GremlinBuilder,
+        test_support::{within, Subscription},
+    };
+    use serde_json::json;
+
+    struct InputBackend;
+    #[async_trait::async_trait]
+    impl Backend for InputBackend {
+        async fn run(
+            &self,
+            params: RunParams,
+            mut interactive: InteractiveSession,
+        ) -> Result<CompletedRun, ClientError> {
+            emit_corr_event(
+                &params.output_corr_id,
+                EventKind::StreamChunk {
+                    text: "nested agent ready".into(),
+                },
+            );
+            let input = within(
+                10,
+                "nested agent receives correction",
+                interactive.next_input(),
+            )
+            .await
+            .expect("live agent input");
+            let InputCommand::Correction(correction) = input else {
+                panic!("expected correction");
+            };
+            assert_eq!(correction.request_id, "nested-correction");
+            assert_eq!(correction.text, "inspect this plan");
+            correction.incorporate(|_, _| {});
+            Ok(serde_json::from_value(json!({"exit_code": 0, "text_result": "received"})).unwrap())
+        }
+        fn model(&self) -> &str {
+            "nested-input-test"
+        }
+        fn accepts_commands(&self) -> bool {
+            true
+        }
+    }
+
+    let model = format!(
+        "model://anthropic/nested-input-{}",
+        crate::executor::state::token_hex(8)
+    );
+    install_test_backend(&model, Arc::new(InputBackend));
+    let agent = AgentBuilder::new("plan")
+        .model(ModelURI::parse(&model).unwrap())
+        .prompt("wait for input")
+        .build()
+        .unwrap();
+    let nested = SequenceBuilder::new("inspect")
+        .stage(agent)
+        .build()
+        .unwrap();
+    let (_sandbox, gremlin) = GremlinBuilder::new([nested]).random_id().build();
+    let mut bus = Subscription::for_run(&gremlin);
+    let dir = tempfile::tempdir().unwrap();
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let mut launched = registry.launch_child(gremlin).await;
+    // Backend readiness follows the executor's real inbox registration.
+    let events = bus
+        .until(
+            "nested agent ready",
+            |kind| matches!(kind, EventKind::StreamChunk { text } if text == "nested agent ready"),
+        )
+        .await;
+    let identity = events.last().unwrap().corr_id();
+    assert_eq!(identity.stage(), Some("inspect.plan"));
+    let run_id = identity.run().unwrap();
+    let stage_run_id = identity.stage_run_id().unwrap();
+    let session = spawn_session_task(
+        dir.path().into(),
+        "sess-nested-owner".into(),
+        registry.clone(),
+        None,
+    );
+    let request = |stage: &str| {
+        json!({
+            "op": "input",
+            "target": format!("r:{run_id}:s:{stage}:x:{stage_run_id}"),
+            "req_id": "bind"
+        })
+    };
+    for stage in ["plan", "other.plan"] {
+        let error = session.bind_input(&request(stage)).await.err().unwrap();
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("execution input is unavailable"),
+            "{stage}: {error}"
+        );
+    }
+    let bound = session
+        .bind_input(&request(identity.stage().unwrap()))
+        .await
+        .unwrap();
+    let receipt = bound
+        .sender
+        .try_send("nested-correction".into(), "inspect this plan".into())
+        .unwrap();
+    assert_eq!(
+        within(10, "nested correction delivered", receipt)
+            .await
+            .unwrap(),
+        Delivery::Delivered
+    );
+    let _gremlin = within(10, "nested agent completes", launched.gremlin_rx)
+        .await
+        .unwrap();
+    within(10, "nested run finishes", async {
+        while launched.state_rx.borrow().status == "running" {
+            launched.state_rx.changed().await.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(launched.state_rx.borrow().status, "done");
+    session.teardown(true).await;
+    registry.stop_run(run_id).await;
+}
+
+#[tokio::test]
 async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);

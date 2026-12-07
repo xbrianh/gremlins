@@ -6,13 +6,26 @@ use crate::events::{emit_corr_event, CorrId, EventKind};
 
 use super::state::{StateStore, ACTIVE_INVOCATIONS};
 
-/// Stage identity: `{scope}/{name}` or just `name` at top level.
+/// Artifact/accounting key: `{scope}/{name}` or just `name` at top level.
 pub(crate) fn stage_key(scope: &str, name: &str) -> String {
     if scope.is_empty() {
         name.to_string()
     } else {
         format!("{scope}/{name}")
     }
+}
+
+/// Structural bus identity, independent of artifact scopes and loop iterations.
+pub(crate) fn stage_path(sequences: &[&str], name: &str) -> String {
+    let capacity =
+        sequences.iter().map(|segment| segment.len()).sum::<usize>() + sequences.len() + name.len();
+    let mut path = String::with_capacity(capacity);
+    for segment in sequences {
+        path.push_str(segment);
+        path.push(gremlins_magic_bus::HIERARCHY_SEPARATOR);
+    }
+    path.push_str(name);
+    path
 }
 
 /// Captured before dispatch; dropping the guard also closes aborted futures.
@@ -123,6 +136,17 @@ impl Drop for StageInvocation {
 mod tests {
     use super::*;
     use crate::events::Recv;
+
+    #[test]
+    fn structural_paths_do_not_change_artifact_keys_or_chat_names() {
+        assert_eq!(
+            stage_path(&["inspect", "inner"], "plan"),
+            "inspect.inner.plan"
+        );
+        assert_eq!(stage_key("inspect/inner", "plan"), "inspect/inner/plan");
+        assert_eq!(stage_path(&[], "plan"), "plan");
+        assert_eq!(stage_path(&[], "chat-1"), "chat-1");
+    }
 
     #[tokio::test]
     async fn invocation_corr_id_carries_stage_type() {

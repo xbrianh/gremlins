@@ -1114,7 +1114,7 @@ no lossless front-end delivery guarantee.
 A `CorrId` has one of two mutually exclusive roots:
 
 ```text
-r:<run> -> stage -> turn -> tool -> attempt
+r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>
 d:<subsystem>
 ```
 
@@ -1124,11 +1124,58 @@ Daemon subsystem names are `chat`, `supervisor`, `executor`, `agent`, `client`,
 Daemon events and logs without a run identity use this root, never an empty
 correlation id. Run-scoped events carry their run identity at the producer.
 
-Prefix matching is **segment-aware** — `r:ab` must not match `r:abc`.
-A run prefix matches only that run's events, never daemon events. The empty
-`CorrId::new()` is an all-events subscription prefix and matches both roots;
-it is not a producer identity. A `None` prefix field is a wildcard for that
-segment only.
+The ten run-root segments render in the order shown above, omitting unset
+fields. `CorrId::try_parse` requires this fixed order:
+`r → s → k → l → t → c → a → x → q → y`, with each tag at most once;
+unset fields may be omitted. `d:` is a separate, exclusive root, not an
+eleventh run segment.
+
+| Tag | Meaning | Filter semantics |
+|---|---|---|
+| `r` | Run identity | Dot-boundary ancestor |
+| `s` | Stage path | Dot-boundary ancestor |
+| `k` | Task identity | Dot-boundary ancestor |
+| `l` | Launch identity | Exact |
+| `t` | Numeric turn | Exact |
+| `c` | Tool identity | Exact |
+| `a` | Numeric attempt | Exact |
+| `x` | Opaque stage invocation ID | Exact |
+| `q` | Turn token | Exact |
+| `y` | Producer-supplied stage type | Exact |
+
+`gremlins_magic_bus::HIERARCHY_SEPARATOR` is `'.'`, shared by run, stage,
+and task hierarchies. Stage paths use dots: `inspect.plan` is the `plan` stage
+under `inspect`. Individual stage names must not contain `.`. Parallel children
+use run IDs `parent.group.try.child`; a parent run filter includes these child
+runs. A child's `s` stage path is relative to its own run, not prefixed with the
+parent's stage path; its ancestry is carried by `r`.
+
+Matching is **segment-aware**. For `r`, `s`, and `k`, a set filter matches
+itself or descendants at a `.` separator boundary: `r:ab` matches `r:ab.child`,
+but not `r:abc` or `r:ab:child`. All other fields (including `d` and opaque
+`x`) match exactly, even when their values contain dots. Every set filter
+field must match; an unset (`None`) field is a wildcard for that field only,
+including events where that field is absent.
+
+A run prefix never matches daemon events. The empty `CorrId::new()` is an
+all-events subscription prefix matching both roots, not a producer identity.
+
+Use the CLI to filter stored log records:
+
+```sh
+# Whole run and its child runs (there is no exact-run-without-children filter):
+gremlins log RUN --corr 'r:RUN'
+# inspect subtree:
+gremlins log RUN --corr 'r:RUN:s:inspect'
+# inspect.plan stage path, including any nested stages:
+gremlins log RUN --corr 'r:RUN:s:inspect.plan'
+# One exact invocation of inspect.plan:
+gremlins log RUN --corr 'r:RUN:s:inspect.plan:x:ID'
+# Task subtree:
+gremlins log RUN --corr 'r:RUN:k:TASK'
+```
+
+TUI `/log <id>` remains unfiltered; correlation filtering is a CLI option, not new slash-command behavior.
 
 ### Store-backed operational logs
 

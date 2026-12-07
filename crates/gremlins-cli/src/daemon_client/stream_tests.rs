@@ -450,6 +450,33 @@ fn watch_selector_constructs_only_run_stage_and_invocation() {
 }
 
 #[test]
+fn stage_only_watch_selects_nonterminal_subtree_records() {
+    let request = watch_request(watch_selector("RUN", Some("inspect"), None)).unwrap();
+    assert_eq!(request, json!({"op":"watch", "corr":"r:RUN:s:inspect"}));
+    let selector = request_corr(&request).unwrap();
+    assert!(selector.stage_run_id().is_none());
+    let mut forwarded = Vec::new();
+    for stage in ["inspect", "inspect.plan", "inspector"] {
+        let frame = record(
+            &CorrId::new().with_run("RUN").with_stage(stage).to_string(),
+            json!({"type":"stream_chunk", "text":stage}),
+        );
+        assert!(!subscription_terminal(&request, &frame));
+        let record = gremlins::log_record::LogRecord::from_value(&frame).unwrap();
+        if record.corr_id.matches_prefix(&selector) {
+            forwarded.push(frame);
+        }
+    }
+    assert_eq!(
+        forwarded
+            .iter()
+            .map(|frame| frame["event"]["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["inspect", "inspect.plan"]
+    );
+}
+
+#[test]
 fn request_corr_parses_strings_without_requiring_watch_scope() {
     for selector in [
         "",
@@ -580,6 +607,80 @@ fn subscription_terminal_matches_run_and_scope() {
         &record("r:B", ended.clone())
     ));
     assert!(!subscription_terminal(&run, &record("r:A:q:t1", ended)));
+}
+
+#[test]
+fn invocation_terminal_matches_stage_subtrees_and_exact_invocations() {
+    for (selector, identity, stage, invocation, expected) in [
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect:x:inv",
+            "inspect",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect.plan:x:inv",
+            "inspect.plan",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspector:x:inv",
+            "inspector",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect.plan:x:inv",
+            "r:RUN:s:inspect.plan:x:inv",
+            "inspect.plan",
+            "inv",
+            true,
+        ),
+        (
+            "r:RUN:s:inspect.plan:x:inv",
+            "r:RUN:s:inspect:x:inv",
+            "inspect",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect.plan:x:inv",
+            "r:RUN:s:inspect.planner:x:inv",
+            "inspect.planner",
+            "inv",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect.plan:x:inv.child",
+            "inspect.plan",
+            "inv.child",
+            false,
+        ),
+        (
+            "r:RUN:s:inspect:x:inv",
+            "r:RUN:s:inspect.plan:x:inv",
+            "inspector",
+            "inv",
+            false,
+        ),
+    ] {
+        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
+        let boundary = record(
+            identity,
+            json!({"type":"stage_boundary", "stage":stage,
+            "stage_run_id":invocation, "stage_type":"agent", "active":false}),
+        );
+        assert_eq!(
+            subscription_terminal(&request, &boundary),
+            expected,
+            "{selector} {identity}"
+        );
+    }
 }
 
 #[test]

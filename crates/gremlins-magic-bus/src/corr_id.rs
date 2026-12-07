@@ -40,6 +40,9 @@
 use std::fmt;
 use std::str::FromStr;
 
+/// Component separator for run, stage, and task identity hierarchies.
+pub const HIERARCHY_SEPARATOR: char = '.';
+
 /// A segment-aware correlation identifier.
 ///
 /// Each field is optional; omitted fields are left out of the rendered form
@@ -219,7 +222,7 @@ impl CorrId {
     pub fn is_self_or_descendant(value: &str, ancestor: &str) -> bool {
         value
             .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(HIERARCHY_SEPARATOR))
     }
 
     /// Segment-aware prefix match.
@@ -227,13 +230,14 @@ impl CorrId {
     /// Every field set on `prefix` must match the corresponding field on
     /// `self`. A `None` field in `prefix` matches any value.
     ///
-    /// **Run** and **task** use ancestor matching only at dot boundaries:
+    /// **Run**, **stage**, and **task** use ancestor matching only at dot boundaries:
     /// `parent` matches `parent.child` and `parent.child.grand`, but not
     /// `parent:child`. All other fields, including the opaque
     /// **stage-run id**, remain exact-match: `r:ab` does *not* match `r:abc`.
     pub fn matches_prefix(&self, prefix: &CorrId) -> bool {
         FIELD_SEGMENTS.iter().all(|segment| match segment.tag {
             b'r' => matches_ancestor(prefix.run(), self.run()),
+            b's' => matches_ancestor(prefix.stage(), self.stage()),
             b'k' => matches_ancestor(prefix.task(), self.task()),
             _ => segment_matches(&(segment.value)(self), &(segment.value)(prefix)),
         })
@@ -675,6 +679,75 @@ mod tests {
                 .with_stage("impl")
                 .with_task(task);
             assert_eq!(event.matches_prefix(&prefix), expected);
+        }
+    }
+
+    #[test]
+    fn inspect_stage_prefix_selects_only_its_subtree() {
+        let prefix = CorrId::new().with_stage("inspect");
+        for (stage, expected) in [
+            ("inspect", true),
+            ("inspect.plan", true),
+            ("inspector", false),
+        ] {
+            assert_eq!(
+                CorrId::new().with_stage(stage).matches_prefix(&prefix),
+                expected
+            );
+        }
+        assert!(!prefix.matches_prefix(&CorrId::new().with_stage("inspect.plan")));
+    }
+
+    #[test]
+    fn stage_ancestors_match_only_at_dot_boundaries() {
+        let prefix = CorrId::new().with_stage("build");
+        for (stage, expected) in [
+            ("build", true),
+            ("build.child", true),
+            ("build.child.grand", true),
+            ("builder", false),
+            ("build:child", false),
+            ("build/child", false),
+            (r"build\child", false),
+            ("other.build", false),
+        ] {
+            let event = CorrId::new().with_stage(stage);
+            assert_eq!(event.matches_prefix(&prefix), expected, "{stage}");
+        }
+        assert!(!CorrId::new().matches_prefix(&prefix));
+        assert!(prefix.matches_prefix(&CorrId::new()));
+        assert!(!prefix.matches_prefix(&CorrId::new().with_stage("build.child")));
+    }
+
+    #[test]
+    fn hierarchical_fields_combine_without_relaxing_opaque_filters() {
+        let prefix = CorrId::new()
+            .with_run("run")
+            .with_stage("stage")
+            .with_task("task")
+            .with_launch("launch")
+            .with_stage_run_id("invocation")
+            .with_turn_token("token")
+            .with_stage_type("agent")
+            .with_tool("tool")
+            .with_turn(2)
+            .with_attempt(1);
+        let event = prefix
+            .clone()
+            .with_run("run.child")
+            .with_stage("stage.child")
+            .with_task("task.child");
+        assert!(event.matches_prefix(&prefix));
+        for mismatch in [
+            event.clone().with_launch("launch.child"),
+            event.clone().with_stage_run_id("invocation.child"),
+            event.clone().with_turn_token("token.child"),
+            event.clone().with_stage_type("agent.child"),
+            event.clone().with_tool("tool.child"),
+            event.clone().with_turn(3),
+            event.clone().with_attempt(2),
+        ] {
+            assert!(!mismatch.matches_prefix(&prefix));
         }
     }
 

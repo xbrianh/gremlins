@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use gremlins_magic_bus::HIERARCHY_SEPARATOR;
+
 /// Per-process monotonic source of task id segments. A clock-derived value
 /// cannot separate siblings spawned microseconds apart, and duplicate segments
 /// are exactly the log ambiguity this id exists to remove.
@@ -16,9 +18,9 @@ fn next_segment() -> String {
 /// Append the launching turn and segment, preserving the full task lineage.
 fn extend_task_id(parent: &str, turn: usize, segment: &str) -> String {
     if parent.is_empty() {
-        format!("{turn}.{segment}")
+        format!("{turn}{HIERARCHY_SEPARATOR}{segment}")
     } else {
-        format!("{parent}.{turn}.{segment}")
+        format!("{parent}{HIERARCHY_SEPARATOR}{turn}{HIERARCHY_SEPARATOR}{segment}")
     }
 }
 
@@ -48,7 +50,7 @@ mod tests {
         assert_eq!(extend_task_id("", 2, "a3f1"), "2.a3f1");
         assert_eq!(extend_task_id("2.a3f1", 7, "b72e"), "2.a3f1.7.b72e");
         let child = child_task_id("2.a3f1", 7);
-        assert_eq!(child.split('.').count(), 4);
+        assert_eq!(child.split(HIERARCHY_SEPARATOR).count(), 4);
         let nested = extend_task_id("2.a3f1.7.b72e", 12, "000f");
         assert_eq!(nested, "2.a3f1.7.b72e.12.000f");
         assert_eq!(extend_task_id("", 0, "0000"), "0.0000");

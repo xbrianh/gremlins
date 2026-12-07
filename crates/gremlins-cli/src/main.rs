@@ -156,7 +156,9 @@ enum Cmds {
         /// Print structured log records as JSON lines.
         #[arg(long)]
         json: bool,
-        /// Filter log records by correlation ID.
+        /// Filter by a CorrId prefix inside the given run. r/s/k match dot-boundary
+        /// descendants; other segments match exactly; unset fields are wildcards.
+        /// Example: gremlins log RUN --corr 'r:RUN:s:inspect'.
         #[arg(long)]
         corr: Option<String>,
     },
@@ -174,13 +176,13 @@ enum Cmds {
     },
     /// Observe native run events as JSONL without input or a TUI.
     #[command(
-        after_long_help = "Workflow: gremlins info SOURCE_RUN_ID\nInspect active_invocations for stage_run_id, stage, and stage_type.\nChoose an entry with stage_type: \"agent\"; exec invocations are read-only.\nUse the inspected run ID unchanged as SOURCE_RUN_ID in both exact input and watch:\nFirst attach exact watch in a separate terminal/process:\ngremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID\nWait for its watched acknowledgment before sending input.\nThen send once: printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID\nWatch does not determine input support, including for unknown-type invocations.\nEven an apparently active agent may reject exact input. Report any exact-target\nrejection; never retarget automatically.\nInfo lists only that run's own invocations, not child-run invocations.\nWatch is live-only and does not replay earlier output.\nIt shows nothing that happened before it attached; use gremlins log SOURCE_RUN_ID for history.\nNotices include lagged, reconnecting, and reconnected.\nLive mode follows until server EOF; --stage spans invocations until run end."
+        after_long_help = "Workflow: gremlins info SOURCE_RUN_ID\nInspect active_invocations for stage_run_id, stage, and stage_type.\nChoose an entry with stage_type: \"agent\"; exec invocations are read-only.\nUse the inspected run ID unchanged as SOURCE_RUN_ID in both exact input and watch:\nFirst attach exact watch in a separate terminal/process:\ngremlins watch SOURCE_RUN_ID --stage-run-id STAGE_RUN_ID\nWait for its watched acknowledgment before sending input.\nThen send once: printf '%s\\n' 'message' | gremlins debug SOURCE_RUN_ID STAGE_RUN_ID\nWatch does not determine input support, including for unknown-type invocations.\nEven an apparently active agent may reject exact input. Report any exact-target\nrejection; never retarget automatically.\nInfo lists only that run's own invocations, not child-run invocations.\nWatch is live-only and does not replay earlier output.\nIt shows nothing that happened before it attached; use gremlins log SOURCE_RUN_ID for history.\nNotices include lagged, reconnecting, and reconnected.\nLive mode follows until server EOF; --stage spans invocations until run end.\nStage paths use dots: --stage inspect includes inspect.plan but not inspector."
     )]
     Watch {
         /// Known source run ID.
         #[arg(value_name = "RUN_ID")]
         id: String,
-        /// Filter by stage name (across invocations).
+        /// Filter by dot-separated stage path and its subtree (across invocations).
         #[arg(long, value_name = "NAME")]
         stage: Option<String>,
         /// Filter by exact stage invocation ID.

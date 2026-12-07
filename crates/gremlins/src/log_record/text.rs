@@ -199,6 +199,8 @@ mod tests {
         for (run, stage, label) in [
             ("owner", None, ""),
             ("owner", Some("build"), "build"),
+            ("owner", Some("inspect.plan"), "inspect.plan"),
+            ("owner.child", Some("inspect.plan"), "child / inspect.plan"),
             ("owner.child", None, "child"),
             ("owner.child.deep", Some("build"), "child.deep / build"),
         ] {

@@ -173,7 +173,11 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         "{grandchild_id}"
     );
     for id in &tasks {
-        for segment in id.split('.').skip(1).step_by(2) {
+        for segment in id
+            .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+            .skip(1)
+            .step_by(2)
+        {
             assert_eq!(segment.len(), 4);
             assert!(segment
                 .bytes()

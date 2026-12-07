@@ -22,6 +22,10 @@ recommendations.
   The `stats` object is the per-turn delta; `totals` is the cumulative total after that turn.
   The log also records `tool:` (tool invocations with args) and
   `result:` (tool results, truncated) lines.
+- **Focused logs**: Use `gremlins log RUN --corr 'r:RUN:s:inspect'` for a stage
+  subtree or `--corr 'r:RUN:s:inspect.plan:x:ID'` for one exact invocation.
+  Stage paths use dots and match dot-boundary descendants; invocation IDs match
+  exactly. Unset fields are wildcards.
 - **Aggregate usage from logs**: Search for all `"type":"turn_stats"` lines across stages and
   sum their per-turn `stats` deltas to cross-check against `state.json` totals.
 - **Definition**: Read the `.gremlins/<name>.yaml` definition file. Map it out: stage types, prompts
