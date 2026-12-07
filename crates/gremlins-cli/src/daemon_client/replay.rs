@@ -129,19 +129,26 @@ impl<'a> Replay<'a> {
         &mut self,
         reader: &mut Reader,
         gremlin: &Gremlin,
-        boundary: Option<&Value>,
+        boundary: &mut Option<Value>,
     ) -> Result<(), String> {
-        let boundary = boundary
-            .and_then(|frame| LogRecord::from_value(frame).ok())
-            .map(|record| key(&record));
         loop {
             let (mut records, eof) = self.during(reader.read()).await?;
+            // Inspect arrivals against the previous cut, before these disk records
+            // become overlap. The first new raw frame owns the live boundary.
+            if boundary.is_none() {
+                *boundary = self.queued_boundary(reader).await;
+            }
+            let boundary_key = boundary
+                .as_ref()
+                .and_then(|frame| LogRecord::from_value(frame).ok())
+                .map(|record| key(&record));
             let end = records
                 .iter()
-                .position(|record| boundary.as_ref() == Some(&key(record)));
+                .position(|record| boundary_key.as_ref() == Some(&key(record)));
             if let Some(end) = end {
                 records.truncate(end);
             }
+            reader.remember(&records);
             self.history(records);
             // Drain available history, but never wait for disk writes after wire closure.
             if end.is_some() || (eof && (self.ended || boundary.is_none() || gremlin.is_finished()))
@@ -185,21 +192,19 @@ impl<'a> Replay<'a> {
     }
 
     async fn forward(&mut self, reader: &mut Reader, gremlin: &Gremlin) -> Result<(), String> {
-        let boundary = match self.queued_boundary(reader).await {
-            Some(boundary) => Some(boundary),
-            None => {
-                // An idle wire is not a replay boundary. Read to a finite disk cut
-                // and publish the snapshot now, then retain overlap deduplication
-                // while waiting for the first genuinely new wire record.
-                let result = self.catch_up(reader, gremlin, None).await;
-                self.flush_history().await;
-                result?;
-                self.await_boundary(reader).await
-            }
-        };
-        let result = self.catch_up(reader, gremlin, boundary.as_ref()).await;
+        let mut boundary = self.queued_boundary(reader).await;
+        let result = self.catch_up(reader, gremlin, &mut boundary).await;
         self.flush_history().await;
         result?;
+        if boundary.is_none() {
+            // Publish an idle wire's finite disk cut before waiting for live data.
+            boundary = self.await_boundary(reader).await;
+            if boundary.is_some() {
+                let result = self.catch_up(reader, gremlin, &mut boundary).await;
+                self.flush_history().await;
+                result?;
+            }
+        }
         self.pass_through(boundary).await;
         Ok(())
     }

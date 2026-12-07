@@ -84,8 +84,11 @@ impl Reader {
         let (records, eof) = result
             .await
             .map_err(|_| "log reader stopped".to_owned())??;
-        self.keys.extend(records.iter().map(key));
         Ok((records, eof))
+    }
+
+    pub(super) fn remember(&mut self, records: &[LogRecord]) {
+        self.keys.extend(records.iter().map(key));
     }
 
     pub(super) fn contains(&self, record: &LogRecord) -> bool {
@@ -190,6 +193,20 @@ fn matching(lines: Vec<String>, corr: &CorrId) -> impl Iterator<Item = LogRecord
 #[cfg(test)]
 tokio::task_local! {
     static SCRIPTED: std::cell::RefCell<Option<(Reader, Vec<LogRecord>)>>;
+}
+
+#[cfg(test)]
+pub(super) fn scripted_reader(
+    tail: &[LogRecord],
+) -> (Reader, mpsc::Receiver<oneshot::Sender<Batch>>) {
+    let (requests, receiver) = mpsc::channel(1);
+    let reader = Reader {
+        requests,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        keys: tail.iter().map(key).collect(),
+        _worker: tokio::spawn(std::future::pending()),
+    };
+    (reader, receiver)
 }
 
 /// Scope a deterministic disk reader to a single production replay task.

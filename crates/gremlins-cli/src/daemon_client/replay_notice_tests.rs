@@ -38,6 +38,66 @@ async fn pass_through_batches_boundary_held_and_queued_frames() {
 }
 
 #[tokio::test]
+async fn arrivals_during_disk_read_preserve_raw_boundary_and_same_key_payloads() {
+    use super::super::replay_reader::scripted_reader;
+    use gremlins::{executor::gremlin::Gremlin, log_record::LogRecord};
+
+    let root = gremlins::config::state_root();
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("gr-replay-arrival-")
+        .tempdir_in(&root)
+        .unwrap();
+    let run = dir.path().file_name().unwrap().to_str().unwrap();
+    let state = root.join(format!("{run}-0001"));
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(
+        state.join("state.json"),
+        json!({"id":run,"exit_code":null}).to_string(),
+    )
+    .unwrap();
+    let gremlin = Gremlin::from(run).unwrap();
+    let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{run}"),"event":{"type":"log_line","level":"info","line":"disk"}});
+    let history = vec![record(1), record(2)];
+    let mut boundary = record(3);
+    boundary["opaque"] = json!({"retained":true});
+    let mut subsequent = boundary.clone();
+    subsequent["event"]["line"] = json!("distinct live payload");
+    let decode = |value: &serde_json::Value| LogRecord::from_value(value).unwrap();
+    let (mut reader, mut requests) = scripted_reader(&[decode(&history[0])]);
+    let (events, mut receiver) = mpsc::channel(4);
+    let (wire, rx) = mpsc::channel(4);
+    let mut output = Replay::new(7, &events, rx);
+    output.history(vec![decode(&history[0])]);
+    let replay = output.forward(&mut reader, &gremlin);
+    let disk = async {
+        // The initially empty wire receives both frames while a disk read is pending.
+        let reply = requests.recv().await.unwrap();
+        wire.send(boundary.clone()).await.unwrap();
+        wire.send(subsequent.clone()).await.unwrap();
+        reply
+            .send(Ok((
+                vec![decode(&history[1]), decode(&record(3)), decode(&record(4))],
+                true,
+            )))
+            .unwrap();
+        drop(wire);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(replay, disk);
+        result.unwrap();
+    })
+    .await
+    .expect("replay lost its live boundary");
+    assert!(matches!(receiver.recv().await,
+        Some(SessionEvent::Subscription { id: 7, frames }) if frames == history));
+    assert!(matches!(receiver.recv().await,
+        Some(SessionEvent::Subscription { id: 7, frames }) if frames == vec![boundary, subsequent]));
+    assert!(receiver.try_recv().is_err());
+    std::fs::remove_dir_all(state).unwrap();
+}
+
+#[tokio::test]
 async fn catchup_failure_flushes_history() {
     use super::super::{replay_reader::with_scripted, test_transport::FakeTransport};
     use gremlins::{events::CorrId, log_record::LogRecord};
