@@ -37,6 +37,18 @@ pub mod glyph {
     pub const FAILED: &str = "✖";
     /// Stopped status glyph.
     pub const STOPPED: &str = "■";
+    /// Stage-tree glyph for a run row.
+    pub const KIND_RUN: &str = "◈";
+    /// Stage-tree glyph for an agent stage.
+    pub const KIND_AGENT: &str = "◇";
+    /// Stage-tree glyph for an exec stage.
+    pub const KIND_EXEC: &str = "›";
+    /// Stage-tree glyph for a sequence stage.
+    pub const KIND_SEQUENCE: &str = "≡";
+    /// Stage-tree glyph for a parallel stage.
+    pub const KIND_PARALLEL: &str = "‖";
+    /// Stage-tree glyph for a parallel child run.
+    pub const KIND_CHILD: &str = "◦";
     /// Column separator.
     pub const COLUMN: &str = "│";
 }

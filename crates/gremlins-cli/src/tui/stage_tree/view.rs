@@ -1,11 +1,13 @@
 //! Presentation of the precomputed stage outline.
 
-use super::{RowKey, StageRow};
-use crate::tui::{render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME};
+use super::{RowKey, RowKind, StageKind, StageRow};
+use crate::tui::{
+    motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
+};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -25,6 +27,52 @@ fn connector(row: &StageRow, width: usize) -> String {
     truncate_str(&text, width.saturating_sub(2))
 }
 
+fn status_color(status: &str) -> Color {
+    match status {
+        "pending" => DEFAULT_THEME.subtle,
+        "running" => DEFAULT_THEME.sunburst,
+        "done" => DEFAULT_THEME.success,
+        "failed" => DEFAULT_THEME.danger,
+        "stopped" => DEFAULT_THEME.accent_secondary,
+        _ => DEFAULT_THEME.text,
+    }
+}
+
+/// A non-colour status cue for monochrome terminals.
+fn status_modifier(status: &str) -> Modifier {
+    match status {
+        "pending" => Modifier::DIM,
+        "running" => Modifier::BOLD,
+        "failed" => Modifier::BOLD | Modifier::UNDERLINED,
+        "stopped" => Modifier::ITALIC,
+        _ => Modifier::empty(),
+    }
+}
+
+fn kind_glyph(kind: &RowKind) -> &'static str {
+    match kind {
+        RowKind::Run => glyph::KIND_RUN,
+        RowKind::Stage(StageKind::Agent) => glyph::KIND_AGENT,
+        RowKind::Stage(StageKind::Exec) => glyph::KIND_EXEC,
+        RowKind::Stage(StageKind::Sequence(_)) => glyph::KIND_SEQUENCE,
+        RowKind::Stage(StageKind::Parallel(_)) => glyph::KIND_PARALLEL,
+        RowKind::Child => glyph::KIND_CHILD,
+    }
+}
+
+/// A custom stage-type label worth showing next to the name.
+fn kind_label(kind: &RowKind) -> Option<String> {
+    match kind {
+        RowKind::Stage(StageKind::Sequence(label)) if label != "sequence" => {
+            Some(format!(" {label}"))
+        }
+        RowKind::Stage(StageKind::Parallel(label)) if label != "parallel" => {
+            Some(format!(" {label}"))
+        }
+        _ => None,
+    }
+}
+
 fn row_line(
     row: &StageRow,
     status: &str,
@@ -34,9 +82,7 @@ fn row_line(
 ) -> Line<'static> {
     let prefix = connector(row, width);
     let available = width.saturating_sub(prefix.width() + 2);
-    let metadata = truncate_str(&format!(" {} {}", row.kind, status), available);
-    let name_width = available.saturating_sub(metadata.width());
-    Line::from(vec![
+    let mut spans = vec![
         Span::raw(prefix),
         Span::styled(
             if is_current { "▶ " } else { "  " },
@@ -46,10 +92,31 @@ fn row_line(
                 Style::default()
             },
         ),
-        Span::raw(truncate_str(&row.name, name_width)),
-        Span::raw(metadata),
-    ])
-    .style(if is_cursor {
+    ];
+    let glyph = kind_glyph(&row.kind);
+    let marker = if available > glyph.width() {
+        format!("{glyph} ")
+    } else {
+        glyph.to_string()
+    };
+    if available >= marker.width() {
+        let rest = available - marker.width();
+        let label = kind_label(&row.kind).unwrap_or_default();
+        let name = truncate_str(&row.name, rest.saturating_sub(label.width()));
+        let label = truncate_str(&label, rest - name.width());
+        spans.push(Span::styled(
+            marker,
+            Style::default().fg(DEFAULT_THEME.subtle),
+        ));
+        spans.push(Span::styled(
+            name,
+            Style::default()
+                .fg(status_color(status))
+                .add_modifier(status_modifier(status)),
+        ));
+        spans.push(Span::raw(label));
+    }
+    Line::from(spans).style(if is_cursor {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
         Style::default()
@@ -108,6 +175,7 @@ mod tests {
         screen_app::render_context,
         stage_tree::{RowKind, StageKind, StageTree, Status},
     };
+    use ratatui::style::Color;
 
     fn stage(name: &str, connectors: Vec<bool>, status: Status) -> StageRow {
         StageRow {
@@ -151,12 +219,15 @@ mod tests {
         ctx.watch_tree = Some(&tree);
         render(area, &mut buf, &ctx);
         let rows = text(&buf);
-        assert!(rows.contains("run failed"));
+        assert!(rows.contains('◈'));
+        assert!(!rows.contains("run failed"));
         assert!(rows.contains("├─▶"));
         assert!(rows.contains('…'));
-        assert!(rows.contains("exec running"));
+        assert!(rows.contains('›'));
         assert!(rows.contains("└─"));
-        assert!(rows.contains("agent pending"));
+        assert!(rows.contains('◇'));
+        assert_eq!(buf[(6, 1)].fg, DEFAULT_THEME.sunburst);
+        assert_eq!(buf[(6, 2)].fg, DEFAULT_THEME.subtle);
         assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
         assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
         assert!(buf[(2, 2)].modifier.contains(Modifier::REVERSED));
@@ -167,6 +238,15 @@ mod tests {
         render(area, &mut buf, &ctx);
         assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
         assert!(buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn row_line_keeps_kind_glyph_when_only_glyph_fits() {
+        let row = stage("name", vec![true], Status::Pending);
+        // Connector "├─" (2) + marker column (2) leaves exactly one cell.
+        let line = row_line(&row, "pending", false, false, 5);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(rendered.ends_with(kind_glyph(&row.kind)));
     }
 
     #[test]
@@ -188,7 +268,8 @@ mod tests {
         let mut expected = Buffer::empty(area);
         render(area, &mut expected, &ctx);
         render(area, &mut buf, &ctx);
-        assert!(text(&buf).contains("run unknown"));
+        assert!(text(&buf).contains('◈'));
+        assert_eq!(buf[(4, 0)].fg, DEFAULT_THEME.text);
         assert_eq!(buf, expected);
         ctx.watch_tree = None;
         render(area, &mut buf, &ctx);
@@ -235,7 +316,15 @@ mod tests {
             ctx.watch_tree = Some(&tree);
             let mut buf = Buffer::empty(area);
             render(area, &mut buf, &ctx);
-            assert!(text(&buf).contains(&format!("run {}", status.unwrap_or("unknown"))));
+            let rendered = text(&buf);
+            assert!(rendered.contains('◈'));
+            assert!(!rendered.contains("run "));
+            let expected = match status {
+                Some("failed") => DEFAULT_THEME.danger,
+                Some("running") => DEFAULT_THEME.sunburst,
+                _ => DEFAULT_THEME.text,
+            };
+            assert_eq!(buf[(4, 0)].fg, expected);
             assert!(!text(&buf).contains("run done"));
         }
     }
@@ -273,21 +362,73 @@ mod tests {
         assert_eq!(connector(&row, 20), "  └─");
     }
 
+    fn name_fg(line: &Line) -> Option<Color> {
+        line.spans[3].style.fg
+    }
+
     #[test]
-    fn row_line_preserves_unicode_metadata_and_independent_styles() {
+    fn row_line_colors_name_by_status_without_status_words() {
+        let cases = [
+            (Status::Pending, DEFAULT_THEME.subtle),
+            (Status::Running, DEFAULT_THEME.sunburst),
+            (Status::Done, DEFAULT_THEME.success),
+            (Status::Failed, DEFAULT_THEME.danger),
+            (Status::Stopped, DEFAULT_THEME.accent_secondary),
+        ];
+        for (status, color) in cases {
+            let row = stage("name", vec![false], status);
+            let line = row_line(&row, status.as_str(), false, false, 30);
+            assert_eq!(name_fg(&line), Some(color));
+            assert!(!line.to_string().contains(status.as_str()));
+        }
+        let row = stage("name", vec![false], Status::Done);
+        assert_eq!(
+            name_fg(&row_line(&row, "unknown", false, false, 30)),
+            Some(DEFAULT_THEME.text)
+        );
+    }
+
+    #[test]
+    fn row_line_shows_kind_glyphs_and_custom_labels() {
+        let kinds = [
+            (RowKind::Run, "◈"),
+            (RowKind::Stage(StageKind::Agent), "◇"),
+            (RowKind::Stage(StageKind::Exec), "›"),
+            (RowKind::Stage(StageKind::Sequence("sequence".into())), "≡"),
+            (RowKind::Stage(StageKind::Parallel("parallel".into())), "‖"),
+            (RowKind::Child, "◦"),
+        ];
+        for (kind, glyph) in kinds {
+            let mut row = stage("plan", vec![false], Status::Running);
+            row.kind = kind;
+            let line = row_line(&row, "running", false, false, 20);
+            assert_eq!(line.to_string(), format!("└─  {glyph} plan"));
+            assert_eq!(line.spans[2].style.fg, Some(DEFAULT_THEME.subtle));
+        }
+        let mut row = stage("plan", vec![false], Status::Running);
+        row.kind = RowKind::Stage(StageKind::Agent);
+        assert_eq!(
+            row_line(&row, "running", true, false, 20).to_string(),
+            "└─▶ ◇ plan"
+        );
+        row.kind = RowKind::Stage(StageKind::Parallel("fanout".into()));
+        assert_eq!(
+            row_line(&row, "running", false, false, 30).to_string(),
+            "└─  ‖ plan fanout"
+        );
+    }
+
+    #[test]
+    fn row_line_truncates_unicode_names_and_keeps_styles() {
         let row = stage("界界界界", vec![false], Status::Running);
-        let line = row_line(&row, "running", true, true, 20);
-        assert_eq!(line.to_string(), "└─▶ 界… exec running");
-        assert!(line.width() <= 20);
+        let line = row_line(&row, "running", true, true, 8);
+        assert_eq!(line.to_string(), "└─▶ › …");
+        assert!(line.width() <= 8);
         assert_eq!(line.spans[1].style.fg, Some(DEFAULT_THEME.heading_primary));
         assert!(line.style.add_modifier.contains(Modifier::REVERSED));
         let line = row_line(&row, "done", false, false, 20);
         assert_eq!(line.spans[1].content, "  ");
         assert_eq!(line.style, Style::default());
-        assert_eq!(
-            row_line(&row, "running", false, false, 8).to_string(),
-            "└─   ex…"
-        );
     }
 
     #[test]
