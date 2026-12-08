@@ -93,7 +93,12 @@ fn row_line(
             },
         ),
     ];
-    let marker = format!("{} ", kind_glyph(&row.kind));
+    let glyph = kind_glyph(&row.kind);
+    let marker = if available > glyph.width() {
+        format!("{glyph} ")
+    } else {
+        glyph.to_string()
+    };
     if available >= marker.width() {
         let rest = available - marker.width();
         let label = kind_label(&row.kind).unwrap_or_default();
@@ -233,6 +238,15 @@ mod tests {
         render(area, &mut buf, &ctx);
         assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
         assert!(buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn row_line_keeps_kind_glyph_when_only_glyph_fits() {
+        let row = stage("name", vec![true], Status::Pending);
+        // Connector "├─" (2) + marker column (2) leaves exactly one cell.
+        let line = row_line(&row, "pending", false, false, 5);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(rendered.ends_with(kind_glyph(&row.kind)));
     }
 
     #[test]
