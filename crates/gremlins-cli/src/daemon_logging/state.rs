@@ -107,69 +107,71 @@ impl BusLogger {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::{broadcast, mpsc};
+daemon_logging_tests! {
+        mod tests {
+        use super::*;
+        use tokio::sync::{broadcast, mpsc};
 
-    fn record(line: String) -> DispatchEvent<EventKind> {
-        DispatchEvent::new(
-            CorrId::new().with_daemon("other"),
-            EventKind::log_line(LogLevel::Info, line),
-        )
-    }
-
-    #[test]
-    fn unpack_accepts_lossless_and_preserves_queued_events() {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        sender.send(record("queued".into())).unwrap();
-        drop(sender);
-        let mut receiver = unpack_lossless(ReceiverHalf::Lossless(receiver)).unwrap();
-        assert!(matches!(
-            receiver.blocking_recv().unwrap().kind(),
-            EventKind::LogLine { line, .. } if line == "queued"
-        ));
-        assert!(receiver.blocking_recv().is_none());
-    }
-
-    #[test]
-    fn unpack_rejects_other_delivery_policies() {
-        let (_sender, receiver) = mpsc::channel(1);
-        let error = unpack_lossless(ReceiverHalf::Backpressured(receiver)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-
-        let (_sender, receiver) = broadcast::channel(1);
-        let error = unpack_lossless(ReceiverHalf::LagTolerant(receiver)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn switch_errors_preserve_state() {
-        let bus = Box::leak(Box::new(Bus::new()));
-        let logger = BusLogger {
-            state: Mutex::new(State::Buffer(vec![record("queued".into())])),
-            threshold: LevelFilter::Info,
-            bus,
-        };
-
-        assert!(logger.switch().is_err());
-        {
-            let state = logger.state.lock().unwrap();
-            let State::Buffer(events) = &*state else {
-                panic!("expected buffer after failed switch");
-            };
-            assert_eq!(events.len(), 1);
-            assert!(matches!(
-                events[0].kind(),
-                EventKind::LogLine { line, .. } if line == "queued"
-            ));
+        fn record(line: String) -> DispatchEvent<EventKind> {
+            DispatchEvent::new(
+                CorrId::new().with_daemon("other"),
+                EventKind::log_line(LogLevel::Info, line),
+            )
         }
 
-        let root = tempfile::tempdir().unwrap();
-        logger.open(root.path()).unwrap();
-        let _subscription = logger.switch().unwrap();
-        assert!(matches!(*logger.state.lock().unwrap(), State::Bus));
+        #[test]
+        fn unpack_accepts_lossless_and_preserves_queued_events() {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            sender.send(record("queued".into())).unwrap();
+            drop(sender);
+            let mut receiver = unpack_lossless(ReceiverHalf::Lossless(receiver)).unwrap();
+            assert!(matches!(
+                receiver.blocking_recv().unwrap().kind(),
+                EventKind::LogLine { line, .. } if line == "queued"
+            ));
+            assert!(receiver.blocking_recv().is_none());
+        }
 
-        assert!(logger.switch().is_err());
-        assert!(matches!(*logger.state.lock().unwrap(), State::Bus));
+        #[test]
+        fn unpack_rejects_other_delivery_policies() {
+            let (_sender, receiver) = mpsc::channel(1);
+            let error = unpack_lossless(ReceiverHalf::Backpressured(receiver)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+            let (_sender, receiver) = broadcast::channel(1);
+            let error = unpack_lossless(ReceiverHalf::LagTolerant(receiver)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        #[test]
+        fn switch_errors_preserve_state() {
+            let bus = Box::leak(Box::new(Bus::new()));
+            let logger = BusLogger {
+                state: Mutex::new(State::Buffer(vec![record("queued".into())])),
+                threshold: LevelFilter::Info,
+                bus,
+            };
+
+            assert!(logger.switch().is_err());
+            {
+                let state = logger.state.lock().unwrap();
+                let State::Buffer(events) = &*state else {
+                    panic!("expected buffer after failed switch");
+                };
+                assert_eq!(events.len(), 1);
+                assert!(matches!(
+                    events[0].kind(),
+                    EventKind::LogLine { line, .. } if line == "queued"
+                ));
+            }
+
+            let root = tempfile::tempdir().unwrap();
+            logger.open(root.path()).unwrap();
+            let _subscription = logger.switch().unwrap();
+            assert!(matches!(*logger.state.lock().unwrap(), State::Bus));
+
+            assert!(logger.switch().is_err());
+            assert!(matches!(*logger.state.lock().unwrap(), State::Bus));
+        }
     }
 }
