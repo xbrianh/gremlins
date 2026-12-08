@@ -24,6 +24,8 @@ use gremlins::schemas::bootstrap;
 use serde_json::{json, Value};
 
 mod daemon_client;
+// Must precede `mod daemon_logging;` (textual macro scope). The integration
+// test defines a no-op twin so these unit tests run only in this binary.
 #[cfg(test)]
 macro_rules! daemon_logging_tests {
     ($($item:item)*) => { $($item)* };

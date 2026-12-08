@@ -55,246 +55,245 @@ pub fn redirect_stderr(root: &Path) {
 
 #[cfg(test)]
 daemon_logging_tests! {
-    #[cfg(test)]
-    mod tests {
-    use super::formatting::write_event;
-    use super::*;
-    use gremlins::events::{CorrId, EventKind, LogLevel, Subsystem};
-    use gremlins_magic_bus::{Bus, DispatchEvent, SubscriberRegistration};
-    use log::{Level, Log, Record};
+        mod tests {
+        use super::formatting::write_event;
+        use super::*;
+        use gremlins::events::{CorrId, EventKind, LogLevel, Subsystem};
+        use gremlins_magic_bus::{Bus, DispatchEvent, SubscriberRegistration};
+        use log::{Level, Log, Record};
 
-    fn logger(bus: &'static Bus<EventKind>, threshold: LevelFilter) -> BusLogger {
-        BusLogger {
-            state: Mutex::new(State::Buffer(Vec::new())),
-            threshold,
-            bus,
-        }
-    }
-
-    fn emit(logger: &BusLogger, n: usize) {
-        logger.log(
-            &Record::builder()
-                .level(Level::Info)
-                .target("gremlins::executor")
-                .args(format_args!("record-{n}"))
-                .build(),
-        );
-    }
-
-    #[test]
-    fn formatting_can_log_reentrantly() {
-        struct Message<'a>(&'a BusLogger);
-        impl std::fmt::Display for Message<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                emit(self.0, 0);
-                f.write_str("outer")
+        fn logger(bus: &'static Bus<EventKind>, threshold: LevelFilter) -> BusLogger {
+            BusLogger {
+                state: Mutex::new(State::Buffer(Vec::new())),
+                threshold,
+                bus,
             }
         }
-        let bus = Box::leak(Box::new(Bus::new()));
-        let logger = logger(bus, LevelFilter::Info);
-        logger.log(
-            &Record::builder()
-                .level(Level::Info)
-                .args(format_args!("{}", Message(&logger)))
-                .build(),
-        );
-        let state = logger.state.lock().unwrap();
-        let State::Buffer(events) = &*state else {
-            panic!("expected buffer")
-        };
-        assert_eq!(events.len(), 2);
-        assert!(matches!(events[1].kind(), EventKind::LogLine { line, .. } if line == "outer"));
-    }
 
-    #[test]
-    fn file_records_escape_line_breaks_without_changing_payload() {
-        let event = DispatchEvent::new(
-            CorrId::new().with_daemon("other"),
-            EventKind::LogLine {
-                level: LogLevel::Info,
-                line: "first\nsecond\r\n\\n".into(),
-            },
-        );
-        let mut output = Vec::new();
-        write_event(&mut output, LevelFilter::Info, &event);
-        let text = String::from_utf8(output).unwrap();
-        assert_eq!(text.lines().count(), 1);
-        assert!(text.ends_with(" INFO d:other first\\nsecond\\r\\n\\\\n\n"));
-        assert!(
-            matches!(event.kind(), EventKind::LogLine { line, .. } if line == "first\nsecond\r\n\\n")
-        );
-    }
-
-    #[test]
-    fn open_rejects_repeated_calls_before_and_after_switch() {
-        let bus = Box::leak(Box::new(Bus::new()));
-        let logger = logger(bus, LevelFilter::Info);
-        let root = tempfile::tempdir().unwrap();
-        logger.open(root.path()).unwrap();
-        assert!(logger.open(root.path()).is_err());
-        let _subscription = logger.switch().unwrap();
-        assert!(logger.open(root.path()).is_err());
-    }
-
-    #[test]
-    fn all_subsystems_and_segment_boundaries() {
-        for (target, expected) in [
-            (
-                "gremlins::executor::supervisor::chat::turn",
-                Subsystem::Chat,
-            ),
-            (
-                "gremlins::executor::supervisor::wire",
-                Subsystem::Supervisor,
-            ),
-            ("gremlins_cli::daemon_logging", Subsystem::Supervisor),
-            ("gremlins::executor::run", Subsystem::Executor),
-            ("gremlins::clients::agent::loop", Subsystem::Agent),
-            ("gremlins::clients::tools::bash", Subsystem::Agent),
-            ("gremlins::clients::backends", Subsystem::Client),
-            ("gremlins::conversation", Subsystem::Conversation),
-            ("gremlins::config", Subsystem::Config),
-            ("gremlins::skills::load", Subsystem::Config),
-            ("gremlins::artifacts", Subsystem::Artifacts),
-            ("gremlins::core::proc", Subsystem::Proc),
-            ("gremlins_landscape::parse", Subsystem::Landscape),
-            ("reqwest::connect", Subsystem::Other),
-            ("unknown", Subsystem::Other),
-            ("gremlins_cli_extra", Subsystem::Other),
-            ("gremlins::clients::agent_extra", Subsystem::Client),
-        ] {
-            assert_eq!(Subsystem::for_target(target), expected, "{target}");
+        fn emit(logger: &BusLogger, n: usize) {
+            logger.log(
+                &Record::builder()
+                    .level(Level::Info)
+                    .target("gremlins::executor")
+                    .args(format_args!("record-{n}"))
+                    .build(),
+            );
         }
-    }
 
-    #[test]
-    fn handoff_is_ordered_exactly_once_during_concurrent_logging() {
-        let bus = Box::leak(Box::new(Bus::new()));
-        let logger = std::sync::Arc::new(logger(bus, LevelFilter::Info));
-        let root = tempfile::tempdir().unwrap();
-        emit(&logger, 0);
-        logger.open(root.path()).unwrap();
-        emit(&logger, 1);
-        let producer = logger.clone();
-        let worker = std::thread::spawn(move || {
-            for n in 2..1002 {
-                emit(&producer, n);
+        #[test]
+        fn formatting_can_log_reentrantly() {
+            struct Message<'a>(&'a BusLogger);
+            impl std::fmt::Display for Message<'_> {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    emit(self.0, 0);
+                    f.write_str("outer")
+                }
             }
-        });
-        let (_subscriber, mut receiver, mut file) = logger.switch().unwrap();
-        worker.join().unwrap();
-        emit(&logger, 1002);
-        while let Ok(event) = receiver.try_recv() {
-            write_event(&mut file, logger.threshold, &event);
+            let bus = Box::leak(Box::new(Bus::new()));
+            let logger = logger(bus, LevelFilter::Info);
+            logger.log(
+                &Record::builder()
+                    .level(Level::Info)
+                    .args(format_args!("{}", Message(&logger)))
+                    .build(),
+            );
+            let state = logger.state.lock().unwrap();
+            let State::Buffer(events) = &*state else {
+                panic!("expected buffer")
+            };
+            assert_eq!(events.len(), 2);
+            assert!(matches!(events[1].kind(), EventKind::LogLine { line, .. } if line == "outer"));
         }
-        let text = std::fs::read_to_string(root.path().join("executor.log")).unwrap();
-        let records: Vec<_> = text
-            .lines()
-            .map(|s| s.split_whitespace().last().unwrap())
-            .collect();
-        assert_eq!(
-            records,
-            (0..1003).map(|n| format!("record-{n}")).collect::<Vec<_>>()
-        );
-    }
 
-    #[test]
-    fn file_threshold_applies_to_run_and_daemon_but_not_bus_delivery() {
-        let bus = Box::leak(Box::new(Bus::new()));
-        let logger = logger(bus, LevelFilter::Warn);
-        let root = tempfile::tempdir().unwrap();
-        logger.open(root.path()).unwrap();
-        let (_all, mut all, mut file) = logger.switch().unwrap();
-        let (_run, mut run) = bus
-            .subscribe(SubscriberRegistration::lossless(
-                CorrId::new().with_run("r"),
-            ))
-            .unwrap();
-        for corr in [
-            CorrId::new().with_run("r"),
-            CorrId::new().with_daemon("client"),
-        ] {
-            for level in [
-                LogLevel::Error,
-                LogLevel::Warn,
-                LogLevel::Info,
-                LogLevel::Debug,
+        #[test]
+        fn file_records_escape_line_breaks_without_changing_payload() {
+            let event = DispatchEvent::new(
+                CorrId::new().with_daemon("other"),
+                EventKind::LogLine {
+                    level: LogLevel::Info,
+                    line: "first\nsecond\r\n\\n".into(),
+                },
+            );
+            let mut output = Vec::new();
+            write_event(&mut output, LevelFilter::Info, &event);
+            let text = String::from_utf8(output).unwrap();
+            assert_eq!(text.lines().count(), 1);
+            assert!(text.ends_with(" INFO d:other first\\nsecond\\r\\n\\\\n\n"));
+            assert!(
+                matches!(event.kind(), EventKind::LogLine { line, .. } if line == "first\nsecond\r\n\\n")
+            );
+        }
+
+        #[test]
+        fn open_rejects_repeated_calls_before_and_after_switch() {
+            let bus = Box::leak(Box::new(Bus::new()));
+            let logger = logger(bus, LevelFilter::Info);
+            let root = tempfile::tempdir().unwrap();
+            logger.open(root.path()).unwrap();
+            assert!(logger.open(root.path()).is_err());
+            let _subscription = logger.switch().unwrap();
+            assert!(logger.open(root.path()).is_err());
+        }
+
+        #[test]
+        fn all_subsystems_and_segment_boundaries() {
+            for (target, expected) in [
+                (
+                    "gremlins::executor::supervisor::chat::turn",
+                    Subsystem::Chat,
+                ),
+                (
+                    "gremlins::executor::supervisor::wire",
+                    Subsystem::Supervisor,
+                ),
+                ("gremlins_cli::daemon_logging", Subsystem::Supervisor),
+                ("gremlins::executor::run", Subsystem::Executor),
+                ("gremlins::clients::agent::loop", Subsystem::Agent),
+                ("gremlins::clients::tools::bash", Subsystem::Agent),
+                ("gremlins::clients::backends", Subsystem::Client),
+                ("gremlins::conversation", Subsystem::Conversation),
+                ("gremlins::config", Subsystem::Config),
+                ("gremlins::skills::load", Subsystem::Config),
+                ("gremlins::artifacts", Subsystem::Artifacts),
+                ("gremlins::core::proc", Subsystem::Proc),
+                ("gremlins_landscape::parse", Subsystem::Landscape),
+                ("reqwest::connect", Subsystem::Other),
+                ("unknown", Subsystem::Other),
+                ("gremlins_cli_extra", Subsystem::Other),
+                ("gremlins::clients::agent_extra", Subsystem::Client),
             ] {
-                bus.emit(DispatchEvent::new(
-                    corr.clone(),
-                    EventKind::LogLine {
-                        level,
-                        line: "message".into(),
-                    },
-                ));
+                assert_eq!(Subsystem::for_target(target), expected, "{target}");
             }
         }
-        let mut count = 0;
-        while let Ok(event) = all.try_recv() {
-            count += 1;
-            write_event(&mut file, logger.threshold, &event);
-        }
-        assert_eq!(count, 8);
-        let mut count = 0;
-        while let Ok(event) = run.try_recv() {
-            assert_eq!(event.corr_id().run(), Some("r"));
-            count += 1;
-        }
-        assert_eq!(count, 4);
-        let text = std::fs::read_to_string(root.path().join("executor.log")).unwrap();
-        assert_eq!(text.lines().count(), 4);
-        assert!(!text.contains("INFO"));
-        assert!(!text.contains("DEBUG"));
-        assert_eq!(threshold(None), LevelFilter::Info);
-        assert_eq!(threshold(Some("invalid")), LevelFilter::Info);
-    }
 
-    #[test]
-    fn installed_logger_and_real_panic_stderr() {
-        const CHILD: &str = "GREMLINS_DAEMON_LOG_TEST";
-        if let Some(root) = std::env::var_os(CHILD) {
-            install();
-            let (_sub, mut rx) = init_bus()
-                .subscribe(SubscriberRegistration::lossless(CorrId::new()))
+        #[test]
+        fn handoff_is_ordered_exactly_once_during_concurrent_logging() {
+            let bus = Box::leak(Box::new(Bus::new()));
+            let logger = std::sync::Arc::new(logger(bus, LevelFilter::Info));
+            let root = tempfile::tempdir().unwrap();
+            emit(&logger, 0);
+            logger.open(root.path()).unwrap();
+            emit(&logger, 1);
+            let producer = logger.clone();
+            let worker = std::thread::spawn(move || {
+                for n in 2..1002 {
+                    emit(&producer, n);
+                }
+            });
+            let (_subscriber, mut receiver, mut file) = logger.switch().unwrap();
+            worker.join().unwrap();
+            emit(&logger, 1002);
+            while let Ok(event) = receiver.try_recv() {
+                write_event(&mut file, logger.threshold, &event);
+            }
+            let text = std::fs::read_to_string(root.path().join("executor.log")).unwrap();
+            let records: Vec<_> = text
+                .lines()
+                .map(|s| s.split_whitespace().last().unwrap())
+                .collect();
+            assert_eq!(
+                records,
+                (0..1003).map(|n| format!("record-{n}")).collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
+        fn file_threshold_applies_to_run_and_daemon_but_not_bus_delivery() {
+            let bus = Box::leak(Box::new(Bus::new()));
+            let logger = logger(bus, LevelFilter::Warn);
+            let root = tempfile::tempdir().unwrap();
+            logger.open(root.path()).unwrap();
+            let (_all, mut all, mut file) = logger.switch().unwrap();
+            let (_run, mut run) = bus
+                .subscribe(SubscriberRegistration::lossless(
+                    CorrId::new().with_run("r"),
+                ))
                 .unwrap();
-            let root = Path::new(&root);
-            let logger = LOGGER.get().unwrap();
-            logger.open(root).unwrap();
-            let (_writer, _receiver, _file) = logger.switch().unwrap();
-            log::warn!(target: "gremlins::executor::parallel", "warning");
-            log::debug!(target: "gremlins::artifacts::resolve", "debugging");
-            log::trace!(target: "gremlins::clients::exact", "hidden");
-            for (daemon, level, line) in [
-                ("executor", LogLevel::Warn, "warning"),
-                ("artifacts", LogLevel::Debug, "debugging"),
+            for corr in [
+                CorrId::new().with_run("r"),
+                CorrId::new().with_daemon("client"),
             ] {
-                let event = rx.try_recv().unwrap();
-                assert_eq!(event.corr_id().daemon(), Some(daemon));
-                assert!(
-                    matches!(event.kind(), EventKind::LogLine { level: actual, line: actual_line } if *actual == level && actual_line == line)
-                );
+                for level in [
+                    LogLevel::Error,
+                    LogLevel::Warn,
+                    LogLevel::Info,
+                    LogLevel::Debug,
+                ] {
+                    bus.emit(DispatchEvent::new(
+                        corr.clone(),
+                        EventKind::LogLine {
+                            level,
+                            line: "message".into(),
+                        },
+                    ));
+                }
             }
-            assert!(rx.try_recv().is_err());
-            redirect_stderr(root);
-            panic!("daemon panic marker");
+            let mut count = 0;
+            while let Ok(event) = all.try_recv() {
+                count += 1;
+                write_event(&mut file, logger.threshold, &event);
+            }
+            assert_eq!(count, 8);
+            let mut count = 0;
+            while let Ok(event) = run.try_recv() {
+                assert_eq!(event.corr_id().run(), Some("r"));
+                count += 1;
+            }
+            assert_eq!(count, 4);
+            let text = std::fs::read_to_string(root.path().join("executor.log")).unwrap();
+            assert_eq!(text.lines().count(), 4);
+            assert!(!text.contains("INFO"));
+            assert!(!text.contains("DEBUG"));
+            assert_eq!(threshold(None), LevelFilter::Info);
+            assert_eq!(threshold(Some("invalid")), LevelFilter::Info);
         }
-        let root = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon_logging::tests::installed_logger_and_real_panic_stderr",
-                "--nocapture",
-            ])
-            .env(CHILD, root.path())
-            .env("GREMLINS_LOG_LEVEL", "off")
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let stderr = std::fs::read_to_string(root.path().join("executor.stderr.log")).unwrap();
-        assert!(stderr.contains("daemon panic marker"));
-        assert!(std::fs::read_to_string(root.path().join("executor.log"))
-            .unwrap()
-            .is_empty());
+
+        #[test]
+        fn installed_logger_and_real_panic_stderr() {
+            const CHILD: &str = "GREMLINS_DAEMON_LOG_TEST";
+            if let Some(root) = std::env::var_os(CHILD) {
+                install();
+                let (_sub, mut rx) = init_bus()
+                    .subscribe(SubscriberRegistration::lossless(CorrId::new()))
+                    .unwrap();
+                let root = Path::new(&root);
+                let logger = LOGGER.get().unwrap();
+                logger.open(root).unwrap();
+                let (_writer, _receiver, _file) = logger.switch().unwrap();
+                log::warn!(target: "gremlins::executor::parallel", "warning");
+                log::debug!(target: "gremlins::artifacts::resolve", "debugging");
+                log::trace!(target: "gremlins::clients::exact", "hidden");
+                for (daemon, level, line) in [
+                    ("executor", LogLevel::Warn, "warning"),
+                    ("artifacts", LogLevel::Debug, "debugging"),
+                ] {
+                    let event = rx.try_recv().unwrap();
+                    assert_eq!(event.corr_id().daemon(), Some(daemon));
+                    assert!(
+                        matches!(event.kind(), EventKind::LogLine { level: actual, line: actual_line } if *actual == level && actual_line == line)
+                    );
+                }
+                assert!(rx.try_recv().is_err());
+                redirect_stderr(root);
+                panic!("daemon panic marker");
+            }
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon_logging::tests::installed_logger_and_real_panic_stderr",
+                    "--nocapture",
+                ])
+                .env(CHILD, root.path())
+                .env("GREMLINS_LOG_LEVEL", "off")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = std::fs::read_to_string(root.path().join("executor.stderr.log")).unwrap();
+            assert!(stderr.contains("daemon panic marker"));
+            assert!(std::fs::read_to_string(root.path().join("executor.log"))
+                .unwrap()
+                .is_empty());
+        }
     }
-}
 }
