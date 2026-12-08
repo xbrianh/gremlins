@@ -188,6 +188,7 @@ async fn store_results() {
                 subscription,
                 id: id.into(),
                 definition,
+                history: Default::default(),
             },
             app,
             live,

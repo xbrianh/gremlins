@@ -30,11 +30,71 @@ pub(super) enum ResultEvent {
         subscription: u64,
         id: String,
         definition: Result<Box<gremlins::definition::StaticDefinition>, String>,
+        /// Persisted parallel tries and lifecycle statuses from the full log,
+        /// independent of any output-tail limit.
+        history: WatchHistory,
+    },
+    WatchTries {
+        subscription: u64,
+        id: String,
+        tries: Option<Value>,
     },
     Output {
         target: Target,
         lines: Vec<String>,
     },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WatchHistory {
+    pub tries: Option<Value>,
+    pub statuses: Vec<(super::stage_tree::RowKey, super::stage_tree::Status)>,
+}
+
+/// Replay lifecycle records from the whole persisted log by streaming,
+/// retaining only per-row statuses.
+fn watch_history(
+    gremlin: &Gremlin,
+    definition: &gremlins::definition::StaticDefinition,
+) -> WatchHistory {
+    let tries = gremlin.parallel_tries();
+    let mut tree = super::stage_tree::StageTree::new(gremlin.id.to_string());
+    tree.load(definition);
+    tree.set_tries(tries.as_ref());
+    if let Ok(blob) = gremlin.open_log() {
+        let _ = crate::daemon_client::LineFollower::scan(blob, |line| {
+            if !(line.contains("stage_boundary") || line.contains("\"run_")) {
+                return;
+            }
+            if let Ok(record) = gremlins::log_record::LogRecord::decode(&line) {
+                tree.observe_record(&record);
+            }
+        });
+    }
+    WatchHistory {
+        tries,
+        statuses: tree.statuses(),
+    }
+}
+
+pub(super) fn fetch_watch_tries(
+    sender: &mpsc::UnboundedSender<ResultEvent>,
+    subscription: u64,
+    id: String,
+) {
+    let sender = sender.clone();
+    tokio::task::spawn_blocking(move || {
+        let tries = store_read("parallel tries", || {
+            Gremlin::from(&id).ok().and_then(|g| g.parallel_tries())
+        })
+        .ok()
+        .flatten();
+        let _ = sender.send(ResultEvent::WatchTries {
+            subscription,
+            id,
+            tries,
+        });
+    });
 }
 
 pub(super) fn fetch_watch_definition(
@@ -44,18 +104,24 @@ pub(super) fn fetch_watch_definition(
 ) {
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
-        let definition = store_read("watch definition", || {
-            Gremlin::from(&id)
-                .map_err(|error| error.to_string())?
+        let read = store_read("watch definition", || {
+            let gremlin = Gremlin::from(&id).map_err(|error| error.to_string())?;
+            let definition = gremlin
                 .definition_snapshot()
-                .map(Box::new)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            let history = watch_history(&gremlin, &definition);
+            Ok::<_, String>((Box::new(definition), history))
         })
         .and_then(|result| result);
+        let (definition, history) = match read {
+            Ok((definition, history)) => (Ok(definition), history),
+            Err(error) => (Err(error), WatchHistory::default()),
+        };
         let _ = sender.send(ResultEvent::WatchDefinition {
             subscription,
             id,
             definition,
+            history,
         });
     });
 }

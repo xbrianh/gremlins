@@ -8,6 +8,7 @@ use gremlins::log_record::LogRecord;
 use gremlins::stage_spec::node::StageSpec;
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +130,13 @@ pub(crate) struct StageTree {
     pub cursor: RowKey,
     loaded: bool,
     pending: Vec<PendingStatus>,
+    /// Persisted `parallel_tries`: (structural row path, local group, ordinal).
+    tries: Vec<(String, String, u64)>,
+    /// Keys updated by live frames; persisted seeds never overwrite them.
+    live: HashSet<RowKey>,
+    /// Child runs whose structural parent awaits fresher parallel metadata.
+    unresolved: Vec<(String, Status)>,
+    wants_tries: bool,
 }
 
 impl StageTree {
@@ -147,6 +155,10 @@ impl StageTree {
             cursor: RowKey::Root,
             loaded: false,
             pending: Vec::new(),
+            tries: Vec::new(),
+            live: HashSet::new(),
+            unresolved: Vec::new(),
+            wants_tries: false,
         }
     }
 
@@ -162,6 +174,49 @@ impl StageTree {
         self.rebuild_connectors();
     }
 
+    /// Install persisted parallel-group metadata and retry unresolved children.
+    pub(crate) fn set_tries(&mut self, tries: Option<&Value>) {
+        self.tries = tries
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(usage, entry)| {
+                Some((
+                    usage.replace('/', &HIERARCHY_SEPARATOR.to_string()),
+                    entry.get("group")?.as_str()?.to_owned(),
+                    entry.get("ordinal")?.as_u64()?,
+                ))
+            })
+            .collect();
+        self.wants_tries = false;
+        for (run, status) in std::mem::take(&mut self.unresolved) {
+            self.apply_status(RowKey::Child(run), status, true);
+        }
+    }
+
+    /// True once per batch of children that could not be placed structurally.
+    pub(crate) fn take_tries_request(&mut self) -> bool {
+        std::mem::take(&mut self.wants_tries)
+    }
+
+    /// Non-pending statuses, for seeding a live tree from persisted history.
+    pub(crate) fn statuses(&self) -> Vec<(RowKey, Status)> {
+        self.rows
+            .iter()
+            .filter(|row| row.key != RowKey::Root && row.status != Status::Pending)
+            .map(|row| (row.key.clone(), row.status))
+            .collect()
+    }
+
+    /// Apply persisted statuses without overriding anything seen live.
+    pub(crate) fn seed(&mut self, statuses: Vec<(RowKey, Status)>) {
+        for (key, status) in statuses {
+            if !self.live.contains(&key) {
+                self.apply_status(key, status, true);
+            }
+        }
+    }
+
     pub(crate) fn fail_load(&mut self) {
         self.pending.clear();
         self.loaded = true;
@@ -171,6 +226,10 @@ impl StageTree {
         let Ok(record) = LogRecord::from_value(frame) else {
             return;
         };
+        self.observe_record(&record);
+    }
+
+    pub(crate) fn observe_record(&mut self, record: &LogRecord) {
         let Some(run) = record.corr_id.run() else {
             return;
         };
@@ -183,7 +242,7 @@ impl StageTree {
 
     fn observe_child(&mut self, run: &str, event: &EventKind) {
         let lifecycle = run_status(event);
-        self.apply_status(
+        self.observe_status(
             RowKey::Child(run.into()),
             lifecycle.unwrap_or(Status::Running),
             lifecycle.is_some(),
@@ -205,10 +264,14 @@ impl StageTree {
             // last boundary per stage would reorder ancestor completions.
             if *active {
                 for (index, _) in stage.match_indices(HIERARCHY_SEPARATOR) {
-                    self.apply_status(RowKey::Stage(stage[..index].into()), Status::Running, true);
+                    self.observe_status(
+                        RowKey::Stage(stage[..index].into()),
+                        Status::Running,
+                        true,
+                    );
                 }
             }
-            self.apply_status(
+            self.observe_status(
                 RowKey::Stage(stage.clone()),
                 if *active {
                     Status::Running
@@ -218,6 +281,11 @@ impl StageTree {
                 true,
             );
         }
+    }
+
+    fn observe_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
+        self.live.insert(key.clone());
+        self.apply_status(key, status, overwrite);
     }
 
     fn apply_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
@@ -244,7 +312,18 @@ impl StageTree {
                 row.status = status;
             }
         } else if let RowKey::Child(run) = &key {
-            if let Some(parent) = self.child_parent(run) {
+            let Some(parent) = self.child_parent(run) else {
+                if self.unresolved.len() < MAX_PENDING_STATUSES {
+                    match self.unresolved.iter_mut().find(|(id, _)| id == run) {
+                        Some(entry) if overwrite => entry.1 = status,
+                        Some(_) => {}
+                        None => self.unresolved.push((run.clone(), status)),
+                    }
+                }
+                self.wants_tries = true;
+                return;
+            };
+            {
                 self.insert_child(
                     parent,
                     StageRow {
@@ -282,24 +361,39 @@ impl StageTree {
         }
     }
 
-    // Exactly stage-path / try / child remains after the parent run prefix.
+    // Executor child IDs are `{parent}.{local group}.{ordinal}.{child}`; the
+    // group's structural row is resolved through persisted parallel tries,
+    // which disambiguate repeated local group names.
     fn child_parent(&self, run: &str) -> Option<usize> {
         let suffix = run
             .strip_prefix(&self.run_id)?
             .strip_prefix(HIERARCHY_SEPARATOR)?;
-        self.rows.iter().position(|row| {
-            if !matches!(row.key, RowKey::Stage(_)) || !row.kind.accepts_children() {
-                return false;
-            }
-            let Some(tail) = suffix
-                .strip_prefix(&row.path)
-                .and_then(|s| s.strip_prefix(HIERARCHY_SEPARATOR))
-            else {
-                return false;
-            };
-            let parts: Vec<_> = tail.split(HIERARCHY_SEPARATOR).collect();
-            parts.len() == 2 && parts[0].parse::<u64>().is_ok() && !parts[1].is_empty()
-        })
+        let parts: Vec<_> = suffix.split(HIERARCHY_SEPARATOR).collect();
+        let [group, ordinal, child] = parts[..] else {
+            return None;
+        };
+        let ordinal = ordinal.parse::<u64>().ok()?;
+        if child.is_empty() {
+            return None;
+        }
+        let candidates: Vec<usize> = (0..self.rows.len())
+            .filter(|&index| {
+                let row = &self.rows[index];
+                matches!(row.key, RowKey::Stage(_))
+                    && row.kind.accepts_children()
+                    && row.name == group
+            })
+            .collect();
+        let tried = candidates.iter().copied().find(|&index| {
+            self.tries.iter().any(|(path, name, try_ordinal)| {
+                *path == self.rows[index].path && name == group && *try_ordinal == ordinal
+            })
+        });
+        match (tried, candidates.as_slice()) {
+            (Some(index), _) => Some(index),
+            (None, [only]) => Some(*only),
+            _ => None,
+        }
     }
 
     fn insert_child(&mut self, parent: usize, row: StageRow) {
@@ -368,7 +462,10 @@ fn flatten(rows: &mut Vec<StageRow>, stages: &[StageSpec], parent: &str, depth: 
             depth,
             status: Status::Pending,
         });
-        flatten(rows, stage.body(), &path, depth + 1);
+        // Parallel branches execute in child runs, shown as child rows.
+        if matches!(stage, StageSpec::Sequence { .. }) {
+            flatten(rows, stage.body(), &path, depth + 1);
+        }
     }
 }
 
@@ -481,7 +578,7 @@ mod tests {
         let mut tree = StageTree::new("A".into());
         tree.observe(&boundary("A", "outer.work", false));
         tree.observe(&frame(
-            "A.outer.fork.1.kid",
+            "A.fork.1.kid",
             json!({"type":"run_completed", "exit_code":0}),
         ));
         for _ in 0..2048 {
@@ -490,7 +587,7 @@ mod tests {
         tree.load(&definition());
         assert!(tree.pending.is_empty());
         assert_eq!(status(&tree, "outer.work"), Status::Done);
-        assert_eq!(status(&tree, "A.outer.fork.1.kid"), Status::Done);
+        assert_eq!(status(&tree, "A.fork.1.kid"), Status::Done);
         assert_eq!(status(&tree, "last"), Status::Running);
     }
 
@@ -509,7 +606,6 @@ mod tests {
                 ("outer", 1),
                 ("outer.work", 2),
                 ("outer.fork", 2),
-                ("outer.fork.leaf", 3),
                 ("last", 1)
             ]
         );
@@ -537,7 +633,7 @@ mod tests {
     #[test]
     fn direct_children_use_all_records_but_reject_grandchildren() {
         let mut tree = StageTree::new("A".into());
-        let child = "A.outer.fork.1.kid";
+        let child = "A.fork.1.kid";
         tree.observe(&boundary(child, "work", true));
         tree.load(&definition());
         assert_eq!(status(&tree, child), Status::Running);
@@ -547,10 +643,10 @@ mod tests {
         );
         assert_eq!(status(&tree, "outer.work"), Status::Pending);
         for run in [
-            "A.outer.fork.1.kid.inner.1.grand",
-            "A.outer.fork.1",
-            "A.outer.fork.no.kid",
-            "AB.outer.fork.1.kid",
+            "A.fork.1.kid.inner.1.grand",
+            "A.fork.1",
+            "A.fork.no.kid",
+            "AB.fork.1.kid",
         ] {
             tree.observe(&boundary(run, "work", true));
         }
@@ -574,16 +670,16 @@ mod tests {
         tree.observe(&boundary("A", "outer.work", false));
         for _ in 0..10_000 {
             tree.observe(&frame(
-                "A.outer.fork.1.kid",
+                "A.fork.1.kid",
                 json!({"type":"run_completed", "exit_code":0}),
             ));
-            tree.observe(&boundary("A.outer.fork.1.kid", "work", true));
+            tree.observe(&boundary("A.fork.1.kid", "work", true));
         }
         assert_eq!(tree.pending.len(), 3);
         tree.load(&definition());
         assert_eq!(status(&tree, "outer"), Status::Done);
         assert_eq!(status(&tree, "outer.work"), Status::Done);
-        assert_eq!(status(&tree, "A.outer.fork.1.kid"), Status::Done);
+        assert_eq!(status(&tree, "A.fork.1.kid"), Status::Done);
 
         let mut tree = StageTree::new("A".into());
         tree.observe(&boundary("A", "outer", false));
@@ -614,7 +710,7 @@ mod tests {
     fn typed_keys_disambiguate_stage_and_child_paths() {
         let mut tree = StageTree::new("A".into());
         tree.load(&definition());
-        let path = "A.outer.fork.1.kid";
+        let path = "A.fork.1.kid";
         tree.rows.push(StageRow {
             key: RowKey::Stage(path.into()),
             path: path.into(),
@@ -661,17 +757,16 @@ mod tests {
                 vec![true],
                 vec![true, true],
                 vec![true, false],
-                vec![true, false, false],
                 vec![false],
             ]
         );
-        tree.observe(&boundary("A.outer.fork.1.kid", "work", true));
-        let leaf = tree
+        tree.observe(&boundary("A.fork.1.kid", "work", true));
+        let kid = tree
             .rows
             .iter()
-            .find(|row| row.path == "outer.fork.leaf")
+            .find(|row| row.path == "A.fork.1.kid")
             .unwrap();
-        assert_eq!(leaf.connectors, vec![true, false, true]);
+        assert_eq!(kid.connectors, vec![true, false, false]);
         let flags: Vec<_> = tree.rows.iter().map(|row| row.connectors.clone()).collect();
         tree.observe(&boundary("A", "outer.work", true));
         assert_eq!(
@@ -695,7 +790,7 @@ mod tests {
             let mut tree = StageTree::new("A".into());
             tree.load(&definition());
             tree.rows[3].kind = RowKind::Stage(kind.clone());
-            let child = "A.outer.fork.1.kid";
+            let child = "A.fork.1.kid";
             tree.observe(&boundary(child, "work", true));
             assert_eq!(
                 tree.rows
@@ -705,6 +800,56 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn executor_child_ids_resolve_repeated_groups_via_persisted_tries() {
+        let definition = StaticDefinition::deserialize_owned(
+            &serde_json::to_vec(&json!({
+                "__gremlins_expanded__": true, "name": "test", "default_model": "cmd/true",
+                "stages": [
+                    {"name":"a", "type":"sequence", "body":[
+                        {"name":"fork", "type":"parallel", "body":[
+                            {"name":"x", "type":"exec", "options":{"cmds":["true"]}}]}]},
+                    {"name":"b", "type":"sequence", "body":[
+                        {"name":"fork", "type":"parallel", "body":[
+                            {"name":"y", "type":"exec", "options":{"cmds":["true"]}}]}]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition);
+        // Ambiguous without metadata: deferred and requests fresher tries.
+        tree.observe(&boundary("A.fork.2.x", "x", true));
+        assert!(!tree.rows.iter().any(|row| row.kind == RowKind::Child));
+        assert!(tree.take_tries_request());
+        tree.set_tries(Some(&json!({
+            "a/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":1},
+            "b/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":2},
+        })));
+        let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(paths, ["", "a", "a.fork", "b", "b.fork", "A.fork.2.x"]);
+        tree.observe(&boundary("A.fork.1.y", "y", true));
+        let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["", "a", "a.fork", "A.fork.1.y", "b", "b.fork", "A.fork.2.x"]
+        );
+    }
+
+    #[test]
+    fn persisted_seed_never_overrides_live_updates() {
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition());
+        tree.observe(&boundary("A", "last", true));
+        tree.seed(vec![
+            (RowKey::Stage("outer.work".into()), Status::Done),
+            (RowKey::Stage("last".into()), Status::Done),
+        ]);
+        assert_eq!(status(&tree, "outer.work"), Status::Done);
+        assert_eq!(status(&tree, "last"), Status::Running);
     }
 
     #[test]
@@ -791,10 +936,10 @@ mod tests {
         tree.load(&definition());
         tree.move_cursor(i32::MAX);
         assert_eq!(tree.cursor, RowKey::Stage("last".into()));
-        tree.observe(&boundary("A.outer.fork.2.kid", "work", true));
+        tree.observe(&boundary("A.fork.2.kid", "work", true));
         assert_eq!(tree.cursor, RowKey::Stage("last".into()));
         tree.move_cursor(-1);
-        assert_eq!(tree.cursor, RowKey::Child("A.outer.fork.2.kid".into()));
+        assert_eq!(tree.cursor, RowKey::Child("A.fork.2.kid".into()));
 
         tree.move_cursor(i32::MIN);
         assert_eq!(tree.cursor, RowKey::Root);

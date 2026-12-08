@@ -522,6 +522,7 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
     ));
 }
 
+#[cfg(test)]
 /// Raw event identity does not require a start frame, stage type, or nonce.
 fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
     let record = gremlins::log_record::LogRecord::from_value(value).ok()?;
@@ -883,8 +884,21 @@ fn handle_store_result<B: ratatui::backend::Backend>(
             subscription,
             id,
             definition,
+            history,
         } => {
-            app.apply_watch_definition(*watch_follow_handle == Some(subscription), &id, definition);
+            app.apply_watch_definition(
+                *watch_follow_handle == Some(subscription),
+                &id,
+                definition,
+                history,
+            );
+        }
+        store_queries::ResultEvent::WatchTries {
+            subscription,
+            id,
+            tries,
+        } => {
+            app.apply_watch_tries(*watch_follow_handle == Some(subscription), &id, tries);
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
@@ -933,10 +947,10 @@ async fn start_watch_follow<B: ratatui::backend::Backend>(
         view.watch_pending = true;
         view.watch_execution = execution.clone();
     }
-    let selector = execution
-        .as_ref()
-        .map(|execution| execution.target())
-        .unwrap_or_else(|| Target::from_run(id.clone()));
+    // The tree is run-wide, so its lifecycle feed must be too: an invocation
+    // selector would hide sibling stages' boundaries. `watch_execution` still
+    // identifies the invocation for conversation/input routing.
+    let selector = Target::from_run(id.clone());
     let subscription = session.open_watch_async_with_replay(
         serde_json::json!({"kind":"inline"}),
         (*selector).clone(),
@@ -957,18 +971,12 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     if *follow != Some(subscription) || app.watch_following.is_none() {
         return;
     }
-    // Aggregate watches contain child runs; the subscription owns routing.
+    // Aggregate watches contain child runs and sibling invocations; the
+    // run-wide tree consumes all of them, so frames are not invocation-filtered.
     let kind = frame["type"].as_str().unwrap_or("");
     let Some(view) = live_area.runs_view_mut() else {
         return;
     };
-    if let Some(execution) = &view.watch_execution {
-        if let Some(target) = watch_frame_target(frame) {
-            if target != execution.target() {
-                return;
-            }
-        }
-    }
     if kind == "watched" {
         view.watch_pending = false;
     } else if matches!(kind, "transport_error" | "error") {
@@ -987,7 +995,9 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     if let Some(tree) = &mut app.watch_tree {
         tree.observe(frame);
     }
-    if kind == "lagged" {
+    // Connection notices are not persisted, so the log reader cannot restore
+    // them; forward them so a disconnected tree is never shown as live.
+    if matches!(kind, "lagged" | "reconnecting" | "reconnected") {
         live_area.push_watch_line(frame.to_string());
     }
 }
@@ -1577,13 +1587,20 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
+        // A child run whose parallel group is ambiguous needs fresher persisted tries.
+        if let (Some(subscription), Some(tree)) = (watch_follow_handle, app.watch_tree.as_mut()) {
+            if tree.take_tries_request() {
+                store_queries::fetch_watch_tries(&store_tx, subscription, tree.run_id.clone());
+            }
+        }
+        // Reconcile before composing so a new selection never renders stale output.
+        watch_log.reconcile(&app, watch_follow_handle, &watch_log_tx, live_area);
         screen_app::compose(
             live_area,
             &app,
             log_follow.as_ref().map(crate::daemon_client::LogFollow::id),
         )?;
 
-        watch_log.reconcile(&app, watch_follow_handle, &watch_log_tx);
         tokio::select! {
             Some(event) = watch_log_rx.recv() => {
                 watch_log.apply(event, live_area);

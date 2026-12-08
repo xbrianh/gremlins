@@ -22,36 +22,49 @@ impl Format {
 }
 
 #[derive(Debug)]
-struct LogFilter(Option<CorrId>);
+struct LogFilter {
+    corr: Option<CorrId>,
+    /// Admit only records whose run is exactly the filter's run (no child runs).
+    exact_run: bool,
+}
 
 impl LogFilter {
     fn parse(owner: &str, filter: Option<&str>) -> Result<Self, String> {
         filter
             .map(|value| {
-                let corr = CorrId::from_str(value)
-                    .map_err(|error| format!("invalid correlation filter {value:?}: {error}"))?;
-                if corr.daemon().is_some() {
-                    return Err(format!(
-                        "correlation filter {value:?} is daemon-scoped and outside this gremlin's log"
-                    ));
-                }
-                match corr.run() {
-                    None => Ok(corr.with_run(owner)),
-                    Some(run) if gremlins::run_identity::relative_run(owner, run).is_some() => {
-                        Ok(corr)
-                    }
-                    Some(_) => Err(format!(
-                        "correlation filter {value:?} is outside this gremlin's log"
-                    )),
-                }
+                CorrId::from_str(value)
+                    .map_err(|error| format!("invalid correlation filter {value:?}: {error}"))
             })
             .transpose()
-            .map(Self)
+            .and_then(|corr| Self::typed(owner, corr, false))
+    }
+
+    fn typed(owner: &str, corr: Option<CorrId>, exact_run: bool) -> Result<Self, String> {
+        corr.map(|corr| {
+            let value = corr.to_string();
+            if corr.daemon().is_some() {
+                return Err(format!(
+                    "correlation filter {value:?} is daemon-scoped and outside this gremlin's log"
+                ));
+            }
+            match corr.run() {
+                None => Ok(corr.with_run(owner)),
+                Some(run) if gremlins::run_identity::relative_run(owner, run).is_some() => Ok(corr),
+                Some(_) => Err(format!(
+                    "correlation filter {value:?} is outside this gremlin's log"
+                )),
+            }
+        })
+        .transpose()
+        .map(|corr| Self { corr, exact_run })
     }
 
     fn admits(&self, record: &LogRecord) -> bool {
-        match &self.0 {
-            Some(filter) => record.corr_id.matches_prefix(filter),
+        match &self.corr {
+            Some(filter) => {
+                record.corr_id.matches_prefix(filter)
+                    && (!self.exact_run || record.corr_id.run() == filter.run())
+            }
             None => true,
         }
     }
@@ -101,6 +114,28 @@ impl LogFollow {
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
+        Self::with_filter(id, tail, format, filter)
+    }
+
+    /// Start with a typed correlation filter. With `exact_run`, records from
+    /// descendant runs are excluded during the scan, before the tail cap.
+    pub fn start_scoped(
+        id: &str,
+        tail: Option<usize>,
+        format: Format,
+        filter: CorrId,
+        exact_run: bool,
+    ) -> Result<(Self, Vec<String>), String> {
+        let filter = LogFilter::typed(id, Some(filter), exact_run)?;
+        Self::with_filter(id, tail, format, filter)
+    }
+
+    fn with_filter(
+        id: &str,
+        tail: Option<usize>,
+        format: Format,
+        filter: LogFilter,
+    ) -> Result<(Self, Vec<String>), String> {
         let gremlin = Gremlin::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
         let mut follow = Self {
@@ -229,13 +264,13 @@ mod tests {
 
     #[test]
     fn log_filter_parsing_and_scope() {
-        assert!(LogFilter::parse("P", None).unwrap().0.is_none());
+        assert!(LogFilter::parse("P", None).unwrap().corr.is_none());
         let scoped = LogFilter::parse("P", Some("s:a")).unwrap();
-        assert_eq!(scoped.0.as_ref().unwrap().run(), Some("P"));
+        assert_eq!(scoped.corr.as_ref().unwrap().run(), Some("P"));
         for run in ["P", "P.g.1.C"] {
             let value = format!("r:{run}");
             let filter = LogFilter::parse("P", Some(&value)).unwrap();
-            assert_eq!(filter.0.as_ref().unwrap().run(), Some(run));
+            assert_eq!(filter.corr.as_ref().unwrap().run(), Some(run));
         }
         for value in ["r:Q", "r:Pother", "r:P-other"] {
             assert_eq!(

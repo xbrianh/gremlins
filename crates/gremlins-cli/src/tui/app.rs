@@ -612,18 +612,38 @@ impl App {
         subscription_ok: bool,
         id: &str,
         result: Result<Box<StaticDefinition>, String>,
+        history: super::store_queries::WatchHistory,
     ) {
         if !subscription_ok || self.watch_following.as_deref() != Some(id) {
             return;
         }
         if let Some(tree) = &mut self.watch_tree {
             match result {
-                Ok(definition) => tree.load(&definition),
+                Ok(definition) => {
+                    tree.load(&definition);
+                    tree.set_tries(history.tries.as_ref());
+                    // Live updates observed meanwhile take precedence.
+                    tree.seed(history.statuses);
+                }
                 Err(error) => {
                     tree.fail_load();
                     self.watch_follow_error = Some(error);
                 }
             }
+        }
+    }
+
+    pub fn apply_watch_tries(
+        &mut self,
+        subscription_ok: bool,
+        id: &str,
+        tries: Option<serde_json::Value>,
+    ) {
+        if !subscription_ok || self.watch_following.as_deref() != Some(id) {
+            return;
+        }
+        if let Some(tree) = &mut self.watch_tree {
+            tree.set_tries(tries.as_ref());
         }
     }
 

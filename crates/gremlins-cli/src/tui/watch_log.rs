@@ -1,6 +1,6 @@
 //! The selected tree row owns a persisted log reader, independently of live status.
 use crate::daemon_client::{Format, LogFollow};
-use gremlins::log_record::LogRecord;
+use gremlins::events::CorrId;
 use tokio::sync::mpsc;
 
 use super::{app::App, screen::LiveArea, stage_tree::RowKey, stream_pane::WATCH_STREAM_MAX_LINES};
@@ -13,26 +13,29 @@ struct Selection {
 
 impl Selection {
     fn start(&self) -> Result<(LogFollow, Vec<String>), String> {
-        let filter = match &self.row {
-            RowKey::Root => None,
-            RowKey::Stage(path) => Some(format!("s:{path}")),
-            RowKey::Child(id) => Some(format!("r:{id}")),
-        };
-        // Exact-run admission must precede the tail cap, so stage rows read
-        // unbounded and are capped afterwards.
-        let tail = (!matches!(self.row, RowKey::Stage(_))).then_some(WATCH_STREAM_MAX_LINES);
-        let (follow, mut lines) =
-            LogFollow::start(&self.run, tail, Format::Json, filter.as_deref())?;
-        lines.retain(|line| self.admits(line));
-        let excess = lines.len().saturating_sub(WATCH_STREAM_MAX_LINES);
-        lines.drain(..excess);
-        Ok((follow, lines))
-    }
-
-    fn admits(&self, line: &str) -> bool {
-        !matches!(self.row, RowKey::Stage(_))
-            || LogRecord::decode(line)
-                .is_ok_and(|record| record.corr_id.run() == Some(self.run.as_str()))
+        let tail = Some(WATCH_STREAM_MAX_LINES);
+        match &self.row {
+            RowKey::Root => LogFollow::start(&self.run, tail, Format::Json, None),
+            // Typed filters keep stage names with `:` or `\\` correctly escaped.
+            // Exact-run admission happens during the streaming scan, before the
+            // bounded tail, so child records cannot crowd out the stage's own.
+            RowKey::Stage(path) => LogFollow::start_scoped(
+                &self.run,
+                tail,
+                Format::Json,
+                CorrId::new()
+                    .with_run(self.run.as_str())
+                    .with_stage(path.as_str()),
+                true,
+            ),
+            RowKey::Child(id) => LogFollow::start_scoped(
+                &self.run,
+                tail,
+                Format::Json,
+                CorrId::new().with_run(id.as_str()),
+                false,
+            ),
+        }
     }
 }
 
@@ -54,6 +57,7 @@ impl WatchLog {
         app: &App,
         subscription: Option<u64>,
         sender: &mpsc::UnboundedSender<ResultEvent>,
+        live: &mut LiveArea<impl ratatui::backend::Backend>,
     ) {
         let selection = subscription.and_then(|subscription| {
             let tree = app.watch_tree.as_ref()?;
@@ -71,6 +75,11 @@ impl WatchLog {
         self.generation += 1;
         self.follow = None;
         self.selection = selection.clone();
+        if selection.is_some() {
+            // Never show the previous row's output under the new row's header.
+            live.clear_watch_stream();
+            live.push_watch_line("loading…".into());
+        }
         if let Some(selection) = selection {
             let generation = self.generation;
             let sender = sender.clone();
@@ -104,11 +113,9 @@ impl WatchLog {
     }
 
     fn push<B: ratatui::backend::Backend>(&self, lines: Vec<String>, live: &mut LiveArea<B>) {
-        if let Some(selection) = &self.selection {
+        if self.selection.is_some() {
             for line in lines {
-                if selection.admits(&line) {
-                    live.push_watch_line(line);
-                }
+                live.push_watch_line(line);
             }
         }
     }
@@ -117,8 +124,14 @@ impl WatchLog {
         if let Some(follow) = &mut self.follow {
             let tick = follow.tick();
             self.push(tick.lines, live);
-            if let Some(crate::daemon_client::End::Error(error)) = tick.end {
-                live.push_watch_line(format!("error: {error}"));
+            match tick.end {
+                Some(crate::daemon_client::End::Error(error)) => {
+                    live.push_watch_line(format!("error: {error}"));
+                    self.follow = None;
+                }
+                // Terminal: release the reader so the tick timer can stop; keep the pane.
+                Some(_) => self.follow = None,
+                None => {}
             }
         }
     }
@@ -128,6 +141,7 @@ impl WatchLog {
 mod tests {
     use super::*;
     use crate::tui::{screen_app, stage_tree::StageTree};
+    use gremlins::log_record::LogRecord;
     use ratatui::backend::TestBackend;
     use serde_json::json;
     use std::{fs, io::Write, process::Command, time::Duration};
@@ -237,11 +251,7 @@ mod tests {
                 ),
             ] {
                 let selection = selection(row);
-                let (_, lines) = selection.start().unwrap();
-                let admitted: Vec<_> = lines
-                    .into_iter()
-                    .filter(|line| selection.admits(line))
-                    .collect();
+                let (_, admitted) = selection.start().unwrap();
                 assert_eq!(admitted, expected, "{:?}", selection.row);
             }
             // Exact-run admission precedes the tail cap: child records cannot crowd out R's.
@@ -251,6 +261,22 @@ mod tests {
             let selected = selection(RowKey::Stage("inspect.plan".into()));
             let (_, lines) = selected.start().unwrap();
             assert_eq!(lines, vec![early[1].clone()]);
+            // Stage names with correlation metacharacters are escaped, not parsed.
+            let odd = serde_json::to_string(
+                &LogRecord::decode(
+                    &json!({"ts":1,"seq":1,
+                        "corr_id":CorrId::new().with_run("R").with_stage("build:debug\\x").to_string(),
+                        "event":{"type":"log_line","level":"info","line":"odd"}})
+                    .to_string(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            log_fixture(&[odd.clone(), early[0].clone()]);
+            let (_, lines) = selection(RowKey::Stage("build:debug\\x".into()))
+                .start()
+                .unwrap();
+            assert_eq!(lines, vec![odd]);
         });
     }
 
@@ -306,15 +332,15 @@ mod tests {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let mut watch = WatchLog::default();
                 app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
-                watch.reconcile(&app, Some(7), &tx);
+                watch.reconcile(&app, Some(7), &tx, &mut live);
                 let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .unwrap()
                     .unwrap();
-                watch.reconcile(&app, Some(7), &tx);
+                watch.reconcile(&app, Some(7), &tx, &mut live);
                 assert!(rx.try_recv().is_err());
                 app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("publish".into());
-                watch.reconcile(&app, Some(7), &tx);
+                watch.reconcile(&app, Some(7), &tx, &mut live);
                 let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .unwrap()
@@ -330,7 +356,7 @@ mod tests {
                 assert_eq!(rendered(&app, &mut live), painted);
                 assert!(watch.follow.is_some());
                 app.watch_following = None;
-                watch.reconcile(&app, None, &tx);
+                watch.reconcile(&app, None, &tx, &mut live);
                 assert!(watch.selection.is_none() && watch.follow.is_none());
                 assert!(watch.generation > second_generation);
                 // Keep the pane visible to detect any late result mutating its buffer.

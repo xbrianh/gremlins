@@ -382,6 +382,12 @@ impl Gremlin {
         StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
     }
 
+    /// Persisted parallel-group tries keyed by `/`-joined structural path,
+    /// each carrying the local `group` name and its child-id `ordinal`.
+    pub fn parallel_tries(&self) -> Option<serde_json::Value> {
+        self.state.read_field("parallel_tries")
+    }
+
     /// Read artifact content, optionally selecting a JSON path.
     pub async fn content(
         &self,
