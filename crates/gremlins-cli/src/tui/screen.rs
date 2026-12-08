@@ -1756,7 +1756,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         RunsView::new().render(area, &mut buf, &ctx);
         let left = (0..20).map(|x| buf[(x, 0)].symbol()).collect::<String>();
-        assert!(left.contains("run unknown"));
+        assert!(left.contains('◈'), "{left}");
         let text = dump_buffer(&buf);
         assert!(!text.contains("TOKENS IN"));
         assert!(!text.contains("g r e m l i n s"));
