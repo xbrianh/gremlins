@@ -107,7 +107,9 @@ impl BusLogger {
 }
 
 #[cfg(test)]
-mod tests {
+daemon_logging_tests! {
+    #[cfg(test)]
+    mod tests {
     use super::*;
     use tokio::sync::{broadcast, mpsc};
 
@@ -172,4 +174,5 @@ mod tests {
         assert!(logger.switch().is_err());
         assert!(matches!(*logger.state.lock().unwrap(), State::Bus));
     }
+}
 }

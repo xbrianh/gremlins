@@ -24,6 +24,10 @@ use gremlins::schemas::bootstrap;
 use serde_json::{json, Value};
 
 mod daemon_client;
+#[cfg(test)]
+macro_rules! daemon_logging_tests {
+    ($($item:item)*) => { $($item)* };
+}
 mod daemon_logging;
 use daemon_client::SessionRequest;
 mod display;

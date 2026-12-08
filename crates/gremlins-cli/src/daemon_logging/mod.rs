@@ -54,7 +54,9 @@ pub fn redirect_stderr(root: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+daemon_logging_tests! {
+    #[cfg(test)]
+    mod tests {
     use super::formatting::write_event;
     use super::*;
     use gremlins::events::{CorrId, EventKind, LogLevel, Subsystem};
@@ -294,4 +296,5 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+}
 }

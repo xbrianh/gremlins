@@ -3,7 +3,13 @@
 //! must not affect other integration tests.
 #![cfg(unix)]
 
+/// The inner unit tests run in the bin target only; here they expand to nothing.
+macro_rules! daemon_logging_tests {
+    ($($item:item)*) => {};
+}
+
 #[path = "../src/daemon_logging/mod.rs"]
+#[allow(dead_code)] // `redirect_stderr` is only used by the bin and the unit tests
 mod daemon_logging;
 
 use gremlins::{

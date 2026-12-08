@@ -35,7 +35,9 @@ fn escape_field(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+daemon_logging_tests! {
+    #[cfg(test)]
+    mod tests {
     use super::*;
     use gremlins::events::{CorrId, LogLevel};
     use std::str::FromStr;
@@ -79,4 +81,5 @@ mod tests {
         let decoded = CorrId::from_str(&unescape_field(field)).unwrap();
         assert_eq!(decoded.to_string(), corr.to_string());
     }
+}
 }
