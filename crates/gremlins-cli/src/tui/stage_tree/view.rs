@@ -38,6 +38,17 @@ fn status_color(status: &str) -> Color {
     }
 }
 
+/// A non-colour status cue for monochrome terminals.
+fn status_modifier(status: &str) -> Modifier {
+    match status {
+        "pending" => Modifier::DIM,
+        "running" => Modifier::BOLD,
+        "failed" => Modifier::BOLD | Modifier::UNDERLINED,
+        "stopped" => Modifier::ITALIC,
+        _ => Modifier::empty(),
+    }
+}
+
 fn kind_glyph(kind: &RowKind) -> &'static str {
     match kind {
         RowKind::Run => glyph::KIND_RUN,
@@ -82,18 +93,21 @@ fn row_line(
             },
         ),
     ];
-    if available >= 2 {
-        let rest = available - 2;
+    let marker = format!("{} ", kind_glyph(&row.kind));
+    if available >= marker.width() {
+        let rest = available - marker.width();
         let label = kind_label(&row.kind).unwrap_or_default();
         let name = truncate_str(&row.name, rest.saturating_sub(label.width()));
         let label = truncate_str(&label, rest - name.width());
         spans.push(Span::styled(
-            format!("{} ", kind_glyph(&row.kind)),
+            marker,
             Style::default().fg(DEFAULT_THEME.subtle),
         ));
         spans.push(Span::styled(
             name,
-            Style::default().fg(status_color(status)),
+            Style::default()
+                .fg(status_color(status))
+                .add_modifier(status_modifier(status)),
         ));
         spans.push(Span::raw(label));
     }
