@@ -1,0 +1,947 @@
+//! Pure, identity-keyed stage outline for one exact run.
+
+pub(crate) mod view;
+
+use gremlins::definition::r#static::StaticDefinition;
+use gremlins::events::EventKind;
+use gremlins::log_record::LogRecord;
+use gremlins::stage_spec::node::StageSpec;
+use gremlins_magic_bus::HIERARCHY_SEPARATOR;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StageKind {
+    Agent,
+    Exec,
+    Sequence(String),
+    Parallel(String),
+}
+
+impl StageKind {
+    fn from_spec(spec: &StageSpec) -> Self {
+        match spec {
+            StageSpec::Agent { .. } => Self::Agent,
+            StageSpec::Exec { .. } => Self::Exec,
+            StageSpec::Sequence { attrs, .. } => Self::Sequence(attrs.stage_type.clone()),
+            StageSpec::Parallel { attrs, .. } => Self::Parallel(attrs.stage_type.clone()),
+        }
+    }
+}
+
+impl fmt::Display for StageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Agent => "agent",
+            Self::Exec => "exec",
+            Self::Sequence(label) | Self::Parallel(label) => label,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    Run,
+    Stage(StageKind),
+    Child,
+}
+
+impl RowKind {
+    fn accepts_children(&self) -> bool {
+        matches!(
+            self,
+            Self::Stage(StageKind::Sequence(label) | StageKind::Parallel(label))
+                if label == "parallel"
+        )
+    }
+}
+
+impl fmt::Display for RowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Run => f.write_str("run"),
+            Self::Stage(kind) => write!(f, "{kind}"),
+            Self::Child => f.write_str("child"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl Status {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const MAX_PENDING_STATUSES: usize = 4096;
+const MAX_PENDING_KEY_BYTES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RowKey {
+    Root,
+    Stage(String),
+    Child(String),
+}
+
+#[derive(Debug)]
+struct PendingStatus {
+    key: RowKey,
+    status: Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StageRow {
+    pub key: RowKey,
+    /// Following-sibling flags for depths 1..=depth. Render ancestors as
+    /// vertical lines/spaces and the final flag as a branch/elbow.
+    pub connectors: Vec<bool>,
+    pub path: String,
+    pub name: String,
+    pub kind: RowKind,
+    pub depth: usize,
+    pub status: Status,
+}
+
+#[derive(Debug)]
+pub(crate) struct StageTree {
+    pub run_id: String,
+    pub rows: Vec<StageRow>,
+    pub cursor: RowKey,
+    loaded: bool,
+    pending: Vec<PendingStatus>,
+    /// Persisted `parallel_tries`: (structural row path, local group, ordinal).
+    tries: Vec<(String, String, u64)>,
+    /// Keys updated by live frames; persisted seeds never overwrite them.
+    live: HashSet<RowKey>,
+    /// Child runs whose structural parent awaits fresher parallel metadata.
+    unresolved: Vec<(String, Status)>,
+    wants_tries: bool,
+}
+
+impl StageTree {
+    pub(crate) fn new(run_id: String) -> Self {
+        Self {
+            rows: vec![StageRow {
+                key: RowKey::Root,
+                connectors: Vec::new(),
+                path: String::new(),
+                name: run_id.clone(),
+                kind: RowKind::Run,
+                depth: 0,
+                status: Status::Pending,
+            }],
+            run_id,
+            cursor: RowKey::Root,
+            loaded: false,
+            pending: Vec::new(),
+            tries: Vec::new(),
+            live: HashSet::new(),
+            unresolved: Vec::new(),
+            wants_tries: false,
+        }
+    }
+
+    pub(crate) fn load(&mut self, definition: &StaticDefinition) {
+        if self.loaded {
+            return;
+        }
+        flatten(&mut self.rows, definition.stages(), "", 1);
+        self.loaded = true;
+        for update in std::mem::take(&mut self.pending) {
+            self.apply_status(update.key, update.status, true);
+        }
+        self.rebuild_connectors();
+    }
+
+    /// Install persisted parallel-group metadata and retry unresolved children.
+    pub(crate) fn set_tries(&mut self, tries: Option<&Value>) {
+        self.tries = tries
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(usage, entry)| {
+                Some((
+                    usage.replace('/', &HIERARCHY_SEPARATOR.to_string()),
+                    entry.get("group")?.as_str()?.to_owned(),
+                    entry.get("ordinal")?.as_u64()?,
+                ))
+            })
+            .collect();
+        self.wants_tries = false;
+        for (run, status) in std::mem::take(&mut self.unresolved) {
+            self.apply_status(RowKey::Child(run), status, true);
+        }
+    }
+
+    /// True once per batch of children that could not be placed structurally.
+    pub(crate) fn take_tries_request(&mut self) -> bool {
+        std::mem::take(&mut self.wants_tries)
+    }
+
+    /// Non-pending statuses, for seeding a live tree from persisted history.
+    pub(crate) fn statuses(&self) -> Vec<(RowKey, Status)> {
+        self.rows
+            .iter()
+            .filter(|row| row.key != RowKey::Root && row.status != Status::Pending)
+            .map(|row| (row.key.clone(), row.status))
+            .collect()
+    }
+
+    /// Apply persisted statuses without overriding anything seen live.
+    pub(crate) fn seed(&mut self, statuses: Vec<(RowKey, Status)>) {
+        for (key, status) in statuses {
+            if !self.live.contains(&key) {
+                self.apply_status(key, status, true);
+            }
+        }
+    }
+
+    pub(crate) fn fail_load(&mut self) {
+        self.pending.clear();
+        self.loaded = true;
+    }
+
+    pub(crate) fn observe(&mut self, frame: &Value) {
+        let Ok(record) = LogRecord::from_value(frame) else {
+            return;
+        };
+        self.observe_record(&record);
+    }
+
+    pub(crate) fn observe_record(&mut self, record: &LogRecord) {
+        let Some(run) = record.corr_id.run() else {
+            return;
+        };
+        if run == self.run_id {
+            self.observe_boundary(&record.event);
+        } else if is_descendant(run, &self.run_id) {
+            self.observe_child(run, &record.event);
+        }
+    }
+
+    fn observe_child(&mut self, run: &str, event: &EventKind) {
+        let lifecycle = run_status(event);
+        self.observe_status(
+            RowKey::Child(run.into()),
+            lifecycle.unwrap_or(Status::Running),
+            lifecycle.is_some(),
+        );
+    }
+
+    fn observe_boundary(&mut self, event: &EventKind) {
+        if let EventKind::StageBoundary {
+            stage,
+            stage_run_id,
+            stage_type,
+            active,
+        } = event
+        {
+            if stage.is_empty() || stage_run_id.is_empty() || stage_type.is_empty() {
+                return;
+            }
+            // Accumulate ancestor effects at arrival time. Replaying only the
+            // last boundary per stage would reorder ancestor completions.
+            if *active {
+                for (index, _) in stage.match_indices(HIERARCHY_SEPARATOR) {
+                    self.observe_status(
+                        RowKey::Stage(stage[..index].into()),
+                        Status::Running,
+                        true,
+                    );
+                }
+            }
+            self.observe_status(
+                RowKey::Stage(stage.clone()),
+                if *active {
+                    Status::Running
+                } else {
+                    Status::Done
+                },
+                true,
+            );
+        }
+    }
+
+    fn observe_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
+        self.live.insert(key.clone());
+        self.apply_status(key, status, overwrite);
+    }
+
+    fn apply_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
+        if !self.loaded {
+            if let Some(update) = self.pending.iter_mut().find(|update| update.key == key) {
+                if overwrite {
+                    update.status = status;
+                }
+                return;
+            }
+            let bytes = match &key {
+                RowKey::Stage(path) | RowKey::Child(path) => path.len(),
+                RowKey::Root => return,
+            };
+            // Keep first-seen identities when full; existing entries still update.
+            // Bound key bytes as well as count; never retain JSON/output payloads.
+            if self.pending.len() < MAX_PENDING_STATUSES && bytes <= MAX_PENDING_KEY_BYTES {
+                self.pending.push(PendingStatus { key, status });
+            }
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.key == key) {
+            if overwrite || row.status == Status::Pending {
+                row.status = status;
+            }
+        } else if let RowKey::Child(run) = &key {
+            let Some(parent) = self.child_parent(run) else {
+                if self.unresolved.len() < MAX_PENDING_STATUSES {
+                    match self.unresolved.iter_mut().find(|(id, _)| id == run) {
+                        Some(entry) if overwrite => entry.1 = status,
+                        Some(_) => {}
+                        None => self.unresolved.push((run.clone(), status)),
+                    }
+                }
+                self.wants_tries = true;
+                return;
+            };
+            {
+                self.insert_child(
+                    parent,
+                    StageRow {
+                        key: key.clone(),
+                        connectors: Vec::new(),
+                        path: run.clone(),
+                        name: run.clone(),
+                        kind: RowKind::Child,
+                        depth: self.rows[parent].depth + 1,
+                        status,
+                    },
+                );
+            }
+        }
+    }
+
+    // Rebuilt only on structural changes; rendering needs no suffix scans.
+    fn rebuild_connectors(&mut self) {
+        let mut following = Vec::new();
+        let mut siblings = vec![false; self.rows.len()];
+        for (index, row) in self.rows.iter().enumerate().rev() {
+            while following.last().is_some_and(|depth| *depth > row.depth) {
+                following.pop();
+            }
+            siblings[index] = following.last() == Some(&row.depth);
+            following.push(row.depth);
+        }
+        let mut ancestors = Vec::new();
+        for (row, sibling) in self.rows.iter_mut().zip(siblings) {
+            ancestors.truncate(row.depth.saturating_sub(1));
+            if row.depth > 0 {
+                ancestors.push(sibling);
+            }
+            row.connectors.clone_from(&ancestors);
+        }
+    }
+
+    // Executor child IDs are `{parent}.{local group}.{ordinal}.{child}`; the
+    // group's structural row is resolved through persisted parallel tries,
+    // which disambiguate repeated local group names.
+    fn child_parent(&self, run: &str) -> Option<usize> {
+        let suffix = run
+            .strip_prefix(&self.run_id)?
+            .strip_prefix(HIERARCHY_SEPARATOR)?;
+        let parts: Vec<_> = suffix.split(HIERARCHY_SEPARATOR).collect();
+        let [group, ordinal, child] = parts[..] else {
+            return None;
+        };
+        let ordinal = ordinal.parse::<u64>().ok()?;
+        if child.is_empty() {
+            return None;
+        }
+        let candidates: Vec<usize> = (0..self.rows.len())
+            .filter(|&index| {
+                let row = &self.rows[index];
+                matches!(row.key, RowKey::Stage(_))
+                    && row.kind.accepts_children()
+                    && row.name == group
+            })
+            .collect();
+        let tried = candidates.iter().copied().find(|&index| {
+            self.tries.iter().any(|(path, name, try_ordinal)| {
+                *path == self.rows[index].path && name == group && *try_ordinal == ordinal
+            })
+        });
+        match (tried, candidates.as_slice()) {
+            (Some(index), _) => Some(index),
+            (None, [only]) => Some(*only),
+            _ => None,
+        }
+    }
+
+    fn insert_child(&mut self, parent: usize, row: StageRow) {
+        let end = (parent + 1..self.rows.len())
+            .find(|&index| self.rows[index].depth <= self.rows[parent].depth)
+            .unwrap_or(self.rows.len());
+        self.rows.insert(end, row);
+        self.rebuild_connectors();
+    }
+
+    pub(crate) fn current_stage(&self) -> Option<&str> {
+        self.rows
+            .iter()
+            .filter(|row| matches!(row.key, RowKey::Stage(_)) && row.status == Status::Running)
+            .max_by_key(|row| row.depth)
+            .map(|row| row.path.as_str())
+    }
+
+    pub(crate) fn cursor_index(&self) -> usize {
+        self.rows
+            .iter()
+            .position(|row| row.key == self.cursor)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn move_cursor(&mut self, delta: i32) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let index = self.cursor_index();
+        let next = (index as i64 + i64::from(delta)).clamp(0, self.rows.len() as i64 - 1) as usize;
+        self.cursor.clone_from(&self.rows[next].key);
+    }
+}
+
+fn is_descendant(run: &str, parent: &str) -> bool {
+    run.strip_prefix(parent)
+        .is_some_and(|suffix| suffix.starts_with(HIERARCHY_SEPARATOR))
+}
+
+fn run_status(event: &EventKind) -> Option<Status> {
+    match event {
+        EventKind::RunStarted { .. } => Some(Status::Running),
+        EventKind::RunCompleted { exit_code: 0 } => Some(Status::Done),
+        EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } => Some(Status::Failed),
+        EventKind::RunStopped {} => Some(Status::Stopped),
+        _ => None,
+    }
+}
+
+fn flatten(rows: &mut Vec<StageRow>, stages: &[StageSpec], parent: &str, depth: usize) {
+    for stage in stages {
+        let name = stage.name();
+        let kind = RowKind::Stage(StageKind::from_spec(stage));
+        let path = if parent.is_empty() {
+            name.into()
+        } else {
+            format!("{parent}{HIERARCHY_SEPARATOR}{name}")
+        };
+        rows.push(StageRow {
+            key: RowKey::Stage(path.clone()),
+            connectors: Vec::new(),
+            path: path.clone(),
+            name: name.into(),
+            kind,
+            depth,
+            status: Status::Pending,
+        });
+        // Parallel branches execute in child runs, shown as child rows.
+        if matches!(stage, StageSpec::Sequence { .. }) {
+            flatten(rows, stage.body(), &path, depth + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn definition() -> StaticDefinition {
+        StaticDefinition::deserialize_owned(
+            &serde_json::to_vec(&json!({
+                "__gremlins_expanded__": true, "name": "test", "default_model": "cmd/true",
+                "stages": [{"name":"outer", "type":"sequence", "body":[
+                    {"name":"work", "type":"exec", "options":{"cmds":["true"]}},
+                    {"name":"fork", "type":"parallel", "body":[
+                        {"name":"leaf", "type":"exec", "options":{"cmds":["true"]}}
+                    ]}
+                ]}, {"name":"last", "type":"exec", "options":{"cmds":["true"]}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    fn frame(run: &str, event: Value) -> Value {
+        json!({"ts":1,"seq":1,"corr_id":format!("r:{run}"),"event":event})
+    }
+    fn boundary(run: &str, stage: &str, active: bool) -> Value {
+        frame(
+            run,
+            json!({"type":"stage_boundary", "stage":stage,"stage_run_id":"inv","stage_type":"exec","active":active}),
+        )
+    }
+    fn status(tree: &StageTree, path: &str) -> Status {
+        tree.rows
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn inspect_plan_investigate_publish_flatten_and_lifecycle() {
+        let definition = StaticDefinition::deserialize_owned(
+            &serde_json::to_vec(&json!({
+                "__gremlins_expanded__": true, "name": "test", "default_model": "cmd/true",
+                "stages": [
+                    {"name":"inspect", "type":"sequence", "body":[
+                        {"name":"plan", "type":"agent", "options":{"prompt":"Plan"}},
+                        {"name":"investigate", "type":"agent", "options":{"prompt":"Investigate"}}
+                    ]},
+                    {"name":"publish", "type":"agent", "options":{"prompt":"Publish"}}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "inspect.plan", true));
+        tree.load(&definition);
+        assert_eq!(
+            tree.rows
+                .iter()
+                .map(|r| (r.path.as_str(), r.kind.clone(), r.depth))
+                .collect::<Vec<_>>(),
+            [
+                ("", RowKind::Run, 0),
+                (
+                    "inspect",
+                    RowKind::Stage(StageKind::Sequence("sequence".into())),
+                    1
+                ),
+                ("inspect.plan", RowKind::Stage(StageKind::Agent), 2),
+                ("inspect.investigate", RowKind::Stage(StageKind::Agent), 2),
+                ("publish", RowKind::Stage(StageKind::Agent), 1)
+            ]
+        );
+        assert_eq!(tree.current_stage(), Some("inspect.plan"));
+        tree.observe(&boundary("A", "inspect.plan", false));
+        tree.observe(&boundary("A", "inspect.investigate", true));
+        assert_eq!(status(&tree, "inspect.plan"), Status::Done);
+        assert_eq!(status(&tree, "inspect"), Status::Running);
+        assert_eq!(status(&tree, "publish"), Status::Pending);
+        assert_eq!(tree.current_stage(), Some("inspect.investigate"));
+        tree.observe(&boundary("B", "inspect.investigate", false));
+        assert_eq!(status(&tree, "inspect.investigate"), Status::Running);
+        tree.observe(&boundary("A", "inspect.investigate", false));
+        tree.observe(&boundary("A", "inspect", false));
+        tree.observe(&boundary("A", "publish", true));
+        assert_eq!(tree.current_stage(), Some("publish"));
+        tree.observe(&boundary("A", "publish", false));
+        tree.observe(&frame("A", json!({"type":"run_completed", "exit_code":0})));
+        assert!(tree.rows.iter().skip(1).all(|r| r.status == Status::Done));
+        assert_eq!(status(&tree, ""), Status::Pending);
+        assert_eq!(tree.current_stage(), None);
+    }
+
+    #[test]
+    fn load_failure_stops_buffering() {
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "outer.work", true));
+        tree.fail_load();
+        assert!(tree.pending.is_empty());
+        tree.observe(&boundary("A", "outer.work", false));
+        assert!(tree.pending.is_empty());
+        assert_eq!(tree.rows.len(), 1);
+    }
+
+    #[test]
+    fn pending_preserves_early_updates_until_definition_load() {
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "outer.work", false));
+        tree.observe(&frame(
+            "A.fork.1.kid",
+            json!({"type":"run_completed", "exit_code":0}),
+        ));
+        for _ in 0..2048 {
+            tree.observe(&boundary("A", "last", true));
+        }
+        tree.load(&definition());
+        assert!(tree.pending.is_empty());
+        assert_eq!(status(&tree, "outer.work"), Status::Done);
+        assert_eq!(status(&tree, "A.fork.1.kid"), Status::Done);
+        assert_eq!(status(&tree, "last"), Status::Running);
+    }
+
+    #[test]
+    fn flattened_definition_is_preorder_with_structural_paths() {
+        let mut tree = StageTree::new("A".into());
+        assert_eq!(tree.rows[0].status, Status::Pending);
+        tree.load(&definition());
+        assert_eq!(
+            tree.rows
+                .iter()
+                .map(|r| (r.path.as_str(), r.depth))
+                .collect::<Vec<_>>(),
+            [
+                ("", 0),
+                ("outer", 1),
+                ("outer.work", 2),
+                ("outer.fork", 2),
+                ("last", 1)
+            ]
+        );
+        assert_eq!(
+            tree.rows[3].kind,
+            RowKind::Stage(StageKind::Parallel("parallel".into()))
+        );
+    }
+
+    #[test]
+    fn lifecycle_is_exact_and_replayed_before_load() {
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "outer.work", true));
+        tree.load(&definition());
+        assert_eq!(tree.current_stage(), Some("outer.work"));
+        assert_eq!(status(&tree, "outer"), Status::Running);
+        tree.observe(&boundary("B", "outer.work", false));
+        assert_eq!(status(&tree, "outer.work"), Status::Running);
+        tree.observe(&boundary("A", "outer.work", false));
+        assert_eq!(status(&tree, "outer.work"), Status::Done);
+        tree.observe(&boundary("A", "outer", false));
+        assert_eq!(tree.current_stage(), None);
+    }
+
+    #[test]
+    fn direct_children_use_all_records_but_reject_grandchildren() {
+        let mut tree = StageTree::new("A".into());
+        let child = "A.fork.1.kid";
+        tree.observe(&boundary(child, "work", true));
+        tree.load(&definition());
+        assert_eq!(status(&tree, child), Status::Running);
+        assert_eq!(
+            tree.rows.iter().find(|row| row.path == child).unwrap().name,
+            child
+        );
+        assert_eq!(status(&tree, "outer.work"), Status::Pending);
+        for run in [
+            "A.fork.1.kid.inner.1.grand",
+            "A.fork.1",
+            "A.fork.no.kid",
+            "AB.fork.1.kid",
+        ] {
+            tree.observe(&boundary(run, "work", true));
+        }
+        assert_eq!(
+            tree.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::Child)
+                .count(),
+            1
+        );
+        tree.observe(&frame(child, json!({"type":"run_completed","exit_code":0})));
+        tree.observe(&boundary(child, "work", false));
+        assert_eq!(status(&tree, child), Status::Done);
+    }
+
+    #[test]
+    fn pending_coalesces_and_preserves_boundary_ancestor_order() {
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "outer.work", true));
+        tree.observe(&boundary("A", "outer", false));
+        tree.observe(&boundary("A", "outer.work", false));
+        for _ in 0..10_000 {
+            tree.observe(&frame(
+                "A.fork.1.kid",
+                json!({"type":"run_completed", "exit_code":0}),
+            ));
+            tree.observe(&boundary("A.fork.1.kid", "work", true));
+        }
+        assert_eq!(tree.pending.len(), 3);
+        tree.load(&definition());
+        assert_eq!(status(&tree, "outer"), Status::Done);
+        assert_eq!(status(&tree, "outer.work"), Status::Done);
+        assert_eq!(status(&tree, "A.fork.1.kid"), Status::Done);
+
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "outer", false));
+        tree.observe(&boundary("A", "outer.work", true));
+        tree.load(&definition());
+        assert_eq!(status(&tree, "outer"), Status::Running);
+    }
+
+    #[test]
+    fn pending_has_count_and_key_byte_limits() {
+        let mut tree = StageTree::new("A".into());
+        tree.observe(&boundary("A", "last", true));
+        for index in 0..MAX_PENDING_STATUSES + 10 {
+            tree.observe(&boundary("A", &format!("unknown{index}"), true));
+        }
+        tree.observe(&boundary("A", "last", false));
+        tree.observe(&boundary("A", &"x".repeat(MAX_PENDING_KEY_BYTES + 1), true));
+        assert_eq!(tree.pending.len(), MAX_PENDING_STATUSES);
+        assert!(tree.pending.iter().all(|entry| match &entry.key {
+            RowKey::Stage(path) | RowKey::Child(path) => path.len() <= MAX_PENDING_KEY_BYTES,
+            RowKey::Root => false,
+        }));
+        tree.load(&definition());
+        assert_eq!(status(&tree, "last"), Status::Done);
+    }
+
+    #[test]
+    fn typed_keys_disambiguate_stage_and_child_paths() {
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition());
+        let path = "A.fork.1.kid";
+        tree.rows.push(StageRow {
+            key: RowKey::Stage(path.into()),
+            path: path.into(),
+            name: "collision".into(),
+            kind: RowKind::Stage(StageKind::Exec),
+            depth: 1,
+            status: Status::Pending,
+            connectors: Vec::new(),
+        });
+        tree.cursor = RowKey::Stage(path.into());
+        tree.observe(&frame(path, json!({"type":"run_completed", "exit_code":0})));
+        assert_eq!(
+            tree.rows
+                .iter()
+                .find(|row| row.key == RowKey::Stage(path.into()))
+                .unwrap()
+                .status,
+            Status::Pending
+        );
+        assert_eq!(
+            tree.rows
+                .iter()
+                .find(|row| row.key == RowKey::Child(path.into()))
+                .unwrap()
+                .status,
+            Status::Done
+        );
+        tree.move_cursor(0);
+        assert_eq!(tree.cursor, RowKey::Stage(path.into()));
+        assert_ne!(RowKey::Root, RowKey::Stage(String::new()));
+    }
+
+    #[test]
+    fn connectors_follow_structure_not_status() {
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition());
+        assert_eq!(
+            tree.rows
+                .iter()
+                .map(|row| row.connectors.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![],
+                vec![true],
+                vec![true, true],
+                vec![true, false],
+                vec![false],
+            ]
+        );
+        tree.observe(&boundary("A.fork.1.kid", "work", true));
+        let kid = tree
+            .rows
+            .iter()
+            .find(|row| row.path == "A.fork.1.kid")
+            .unwrap();
+        assert_eq!(kid.connectors, vec![true, false, false]);
+        let flags: Vec<_> = tree.rows.iter().map(|row| row.connectors.clone()).collect();
+        tree.observe(&boundary("A", "outer.work", true));
+        assert_eq!(
+            flags,
+            tree.rows
+                .iter()
+                .map(|row| row.connectors.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn child_attachment_preserves_exact_composite_label_rule() {
+        for (kind, eligible) in [
+            (StageKind::Parallel("parallel".into()), true),
+            (StageKind::Parallel("custom-fork".into()), false),
+            (StageKind::Sequence("parallel".into()), true),
+            (StageKind::Sequence("repeat".into()), false),
+            (StageKind::Exec, false),
+        ] {
+            let mut tree = StageTree::new("A".into());
+            tree.load(&definition());
+            tree.rows[3].kind = RowKind::Stage(kind.clone());
+            let child = "A.fork.1.kid";
+            tree.observe(&boundary(child, "work", true));
+            assert_eq!(
+                tree.rows
+                    .iter()
+                    .any(|row| row.key == RowKey::Child(child.into())),
+                eligible,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn executor_child_ids_resolve_repeated_groups_via_persisted_tries() {
+        let definition = StaticDefinition::deserialize_owned(
+            &serde_json::to_vec(&json!({
+                "__gremlins_expanded__": true, "name": "test", "default_model": "cmd/true",
+                "stages": [
+                    {"name":"a", "type":"sequence", "body":[
+                        {"name":"fork", "type":"parallel", "body":[
+                            {"name":"x", "type":"exec", "options":{"cmds":["true"]}}]}]},
+                    {"name":"b", "type":"sequence", "body":[
+                        {"name":"fork", "type":"parallel", "body":[
+                            {"name":"y", "type":"exec", "options":{"cmds":["true"]}}]}]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition);
+        // Ambiguous without metadata: deferred and requests fresher tries.
+        tree.observe(&boundary("A.fork.2.x", "x", true));
+        assert!(!tree.rows.iter().any(|row| row.kind == RowKind::Child));
+        assert!(tree.take_tries_request());
+        tree.set_tries(Some(&json!({
+            "a/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":1},
+            "b/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":2},
+        })));
+        let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(paths, ["", "a", "a.fork", "b", "b.fork", "A.fork.2.x"]);
+        tree.observe(&boundary("A.fork.1.y", "y", true));
+        let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["", "a", "a.fork", "A.fork.1.y", "b", "b.fork", "A.fork.2.x"]
+        );
+    }
+
+    #[test]
+    fn persisted_seed_never_overrides_live_updates() {
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition());
+        tree.observe(&boundary("A", "last", true));
+        tree.seed(vec![
+            (RowKey::Stage("outer.work".into()), Status::Done),
+            (RowKey::Stage("last".into()), Status::Done),
+        ]);
+        assert_eq!(status(&tree, "outer.work"), Status::Done);
+        assert_eq!(status(&tree, "last"), Status::Running);
+    }
+
+    #[test]
+    fn display_preserves_labels() {
+        for (kind, label) in [
+            (StageKind::Agent, "agent"),
+            (StageKind::Exec, "exec"),
+            (StageKind::Sequence("sequence".into()), "sequence"),
+            (StageKind::Sequence("repeat".into()), "repeat"),
+            (StageKind::Parallel("parallel".into()), "parallel"),
+            (StageKind::Parallel("custom-fork".into()), "custom-fork"),
+        ] {
+            assert_eq!(kind.to_string(), label);
+            assert_eq!(RowKind::Stage(kind).to_string(), label);
+        }
+        assert_eq!(RowKind::Run.to_string(), "run");
+        assert_eq!(RowKind::Child.to_string(), "child");
+        for (status, label) in [
+            (Status::Pending, "pending"),
+            (Status::Running, "running"),
+            (Status::Done, "done"),
+            (Status::Failed, "failed"),
+            (Status::Stopped, "stopped"),
+        ] {
+            assert_eq!(status.as_str(), label);
+            assert_eq!(status.to_string(), label);
+        }
+    }
+
+    #[test]
+    fn descendants_require_separator_anchored_parent() {
+        for (run, parent, expected) in [
+            ("A.child", "A", true),
+            ("A.child.grand", "A", true),
+            ("A.", "A", true),
+            ("A", "A", false),
+            ("AB.child", "A", false),
+            ("other.A.child", "A", false),
+            ("A.child", "A.child", false),
+            ("A.child.grand", "A.child", true),
+            ("", "A", false),
+        ] {
+            assert_eq!(is_descendant(run, parent), expected, "{run:?}, {parent:?}");
+        }
+    }
+
+    #[test]
+    fn composite_labels_preserved() {
+        let mut stages = definition().stages().to_vec();
+        let StageSpec::Sequence { attrs, body, .. } = &mut stages[0] else {
+            panic!("expected sequence");
+        };
+        attrs.stage_type = "repeat".into();
+        let StageSpec::Parallel { attrs, .. } = &mut body[1] else {
+            panic!("expected parallel");
+        };
+        attrs.stage_type = "custom-fork".into();
+        let mut tree = StageTree::new("A".into());
+        flatten(&mut tree.rows, &stages, "", 1);
+        assert_eq!(
+            tree.rows[1].kind,
+            RowKind::Stage(StageKind::Sequence("repeat".into()))
+        );
+        assert_eq!(tree.rows[2].kind, RowKind::Stage(StageKind::Exec));
+        assert_eq!(
+            tree.rows[3].kind,
+            RowKind::Stage(StageKind::Parallel("custom-fork".into()))
+        );
+    }
+
+    #[test]
+    fn cursor_missing_identity_and_empty_rows_fall_back_to_zero() {
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition());
+        tree.cursor = RowKey::Stage("missing".into());
+        assert_eq!(tree.cursor_index(), 0);
+        tree.rows.clear();
+        assert_eq!(tree.cursor_index(), 0);
+    }
+
+    #[test]
+    fn cursor_is_identity_based_across_child_insertion() {
+        let mut tree = StageTree::new("A".into());
+        tree.load(&definition());
+        tree.move_cursor(i32::MAX);
+        assert_eq!(tree.cursor, RowKey::Stage("last".into()));
+        tree.observe(&boundary("A.fork.2.kid", "work", true));
+        assert_eq!(tree.cursor, RowKey::Stage("last".into()));
+        tree.move_cursor(-1);
+        assert_eq!(tree.cursor, RowKey::Child("A.fork.2.kid".into()));
+
+        tree.move_cursor(i32::MIN);
+        assert_eq!(tree.cursor, RowKey::Root);
+    }
+}

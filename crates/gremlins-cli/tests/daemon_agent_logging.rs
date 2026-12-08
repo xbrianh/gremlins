@@ -71,6 +71,8 @@ fn scripted_peer() -> (String, std::thread::JoinHandle<()>) {
                 Err(error) => panic!("accept: {error}"),
             }
         };
+        // Accepted sockets inherit the listener's non-blocking mode on some platforms.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();

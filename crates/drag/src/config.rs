@@ -79,9 +79,26 @@ impl DragConfig {
         config_path: Option<PathBuf>,
         model_override: Option<String>,
     ) -> Result<Self, String> {
-        let env_val = std::env::var("GREMLINS_DRAG_CLI_CONFIG")
-            .ok()
-            .filter(|v| !v.is_empty());
+        Self::load_with_env(
+            config_path,
+            model_override,
+            std::env::var("GREMLINS_DRAG_CLI_CONFIG").ok(),
+        )
+    }
+
+    fn load_with_env(
+        config_path: Option<PathBuf>,
+        model_override: Option<String>,
+        env_val: Option<String>,
+    ) -> Result<Self, String> {
+        let env_val = env_val.filter(|v| !v.is_empty());
+        if config_path.is_some() && env_val.is_some() {
+            return Err(
+                "--config and GREMLINS_DRAG_CLI_CONFIG are mutually exclusive. \
+                 Use one or the other."
+                    .to_string(),
+            );
+        }
 
         // Load the bundled config as a JSON Value to serve as the base.
         let mut merged: serde_json::Value = serde_json5::from_str(BUNDLED_CONFIG)
@@ -91,13 +108,7 @@ impl DragConfig {
         // of the bundled Value.  Shallow key-level merge: when a key appears in
         // both, the external value wins (including nested objects wholesale).
         let external_source: Option<String> = match (&config_path, &env_val) {
-            (Some(_), Some(_)) => {
-                return Err(
-                    "--config and GREMLINS_DRAG_CLI_CONFIG are mutually exclusive. \
-                     Use one or the other."
-                        .to_string(),
-                );
-            }
+            (Some(_), Some(_)) => unreachable!("config sources were validated above"),
             (Some(path), None) => {
                 let content = std::fs::read_to_string(path)
                     .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
@@ -391,13 +402,14 @@ mod tests {
     #[test]
     fn load_with_config_file_merges_over_bundled() {
         // End-to-end test: write a minimal config to a temp file, call
-        // load() with --config, and verify the merge worked.
+        // load with --config and no environment override, and verify the merge worked.
         let dir = tempfile::tempdir().expect("tempdir");
         let config_path = dir.path().join("drag-config.json5");
         let external = r#"{"tokenizer": "cl100k_base"}"#;
         std::fs::write(&config_path, external).expect("write temp config");
 
-        let config = DragConfig::load(Some(config_path), None).expect("load must succeed");
+        let config =
+            DragConfig::load_with_env(Some(config_path), None, None).expect("load must succeed");
 
         // External override wins.
         assert_eq!(config.tokenizer, "cl100k_base");
@@ -417,12 +429,51 @@ mod tests {
         let external = r#"{"tokenizer": "cl100k_base"}"#;
         std::fs::write(&config_path, external).expect("write temp config");
 
-        let config = DragConfig::load(Some(config_path), Some("openai/gpt-4o".into()))
-            .expect("load must succeed");
+        let config =
+            DragConfig::load_with_env(Some(config_path), Some("openai/gpt-4o".into()), None)
+                .expect("load must succeed");
 
         assert_eq!(config.tokenizer, "cl100k_base");
         // --model wins over everything.
         assert_eq!(config.model.as_deref(), Some("openai/gpt-4o"));
+        assert_eq!(config.comprehensibility.dimensions.len(), 8);
+    }
+
+    #[test]
+    fn load_rejects_config_file_and_environment_override() {
+        let err = DragConfig::load_with_env(
+            Some(PathBuf::from("config.json5")),
+            None,
+            Some("env-config.json5".into()),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn load_with_environment_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("drag-config.json5");
+        std::fs::write(&config_path, r#"{"model": "env-model"}"#).expect("write temp config");
+
+        let config = DragConfig::load_with_env(
+            None,
+            None,
+            Some(config_path.to_str().expect("UTF-8 path").into()),
+        )
+        .expect("load must succeed");
+
+        assert_eq!(config.model.as_deref(), Some("env-model"));
+        assert_eq!(config.comprehensibility.dimensions.len(), 8);
+    }
+
+    #[test]
+    fn load_ignores_empty_environment_override() {
+        let config =
+            DragConfig::load_with_env(None, None, Some(String::new())).expect("load must succeed");
+
+        assert!(config.model.is_none());
         assert_eq!(config.comprehensibility.dimensions.len(), 8);
     }
 

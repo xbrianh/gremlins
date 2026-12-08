@@ -29,7 +29,7 @@
 mod definition_read;
 mod status;
 pub(crate) use definition_read::definition_bytes_from_store;
-pub use definition_read::DefinitionReadError;
+pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunUsage};
 
 use std::collections::HashMap;
@@ -372,6 +372,20 @@ impl Gremlin {
     /// Read the committed definition. Only runs without a revision use the legacy alias.
     pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
         definition_bytes_from_store(self.state.store_ref())
+    }
+
+    /// Parse the saved definition without initializing or advancing the runtime.
+    pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
+        let bytes = self
+            .definition_bytes()
+            .map_err(DefinitionSnapshotError::Read)?;
+        StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
+    }
+
+    /// Persisted parallel-group tries keyed by `/`-joined structural path,
+    /// each carrying the local `group` name and its child-id `ordinal`.
+    pub fn parallel_tries(&self) -> Option<serde_json::Value> {
+        self.state.read_field("parallel_tries")
     }
 
     /// Read artifact content, optionally selecting a JSON path.

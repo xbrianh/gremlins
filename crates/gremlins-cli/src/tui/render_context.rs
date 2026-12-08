@@ -296,6 +296,7 @@ pub struct RenderContext<'a> {
     pub live_executions: &'a HashMap<String, LiveExecution>,
     pub watch_selection: Option<&'a str>,
     pub watch_following: Option<&'a str>,
+    pub watch_tree: Option<&'a super::stage_tree::StageTree>,
     pub watch_follow_error: Option<&'a str>,
     pub completion_preview: Option<&'a str>,
     pub history_search: Option<HistorySearchRender<'a>>,

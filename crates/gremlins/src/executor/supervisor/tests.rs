@@ -1073,8 +1073,17 @@ async fn global_socket_rejects_removed_query_ops() {
         ] {
             let op = request["op"].as_str().unwrap();
             socket::write_json_line(&mut write, &request).await.unwrap();
+            // After the first reply, the global socket also streams bus events
+            // emitted by concurrently running tests. They may precede a reply.
+            let response = loop {
+                let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
+                if frame.get("event").is_some() || frame["type"] == "event_lagged" {
+                    continue;
+                }
+                break frame;
+            };
             assert_eq!(
-                socket::read_json_line(&mut read).await.unwrap().unwrap(),
+                response,
                 super::error_response(&format!("unknown op: {op:?}"))
             );
         }

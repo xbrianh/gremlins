@@ -1004,37 +1004,7 @@ pub struct RunsView {
     stream_pane: StreamPane,
 }
 
-/// Truncate a string to at most `max_width` terminal columns.
-/// Appends `…` (single-width) when truncation occurs.
-fn truncate_str(s: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    let width = unicode_width::UnicodeWidthStr::width(s);
-    if width <= max_width {
-        return s.to_string();
-    }
-    // Walk characters until we exceed max_width columns, then stop one short
-    // to leave room for the `…` ellipsis.
-    let mut col = 0usize;
-    let mut end = 0usize;
-    let suffix_width = 1; // `…`
-    let limit = max_width.saturating_sub(suffix_width);
-    for (i, ch) in s.char_indices() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if col + cw > limit {
-            break;
-        }
-        col += cw;
-        end = i + ch.len_utf8();
-    }
-    if end == 0 {
-        // Even the first character doesn't fit; just show the ellipsis.
-        "…".to_string()
-    } else {
-        format!("{}…", &s[..end])
-    }
-}
+use super::text::truncate_str;
 
 use crate::presentation::Usage;
 
@@ -1278,6 +1248,10 @@ impl RunsView {
         ))
     }
 
+    fn render_stage_tree(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+        crate::tui::stage_tree::view::render(area, buf, ctx);
+    }
+
     fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         for y in 0..area.height {
             for x in 0..area.width {
@@ -1486,14 +1460,27 @@ impl RunsView {
                     .add_modifier(Modifier::BOLD),
             ),
         ];
-        if let Some(selected) = ctx.watch_selection {
+        let selected = ctx.watch_tree.and_then(|tree| match &tree.cursor {
+            crate::tui::stage_tree::RowKey::Stage(path)
+            | crate::tui::stage_tree::RowKey::Child(path) => Some(path.as_str()),
+            _ => None,
+        });
+        header_spans.push(Span::styled(
+            "  stage: ",
+            Style::default().fg(DEFAULT_THEME.subtle),
+        ));
+        header_spans.push(Span::styled(
+            selected.unwrap_or("(all)").to_string(),
+            Style::default().fg(DEFAULT_THEME.chrome),
+        ));
+        let current = ctx
+            .watch_tree
+            .and_then(|tree| tree.current_stage())
+            .or_else(|| (!status.1.is_empty()).then_some(status.1));
+        if let Some(current) = current.filter(|current| Some(*current) != selected) {
             header_spans.push(Span::styled(
-                "  selected: ",
+                format!("  current: {current}"),
                 Style::default().fg(DEFAULT_THEME.subtle),
-            ));
-            header_spans.push(Span::styled(
-                selected.to_string(),
-                Style::default().fg(DEFAULT_THEME.chrome),
             ));
         }
 
@@ -1506,11 +1493,6 @@ impl RunsView {
                     "failed" => Style::default().fg(DEFAULT_THEME.danger),
                     _ => Style::default().fg(DEFAULT_THEME.text),
                 },
-            ),
-            Span::styled("  stage: ", Style::default().fg(DEFAULT_THEME.subtle)),
-            Span::styled(
-                status.1.to_string(),
-                Style::default().fg(DEFAULT_THEME.subtle),
             ),
         ]);
 
@@ -1624,10 +1606,11 @@ impl LiveAreaWidget for RunsView {
                 let right_width = area.width - left_width;
                 let left_area = Rect::new(area.x, area.y, left_width, area.height);
                 let right_area = Rect::new(area.x + left_width, area.y, right_width, area.height);
-                self.render_table(left_area, buf, ctx);
+                self.render_stage_tree(left_area, buf, ctx);
                 self.render_stream(right_area, buf, ctx, following);
             }
-            _ => self.render_table(area, buf, ctx),
+            Some(_) => self.render_stage_tree(area, buf, ctx),
+            None => self.render_table(area, buf, ctx),
         }
     }
 }
@@ -1721,6 +1704,63 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    #[test]
+    fn stream_header_distinguishes_cursor_from_current_stage() {
+        use crate::tui::stage_tree::{RowKey, RowKind, StageKind, StageRow, StageTree, Status};
+
+        let app = App::new();
+        let mut tree = StageTree::new("run".into());
+        tree.rows.push(StageRow {
+            key: RowKey::Stage("inspect.plan".into()),
+            connectors: vec![],
+            path: "inspect.plan".into(),
+            name: "plan".into(),
+            kind: RowKind::Stage(StageKind::Exec),
+            depth: 2,
+            status: Status::Running,
+        });
+        let view = RunsView::new();
+        for (cursor, selected, show_current) in [
+            (RowKey::Stage("publish".into()), "publish", true),
+            (RowKey::Root, "(all)", true),
+            (RowKey::Stage("inspect.plan".into()), "inspect.plan", false),
+        ] {
+            tree.cursor = cursor;
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_selection = Some("unrelated-run");
+            ctx.watch_tree = Some(&tree);
+            let area = Rect::new(0, 0, 120, 10);
+            let mut buf = Buffer::empty(area);
+            view.render_stream(area, &mut buf, &ctx, "run");
+            let text = dump_buffer(&buf);
+            assert!(text.contains(&format!("stage: {selected}")), "{text}");
+            assert_eq!(
+                text.contains("current: inspect.plan"),
+                show_current,
+                "{text}"
+            );
+            assert!(!text.contains("unrelated-run"), "{text}");
+        }
+    }
+
+    #[test]
+    fn following_composes_tree_instead_of_run_table() {
+        let app = App::new();
+        let tree = crate::tui::stage_tree::StageTree::new("root".into());
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_following = Some("root");
+        ctx.watch_tree = Some(&tree);
+        let area = Rect::new(0, 0, 40, 8);
+        let mut buf = Buffer::empty(area);
+        RunsView::new().render(area, &mut buf, &ctx);
+        let left = (0..20).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+        assert!(left.contains("run unknown"));
+        let text = dump_buffer(&buf);
+        assert!(!text.contains("TOKENS IN"));
+        assert!(!text.contains("g r e m l i n s"));
+        assert!(!text.contains("STATUS"));
     }
 
     #[test]
