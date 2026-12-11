@@ -1388,7 +1388,8 @@ mod tests {
         let stages = vec![AgentBuilder::new("writer")
             // The cmd backend appends --model <model> --add-dir <artifact_dir>
             // after the command, so $3 is the artifact_dir.
-            .model(model("cmd/sh -c 'touch \"$3\"/writer.md'"))
+            // Consume the prompt before exiting so the stdin write cannot race us.
+            .model(model("cmd/sh -c 'cat >/dev/null; touch \"$3\"/writer.md'"))
             .output("out?", output("artifact://{name}.md"))
             .prompt("write {out}")
             .build()
