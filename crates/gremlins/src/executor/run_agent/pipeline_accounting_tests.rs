@@ -14,6 +14,89 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
+static COMMAND_FLUSH_HOOKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Notify>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct CommandFlushHook(String);
+
+impl CommandFlushHook {
+    fn register(run_id: &str, release: Arc<Notify>) -> Self {
+        assert!(COMMAND_FLUSH_HOOKS
+            .lock()
+            .unwrap()
+            .insert(run_id.to_owned(), release)
+            .is_none());
+        Self(run_id.to_owned())
+    }
+}
+
+impl Drop for CommandFlushHook {
+    fn drop(&mut self) {
+        COMMAND_FLUSH_HOOKS.lock().unwrap().remove(&self.0);
+    }
+}
+
+pub(super) async fn wait_before_command_flush(run_id: &str) {
+    let release = COMMAND_FLUSH_HOOKS.lock().unwrap().get(run_id).cloned();
+    if let Some(release) = release {
+        release.notified().await;
+    }
+}
+
+/// Native requests stay open until replay; commands use the post-publication hook.
+struct ReplayBackend {
+    command: bool,
+    finish: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl Backend for ReplayBackend {
+    async fn run(
+        &self,
+        params: RunParams,
+        interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        let result = if self.command {
+            let usage = command_usage(120, 1);
+            Ok(serde_json::from_value(serde_json::json!({
+                "exit_code": 0,
+                "text_result": "finished",
+                "token_usage": usage
+            }))
+            .unwrap())
+        } else {
+            let prompt = params.prompt.clone();
+            let mut ctx = test_ctx(params.cwd.clone());
+            ctx.params = params;
+            run_agent_loop(
+                Scripted::steps([vec![Step::Events(done(120))]]).erase(self.model()),
+                &prompt,
+                ctx,
+                crate::clients::CancelToken::new(),
+                loop_opts(None),
+                interactive,
+            )
+            .await
+        };
+        if !self.command {
+            self.finish.notified().await;
+        }
+        result
+    }
+
+    fn model(&self) -> &str {
+        "pipeline-replay"
+    }
+
+    fn name(&self) -> &'static str {
+        if self.command {
+            "cmd"
+        } else {
+            "native"
+        }
+    }
+}
+
 struct PipelineBackend {
     scripted: Scripted,
     committed: Arc<Notify>,
@@ -50,6 +133,223 @@ impl Backend for PipelineBackend {
     fn model(&self) -> &str {
         "pipeline-accounting"
     }
+}
+
+async fn replay_stage_event(command: bool, conflict: bool) {
+    use crate::executor::accounting_test_support::{read_json, records, usage_rows};
+
+    let spec = format!(
+        "{}/pipeline-replay-{conflict}",
+        if command { "cmd" } else { "anthropic" }
+    );
+    let finish = Arc::new(Notify::new());
+    install_test_backend(
+        &ModelURI::parse(&spec).unwrap().to_string(),
+        Arc::new(ReplayBackend {
+            command,
+            finish: finish.clone(),
+        }),
+    );
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", &spec)])
+        .model(&spec)
+        .build();
+    let path = gremlin.state.state_dir();
+    let id = gremlin.id.to_string();
+    let _flush_hook = command.then(|| CommandFlushHook::register(&id, finish.clone()));
+    let (_guard, mut events) = crate::events::subscribe_run(&id);
+    let observe = async {
+        let original = loop {
+            let Recv::Event(event) = events.recv().await else {
+                panic!("subscription lost")
+            };
+            if matches!(
+                event.kind(),
+                EventKind::ModelCallUsage { .. } | EventKind::ReportedAggregate { .. }
+            ) {
+                break event;
+            }
+        };
+        loop {
+            let Recv::Event(event) = events.recv().await else {
+                panic!("subscription lost")
+            };
+            if matches!(event.kind(), EventKind::UsageCommitted {}) {
+                break;
+            }
+        }
+        let before = read_json(&path, "state.json")["token_usage"].clone();
+        assert_eq!(before["prompt_tokens"], 120);
+        assert_eq!(records(&path).len(), 1);
+        let rows = std::fs::read(path.join("token_usage.jsonl")).unwrap();
+        let mut replay = original.kind().clone();
+        if conflict {
+            match &mut replay {
+                EventKind::ModelCallUsage { usage } | EventKind::ReportedAggregate { usage } => {
+                    usage.usage.prompt_tokens = Some(999);
+                }
+                _ => unreachable!(),
+            }
+        }
+        crate::events::emit_corr_event(original.corr_id(), replay);
+        finish.notify_one();
+        (
+            before,
+            rows,
+            original.corr_id().stage_run_id().unwrap().to_owned(),
+        )
+    };
+    let (result, (before, rows, stage_run_id)) =
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(gremlin.run(None), observe)
+        })
+        .await
+        .expect("replay pipeline stalled");
+    if conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, crate::executor::RunError::StageFailed { stage, .. } if stage == "A"),
+            "{error:?}"
+        );
+        let error = error.to_string();
+        assert!(error.contains("conflicting duplicate"), "{error}");
+    } else {
+        assert_eq!(result.unwrap(), 0);
+    }
+    let journal = records(&path);
+    assert_eq!(journal.len(), 1);
+    assert_eq!(
+        journal[0].corr_id.stage_run_id(),
+        Some(stage_run_id.as_str())
+    );
+    if command {
+        assert_eq!(
+            journal[0].usage.request_id,
+            format!("{stage_run_id}:aggregate")
+        );
+    }
+    assert_eq!(read_json(&path, "state.json")["token_usage"], before);
+    assert_eq!(std::fs::read(path.join("token_usage.jsonl")).unwrap(), rows);
+    let rows = usage_rows(&path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["stage_run_id"], stage_run_id);
+    assert_eq!(rows[0]["prompt_tokens"], 120);
+    assert_totals(&path, &id, 120);
+}
+
+#[tokio::test]
+async fn native_stage_duplicate_delivery_is_charged_once() {
+    replay_stage_event(false, false).await;
+}
+
+#[tokio::test]
+async fn native_stage_conflicting_duplicate_fails_without_extra_charge() {
+    replay_stage_event(false, true).await;
+}
+
+#[tokio::test]
+async fn command_stage_duplicate_aggregate_is_charged_once() {
+    replay_stage_event(true, false).await;
+}
+
+#[tokio::test]
+async fn command_stage_conflicting_aggregate_fails_without_extra_charge() {
+    replay_stage_event(true, true).await;
+}
+
+struct RetryBackend;
+
+#[async_trait::async_trait]
+impl Backend for RetryBackend {
+    async fn run(
+        &self,
+        params: RunParams,
+        interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        use crate::clients::agent::scripted::{named_mock, usage, ReportedFailureWire};
+        let mock = named_mock("pipeline-retry", [vec![usage(10)], done(20)]);
+        let model = rig_core::driver::Model::new(
+            ReportedFailureWire::new("pipeline-retry", 10),
+            mock.transport,
+        )
+        .erase();
+        let prompt = params.prompt.clone();
+        let mut ctx = test_ctx(params.cwd.clone());
+        ctx.params = params;
+        run_agent_loop(
+            model,
+            &prompt,
+            ctx,
+            crate::clients::CancelToken::new(),
+            loop_opts(None),
+            interactive,
+        )
+        .await
+    }
+
+    fn model(&self) -> &str {
+        "pipeline-retry"
+    }
+}
+
+#[tokio::test]
+async fn native_stage_retry_persists_two_requests_and_reopen_replay_is_unchanged() {
+    use crate::executor::accounting::UsageRecordKind;
+    use crate::executor::accounting_test_support::{read_json, records, usage_rows};
+    use crate::executor::state::{FileSystemStateStore, StateStore};
+
+    let spec = "anthropic/pipeline-retry";
+    install_test_backend(
+        &ModelURI::parse(spec).unwrap().to_string(),
+        Arc::new(RetryBackend),
+    );
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", spec)])
+        .model(spec)
+        .build();
+    let exit_code = tokio::time::timeout(std::time::Duration::from_secs(15), gremlin.run(None))
+        .await
+        .expect("retry pipeline stalled")
+        .unwrap();
+    assert_eq!(exit_code, 0);
+    let path = gremlin.state.state_dir();
+    let journal = records(&path);
+    assert_eq!(journal.len(), 2);
+    assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
+    assert_eq!(journal[0].corr_id, journal[1].corr_id);
+    let stage_run_id = journal[0].corr_id.stage_run_id().unwrap();
+    for record in &journal {
+        assert_eq!(record.kind, UsageRecordKind::Request);
+        assert_eq!(record.corr_id.stage_run_id(), Some(stage_run_id));
+        assert_eq!(record.stage_path, "pipeline/A");
+    }
+    assert_eq!(journal[0].usage.usage.prompt_tokens, Some(10));
+    assert!(!journal[0].usage.completed);
+    assert_eq!(journal[0].usage.usage.turns, 0);
+    assert_eq!(journal[1].usage.usage.prompt_tokens, Some(20));
+    assert!(journal[1].usage.completed);
+    assert_totals(&path, gremlin.id.as_str(), 30);
+    assert_eq!(read_json(&path, "state.json")["token_usage"]["turns"], 1);
+    let rows = usage_rows(&path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["stage_run_id"], stage_run_id);
+    assert_eq!(rows[0]["prompt_tokens"], 30);
+    assert_eq!(rows[0]["turns"], 1);
+    let state_bytes = std::fs::read(path.join("state.json")).unwrap();
+    let row_bytes = std::fs::read(path.join("token_usage.jsonl")).unwrap();
+    drop(gremlin);
+    let reopened = FileSystemStateStore::from_path(path.clone());
+    reopened.native_accounting(None).unwrap();
+    assert_eq!(std::fs::read(path.join("state.json")).unwrap(), state_bytes);
+    assert_eq!(
+        std::fs::read(path.join("token_usage.jsonl")).unwrap(),
+        row_bytes
+    );
+    reopened.native_accounting(Some(&journal[0])).unwrap();
+    assert_eq!(records(&path).len(), 2);
+    assert_eq!(std::fs::read(path.join("state.json")).unwrap(), state_bytes);
+    assert_eq!(
+        std::fs::read(path.join("token_usage.jsonl")).unwrap(),
+        row_bytes
+    );
 }
 
 fn assert_totals(path: &std::path::Path, id: &str, tokens: u64) {

@@ -618,11 +618,13 @@ pub(crate) async fn run_agent(
                 },
                 is_chat,
             );
+            #[cfg(test)]
+            pipeline_accounting_tests::wait_before_command_flush(gremlin.id.as_str()).await;
         }
         accounting
             .flush()
             .await
-            .map_err(|error| stage_failed(&prepared.name, error))?;
+            .map_err(|error| RunError::accounting_failed(&prepared.name, error))?;
 
         // Persist even when the backend failed after reporting partial requests.
         let native_session_chat_usage = if is_chat && is_native {

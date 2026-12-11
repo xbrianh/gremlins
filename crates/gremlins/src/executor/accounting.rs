@@ -170,7 +170,7 @@ impl AccountingCollector {
         registry.insert(run_id.to_owned(), Arc::downgrade(&handle));
         let run_id = run_id.to_owned();
         tokio::spawn(async move {
-            let mut failure: Option<String> = None;
+            let mut failure: Option<Arc<StateError>> = None;
             recover(store.clone(), &mut failure).await;
             loop {
                 tokio::select! {
@@ -182,13 +182,13 @@ impl AccountingCollector {
                             capture_blocking(&run_id, &store, &aggregate_stage_paths, event, &mut failure).await;
                         }
                         recover(store.clone(), &mut failure).await;
-                        let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Other(e.clone())));
+                        let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Shared(e.clone())));
                         let _ = reply.send(result);
                     }
                     event = receiver.recv() => {
                         match event {
                             Recv::Event(event) => capture_blocking(&run_id, &store, &aggregate_stage_paths, event, &mut failure).await,
-                            _ => { failure.get_or_insert_with(|| "native accounting subscription closed or lagged".into()); break; }
+                            _ => { failure.get_or_insert_with(|| Arc::new(StateError::Other("native accounting subscription closed or lagged".into()))); break; }
                         }
                     }
                 }
@@ -216,15 +216,15 @@ impl AccountingCollector {
     }
 }
 
-async fn recover(store: Arc<dyn StateStore + Send + Sync>, failure: &mut Option<String>) {
+async fn recover(store: Arc<dyn StateStore + Send + Sync>, failure: &mut Option<Arc<StateError>>) {
     let result = tokio::task::spawn_blocking(move || store.native_accounting(None)).await;
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            failure.get_or_insert_with(|| error.to_string());
+            failure.get_or_insert_with(|| Arc::new(error));
         }
         Err(error) => {
-            failure.get_or_insert_with(|| error.to_string());
+            failure.get_or_insert_with(|| Arc::new(StateError::Other(error.to_string())));
         }
     }
 }
@@ -234,7 +234,7 @@ async fn capture_blocking(
     store: &Arc<dyn StateStore + Send + Sync>,
     aggregate_stage_paths: &Arc<Mutex<HashMap<String, String>>>,
     event: DispatchEvent<EventKind>,
-    failure: &mut Option<String>,
+    failure: &mut Option<Arc<StateError>>,
 ) {
     if !matches!(
         event.kind(),
@@ -256,7 +256,7 @@ async fn capture_blocking(
             failure.get_or_insert(error);
         }
         Err(error) => {
-            failure.get_or_insert_with(|| error.to_string());
+            failure.get_or_insert_with(|| Arc::new(StateError::Other(error.to_string())));
         }
         Ok(None) => {}
     }
@@ -295,7 +295,7 @@ fn capture(
     store: &dyn StateStore,
     aggregate_stage_paths: &Mutex<HashMap<String, String>>,
     event: &DispatchEvent<EventKind>,
-    failure: &mut Option<String>,
+    failure: &mut Option<Arc<StateError>>,
 ) {
     if event.corr_id().run() != Some(run) {
         return;
@@ -315,7 +315,7 @@ fn capture(
     match result {
         Ok(()) => crate::events::emit_usage_committed(&CorrId::new().with_run(run)),
         Err(error) => {
-            failure.get_or_insert_with(|| error.to_string());
+            failure.get_or_insert_with(|| Arc::new(error));
         }
     }
 }
