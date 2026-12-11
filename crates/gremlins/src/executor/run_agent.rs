@@ -1648,9 +1648,9 @@ mod tests {
         let mut fixture = RunFixture::with_state(chat, fields);
         clear_model_selection(&mut fixture.gremlin);
         let spec = if succeeds {
-            "cmd/sh -c 'printf actual\\ command\\ reply'"
+            "cmd/sh -c 'cat >/dev/null; printf actual\\ command\\ reply'"
         } else {
-            "cmd/sh -c 'printf failed-command-output; exit 7'"
+            "cmd/sh -c 'cat >/dev/null; printf failed-command-output; exit 7'"
         };
         select_model(&mut fixture.gremlin, spec);
         let backend = fixture.gremlin.client.get_or_build_backend().unwrap();
