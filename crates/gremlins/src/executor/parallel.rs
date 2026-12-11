@@ -361,6 +361,7 @@ pub(crate) async fn run_parallel(
                                         Err(RunError::StageFailed {
                                             stage: child_name.clone(),
                                             message: reason,
+                                            source: None,
                                         })
                                     }
                                 }
@@ -417,6 +418,7 @@ pub(crate) async fn run_parallel(
                             first_error = Some(RunError::StageFailed {
                                 stage: child_name.clone(),
                                 message: err.to_string(),
+                                source: None,
                             });
                             // Cancel all remaining running children — O(1)
                             // lookup via the child_ids vec.

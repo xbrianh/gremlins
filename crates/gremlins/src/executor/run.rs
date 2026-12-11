@@ -183,7 +183,9 @@ async fn run_stage_scoped(
     if top_level {
         let line = match &result {
             Err(RunError::Bail { reason }) => Some(format!("bailed: {reason}")),
-            Err(RunError::StageFailed { stage: _, message })
+            Err(RunError::StageFailed {
+                stage: _, message, ..
+            })
             | Err(RunError::Git { message })
             | Err(RunError::Message(message)) => Some(format!("error: {message}")),
             Err(RunError::BootstrapFailed { exit_code, stderr }) => Some(format!(
@@ -496,7 +498,17 @@ impl Gremlin {
             }
         }
 
-        self.finish(exit_code).await?;
+        let finish_result = self.finish(exit_code).await;
+        // Keep stage attribution when finish repeats the same sticky duplicate error.
+        if let (Some(stage_error), Err(finish_error)) = (&failure, &finish_result) {
+            if stage_error.accounting_conflict_request_id().is_some()
+                && stage_error.accounting_conflict_request_id()
+                    == finish_error.accounting_conflict_request_id()
+            {
+                return Err(failure.unwrap());
+            }
+        }
+        finish_result?;
         match failure {
             Some(error) => Err(error),
             None => Ok(exit_code),
