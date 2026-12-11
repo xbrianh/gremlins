@@ -1,5 +1,5 @@
-//! Durable native request accounting. Start before backend execution, register each
-//! invocation, then await `flush` after the backend returns (including errors).
+//! Durable native request accounting attributed by run-scoped CorrIds.
+//! Start before backend execution, then await `flush` after it returns (including errors).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -77,7 +77,6 @@ fn registry() -> &'static Registry {
 /// One lossless subscription per exact run. The task does not own this handle;
 /// dropping the last handle unsubscribes. Keep it for the whole run if possible.
 pub struct AccountingCollector {
-    stages: Arc<Mutex<HashMap<String, String>>>,
     commands:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), StateError>>>,
     _subscriber: Subscriber<EventKind>,
@@ -98,9 +97,7 @@ impl AccountingCollector {
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<
             tokio::sync::oneshot::Sender<Result<(), StateError>>,
         >();
-        let stages = Arc::new(Mutex::new(HashMap::new()));
         let handle = Arc::new(Self {
-            stages: stages.clone(),
             commands,
             _subscriber: subscriber,
         });
@@ -116,7 +113,7 @@ impl AccountingCollector {
                         // Producers have returned before this barrier. Drain everything
                         // already queued, not just events selected before the command.
                         while let Ok(event) = receiver.try_recv() {
-                            capture_blocking(&run_id, &stages, &store, event, &mut failure).await;
+                            capture_blocking(&run_id, &store, event, &mut failure).await;
                         }
                         recover(store.clone(), &mut failure).await;
                         let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Other(e.clone())));
@@ -124,7 +121,7 @@ impl AccountingCollector {
                     }
                     event = receiver.recv() => {
                         match event {
-                            Recv::Event(event) => capture_blocking(&run_id, &stages, &store, event, &mut failure).await,
+                            Recv::Event(event) => capture_blocking(&run_id, &store, event, &mut failure).await,
                             _ => { failure.get_or_insert_with(|| "native accounting subscription closed or lagged".into()); break; }
                         }
                     }
@@ -132,28 +129,6 @@ impl AccountingCollector {
             }
         });
         Ok(handle)
-    }
-
-    /// Register the exact invocation before it can publish any usage.
-    pub fn register_execution(
-        &self,
-        stage_run_id: &str,
-        stage_path: &str,
-    ) -> Result<(), StateError> {
-        if stage_run_id.is_empty() {
-            return Err(StateError::Other("missing stage_run_id".into()));
-        }
-        let mut stages = self.stages.lock().unwrap();
-        if stages
-            .get(stage_run_id)
-            .is_some_and(|old| old != stage_path)
-        {
-            return Err(StateError::Other(
-                "stage_run_id registered with a different path".into(),
-            ));
-        }
-        stages.insert(stage_run_id.into(), stage_path.into());
-        Ok(())
     }
 
     pub async fn flush(&self) -> Result<(), StateError> {
@@ -181,7 +156,6 @@ async fn recover(store: Arc<dyn StateStore + Send + Sync>, failure: &mut Option<
 
 async fn capture_blocking(
     run: &str,
-    stages: &Arc<Mutex<HashMap<String, String>>>,
     store: &Arc<dyn StateStore + Send + Sync>,
     event: DispatchEvent<EventKind>,
     failure: &mut Option<String>,
@@ -190,11 +164,10 @@ async fn capture_blocking(
         return;
     }
     let run = run.to_owned();
-    let stages = stages.clone();
     let store = store.clone();
     match tokio::task::spawn_blocking(move || {
         let mut failure = None;
-        capture(&run, &stages, &*store, &event, &mut failure);
+        capture(&run, &*store, &event, &mut failure);
         failure
     })
     .await
@@ -211,7 +184,6 @@ async fn capture_blocking(
 
 fn capture(
     run: &str,
-    stages: &Mutex<HashMap<String, String>>,
     store: &dyn StateStore,
     event: &DispatchEvent<EventKind>,
     failure: &mut Option<String>,
@@ -223,15 +195,13 @@ fn capture(
         return;
     };
     let result = (|| {
-        let path = {
-            let stages = stages.lock().unwrap();
-            event
-                .corr_id()
-                .stage_run_id()
-                .and_then(|id| stages.get(id))
-                .cloned()
-                .ok_or_else(|| StateError::Other("usage for unregistered stage_run_id".into()))?
-        };
+        let corr = event.corr_id();
+        let stage = corr
+            .stage()
+            .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
+        corr.stage_run_id()
+            .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
+        let path = stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/");
         store.native_accounting(Some(&UsageRecord {
             corr_id: event.corr_id().clone(),
             stage_path: path,
@@ -288,7 +258,7 @@ mod tests {
         UsageRecord {
             corr_id: CorrId::new()
                 .with_run(run)
-                .with_stage("agent")
+                .with_stage("pipeline.agent")
                 .with_stage_run_id(execution)
                 .with_turn(1),
             stage_path: "pipeline/agent".into(),
@@ -786,14 +756,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corr_id_alone_attributes_nested_usage() {
+        let run = "accounting-corr-only";
+        let (dir, store) = seed(json!({}));
+        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+        let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+        let usage = record(run, "e1", "request", 7).usage;
+        let corr = format!("r:{run}:s:outer.inner:x:e1")
+            .parse::<CorrId>()
+            .unwrap();
+        emit_corr_event(&corr, EventKind::ModelCallUsage { usage });
+        collector.flush().await.unwrap();
+
+        let projected = rows(dir.path());
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["stage"], "outer.inner");
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
+        let journal = read_json(dir.path(), "native_accounting.json");
+        assert_eq!(journal["records"][0]["stage_path"], "outer/inner");
+        let source = receiver.try_recv().unwrap();
+        let committed = receiver.try_recv().unwrap();
+        assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
+        assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+        assert!(committed.seq() > source.seq());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_corr_segments_fail_stickily_without_committing() {
+        for (suffix, missing) in [("x:e1", "s:"), ("s:a", "x:")] {
+            let run = format!("accounting-missing-{}", missing.trim_end_matches(':'));
+            let (dir, store) = seed(json!({}));
+            let collector = AccountingCollector::start(&run, Arc::new(store)).unwrap();
+            let (_subscriber, mut receiver) = crate::events::subscribe_run(&run);
+            let corr = format!("r:{run}:{suffix}").parse::<CorrId>().unwrap();
+            emit_corr_event(
+                &corr,
+                EventKind::ModelCallUsage {
+                    usage: record(&run, "e1", "request", 7).usage,
+                },
+            );
+            for _ in 0..2 {
+                let error = collector.flush().await.unwrap_err().to_string();
+                assert!(error.contains(missing), "{error}");
+            }
+            let rows_path = dir.path().join("token_usage.jsonl");
+            assert!(!rows_path.exists() || std::fs::read_to_string(rows_path).unwrap().is_empty());
+            assert!(totals(dir.path()).is_null());
+            while let Ok(event) = receiver.try_recv() {
+                assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn committed_notification_follows_durable_projection_and_not_recovery() {
         let run = "accounting-commit-order";
         let (dir, store) = seed(json!({}));
         let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
         let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
-        collector
-            .register_execution("execution", "pipeline/agent")
-            .unwrap();
+
         collector.flush().await.unwrap();
         assert!(receiver.try_recv().is_err());
 
@@ -827,10 +849,8 @@ mod tests {
     async fn task_usage_commits_while_parent_is_waiting_without_flush() {
         let run = "accounting-task-parent-waiting";
         let (dir, store) = seed(json!({}));
-        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
-        collector
-            .register_execution("parent", "pipeline/agent")
-            .unwrap();
+        let _collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+
         let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
         let (release, waiting) = tokio::sync::oneshot::channel::<()>();
         let parent = tokio::spawn(async move { waiting.await.unwrap() });
@@ -863,9 +883,7 @@ mod tests {
         let (dir, store) = seed(json!({}));
         let collector =
             AccountingCollector::start("accounting-write-failure", Arc::new(store)).unwrap();
-        collector
-            .register_execution("execution", "pipeline/agent")
-            .unwrap();
+
         collector.flush().await.unwrap();
         let (_subscriber, mut receiver) = crate::events::subscribe_run("accounting-write-failure");
         let journal = dir.path().join("native_accounting.json");
@@ -906,23 +924,18 @@ mod tests {
         let store = Arc::new(store);
         let collector =
             AccountingCollector::start("accounting-interleaving", store.clone()).unwrap();
-        collector
-            .register_execution("left", "parallel/left/agent")
-            .unwrap();
-        collector
-            .register_execution("right", "parallel/right/agent")
-            .unwrap();
-        collector
-            .register_execution("left-again", "parallel/left/agent")
-            .unwrap();
-        assert!(collector.register_execution("left", "wrong/path").is_err());
         for (execution, request, tokens) in [
             ("left", "left-request", 2),
             ("right", "right-request", 3),
             ("left", "next-request", 5),
             ("left-again", "repeated-path-request", 11),
         ] {
-            let event = record("accounting-interleaving", execution, request, tokens);
+            let mut event = record("accounting-interleaving", execution, request, tokens);
+            event.corr_id = event.corr_id.with_stage(if execution == "right" {
+                "parallel.right.agent"
+            } else {
+                "parallel.left.agent"
+            });
             emit_corr_event(
                 &event.corr_id,
                 EventKind::ModelCallUsage { usage: event.usage },
@@ -991,10 +1004,8 @@ mod tests {
         let (dir, run, collector) = accounting_run();
         let corr = CorrId::new()
             .with_run(run)
+            .with_stage("pipeline.agent")
             .with_stage_run_id("stage-instance");
-        collector
-            .register_execution(corr.stage_run_id().unwrap(), "pipeline/agent")
-            .unwrap();
 
         let route = crate::events::EventRoute::new(corr, crate::events::EventContext::default());
         let mut compaction = RequestUsage::new(&route, "anthropic", "model", "agent");

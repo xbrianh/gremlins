@@ -156,18 +156,15 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
     }
 }
 
-/// Manual compaction is its own invocation. Summary usage is routed to the
-/// run's accounting collector, which rejects unregistered stage runs, so the
-/// invocation must be registered before the summary request starts.
+/// Manual compaction is its own invocation. Start the native collector before
+/// the summary request; its correlation supplies the accounting stage.
 fn register_compaction_route(
     gremlin: &crate::executor::gremlin::Gremlin,
     native: bool,
 ) -> Result<CorrId, crate::executor::state::StateError> {
     let stage_run_id = uuid::Uuid::new_v4().to_string();
     if native {
-        gremlin
-            .ensure_accounting()?
-            .register_execution(&stage_run_id, "compact")?;
+        gremlin.ensure_accounting()?;
     }
     Ok(CorrId::new()
         .with_run(gremlin.id.as_str())
@@ -396,6 +393,12 @@ mod tests {
         usage.mark_compaction();
         drop(usage);
         collector.flush().await.unwrap();
+        let rows = crate::executor::accounting_test_support::usage_rows(&gremlin.state.state_dir());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["stage"], "compact");
+        let records = crate::executor::accounting_test_support::records(&gremlin.state.state_dir());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].stage_path, "compact");
         // Not sticky: later flushes stay healthy.
         gremlin.flush_accounting().await.unwrap();
     }

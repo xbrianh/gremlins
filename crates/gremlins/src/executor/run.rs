@@ -660,7 +660,6 @@ mod tests {
             &retained,
             &gremlin.ensure_accounting().unwrap()
         ));
-        retained.register_execution("leaf", "stage").unwrap();
         gremlin.flush_accounting().await.unwrap();
         corrupt_accounting(&gremlin);
         assert!(gremlin.finish(0).await.is_err());

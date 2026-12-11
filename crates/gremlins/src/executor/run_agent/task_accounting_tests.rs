@@ -1,7 +1,9 @@
 use super::*;
 use crate::builders::agent::AgentBuilder;
 use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
-use crate::clients::agent::scripted::{done, task_call, usage, Scripted, Step};
+use crate::clients::agent::scripted::{
+    done, request_tool_results, task_call, usage, Scripted, Step,
+};
 use crate::clients::agent::task::{TaskModel, TaskModelSelector};
 use crate::clients::agent::task_models::sync_factory;
 use crate::clients::backend::Backend;
@@ -11,12 +13,60 @@ use crate::clients::InteractiveSession;
 use crate::events::{CorrId, Recv};
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::test_harness::GremlinBuilder;
+use rig_core::completion::CompletionRequest;
+use rig_core::driver::{Exchange, Model, Opening, Transport};
+use rig_core::test_utils::{MockFrame, MockScript, MockStreamEvent};
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
+#[derive(Clone)]
+struct AccountingParent {
+    requests: Arc<Mutex<Vec<CompletionRequest>>>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl AccountingParent {
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Transport<MockScript> for AccountingParent {
+    fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
+        let mut requests = self.requests.lock().unwrap();
+        let steps = if requests.is_empty() {
+            vec![Step::Events(vec![
+                task_call("inspect", "Scout", "inspect the workspace"),
+                usage(100),
+            ])]
+        } else if request_tool_results(&request)
+            .iter()
+            .any(|result| result.contains("# Scout\n\nfinished"))
+        {
+            vec![
+                Step::Wait {
+                    started: self.started.clone(),
+                    release: self.release.clone(),
+                },
+                Step::Events(done(50)),
+            ]
+        } else {
+            // Async Task acknowledgements can require more parent turns before
+            // the completed result arrives. Poll without adding billed usage.
+            vec![Step::Events(vec![MockStreamEvent::text(
+                "Waiting for the inspection result.",
+            )])]
+        };
+        requests.push(request.clone());
+        drop(requests);
+        <Scripted as Transport<MockScript>>::send(&Scripted::steps([steps]), request, exchange)
+    }
+}
+
 struct TaskBackend {
-    parent: Scripted,
+    parent: AccountingParent,
     child: Scripted,
 }
 
@@ -47,7 +97,11 @@ impl Backend for TaskBackend {
             factory,
         );
         run_agent_loop(
-            self.parent.clone().erase("accounting-parent"),
+            Model::new(
+                MockScript::default().with_id("accounting-parent"),
+                self.parent.clone(),
+            )
+            .erase(),
             &prompt,
             ctx,
             crate::clients::CancelToken::new(),
@@ -76,19 +130,11 @@ async fn native_task_usage_commits_before_gated_parent_completes() {
     let parent_started = Arc::new(Notify::new());
     let parent_release = Arc::new(Notify::new());
     let backend = Arc::new(TaskBackend {
-        parent: Scripted::steps([
-            vec![Step::Events(vec![
-                task_call("inspect", "Scout", "inspect the workspace"),
-                usage(100),
-            ])],
-            vec![
-                Step::Wait {
-                    started: parent_started.clone(),
-                    release: parent_release.clone(),
-                },
-                Step::Events(done(50)),
-            ],
-        ]),
+        parent: AccountingParent {
+            requests: Arc::default(),
+            started: parent_started.clone(),
+            release: parent_release.clone(),
+        },
         child: Scripted::steps([vec![
             Step::Wait {
                 started: child_started.clone(),
@@ -112,7 +158,7 @@ async fn native_task_usage_commits_before_gated_parent_completes() {
     let observe = async {
         // This gate can only be reached through the parent's real Task call.
         child_started.notified().await;
-        assert_eq!(backend.parent.requests().len(), 1);
+        assert!(!backend.parent.requests().is_empty());
         assert_eq!(backend.child.requests().len(), 1);
         child_release.notify_one();
         parent_started.notified().await;
@@ -150,7 +196,11 @@ async fn native_task_usage_commits_before_gated_parent_completes() {
                 _ => {}
             }
         }
-        assert_eq!(backend.parent.requests().len(), 2);
+        let requests = backend.parent.requests();
+        assert!(requests.len() >= 2);
+        assert!(request_tool_results(requests.last().unwrap())
+            .iter()
+            .any(|result| result.contains("# Scout\n\nfinished")));
         parent_release.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {

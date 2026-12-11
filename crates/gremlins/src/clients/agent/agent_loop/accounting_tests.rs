@@ -73,7 +73,6 @@ fn selected(model: DynModel<Completion>) -> TaskModel {
 #[tokio::test]
 async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
     let (dir, run, collector) = accounting_run();
-    collector.register_execution("execution", "plan").unwrap();
     let (_events_guard, mut events) = crate::events::subscribe_run(&run);
     let (result, parent_probe) = delegated_run(dir.path(), &run).await;
     collector.flush().await.unwrap();
@@ -158,10 +157,7 @@ fn assert_projected_totals(case: &str, dir: &Path, execution: &str, expected: [u
 }
 
 async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before_open: bool) {
-    let (dir, run, collector) = accounting_run();
-    collector
-        .register_execution("cancel-execution", "plan")
-        .unwrap();
+    let (dir, run, _collector) = accounting_run();
     let waiting = Arc::new(tokio::sync::Notify::new());
     let (model, parent_calls) = held_model(
         "cancel-parent",
@@ -410,7 +406,6 @@ fn assert_execution(corr: &CorrId, run: &str, execution: &str) {
 #[tokio::test]
 async fn native_request_identity() {
     let (dir, run, collector) = accounting_run();
-    collector.register_execution("execution", "plan").unwrap();
     let (_guard, mut events) = crate::events::subscribe_run(&run);
     let child = named_mock("native-loop-child", [done(30)]).erase();
     let parent = named_mock(
