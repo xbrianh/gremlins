@@ -1,5 +1,6 @@
 use super::*;
 use crate::builders::agent::AgentBuilder;
+use crate::builders::composite::SequenceBuilder;
 use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
 use crate::clients::agent::scripted::{done, Scripted, Step};
 use crate::clients::backend::Backend;
@@ -72,7 +73,14 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
             .build()
             .unwrap()
     });
-    let (_sandbox, mut gremlin) = GremlinBuilder::new(stages).model(spec).build();
+    let sequence = stages
+        .into_iter()
+        .fold(SequenceBuilder::new("pipeline"), |builder, stage| {
+            builder.stage(stage)
+        })
+        .build()
+        .unwrap();
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([sequence]).model(spec).build();
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let committed = Arc::new(Notify::new());
@@ -138,4 +146,10 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
     .expect("native pipeline stalled");
     result.unwrap();
     assert_totals(&path, &id, 12800);
+    let rows = crate::executor::accounting_test_support::usage_rows(&path);
+    assert_eq!(rows.len(), 2);
+    for (stage, tokens) in [("pipeline.A", 12000), ("pipeline.B", 800)] {
+        let row = rows.iter().find(|row| row["stage"] == stage).unwrap();
+        assert_eq!(row["prompt_tokens"], tokens);
+    }
 }
