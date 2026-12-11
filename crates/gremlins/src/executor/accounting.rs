@@ -1,20 +1,78 @@
-//! Durable native request accounting attributed by run-scoped CorrIds.
+//! Durable request and reported-aggregate accounting attributed by run-scoped CorrIds.
 //! Start before backend execution, then await `flush` after it returns (including errors).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 
-use crate::events::{CorrId, DispatchEvent, EventKind, ModelCallUsage, Recv, Subscriber};
+use crate::events::{
+    CorrId, DispatchEvent, EventKind, ModelCallUsage, Recv, Subscriber, UsageStats,
+};
 
 use super::state::{StateError, StateStore};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageRecordKind {
+    #[default]
+    Request,
+    ReportedAggregate,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
+    #[serde(default)]
+    pub kind: UsageRecordKind,
     #[serde(with = "corr_serde")]
     pub corr_id: CorrId,
     pub stage_path: String,
     pub usage: ModelCallUsage,
+}
+
+impl ModelCallUsage {
+    /// Build a stage's reported aggregate without inventing absent token counters.
+    pub(crate) fn stage_aggregate(
+        stage_run_id: &str,
+        provider: &str,
+        model: &str,
+        agent: &str,
+        completed: bool,
+        usage: &UsageStats,
+    ) -> Option<Self> {
+        let reported = [
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+            usage.reasoning_tokens,
+        ]
+        .iter()
+        .any(|tokens| tokens.is_some());
+        if !reported && usage.turns == 0 {
+            return None;
+        }
+        Some(Self {
+            request_id: format!("{stage_run_id}:aggregate"),
+            request_kind: "stage_aggregate".into(),
+            provider: provider.into(),
+            model: model.into(),
+            agent_id: agent.into(),
+            reported,
+            completed,
+            raw: serde_json::Value::Null,
+            usage: usage.clone(),
+        })
+    }
+}
+
+impl EventKind {
+    fn usage_record_parts(&self) -> Option<(UsageRecordKind, &ModelCallUsage)> {
+        match self {
+            Self::ModelCallUsage { usage } => Some((UsageRecordKind::Request, usage)),
+            Self::ReportedAggregate { usage } => Some((UsageRecordKind::ReportedAggregate, usage)),
+            _ => None,
+        }
+    }
 }
 
 mod corr_serde {
@@ -34,7 +92,7 @@ mod corr_serde {
     }
 }
 
-/// Only reported tokens contribute; completed requests count normalized agent turns.
+/// Only reported tokens contribute; requests normalize turns, aggregates preserve them.
 pub(crate) fn counters(record: &UsageRecord) -> Result<BTreeMap<String, u64>, StateError> {
     let mut counters = BTreeMap::new();
     if record.usage.reported {
@@ -50,7 +108,12 @@ pub(crate) fn counters(record: &UsageRecord) -> Result<BTreeMap<String, u64>, St
     }
     counters.insert(
         "turns".into(),
-        u64::from(record.usage.completed && record.usage.usage.turns > 0),
+        match record.kind {
+            UsageRecordKind::Request => {
+                u64::from(record.usage.completed && record.usage.usage.turns > 0)
+            }
+            UsageRecordKind::ReportedAggregate => record.usage.usage.turns as u64,
+        },
     );
     Ok(counters)
 }
@@ -80,6 +143,7 @@ pub struct AccountingCollector {
     commands:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), StateError>>>,
     _subscriber: Subscriber<EventKind>,
+    aggregate_stage_paths: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl AccountingCollector {
@@ -97,9 +161,11 @@ impl AccountingCollector {
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<
             tokio::sync::oneshot::Sender<Result<(), StateError>>,
         >();
+        let aggregate_stage_paths = Arc::new(Mutex::new(HashMap::new()));
         let handle = Arc::new(Self {
             commands,
             _subscriber: subscriber,
+            aggregate_stage_paths: aggregate_stage_paths.clone(),
         });
         registry.insert(run_id.to_owned(), Arc::downgrade(&handle));
         let run_id = run_id.to_owned();
@@ -113,7 +179,7 @@ impl AccountingCollector {
                         // Producers have returned before this barrier. Drain everything
                         // already queued, not just events selected before the command.
                         while let Ok(event) = receiver.try_recv() {
-                            capture_blocking(&run_id, &store, event, &mut failure).await;
+                            capture_blocking(&run_id, &store, &aggregate_stage_paths, event, &mut failure).await;
                         }
                         recover(store.clone(), &mut failure).await;
                         let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Other(e.clone())));
@@ -121,7 +187,7 @@ impl AccountingCollector {
                     }
                     event = receiver.recv() => {
                         match event {
-                            Recv::Event(event) => capture_blocking(&run_id, &store, event, &mut failure).await,
+                            Recv::Event(event) => capture_blocking(&run_id, &store, &aggregate_stage_paths, event, &mut failure).await,
                             _ => { failure.get_or_insert_with(|| "native accounting subscription closed or lagged".into()); break; }
                         }
                     }
@@ -129,6 +195,15 @@ impl AccountingCollector {
             }
         });
         Ok(handle)
+    }
+
+    /// Register the executor's legacy projection path without changing event attribution.
+    /// Capture still requires both s: and x: on the invocation CorrId.
+    pub(crate) fn register_aggregate_stage_path(&self, stage_run_id: &str, path: String) {
+        self.aggregate_stage_paths
+            .lock()
+            .unwrap()
+            .insert(stage_run_id.to_owned(), path);
     }
 
     pub async fn flush(&self) -> Result<(), StateError> {
@@ -157,17 +232,22 @@ async fn recover(store: Arc<dyn StateStore + Send + Sync>, failure: &mut Option<
 async fn capture_blocking(
     run: &str,
     store: &Arc<dyn StateStore + Send + Sync>,
+    aggregate_stage_paths: &Arc<Mutex<HashMap<String, String>>>,
     event: DispatchEvent<EventKind>,
     failure: &mut Option<String>,
 ) {
-    if !matches!(event.kind(), EventKind::ModelCallUsage { .. }) {
+    if !matches!(
+        event.kind(),
+        EventKind::ModelCallUsage { .. } | EventKind::ReportedAggregate { .. }
+    ) {
         return;
     }
     let run = run.to_owned();
     let store = store.clone();
+    let aggregate_stage_paths = aggregate_stage_paths.clone();
     match tokio::task::spawn_blocking(move || {
         let mut failure = None;
-        capture(&run, &*store, &event, &mut failure);
+        capture(&run, &*store, &aggregate_stage_paths, &event, &mut failure);
         failure
     })
     .await
@@ -182,27 +262,51 @@ async fn capture_blocking(
     }
 }
 
+/// Validate invocation identity before resolving its accounting projection path.
+fn accounting_stage_path(
+    corr: &CorrId,
+    kind: UsageRecordKind,
+    aggregate_stage_paths: &Mutex<HashMap<String, String>>,
+) -> Result<String, StateError> {
+    let stage = corr
+        .stage()
+        .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
+    let stage_run_id = corr
+        .stage_run_id()
+        .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
+    // Aggregate backends retain the executor's legacy projection path, which can
+    // differ from the invocation CorrId's stage hierarchy. Registration changes
+    // only that projection, never attribution or the required s:/x: identity.
+    // Request records always derive their path from the validated CorrId.
+    let path = if kind == UsageRecordKind::ReportedAggregate {
+        aggregate_stage_paths
+            .lock()
+            .unwrap()
+            .get(stage_run_id)
+            .cloned()
+    } else {
+        None
+    };
+    Ok(path.unwrap_or_else(|| stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/")))
+}
+
 fn capture(
     run: &str,
     store: &dyn StateStore,
+    aggregate_stage_paths: &Mutex<HashMap<String, String>>,
     event: &DispatchEvent<EventKind>,
     failure: &mut Option<String>,
 ) {
     if event.corr_id().run() != Some(run) {
         return;
     }
-    let EventKind::ModelCallUsage { usage } = event.kind() else {
+    let Some((kind, usage)) = event.kind().usage_record_parts() else {
         return;
     };
     let result = (|| {
-        let corr = event.corr_id();
-        let stage = corr
-            .stage()
-            .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
-        corr.stage_run_id()
-            .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
-        let path = stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/");
+        let path = accounting_stage_path(event.corr_id(), kind, aggregate_stage_paths)?;
         store.native_accounting(Some(&UsageRecord {
+            kind,
             corr_id: event.corr_id().clone(),
             stage_path: path,
             usage: usage.clone(),
@@ -256,6 +360,7 @@ mod tests {
 
     fn record(run: &str, execution: &str, request: &str, tokens: u64) -> UsageRecord {
         UsageRecord {
+            kind: UsageRecordKind::Request,
             corr_id: CorrId::new()
                 .with_run(run)
                 .with_stage("pipeline.agent")
@@ -269,6 +374,268 @@ mod tests {
                 "usage": {"prompt_tokens": tokens, "turns": 1}
             }))
             .unwrap(),
+        }
+    }
+
+    fn aggregate_usage(value: Value, completed: bool) -> Option<ModelCallUsage> {
+        let usage: UsageStats = serde_json::from_value(value).unwrap();
+        ModelCallUsage::stage_aggregate(
+            "execution",
+            "provider",
+            "model",
+            "agent",
+            completed,
+            &usage,
+        )
+    }
+
+    #[test]
+    fn stage_aggregate_omits_empty_usage() {
+        for completed in [false, true] {
+            assert!(aggregate_usage(json!({"turns": 0}), completed).is_none());
+        }
+    }
+
+    #[test]
+    fn stage_aggregate_preserves_turns_without_reporting_tokens() {
+        for completed in [false, true] {
+            let aggregate = aggregate_usage(json!({"turns": 7}), completed).unwrap();
+            assert!(!aggregate.reported);
+            assert_eq!(aggregate.completed, completed);
+            assert_eq!(
+                serde_json::to_value(&aggregate.usage).unwrap(),
+                json!({"turns": 7})
+            );
+            let mut record = record("aggregate-turns", "execution", "unused", 0);
+            record.kind = UsageRecordKind::ReportedAggregate;
+            record.usage = aggregate;
+            assert_eq!(
+                counters(&record).unwrap(),
+                BTreeMap::from([("turns".into(), 7)])
+            );
+        }
+    }
+
+    #[test]
+    fn stage_aggregate_reports_each_present_token_including_zero() {
+        for field in [
+            "prompt_tokens",
+            "completion_tokens",
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_tokens",
+        ] {
+            for tokens in [0, 19] {
+                let mut usage = json!({"turns": 0});
+                usage[field] = json!(tokens);
+                let aggregate = aggregate_usage(usage.clone(), false).unwrap();
+                assert!(aggregate.reported, "{field}={tokens}");
+                assert_eq!(serde_json::to_value(aggregate.usage).unwrap(), usage);
+            }
+        }
+    }
+
+    #[test]
+    fn stage_aggregate_preserves_metadata_completion_and_usage() {
+        let usage: UsageStats = serde_json::from_value(json!({
+            "prompt_tokens": 11,
+            "completion_tokens": 12,
+            "cached_input_tokens": 0,
+            "cache_creation_input_tokens": 14,
+            "reasoning_tokens": 15,
+            "turns": 6
+        }))
+        .unwrap();
+        for completed in [false, true] {
+            let aggregate = ModelCallUsage::stage_aggregate(
+                "stage-run",
+                "backend",
+                "model-name",
+                "agent-name",
+                completed,
+                &usage,
+            )
+            .unwrap();
+            assert_eq!(aggregate.request_id, "stage-run:aggregate");
+            assert_eq!(aggregate.request_kind, "stage_aggregate");
+            assert_eq!(aggregate.provider, "backend");
+            assert_eq!(aggregate.model, "model-name");
+            assert_eq!(aggregate.agent_id, "agent-name");
+            assert_eq!(aggregate.completed, completed);
+            assert!(aggregate.reported);
+            assert!(aggregate.raw.is_null());
+            assert_eq!(
+                serde_json::to_value(aggregate.usage).unwrap(),
+                serde_json::to_value(&usage).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn accounting_path_override_only_applies_to_valid_aggregate_identity() {
+        let paths = Mutex::new(HashMap::from([("execution".into(), "legacy/path".into())]));
+        let corr = CorrId::new()
+            .with_run("path-test")
+            .with_stage("pipeline.agent")
+            .with_stage_run_id("execution");
+        assert_eq!(
+            accounting_stage_path(&corr, UsageRecordKind::ReportedAggregate, &paths).unwrap(),
+            "legacy/path"
+        );
+        assert_eq!(
+            accounting_stage_path(&corr, UsageRecordKind::Request, &paths).unwrap(),
+            "pipeline/agent"
+        );
+        for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
+            assert!(accounting_stage_path(
+                &CorrId::new().with_stage_run_id("execution"),
+                kind,
+                &paths,
+            )
+            .is_err());
+            assert!(accounting_stage_path(
+                &CorrId::new().with_stage("pipeline.agent"),
+                kind,
+                &paths,
+            )
+            .is_err());
+        }
+        let unregistered = CorrId::new()
+            .with_stage("pipeline.agent")
+            .with_stage_run_id("other-execution");
+        assert_eq!(
+            accounting_stage_path(&unregistered, UsageRecordKind::ReportedAggregate, &paths)
+                .unwrap(),
+            "pipeline/agent"
+        );
+    }
+
+    #[test]
+    fn legacy_record_defaults_to_request_and_aggregate_preserves_turns() {
+        let request = record("legacy-kind", "execution", "request", 7);
+        let mut value = serde_json::to_value(&request).unwrap();
+        value.as_object_mut().unwrap().remove("kind");
+        let mut restored: UsageRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.kind, UsageRecordKind::Request);
+        restored.usage.usage.turns = 12;
+        assert_eq!(counters(&restored).unwrap()["turns"], 1);
+        restored.kind = UsageRecordKind::ReportedAggregate;
+        assert_eq!(counters(&restored).unwrap()["turns"], 12);
+        assert_eq!(counters(&restored).unwrap()["prompt_tokens"], 7);
+        let restored: UsageRecord =
+            serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
+        assert_eq!(restored.kind, UsageRecordKind::ReportedAggregate);
+    }
+
+    #[tokio::test]
+    async fn aggregate_duplicate_conflict_and_projection_ordering() {
+        let run = "aggregate-dedup-order";
+        let (dir, store) = seed(json!({"cmd": "keep"}));
+        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+        let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+        let mut aggregate = record(run, "e1", "e1:aggregate", 17);
+        aggregate.corr_id = CorrId::new()
+            .with_run(run)
+            .with_stage("outer.cmd")
+            .with_stage_run_id("e1");
+        aggregate.usage.usage.turns = 2;
+        for _ in 0..2 {
+            emit_corr_event(
+                &aggregate.corr_id,
+                EventKind::ReportedAggregate {
+                    usage: aggregate.usage.clone(),
+                },
+            );
+            let source = match receiver.recv().await {
+                Recv::Event(event) => event,
+                other => panic!("{other:?}"),
+            };
+            let committed =
+                tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+                    .await
+                    .unwrap();
+            let Recv::Event(committed) = committed else {
+                panic!("missing commit")
+            };
+            assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+            assert!(committed.seq() > source.seq());
+            assert_eq!(totals(dir.path()), json!({"prompt_tokens": 17, "turns": 2}));
+            let projected = rows(dir.path());
+            assert_eq!(projected.len(), 1);
+            assert_eq!(projected[0]["turns"], 2);
+            assert_eq!(projected[0]["prompt_tokens"], 17);
+            assert_eq!(projected[0]["run_id"], run);
+            assert_eq!(projected[0]["stage_run_id"], "e1");
+            assert_eq!(projected[0]["stage"], "outer.cmd");
+        }
+        collector.flush().await.unwrap();
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(checkpoint_records(dir.path()), 1);
+        assert_eq!(
+            read_json(dir.path(), "native_accounting.json")["records"][0]["kind"],
+            "reported_aggregate"
+        );
+        aggregate.usage.usage.prompt_tokens = Some(18);
+        emit_corr_event(
+            &aggregate.corr_id,
+            EventKind::ReportedAggregate {
+                usage: aggregate.usage,
+            },
+        );
+        for _ in 0..2 {
+            assert!(collector
+                .flush()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting duplicate"));
+        }
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+        }
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 17, "turns": 2}));
+        assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+    }
+
+    #[test]
+    fn record_kind_conflicts_do_not_charge_again() {
+        let (dir, store) = seed(json!({}));
+        let first = record("kind-conflict", "execution", "shared-id", 5);
+        store.native_accounting(Some(&first)).unwrap();
+        let mut aggregate = first.clone();
+        aggregate.kind = UsageRecordKind::ReportedAggregate;
+        assert!(store
+            .native_accounting(Some(&aggregate))
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting duplicate"));
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 5, "turns": 1}));
+    }
+
+    #[tokio::test]
+    async fn aggregate_missing_execution_fails_without_commit() {
+        let run = "aggregate-missing-execution";
+        let (dir, store) = seed(json!({}));
+        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+        let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+        emit_corr_event(
+            &CorrId::new().with_run(run).with_stage("agent"),
+            EventKind::ReportedAggregate {
+                usage: record(run, "execution", "aggregate", 7).usage,
+            },
+        );
+        for _ in 0..2 {
+            assert!(collector
+                .flush()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("x:"));
+        }
+        assert!(totals(dir.path()).is_null());
+        assert!(!dir.path().join("native_accounting.jsonl").exists());
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
         }
     }
 
@@ -397,6 +764,67 @@ mod tests {
         );
         assert!(!dir.path().join("native_accounting.json").exists());
         assert!(!dir.path().join("native_accounting.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn first_aggregate_commit_preserves_legacy_baseline_across_projection_loss() {
+        let run = "aggregate-legacy-recovery";
+        let (dir, store) = seed(json!({
+            "cmd": "keep",
+            "token_usage": {"prompt_tokens": 40, "turns": 3}
+        }));
+        let legacy_row = json!({"stage": "legacy.cmd", "prompt_tokens": 40, "turns": 3});
+        std::fs::write(
+            dir.path().join("token_usage.jsonl"),
+            format!("{legacy_row}\n"),
+        )
+        .unwrap();
+        assert!(!dir.path().join("native_accounting.json").exists());
+        assert!(!dir.path().join("native_accounting.jsonl").exists());
+
+        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+        let mut aggregate = record(run, "execution", "execution:aggregate", 17);
+        aggregate.usage.usage.turns = 2;
+        emit_corr_event(
+            &aggregate.corr_id,
+            EventKind::ReportedAggregate {
+                usage: aggregate.usage,
+            },
+        );
+        collector.flush().await.unwrap();
+        drop(collector);
+
+        let expected_totals = json!({"prompt_tokens": 57, "turns": 5});
+        let expected_rows = vec![
+            legacy_row,
+            json!({
+                "stage": "pipeline.agent", "run_id": run,
+                "stage_run_id": "execution", "prompt_tokens": 17, "turns": 2
+            }),
+        ];
+        assert_eq!(totals(dir.path()), expected_totals);
+        assert_eq!(rows(dir.path()), expected_rows);
+        assert_eq!(checkpoint_records(dir.path()), 1);
+        assert_eq!(
+            read_json(dir.path(), "native_accounting.json")["records"][0]["kind"],
+            "reported_aggregate"
+        );
+
+        for _ in 0..2 {
+            let mut state = read_json(dir.path(), "state.json");
+            state.as_object_mut().unwrap().remove("token_usage");
+            std::fs::write(dir.path().join("state.json"), state.to_string()).unwrap();
+            std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
+
+            let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            for _ in 0..2 {
+                reopened.native_accounting(None).unwrap();
+                assert_eq!(totals(dir.path()), expected_totals);
+                assert_eq!(rows(dir.path()), expected_rows);
+                assert_eq!(checkpoint_records(dir.path()), 1);
+                assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+            }
+        }
     }
 
     #[tokio::test]

@@ -596,7 +596,7 @@ mod tests {
     use crate::builders::exec::ExecBuilder;
 
     use crate::definition::{GremlinDefinition, StageSpec, StaticDefinition};
-    use crate::executor::state::{self, StateData};
+    use crate::executor::state::StateData;
     use crate::schemas::bootstrap::Bootstrap;
     use crate::test_support::{GitSandbox, Sandbox};
 
@@ -1701,6 +1701,7 @@ mod tests {
         let rows_path = state_dir.join("token_usage.jsonl");
         let original_state = std::fs::read(&state_path).unwrap();
         let record = crate::executor::accounting::UsageRecord {
+            kind: crate::executor::accounting::UsageRecordKind::Request,
             corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
                 .with_stage("agent")
@@ -1977,7 +1978,11 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).into(), *value))
             .collect();
-        state::emit_stage_token_usage(gremlin.state.store_ref(), stage, &usage);
+        crate::executor::accounting_test_support::emit_stage_token_usage(
+            gremlin.state.store_ref(),
+            stage,
+            &usage,
+        );
         read_json(gremlin.state.state_dir().join("token_usage.jsonl"))
     }
 

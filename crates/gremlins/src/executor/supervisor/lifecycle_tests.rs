@@ -166,6 +166,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | LogLine { .. }
                 | Bail { .. }
                 | EventKind::ModelCallUsage { .. }
+                | EventKind::ReportedAggregate { .. }
                 | TurnStarted { .. }
                 | TurnComplete { .. }
                 | Done { .. }

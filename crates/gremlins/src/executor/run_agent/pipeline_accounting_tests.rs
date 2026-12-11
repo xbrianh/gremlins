@@ -5,13 +5,13 @@ use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
 use crate::clients::agent::scripted::{done, Scripted, Step};
 use crate::clients::backend::Backend;
 use crate::clients::client::install_test_backend;
-use crate::clients::protocol::CompletedRun;
+use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
 use crate::executor::gremlin::list_runs;
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 struct PipelineBackend {
@@ -61,6 +61,348 @@ fn assert_totals(path: &std::path::Path, id: &str, tokens: u64) {
         .find(|run| run.view.id == id)
         .unwrap();
     assert_eq!(listing.view.usage.prompt_tokens, Some(tokens));
+}
+
+struct CommandBackend {
+    fail: bool,
+    invocation: Mutex<Option<crate::events::CorrId>>,
+}
+
+fn command_usage(tokens: u64, turns: usize) -> UsageStats {
+    serde_json::from_value(serde_json::json!({
+        "prompt_tokens": tokens,
+        "completion_tokens": tokens / 10,
+        "cached_input_tokens": 3,
+        "cache_creation_input_tokens": 2,
+        "reasoning_tokens": 1,
+        "turns": turns
+    }))
+    .unwrap()
+}
+
+#[async_trait::async_trait]
+impl Backend for CommandBackend {
+    async fn run(
+        &self,
+        params: RunParams,
+        _interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        *self.invocation.lock().unwrap() = Some(params.output_corr_id.clone());
+        // Cumulative snapshots must not become separate durable requests.
+        for usage in [command_usage(40, 1), command_usage(100, 3)] {
+            crate::events::emit_corr_event(
+                &params.output_corr_id,
+                EventKind::TokenUsage {
+                    last_prompt_tokens: usage.prompt_tokens,
+                    last_cached_input_tokens: usage.cached_input_tokens,
+                    usage,
+                    cost_usd: None,
+                },
+            );
+        }
+        if self.fail {
+            return Err(ClientError::Runtime {
+                message: "command failed after reporting usage".into(),
+            });
+        }
+        // Success uses the returned aggregate, not the last live snapshot.
+        Ok(serde_json::from_value(serde_json::json!({
+            "exit_code": 0,
+            "text_result": "finished",
+            "token_usage": command_usage(120, 4)
+        }))
+        .unwrap())
+    }
+
+    fn model(&self) -> &str {
+        "pipeline-command-accounting"
+    }
+
+    fn name(&self) -> &'static str {
+        "cmd"
+    }
+}
+
+fn accounting_pipeline(name: &str, spec: &str) -> crate::definition::StageSpec {
+    SequenceBuilder::new("pipeline")
+        .stage(
+            AgentBuilder::new(name)
+                .prompt("finish")
+                .model(ModelURI::parse(spec).unwrap())
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap()
+}
+
+fn assert_command_journal(
+    path: &std::path::Path,
+    backend: &CommandBackend,
+    tokens: u64,
+    turns: usize,
+) {
+    use crate::executor::accounting::UsageRecordKind;
+    use crate::executor::accounting_test_support::{records, usage_rows};
+
+    let records = records(path);
+    assert_eq!(records.len(), 1, "one aggregate per command invocation");
+    let record = &records[0];
+    assert_eq!(record.kind, UsageRecordKind::ReportedAggregate);
+    assert_eq!(
+        &record.corr_id,
+        backend.invocation.lock().unwrap().as_ref().unwrap()
+    );
+    assert_eq!(record.corr_id.stage(), Some("pipeline.A"));
+    assert!(record.corr_id.stage_run_id().is_some());
+    assert_eq!(record.stage_path, "pipeline/A");
+    assert!(record.usage.reported);
+    assert_eq!(record.usage.provider, "cmd");
+    assert!(!record.usage.model.is_empty());
+    assert_eq!(
+        record.usage.request_id,
+        format!("{}:aggregate", record.corr_id.stage_run_id().unwrap())
+    );
+    assert_eq!(record.usage.request_kind, "stage_aggregate");
+    assert_eq!(record.usage.agent_id, "A");
+    assert_eq!(record.usage.completed, !backend.fail);
+    assert!(record.usage.raw.is_null());
+    assert_eq!(record.usage.usage.prompt_tokens, Some(tokens));
+    assert_eq!(record.usage.usage.turns, turns);
+    let rows = usage_rows(path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["stage"], "pipeline.A");
+    assert_eq!(rows[0]["run_id"], record.corr_id.run().unwrap());
+    assert_eq!(
+        rows[0]["stage_run_id"],
+        record.corr_id.stage_run_id().unwrap()
+    );
+    assert_eq!(rows[0]["prompt_tokens"], tokens);
+    assert_eq!(rows[0]["completion_tokens"], tokens / 10);
+    assert_eq!(rows[0]["cached_input_tokens"], 3);
+    assert_eq!(rows[0]["cache_creation_input_tokens"], 2);
+    assert_eq!(rows[0]["reasoning_tokens"], 1);
+    assert_eq!(rows[0]["turns"], turns);
+    let totals = crate::executor::accounting_test_support::read_json(path, "state.json");
+    for field in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_input_tokens",
+        "cache_creation_input_tokens",
+        "reasoning_tokens",
+        "turns",
+    ] {
+        assert_eq!(totals["token_usage"][field], rows[0][field], "{field}");
+    }
+}
+
+#[tokio::test]
+async fn command_pipeline_success_and_failure_persist_invocation_aggregates() {
+    for fail in [false, true] {
+        let spec = if fail {
+            "cmd/pipeline-accounting-failure"
+        } else {
+            "cmd/pipeline-accounting-success"
+        };
+        let backend = Arc::new(CommandBackend {
+            fail,
+            invocation: Mutex::new(None),
+        });
+        install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", spec)])
+            .model(spec)
+            .build();
+        let path = gremlin.state.state_dir();
+        let (subscription, mut events) = crate::events::subscribe_run(gremlin.id.as_str());
+        let result = gremlin.run(None).await;
+        assert_eq!(result.is_err(), fail);
+        drop(subscription);
+        let mut commits = 0;
+        let mut aggregates = 0;
+        let mut closed = false;
+        while let Recv::Event(event) = events.recv().await {
+            match event.kind() {
+                EventKind::ReportedAggregate { .. } => {
+                    assert!(!closed);
+                    aggregates += 1;
+                    assert_eq!(
+                        event.corr_id(),
+                        backend.invocation.lock().unwrap().as_ref().unwrap()
+                    );
+                }
+                EventKind::UsageCommitted {} if !closed => {
+                    assert_eq!(aggregates, 1);
+                    commits += 1;
+                }
+                EventKind::StageBoundary {
+                    active: false,
+                    stage,
+                    ..
+                } if stage == "pipeline.A" => {
+                    assert_eq!(commits, 1);
+                    closed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(closed);
+        assert_eq!(aggregates, 1);
+        assert_eq!(commits, 1);
+        let (tokens, turns) = if fail { (100, 3) } else { (120, 4) };
+        assert_command_journal(&path, &backend, tokens, turns);
+        assert_totals(&path, gremlin.id.as_str(), tokens);
+    }
+}
+
+#[tokio::test]
+async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage() {
+    use crate::executor::accounting::UsageRecordKind;
+    use crate::executor::accounting_test_support::{read_json, records, usage_rows};
+    use crate::executor::state::{FileSystemStateStore, StateStore};
+
+    let cmd_spec = "cmd/pipeline-accounting-recovery";
+    let backend = Arc::new(CommandBackend {
+        fail: false,
+        invocation: Mutex::new(None),
+    });
+    install_test_backend(
+        &ModelURI::parse(cmd_spec).unwrap().to_string(),
+        backend.clone(),
+    );
+    let (sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", cmd_spec)])
+        .model(cmd_spec)
+        .build();
+    let path = gremlin.state.state_dir();
+    let id = gremlin.id.to_string();
+    gremlin.run(None).await.unwrap();
+    assert_command_journal(&path, &backend, 120, 4);
+    let original_rows = usage_rows(&path);
+    let original_totals = read_json(&path, "state.json")["token_usage"].clone();
+    drop(gremlin);
+
+    let reopened = FileSystemStateStore::from_path(path.clone());
+    for _ in 0..2 {
+        reopened.native_accounting(None).unwrap();
+        assert_eq!(usage_rows(&path), original_rows);
+        assert_eq!(
+            read_json(&path, "state.json")["token_usage"],
+            original_totals
+        );
+    }
+    drop(reopened);
+
+    let native_spec = "anthropic/pipeline-accounting-after-command";
+    install_test_backend(
+        &ModelURI::parse(native_spec).unwrap().to_string(),
+        Arc::new(PipelineBackend {
+            scripted: Scripted::steps([vec![Step::Events(done(80))]]),
+            committed: Arc::new(Notify::new()),
+            finish: Arc::new(Notify::new()),
+        }),
+    );
+    let mut resumed = GremlinBuilder::new([accounting_pipeline("B", native_spec)])
+        .id(&id)
+        .model(native_spec)
+        .at(path.clone(), None, sandbox.path().to_path_buf());
+    resumed.run(None).await.unwrap();
+    assert_totals(&path, &id, 200);
+    let rows = usage_rows(&path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().find(|row| row["stage"] == "pipeline.A"),
+        original_rows.first()
+    );
+    let native = rows
+        .iter()
+        .find(|row| row["stage"] == "pipeline.B")
+        .unwrap();
+    assert_eq!(native["prompt_tokens"], 80);
+    assert_eq!(native["turns"], 1);
+    let totals = read_json(&path, "state.json")["token_usage"].clone();
+    for field in [
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_input_tokens",
+        "turns",
+    ] {
+        assert_eq!(
+            totals[field].as_u64().unwrap(),
+            original_totals[field].as_u64().unwrap() + native[field].as_u64().unwrap_or(0),
+            "{field} remains additive after reopening"
+        );
+    }
+    let journal = records(&path);
+    assert_eq!(journal.len(), 2);
+    assert_eq!(journal[0].kind, UsageRecordKind::ReportedAggregate);
+    assert_eq!(journal[1].kind, UsageRecordKind::Request);
+    drop(resumed);
+    let mut state = read_json(&path, "state.json");
+    state.as_object_mut().unwrap().remove("token_usage");
+    std::fs::write(path.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::remove_file(path.join("token_usage.jsonl")).unwrap();
+    FileSystemStateStore::from_path(path.clone())
+        .native_accounting(None)
+        .unwrap();
+    assert_eq!(usage_rows(&path), rows);
+    assert_eq!(read_json(&path, "state.json")["token_usage"], totals);
+    assert_totals(&path, &id, 200);
+}
+
+#[tokio::test]
+async fn command_then_native_pipeline_recovers_sum_without_double_counting() {
+    use crate::executor::accounting_test_support::{read_json, records, usage_rows};
+    use crate::executor::state::{FileSystemStateStore, StateStore};
+
+    let cmd_spec = "cmd/pipeline-accounting-mixed-command";
+    let native_spec = "anthropic/pipeline-accounting-mixed-native";
+    install_test_backend(
+        &ModelURI::parse(cmd_spec).unwrap().to_string(),
+        Arc::new(CommandBackend {
+            fail: false,
+            invocation: Mutex::new(None),
+        }),
+    );
+    install_test_backend(
+        &ModelURI::parse(native_spec).unwrap().to_string(),
+        Arc::new(PipelineBackend {
+            scripted: Scripted::steps([vec![Step::Events(done(80))]]),
+            committed: Arc::new(Notify::new()),
+            finish: Arc::new(Notify::new()),
+        }),
+    );
+    let pipeline = [("command", cmd_spec), ("native", native_spec)]
+        .into_iter()
+        .fold(SequenceBuilder::new("pipeline"), |builder, (name, spec)| {
+            builder.stage(
+                AgentBuilder::new(name)
+                    .prompt("finish")
+                    .model(ModelURI::parse(spec).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+        })
+        .build()
+        .unwrap();
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([pipeline]).model(native_spec).build();
+    gremlin.run(None).await.unwrap();
+    let path = gremlin.state.state_dir();
+    assert_totals(&path, gremlin.id.as_str(), 200);
+    assert_eq!(records(&path).len(), 2);
+    let rows = usage_rows(&path);
+    let mut state = read_json(&path, "state.json");
+    let totals = state
+        .as_object_mut()
+        .unwrap()
+        .remove("token_usage")
+        .unwrap();
+    assert_eq!(totals["turns"], 5);
+    std::fs::write(path.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::remove_file(path.join("token_usage.jsonl")).unwrap();
+    FileSystemStateStore::from_path(path.clone())
+        .native_accounting(None)
+        .unwrap();
+    assert_eq!(read_json(&path, "state.json")["token_usage"], totals);
+    assert_eq!(usage_rows(&path), rows);
 }
 
 #[tokio::test]

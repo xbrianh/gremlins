@@ -121,6 +121,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reported_aggregate_round_trips_and_suppresses_text() {
+        let event = serde_json::json!({
+            "type": "reported_aggregate",
+            "usage": {
+                "request_id": "aggregate-1", "request_kind": "workflow",
+                "provider": "provider", "model": "model", "agent_id": "agent-1",
+                "reported": true, "completed": true,
+                "raw": {"input_tokens": 12, "details": {"cached": 3}},
+                "usage": {"prompt_tokens": 12, "completion_tokens": 0, "turns": 0}
+            }
+        });
+        let dispatch = DispatchEvent::new(
+            CorrId::new().with_run("owner.child").with_stage("stage"),
+            serde_json::from_value(event.clone()).unwrap(),
+        )
+        .with_context(gremlins_magic_bus::EventContext {
+            model: Some("model".into()),
+            task_kind: Some("review".into()),
+        });
+        let json = LogRecord::encode(&dispatch).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["event"], event);
+        assert_eq!(
+            LogRecord::for_run(&dispatch, "owner")
+                .unwrap()
+                .encode_line()
+                .unwrap(),
+            format!("{json}\n")
+        );
+        for record in [
+            LogRecord::decode(&json).unwrap(),
+            LogRecord::from_value(&value).unwrap(),
+        ] {
+            assert!(matches!(&record.event, EventKind::ReportedAggregate { .. }));
+            assert_eq!(serde_json::to_value(&record).unwrap(), value);
+            assert!(record.render_text("owner").is_empty());
+            assert!(record.render_text_lines("owner").next().is_none());
+        }
+    }
+
+    #[test]
     fn from_value_matches_decode() {
         for context in [false, true] {
             let mut value = serde_json::json!({

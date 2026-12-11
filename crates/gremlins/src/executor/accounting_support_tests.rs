@@ -1,9 +1,43 @@
 //! Disk fixtures and projection assertions for accounting tests.
 use super::accounting::{AccountingCollector, UsageRecord};
-use super::state::FileSystemStateStore;
+use super::state::{FileSystemStateStore, StateStore};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Persist a single stage's token usage as a JSONL line in the state directory.
+/// Each line is a JSON object with a `"stage"` key using dot-separated paths
+/// and the token usage fields.
+pub(crate) fn emit_stage_token_usage(
+    store: &dyn StateStore,
+    stage_path: &str,
+    usage: &HashMap<String, i64>,
+) {
+    if usage.is_empty() {
+        return;
+    }
+    let mut line = serde_json::Map::new();
+    let dotted = stage_path.replace('/', ".");
+    line.insert("stage".to_string(), serde_json::Value::String(dotted));
+    for (k, v) in usage {
+        if k == "stage" {
+            log::warn!("emit_stage_token_usage: usage key 'stage' is reserved — skipping");
+            continue;
+        }
+        line.insert(k.clone(), serde_json::Value::from(*v));
+    }
+    let json = match serde_json::to_string(&line) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("emit_stage_token_usage: serialize error for {stage_path}: {e}");
+            return;
+        }
+    };
+    if let Err(error) = store.append_stage_usage(&json) {
+        log::warn!("emit_stage_token_usage: append failed: {error}");
+    }
+}
 
 pub(crate) fn records(dir: &Path) -> Vec<UsageRecord> {
     // The append log is authoritative before a checkpoint flush.

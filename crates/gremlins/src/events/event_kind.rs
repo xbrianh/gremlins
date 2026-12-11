@@ -89,6 +89,9 @@ pub enum EventKind {
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
 
+    /// Provider-reported aggregate accounting, not a chat or stream event.
+    ReportedAggregate { usage: ModelCallUsage },
+
     /// Signals that usage accounting has been committed; not a chat or stream event.
     #[serde(rename = "usage_committed")]
     UsageCommitted {},
@@ -402,6 +405,35 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
         assert!(!event.is_chat_event());
         assert!(!event.is_stream_event());
+    }
+
+    #[test]
+    fn reported_aggregate_round_trips_and_is_not_chat_or_stream() {
+        let payload = serde_json::json!({
+            "request_id": "aggregate-1",
+            "request_kind": "workflow",
+            "provider": "provider",
+            "model": "model",
+            "agent_id": "agent-1",
+            "reported": true,
+            "completed": true,
+            "raw": {"input_tokens": 12, "details": {"cached": 3}},
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 0,
+                "cached_input_tokens": 3,
+                "turns": 0
+            }
+        });
+        let usage: ModelCallUsage = serde_json::from_value(payload.clone()).unwrap();
+        let event = EventKind::ReportedAggregate { usage };
+        let expected = serde_json::json!({"type": "reported_aggregate", "usage": payload});
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let decoded: EventKind = serde_json::from_value(expected.clone()).unwrap();
+        assert!(matches!(&decoded, EventKind::ReportedAggregate { .. }));
+        assert!(!decoded.is_chat_event());
+        assert!(!decoded.is_stream_event());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     }
 
     #[test]
