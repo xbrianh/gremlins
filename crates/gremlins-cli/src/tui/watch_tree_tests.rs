@@ -196,7 +196,7 @@ async fn store_results() {
             handle,
             &tx,
             &mut pending,
-            0,
+            &mut store_queries::StatusReads::default(),
             &mut seeds,
         );
     };

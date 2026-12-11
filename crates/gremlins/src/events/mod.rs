@@ -24,3 +24,8 @@ pub(crate) use run_log_level::{remove_run_log_level, run_log_level, set_run_log_
 pub use run_log_level::{ParseRunLogLevelError, RunLogLevel};
 pub use stats::{add_opt, ModelCallUsage, TurnStats, UsageStats};
 pub use subsystem::Subsystem;
+
+/// Publish after token usage and its associated store writes are committed.
+pub(crate) fn emit_usage_committed(corr: &CorrId) {
+    emit_corr_event(corr, EventKind::UsageCommitted {});
+}

@@ -160,6 +160,8 @@ impl ActiveRun {
         self.cost_usd = usage.cost_usd.or(self.cost_usd);
     }
 
+    /// Replace cumulative totals without changing live last-turn context.
+    /// Preserve known cost when the listing omits it, as `merge_usage` does.
     pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
         self.prompt_tokens = None;
         self.completion_tokens = None;
@@ -167,7 +169,6 @@ impl ActiveRun {
         self.cached_input_tokens = None;
         self.cache_creation_input_tokens = None;
         self.turns = Some(0);
-        // Intentionally retain cost when the snapshot omits it, as on_token_usage does.
         self.merge_usage(usage);
     }
 

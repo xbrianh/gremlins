@@ -89,6 +89,10 @@ pub enum EventKind {
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
 
+    /// Signals that usage accounting has been committed; not a chat or stream event.
+    #[serde(rename = "usage_committed")]
+    UsageCommitted {},
+
     // ── From InteractiveEvent ─────────────────────────────────────────
     #[serde(rename = "turn_started")]
     TurnStarted { stage_run_id: String },
@@ -356,6 +360,18 @@ mod tests {
             serde_json::json!({"type": "ready", "turn": 3})
         )
         .is_err());
+    }
+
+    #[test]
+    fn usage_committed_round_trips_without_payload_and_is_not_chat_or_stream() {
+        let event = EventKind::UsageCommitted {};
+        let expected = serde_json::json!({"type": "usage_committed"});
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let decoded: EventKind = serde_json::from_value(expected.clone()).unwrap();
+        assert!(matches!(decoded, EventKind::UsageCommitted {}));
+        assert!(!decoded.is_chat_event());
+        assert!(!decoded.is_stream_event());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     }
 
     #[test]
