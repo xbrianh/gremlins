@@ -18,6 +18,24 @@ pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
 use crate::tui::completion::CompletionState;
 use crate::tui::input_buffer::InputBuffer;
 
+/// Find the nearest listed run using the bus's dot-only hierarchy rule.
+fn nearest_listed_run(
+    id: &str,
+    listed: &HashMap<&str, usize>,
+    include_self: bool,
+) -> Option<usize> {
+    let exact = include_self.then_some(id);
+    exact
+        .into_iter()
+        .chain(id.rmatch_indices('.').map(|(boundary, _)| &id[..boundary]))
+        .find_map(|ancestor| {
+            listed
+                .get(ancestor)
+                .copied()
+                .filter(|_| CorrId::is_self_or_descendant(id, ancestor))
+        })
+}
+
 fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
     let listed: HashMap<&str, usize> = ids
         .iter()
@@ -27,15 +45,7 @@ fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
     let mut children = vec![Vec::new(); ids.len()];
     let mut roots = Vec::new();
     for (index, id) in ids.iter().enumerate() {
-        // Only dot boundaries are ancestors in the bus's raw ID rule.
-        // Search nearest first, without scanning every other listed run.
-        let parent = id.rmatch_indices('.').find_map(|(boundary, _)| {
-            let ancestor = &id[..boundary];
-            listed
-                .get(ancestor)
-                .copied()
-                .filter(|_| CorrId::is_self_or_descendant(id, ancestor))
-        });
+        let parent = nearest_listed_run(id, &listed, false);
         if let Some(parent) = parent {
             children[parent].push(index);
         } else {
@@ -544,16 +554,16 @@ impl App {
             let running = |s: &str| s != "running";
             running(ra).cmp(&running(rb)).then_with(|| a.cmp(b))
         });
+        let listed: HashMap<&str, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
         let mut grouped: HashMap<&str, Vec<String>> = HashMap::new();
         let mut orphans = Vec::new();
         for (key, execution) in &self.live_executions {
-            if self.active_runs.contains_key(&execution.run_id)
-                || self.chat_run_id.as_deref() == Some(execution.run_id.as_str())
-            {
-                grouped
-                    .entry(&execution.run_id)
-                    .or_default()
-                    .push(key.clone());
+            if let Some(index) = nearest_listed_run(&execution.run_id, &listed, true) {
+                grouped.entry(&ids[index]).or_default().push(key.clone());
             } else {
                 orphans.push(key.clone());
             }
@@ -1645,6 +1655,84 @@ mod tests {
                 "Q"
             ]
         );
+    }
+
+    #[test]
+    fn watch_parallel_branch_executions_group_under_listed_run() {
+        let mut app = App::new();
+        app.set_chat_run_id("chat".into());
+        app.active_runs
+            .insert("P".into(), ActiveRun::new("running"));
+        let mut keys = HashMap::new();
+        // Insert out of order to check sorting within the group.
+        for run in ["Z.x", "P.reviews.1.two", "P.reviews.1.one", "P"] {
+            let mut frame = boundary("turn", true);
+            frame["corr_id"] = serde_json::json!(format!("r:{run}"));
+            app.observe_lifecycle_frame(&frame);
+            let key = app
+                .live_executions
+                .values()
+                .find(|execution| execution.run_id == run)
+                .unwrap()
+                .key();
+            keys.insert(run, key);
+        }
+        assert_eq!(
+            app.watch_ids(),
+            vec![
+                "P".to_owned(),
+                keys["P"].clone(),
+                keys["P.reviews.1.one"].clone(),
+                keys["P.reviews.1.two"].clone(),
+                "chat".to_owned(),
+                keys["Z.x"].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn watch_executions_use_nearest_listed_bus_ancestor() {
+        let mut app = App::new();
+        app.set_chat_run_id("chat".into());
+        for run in ["P", "P.reviews.1.one"] {
+            app.active_runs
+                .insert(run.into(), ActiveRun::new("running"));
+        }
+        let mut keys = HashMap::new();
+        for run in [
+            "Prefix.x",
+            "P\\child",
+            "P:child",
+            "P.reviews.1.one.inner.1.x",
+            "P.reviews.1.one",
+            "chat.branch",
+        ] {
+            let execution = LiveExecution {
+                run_id: run.into(),
+                stage: "review".into(),
+                stage_type: "agent".into(),
+                stage_run_id: "turn".into(),
+            };
+            let key = execution.key();
+            app.live_executions.insert(key.clone(), execution);
+            keys.insert(run, key);
+        }
+        let mut expected = vec![
+            "P".to_owned(),
+            "P.reviews.1.one".to_owned(),
+            keys["P.reviews.1.one"].clone(),
+            keys["P.reviews.1.one.inner.1.x"].clone(),
+            "chat".to_owned(),
+            keys["chat.branch"].clone(),
+        ];
+        let mut orphans = vec![
+            keys["Prefix.x"].clone(),
+            keys["P\\child"].clone(),
+            keys["P:child"].clone(),
+        ];
+        orphans.sort();
+        expected.extend(orphans);
+        assert_eq!(app.watch_ids(), expected);
     }
 
     #[test]
