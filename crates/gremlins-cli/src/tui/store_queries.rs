@@ -126,6 +126,89 @@ pub(super) fn fetch_watch_definition(
     });
 }
 
+#[derive(Default)]
+pub(super) struct StatusReads {
+    generation: u64,
+    in_flight: Option<u64>,
+    pending: bool,
+}
+
+impl StatusReads {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> Option<u64> {
+        self.in_flight
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn start(&mut self, sender: &mpsc::UnboundedSender<ResultEvent>) {
+        self.in_flight = Some(self.generation);
+        fetch_runs(sender, self.generation);
+    }
+
+    pub fn refresh(&mut self, sender: &mpsc::UnboundedSender<ResultEvent>) {
+        if let Some(generation) = self.request() {
+            fetch_runs(sender, generation);
+        }
+    }
+
+    /// Usage changes queue another read without making the current snapshot unsafe.
+    pub fn usage_committed(&mut self, sender: &mpsc::UnboundedSender<ResultEvent>) {
+        if let Some(generation) = self.request_usage() {
+            fetch_runs(sender, generation);
+        }
+    }
+
+    fn request_usage(&mut self) -> Option<u64> {
+        if self.in_flight.is_some() {
+            self.pending = true;
+            None
+        } else {
+            self.request()
+        }
+    }
+
+    fn request(&mut self) -> Option<u64> {
+        self.generation = self.generation.wrapping_add(1);
+        if self.in_flight.is_some() {
+            self.pending = true;
+            None
+        } else {
+            self.in_flight = Some(self.generation);
+            Some(self.generation)
+        }
+    }
+
+    pub fn complete(&mut self, generation: u64, sender: &mpsc::UnboundedSender<ResultEvent>) {
+        if let Some(next) = self.finish(generation) {
+            fetch_runs(sender, next);
+        }
+    }
+
+    fn finish(&mut self, generation: u64) -> Option<u64> {
+        if self.in_flight != Some(generation) {
+            return None;
+        }
+        self.in_flight = None;
+        if std::mem::take(&mut self.pending) {
+            if self.generation == generation {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            self.in_flight = Some(self.generation);
+            Some(self.generation)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn fetch_runs(sender: &mpsc::UnboundedSender<ResultEvent>, generation: u64) {
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
@@ -189,14 +272,11 @@ pub(super) fn reconcile_store_snapshot(
         app.on_run_removed(id);
     }
     for run in runs {
-        let view = &run.view;
-        app.update_run_status(&view.id, &view.status);
-        if matches!(view.status.as_str(), "done" | "failed" | "stopped") {
-            if let Some(active) = app.active_runs.get_mut(&view.id) {
-                // Terminal snapshots replace cumulative counters, but carry no
-                // last-turn counts and may omit the previously recorded cost.
-                active.replace_usage(&view.usage);
-            }
+        app.update_run_status(&run.view.id, &run.view.status);
+        if let Some(active) = app.active_runs.get_mut(&run.view.id) {
+            active.replace_usage(&run.view.usage);
+        } else {
+            app.upsert_run_from_listing(run);
         }
     }
     removed
@@ -377,6 +457,110 @@ mod tests {
     }
 
     #[test]
+    fn fifty_usage_commits_coalesce_to_one_pending_reread() {
+        let mut reads = StatusReads::default();
+        assert_eq!(reads.request(), Some(1));
+        let mut app = App::new();
+        let initial = listing_fixture(&serde_json::json!({"gremlins":[{
+            "id":"run", "status":"running", "prompt_tokens":100,
+            "completion_tokens":10, "turns":1, "cost_usd":0.1
+        }]}));
+        reconcile_store_snapshot(&mut app, 0, 0, &initial);
+        let mut seeds = super::super::watch_seed::WatchSeeds::default();
+        for seq in 1..=50 {
+            let record = gremlins::log_record::LogRecord::decode(
+                &serde_json::json!({"ts":0, "seq":seq, "corr_id":"r:run",
+                    "event":{"type":"usage_committed"}})
+                .to_string(),
+            )
+            .unwrap();
+            let effects = super::super::bus_events::apply(&mut app, &mut seeds, record);
+            assert!(effects.refresh_status);
+            assert!(effects.usage_committed);
+            assert_eq!(reads.request_usage(), None);
+        }
+        assert_eq!(reads.generation(), 1);
+        assert_eq!(reads.finish(0), None);
+        assert_eq!(reads.in_flight(), Some(1));
+        let completed = listing_fixture(&serde_json::json!({"gremlins":[{
+            "id":"run", "status":"running", "prompt_tokens":200,
+            "completion_tokens":20, "turns":2, "cost_usd":0.2
+        }]}));
+        reconcile_store_snapshot(&mut app, 1, reads.generation(), &completed);
+        assert_eq!(app.active_runs["run"].prompt_tokens, Some(200));
+        assert_eq!(reads.finish(1), Some(2));
+        assert_eq!(reads.finish(1), None);
+        let newest = listing_fixture(&serde_json::json!({"gremlins":[{
+            "id":"run", "status":"done", "prompt_tokens":5100,
+            "completion_tokens":510, "turns":51, "cost_usd":5.1
+        }]}));
+        reconcile_store_snapshot(&mut app, 2, reads.generation(), &newest);
+        let row = &app.active_runs["run"];
+        assert_eq!(row.status, "done");
+        assert_eq!(row.prompt_tokens, Some(5100));
+        assert_eq!(row.completion_tokens, Some(510));
+        assert_eq!(row.turns, Some(51));
+        assert_eq!(row.cost_usd, Some(5.1));
+        assert_eq!(reads.finish(2), None);
+        assert_eq!(reads.in_flight(), None);
+        assert!(!reads.pending());
+        assert_eq!(reads.request(), Some(3));
+    }
+
+    #[test]
+    fn continuous_commits_apply_each_completed_read() {
+        let mut reads = StatusReads::default();
+        let mut app = App::new();
+        let mut generation = reads.request().unwrap();
+        for tokens in [12_000, 12_800, 13_600] {
+            for _ in 0..50 {
+                assert_eq!(reads.request_usage(), None);
+            }
+            assert_eq!(reads.generation(), generation);
+            let runs = listing_fixture(&serde_json::json!({"gremlins":[{
+                "id":"new-run", "status":"running", "prompt_tokens":tokens
+            }]}));
+            // Apply the accepted snapshot before completion starts the pending read.
+            reconcile_store_snapshot(&mut app, generation, reads.generation(), &runs);
+            assert_eq!(app.active_runs["new-run"].prompt_tokens, Some(tokens));
+            generation = reads.finish(generation).unwrap();
+            assert_eq!(reads.in_flight(), Some(generation));
+            assert!(!reads.pending());
+        }
+        // Lifecycle changes still invalidate an unsafe in-flight snapshot.
+        assert_eq!(reads.request(), None);
+        assert_ne!(generation, reads.generation());
+        let stale = listing_fixture(&serde_json::json!({"gremlins":[]}));
+        reconcile_store_snapshot(&mut app, generation, reads.generation(), &stale);
+        assert!(app.active_runs.contains_key("new-run"));
+    }
+
+    #[test]
+    fn initial_and_refresh_listings_own_totals_for_every_status() {
+        for status in ["running", "orphan", "done", "failed", "stopped"] {
+            let mut app = App::new();
+            let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
+                "id":"run", "status":status, "prompt_tokens":12800,
+                "completion_tokens":200, "turns":16, "cost_usd":0.5
+            }]}));
+            reconcile_store_snapshot(&mut app, 0, 0, &runs);
+            assert_eq!(app.active_runs["run"].prompt_tokens, Some(12800));
+            app.on_token_usage("run".into(), Some(800), Some(100));
+            assert_eq!(app.active_runs["run"].prompt_tokens, Some(12800));
+            runs[0].view.usage.prompt_tokens = Some(13600);
+            reconcile_store_snapshot(&mut app, 1, 1, &runs);
+            let run = &app.active_runs["run"];
+            assert_eq!(run.status, status);
+            assert_eq!(run.prompt_tokens, Some(13600));
+            assert_eq!(run.completion_tokens, Some(200));
+            assert_eq!(run.turns, Some(16));
+            assert_eq!(run.cost_usd, Some(0.5));
+            assert_eq!(run.last_prompt_tokens, Some(800));
+            assert_eq!(run.last_cached_input_tokens, Some(100));
+        }
+    }
+
+    #[test]
     fn stale_initial_snapshot_is_replaced_before_initializing_metadata() {
         let runs = listing_fixture(&serde_json::json!({"gremlins":[{
             "id":"done", "status":"done", "prompt_tokens":100
@@ -465,14 +649,27 @@ mod tests {
             assert_eq!(run.sub_stage, "live-substage");
             assert_eq!(run.definition, "live-definition");
             assert_eq!(run.project, "/live");
-            if matches!(status, "running" | "orphan") {
-                assert_eq!(run.prompt_tokens, Some(7));
-                assert_eq!(run.turns, Some(1));
-            } else {
-                assert_eq!(run.prompt_tokens, Some(100));
-                assert_eq!(run.turns, Some(3));
-            }
+            assert_eq!(run.prompt_tokens, Some(100));
+            assert_eq!(run.turns, Some(3));
         }
+    }
+
+    #[test]
+    fn snapshot_without_cost_preserves_known_cost() {
+        let mut app = App::new();
+        let initial = listing_fixture(&serde_json::json!({"gremlins":[{
+            "id":"run", "status":"running", "prompt_tokens":100,
+            "turns":1, "cost_usd":0.125
+        }]}));
+        reconcile_store_snapshot(&mut app, 0, 0, &initial);
+        let refreshed = listing_fixture(&serde_json::json!({"gremlins":[{
+            "id":"run", "status":"done"
+        }]}));
+        reconcile_store_snapshot(&mut app, 1, 1, &refreshed);
+        let run = &app.active_runs["run"];
+        assert_eq!(run.cost_usd, Some(0.125));
+        assert_eq!(run.prompt_tokens, None);
+        assert_eq!(run.turns, Some(0));
     }
 
     #[test]
@@ -497,8 +694,7 @@ mod tests {
                 let mut app = App::new();
                 if missing {
                     app.on_run_started("run".into(), "pipeline".into(), "work".into());
-                    app.on_token_usage("run".into(), Some(1000), Some(200), Some(50),
-                        Some(400), Some(20), 3, Some(0.125), Some(80), Some(30));
+                    app.on_token_usage("run".into(), Some(80), Some(30));
                     assert!(super::reconcile_store_snapshot(&mut app, 1, 1, &runs).is_empty(), "{case}/{status}");
                 } else {
                     app.upsert_run_from_listing(&runs[0]);
@@ -515,7 +711,7 @@ mod tests {
                     if missing { (None, None, None, None, None, Some(0)) }
                     else { (Some(1000), Some(0), Some(7), Some(400), Some(20), Some(3)) },
                     "{case}/{status}");
-                assert_eq!(run.cost_usd, cost.or(Some(0.125)), "{case}/{status}");
+                assert_eq!(run.cost_usd, cost, "{case}/{status}");
                 assert_eq!(run.last_prompt_tokens, Some(80), "{case}/{status}");
                 assert_eq!(run.last_cached_input_tokens, Some(30), "{case}/{status}");
             }
@@ -545,34 +741,12 @@ mod tests {
                         for app in [&mut actual, &mut expected] {
                             if existing {
                                 app.on_run_started("run".into(), "pipeline".into(), "work".into());
-                                app.on_token_usage(
-                                    "run".into(),
-                                    Some(7),
-                                    Some(8),
-                                    Some(9),
-                                    Some(10),
-                                    Some(11),
-                                    1,
-                                    Some(0.125),
-                                    Some(80),
-                                    Some(30),
-                                );
+                                app.on_token_usage("run".into(), Some(80), Some(30));
                             }
                         }
 
                         expected.update_run_status("run", status);
-                        expected.on_token_usage(
-                            "run".into(),
-                            usage.prompt_tokens,
-                            usage.completion_tokens,
-                            usage.reasoning_tokens,
-                            usage.cached_input_tokens,
-                            usage.cache_creation_input_tokens,
-                            usage.turns.unwrap_or(0) as usize,
-                            usage.cost_usd,
-                            None,
-                            None,
-                        );
+                        expected.on_token_usage("run".into(), None, None);
                         assert!(reconcile_store_snapshot(&mut actual, 1, 1, &runs).is_empty());
                         let usage_fields = |run: &super::super::render_context::ActiveRun| {
                             (
@@ -587,9 +761,11 @@ mod tests {
                                 run.last_cached_input_tokens,
                             )
                         };
+                        let expected_run = expected.active_runs.get_mut("run").unwrap();
+                        expected_run.replace_usage(&runs[0].view.usage);
                         assert_eq!(
                             usage_fields(&actual.active_runs["run"]),
-                            usage_fields(&expected.active_runs["run"]),
+                            usage_fields(expected_run),
                             "status={status}, existing={existing}, counters={counters}, cost={cost:?}",
                         );
                         assert_eq!(actual.active_runs["run"].status, status);

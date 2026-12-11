@@ -19,3 +19,8 @@ pub use gremlins_magic_bus::{CorrId, EventContext, ReceiverHalf, Subscriber};
 pub(crate) use gremlins_magic_bus::{Recv, SubscriberRegistration};
 pub use stats::{add_opt, ModelCallUsage, TurnStats, UsageStats};
 pub use subsystem::Subsystem;
+
+/// Publish after token usage and its associated store writes are committed.
+pub(crate) fn emit_usage_committed(corr: &CorrId) {
+    emit_corr_event(corr, EventKind::UsageCommitted {});
+}

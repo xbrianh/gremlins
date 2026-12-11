@@ -10,6 +10,7 @@ use super::watch_seed::WatchSeeds;
 pub(super) struct BusEffects {
     pub(super) close_follow: bool,
     pub(super) refresh_status: bool,
+    pub(super) usage_committed: bool,
 }
 
 /// Observe live boundaries before applying run-list lifecycle updates.
@@ -72,30 +73,26 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             log::info!("[{run}] stage → {stage}, sub_stage={:?}", sub_stage);
             app.on_stage_transition(run, stage, sub_stage);
         }
+        EventKind::UsageCommitted {} => {
+            effects.refresh_status = true;
+            effects.usage_committed = true;
+        }
         EventKind::Bail { reason } => log::info!("[{run}] bail: {reason}"),
         EventKind::TokenUsage {
-            usage,
-            cost_usd,
             last_prompt_tokens,
             last_cached_input_tokens,
+            ..
         } => {
-            app.on_token_usage(
-                run,
-                usage.prompt_tokens,
-                usage.completion_tokens,
-                usage.reasoning_tokens,
-                usage.cached_input_tokens,
-                usage.cache_creation_input_tokens,
-                usage.turns,
-                cost_usd,
-                last_prompt_tokens,
-                last_cached_input_tokens,
-            );
+            app.on_token_usage(run, last_prompt_tokens, last_cached_input_tokens);
         }
         _ => {}
     }
     effects
 }
+
+#[cfg(test)]
+#[path = "pipeline_usage_tests.rs"]
+mod pipeline_usage_tests;
 
 #[cfg(test)]
 mod bus_record_tests {
@@ -137,7 +134,7 @@ mod bus_record_tests {
                 }),
             ),
         );
-        assert_eq!(app.active_runs["A"].prompt_tokens, Some(42));
+        assert_eq!(app.active_runs["A"].prompt_tokens, None);
         apply_bus_record(
             &mut app,
             record(
@@ -164,6 +161,19 @@ mod bus_record_tests {
         assert!(effects.refresh_status);
         assert!(effects.close_follow);
         assert!(!app.active_runs.contains_key("A"));
+    }
+
+    #[test]
+    fn usage_committed_requests_status_refresh_without_closing_follow() {
+        let mut app = App::new();
+        app.watch_following = Some("A".into());
+        let effects = apply_bus_record(
+            &mut app,
+            record("A", serde_json::json!({"type":"usage_committed"})),
+        );
+        assert!(effects.refresh_status);
+        assert!(!effects.close_follow);
+        assert!(app.active_runs.is_empty());
     }
 
     #[test]

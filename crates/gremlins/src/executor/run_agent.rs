@@ -192,6 +192,9 @@ fn record_cmd_usage(
     }
     gremlin.state.accumulate_token_usage(&delta);
     state::emit_stage_token_usage(gremlin.state.store_ref(), stage_path, &delta);
+    crate::events::emit_usage_committed(
+        &crate::events::CorrId::new().with_run(gremlin.id.as_str()),
+    );
 }
 
 /// Merge task-model layers into a kind-keyed map.
@@ -767,6 +770,14 @@ pub(crate) fn done_check_env(
 mod bail_tests;
 
 #[cfg(test)]
+#[path = "run_agent/pipeline_accounting_tests.rs"]
+mod pipeline_accounting_tests;
+
+#[cfg(test)]
+#[path = "run_agent/task_accounting_tests.rs"]
+mod task_accounting_tests;
+
+#[cfg(test)]
 mod tests {
     #[path = "fixtures_tests.rs"]
     mod fixtures;
@@ -787,6 +798,52 @@ mod tests {
     use fixtures::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn cmd_usage_commit_observes_persisted_totals() {
+        use crate::clients::protocol::UsageStats;
+        use crate::events::{init_bus, SubscriberRegistration};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for is_chat in [false, true] {
+            let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+            let path = gremlin.state.state_dir();
+            let corr = CorrId::new().with_run(gremlin.id.as_str());
+            let expected_corr = corr.clone();
+            let commits = Arc::new(AtomicUsize::new(0));
+            let observed = commits.clone();
+            let (_subscriber, _receiver) = init_bus()
+                .subscribe_filtered(SubscriberRegistration::lossless(corr), move |event| {
+                    if event.corr_id() == &expected_corr
+                        && matches!(event.kind(), EventKind::UsageCommitted {})
+                    {
+                        let totals: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(path.join("state.json")).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(totals["token_usage"]["prompt_tokens"], 17);
+                        assert_eq!(totals["token_usage"]["turns"], 2);
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    true
+                })
+                .unwrap();
+            record_cmd_usage(
+                &gremlin,
+                "outer/command",
+                is_chat,
+                &UsageStats {
+                    prompt_tokens: Some(17),
+                    turns: 2,
+                    completion_tokens: None,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    reasoning_tokens: None,
+                },
+            );
+            assert_eq!(commits.load(Ordering::SeqCst), 1);
+        }
+    }
 
     #[tokio::test]
     async fn usage_subscriber_drains_before_run_returns() {

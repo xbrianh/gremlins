@@ -133,6 +133,7 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
         EventKind::SystemWarning { message, .. } => Owned(format!("warning: {message}")),
         EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }
+        | EventKind::UsageCommitted {}
         | EventKind::TurnStarted { .. }
         | EventKind::StreamChunk { .. }
         | EventKind::ReasoningChunk { .. }
@@ -411,6 +412,7 @@ mod tests {
                 None,
             ),
             (serde_json::json!({"type":"stream_reset"}), None),
+            (serde_json::json!({"type":"usage_committed"}), None),
         ];
         for (value, expected) in cases {
             let record = display_record(serde_json::from_value(value.clone()).unwrap());

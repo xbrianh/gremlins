@@ -61,6 +61,10 @@ release:
 	cargo build --release
 
 test-overlay-tools:
+	@command -v bats >/dev/null 2>&1 || { \
+		echo "error: bats is required for overlay tests; install bats-core (apt-get install bats or brew install bats-core)." >&2; \
+		exit 1; \
+	}
 	bats .gremlins/bin/tests/
 
 # --- Test audit (coverage, redundancy, mutation) ---

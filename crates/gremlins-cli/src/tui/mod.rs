@@ -837,39 +837,39 @@ fn handle_store_result<B: ratatui::backend::Backend>(
     watch_follow_handle: &mut Option<u64>,
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
     initial_snapshot_pending: &mut bool,
-    status_generation: u64,
+    status_reads: &mut store_queries::StatusReads,
     watch_seeds: &mut watch_seed::WatchSeeds,
 ) {
+    // Apply results before completing the read: completion may advance the
+    // generation for a queued usage refresh, invalidating this accepted result.
     match event {
         store_queries::ResultEvent::Snapshot { generation, runs } => {
-            if store_queries::prepare_initial_snapshot(
+            store_queries::prepare_initial_snapshot(
                 app,
                 initial_snapshot_pending,
                 generation,
-                status_generation,
+                status_reads.generation(),
                 &runs,
-            ) {
-                store_queries::fetch_runs(store_tx, status_generation);
-            }
+            );
             apply_store_snapshot(
                 app,
                 live_area,
                 session,
                 watch_follow_handle,
                 generation,
-                status_generation,
+                status_reads.generation(),
                 &runs,
             );
+            status_reads.complete(generation, store_tx);
         }
         store_queries::ResultEvent::SnapshotError {
             generation,
             message,
         } => {
-            if generation == status_generation {
+            if generation == status_reads.generation() {
                 live_area.push_transcript_line(message);
-            } else if *initial_snapshot_pending {
-                store_queries::fetch_runs(store_tx, status_generation);
             }
+            status_reads.complete(generation, store_tx);
         }
         store_queries::ResultEvent::ActiveInvocations {
             request,
@@ -1546,12 +1546,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
     // ── Initial state snapshot ────────────────────────────────────
     let (store_tx, mut store_rx) = mpsc::unbounded_channel();
-    store_queries::fetch_runs(&store_tx, 0);
+    let mut status_reads = store_queries::StatusReads::default();
+    status_reads.start(&store_tx);
 
     // Query the daemon for the active chat model before the first prompt so
     // the info bar can show a restored session's model immediately.
     request_chat_model(&client, &app.session_chat_target());
-    let mut status_generation: u64 = 0;
     let mut initial_snapshot_pending = true;
 
     // ── Log follow state ──────────────────────────────────────────
@@ -1608,7 +1608,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             Some(event) = store_rx.recv() => {
                 handle_store_result(event, &mut app, live_area, session,
                     &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
-                    status_generation, &mut watch_seeds);
+                    &mut status_reads, &mut watch_seeds);
             }
             _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() => {
                 watch_log.tick(live_area);
@@ -1772,8 +1772,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     app.show_runs();
                                     live_area.show_runs();
                                     app.ensure_watch_selection();
-                                    status_generation = status_generation.wrapping_add(1);
-                                    store_queries::fetch_runs(&store_tx, status_generation);
+                                    status_reads.refresh(&store_tx);
                                 }
                                 WatchKeyAction::ClosePane => {
                                     close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
@@ -2104,8 +2103,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         live_area.show_runs();
                                         // Trigger a fresh ls so the table reflects the daemon's
                                         // current state, including any gremlins rm'd outside the TUI.
-                                        status_generation = status_generation.wrapping_add(1);
-                                        store_queries::fetch_runs(&store_tx, status_generation);
+                                        status_reads.refresh(&store_tx);
                                     }
                                     CommandResult::Lines(lines) => {
                                         let mut block = Vec::with_capacity(lines.len() + 1);
@@ -2397,8 +2395,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     if effects.close_follow {
                         close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                     }
-                    if effects.refresh_status {
-                        status_generation = status_generation.wrapping_add(1);
+                    if effects.usage_committed {
+                        status_reads.usage_committed(&store_tx);
+                    } else if effects.refresh_status {
+                        status_reads.refresh(&store_tx);
                     }
                 }
 
@@ -2412,8 +2412,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     // Resync lifecycle status from the store so terminal
                     // events (RunCompleted / RunFailed / RunStopped) that
                     // were dropped are not permanently stuck at "running".
-                    status_generation = status_generation.wrapping_add(1);
-                    store_queries::fetch_runs(&store_tx, status_generation);
+                    status_reads.refresh(&store_tx);
                 } else if raw.get("type").and_then(|v| v.as_str()) == Some("error") {
                     let msg = raw
                         .get("message")

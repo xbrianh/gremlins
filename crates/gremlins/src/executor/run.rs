@@ -562,6 +562,7 @@ impl Gremlin {
                     last_cached_input_tokens: None,
                 },
             );
+            crate::events::emit_usage_committed(&corr);
         }
         if !self.is_daemon_run {
             self.state.write_terminal_state(exit_code);

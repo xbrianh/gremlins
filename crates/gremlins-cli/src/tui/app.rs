@@ -431,20 +431,11 @@ impl App {
         }
     }
 
-    /// Update token usage fields from a live `TokenUsage` daemon event.
-    /// If the run doesn't exist yet (event arrived before RunStarted),
-    /// insert a placeholder so the /watch table never shows stale `-`.
-    #[allow(clippy::too_many_arguments)]
+    /// Update only last-turn context from a live `TokenUsage` event.
+    /// Cumulative totals come from persisted listings. Early events create a placeholder.
     pub fn on_token_usage(
         &mut self,
         id: String,
-        prompt_tokens: Option<u64>,
-        completion_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        cached_input_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-        turns: usize,
-        cost_usd: Option<f64>,
         last_prompt_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
     ) {
@@ -452,13 +443,6 @@ impl App {
         match self.active_runs.entry(id) {
             Entry::Occupied(mut e) => {
                 let run = e.get_mut();
-                run.prompt_tokens = prompt_tokens;
-                run.completion_tokens = completion_tokens;
-                run.reasoning_tokens = reasoning_tokens;
-                run.cached_input_tokens = cached_input_tokens;
-                run.cache_creation_input_tokens = cache_creation_input_tokens;
-                run.turns = Some(turns);
-                run.cost_usd = cost_usd.or(run.cost_usd);
                 // Completed-turn updates replace both fields atomically
                 // so a turn with (prompt, None) doesn't combine with a
                 // stale cached value from the previous turn.
@@ -480,15 +464,9 @@ impl App {
                     sub_stage: String::new(),
                     definition: String::new(),
                     project: self.project_name.clone(),
-                    prompt_tokens,
-                    completion_tokens,
-                    reasoning_tokens,
-                    cached_input_tokens,
-                    cache_creation_input_tokens,
-                    turns: Some(turns),
-                    cost_usd,
                     last_prompt_tokens,
                     last_cached_input_tokens,
+                    ..Default::default()
                 });
                 self.ensure_watch_selection();
             }
@@ -1101,6 +1079,34 @@ mod tests {
         assert_eq!(run.cost_usd, Some(0.0));
         assert_eq!(run.last_prompt_tokens, Some(40));
         assert_eq!(run.last_cached_input_tokens, Some(15));
+    }
+
+    #[test]
+    fn live_usage_preserves_aggregate_totals_and_listing_preserves_context() {
+        use gremlins::executor::gremlin::RunUsage;
+        let mut app = App::new();
+        let mut listing = listing();
+        listing.view.usage = RunUsage {
+            prompt_tokens: Some(12_800),
+            completion_tokens: Some(640),
+            reasoning_tokens: Some(160),
+            cached_input_tokens: Some(3_200),
+            cache_creation_input_tokens: Some(400),
+            turns: Some(8),
+            cost_usd: Some(0.8),
+        };
+        app.upsert_run_from_listing(&listing);
+        app.on_token_usage("listed".into(), Some(500), Some(200));
+        let run = &app.active_runs["listed"];
+        assert_eq!(run.prompt_tokens, Some(12_800));
+        assert_eq!(run.completion_tokens, Some(640));
+        assert_eq!(run.reasoning_tokens, Some(160));
+        assert_eq!(run.cached_input_tokens, Some(3_200));
+        assert_eq!(run.cache_creation_input_tokens, Some(400));
+        assert_eq!(run.turns, Some(8));
+        assert_eq!(run.cost_usd, Some(0.8));
+        assert_eq!(run.last_prompt_tokens, Some(500));
+        assert_eq!(run.last_cached_input_tokens, Some(200));
     }
 
     #[test]
@@ -1803,37 +1809,22 @@ mod tests {
         // Simulate first live turn event with real cache-hit data.
         app.on_token_usage(
             "g1".into(),
-            Some(10_000), // prompt_tokens (cumulative)
-            Some(5_000),  // completion_tokens
-            Some(1_000),  // reasoning_tokens
-            Some(2_000),  // cached_input_tokens (cumulative)
-            Some(500),    // cache_creation_input_tokens
-            2,            // turns
-            Some(0.15),   // cost_usd
-            Some(5_000),  // last_prompt_tokens (this turn)
-            Some(2_500),  // last_cached_input_tokens (50% cache rate)
+            Some(5_000), // last_prompt_tokens (this turn)
+            Some(2_500), // last_cached_input_tokens (50% cache rate)
         );
 
         // Simulate terminal-finalize TokenUsage event — fields are None.
         app.on_token_usage(
             "g1".into(),
-            Some(10_000),
-            Some(5_000),
-            Some(1_000),
-            Some(2_000),
-            Some(500),
-            2,
-            None, // cost_usd comes in as None
             None, // last_prompt_tokens is None from terminal
             None, // last_cached_input_tokens is None from terminal
         );
 
         let run = app.active_runs.get("g1").expect("run must exist");
-        // Cumulative fields are overwritten (last write wins).
-        assert_eq!(run.prompt_tokens, Some(10_000));
-        assert_eq!(run.cached_input_tokens, Some(2_000));
-        // cost_usd uses .or() — preserved from first call.
-        assert_eq!(run.cost_usd, Some(0.15));
+        // Live events do not populate cumulative fields.
+        assert_eq!(run.prompt_tokens, None);
+        assert_eq!(run.cached_input_tokens, None);
+        assert_eq!(run.cost_usd, None);
         // Last-turn fields must also preserve the earlier Some values.
         assert_eq!(
             run.last_prompt_tokens,
@@ -1857,13 +1848,6 @@ mod tests {
         // Turn 1: 5000 prompt, 2500 cached → 50% cache rate.
         app.on_token_usage(
             "g1".into(),
-            Some(10_000), // cumulative prompt
-            Some(5_000),  // cumulative completion
-            Some(1_000),  // cumulative reasoning
-            Some(2_000),  // cumulative cached
-            Some(500),    // cumulative cache_creation
-            1,            // turns
-            Some(0.10),
             Some(5_000), // last_prompt_tokens
             Some(2_500), // last_cached_input_tokens
         );
@@ -1872,13 +1856,6 @@ mod tests {
         // atomically — prompt→Some(1000), cached→None.
         app.on_token_usage(
             "g1".into(),
-            Some(11_000), // cumulative prompt
-            Some(6_000),  // cumulative completion
-            Some(1_500),  // cumulative reasoning
-            Some(2_000),  // cumulative cached (unchanged)
-            Some(500),
-            2,
-            Some(0.15),
             Some(1_000), // last_prompt_tokens — this turn
             None,        // last_cached_input_tokens — no cache hits
         );

@@ -238,8 +238,11 @@ fn capture(
             usage: usage.clone(),
         }))
     })();
-    if let Err(error) = result {
-        failure.get_or_insert_with(|| error.to_string());
+    match result {
+        Ok(()) => crate::events::emit_usage_committed(&CorrId::new().with_run(run)),
+        Err(error) => {
+            failure.get_or_insert_with(|| error.to_string());
+        }
     }
 }
 
@@ -783,6 +786,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_notification_follows_durable_projection_and_not_recovery() {
+        let run = "accounting-commit-order";
+        let (dir, store) = seed(json!({}));
+        let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+        collector
+            .register_execution("execution", "pipeline/agent")
+            .unwrap();
+        collector.flush().await.unwrap();
+        assert!(receiver.try_recv().is_err());
+
+        let record = record(run, "execution", "request", 5);
+        emit_corr_event(
+            &record.corr_id,
+            EventKind::ModelCallUsage {
+                usage: record.usage,
+            },
+        );
+        let source = match receiver.recv().await {
+            Recv::Event(event) => event,
+            other => panic!("expected usage, got {other:?}"),
+        };
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap();
+        let Recv::Event(committed) = committed else {
+            panic!("missing commit event")
+        };
+        assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+        assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
+        assert!(committed.seq() > source.seq());
+        assert_eq!(totals(dir.path())["prompt_tokens"], 5);
+        collector.flush().await.unwrap();
+        collector.flush().await.unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn task_usage_commits_while_parent_is_waiting_without_flush() {
+        let run = "accounting-task-parent-waiting";
+        let (dir, store) = seed(json!({}));
+        let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+        collector
+            .register_execution("parent", "pipeline/agent")
+            .unwrap();
+        let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+        let (release, waiting) = tokio::sync::oneshot::channel::<()>();
+        let parent = tokio::spawn(async move { waiting.await.unwrap() });
+        let mut task = record(run, "parent", "task-request", 11);
+        task.corr_id = task.corr_id.with_task("child");
+        emit_corr_event(
+            &task.corr_id,
+            EventKind::ModelCallUsage { usage: task.usage },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Recv::Event(event) = receiver.recv().await {
+                    if matches!(event.kind(), EventKind::UsageCommitted {}) {
+                        assert_eq!(event.corr_id(), &CorrId::new().with_run(run));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!parent.is_finished());
+        assert_eq!(totals(dir.path())["prompt_tokens"], 11);
+        release.send(()).unwrap();
+        parent.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
         let (dir, store) = seed(json!({}));
         let collector =
@@ -790,6 +866,8 @@ mod tests {
         collector
             .register_execution("execution", "pipeline/agent")
             .unwrap();
+        collector.flush().await.unwrap();
+        let (_subscriber, mut receiver) = crate::events::subscribe_run("accounting-write-failure");
         let journal = dir.path().join("native_accounting.json");
         if journal.exists() {
             std::fs::remove_file(&journal).unwrap();
@@ -803,6 +881,9 @@ mod tests {
         assert!(collector.flush().await.is_err());
         std::fs::remove_dir(&journal).unwrap();
         assert!(collector.flush().await.is_err());
+        while let Ok(event) = receiver.try_recv() {
+            assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+        }
     }
 
     #[tokio::test]

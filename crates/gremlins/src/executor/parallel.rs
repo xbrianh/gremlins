@@ -693,6 +693,7 @@ fn aggregate_child_costs(
     }
 
     // Token usage.
+    let mut usage_folded = false;
     if let Some(usage) = tree.get("token_usage").and_then(|v| v.as_object()) {
         let mut delta = HashMap::new();
         for (key, value) in usage {
@@ -701,6 +702,7 @@ fn aggregate_child_costs(
             }
         }
         gremlin.state.accumulate_token_usage(&delta);
+        usage_folded = !delta.is_empty();
     }
 
     // Per-stage token breakdown: read child's token_usage.jsonl, prefix
@@ -768,6 +770,14 @@ fn aggregate_child_costs(
         if let Some(n) = cost.as_f64() {
             gremlin.state.add_subprocess_cost(n);
         }
+    }
+
+    // Publish only after every parent write, including dropping the JSONL
+    // writer above so buffered backends have committed the stage breakdown.
+    if usage_folded {
+        crate::events::emit_usage_committed(
+            &crate::events::CorrId::new().with_run(gremlin.id.as_str()),
+        );
     }
 }
 
@@ -1382,6 +1392,128 @@ mod tests {
     }
 
     // --- Token usage JSONL merge ---
+
+    #[tokio::test]
+    async fn child_cost_commit_observes_persisted_success_and_failure() {
+        use crate::events::{init_bus, CorrId, EventKind, SubscriberRegistration};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for succeeded in [true, false] {
+            let (_child_dir, child) = GremlinBuilder::new([]).build();
+            child.state.accumulate_token_usage(&HashMap::from([
+                ("prompt_tokens".into(), 10),
+                ("completion_tokens".into(), 3),
+            ]));
+            let parent_dir = tempfile::tempdir().unwrap();
+            let id = if succeeded {
+                "gr-parallel-commit-success"
+            } else {
+                "gr-parallel-commit-failure"
+            };
+            let mut parent = GremlinBuilder::new([]).id(id).at(
+                parent_dir.path().to_owned(),
+                None,
+                parent_dir.path().to_owned(),
+            );
+            state::write_state(
+                parent_dir.path(),
+                serde_json::json!({"id": id}).as_object().unwrap(),
+            )
+            .unwrap();
+            parent
+                .state
+                .accumulate_token_usage(&HashMap::from([("prompt_tokens".into(), 2)]));
+            let path = parent.state.state_dir().to_owned();
+            let corr = CorrId::new().with_run(id);
+            let expected_corr = corr.clone();
+            let commits = Arc::new(AtomicUsize::new(0));
+            let observed = commits.clone();
+            // Filters execute synchronously inside emit: reading here catches
+            // notifications sent before run totals are persisted.
+            let (_subscriber, _receiver) = init_bus()
+                .subscribe_filtered(SubscriberRegistration::lossless(corr), move |event| {
+                    if event.corr_id() == &expected_corr
+                        && matches!(event.kind(), EventKind::UsageCommitted {})
+                    {
+                        let totals: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(path.join("state.json")).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(totals["token_usage"]["prompt_tokens"], 12);
+                        assert_eq!(totals["token_usage"]["completion_tokens"], 3);
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    true
+                })
+                .unwrap();
+            let outcome = ChildOutcome {
+                child_name: "scout".into(),
+                outcome: if succeeded {
+                    Ok(())
+                } else {
+                    Err(RunError::Message("child failed".into()))
+                },
+                gremlin: Some(child),
+            };
+            aggregate_child_costs(&mut parent, &outcome, "outer/group", succeeded);
+            assert_eq!(commits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn child_without_token_usage_does_not_commit_usage() {
+        use crate::events::{init_bus, CorrId, EventKind, SubscriberRegistration};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for cost_only in [false, true] {
+            let (_child_dir, child) = GremlinBuilder::new([]).build();
+            if cost_only {
+                child.state.add_subprocess_cost(0.25);
+            }
+            let id = if cost_only {
+                "gr-parallel-no-usage-cost-only"
+            } else {
+                "gr-parallel-no-usage"
+            };
+            let parent_dir = tempfile::tempdir().unwrap();
+            let mut parent = GremlinBuilder::new([]).id(id).at(
+                parent_dir.path().to_owned(),
+                None,
+                parent_dir.path().to_owned(),
+            );
+            state::write_state(
+                parent_dir.path(),
+                serde_json::json!({"id": id}).as_object().unwrap(),
+            )
+            .unwrap();
+            // Existing parent usage must not cause a child usage notification.
+            parent
+                .state
+                .accumulate_token_usage(&HashMap::from([("prompt_tokens".into(), 2)]));
+            let corr = CorrId::new().with_run(id);
+            let expected_corr = corr.clone();
+            let commits = Arc::new(AtomicUsize::new(0));
+            let observed = commits.clone();
+            // Count synchronously so the assertion needs no receiver scheduling.
+            let (_subscriber, _receiver) = init_bus()
+                .subscribe_filtered(SubscriberRegistration::lossless(corr), move |event| {
+                    if event.corr_id() == &expected_corr
+                        && matches!(event.kind(), EventKind::UsageCommitted {})
+                    {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    true
+                })
+                .unwrap();
+            let outcome = ChildOutcome {
+                child_name: "scout".into(),
+                outcome: Ok(()),
+                gremlin: Some(child),
+            };
+            aggregate_child_costs(&mut parent, &outcome, "group", true);
+            assert_eq!(commits.load(Ordering::SeqCst), 0);
+        }
+    }
 
     #[tokio::test]
     async fn child_token_usage_jsonl_is_prefixed_and_merged() {
