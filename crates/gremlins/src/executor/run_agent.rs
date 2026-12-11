@@ -29,8 +29,6 @@ use crate::executor::chat_conversation::{
     persist_compacted_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
-use crate::executor::stage_boundary::stage_key;
-use crate::executor::state;
 use crate::executor::state::{Checkout, Collision};
 use crate::executor::{stage_failed, RunError};
 use crate::task_kind::TaskKind;
@@ -166,35 +164,50 @@ fn advance_session_chat_cmd_usage(gremlin: &Gremlin, local: &crate::clients::pro
     );
 }
 
+struct CommandUsageBackend<'a> {
+    provider: &'a str,
+    model: &'a str,
+    agent_name: &'a str,
+}
+
 fn record_cmd_usage(
     gremlin: &Gremlin,
-    stage_path: &str,
+    corr_id: &crate::events::CorrId,
+    backend: CommandUsageBackend<'_>,
     is_chat: bool,
+    completed: bool,
     usage: &crate::clients::protocol::UsageStats,
 ) {
-    let mut delta = HashMap::from([("turns".to_string(), usage.turns as i64)]);
-    delta.extend(
-        [
-            ("prompt_tokens", usage.prompt_tokens),
-            ("completion_tokens", usage.completion_tokens),
-            ("cached_input_tokens", usage.cached_input_tokens),
-            (
-                "cache_creation_input_tokens",
-                usage.cache_creation_input_tokens,
-            ),
-            ("reasoning_tokens", usage.reasoning_tokens),
-        ]
-        .into_iter()
-        .filter_map(|(key, value)| value.map(|value| (key.to_string(), value as i64))),
-    );
     if is_chat {
         advance_session_chat_cmd_usage(gremlin, usage);
     }
-    gremlin.state.accumulate_token_usage(&delta);
-    state::emit_stage_token_usage(gremlin.state.store_ref(), stage_path, &delta);
-    crate::events::emit_usage_committed(
-        &crate::events::CorrId::new().with_run(gremlin.id.as_str()),
-    );
+    if let Some(usage) = crate::events::ModelCallUsage::stage_aggregate(
+        corr_id.stage_run_id().unwrap_or("unknown"),
+        backend.provider,
+        backend.model,
+        backend.agent_name,
+        completed,
+        usage,
+    ) {
+        emit_corr_event(corr_id, EventKind::ReportedAggregate { usage });
+    }
+}
+
+fn publish_cmd_aggregate(
+    result: &Result<crate::clients::protocol::CompletedRun, ClientError>,
+    partial_usage: &std::sync::Mutex<Option<crate::clients::protocol::UsageStats>>,
+    gremlin: &Gremlin,
+    corr_id: &crate::events::CorrId,
+    backend: CommandUsageBackend<'_>,
+    is_chat: bool,
+) {
+    let usage = match result {
+        Ok(completed) => completed.token_usage.clone(),
+        Err(_) => partial_usage.lock().unwrap().take(),
+    };
+    if let Some(usage) = usage {
+        record_cmd_usage(gremlin, corr_id, backend, is_chat, result.is_ok(), &usage);
+    }
 }
 
 /// Merge task-model layers into a kind-keyed map.
@@ -223,12 +236,6 @@ pub(crate) async fn run_agent(
     } = node
     else {
         unreachable!("run_agent is only called for agent stages")
-    };
-
-    let stage_path = if !stage_usage_path.is_empty() {
-        stage_key(stage_usage_path, &agent.name)
-    } else {
-        stage_key(scope, &agent.name)
     };
 
     // Chat turns publish their stage run identity before TurnStarted. If setup
@@ -510,16 +517,24 @@ pub(crate) async fn run_agent(
     } else {
         None
     };
-    let accounting = if is_native {
-        let collector = crate::executor::accounting::AccountingCollector::start(
-            gremlin.id.as_str(),
-            gremlin.state.store_handle(),
-        )
-        .map_err(|error| stage_failed(&agent.name, error))?;
-        Some(collector)
-    } else {
-        None
-    };
+    let accounting = crate::executor::accounting::AccountingCollector::start(
+        gremlin.id.as_str(),
+        gremlin.state.store_handle(),
+    )
+    .map_err(|error| stage_failed(&agent.name, error))?;
+    if !is_native {
+        if let Some(stage_run_id) = corr_id.stage_run_id() {
+            let stage_path = super::stage_boundary::stage_key(
+                if stage_usage_path.is_empty() {
+                    scope
+                } else {
+                    stage_usage_path
+                },
+                &agent.name,
+            );
+            accounting.register_aggregate_stage_path(stage_run_id, stage_path);
+        }
+    }
     let params = RunParams {
         defer_done: is_chat || is_native,
         output_corr_id: corr_id.clone(),
@@ -570,7 +585,7 @@ pub(crate) async fn run_agent(
     let route = EventRoute::new(
         corr_id.clone(),
         EventContext {
-            model: Some(effective_model),
+            model: Some(effective_model.clone()),
             task_kind: None,
         },
     );
@@ -584,21 +599,30 @@ pub(crate) async fn run_agent(
     );
 
     let result = async {
-        let (run_result, accounting_result) = run_with_usage_subscriber(
-            async {
-                let run_result = client.run(params, interactive).await;
-                let accounting_result = if let Some(collector) = &accounting {
-                    collector.flush().await
-                } else {
-                    Ok(())
-                };
-                (run_result, accounting_result)
-            },
+        let run_result = run_with_usage_subscriber(
+            client.run(params, interactive),
             usage_subscription,
             usage_subscriber,
         )
         .await;
-        accounting_result.map_err(|error| stage_failed(&prepared.name, error))?;
+        if !is_native {
+            publish_cmd_aggregate(
+                &run_result,
+                &stage_usage,
+                gremlin,
+                &corr_id,
+                CommandUsageBackend {
+                    provider: client.provider(),
+                    model: &effective_model,
+                    agent_name: &agent.name,
+                },
+                is_chat,
+            );
+        }
+        accounting
+            .flush()
+            .await
+            .map_err(|error| stage_failed(&prepared.name, error))?;
 
         // Persist even when the backend failed after reporting partial requests.
         let native_session_chat_usage = if is_chat && is_native {
@@ -617,12 +641,6 @@ pub(crate) async fn run_agent(
         let completed = match run_result {
             Ok(c) => c,
             Err(error) => {
-                // Persist partial token usage from failed agent-loop turns so
-                // the Gremlin::finish() snapshot has accurate totals rather
-                // than the previous stage's stale values.
-                if let Some(usage) = stage_usage.lock().unwrap().take().filter(|_| !is_native) {
-                    record_cmd_usage(gremlin, &stage_path, is_chat, &usage);
-                }
                 // Earlier turns remain authoritative in their own artifacts. Persist
                 // only this prompt so cancellation cannot replay the signed prefix.
                 if matches!(&error, ClientError::Cancelled) && is_chat {
@@ -655,10 +673,6 @@ pub(crate) async fn run_agent(
             "agent: completed (turns={turns})",
             turns = completed.token_usage.as_ref().map(|u| u.turns).unwrap_or(0)
         )));
-
-        if let Some(usage) = completed.token_usage.as_ref().filter(|_| !is_native) {
-            record_cmd_usage(gremlin, &stage_path, is_chat, usage);
-        }
 
         if is_chat {
             if let Some(usage) =
@@ -789,12 +803,56 @@ mod tests {
     use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
     use crate::events::{CorrId, Recv};
     use crate::executor::stage_boundary::StageInvocation;
-    use crate::executor::state::StateData;
+    use crate::executor::state::{self, StateData};
     use crate::executor::test_harness::{balance, usage_rows as recorded_rows, GremlinBuilder};
     use crate::test_support::{assert_contains, within, Sandbox, Subscription};
     use fixtures::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn cmd_usage_missing_execution_fails_at_barrier_without_panicking() {
+        use crate::clients::protocol::UsageStats;
+
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let collector = crate::executor::accounting::AccountingCollector::start(
+            gremlin.id.as_str(),
+            gremlin.state.store_handle(),
+        )
+        .unwrap();
+        record_cmd_usage(
+            &gremlin,
+            &CorrId::new()
+                .with_run(gremlin.id.as_str())
+                .with_stage("command"),
+            CommandUsageBackend {
+                provider: "cmd",
+                model: "test",
+                agent_name: "command",
+            },
+            false,
+            true,
+            &UsageStats {
+                prompt_tokens: Some(17),
+                completion_tokens: None,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_tokens: None,
+                turns: 0,
+            },
+        );
+        assert!(collector
+            .flush()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("x:"));
+        assert!(!gremlin
+            .state
+            .state_dir()
+            .join("native_accounting.jsonl")
+            .exists());
+    }
 
     #[tokio::test]
     async fn cmd_usage_commit_observes_persisted_totals() {
@@ -805,30 +863,49 @@ mod tests {
         for is_chat in [false, true] {
             let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
             let path = gremlin.state.state_dir();
-            let corr = CorrId::new().with_run(gremlin.id.as_str());
-            let expected_corr = corr.clone();
+            let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer.command", "agent");
+            let collector = crate::executor::accounting::AccountingCollector::start(
+                gremlin.id.as_str(),
+                gremlin.state.store_handle(),
+            )
+            .unwrap();
+            let expected_corr = crate::events::CorrId::new().with_run(gremlin.id.as_str());
             let commits = Arc::new(AtomicUsize::new(0));
             let observed = commits.clone();
             let (_subscriber, _receiver) = init_bus()
-                .subscribe_filtered(SubscriberRegistration::lossless(corr), move |event| {
-                    if event.corr_id() == &expected_corr
-                        && matches!(event.kind(), EventKind::UsageCommitted {})
-                    {
-                        let totals: serde_json::Value = serde_json::from_slice(
-                            &std::fs::read(path.join("state.json")).unwrap(),
-                        )
-                        .unwrap();
-                        assert_eq!(totals["token_usage"]["prompt_tokens"], 17);
-                        assert_eq!(totals["token_usage"]["turns"], 2);
-                        observed.fetch_add(1, Ordering::SeqCst);
-                    }
-                    true
-                })
+                .subscribe_filtered(
+                    SubscriberRegistration::lossless(expected_corr.clone()),
+                    move |event| {
+                        if event.corr_id() == &expected_corr
+                            && matches!(event.kind(), EventKind::UsageCommitted {})
+                        {
+                            let totals: serde_json::Value = serde_json::from_slice(
+                                &std::fs::read(path.join("state.json")).unwrap(),
+                            )
+                            .unwrap();
+                            assert_eq!(totals["token_usage"]["prompt_tokens"], 17);
+                            assert_eq!(totals["token_usage"]["turns"], 2);
+                            let journal: serde_json::Value = serde_json::from_slice(
+                                &std::fs::read(path.join("native_accounting.json")).unwrap(),
+                            )
+                            .unwrap();
+                            assert!(journal.to_string().contains("reported_aggregate"));
+                            observed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        true
+                    },
+                )
                 .unwrap();
             record_cmd_usage(
                 &gremlin,
-                "outer/command",
+                &invocation.corr_id(),
+                CommandUsageBackend {
+                    provider: "cmd",
+                    model: "test",
+                    agent_name: "command",
+                },
                 is_chat,
+                true,
                 &UsageStats {
                     prompt_tokens: Some(17),
                     turns: 2,
@@ -838,6 +915,7 @@ mod tests {
                     reasoning_tokens: None,
                 },
             );
+            collector.flush().await.unwrap();
             assert_eq!(commits.load(Ordering::SeqCst), 1);
         }
     }
@@ -1251,6 +1329,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn command_aggregate_preserves_invocation_identity_with_different_usage_path() {
+        use crate::executor::accounting_test_support::{records, usage_rows};
+
+        for outcome in [CmdOutcome::Success, CmdOutcome::Failure] {
+            let mut fixture = RunFixture::with_state(false, json!({}));
+            fixture.backend(
+                "cmd/aggregate-invocation-identity",
+                usage_backend(UsageMode::Command(true), outcome),
+            );
+            let (node, _) = fixture.stage(1, CHAT_A).await;
+            let invocation =
+                StageInvocation::enter(fixture.gremlin.id.as_str(), "outer.inner.command", "agent");
+            let expected = invocation.corr_id();
+            let result = fixture.execute(&node, &invocation, "projection/path").await;
+            assert_eq!(result.is_ok(), matches!(outcome, CmdOutcome::Success));
+            let events = fixture.rx.drain();
+            let aggregates: Vec<_> = events
+                .iter()
+                .filter(|event| matches!(event.kind(), EventKind::ReportedAggregate { .. }))
+                .collect();
+            assert_eq!(aggregates.len(), 1);
+            assert_eq!(aggregates[0].corr_id(), &expected);
+
+            let path = fixture.gremlin.state.state_dir();
+            let journal = records(&path);
+            assert_eq!(journal.len(), 1);
+            assert_eq!(journal[0].corr_id, expected);
+            assert_eq!(journal[0].stage_path, "projection/path/chat-0001");
+            let rows = usage_rows(&path);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["stage"], "projection.path.chat-0001");
+            assert_eq!(rows[0]["stage_run_id"], expected.stage_run_id().unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn token_usage_on_another_run_corr_id_is_not_counted() {
         let mut fixture =
             RunFixture::with_state(true, json!({"token_usage": {"prompt_tokens": 7}}));
@@ -1657,7 +1771,9 @@ mod tests {
             assert_eq!(
                 recorded_rows(gremlin),
                 [json!({
-                    "stage": "nested.chat-0001", "turns": 2, "prompt_tokens": 11,
+                    "stage": "nested.chat-0001", "run_id": gremlin.id.as_str(),
+                    "stage_run_id": invocation.stage_run_id,
+                    "turns": 2, "prompt_tokens": 11,
                     "completion_tokens": 7, "cached_input_tokens": 0, "reasoning_tokens": 3
                 })],
                 "{name}: stage usage row"

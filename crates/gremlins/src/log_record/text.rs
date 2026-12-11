@@ -133,6 +133,7 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
         EventKind::SystemWarning { message, .. } => Owned(format!("warning: {message}")),
         EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }
+        | EventKind::ReportedAggregate { .. }
         | EventKind::UsageCommitted {}
         | EventKind::TurnStarted { .. }
         | EventKind::StreamChunk { .. }
