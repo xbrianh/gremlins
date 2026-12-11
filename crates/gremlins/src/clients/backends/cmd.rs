@@ -19,6 +19,23 @@ use crate::clients::protocol::CompletedRun;
 use crate::clients::stream_json::{self, StreamState};
 use crate::events::{EventContext, EventKind, EventRoute, LogLevel};
 
+#[cfg(all(test, unix))]
+mod stdin_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_stdin_preserves_command_exit_status() {
+        let backend = CmdBackend::new("sh").unwrap();
+        // Exceed the pipe capacity so an early exit reliably interrupts the write.
+        let prompt = "x".repeat(1024 * 1024);
+        for code in [0, 7] {
+            let argv = vec!["sh".into(), "-c".into(), format!("exit {code}")];
+            let mut child = backend.spawn(&argv, &prompt, None, None).await.unwrap();
+            assert_eq!(child.wait().await.unwrap().code(), Some(code));
+        }
+    }
+}
+
 #[cfg(test)]
 mod attribution_tests {
     use super::*;
@@ -426,14 +443,15 @@ impl CmdBackend {
             message: format!("failed to spawn {}: {e}", argv[0]),
         })?;
 
-        // Write prompt to stdin, then close it
+        // Commands may close stdin without consuming the prompt; their exit status wins.
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(prompt.as_bytes())
-                .await
-                .map_err(|e| ClientError::Runtime {
-                    message: format!("failed to write prompt to stdin: {e}"),
-                })?;
+            if let Err(error) = stdin.write_all(prompt.as_bytes()).await {
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(ClientError::Runtime {
+                        message: format!("failed to write prompt to stdin: {error}"),
+                    });
+                }
+            }
         }
 
         Ok(child)

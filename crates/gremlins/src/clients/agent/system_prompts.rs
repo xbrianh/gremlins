@@ -4,7 +4,7 @@ use std::path::Path;
 // System prompts
 // ---------------------------------------------------------------------------
 
-const COMPLETION_GUIDANCE: &str = "`Done` ends your assignment. Before calling it, check what you were asked to do against what you have actually done. If any part remains, keep working; do not use Done to report progress or describe what you intend to do next. Call Done(summary) alongside your final message when the request is fulfilled. Summarize the result and make Done the only tool call in that message.";
+const COMPLETION_GUIDANCE: &str = "`Done` ends your assignment. Before calling it, check what you were asked to do against what you have actually done. If any part remains, keep working; do not use Done to report progress or describe what you intend to do next. When the request is fully done, write the final response to the user first, as normal assistant text, then call Done as the only tool call in that message. Do not put the response in the call: tool arguments are not shown to the user as the response. Done.summary is a short internal completion label of a few words describing what was done; do not repeat, quote, or paraphrase the final message in it.";
 
 /// System prompt injected into every agent stage. Carries the tool roster,
 /// directory layout, and pragmatic guidance (e.g. delegation policy).

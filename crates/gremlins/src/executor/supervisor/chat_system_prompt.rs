@@ -68,9 +68,20 @@ mod tests {
     #[test]
     fn chat_system_prompt_requires_an_answer_before_done() {
         let prompt = chat_system_prompt();
-        assert!(prompt.contains("Before calling `Done`, give the operator the answer or outcome in ordinary assistant text"));
-        assert!(prompt.contains("`Done.summary` a short description of the work performed"));
-        assert!(prompt.contains("answer must stand on its own without the summary"));
+        for sentence in [
+            "The operator sees only ordinary assistant text as the answer.",
+            "Tool arguments, including `Done.summary`, are not shown as the answer.",
+            "Write the complete answer as ordinary assistant text before calling `Done`.",
+            "If you inspected the project, state what you found and the evidence for it.",
+            "A progress update, private reasoning, or a description of what you did is not an answer.",
+            "Then call `Done` in the same response, as the only tool call, only when the request is finished, not between steps.",
+            "`Done.summary` is a short internal completion label of under about 15 words.",
+            "It must not repeat, quote, or paraphrase the answer.",
+            "Good: Assistant text:",
+            "Bad: No assistant answer;",
+        ] {
+            assert!(prompt.contains(sentence), "missing completion guidance: {sentence}");
+        }
     }
 
     #[test]
