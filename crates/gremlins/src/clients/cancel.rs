@@ -72,18 +72,15 @@ pub(crate) type ErrorClassifier = fn(ProviderError) -> ClientError;
 pub(crate) fn default_classify(err: ProviderError) -> ClientError {
     if let Some(status) = err.provider_response_status() {
         let code = status.as_u16();
+        let message = err.to_string();
         // Some providers wrap an overloaded authentication service in a 401.
         if (500..600).contains(&code)
             || code == 429
-            || (code == 401 && authentication_check_is_transient(&err.to_string()))
+            || (code == 401 && authentication_check_is_transient(&message))
         {
-            return ClientError::ApiServerError {
-                message: err.to_string(),
-            };
+            return ClientError::ApiServerError { message };
         }
-        return ClientError::Runtime {
-            message: err.to_string(),
-        };
+        return ClientError::Runtime { message };
     }
     // No HTTP status — mid-stream SSE error (e.g. X.AI response.failed).
     // Retry it; log at WARNING so we can spot provider patterns later.
