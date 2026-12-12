@@ -29,6 +29,18 @@ pub(crate) fn req_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<&'a 
         .ok_or_else(|| format!("Error: missing '{key}'"))
 }
 
+/// Append `marker` to a UTF-8-safe prefix of `text`, within `cap` bytes.
+/// The marker is always appended, even when the text fits. If the marker
+/// alone reaches or exceeds the cap, return only its UTF-8-safe prefix.
+pub(crate) fn truncate_with_marker(text: &str, cap: usize, marker: &str) -> String {
+    if marker.len() >= cap {
+        return truncate_to_bytes(marker, cap);
+    }
+    let mut out = truncate_to_bytes(text, cap - marker.len());
+    out.push_str(marker);
+    out
+}
+
 /// Return a prefix of `s` that fits within `max_bytes`, at a valid UTF-8
 /// character boundary.
 pub(crate) fn truncate_to_bytes(s: &str, max_bytes: usize) -> String {
@@ -43,4 +55,47 @@ pub(crate) fn truncate_to_bytes(s: &str, max_bytes: usize) -> String {
         used += cl;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_with_marker;
+
+    #[test]
+    fn zero_cap() {
+        assert_eq!(truncate_with_marker("text", 0, "marker"), "");
+        assert_eq!(truncate_with_marker("text", 0, ""), "");
+    }
+
+    #[test]
+    fn marker_reaches_or_exceeds_cap() {
+        assert_eq!(truncate_with_marker("text", 3, "marker"), "mar");
+        assert_eq!(truncate_with_marker("text", 6, "marker"), "marker");
+    }
+
+    #[test]
+    fn utf8_text_preserves_whole_characters_and_marker() {
+        assert_eq!(truncate_with_marker("aé🦀z", 8, "…"), "aé…");
+        assert_eq!(truncate_with_marker("aé🦀z", 10, "…"), "aé🦀…");
+    }
+
+    #[test]
+    fn utf8_marker_is_truncated_only_at_character_boundaries() {
+        assert_eq!(truncate_with_marker("text", 2, "…🦀"), "");
+        assert_eq!(truncate_with_marker("text", 6, "…🦀"), "…");
+        assert_eq!(truncate_with_marker("text", 7, "…🦀"), "…🦀");
+    }
+
+    #[test]
+    fn short_or_empty_text_still_gets_marker() {
+        assert_eq!(truncate_with_marker("hi", 10, "!"), "hi!");
+        assert_eq!(truncate_with_marker("", 10, "!"), "!");
+        assert_eq!(truncate_with_marker("hi", 3, "!"), "hi!");
+    }
+
+    #[test]
+    fn empty_marker_only_truncates_text() {
+        assert_eq!(truncate_with_marker("aé🦀", 4, ""), "aé");
+        assert_eq!(truncate_with_marker("hi", 10, ""), "hi");
+    }
 }

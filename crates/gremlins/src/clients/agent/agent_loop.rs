@@ -792,6 +792,7 @@ pub(crate) async fn run_agent_loop(
     let event_payload_id = ctx.params.gremlin_id.clone().unwrap_or_default();
     let mut tool_ctx = AgentLoopRuntime {
         cwd: cwd.clone(),
+        artifact_dir: ctx.params.artifact_dir.clone(),
         extra_env,
         base_env: ctx.params.base_env.clone(),
         sandbox,
@@ -1299,6 +1300,7 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
 pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     crate::clients::tools::AgentLoopRuntime {
         cwd: None,
+        artifact_dir: None,
         extra_env: None,
         base_env: None,
         sandbox: crate::clients::tools::SandboxMode::Roots(vec![]),
@@ -2347,6 +2349,50 @@ mod tests {
         let content = first_tool_result(&events);
         assert_contains(content, fixture.path.to_str().unwrap());
         assert_contains(content, "marker.txt");
+    }
+
+    #[tokio::test]
+    async fn loop_bash_spill_is_readable_on_next_turn() {
+        let mut env = crate::test_support::EnvGuard::lock();
+        env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
+        for allow_all in [false, true] {
+            let mut fixture = LoopFixture::new();
+            fixture.file("payload.txt", &"0123456789abcdef\n".repeat(40_000));
+            let artifacts = tempfile::tempdir().unwrap();
+            let spill = artifacts.path().join(".spill/bash-spill.txt");
+            assert!(!spill.starts_with(&fixture.path));
+            fixture.configure(|ctx| {
+                ctx.params.artifact_dir = Some(artifacts.path().to_path_buf());
+                ctx.params.allow_all = allow_all;
+            });
+            let result = fixture
+                .run(
+                    "produce output, read the spill, then finish",
+                    [
+                        scripted_turn([bash_call("spill", "cat payload.txt")]),
+                        scripted_turn([read_call("read-spill", &spill)]),
+                        finished_turn("done", "read spilled output"),
+                    ],
+                )
+                .await;
+            assert_eq!(result.exit_code, 0);
+            assert_summary(&result, "read spilled output");
+            let body = std::fs::read_to_string(&spill).unwrap();
+            assert!(body.len() > 500000);
+            assert!(!fixture.path.join(".spill").exists());
+            let requests = fixture.model.requests();
+            assert_eq!(requests.len(), 3);
+            let bash_results = request_tool_results(&requests[1]);
+            assert_eq!(bash_results.len(), 1);
+            assert!(bash_results[0].len() <= 1024);
+            assert_contains(&bash_results[0], "output exceeded 1024 bytes");
+            assert_contains(&bash_results[0], spill.to_str().unwrap());
+            assert_contains(&bash_results[0], "use Read to view it");
+            let read_results = request_tool_results(&requests[2]);
+            assert_eq!(read_results.len(), 2);
+            assert_eq!(read_results[0], bash_results[0]);
+            assert!(read_results[1].starts_with(&format!("1|{}", body.lines().next().unwrap())));
+        }
     }
 
     #[tokio::test]

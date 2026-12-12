@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
-use crate::clients::tools::util::{blocking_string, parse_args, req_str};
+use crate::clients::tools::util::{blocking_string, parse_args, req_str, truncate_with_marker};
 use crate::core::paths::{enforce, io_enforce, resolve};
 
 pub(crate) struct ReadTool;
@@ -142,7 +142,7 @@ fn read_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
     let keep = cap.saturating_sub(marker_overhead) as usize;
     if keep == 0 {
         let minimal = format!("\n[...truncated at {cap} bytes...]");
-        return truncate_to_bytes(&minimal, cap as usize);
+        return truncate_with_marker("", cap as usize, &minimal);
     }
     let mut trunc = String::with_capacity(cap as usize);
     let mut used = 0usize;
@@ -199,19 +199,4 @@ fn read_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
     }
     trunc.push_str(&marker);
     trunc
-}
-
-/// Truncate `s` to at most `max_bytes`, never splitting a UTF-8 codepoint.
-fn truncate_to_bytes(s: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(max_bytes);
-    let mut used = 0usize;
-    for c in s.chars() {
-        let cl = c.len_utf8();
-        if used + cl > max_bytes {
-            break;
-        }
-        out.push(c);
-        used += cl;
-    }
-    out
 }

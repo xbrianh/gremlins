@@ -3,7 +3,7 @@ use super::runtime::{AgentLoopRuntime, ToolOutcome};
 use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
 use super::tool_specs::always_available;
-use super::util::parse_args;
+use super::util::{parse_args, truncate_with_marker};
 use crate::clients::conversation::Conversation;
 use crate::clients::tools::util::req_str;
 use crate::core::paths::resolve;
@@ -91,24 +91,7 @@ pub(crate) fn cap_output(name: &str, output: String) -> String {
     }
     if cap > 0 && output.len() as u64 > cap {
         let marker = handler.output_marker(cap);
-        let marker_len = marker.len() as u64;
-        let keep = cap.saturating_sub(marker_len) as usize;
-        if keep == 0 {
-            super::util::truncate_to_bytes(&marker, cap as usize)
-        } else {
-            let mut trunc = String::with_capacity(cap as usize);
-            let mut used = 0usize;
-            for c in output.chars() {
-                let cl = c.len_utf8();
-                if used + cl > keep {
-                    break;
-                }
-                trunc.push(c);
-                used += cl;
-            }
-            trunc.push_str(&marker);
-            trunc
-        }
+        truncate_with_marker(&output, cap as usize, &marker)
     } else {
         output
     }
