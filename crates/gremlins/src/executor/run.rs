@@ -515,7 +515,7 @@ impl Gremlin {
         }
     }
 
-    /// Reap clients, fold subprocess cost into total, write terminal state.
+    /// Reap clients, emit projected usage, and write terminal state.
     async fn finish(&mut self, exit_code: i32) -> Result<(), RunError> {
         let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
@@ -529,22 +529,8 @@ impl Gremlin {
         let msg = format!("finished (exit_code={exit_code})");
         emit_corr_event(&corr, EventKind::info(msg));
         self.client.reap_all(self.id.as_str());
-        let mut total = self.client.total_cost_usd().unwrap_or(0.0);
-        let subprocess = self
-            .state
-            .read_str("subprocess_cost_usd")
-            .parse::<f64>()
-            .unwrap_or(0.0);
-        if subprocess.is_finite() && subprocess >= 0.0 {
-            total += subprocess;
-        }
-        if total > 0.0 {
-            let mut fields = Map::new();
-            fields.insert("total_cost_usd".into(), Value::from(total));
-            self.state.patch(&[], &fields);
-        }
 
-        // ── Emit final token usage with accumulated cost ─────
+        // ── Emit final token usage from projected state ─────
         {
             let tree = self.state.state_tree();
             let tu = tree.get("token_usage").and_then(|v| v.as_object());

@@ -181,29 +181,6 @@ struct CommandUsageBackend<'a> {
     agent_name: &'a str,
 }
 
-fn record_cmd_usage(
-    gremlin: &Gremlin,
-    corr_id: &crate::events::CorrId,
-    backend: CommandUsageBackend<'_>,
-    is_chat: bool,
-    completed: bool,
-    usage: &crate::clients::protocol::UsageStats,
-) {
-    if is_chat {
-        advance_session_chat_cmd_usage(gremlin, usage);
-    }
-    if let Some(usage) = crate::events::ModelCallUsage::stage_aggregate(
-        corr_id.stage_run_id().unwrap_or("unknown"),
-        backend.provider,
-        backend.model,
-        backend.agent_name,
-        completed,
-        usage,
-    ) {
-        emit_corr_event(corr_id, EventKind::ReportedAggregate { usage });
-    }
-}
-
 fn publish_cmd_aggregate(
     result: &Result<crate::clients::protocol::CompletedRun, ClientError>,
     partial_usage: &std::sync::Mutex<Option<crate::clients::protocol::UsageStats>>,
@@ -212,12 +189,23 @@ fn publish_cmd_aggregate(
     backend: CommandUsageBackend<'_>,
     is_chat: bool,
 ) {
-    let usage = match result {
-        Ok(completed) => completed.token_usage.clone(),
-        Err(_) => partial_usage.lock().unwrap().take(),
+    let (usage, cost_usd) = match result {
+        Ok(completed) => (completed.token_usage.clone(), completed.cost_usd),
+        Err(_) => (partial_usage.lock().unwrap().take(), None),
     };
-    if let Some(usage) = usage {
-        record_cmd_usage(gremlin, corr_id, backend, is_chat, result.is_ok(), &usage);
+    if let Some(usage) = usage.as_ref().filter(|_| is_chat) {
+        advance_session_chat_cmd_usage(gremlin, usage);
+    }
+    if let Some(usage) = crate::events::ModelCallUsage::stage_aggregate(
+        corr_id.stage_run_id().unwrap_or("unknown"),
+        backend.provider,
+        backend.model,
+        backend.agent_name,
+        result.is_ok(),
+        &usage.unwrap_or_default(),
+        cost_usd,
+    ) {
+        emit_corr_event(corr_id, EventKind::ReportedAggregate { usage });
     }
 }
 
@@ -844,7 +832,19 @@ mod tests {
             gremlin.state.store_handle(),
         )
         .unwrap();
-        record_cmd_usage(
+        publish_cmd_aggregate(
+            &Ok(crate::clients::protocol::CompletedRun {
+                exit_code: 0,
+                text_result: None,
+                summary: None,
+                cost_usd: None,
+                token_usage: Some(UsageStats {
+                    prompt_tokens: Some(17),
+                    ..Default::default()
+                }),
+                conversation: None,
+            }),
+            &Mutex::new(None),
             &gremlin,
             &CorrId::new()
                 .with_run(gremlin.id.as_str())
@@ -855,15 +855,6 @@ mod tests {
                 agent_name: "command",
             },
             false,
-            true,
-            &UsageStats {
-                prompt_tokens: Some(17),
-                completion_tokens: None,
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-                reasoning_tokens: None,
-                turns: 0,
-            },
         );
         assert!(collector
             .flush()
@@ -918,7 +909,20 @@ mod tests {
                     },
                 )
                 .unwrap();
-            record_cmd_usage(
+            publish_cmd_aggregate(
+                &Ok(crate::clients::protocol::CompletedRun {
+                    exit_code: 0,
+                    text_result: None,
+                    summary: None,
+                    cost_usd: None,
+                    token_usage: Some(UsageStats {
+                        prompt_tokens: Some(17),
+                        turns: 2,
+                        ..Default::default()
+                    }),
+                    conversation: None,
+                }),
+                &Mutex::new(None),
                 &gremlin,
                 &invocation.corr_id(),
                 CommandUsageBackend {
@@ -927,15 +931,6 @@ mod tests {
                     agent_name: "command",
                 },
                 is_chat,
-                true,
-                &UsageStats {
-                    prompt_tokens: Some(17),
-                    turns: 2,
-                    completion_tokens: None,
-                    cached_input_tokens: None,
-                    cache_creation_input_tokens: None,
-                    reasoning_tokens: None,
-                },
             );
             collector.flush().await.unwrap();
             assert_eq!(commits.load(Ordering::SeqCst), 1);

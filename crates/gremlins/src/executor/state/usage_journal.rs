@@ -30,6 +30,8 @@ pub(super) struct NativeJournal {
     #[serde(skip)]
     totals: BTreeMap<String, u64>,
     #[serde(skip)]
+    cost_usd: Option<f64>,
+    #[serde(skip)]
     stages: BTreeMap<(String, String), (String, BTreeMap<String, u64>)>,
 }
 
@@ -64,6 +66,16 @@ impl NativeJournal {
             }
             return Ok(false);
         }
+        let cost_usd = match record.usage.cost_usd {
+            Some(cost) => {
+                let total = self.cost_usd.unwrap_or_default() + cost;
+                if !total.is_finite() {
+                    return Err(StateError::Other("native usage cost overflow".into()));
+                }
+                Some(total)
+            }
+            None => self.cost_usd,
+        };
         let values = counters(record)?;
         let stage = self
             .stages
@@ -74,10 +86,15 @@ impl NativeJournal {
         }
         add(&mut stage.1, values.clone())?;
         add(&mut self.totals, values)?;
+        self.cost_usd = cost_usd;
         self.index
             .insert(record.usage.request_id.clone(), self.records.len());
         self.records.push(record.clone());
         Ok(true)
+    }
+
+    fn projected_cost(&self) -> Option<f64> {
+        self.cost_usd.filter(|cost| *cost > 0.0)
     }
 
     fn is_baseline_only(&self, record: Option<&UsageRecord>) -> bool {
@@ -189,6 +206,7 @@ fn load_checkpoint(
                     records: Vec::new(),
                     index: Default::default(),
                     totals: Default::default(),
+                    cost_usd: None,
                     stages: Default::default(),
                 },
                 Err(e) => return Err(e.into()),
@@ -384,6 +402,16 @@ fn update_baseline(
     Ok(())
 }
 
+fn apply_cost(state: &mut Map<String, Value>, cost: Option<f64>) -> Result<bool, StateError> {
+    match cost {
+        Some(cost) => {
+            let value = serde_json::to_value(cost)?;
+            Ok(state.insert("total_cost_usd".into(), value.clone()) != Some(value))
+        }
+        None => Ok(state.remove("total_cost_usd").is_some()),
+    }
+}
+
 fn project(
     sf: &Path,
     state: &mut Map<String, Value>,
@@ -412,6 +440,7 @@ fn project(
         durable_replace(&root.join(USAGE_CHECKPOINT), &serde_json::to_vec(journal)?)?;
     }
     durable_replace(&root.join(TOKEN_USAGE_JSONL), rows.as_bytes())?;
+    apply_cost(state, journal.projected_cost())?;
     state.insert("token_usage".into(), serde_json::to_value(total)?);
     state.insert(
         "native_accounting_projected".into(),
@@ -467,6 +496,9 @@ pub(super) fn persist_native_accounting(
     retire_legacy_files(root, &mut journal)?;
     // Baseline-only checkpoints preserve legacy formatting and absence of rows.
     if journal.is_baseline_only(record) {
+        if apply_cost(&mut state, journal.projected_cost())? {
+            durable_replace(sf, &serde_json::to_vec(&state)?)?;
+        }
         if !state.contains_key("token_usage") && !journal.baseline.is_empty() {
             state.insert(
                 "token_usage".into(),
@@ -521,6 +553,53 @@ pub(super) fn persist_native_accounting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_cost_projection(cost: Option<f64>, expected: Option<f64>) {
+        let mut journal: NativeJournal = serde_json::from_value(serde_json::json!({
+            "baseline": {},
+            "legacy_rows": "",
+            "records": [],
+        }))
+        .unwrap();
+        journal.cost_usd = cost;
+        assert_eq!(journal.projected_cost(), expected);
+
+        let mut state = serde_json::json!({"total_cost_usd": 99.0})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(apply_cost(&mut state, journal.projected_cost()).unwrap());
+        assert_eq!(
+            state.get("total_cost_usd"),
+            expected.map(Value::from).as_ref()
+        );
+        assert!(!apply_cost(&mut state, journal.projected_cost()).unwrap());
+
+        state.insert("total_cost_usd".into(), Value::from(99.0));
+        let dir = tempfile::tempdir().unwrap();
+        let sf = dir.path().join("state.json");
+        project(&sf, &mut state, &journal, false).unwrap();
+        let persisted = read_json_map(&sf).unwrap();
+        assert_eq!(
+            persisted.get("total_cost_usd"),
+            expected.map(Value::from).as_ref()
+        );
+    }
+
+    #[test]
+    fn positive_cost_is_projected() {
+        assert_cost_projection(Some(1.25), Some(1.25));
+    }
+
+    #[test]
+    fn zero_cost_is_not_projected() {
+        assert_cost_projection(Some(0.0), None);
+    }
+
+    #[test]
+    fn absent_cost_is_not_projected() {
+        assert_cost_projection(None, None);
+    }
 
     #[test]
     fn folding_advances_only_through_complete_lines() {

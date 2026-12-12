@@ -207,6 +207,9 @@ async fn native_children_charge_once_and_resume_replay_is_deduplicated() {
     assert!(records(&path)
         .iter()
         .all(|r| r.kind == UsageRecordKind::Request));
+    assert!(read_json(&path, "state.json")
+        .get("total_cost_usd")
+        .is_none());
     let journal = records(&path);
     assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
     let rows = std::fs::read(path.join("token_usage.jsonl")).unwrap();
@@ -555,7 +558,11 @@ async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
     }
 }
 
-struct Command;
+#[derive(Default)]
+struct Command {
+    cost: Option<f64>,
+    before: Option<Gate>,
+}
 #[async_trait::async_trait]
 impl Backend for Command {
     async fn run(
@@ -563,8 +570,13 @@ impl Backend for Command {
         _params: RunParams,
         _interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
+        if let Some(gate) = &self.before {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
         Ok(serde_json::from_value(json!({
             "exit_code": 0, "text_result": "finished",
+            "cost_usd": self.cost,
             "token_usage": { "prompt_tokens": 12, "completion_tokens": 2, "turns": 1 }
         }))
         .unwrap())
@@ -580,8 +592,8 @@ impl Backend for Command {
 #[tokio::test]
 async fn command_only_children_use_one_aggregate_each() {
     let (_sandbox, mut gremlin, stage) = fixture(group([
-        agent("a", Command, true),
-        agent("b", Command, true),
+        agent("a", Command::default(), true),
+        agent("b", Command::default(), true),
     ]))
     .await;
     run(&stage, &mut gremlin).await.unwrap();
@@ -597,6 +609,60 @@ async fn command_only_children_use_one_aggregate_each() {
     assert!(records(&path)
         .iter()
         .all(|r| r.kind == UsageRecordKind::ReportedAggregate));
+}
+
+#[tokio::test]
+async fn command_child_cost_is_live_before_join_and_not_doubled_at_join() {
+    let gate = Gate::default();
+    let (_sandbox, mut gremlin, stage) = fixture(group([
+        agent(
+            "a",
+            Command {
+                cost: Some(0.25),
+                before: None,
+            },
+            true,
+        ),
+        agent(
+            "b",
+            Command {
+                cost: Some(0.5),
+                before: Some(gate.clone()),
+            },
+            true,
+        ),
+    ]))
+    .await;
+    let path = gremlin.state.state_dir();
+    let id = gremlin.id.to_string();
+    let observe = async {
+        gate.reached.notified().await;
+        crate::executor::accounting_test_support::wait_for_projection(
+            "parallel live command cost",
+            &path,
+            1,
+            1,
+        )
+        .await;
+        assert_projection(&path, 12, &[("a", format!("{id}.group.1.a"))]);
+        assert_eq!(read_json(&path, "state.json")["total_cost_usd"], 0.25);
+        gate.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(run(&stage, &mut gremlin), observe)
+    })
+    .await
+    .expect("parallel command cost observation stalled");
+    result.unwrap();
+    assert_projection(
+        &path,
+        24,
+        &[
+            ("a", format!("{id}.group.1.a")),
+            ("b", format!("{id}.group.1.b")),
+        ],
+    );
+    assert_eq!(read_json(&path, "state.json")["total_cost_usd"], 0.75);
 }
 
 #[tokio::test]

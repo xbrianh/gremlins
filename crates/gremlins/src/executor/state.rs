@@ -411,8 +411,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Create the `finished` marker and patch terminal fields.
     fn write_terminal_state(&self, exit_code: i32);
 
-    fn add_subprocess_cost(&self, amount: f64);
-
     // --- artifact registry ---
 
     /// Return the data URI (storage path or external URI) bound to `key`.
@@ -1610,23 +1608,6 @@ impl StateStore for FileSystemStateStore {
         serde_json::from_str(&std::fs::read_to_string(bail_path).ok()?).ok()
     }
 
-    fn add_subprocess_cost(&self, amount: f64) {
-        if amount == 0.0 || !amount.is_finite() || amount < 0.0 {
-            return;
-        }
-        let sf = self.state_file();
-        if !sf.exists() {
-            return;
-        }
-        let _ = locked_update(&sf, move |data| {
-            let current = data
-                .get("subprocess_cost_usd")
-                .map(as_i64_f64)
-                .unwrap_or(0.0);
-            data.insert("subprocess_cost_usd".into(), Value::from(current + amount));
-        });
-    }
-
     fn write_terminal_state(&self, exit_code: i32) {
         let mut fields = Map::new();
         fields.insert(
@@ -2204,7 +2185,6 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn native_accounting_event(&self, record: &super::accounting::UsageRecord, line: &[u8]) -> Result<(), StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
-    delegate!(inner, fn add_subprocess_cost(&self, amount: f64));
 
     // --- artifact methods: check key, then delegate ---
 
@@ -2452,7 +2432,6 @@ impl StateData {
     }
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
     delegate!(pub store, fn clear_stage_error(&self, attempt: &str));
-    delegate!(pub store, fn add_subprocess_cost(&self, amount: f64));
     delegate!(pub store, fn patch_parallel_attempt(&self, child_key: &str, attempt: &str));
 
     delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
@@ -3045,14 +3024,6 @@ fn write_bail_atomically(state_dir: &Path, bail_path: &Path, attempt: &str, payl
     let _ = std::fs::remove_file(&tmp);
 }
 
-fn as_i64_f64(v: &Value) -> f64 {
-    match v {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        Value::String(s) => s.parse().unwrap_or(0.0),
-        _ => 0.0,
-    }
-}
-
 /// Recursively copy `src` into `dst`, creating directories as needed.
 /// Symlinks are recreated as symlinks (not followed).
 fn copy_dir_sync(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
@@ -3362,21 +3333,6 @@ mod tests {
             let usage = raw.get("token_usage").unwrap().as_object().unwrap();
             assert_eq!(usage.get("prompt_tokens").unwrap(), 8);
             assert_eq!(usage.get("turns").unwrap(), 2);
-        });
-    }
-
-    #[test]
-    fn subprocess_cost_accumulates_and_validates() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.add_subprocess_cost(0.25);
-            d.add_subprocess_cost(0.5);
-            d.add_subprocess_cost(-1.0);
-            d.add_subprocess_cost(f64::NAN);
-            d.add_subprocess_cost(0.0);
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("subprocess_cost_usd").unwrap(), 0.75);
         });
     }
 
@@ -4510,9 +4466,6 @@ mod tests {
                 unimplemented!()
             }
             fn write_terminal_state(&self, _exit_code: i32) {
-                unimplemented!()
-            }
-            fn add_subprocess_cost(&self, _amount: f64) {
                 unimplemented!()
             }
             async fn data_uri(&self, _key: &str) -> Result<String, MissingArtifact> {

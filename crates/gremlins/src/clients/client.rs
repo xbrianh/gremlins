@@ -203,14 +203,6 @@ impl Client {
         }
     }
 
-    /// Cumulative spend reported by the backend, when it can report one and
-    /// when it has been built at all.
-    pub fn total_cost_usd(&self) -> Option<f64> {
-        let spec = self.to_string();
-        let pool = backend_pool().lock().expect("backend pool poisoned");
-        pool.get(&spec).and_then(|b| b.total_cost_usd())
-    }
-
     /// The model half of the spec, after any parameter suffix was stripped.
     pub fn model(&self) -> &str {
         self.uri.model()

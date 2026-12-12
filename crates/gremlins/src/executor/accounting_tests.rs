@@ -63,7 +63,99 @@ impl<T: StateStore + ?Sized> AccountingEventFixture for T {}
 
 fn aggregate_usage(value: Value, completed: bool) -> Option<ModelCallUsage> {
     let usage: UsageStats = serde_json::from_value(value).unwrap();
-    ModelCallUsage::stage_aggregate("execution", "provider", "model", "agent", completed, &usage)
+    ModelCallUsage::stage_aggregate(
+        "execution",
+        "provider",
+        "model",
+        "agent",
+        completed,
+        &usage,
+        None,
+    )
+}
+
+#[test]
+fn cost_overflow_preserves_accepted_accounting_and_recovery() {
+    let (dir, store) = seed(json!({}));
+    let mut first = record("cost-run", "first", "first:aggregate", 10);
+    first.kind = UsageRecordKind::ReportedAggregate;
+    first.usage.cost_usd = Some(1e308);
+    store.account_event(&first).unwrap();
+    // A duplicate must be deduplicated before attempting to sum its cost.
+    store.account_event(&first).unwrap();
+    let state = read_json(dir.path(), "state.json");
+    assert_eq!(state["total_cost_usd"], 1e308);
+    let checkpoint = std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap();
+    let log = std::fs::read(dir.path().join("log")).unwrap();
+    let usage_rows = std::fs::read(dir.path().join("token_usage.jsonl")).unwrap();
+
+    let mut second = record("cost-run", "second", "second:aggregate", 20);
+    second.kind = UsageRecordKind::ReportedAggregate;
+    second.usage.cost_usd = Some(1e308);
+    let error = store.account_event(&second).unwrap_err();
+    assert!(
+        matches!(error, super::super::state::StateError::Other(ref message)
+        if message == "native usage cost overflow")
+    );
+    assert_eq!(read_json(dir.path(), "state.json"), state);
+    assert_eq!(
+        std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
+        checkpoint
+    );
+    assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+    assert_eq!(
+        std::fs::read(dir.path().join("token_usage.jsonl")).unwrap(),
+        usage_rows
+    );
+
+    // The rejected request remains available for a valid retry.
+    second.usage.cost_usd = Some(0.0);
+    store.account_event(&second).unwrap();
+    assert_eq!(totals(dir.path())["prompt_tokens"], 30);
+    drop(store);
+    let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    reopened.recover_native_accounting().unwrap();
+    assert_eq!(read_json(dir.path(), "state.json")["total_cost_usd"], 1e308);
+    assert_eq!(checkpoint_records(dir.path()), 2);
+}
+
+#[test]
+fn cost_projection_replays_log_and_never_writes_zero() {
+    for cost in [0.0, 0.5] {
+        let (dir, store) = seed(json!({"total_cost_usd": 99.0}));
+        store.recover_native_accounting().unwrap();
+        let mut entry = record("cost-run", "execution", "execution:aggregate", 0);
+        entry.kind = UsageRecordKind::ReportedAggregate;
+        entry.usage = ModelCallUsage::stage_aggregate(
+            "execution",
+            "cmd",
+            "model",
+            "agent",
+            true,
+            &serde_json::from_value(json!({"turns": 0})).unwrap(),
+            Some(cost),
+        )
+        .unwrap();
+        // Recover an accepted event beyond the last checkpoint, not its cached projection.
+        std::fs::write(dir.path().join("log"), log_line(&entry)).unwrap();
+        drop(store);
+        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        for _ in 0..2 {
+            reopened.recover_native_accounting().unwrap();
+            let state = read_json(dir.path(), "state.json");
+            if cost == 0.0 {
+                assert!(state.get("total_cost_usd").is_none());
+            } else {
+                assert_eq!(state["total_cost_usd"], cost);
+            }
+        }
+    }
+    let native = record("native", "execution", "request", 10);
+    assert_eq!(native.usage.cost_usd, None);
+    assert!(serde_json::to_value(native.usage)
+        .unwrap()
+        .get("cost_usd")
+        .is_none());
 }
 
 #[tokio::test]
@@ -311,6 +403,7 @@ fn stage_aggregate_preserves_metadata_completion_and_usage() {
             "agent-name",
             completed,
             &usage,
+            None,
         )
         .unwrap();
         assert_eq!(aggregate.request_id, "stage-run:aggregate");
@@ -534,7 +627,6 @@ impl StateStore for LegacyStore {
         fn record_stage_error(&self, class: &str, detail: &str);
         fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
         fn write_terminal_state(&self, exit_code: i32);
-        fn add_subprocess_cost(&self, amount: f64);
         fn as_any(&self) -> Option<&dyn std::any::Any>;
     }
 

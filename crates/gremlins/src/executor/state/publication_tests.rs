@@ -144,7 +144,6 @@ impl StateStore for MemoryStore {
     fn record_stage_error(&self, _: &str, _: &str) {}
     fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
     fn write_terminal_state(&self, _: i32) {}
-    fn add_subprocess_cost(&self, _: f64) {}
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
         Err(MissingArtifact { key: key.into() })
     }

@@ -32,6 +32,7 @@ impl ModelCallUsage {
         agent: &str,
         completed: bool,
         usage: &UsageStats,
+        cost_usd: Option<f64>,
     ) -> Option<Self> {
         let reported = [
             usage.prompt_tokens,
@@ -42,7 +43,8 @@ impl ModelCallUsage {
         ]
         .iter()
         .any(|tokens| tokens.is_some());
-        if !reported && usage.turns == 0 {
+        let cost_usd = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);
+        if !reported && usage.turns == 0 && cost_usd.is_none() {
             return None;
         }
         Some(Self {
@@ -53,6 +55,7 @@ impl ModelCallUsage {
             agent_id: agent.into(),
             reported,
             completed,
+            cost_usd,
             raw: serde_json::Value::Null,
             usage: usage.clone(),
         })

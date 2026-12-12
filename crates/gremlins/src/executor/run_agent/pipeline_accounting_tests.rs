@@ -14,6 +14,122 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
+#[test]
+fn stage_aggregate_sanitizes_cost_without_inventing_tokens() {
+    let usage: UsageStats = serde_json::from_value(serde_json::json!({"turns": 0})).unwrap();
+    for cost in [
+        None,
+        Some(-0.5),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+    ] {
+        assert!(crate::events::ModelCallUsage::stage_aggregate(
+            "stage", "cmd", "model", "agent", true, &usage, cost,
+        )
+        .is_none());
+        let with_tokens = command_usage(1, 1);
+        let aggregate = crate::events::ModelCallUsage::stage_aggregate(
+            "stage",
+            "cmd",
+            "model",
+            "agent",
+            true,
+            &with_tokens,
+            cost,
+        )
+        .unwrap();
+        assert_eq!(aggregate.cost_usd, None);
+        assert!(aggregate.reported);
+    }
+    for cost in [0.0, 0.5] {
+        let aggregate = crate::events::ModelCallUsage::stage_aggregate(
+            "stage",
+            "cmd",
+            "model",
+            "agent",
+            true,
+            &usage,
+            Some(cost),
+        )
+        .unwrap();
+        assert_eq!(aggregate.cost_usd, Some(cost));
+        assert!(!aggregate.reported);
+        assert_eq!(
+            serde_json::to_value(&aggregate.usage).unwrap(),
+            serde_json::json!({"turns": 0})
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_command_stream_json_cost_only_and_plain_text_without_usage() {
+    use crate::clients::backends::cmd::CmdBackend;
+    use crate::executor::accounting_test_support::{records, usage_rows};
+    use crate::executor::state::{FileSystemStateStore, StateStore};
+
+    for stream_json in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.sh");
+        let output = if stream_json {
+            r#"{"type":"result","subtype":"success","result":"finished","total_cost_usd":0.5}"#
+        } else {
+            "finished"
+        };
+        std::fs::write(&script, format!("printf '%s\\n' '{output}'\n")).unwrap();
+        let command = format!(
+            "sh -c 'sh \"$0\"' '{}' {}",
+            script.display(),
+            if stream_json {
+                "--output-format stream-json"
+            } else {
+                ""
+            },
+        );
+        let spec = format!("cmd/real-cost-{stream_json}");
+        install_test_backend(
+            &ModelURI::parse(&spec).unwrap().to_string(),
+            Arc::new(CmdBackend::new(&command).unwrap()),
+        );
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", &spec)])
+            .model(&spec)
+            .build();
+        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        let path = gremlin.state.state_dir();
+        let journal = records(&path);
+        if stream_json {
+            assert_eq!(journal.len(), 1);
+            let usage = &journal[0].usage;
+            assert_eq!(usage.cost_usd, Some(0.5));
+            assert!(!usage.reported);
+            assert!(usage.completed);
+            assert_eq!(
+                serde_json::to_value(&usage.usage).unwrap(),
+                serde_json::json!({"turns": 0})
+            );
+            assert_eq!(usage_rows(&path).len(), 1);
+        } else {
+            assert!(journal.is_empty());
+            assert!(!path.join("token_usage.jsonl").exists());
+        }
+        let rows = std::fs::read(path.join("token_usage.jsonl")).ok();
+        drop(gremlin);
+        let reopened = FileSystemStateStore::from_path(path.clone());
+        for _ in 0..2 {
+            reopened.recover_native_accounting().unwrap();
+            assert_eq!(std::fs::read(path.join("token_usage.jsonl")).ok(), rows);
+            assert_eq!(records(&path).len(), journal.len());
+            let state = crate::executor::accounting_test_support::read_json(&path, "state.json");
+            if stream_json {
+                assert_eq!(state["total_cost_usd"], 0.5);
+            } else {
+                assert!(state.get("total_cost_usd").is_none());
+            }
+        }
+    }
+}
+
 static COMMAND_FLUSH_HOOKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Notify>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -61,7 +177,8 @@ impl Backend for ReplayBackend {
             Ok(serde_json::from_value(serde_json::json!({
                 "exit_code": 0,
                 "text_result": "finished",
-                "token_usage": usage
+                "token_usage": usage,
+                "cost_usd": 0.5
             }))
             .unwrap())
         } else {
@@ -182,12 +299,23 @@ async fn replay_stage_event(command: bool, conflict: bool) {
         let before = read_json(&path, "state.json")["token_usage"].clone();
         assert_eq!(before["prompt_tokens"], 120);
         assert_eq!(records(&path).len(), 1);
+        let state = read_json(&path, "state.json");
+        let status = crate::executor::gremlin::GremlinStatus::from_tree(
+            &id,
+            state.as_object().unwrap(),
+            path.clone(),
+        );
+        assert_eq!(status.usage.cost_usd, command.then_some(0.5));
         let rows = std::fs::read(path.join("token_usage.jsonl")).unwrap();
         let mut replay = original.kind().clone();
         if conflict {
             match &mut replay {
                 EventKind::ModelCallUsage { usage } | EventKind::ReportedAggregate { usage } => {
-                    usage.usage.prompt_tokens = Some(999);
+                    if command {
+                        usage.cost_usd = Some(0.7);
+                    } else {
+                        usage.usage.prompt_tokens = Some(999);
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -236,8 +364,15 @@ async fn replay_stage_event(command: bool, conflict: bool) {
             journal[0].usage.request_id,
             format!("{stage_run_id}:aggregate")
         );
+        assert_eq!(journal[0].usage.cost_usd, Some(0.5));
     }
-    assert_eq!(read_json(&path, "state.json")["token_usage"], before);
+    let state = read_json(&path, "state.json");
+    assert_eq!(state["token_usage"], before);
+    if command {
+        assert_eq!(state["total_cost_usd"], 0.5);
+    } else {
+        assert!(state.get("total_cost_usd").is_none());
+    }
     assert_eq!(std::fs::read(path.join("token_usage.jsonl")).unwrap(), rows);
     let rows = usage_rows(&path);
     assert_eq!(rows.len(), 1);
@@ -418,7 +553,7 @@ impl Backend for CommandBackend {
                     last_prompt_tokens: usage.prompt_tokens,
                     last_cached_input_tokens: usage.cached_input_tokens,
                     usage,
-                    cost_usd: None,
+                    cost_usd: Some(9.0),
                 },
             );
         }
@@ -431,7 +566,8 @@ impl Backend for CommandBackend {
         Ok(serde_json::from_value(serde_json::json!({
             "exit_code": 0,
             "text_result": "finished",
-            "token_usage": command_usage(120, 4)
+            "token_usage": command_usage(120, 4),
+            "cost_usd": 0.5
         }))
         .unwrap())
     }
@@ -488,6 +624,10 @@ fn assert_command_journal(
     assert_eq!(record.usage.request_kind, "stage_aggregate");
     assert_eq!(record.usage.agent_id, "A");
     assert_eq!(record.usage.completed, !backend.fail);
+    assert_eq!(
+        record.usage.cost_usd,
+        if backend.fail { None } else { Some(0.5) }
+    );
     assert!(record.usage.raw.is_null());
     assert_eq!(record.usage.usage.prompt_tokens, Some(tokens));
     assert_eq!(record.usage.usage.turns, turns);

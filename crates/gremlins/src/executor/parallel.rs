@@ -600,15 +600,6 @@ pub(crate) async fn run_parallel(
         }
     }
 
-    // --- Aggregate child costs ---
-    log::debug!(
-        "parallel group {group_name}: aggregating costs from {} children",
-        child_results.len()
-    );
-    for outcome in &child_results {
-        aggregate_child_costs(gremlin, outcome);
-    }
-
     // --- Mark children done ---
     for outcome in &child_results {
         if !failed_names.contains(&outcome.child_name) {
@@ -672,25 +663,6 @@ async fn merge_child_artifacts(
         .map_err(|e| RunError::Message(format!("artifact merge failed: {e}")))?;
 
     Ok(())
-}
-
-/// Fold subprocess cost; token usage is captured live by accounting.
-fn aggregate_child_costs(gremlin: &mut Gremlin, outcome: &ChildOutcome) {
-    let child_gremlin = match &outcome.gremlin {
-        Some(g) => g,
-        None => return,
-    };
-    let tree = child_gremlin.state.state_tree();
-    if tree.is_empty() {
-        return;
-    }
-
-    // Subprocess cost.
-    if let Some(cost) = tree.get("subprocess_cost_usd") {
-        if let Some(n) = cost.as_f64() {
-            gremlin.state.add_subprocess_cost(n);
-        }
-    }
 }
 
 /// Remove everything a child owns (state and workspace).

@@ -215,11 +215,6 @@ pub trait Backend: Send + Sync {
         Ok(self.build_model(spec))
     }
 
-    /// Total cost in USD for this session, if tracked.
-    fn total_cost_usd(&self) -> Option<f64> {
-        None
-    }
-
     fn resolve_params(_raw: &IndexMap<String, String>) -> Result<ResolvedParams, String>
     where
         Self: Sized,

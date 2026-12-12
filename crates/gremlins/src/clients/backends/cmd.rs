@@ -687,10 +687,6 @@ impl Backend for CmdBackend {
         None
     }
 
-    fn total_cost_usd(&self) -> Option<f64> {
-        None
-    }
-
     fn resolve_params(_raw: &indexmap::IndexMap<String, String>) -> Result<ResolvedParams, String> {
         // A command backend never receives extra params — its model *is* the
         // shell command, so the resolver returns the empty default.

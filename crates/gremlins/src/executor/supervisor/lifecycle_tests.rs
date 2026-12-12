@@ -84,6 +84,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 agent_id: "agent".into(),
                 reported: true,
                 completed: true,
+                cost_usd: None,
                 raw: serde_json::json!({"tokens": 13}),
                 usage: usage(),
             },

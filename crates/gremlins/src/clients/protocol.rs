@@ -5,6 +5,19 @@ use rig_core::completion::Message;
 
 pub use crate::events::{add_opt, TurnStats, UsageStats};
 
+#[cfg(test)]
+mod tests {
+    use super::UsageStats;
+
+    #[test]
+    fn default_usage_serializes_only_zero_turns() {
+        assert_eq!(
+            serde_json::to_string(&UsageStats::default()).unwrap(),
+            r#"{"turns":0}"#
+        );
+    }
+}
+
 /// A signed compaction block from the Anthropic on-demand compaction API
 /// (`compact-2026-09-04`). Round-tripped verbatim in subsequent requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]

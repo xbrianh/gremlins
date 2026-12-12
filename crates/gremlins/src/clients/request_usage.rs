@@ -29,6 +29,7 @@ impl RequestUsage {
                 request_kind: String::new(),
                 reported: false,
                 completed: false,
+                cost_usd: None,
                 raw: serde_json::Value::Null,
                 usage: super::usage_normalize::normalize(&Usage::default(), false),
             }),

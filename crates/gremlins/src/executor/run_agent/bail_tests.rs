@@ -54,6 +54,7 @@ impl Backend for BailBackend {
                     request_kind: String::new(),
                     reported: true,
                     completed: false,
+                    cost_usd: None,
                     raw: serde_json::json!({}),
                     usage: UsageStats {
                         turns: 0,
