@@ -17,6 +17,10 @@ use tokio::sync::Notify;
 
 pub(crate) enum Step {
     Events(Vec<Event>),
+    HttpError {
+        status: http::StatusCode,
+        body: String,
+    },
     WaitBeforeOpen {
         started: Arc<Notify>,
         release: Arc<Notify>,
@@ -75,6 +79,14 @@ where
             state.requests.push(request);
             steps
         };
+        if matches!(steps.first(), Some(Step::HttpError { .. })) {
+            let Step::HttpError { status, body } = steps.remove(0) else {
+                unreachable!()
+            };
+            return Opening::new(
+                async move { Err(ProviderError::from_http_response(status, body)) },
+            );
+        }
         let before_open = if matches!(steps.first(), Some(Step::WaitBeforeOpen { .. })) {
             Some(steps.remove(0))
         } else {
@@ -84,6 +96,9 @@ where
             .then(|step| async move {
                 match step {
                     Step::Events(events) => events,
+                    Step::HttpError { .. } => {
+                        panic!("HttpError must be the first step of a turn")
+                    }
                     Step::WaitBeforeOpen { .. } => {
                         panic!("WaitBeforeOpen must be the first step of a turn")
                     }

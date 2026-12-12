@@ -72,8 +72,11 @@ pub(crate) type ErrorClassifier = fn(ProviderError) -> ClientError;
 pub(crate) fn default_classify(err: ProviderError) -> ClientError {
     if let Some(status) = err.provider_response_status() {
         let code = status.as_u16();
-        // Only retry 5xx and 429.
-        if (500..600).contains(&code) || code == 429 {
+        // Some providers wrap an overloaded authentication service in a 401.
+        if (500..600).contains(&code)
+            || code == 429
+            || (code == 401 && authentication_check_is_transient(&err.to_string()))
+        {
             return ClientError::ApiServerError {
                 message: err.to_string(),
             };
@@ -90,12 +93,92 @@ pub(crate) fn default_classify(err: ProviderError) -> ClientError {
     }
 }
 
+fn authentication_check_is_transient(message: &str) -> bool {
+    message
+        .split("authentication failed (status=")
+        .skip(1)
+        .any(|suffix| {
+            let Some((code, _)) = suffix.split_once(')') else {
+                return false;
+            };
+            code.len() == 3
+                && code.bytes().all(|byte| byte.is_ascii_digit())
+                && matches!(code.parse::<u16>(), Ok(429 | 500..=599))
+        })
+}
+
 /// Classify a provider error and report whether it is retryable at the turn
-/// boundary (429 / 5xx / no-HTTP-status mid-stream drops). Reuses the same
-/// `default_classify` (or the caller-supplied classifier) used for the
+/// boundary (429 / 5xx / transient auth-service failures / no-status drops).
+/// Reuses `default_classify` (or the caller-supplied classifier) used for the
 /// terminal error path, so the retry decision stays consistent with what the
 /// backend would otherwise surface.
 pub(crate) fn is_retryable(err: &ProviderError, classify_error: Option<ErrorClassifier>) -> bool {
     let classify = classify_error.unwrap_or(default_classify);
     matches!(classify(err.clone()), ClientError::ApiServerError { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::StatusCode;
+
+    fn authentication_failure(code: &str) -> String {
+        serde_json::json!({
+            "error": {
+                "code": null,
+                "message": format!(
+                    "authentication failed (status={code}): {{\"error\":\"Too many concurrent requests\"}}"
+                ),
+                "type": "authentication_error"
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn default_classify_retries_transient_authentication_checks() {
+        for code in ["429", "500", "503", "599"] {
+            let err = ProviderError::from_http_response(
+                StatusCode::UNAUTHORIZED,
+                authentication_failure(code),
+            );
+            let expected = err.to_string();
+            assert!(
+                matches!(
+                    default_classify(err),
+                    ClientError::ApiServerError { message } if message == expected
+                ),
+                "upstream status {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_classify_keeps_other_authentication_errors_fatal() {
+        let mut cases = vec![
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"invalid token"}"#.into(),
+            ),
+            (StatusCode::FORBIDDEN, authentication_failure("503")),
+        ];
+        for code in ["401", "403", "499", "600", "50", "5030", "503x", " 503"] {
+            cases.push((StatusCode::UNAUTHORIZED, authentication_failure(code)));
+        }
+        cases.push((
+            StatusCode::UNAUTHORIZED,
+            "authentication failed (status=503".into(),
+        ));
+        for (status, body) in cases {
+            let err = ProviderError::from_http_response(status, body);
+            let expected = err.to_string();
+            assert!(
+                matches!(
+                    default_classify(err),
+                    ClientError::Runtime { message } if message == expected
+                ),
+                "{expected}"
+            );
+        }
+    }
 }
