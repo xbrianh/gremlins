@@ -1,5 +1,6 @@
 //! Native usage journal recovery, append barriers, and derived projections.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -34,6 +35,27 @@ pub(super) struct NativeJournal {
 
 impl NativeJournal {
     fn index_record(&mut self, record: &UsageRecord) -> Result<bool, StateError> {
+        let key = (
+            record.corr_id.run().unwrap_or_default().into(),
+            record.corr_id.stage_run_id().unwrap_or_default().into(),
+        );
+        let mut record = Cow::Borrowed(record);
+        if let Some((stored_path, _)) = self.stages.get(&key) {
+            let local_path = record
+                .corr_id
+                .stage()
+                .map(|stage| stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"));
+            // An execution may continue billing after upgrading from scoped labels.
+            // Keep its first label, but only accept a scope-prefix removal.
+            if local_path.as_deref() == Some(record.stage_path.as_str())
+                && stored_path
+                    .strip_suffix(record.stage_path.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+            {
+                record.to_mut().stage_path = stored_path.clone();
+            }
+        }
+        let record = record.as_ref();
         if let Some(index) = self.index.get(&record.usage.request_id) {
             if serde_json::to_value(&self.records[*index])? != serde_json::to_value(record)? {
                 return Err(StateError::AccountingConflict {
@@ -43,10 +65,6 @@ impl NativeJournal {
             return Ok(false);
         }
         let values = counters(record)?;
-        let key = (
-            record.corr_id.run().unwrap_or_default().into(),
-            record.corr_id.stage_run_id().unwrap_or_default().into(),
-        );
         let stage = self
             .stages
             .entry(key)
@@ -66,8 +84,8 @@ impl NativeJournal {
         record.is_none() && self.records.is_empty()
     }
 
-    fn fold_log(&mut self, path: &Path, own_run: Option<&str>) -> Result<(), StateError> {
-        let (records, offset) = fold_log_from(path, self.log_offset, own_run)?;
+    fn fold_log(&mut self, path: &Path) -> Result<(), StateError> {
+        let (records, offset) = fold_log_from(path, self.log_offset)?;
         for record in records {
             self.index_record(&record)?;
         }
@@ -196,11 +214,7 @@ fn load_checkpoint(
 }
 
 /// Fold complete lines only; the returned offset never includes an unfinished tail.
-fn fold_log_from(
-    path: &Path,
-    offset: u64,
-    own_run: Option<&str>,
-) -> Result<(Vec<UsageRecord>, u64), StateError> {
+fn fold_log_from(path: &Path, offset: u64) -> Result<(Vec<UsageRecord>, u64), StateError> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), offset)),
@@ -224,16 +238,11 @@ fn fold_log_from(
         }
         let stage_path = match parts.stage_path {
             Some(path) => path,
-            None if own_run.is_none() || parts.corr_id.run() == own_run => parts
+            None => parts
                 .corr_id
                 .stage()
                 .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?
                 .replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"),
-            None => {
-                return Err(StateError::Other(
-                    "missing accounting scope for descendant run".into(),
-                ))
-            }
         };
         records.push(UsageRecord {
             kind: parts.kind,
@@ -445,8 +454,7 @@ pub(super) fn persist_native_accounting(
         Some(journal) => journal,
         None => load_checkpoint(root, &state, initial, log_len)?,
     };
-    let own_run = state.get("id").and_then(Value::as_str).map(str::to_owned);
-    journal.fold_log(&log_path, own_run.as_deref())?;
+    journal.fold_log(&log_path)?;
     if initial {
         journal.migration_cleanup = ["native_accounting.json", "native_accounting.jsonl"]
             .into_iter()
@@ -493,7 +501,7 @@ pub(super) fn persist_native_accounting(
                 line.ok_or_else(|| StateError::Other("native usage missing log event".into()))?,
             )?;
             // Ordinary log writers may have appended since the previous complete boundary.
-            journal.fold_log(&log_path, own_run.as_deref())?;
+            journal.fold_log(&log_path)?;
         }
     }
     project(sf, &mut state, &journal, record.is_none() || initial)?;
@@ -519,10 +527,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(RUN_LOG_BLOB);
         std::fs::write(&path, b"invalid\n{}\nunfinished").unwrap();
-        let (records, offset) = fold_log_from(&path, 0, None).unwrap();
+        let (records, offset) = fold_log_from(&path, 0).unwrap();
         assert!(records.is_empty());
         assert_eq!(offset, 11);
-        let (records, next) = fold_log_from(&path, offset, None).unwrap();
+        let (records, next) = fold_log_from(&path, offset).unwrap();
         assert!(records.is_empty());
         assert_eq!(next, offset);
     }

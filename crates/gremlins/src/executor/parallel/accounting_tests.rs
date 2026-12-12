@@ -122,7 +122,8 @@ async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunErro
     .expect("parallel accounting stalled")
 }
 
-fn assert_projection(path: &std::path::Path, tokens: u64, paths: &[&str]) {
+fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, String)]) {
+    let paths: Vec<_> = expected.iter().map(|(path, _)| *path).collect();
     let journal = records(path);
     assert_eq!(
         journal.len(),
@@ -135,9 +136,9 @@ fn assert_projection(path: &std::path::Path, tokens: u64, paths: &[&str]) {
     );
     let mut actual: Vec<_> = journal.iter().map(|r| r.stage_path.as_str()).collect();
     actual.sort_unstable();
-    let mut expected = paths.to_vec();
-    expected.sort_unstable();
-    assert_eq!(actual, expected);
+    let mut expected_paths = paths.to_vec();
+    expected_paths.sort_unstable();
+    assert_eq!(actual, expected_paths);
     let rows = usage_rows(path);
     assert_eq!(rows.len(), paths.len(), "no legacy rows duplicated at join");
     assert_eq!(
@@ -154,6 +155,36 @@ fn assert_projection(path: &std::path::Path, tokens: u64, paths: &[&str]) {
     let mut dotted: Vec<_> = paths.iter().map(|p| p.replace('/', ".")).collect();
     dotted.sort();
     assert_eq!(row_paths, dotted);
+    let mut actual: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            assert!(row["stage_run_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()));
+            (
+                row["stage"].as_str().unwrap().to_owned(),
+                row["run_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    actual.sort();
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|(path, run)| (path.replace('/', "."), run.clone()))
+        .collect();
+    expected.sort();
+    assert_eq!(actual, expected);
+    let mut journal_ids: Vec<_> = journal
+        .iter()
+        .map(|record| {
+            (
+                record.stage_path.replace('/', "."),
+                record.corr_id.run().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    journal_ids.sort();
+    assert_eq!(journal_ids, expected);
 }
 
 #[tokio::test]
@@ -165,7 +196,14 @@ async fn native_children_charge_once_and_resume_replay_is_deduplicated() {
     .await;
     run(&stage, &mut gremlin).await.unwrap();
     let path = gremlin.state.state_dir();
-    assert_projection(&path, 30, &["group/a", "group/b"]);
+    assert_projection(
+        &path,
+        30,
+        &[
+            ("a", format!("{}.group.1.a", gremlin.id)),
+            ("b", format!("{}.group.1.b", gremlin.id)),
+        ],
+    );
     assert!(records(&path)
         .iter()
         .all(|r| r.kind == UsageRecordKind::Request));
@@ -191,7 +229,14 @@ async fn native_children_charge_once_and_resume_replay_is_deduplicated() {
             .native_accounting_event(record, line.as_bytes())
             .unwrap();
     }
-    assert_projection(&path, 30, &["group/a", "group/b"]);
+    assert_projection(
+        &path,
+        30,
+        &[
+            ("a", format!("{}.group.1.a", gremlin.id)),
+            ("b", format!("{}.group.1.b", gremlin.id)),
+        ],
+    );
     assert_eq!(std::fs::read(path.join("token_usage.jsonl")).unwrap(), rows);
 }
 
@@ -254,7 +299,9 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
     let rows = usage_rows(&path);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["prompt_tokens"], 10);
-    assert_eq!(rows[0]["stage"], "group.a");
+    assert_eq!(rows[0]["stage"], "a");
+    assert_eq!(rows[0]["run_id"], format!("{id}.group.1.a"));
+    assert!(rows[0]["stage_run_id"].as_str().is_some());
 }
 
 #[tokio::test]
@@ -305,7 +352,7 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
         result = run(&stage, &mut gremlin) => panic!("group finished before interruption: {result:?}"),
         () = interrupted => {}
     }
-    assert_projection(&path, 10, &["group/a"]);
+    assert_projection(&path, 10, &[("a", format!("{id}.group.1.a"))]);
     let original = records(&path)[0].clone();
     registry.stop_and_reap(&format!("{id}.group.1.a")).await;
     drop(gremlin);
@@ -326,12 +373,26 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     .expect("resumed parallel accounting gate stalled");
     result.unwrap();
     // The interrupted billed request and the new request are distinct charges.
-    assert_projection(&path, 20, &["group/a", "group/a"]);
+    assert_projection(
+        &path,
+        20,
+        &[
+            ("a", format!("{id}.group.1.a")),
+            ("a", format!("{id}.group.1.a")),
+        ],
+    );
     let journal = records(&path);
     assert_eq!(journal[0].usage.request_id, original.usage.request_id);
     assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
     run(&stage, &mut resumed).await.unwrap();
-    assert_projection(&path, 20, &["group/a", "group/a"]);
+    assert_projection(
+        &path,
+        20,
+        &[
+            ("a", format!("{id}.group.1.a")),
+            ("a", format!("{id}.group.1.a")),
+        ],
+    );
 }
 
 #[tokio::test]
@@ -347,6 +408,7 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
     )]))
     .await;
     let path = gremlin.state.state_dir();
+    let id = gremlin.id.to_string();
     let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = commits.clone();
     let corr = crate::events::CorrId::new().with_run(gremlin.id.as_str());
@@ -373,7 +435,7 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
             1,
         )
         .await;
-        assert_projection(&path, 10, &["group/a"]);
+        assert_projection(&path, 10, &[("a", format!("{id}.group.1.a"))]);
         crate::test_support::within(5, "parent usage commit before child release", async {
             while commits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -388,7 +450,7 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
     .await
     .expect("parallel accounting observation gate stalled");
     result.unwrap();
-    assert_projection(&path, 10, &["group/a"]);
+    assert_projection(&path, 10, &[("a", format!("{id}.group.1.a"))]);
 }
 
 #[tokio::test]
@@ -403,7 +465,11 @@ async fn failing_native_child_keeps_billed_usage_and_stage_row() {
     )]))
     .await;
     assert!(run(&stage, &mut gremlin).await.is_err());
-    assert_projection(&gremlin.state.state_dir(), 15, &["group/bad"]);
+    assert_projection(
+        &gremlin.state.state_dir(),
+        15,
+        &[("bad", format!("{}.group.1.bad", gremlin.id))],
+    );
 }
 
 #[tokio::test]
@@ -435,8 +501,58 @@ async fn nested_sequence_and_two_parallel_levels_preserve_structural_paths() {
     assert_projection(
         &gremlin.state.state_dir(),
         30,
-        &["outer/group/sequence/a", "outer/group/branch/inner/b"],
+        &[
+            ("sequence/a", format!("{}.group.1.sequence", gremlin.id)),
+            ("b", format!("{}.group.1.branch.inner.1.b", gremlin.id)),
+        ],
     );
+    let rows = usage_rows(&gremlin.state.state_dir());
+    for (stage, tokens) in [("sequence.a", 10), ("b", 20)] {
+        let row = rows.iter().find(|row| row["stage"] == stage).unwrap();
+        assert_eq!(row["prompt_tokens"], tokens);
+    }
+}
+
+#[tokio::test]
+async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
+    let sequence = |name, tokens| {
+        SequenceBuilder::new(name)
+            .stage(
+                ParallelBuilder::new("g")
+                    .stage(agent("c", native(tokens), false))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+    };
+    let outer = SequenceBuilder::new("outer")
+        .stage(sequence("left", 10))
+        .stage(sequence("right", 20))
+        .build()
+        .unwrap();
+    let (_sandbox, mut gremlin, stage) = fixture(outer).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::executor::run::run_stage(&stage, &mut gremlin),
+    )
+    .await
+    .expect("same-named parallel groups stalled")
+    .unwrap();
+    assert_projection(
+        &gremlin.state.state_dir(),
+        30,
+        &[
+            ("c", format!("{}.g.1.c", gremlin.id)),
+            ("c", format!("{}.g.2.c", gremlin.id)),
+        ],
+    );
+    let rows = usage_rows(&gremlin.state.state_dir());
+    for (ordinal, tokens) in [(1, 10), (2, 20)] {
+        let id = format!("{}.g.{ordinal}.c", gremlin.id);
+        let row = rows.iter().find(|row| row["run_id"] == id).unwrap();
+        assert_eq!(row["prompt_tokens"], tokens);
+    }
 }
 
 struct Command;
@@ -470,7 +586,14 @@ async fn command_only_children_use_one_aggregate_each() {
     .await;
     run(&stage, &mut gremlin).await.unwrap();
     let path = gremlin.state.state_dir();
-    assert_projection(&path, 24, &["group/a", "group/b"]);
+    assert_projection(
+        &path,
+        24,
+        &[
+            ("a", format!("{}.group.1.a", gremlin.id)),
+            ("b", format!("{}.group.1.b", gremlin.id)),
+        ],
+    );
     assert!(records(&path)
         .iter()
         .all(|r| r.kind == UsageRecordKind::ReportedAggregate));

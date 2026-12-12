@@ -26,7 +26,6 @@ use crate::clients::client::ModelURI;
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
-use crate::executor::accounting::AccountingCollector;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state::{BlobMode, StateStore};
@@ -288,9 +287,6 @@ pub(crate) async fn run_parallel(
 
         // Launch the child via the supervisor — it becomes a first-class
         // gremlin visible in `gremlins ls`.
-        // Registration fans out to all live ancestors, not just this Gremlin's
-        // collector, so keep this registry-wide operation on AccountingCollector.
-        AccountingCollector::register_child_run(gremlin.id.as_str(), &child_id, &usage_scope);
         let LaunchResult {
             state_rx,
             gremlin_rx,

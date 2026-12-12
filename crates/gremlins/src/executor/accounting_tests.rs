@@ -67,17 +67,12 @@ fn aggregate_usage(value: Value, completed: bool) -> Option<ModelCallUsage> {
 }
 
 #[tokio::test]
-async fn missing_intermediate_registration_does_not_truncate_ancestor_scope() {
-    let run = "gr-missing-intermediate";
-    let child = "gr-missing-intermediate.group.1.scout";
-    let nested = "gr-missing-intermediate.group.1.scout.inner.1.worker";
+async fn descendant_usage_is_journaled_and_committed_without_setup() {
+    let run = "gr-no-setup";
+    let nested = "gr-no-setup.group.1.scout.inner.1.worker";
     let (dir, store) = seed(json!({}));
-    let (child_dir, child_store) = seed(json!({}));
     let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
-    let own = AccountingCollector::start(child, Arc::new(child_store)).unwrap();
-
-    AccountingCollector::register_child_run(child, nested, "scout/inner");
-    assert!(collector.paths.descendant_scope(nested).is_none());
+    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     let request = record(nested, "execution", "nested-request", 10);
     emit_corr_event(
         &request.corr_id,
@@ -85,22 +80,23 @@ async fn missing_intermediate_registration_does_not_truncate_ancestor_scope() {
             usage: request.usage,
         },
     );
-
-    let error = collector.flush().await.unwrap_err().to_string();
-    assert!(error.contains("missing accounting scope for descendant run"));
-    assert!(!dir.path().join("token_usage.jsonl").exists());
-    own.flush().await.unwrap();
-    assert_eq!(
-        rows(child_dir.path())[0]["stage"],
-        "scout.inner.pipeline.agent"
-    );
-
-    AccountingCollector::register_child_run(run, child, "outer/group");
-    AccountingCollector::register_child_run(child, nested, "scout/inner");
-    assert_eq!(
-        collector.paths.descendant_scope(nested).as_deref(),
-        Some("outer/group/scout/inner")
-    );
+    collector.flush().await.unwrap();
+    let source = receiver.try_recv().unwrap();
+    let committed = receiver.try_recv().unwrap();
+    assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
+    assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+    assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
+    assert!(committed.seq() > source.seq());
+    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 10, "turns": 1}));
+    let projected = rows(dir.path());
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0]["run_id"], nested);
+    assert_eq!(projected[0]["stage"], "pipeline.agent");
+    let journal = read_json(dir.path(), "usage_checkpoint.json");
+    assert_eq!(checkpoint_records(dir.path()), 1);
+    assert_eq!(journal["records"][0]["stage_path"], "pipeline/agent");
+    let log = read_json(dir.path(), "log");
+    assert_eq!(log["accounting_stage_path"], "pipeline/agent");
 }
 
 #[tokio::test]
@@ -112,8 +108,6 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let (child_dir, child_store) = seed(json!({}));
     let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
     let own = AccountingCollector::start(child, Arc::new(child_store)).unwrap();
-    AccountingCollector::register_child_run(run, child, "outer/group");
-    AccountingCollector::register_child_run(child, nested, "scout/inner");
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     let request = record(child, "execution", "child-request", 10);
     emit_corr_event(
@@ -159,16 +153,13 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let projected = rows(dir.path());
     assert_eq!(projected.len(), 2);
     let child_row = projected.iter().find(|row| row["run_id"] == child).unwrap();
-    assert_eq!(child_row["stage"], "outer.group.pipeline.agent");
+    assert_eq!(child_row["stage"], "pipeline.agent");
     assert_eq!(child_row["stage_run_id"], "execution");
     let nested_row = projected
         .iter()
         .find(|row| row["run_id"] == nested)
         .unwrap();
-    assert_eq!(
-        nested_row["stage"],
-        "outer.group.scout.inner.pipeline.agent"
-    );
+    assert_eq!(nested_row["stage"], "pipeline.agent");
     assert_eq!(nested_row["stage_run_id"], "grandchild-execution");
     assert_eq!(checkpoint_records(dir.path()), 2);
     let logged: Vec<Value> = std::fs::read_to_string(dir.path().join("log"))
@@ -176,10 +167,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    for (source, path) in [
-        (child, "outer/group/pipeline/agent"),
-        (nested, "outer/group/scout/inner/pipeline/agent"),
-    ] {
+    for (source, path) in [(child, "pipeline/agent"), (nested, "pipeline/agent")] {
         let entry = logged
             .iter()
             .find(|entry| {
@@ -196,8 +184,6 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf())),
     )
     .unwrap();
-    AccountingCollector::register_child_run(run, child, "outer/group");
-    AccountingCollector::register_child_run(child, nested, "scout/inner");
     emit_corr_event(
         &request.corr_id,
         EventKind::ModelCallUsage {
@@ -227,8 +213,6 @@ async fn aggregate_overrides_are_isolated_by_source_run() {
     let right_run = format!("{run}.group.1.right");
     let left = AccountingCollector::start(&left_run, Arc::new(left_store)).unwrap();
     let right = AccountingCollector::start(&right_run, Arc::new(right_store)).unwrap();
-    AccountingCollector::register_child_run(run, &left_run, "outer/group");
-    AccountingCollector::register_child_run(run, &right_run, "outer/group");
     // All three runs deliberately reuse the same execution identity.
     parent.register_aggregate_stage_path("execution", "parent".into());
     left.register_aggregate_stage_path("execution", "left".into());
@@ -247,8 +231,8 @@ async fn aggregate_overrides_are_isolated_by_source_run() {
     let projected = rows(dir.path());
     for (source, path) in [
         (run, "parent"),
-        (left_run.as_str(), "outer.group.left"),
-        (right_run.as_str(), "outer.group.right"),
+        (left_run.as_str(), "left"),
+        (right_run.as_str(), "right"),
     ] {
         let row = projected
             .iter()
@@ -354,20 +338,17 @@ fn accounting_path_override_only_applies_to_valid_aggregate_identity() {
         .with_stage_run_id("execution");
     assert_eq!(
         paths
-            .resolve("path-test", &corr, UsageRecordKind::ReportedAggregate)
+            .resolve(&corr, UsageRecordKind::ReportedAggregate)
             .unwrap(),
         "legacy/path"
     );
     assert_eq!(
-        paths
-            .resolve("path-test", &corr, UsageRecordKind::Request)
-            .unwrap(),
+        paths.resolve(&corr, UsageRecordKind::Request).unwrap(),
         "pipeline/agent"
     );
     for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
         assert!(paths
             .resolve(
-                "path-test",
                 &CorrId::new()
                     .with_run("path-test")
                     .with_stage_run_id("execution"),
@@ -376,7 +357,6 @@ fn accounting_path_override_only_applies_to_valid_aggregate_identity() {
             .is_err());
         assert!(paths
             .resolve(
-                "path-test",
                 &CorrId::new()
                     .with_run("path-test")
                     .with_stage("pipeline.agent"),
@@ -390,11 +370,7 @@ fn accounting_path_override_only_applies_to_valid_aggregate_identity() {
         .with_stage_run_id("other-execution");
     assert_eq!(
         paths
-            .resolve(
-                "path-test",
-                &unregistered,
-                UsageRecordKind::ReportedAggregate
-            )
+            .resolve(&unregistered, UsageRecordKind::ReportedAggregate)
             .unwrap(),
         "pipeline/agent"
     );
@@ -826,13 +802,12 @@ fn log_line(entry: &UsageRecord) -> Vec<u8> {
 }
 
 #[test]
-fn recovery_requires_stored_paths_for_descendants_but_not_own_run() {
+fn recovery_derives_absent_paths_for_own_and_descendant_usage() {
     for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
         for source in ["parent", "parent.child"] {
             let initial = json!({"id": "parent", "cmd": "keep"});
             let (dir, store) = seed(initial.clone());
             store.recover_native_accounting().unwrap();
-            let checkpoint = std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap();
             let mut pending = record(source, "execution", "pending", 9);
             pending.kind = kind;
             let mut value: Value = serde_json::from_slice(&log_line(&pending)).unwrap();
@@ -844,29 +819,142 @@ fn recovery_requires_stored_paths_for_descendants_but_not_own_run() {
             std::fs::write(dir.path().join("log"), &log).unwrap();
             for _ in 0..2 {
                 let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-                let result = reopened.recover_native_accounting();
-                if source == "parent" {
-                    result.unwrap();
-                    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-                    assert_eq!(rows(dir.path())[0]["stage"], "pipeline.agent");
-                    assert_eq!(checkpoint_records(dir.path()), 1);
-                } else {
-                    assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("missing accounting scope"));
-                    assert_eq!(read_json(dir.path(), "state.json"), initial);
-                    assert!(!dir.path().join("token_usage.jsonl").exists());
-                    assert_eq!(
-                        std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
-                        checkpoint
-                    );
-                }
+                reopened.recover_native_accounting().unwrap();
+                assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
+                assert_eq!(rows(dir.path())[0]["stage"], "pipeline.agent");
+                assert_eq!(rows(dir.path())[0]["run_id"], source);
+                assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+                assert_eq!(checkpoint_records(dir.path()), 1);
+                assert_eq!(
+                    read_json(dir.path(), "usage_checkpoint.json")["records"][0]["stage_path"],
+                    "pipeline/agent"
+                );
                 assert_eq!(
                     std::fs::read_to_string(dir.path().join("log")).unwrap(),
                     log
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn recovery_preserves_mixed_stored_and_derived_descendant_paths() {
+    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
+        let (dir, store) = seed(json!({"id": "mixed-parent", "cmd": "keep"}));
+        store.recover_native_accounting().unwrap();
+        let mut legacy = record("mixed-parent.child", "legacy-execution", "legacy", 7);
+        legacy.kind = kind;
+        legacy.stage_path = "outer/legacy/pipeline/agent".into();
+        let mut derived = record("mixed-parent.child", "derived-execution", "derived", 11);
+        derived.kind = kind;
+        let mut value: Value = serde_json::from_slice(&log_line(&derived)).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("accounting_stage_path");
+        let mut log = log_line(&legacy);
+        log.extend_from_slice(format!("{value}\n").as_bytes());
+        std::fs::write(dir.path().join("log"), &log).unwrap();
+
+        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        reopened.recover_native_accounting().unwrap();
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
+        assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+        let projected = rows(dir.path());
+        assert_eq!(projected.len(), 2);
+        let journal = read_json(dir.path(), "usage_checkpoint.json");
+        assert_eq!(checkpoint_records(dir.path()), 2);
+        for (execution, path) in [
+            ("legacy-execution", "outer/legacy/pipeline/agent"),
+            ("derived-execution", "pipeline/agent"),
+        ] {
+            let row = projected
+                .iter()
+                .find(|row| row["stage_run_id"] == execution)
+                .unwrap();
+            assert_eq!(row["stage"], path.replace('/', "."));
+            assert_eq!(row["run_id"], "mixed-parent.child");
+            let entry = journal["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| {
+                    let entry: UsageRecord = serde_json::from_value((*entry).clone()).unwrap();
+                    entry.corr_id.stage_run_id() == Some(execution)
+                })
+                .unwrap();
+            assert_eq!(entry["stage_path"], path);
+        }
+        let files = ["state.json", "token_usage.jsonl", "usage_checkpoint.json"];
+        let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
+        FileSystemStateStore::from_path(dir.path().to_path_buf())
+            .recover_native_accounting()
+            .unwrap();
+        for (name, bytes) in files.iter().zip(before) {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
+        }
+        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+    }
+}
+
+#[test]
+fn recovered_legacy_execution_accepts_child_local_charges() {
+    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
+        let (dir, store) = seed(json!({"id": "upgrade-parent"}));
+        store.recover_native_accounting().unwrap();
+        let mut legacy = record("upgrade-parent.group.1.child", "execution", "legacy", 7);
+        legacy.kind = kind;
+        legacy.stage_path = "outer/group/pipeline/agent".into();
+        std::fs::write(dir.path().join("log"), log_line(&legacy)).unwrap();
+        store.recover_native_accounting().unwrap();
+
+        let mut next = record("upgrade-parent.group.1.child", "execution", "next", 11);
+        next.kind = kind;
+        store.account_event(&next).unwrap();
+        store.recover_native_accounting().unwrap();
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
+        let projected = rows(dir.path());
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["stage"], "outer.group.pipeline.agent");
+        assert_eq!(projected[0]["run_id"], "upgrade-parent.group.1.child");
+        assert_eq!(projected[0]["prompt_tokens"], 18);
+        assert_eq!(checkpoint_records(dir.path()), 2);
+        for entry in read_json(dir.path(), "usage_checkpoint.json")["records"]
+            .as_array()
+            .unwrap()
+        {
+            assert_eq!(entry["stage_path"], legacy.stage_path);
+        }
+
+        let files = [
+            "state.json",
+            "token_usage.jsonl",
+            "usage_checkpoint.json",
+            "log",
+        ];
+        let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
+        // Force a checkpoint reload instead of reusing the process-local journal.
+        std::fs::write(dir.path().join("usage_checkpoint.json"), &before[2]).unwrap();
+        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        reopened.recover_native_accounting().unwrap();
+        reopened.account_event(&next).unwrap();
+        reopened.account_event(&legacy).unwrap();
+        for (name, bytes) in files.iter().zip(&before) {
+            assert_eq!(&std::fs::read(dir.path().join(name)).unwrap(), bytes);
+        }
+
+        let mut conflict = next.clone();
+        conflict.usage.request_id = legacy.usage.request_id.clone();
+        assert!(reopened.account_event(&conflict).is_err());
+        for path in ["agent", "other/agent", "x/pipeline/agent"] {
+            let mut unrelated = record("upgrade-parent.group.1.child", "execution", "bad", 19);
+            unrelated.kind = kind;
+            unrelated.stage_path = path.into();
+            assert!(reopened.account_event(&unrelated).is_err());
+        }
+        for (name, bytes) in files.iter().zip(before) {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
         }
     }
 }
@@ -1866,52 +1954,42 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
 }
 
 #[test]
-fn stage_paths_descendant_requires_registered_scope_for_both_kinds() {
+fn stage_paths_derives_descendant_path_without_setup_for_both_kinds() {
     let paths = StagePaths::default();
     let corr = CorrId::new()
         .with_run("scope-test.group.1.child")
         .with_stage("pipeline.agent")
         .with_stage_run_id("execution");
-    paths.register_aggregate("scope-test.group.1.child", "execution", "legacy/path");
     for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        let error = paths.resolve("scope-test", &corr, kind).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("missing accounting scope for descendant run"));
+        assert_eq!(paths.resolve(&corr, kind).unwrap(), "pipeline/agent");
     }
 }
 
 #[test]
-fn stage_paths_joins_descendant_prefix_and_isolates_aggregate_sources() {
+fn stage_paths_uses_own_paths_and_isolates_aggregate_sources() {
     let paths = StagePaths::default();
     let run = "paths-join";
     let left = "paths-join.group.1.left";
     let right = "paths-join.group.1.right";
-    paths.register_descendant(left, "outer/left", |_| Some(String::new()));
-    paths.register_descendant(right, "outer/right", |_| Some(String::new()));
     paths.register_aggregate(run, "execution", "parent");
     paths.register_aggregate(left, "execution", "legacy/left");
     paths.register_aggregate(right, "execution", "legacy/right");
     for (source, request_path, aggregate_path) in [
         (run, "pipeline/agent", "parent"),
-        (left, "outer/left/pipeline/agent", "outer/left/legacy/left"),
-        (
-            right,
-            "outer/right/pipeline/agent",
-            "outer/right/legacy/right",
-        ),
+        (left, "pipeline/agent", "legacy/left"),
+        (right, "pipeline/agent", "legacy/right"),
     ] {
         let corr = CorrId::new()
             .with_run(source)
             .with_stage("pipeline.agent")
             .with_stage_run_id("execution");
         assert_eq!(
-            paths.resolve(run, &corr, UsageRecordKind::Request).unwrap(),
+            paths.resolve(&corr, UsageRecordKind::Request).unwrap(),
             request_path
         );
         assert_eq!(
             paths
-                .resolve(run, &corr, UsageRecordKind::ReportedAggregate)
+                .resolve(&corr, UsageRecordKind::ReportedAggregate)
                 .unwrap(),
             aggregate_path
         );

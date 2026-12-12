@@ -123,7 +123,6 @@ struct StagePaths {
 #[derive(Default)]
 struct StagePathState {
     aggregates: HashMap<(String, String), String>,
-    descendants: HashMap<String, String>,
 }
 
 impl StagePaths {
@@ -134,48 +133,23 @@ impl StagePaths {
         );
     }
 
-    fn register_descendant(
-        &self,
-        child: &str,
-        scope: &str,
-        parent_prefix_lookup: impl FnOnce(&HashMap<String, String>) -> Option<String>,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        let Some(prefix) = parent_prefix_lookup(&state.descendants) else {
-            return;
-        };
-        state.descendants.insert(
-            child.to_owned(),
-            super::stage_boundary::stage_key(&prefix, scope),
-        );
-    }
-
-    #[cfg(test)]
-    fn descendant_scope(&self, run: &str) -> Option<String> {
-        self.state.lock().unwrap().descendants.get(run).cloned()
-    }
-
     /// Validate invocation identity before resolving its accounting projection path.
-    fn resolve(
-        &self,
-        collector_run: &str,
-        corr: &CorrId,
-        kind: UsageRecordKind,
-    ) -> Result<String, StateError> {
+    fn resolve(&self, corr: &CorrId, kind: UsageRecordKind) -> Result<String, StateError> {
         let stage = corr
             .stage()
             .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
         let stage_run_id = corr
             .stage_run_id()
             .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
-        // A missing run becomes a scope error below rather than an unwrap panic.
-        let source = corr.run().unwrap_or_default();
-        if source == collector_run && kind == UsageRecordKind::Request {
+        let source = corr
+            .run()
+            .ok_or_else(|| StateError::Other("usage missing r: (run) segment".into()))?;
+        if kind == UsageRecordKind::Request {
             return Ok(stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"));
         }
         let state = self.state.lock().unwrap();
         // Overrides change only aggregate projection, never invocation attribution.
-        let path = (kind == UsageRecordKind::ReportedAggregate)
+        Ok((kind == UsageRecordKind::ReportedAggregate)
             .then(|| {
                 state
                     .aggregates
@@ -183,16 +157,7 @@ impl StagePaths {
             })
             .flatten()
             .cloned()
-            .unwrap_or_else(|| stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"));
-        if source == collector_run {
-            return Ok(path);
-        }
-        let prefix = state.descendants.get(source).ok_or_else(|| {
-            StateError::Other(format!(
-                "missing accounting scope for descendant run {source}"
-            ))
-        })?;
-        Ok(super::stage_boundary::stage_key(prefix, &path))
+            .unwrap_or_else(|| stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/")))
     }
 }
 type Registry = Mutex<HashMap<String, Weak<AccountingCollector>>>;
@@ -291,23 +256,6 @@ impl AccountingCollector {
         );
     }
 
-    /// Register structural scope before launch in every live ancestor collector.
-    /// Re-launches repeat this registration using resume-stable executor scopes.
-    pub(crate) fn register_child_run(parent: &str, child: &str, scope: &str) {
-        for_each_live_collector(
-            |run| CorrId::is_self_or_descendant(parent, run),
-            |collector| {
-                collector.paths.register_descendant(child, scope, |paths| {
-                    if parent == collector.run_id {
-                        Some(String::new())
-                    } else {
-                        paths.get(parent).cloned()
-                    }
-                });
-            },
-        );
-    }
-
     pub async fn flush(&self) -> Result<(), StateError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.commands
@@ -379,7 +327,7 @@ fn capture(
         return;
     };
     let result = (|| {
-        let path = paths.resolve(run, event.corr_id(), kind)?;
+        let path = paths.resolve(event.corr_id(), kind)?;
         let record = UsageRecord {
             kind,
             corr_id: event.corr_id().clone(),
