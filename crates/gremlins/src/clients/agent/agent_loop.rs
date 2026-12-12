@@ -1960,6 +1960,45 @@ mod tests {
         assert_turns(&result, 1, "turn_num must exclude the retried attempt");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn loop_401_wrapped_concurrency_error_retries_once() {
+        use crate::clients::agent::scripted::Step;
+
+        let run = format!("wrapped-concurrency-{}", uuid::Uuid::new_v4());
+        let (_subscription, mut rx) = subscribe_run(&run);
+        let fixture = LoopFixture::new().identified(&run);
+        let body = json!({
+            "error": {
+                "code": null,
+                "message": "authentication failed (status=503): {\"error\":\"Too many concurrent requests\"}",
+                "type": "authentication_error"
+            }
+        });
+        let transport = Scripted::steps([
+            vec![Step::HttpError {
+                status: StatusCode::UNAUTHORIZED,
+                body: body.to_string(),
+            }],
+            vec![Step::Events(finished_turn("done1", "done"))],
+        ]);
+        let model = transport.clone().erase("wrapped-concurrency");
+        let handle = fixture.spawn_cancellable(model, "finish", CancelToken::new());
+        let result = advance_loop(handle, 3).await.unwrap();
+
+        assert_text(&result, "done");
+        assert_turns(&result, 1, "the failed request must not consume a turn");
+        assert_eq!(transport.requests().len(), 2);
+        let lines = drain_bus_log(&mut rx);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("retry: transient error"))
+                .count(),
+            1,
+            "expected exactly one transient retry: {lines:?}"
+        );
+    }
+
     #[tokio::test]
     async fn agent_logs_omit_stage_and_model_prefixes() {
         let run = format!("prefix-cleanup-{}", uuid::Uuid::new_v4());
