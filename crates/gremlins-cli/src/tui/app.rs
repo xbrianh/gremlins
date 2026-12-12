@@ -378,6 +378,7 @@ impl App {
                     sub_stage: String::new(),
                     definition,
                     project: self.project_name.clone(),
+                    usage_revision: None,
                     prompt_tokens: None,
                     completion_tokens: None,
                     reasoning_tokens: None,
@@ -1048,6 +1049,7 @@ mod tests {
             cache_creation_input_tokens: Some(10),
             turns: Some(2),
             cost_usd: Some(0.5),
+            revision: None,
         };
         app.upsert_run_from_listing(&listing);
         let run = app.active_runs.get_mut("listed").unwrap();
@@ -1094,6 +1096,7 @@ mod tests {
             cache_creation_input_tokens: Some(400),
             turns: Some(8),
             cost_usd: Some(0.8),
+            revision: None,
         };
         app.upsert_run_from_listing(&listing);
         app.on_token_usage("listed".into(), Some(500), Some(200));
@@ -1107,6 +1110,66 @@ mod tests {
         assert_eq!(run.cost_usd, Some(0.8));
         assert_eq!(run.last_prompt_tokens, Some(500));
         assert_eq!(run.last_cached_input_tokens, Some(200));
+    }
+
+    #[test]
+    fn listing_revision_guard_only_rejects_usage() {
+        use gremlins::executor::gremlin::RunUsage;
+        let mut app = App::new();
+        let mut listing = listing();
+        app.upsert_run_from_listing(&listing);
+        app.active_runs
+            .get_mut("listed")
+            .unwrap()
+            .apply_pushed_usage(
+                2,
+                RunUsage {
+                    prompt_tokens: Some(12800),
+                    turns: Some(2),
+                    ..Default::default()
+                },
+            );
+        for (revision, tokens, expected) in [
+            (Some(1), 100, 12800),
+            (None, 800, 800),
+            (Some(1), 100, 800),
+            (Some(2), 900, 900),
+        ] {
+            listing.view.status = "done".into();
+            listing.view.stage = "B".into();
+            listing.view.definition = "updated".into();
+            listing.view.project_root = "/new/project".into();
+            listing.view.usage = RunUsage {
+                revision,
+                prompt_tokens: Some(tokens),
+                ..Default::default()
+            };
+            app.upsert_run_from_listing(&listing);
+            let run = &app.active_runs["listed"];
+            assert_eq!(run.usage_revision, Some(2));
+            assert_eq!(run.prompt_tokens, Some(expected));
+            assert_eq!(run.turns, Some(2));
+            assert_eq!(run.status, "done");
+            assert_eq!(run.stage, "B");
+            assert_eq!(run.definition, "updated");
+            assert_eq!(run.project, "/new/project");
+        }
+        listing.view.status = "stopped".into();
+        listing.view.usage.revision = Some(1);
+        let removed = crate::tui::store_queries::reconcile_store_snapshot(
+            &mut app,
+            1,
+            1,
+            std::slice::from_ref(&listing),
+        );
+        assert!(removed.is_empty());
+        assert_eq!(app.active_runs["listed"].status, "stopped");
+        assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
+        assert_eq!(app.active_runs["listed"].usage_revision, Some(2));
+        listing.view.usage.revision = Some(3);
+        app.upsert_run_from_listing(&listing);
+        assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
+        assert_eq!(app.active_runs["listed"].usage_revision, Some(3));
     }
 
     #[test]

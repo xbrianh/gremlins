@@ -28,9 +28,10 @@
 
 mod definition_read;
 mod status;
+pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
-pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunUsage};
+pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 
 use std::collections::HashMap;
 use std::io::Write;

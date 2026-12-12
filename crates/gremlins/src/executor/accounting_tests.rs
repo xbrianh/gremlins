@@ -54,7 +54,10 @@ fn record(run: &str, execution: &str, request: &str, tokens: u64) -> UsageRecord
 }
 
 trait AccountingEventFixture: StateStore {
-    fn account_event(&self, entry: &UsageRecord) -> Result<(), super::super::state::StateError> {
+    fn account_event(
+        &self,
+        entry: &UsageRecord,
+    ) -> Result<super::super::gremlin::RunUsage, super::super::state::StateError> {
         self.native_accounting_event(entry, &log_line(entry))
     }
 }
@@ -176,7 +179,7 @@ async fn descendant_usage_is_journaled_and_committed_without_setup() {
     let source = receiver.try_recv().unwrap();
     let committed = receiver.try_recv().unwrap();
     assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
-    assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+    assert_committed_snapshot(committed.kind(), dir.path());
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 10, "turns": 1}));
@@ -213,8 +216,9 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         loop {
             if let Recv::Event(event) = receiver.recv().await {
                 if event.corr_id().run() == Some(run)
-                    && matches!(event.kind(), EventKind::UsageCommitted {})
+                    && matches!(event.kind(), EventKind::UsageCommitted { .. })
                 {
+                    assert_committed_snapshot(event.kind(), dir.path());
                     break;
                 }
             }
@@ -515,7 +519,7 @@ async fn aggregate_duplicate_conflict_and_projection_ordering() {
         let Recv::Event(committed) = committed else {
             panic!("missing commit")
         };
-        assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+        assert_committed_snapshot(committed.kind(), dir.path());
         assert!(committed.seq() > source.seq());
         assert_eq!(totals(dir.path()), json!({"prompt_tokens": 17, "turns": 2}));
         let projected = rows(dir.path());
@@ -549,7 +553,7 @@ async fn aggregate_duplicate_conflict_and_projection_ordering() {
             .contains("conflicting duplicate"));
     }
     while let Ok(event) = receiver.try_recv() {
-        assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }
     assert_eq!(totals(dir.path()), json!({"prompt_tokens": 17, "turns": 2}));
     assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
@@ -594,7 +598,7 @@ async fn aggregate_missing_execution_fails_without_commit() {
     assert_eq!(checkpoint_records(dir.path()), 0);
     assert!(!dir.path().join("log").exists());
     while let Ok(event) = receiver.try_recv() {
-        assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }
 }
 
@@ -752,7 +756,9 @@ async fn fresh_checkpoint_preserves_legacy_files() {
     std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
     let collector = AccountingCollector::start("no-native-journal", Arc::new(store)).unwrap();
     collector.flush().await.unwrap();
-    assert_eq!(read_json(dir.path(), "state.json"), initial);
+    let mut expected = initial.clone();
+    expected["usage_revision"] = json!(0);
+    assert_eq!(read_json(dir.path(), "state.json"), expected);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap(),
         legacy
@@ -1059,10 +1065,11 @@ fn empty_log_recovery_preserves_legacy_state_without_creating_rows() {
     ] {
         let (dir, store) = seed(initial.clone());
         std::fs::write(dir.path().join("log"), b"").unwrap();
-        let state = std::fs::read(dir.path().join("state.json")).unwrap();
+        let mut expected = initial.clone();
+        expected["usage_revision"] = json!(0);
         for _ in 0..2 {
             store.recover_native_accounting().unwrap();
-            assert_eq!(std::fs::read(dir.path().join("state.json")).unwrap(), state);
+            assert_eq!(read_json(dir.path(), "state.json"), expected);
             assert!(!dir.path().join("token_usage.jsonl").exists());
             assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), b"");
             let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
@@ -1097,6 +1104,7 @@ fn baseline_only_checkpoint_restores_lost_legacy_projections() {
                 legacy
             );
             assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
+            assert_eq!(store_snapshot(dir.path()).revision, Some(0));
             assert_eq!(checkpoint_records(dir.path()), 0);
             assert!(!dir.path().join("log").exists());
         }
@@ -1148,10 +1156,11 @@ fn ordinary_log_recovery_preserves_legacy_projections() {
             }
             let log = "{\"event\":{\"type\":\"log\",\"message\":\"ordinary output\"}}\n";
             std::fs::write(dir.path().join("log"), log).unwrap();
-            let state = std::fs::read(dir.path().join("state.json")).unwrap();
+            let mut expected = initial.clone();
+            expected["usage_revision"] = json!(0);
             for _ in 0..2 {
                 store.recover_native_accounting().unwrap();
-                assert_eq!(std::fs::read(dir.path().join("state.json")).unwrap(), state);
+                assert_eq!(read_json(dir.path(), "state.json"), expected);
                 let rows = std::fs::read_to_string(dir.path().join("token_usage.jsonl"));
                 match legacy_rows {
                     Some(expected) => assert_eq!(rows.unwrap(), expected),
@@ -1357,7 +1366,9 @@ fn initial_baseline_checkpoint_then_fsynced_log_recovers_before_projections() {
     file.sync_all().unwrap();
     std::fs::File::open(dir.path()).unwrap().sync_all().unwrap();
     drop(file);
-    assert_eq!(read_json(dir.path(), "state.json"), initial);
+    let mut expected = initial.clone();
+    expected["usage_revision"] = json!(0);
+    assert_eq!(read_json(dir.path(), "state.json"), expected);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap(),
         legacy
@@ -1766,7 +1777,7 @@ async fn corr_id_alone_attributes_nested_usage() {
     let source = receiver.try_recv().unwrap();
     let committed = receiver.try_recv().unwrap();
     assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
-    assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+    assert_committed_snapshot(committed.kind(), dir.path());
     assert!(committed.seq() > source.seq());
     assert!(receiver.try_recv().is_err());
 }
@@ -1793,7 +1804,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
         assert!(!rows_path.exists() || std::fs::read_to_string(rows_path).unwrap().is_empty());
         assert!(totals(dir.path()).is_null());
         while let Ok(event) = receiver.try_recv() {
-            assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+            assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
         }
     }
 }
@@ -1825,7 +1836,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
     let Recv::Event(committed) = committed else {
         panic!("missing commit event")
     };
-    assert!(matches!(committed.kind(), EventKind::UsageCommitted {}));
+    assert_committed_snapshot(committed.kind(), dir.path());
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
@@ -1861,8 +1872,9 @@ async fn task_usage_commits_while_parent_is_waiting_without_flush() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Recv::Event(event) = receiver.recv().await {
-                if matches!(event.kind(), EventKind::UsageCommitted {}) {
+                if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
                     assert_eq!(event.corr_id(), &CorrId::new().with_run(run));
+                    assert_committed_snapshot(event.kind(), dir.path());
                     break;
                 }
             }
@@ -1898,7 +1910,7 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
     std::fs::remove_dir(&journal).unwrap();
     assert!(collector.flush().await.is_err());
     while let Ok(event) = receiver.try_recv() {
-        assert!(!matches!(event.kind(), EventKind::UsageCommitted {}));
+        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }
 }
 
@@ -2086,4 +2098,189 @@ fn stage_paths_uses_own_paths_and_isolates_aggregate_sources() {
             aggregate_path
         );
     }
+}
+
+#[test]
+fn usage_revision_tracks_unique_requests_and_duplicates_return_current_snapshot() {
+    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 7}}));
+    let first = record("revision", "execution", "first", 11);
+    let initial = store.account_event(&first).unwrap();
+    assert_eq!(initial.revision, Some(1));
+    assert_eq!(initial.prompt_tokens, Some(18));
+    assert_eq!(initial.turns, Some(1));
+    assert_eq!(store.account_event(&first).unwrap(), initial);
+
+    let second = record("revision", "execution", "second", 3);
+    let current = store.account_event(&second).unwrap();
+    assert_eq!(current.revision, Some(2));
+    assert_eq!(current.prompt_tokens, Some(21));
+    assert_eq!(current.turns, Some(2));
+    assert_eq!(store.account_event(&first).unwrap(), current);
+    assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 2);
+
+    let conflict = record("revision", "execution", "first", 99);
+    assert!(store.account_event(&conflict).is_err());
+    assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 2);
+    assert_eq!(store.account_event(&first).unwrap(), current);
+
+    let projected_bytes = std::fs::read(dir.path().join("state.json")).unwrap();
+    drop(store);
+    let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    reopened.recover_native_accounting().unwrap();
+    assert_eq!(store_snapshot(dir.path()), current);
+    assert_eq!(
+        std::fs::read(dir.path().join("state.json")).unwrap(),
+        projected_bytes
+    );
+    assert_eq!(reopened.account_event(&first).unwrap(), current);
+}
+
+fn store_snapshot(dir: &Path) -> super::super::gremlin::RunUsage {
+    super::super::gremlin::RunUsage::from_tree(read_json(dir, "state.json").as_object().unwrap())
+}
+
+#[test]
+fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twice() {
+    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 40}}));
+    let first = record("revision-recovery", "execution", "first", 9);
+    store.account_event(&first).unwrap();
+    store.recover_native_accounting().unwrap();
+    let second = record("revision-recovery", "execution", "second", 3);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("log"))
+        .unwrap()
+        .write_all(&log_line(&second))
+        .unwrap();
+    drop(store);
+
+    // Neither summary nor stage projection survived, but the checkpoint and log did.
+    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+    std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
+    let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    reopened.recover_native_accounting().unwrap();
+    let recovered = store_snapshot(dir.path());
+    assert_eq!(recovered.revision, Some(2));
+    assert_eq!(recovered.prompt_tokens, Some(52));
+    assert_eq!(recovered.turns, Some(2));
+    assert_eq!(rows(dir.path())[0]["prompt_tokens"], 12);
+
+    reopened.recover_native_accounting().unwrap();
+    assert_eq!(reopened.account_event(&first).unwrap(), recovered);
+    assert_eq!(reopened.account_event(&second).unwrap(), recovered);
+    let third = record("revision-recovery", "execution", "third", 1);
+    assert_eq!(reopened.account_event(&third).unwrap().revision, Some(3));
+}
+
+#[test]
+fn usage_revision_rebuilds_unique_record_count_ignoring_checkpoint_revision() {
+    let (dir, store) = seed(json!({}));
+    let first = record("old-checkpoint", "execution", "first", 9);
+    let second = record("old-checkpoint", "execution", "second", 3);
+    store.account_event(&first).unwrap();
+    store.account_event(&second).unwrap();
+    store.recover_native_accounting().unwrap();
+    drop(store);
+    let mut checkpoint = read_json(dir.path(), "usage_checkpoint.json");
+    checkpoint["revision"] = json!(99);
+    // Old checkpoints may contain duplicate records; they are not generations.
+    let records = checkpoint["records"].as_array_mut().unwrap();
+    records.push(records[0].clone());
+    std::fs::write(
+        dir.path().join("usage_checkpoint.json"),
+        serde_json::to_vec(&checkpoint).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+    let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    reopened.recover_native_accounting().unwrap();
+    let snapshot = reopened.account_event(&first).unwrap();
+    assert_eq!(snapshot.revision, Some(2));
+    assert_eq!(snapshot.prompt_tokens, Some(12));
+    assert_eq!(checkpoint_records(dir.path()), 2);
+
+    assert_eq!(
+        reopened
+            .account_event(&record("old-checkpoint", "execution", "third", 1))
+            .unwrap()
+            .revision,
+        Some(3)
+    );
+}
+
+#[test]
+fn usage_revision_is_unknown_until_baseline_only_native_recovery() {
+    let initial = json!({"token_usage": {"prompt_tokens": 7, "turns": 0}});
+    let (dir, _store) = seed(initial.clone());
+    let mut expected = store_snapshot(dir.path());
+    assert_eq!(expected.revision, None);
+    assert_eq!(expected.prompt_tokens, Some(7));
+    expected.revision = Some(0);
+    for _ in 0..2 {
+        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        reopened.recover_native_accounting().unwrap();
+        assert_eq!(store_snapshot(dir.path()), expected);
+        assert_eq!(
+            read_json(dir.path(), "state.json")["token_usage"],
+            initial["token_usage"]
+        );
+        assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 0);
+
+        assert_eq!(checkpoint_records(dir.path()), 0);
+        assert!(!dir.path().join("token_usage.jsonl").exists());
+    }
+    for revision in [json!(null), json!(-1), json!("2"), json!(1.5)] {
+        let tree = json!({"usage_revision": revision});
+        assert_eq!(
+            super::super::gremlin::RunUsage::from_tree(tree.as_object().unwrap()).revision,
+            None
+        );
+    }
+}
+
+fn assert_committed_snapshot(event: &EventKind, dir: &Path) {
+    let EventKind::UsageCommitted { revision, usage } = event else {
+        panic!("expected usage commit, got {event:?}");
+    };
+    let projected = store_snapshot(dir);
+    assert!(revision.is_some());
+    assert_eq!(*revision, projected.revision);
+    assert_eq!(usage.as_ref(), Some(&projected));
+}
+
+#[tokio::test]
+async fn committed_payload_tracks_each_projection_and_duplicate() {
+    let run = "accounting-commit-snapshots";
+    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 7}}));
+    let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
+    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+    for (request, tokens, revision, total) in [
+        ("first", 11, 1, 18),
+        ("second", 3, 2, 21),
+        ("first", 11, 2, 21),
+    ] {
+        let entry = record(run, "execution", request, tokens);
+        emit_corr_event(
+            &entry.corr_id,
+            EventKind::ModelCallUsage { usage: entry.usage },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Recv::Event(event) = receiver.recv().await {
+                    if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
+                        assert_committed_snapshot(event.kind(), dir.path());
+                        let projected = store_snapshot(dir.path());
+                        assert_eq!(projected.revision, Some(revision));
+                        assert_eq!(projected.prompt_tokens, Some(total));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    collector.flush().await.unwrap();
+    assert!(receiver.try_recv().is_err());
 }

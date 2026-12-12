@@ -133,6 +133,7 @@ pub struct ActiveRun {
     pub sub_stage: String,
     pub definition: String,
     pub project: String,
+    pub usage_revision: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
@@ -146,6 +147,22 @@ pub struct ActiveRun {
 
 impl ActiveRun {
     pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
+        if !self.accepts_revision(usage.revision, false) {
+            return;
+        }
+        self.apply_totals(usage, false);
+    }
+
+    fn apply_totals(&mut self, usage: &gremlins::executor::gremlin::RunUsage, replace: bool) {
+        if replace {
+            self.prompt_tokens = None;
+            self.completion_tokens = None;
+            self.reasoning_tokens = None;
+            self.cached_input_tokens = None;
+            self.cache_creation_input_tokens = None;
+            self.turns = Some(0);
+        }
+        self.usage_revision = usage.revision.or(self.usage_revision);
         self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
         self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
         self.reasoning_tokens = usage.reasoning_tokens.or(self.reasoning_tokens);
@@ -163,13 +180,31 @@ impl ActiveRun {
     /// Replace cumulative totals without changing live last-turn context.
     /// Preserve known cost when the listing omits it, as `merge_usage` does.
     pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
-        self.prompt_tokens = None;
-        self.completion_tokens = None;
-        self.reasoning_tokens = None;
-        self.cached_input_tokens = None;
-        self.cache_creation_input_tokens = None;
-        self.turns = Some(0);
-        self.merge_usage(usage);
+        if !self.accepts_revision(usage.revision, false) {
+            return;
+        }
+        self.apply_totals(usage, true);
+    }
+
+    fn accepts_revision(&self, revision: Option<u64>, strict: bool) -> bool {
+        match (self.usage_revision, revision) {
+            (Some(current), Some(incoming)) => {
+                incoming > current || (!strict && incoming == current)
+            }
+            _ => true,
+        }
+    }
+
+    pub fn apply_pushed_usage(
+        &mut self,
+        revision: u64,
+        mut usage: gremlins::executor::gremlin::RunUsage,
+    ) {
+        if !self.accepts_revision(Some(revision), true) {
+            return;
+        }
+        usage.revision = Some(revision);
+        self.apply_totals(&usage, true);
     }
 
     pub fn new(status: impl Into<String>) -> Self {

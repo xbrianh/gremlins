@@ -622,6 +622,29 @@ mod tests {
     }
 
     #[test]
+    fn old_usage_committed_log_decodes_without_payload() {
+        let line = serde_json::json!({
+            "ts": 123,
+            "seq": 7,
+            "corr_id": CorrId::new().with_run("old-usage-log").to_string(),
+            "event": {"type": "usage_committed"}
+        });
+        for record in [
+            LogRecord::decode(&line.to_string()).unwrap(),
+            LogRecord::from_value(&line).unwrap(),
+        ] {
+            assert!(matches!(
+                record.event,
+                EventKind::UsageCommitted {
+                    revision: None,
+                    usage: None,
+                }
+            ));
+            assert!(record.render_text("old-usage-log").is_empty());
+        }
+    }
+
+    #[test]
     fn for_run_preserves_nonlog_events() {
         let corr = CorrId::new().with_run("record-test");
         let dispatch = DispatchEvent::new(corr, EventKind::StreamReset);

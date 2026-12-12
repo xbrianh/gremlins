@@ -360,12 +360,12 @@ pub trait StateStore: Send + Sync + Debug {
         Ok(())
     }
 
-    /// Persist the originating dispatch line without reconstructing its envelope.
+    /// Persist the originating dispatch line and return the projected usage under lock.
     fn native_accounting_event(
         &self,
         _record: &super::accounting::UsageRecord,
         _line: &[u8],
-    ) -> Result<(), StateError> {
+    ) -> Result<crate::usage::RunUsage, StateError> {
         Err(StateError::Other(
             "native accounting event persistence unsupported by this store".into(),
         ))
@@ -1549,14 +1549,14 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn recover_native_accounting(&self) -> Result<(), StateError> {
-        persist_native_accounting(&self.state_file(), None, None)
+        persist_native_accounting(&self.state_file(), None, None).map(|_| ())
     }
 
     fn native_accounting_event(
         &self,
         record: &super::accounting::UsageRecord,
         line: &[u8],
-    ) -> Result<(), StateError> {
+    ) -> Result<crate::usage::RunUsage, StateError> {
         persist_native_accounting(&self.state_file(), Some(record), Some(line))
     }
 
@@ -2183,7 +2183,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
     delegate!(inner, fn outer_conversational_usage(&self, run_id: &str) -> Result<crate::events::UsageStats, StateError>);
     delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
-    delegate!(inner, fn native_accounting_event(&self, record: &super::accounting::UsageRecord, line: &[u8]) -> Result<(), StateError>);
+    delegate!(inner, fn native_accounting_event(&self, record: &super::accounting::UsageRecord, line: &[u8]) -> Result<crate::usage::RunUsage, StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
 
     // --- artifact methods: check key, then delegate ---
@@ -4601,7 +4601,10 @@ mod native_storage_tests {
         let unrelated = dir.path().join("state.manual.tmp");
         std::fs::write(&unrelated, b"keep").unwrap();
         persist_native_accounting(&state, None, None).unwrap();
-        assert_eq!(std::fs::read(&state).unwrap(), b"{\"cmd\":\"keep\"}");
+        assert_eq!(
+            std::fs::read(&state).unwrap(),
+            b"{\"cmd\":\"keep\",\"usage_revision\":0}"
+        );
         assert!(unrelated.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
         assert!(!dir.path().join("native_accounting.json").exists());

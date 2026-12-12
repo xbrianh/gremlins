@@ -421,7 +421,10 @@ async fn parent_commits_native_usage_while_child_is_still_gated() {
             crate::events::SubscriberRegistration::lossless(corr),
             move |event| {
                 if event.corr_id() == &expected
-                    && matches!(event.kind(), crate::events::EventKind::UsageCommitted {})
+                    && matches!(
+                        event.kind(),
+                        crate::events::EventKind::UsageCommitted { .. }
+                    )
                 {
                     observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -635,6 +638,7 @@ async fn command_child_cost_is_live_before_join_and_not_doubled_at_join() {
     .await;
     let path = gremlin.state.state_dir();
     let id = gremlin.id.to_string();
+    let (_subscriber, mut receiver) = crate::events::subscribe_run(&id);
     let observe = async {
         gate.reached.notified().await;
         crate::executor::accounting_test_support::wait_for_projection(
@@ -646,6 +650,29 @@ async fn command_child_cost_is_live_before_join_and_not_doubled_at_join() {
         .await;
         assert_projection(&path, 12, &[("a", format!("{id}.group.1.a"))]);
         assert_eq!(read_json(&path, "state.json")["total_cost_usd"], 0.25);
+        crate::test_support::within(5, "parent cost commit before child release", async {
+            loop {
+                if let crate::events::Recv::Event(event) = receiver.recv().await {
+                    if event.corr_id().run() != Some(id.as_str()) {
+                        continue;
+                    }
+                    if let crate::events::EventKind::UsageCommitted { revision, usage } =
+                        event.kind()
+                    {
+                        let projected = crate::executor::gremlin::RunUsage::from_tree(
+                            read_json(&path, "state.json").as_object().unwrap(),
+                        );
+                        assert_eq!(*revision, Some(1));
+                        assert_eq!(usage.as_ref(), Some(&projected));
+                        assert_eq!(projected.revision, *revision);
+                        assert_eq!(projected.cost_usd, Some(0.25));
+                        assert_eq!(projected.prompt_tokens, Some(12));
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
         gate.release.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {

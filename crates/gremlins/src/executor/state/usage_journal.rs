@@ -12,6 +12,7 @@ use super::super::accounting::{add, counters, UsageRecord};
 use super::{
     acquire_lock, durable_replace, read_json_map, StateError, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
 };
+use crate::usage::RunUsage;
 
 pub(crate) const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
 const USAGE_CHECKPOINT_TEMP_PREFIX: &str = "usage_checkpoint.";
@@ -91,6 +92,11 @@ impl NativeJournal {
             .insert(record.usage.request_id.clone(), self.records.len());
         self.records.push(record.clone());
         Ok(true)
+    }
+
+    fn revision(&self) -> Result<u64, StateError> {
+        u64::try_from(self.records.len())
+            .map_err(|_| StateError::Other("native usage revision overflow".into()))
     }
 
     fn projected_cost(&self) -> Option<f64> {
@@ -214,6 +220,8 @@ fn load_checkpoint(
         }
         Err(e) => return Err(e.into()),
     };
+    // Reindex checkpoint records before folding log records through the same
+    // deduplication path, so revision counts only unique accepted records.
     let records = std::mem::take(&mut journal.records);
     for record in records {
         journal.index_record(&record)?;
@@ -412,6 +420,14 @@ fn apply_cost(state: &mut Map<String, Value>, cost: Option<f64>) -> Result<bool,
     }
 }
 
+fn stamp_revision(
+    state: &mut Map<String, Value>,
+    journal: &NativeJournal,
+) -> Result<bool, StateError> {
+    let revision = Value::from(journal.revision()?);
+    Ok(state.insert("usage_revision".into(), revision.clone()) != Some(revision))
+}
+
 fn project(
     sf: &Path,
     state: &mut Map<String, Value>,
@@ -442,6 +458,7 @@ fn project(
     durable_replace(&root.join(TOKEN_USAGE_JSONL), rows.as_bytes())?;
     apply_cost(state, journal.projected_cost())?;
     state.insert("token_usage".into(), serde_json::to_value(total)?);
+    stamp_revision(state, journal)?;
     state.insert(
         "native_accounting_projected".into(),
         serde_json::to_value(native)?,
@@ -454,7 +471,7 @@ pub(super) fn persist_native_accounting(
     sf: &Path,
     record: Option<&UsageRecord>,
     line: Option<&[u8]>,
-) -> Result<(), StateError> {
+) -> Result<RunUsage, StateError> {
     if let Some(record) = record {
         validate_usage_line(record, line)?;
     }
@@ -496,58 +513,60 @@ pub(super) fn persist_native_accounting(
     retire_legacy_files(root, &mut journal)?;
     // Baseline-only checkpoints preserve legacy formatting and absence of rows.
     if journal.is_baseline_only(record) {
-        if apply_cost(&mut state, journal.projected_cost())? {
-            durable_replace(sf, &serde_json::to_vec(&state)?)?;
-        }
+        let mut changed = apply_cost(&mut state, journal.projected_cost())?;
+        changed |= stamp_revision(&mut state, &journal)?;
         if !state.contains_key("token_usage") && !journal.baseline.is_empty() {
             state.insert(
                 "token_usage".into(),
                 serde_json::to_value(&journal.baseline)?,
             );
+            changed = true;
+        }
+        if changed {
             durable_replace(sf, &serde_json::to_vec(&state)?)?;
         }
         if !rows_path.exists() && !journal.legacy_rows.is_empty() {
             durable_replace(&rows_path, journal.legacy_rows.as_bytes())?;
         }
         durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
-        return Ok(());
-    }
-    preserve_legacy_rows(&rows_path, &mut journal, record)?;
-    update_baseline(&state, &mut journal)?;
-    if let Some(record) = record {
-        if record.usage.request_id.is_empty()
-            || record.corr_id.run().is_none()
-            || record.corr_id.stage_run_id().is_none()
-        {
-            return Err(StateError::Other(
-                "native usage requires run, stage_run_id and request_id".into(),
-            ));
+    } else {
+        preserve_legacy_rows(&rows_path, &mut journal, record)?;
+        update_baseline(&state, &mut journal)?;
+        if let Some(record) = record {
+            if record.usage.request_id.is_empty()
+                || record.corr_id.run().is_none()
+                || record.corr_id.stage_run_id().is_none()
+            {
+                return Err(StateError::Other(
+                    "native usage requires run, stage_run_id and request_id".into(),
+                ));
+            }
+            // Establish the imported baseline before the first append can commit.
+            if initial {
+                durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
+            }
+            if journal.index_record(record)? {
+                append_usage_line(
+                    root,
+                    line.ok_or_else(|| StateError::Other("native usage missing log event".into()))?,
+                )?;
+                // Ordinary log writers may have appended since the previous complete boundary.
+                journal.fold_log(&log_path)?;
+            }
         }
-        // Establish the imported baseline before the first append can commit.
-        if initial {
-            durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
+        project(sf, &mut state, &journal, record.is_none() || initial)?;
+        let stamp = (
+            native_file_stamp(&journal_path)?,
+            native_file_stamp(&log_path)?,
+        );
+        // Bound process-local acceleration; eviction only costs a journal replay.
+        let mut cache = native_cache().lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
         }
-        if journal.index_record(record)? {
-            append_usage_line(
-                root,
-                line.ok_or_else(|| StateError::Other("native usage missing log event".into()))?,
-            )?;
-            // Ordinary log writers may have appended since the previous complete boundary.
-            journal.fold_log(&log_path)?;
-        }
+        cache.insert(sf.to_path_buf(), (stamp, journal));
     }
-    project(sf, &mut state, &journal, record.is_none() || initial)?;
-    let stamp = (
-        native_file_stamp(&journal_path)?,
-        native_file_stamp(&log_path)?,
-    );
-    // Bound process-local acceleration; eviction only costs a journal replay.
-    let mut cache = native_cache().lock().unwrap();
-    if cache.len() >= 64 {
-        cache.clear();
-    }
-    cache.insert(sf.to_path_buf(), (stamp, journal));
-    Ok(())
+    Ok(RunUsage::from_tree(&state))
 }
 
 #[cfg(test)]

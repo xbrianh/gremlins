@@ -416,6 +416,7 @@ mod tests {
                 view.started_at = text("started_at");
                 view.project_root = text("project").into();
                 view.usage = RunUsage {
+                    revision: entry["revision"].as_u64(),
                     prompt_tokens: entry["prompt_tokens"].as_u64(),
                     completion_tokens: entry["completion_tokens"].as_u64(),
                     reasoning_tokens: entry["reasoning_tokens"].as_u64(),

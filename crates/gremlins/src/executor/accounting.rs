@@ -342,7 +342,7 @@ fn capture(
         store.native_accounting_event(&record, line.as_bytes())
     })();
     match result {
-        Ok(()) => crate::events::emit_usage_committed(&CorrId::new().with_run(run)),
+        Ok(usage) => crate::events::emit_usage_committed(&CorrId::new().with_run(run), usage),
         Err(error) => {
             failure.get_or_insert_with(|| Arc::new(error));
         }

@@ -530,37 +530,9 @@ impl Gremlin {
         emit_corr_event(&corr, EventKind::info(msg));
         self.client.reap_all(self.id.as_str());
 
-        // ── Emit final token usage from projected state ─────
-        {
-            let tree = self.state.state_tree();
-            let tu = tree.get("token_usage").and_then(|v| v.as_object());
-            let usage = crate::clients::protocol::UsageStats {
-                prompt_tokens: tu.and_then(|o| o.get("prompt_tokens").and_then(|v| v.as_u64())),
-                completion_tokens: tu
-                    .and_then(|o| o.get("completion_tokens").and_then(|v| v.as_u64())),
-                cached_input_tokens: tu
-                    .and_then(|o| o.get("cached_input_tokens").and_then(|v| v.as_u64())),
-                cache_creation_input_tokens: tu.and_then(|o| {
-                    o.get("cache_creation_input_tokens")
-                        .and_then(|v| v.as_u64())
-                }),
-                reasoning_tokens: tu
-                    .and_then(|o| o.get("reasoning_tokens").and_then(|v| v.as_u64())),
-                turns: tu
-                    .and_then(|o| o.get("turns").and_then(|v| v.as_u64()))
-                    .unwrap_or(0) as usize,
-            };
-            let cost_usd = tree.get("total_cost_usd").and_then(|v| v.as_f64());
-            emit_corr_event(
-                &corr,
-                EventKind::TokenUsage {
-                    usage,
-                    cost_usd,
-                    last_prompt_tokens: None,
-                    last_cached_input_tokens: None,
-                },
-            );
-            crate::events::emit_usage_committed(&corr);
+        if accounting_result.is_ok() {
+            let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
+            crate::events::emit_usage_committed(&corr, usage);
         }
         if !self.is_daemon_run {
             self.state.write_terminal_state(exit_code);
@@ -660,11 +632,47 @@ mod tests {
         ));
         gremlin.flush_accounting().await.unwrap();
         corrupt_accounting(&gremlin);
+        let mut subscription = Subscription::for_run(&gremlin);
         assert!(gremlin.finish(0).await.is_err());
+        let events = subscription.drain();
+        assert!(!events.iter().any(|event| matches!(
+            event.kind(),
+            EventKind::UsageCommitted { .. } | EventKind::TokenUsage { .. }
+        )));
         assert!(
             !gremlin.state.read_str("stage_error").is_empty()
                 || gremlin.state.stage_error().is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn finish_emits_final_snapshot_without_token_usage() {
+        let (_sandbox, mut gremlin) = stage_fixture([]);
+        gremlin.ensure_accounting().unwrap();
+        gremlin.flush_accounting().await.unwrap();
+        let mut subscription = Subscription::for_run(&gremlin);
+
+        gremlin.finish(0).await.unwrap();
+
+        let projected = super::super::gremlin::RunUsage::from_tree(&gremlin.state.state_tree());
+        assert_eq!(projected.revision, Some(0));
+        let events = subscription.drain();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::TokenUsage { .. })));
+        let commits: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].corr_id(), &gremlin.run_corr_id());
+        match commits[0].kind() {
+            EventKind::UsageCommitted { revision, usage } => {
+                assert_eq!(*revision, projected.revision);
+                assert_eq!(usage.as_ref(), Some(&projected));
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn sequence(

@@ -73,9 +73,16 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             log::info!("[{run}] stage → {stage}, sub_stage={:?}", sub_stage);
             app.on_stage_transition(run, stage, sub_stage);
         }
-        EventKind::UsageCommitted {} => {
-            effects.refresh_status = true;
-            effects.usage_committed = true;
+        EventKind::UsageCommitted { revision, usage } => {
+            if let (Some(revision), Some(usage)) = (revision, usage) {
+                app.active_runs
+                    .entry(run)
+                    .or_default()
+                    .apply_pushed_usage(revision, usage);
+            } else {
+                effects.refresh_status = true;
+                effects.usage_committed = true;
+            }
         }
         EventKind::Bail { reason } => log::info!("[{run}] bail: {reason}"),
         EventKind::TokenUsage {
@@ -163,17 +170,159 @@ mod bus_record_tests {
         assert!(!app.active_runs.contains_key("A"));
     }
 
-    #[test]
-    fn usage_committed_requests_status_refresh_without_closing_follow() {
-        let mut app = App::new();
-        app.watch_following = Some("A".into());
-        let effects = apply_bus_record(
-            &mut app,
-            record("A", serde_json::json!({"type":"usage_committed"})),
-        );
-        assert!(effects.refresh_status);
+    fn usage_event(revision: u64) -> serde_json::Value {
+        serde_json::json!({
+            "type":"usage_committed", "revision":revision,
+            "usage":{
+                "prompt_tokens":100, "completion_tokens":20, "reasoning_tokens":5,
+                "cached_input_tokens":40, "cache_creation_input_tokens":10,
+                "turns":3, "cost_usd":0.25
+            }
+        })
+    }
+
+    fn populated_run() -> super::super::render_context::ActiveRun {
+        super::super::render_context::ActiveRun {
+            status: "running".into(),
+            stage: "work".into(),
+            sub_stage: "agent".into(),
+            definition: "def".into(),
+            project: "project".into(),
+            usage_revision: Some(7),
+            prompt_tokens: Some(1),
+            completion_tokens: Some(2),
+            reasoning_tokens: Some(3),
+            cached_input_tokens: Some(4),
+            cache_creation_input_tokens: Some(5),
+            turns: Some(6),
+            cost_usd: Some(0.5),
+            last_prompt_tokens: Some(80),
+            last_cached_input_tokens: Some(30),
+        }
+    }
+
+    fn assert_no_effects(effects: BusEffects) {
+        assert!(!effects.refresh_status);
+        assert!(!effects.usage_committed);
         assert!(!effects.close_follow);
-        assert!(app.active_runs.is_empty());
+    }
+
+    fn assert_live_context_preserved(app: &App) {
+        let run = &app.active_runs["A"];
+        assert_eq!(run.status, "running");
+        assert_eq!(run.stage, "work");
+        assert_eq!(run.sub_stage, "agent");
+        assert_eq!(run.definition, "def");
+        assert_eq!(run.project, "project");
+        assert_eq!(run.last_prompt_tokens, Some(80));
+        assert_eq!(run.last_cached_input_tokens, Some(30));
+        assert_eq!(app.watch_following.as_deref(), Some("A"));
+        assert_eq!(app.watch_follow_error.as_deref(), Some("old error"));
+    }
+
+    #[test]
+    fn complete_usage_committed_immediately_replaces_totals_without_effects() {
+        let mut app = App::new();
+        app.active_runs.insert("A".into(), populated_run());
+        app.watch_following = Some("A".into());
+        app.watch_follow_error = Some("old error".into());
+        assert_no_effects(apply_bus_record(&mut app, record("A", usage_event(8))));
+        let run = &app.active_runs["A"];
+        assert_eq!(run.usage_revision, Some(8));
+        assert_eq!(run.prompt_tokens, Some(100));
+        assert_eq!(run.completion_tokens, Some(20));
+        assert_eq!(run.reasoning_tokens, Some(5));
+        assert_eq!(run.cached_input_tokens, Some(40));
+        assert_eq!(run.cache_creation_input_tokens, Some(10));
+        assert_eq!(run.turns, Some(3));
+        assert_eq!(run.cost_usd, Some(0.25));
+        assert_live_context_preserved(&app);
+
+        assert_no_effects(apply_bus_record(
+            &mut app,
+            record(
+                "A",
+                serde_json::json!({"type":"usage_committed", "revision":9, "usage":{}}),
+            ),
+        ));
+        let run = &app.active_runs["A"];
+        assert_eq!(run.usage_revision, Some(9));
+        assert_eq!(run.prompt_tokens, None);
+        assert_eq!(run.completion_tokens, None);
+        assert_eq!(run.reasoning_tokens, None);
+        assert_eq!(run.cached_input_tokens, None);
+        assert_eq!(run.cache_creation_input_tokens, None);
+        // Replacement resets unknown turns to zero but preserves known cost,
+        // matching the existing listing replacement semantics.
+        assert_eq!(run.turns, Some(0));
+        assert_eq!(run.cost_usd, Some(0.25));
+        assert_live_context_preserved(&app);
+    }
+
+    #[test]
+    fn usage_committed_ignores_stale_and_equal_revisions() {
+        let mut app = App::new();
+        app.active_runs.insert("A".into(), populated_run());
+        let before = format!("{:?}", app.active_runs["A"]);
+        for revision in [0, 6, 7] {
+            assert_no_effects(apply_bus_record(
+                &mut app,
+                record("A", usage_event(revision)),
+            ));
+            assert_eq!(format!("{:?}", app.active_runs["A"]), before);
+        }
+    }
+
+    #[test]
+    fn usage_committed_accepts_initial_zero_revision_only_for_correlated_run() {
+        let mut app = App::new();
+        app.active_runs.insert("A".into(), populated_run());
+        let before = format!("{:?}", app.active_runs["A"]);
+        assert_no_effects(apply_bus_record(&mut app, record("B", usage_event(0))));
+        assert_eq!(app.active_runs.len(), 2);
+        assert_eq!(format!("{:?}", app.active_runs["A"]), before);
+        let run = &app.active_runs["B"];
+        assert_eq!(run.usage_revision, Some(0));
+        assert_eq!(run.prompt_tokens, Some(100));
+        assert_eq!(run.completion_tokens, Some(20));
+        assert_eq!(run.reasoning_tokens, Some(5));
+        assert_eq!(run.cached_input_tokens, Some(40));
+        assert_eq!(run.cache_creation_input_tokens, Some(10));
+        assert_eq!(run.turns, Some(3));
+        assert_eq!(run.cost_usd, Some(0.25));
+        assert!(run.status.is_empty());
+        assert!(run.stage.is_empty());
+        assert!(run.sub_stage.is_empty());
+        assert!(run.definition.is_empty());
+        assert!(run.project.is_empty());
+        assert_eq!(run.last_prompt_tokens, None);
+        assert_eq!(run.last_cached_input_tokens, None);
+    }
+
+    #[test]
+    fn incomplete_usage_committed_requests_legacy_refresh_without_mutation() {
+        for event in [
+            serde_json::json!({"type":"usage_committed"}),
+            serde_json::json!({"type":"usage_committed", "revision":8}),
+            serde_json::json!({"type":"usage_committed", "usage":{"prompt_tokens":999}}),
+            serde_json::json!({"type":"usage_committed", "revision":null, "usage":{}}),
+            serde_json::json!({"type":"usage_committed", "revision":8, "usage":null}),
+        ] {
+            let mut app = App::new();
+            app.active_runs.insert("A".into(), populated_run());
+            app.watch_following = Some("A".into());
+            app.watch_follow_error = Some("old error".into());
+            let before = format!("{:?}", app.active_runs["A"]);
+            for run in ["A", "unknown"] {
+                let effects = apply_bus_record(&mut app, record(run, event.clone()));
+                assert!(effects.refresh_status);
+                assert!(effects.usage_committed);
+                assert!(!effects.close_follow);
+                assert_eq!(app.active_runs.len(), 1);
+                assert_eq!(format!("{:?}", app.active_runs["A"]), before);
+                assert_live_context_preserved(&app);
+            }
+        }
     }
 
     #[test]

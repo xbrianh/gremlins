@@ -292,7 +292,7 @@ async fn replay_stage_event(command: bool, conflict: bool) {
             let Recv::Event(event) = events.recv().await else {
                 panic!("subscription lost")
             };
-            if matches!(event.kind(), EventKind::UsageCommitted {}) {
+            if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
                 break;
             }
         }
@@ -353,7 +353,7 @@ async fn replay_stage_event(command: bool, conflict: bool) {
     let log = std::fs::read_to_string(path.join("log")).unwrap();
     assert!(log.lines().any(|line| matches!(
         crate::log_record::LogRecord::decode(line).unwrap().event,
-        EventKind::UsageCommitted {}
+        EventKind::UsageCommitted { .. }
     )));
     assert_eq!(
         journal[0].corr_id.stage_run_id(),
@@ -692,7 +692,7 @@ async fn command_pipeline_success_and_failure_persist_invocation_aggregates() {
                         backend.invocation.lock().unwrap().as_ref().unwrap()
                     );
                 }
-                EventKind::UsageCommitted {} if !closed => {
+                EventKind::UsageCommitted { .. } if !closed => {
                     assert_eq!(aggregates, 1);
                     commits += 1;
                 }
@@ -921,7 +921,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
             let Recv::Event(event) = rx.recv().await else {
                 panic!("subscription lost");
             };
-            if matches!(event.kind(), EventKind::UsageCommitted {}) {
+            if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
                 let state: Value =
                     serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap())
                         .unwrap();

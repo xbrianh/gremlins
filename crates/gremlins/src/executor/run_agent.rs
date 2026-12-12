@@ -888,7 +888,7 @@ mod tests {
                     SubscriberRegistration::lossless(expected_corr.clone()),
                     move |event| {
                         if event.corr_id() == &expected_corr
-                            && matches!(event.kind(), EventKind::UsageCommitted {})
+                            && matches!(event.kind(), EventKind::UsageCommitted { .. })
                         {
                             let totals: serde_json::Value = serde_json::from_slice(
                                 &std::fs::read(path.join("state.json")).unwrap(),

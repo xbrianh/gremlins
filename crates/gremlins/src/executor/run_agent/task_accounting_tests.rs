@@ -174,7 +174,7 @@ async fn native_task_usage_commits_before_gated_parent_completes() {
                     assert_eq!(usage.usage.prompt_tokens, Some(30));
                     child_usage_seen = true;
                 }
-                EventKind::UsageCommitted {} if child_usage_seen => {
+                EventKind::UsageCommitted { .. } if child_usage_seen => {
                     assert_eq!(event.corr_id(), &expected_corr);
                     let state: Value =
                         serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap())

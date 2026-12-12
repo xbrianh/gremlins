@@ -26,6 +26,13 @@ pub use stats::{add_opt, ModelCallUsage, TurnStats, UsageStats};
 pub use subsystem::Subsystem;
 
 /// Publish after token usage and its associated store writes are committed.
-pub(crate) fn emit_usage_committed(corr: &CorrId) {
-    emit_corr_event(corr, EventKind::UsageCommitted {});
+/// The event's `revision` mirrors `usage.revision`.
+pub(crate) fn emit_usage_committed(corr: &CorrId, usage: crate::usage::RunUsage) {
+    emit_corr_event(
+        corr,
+        EventKind::UsageCommitted {
+            revision: usage.revision,
+            usage: Some(usage),
+        },
+    );
 }

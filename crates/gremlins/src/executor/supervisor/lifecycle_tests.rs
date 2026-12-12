@@ -57,7 +57,10 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         },
         RunStopped {},
         RunRemoved {},
-        UsageCommitted {},
+        UsageCommitted {
+            revision: None,
+            usage: None,
+        },
         TokenUsage {
             usage: usage(),
             cost_usd: Some(0.25),
@@ -169,7 +172,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | RunFailed { .. }
                 | RunStopped {}
                 | RunRemoved {}
-                | UsageCommitted {}
+                | UsageCommitted { .. }
                 | TokenUsage { .. }
                 | StageTransition { .. }
                 | LogLine { .. }
