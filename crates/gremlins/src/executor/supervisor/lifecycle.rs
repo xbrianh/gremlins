@@ -146,6 +146,9 @@ fn spawn_log_writer(
                 result = log_rx.recv() => {
                     match result {
                         Recv::Event(dispatch) => {
+                            if dispatch.kind().is_usage() {
+                                continue;
+                            }
                             let Some(record) = crate::log_record::LogRecord::for_run(&dispatch, &run_id) else {
                                 continue;
                             };

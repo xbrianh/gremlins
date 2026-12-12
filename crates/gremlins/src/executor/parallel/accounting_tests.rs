@@ -175,12 +175,86 @@ async fn native_children_charge_once_and_resume_replay_is_deduplicated() {
     // The actual resume guard must skip finished children, not fold them again.
     run(&stage, &mut gremlin).await.unwrap();
     let reopened = FileSystemStateStore::from_path(path.clone());
-    reopened.native_accounting(None).unwrap();
+    reopened.recover_native_accounting().unwrap();
+    let log = std::fs::read_to_string(path.join("log")).unwrap();
     for record in &journal {
-        reopened.native_accounting(Some(record)).unwrap();
+        let line = log
+            .split_inclusive('\n')
+            .find(|line| {
+                let dispatch = crate::log_record::LogRecord::decode(line).unwrap();
+                dispatch.corr_id == record.corr_id
+                    && matches!(dispatch.event, crate::events::EventKind::ModelCallUsage { usage }
+                        if usage.request_id == record.usage.request_id)
+            })
+            .expect("original usage dispatch");
+        reopened
+            .native_accounting_event(record, line.as_bytes())
+            .unwrap();
     }
     assert_projection(&path, 30, &["group/a", "group/b"]);
     assert_eq!(std::fs::read(path.join("token_usage.jsonl")).unwrap(), rows);
+}
+
+#[tokio::test]
+async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
+    use crate::events::{init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
+    use crate::log_record::LogRecord;
+
+    let (_sandbox, mut gremlin, stage) = fixture(group([agent("a", native(10), false)])).await;
+    let path = gremlin.state.state_dir();
+    let id = gremlin.id.to_string();
+    let (_observer, mut observed) = init_bus()
+        .subscribe(SubscriberRegistration::lossless(
+            CorrId::new().with_run(&id),
+        ))
+        .unwrap();
+    // Attach the same writer used by a supervised parent, not a test substitute.
+    let (_interactive, writer, subscription) =
+        supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
+    run(&stage, &mut gremlin).await.unwrap();
+    run(&stage, &mut gremlin).await.unwrap();
+    drop(subscription);
+    writer.close().await;
+
+    let emitted = crate::test_support::within(5, "native child usage dispatch", async {
+        loop {
+            if let Recv::Event(event) = observed.recv().await {
+                if matches!(event.kind(), EventKind::ModelCallUsage { .. }) {
+                    break event;
+                }
+            }
+        }
+    })
+    .await;
+    let usage: Vec<_> = std::fs::read_to_string(path.join("log"))
+        .unwrap()
+        .lines()
+        .map(|line| LogRecord::decode(line).unwrap())
+        .filter(|record| matches!(record.event, EventKind::ModelCallUsage { .. }))
+        .collect();
+    assert_eq!(
+        usage.len(),
+        1,
+        "collector and supervisor must not double-write usage"
+    );
+    let record = &usage[0];
+    assert_eq!(
+        record.corr_id,
+        *emitted.corr_id(),
+        "preserve the full child CorrId"
+    );
+    assert_ne!(record.corr_id.run(), Some(id.as_str()));
+    assert!(record.corr_id.stage_run_id().is_some());
+    assert_eq!(record.seq, emitted.seq());
+    assert_eq!(record.ts, emitted.ts().wall_millis());
+    assert_eq!(
+        read_json(&path, "state.json")["token_usage"]["prompt_tokens"],
+        10
+    );
+    let rows = usage_rows(&path);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["prompt_tokens"], 10);
+    assert_eq!(rows[0]["stage"], "group.a");
 }
 
 #[tokio::test]
@@ -426,7 +500,7 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
     let sabotage = async {
         gate.reached.notified().await;
         // Only the parent's WAL is unwritable; the child can still persist normally.
-        let journal = path.join("native_accounting.jsonl");
+        let journal = path.join("log");
         match std::fs::remove_file(&journal) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

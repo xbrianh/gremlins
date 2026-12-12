@@ -37,7 +37,7 @@ impl Backend for BailBackend {
         let corr = &params.output_corr_id;
         if self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            let journal = config::state_root().join("gr-test-0001/native_accounting.json");
+            let journal = config::state_root().join("gr-test-0001/usage_checkpoint.json");
             if journal.exists() {
                 std::fs::remove_file(&journal).unwrap();
             }

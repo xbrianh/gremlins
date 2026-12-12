@@ -42,6 +42,14 @@ impl From<LogLevel> for log::Level {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageRecordKind {
+    #[default]
+    Request,
+    ReportedAggregate,
+}
+
 /// Every event kind that flows through the bus.
 ///
 /// Tagged with `"type"` so the wire envelope for the socket forwarder matches
@@ -185,6 +193,18 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    pub(crate) fn is_usage(&self) -> bool {
+        self.usage_record_parts().is_some()
+    }
+
+    pub(crate) fn usage_record_parts(&self) -> Option<(UsageRecordKind, &ModelCallUsage)> {
+        match self {
+            Self::ModelCallUsage { usage } => Some((UsageRecordKind::Request, usage)),
+            Self::ReportedAggregate { usage } => Some((UsageRecordKind::ReportedAggregate, usage)),
+            _ => None,
+        }
+    }
+
     /// Creates a log-line event with the given severity.
     pub fn log_line(level: LogLevel, line: impl Into<String>) -> Self {
         Self::LogLine {

@@ -40,11 +40,21 @@ pub(crate) fn emit_stage_token_usage(
 }
 
 pub(crate) fn records(dir: &Path) -> Vec<UsageRecord> {
-    // The append log is authoritative before a checkpoint flush.
-    std::fs::read_to_string(dir.join("native_accounting.jsonl"))
+    std::fs::read_to_string(dir.join("log"))
         .unwrap_or_default()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .filter_map(|line| {
+            let record = crate::log_record::decode_usage_line(line.as_bytes()).unwrap()?;
+            let stage_path = record
+                .stage_path
+                .unwrap_or_else(|| record.corr_id.stage().unwrap().replace('.', "/"));
+            Some(UsageRecord {
+                kind: record.kind,
+                corr_id: record.corr_id,
+                stage_path,
+                usage: record.usage,
+            })
+        })
         .collect()
 }
 

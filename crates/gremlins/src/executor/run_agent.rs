@@ -117,8 +117,19 @@ fn session_chat_starting_usage(gremlin: &Gremlin) -> crate::clients::protocol::U
     if let Some(value) = gremlin.state.read_field("session_chat_starting_usage") {
         return usage_baseline_from_state(Some(&value));
     }
-    // Snapshot legacy balances before the first native collector creates a ledger.
-    let legacy = (!gremlin.state.store_ref().exists("native_accounting.json"))
+    // Recovery can create a baseline-only checkpoint before the first native call.
+    let store = gremlin.state.store_ref();
+    let legacy_only = !store.exists(crate::executor::state::USAGE_CHECKPOINT)
+        || store
+            .open(
+                crate::executor::state::USAGE_CHECKPOINT,
+                crate::executor::state::BlobMode::Read,
+            )
+            .ok()
+            .and_then(|blob| serde_json::from_reader::<_, serde_json::Value>(blob).ok())
+            .and_then(|journal| journal.get("records")?.as_array().map(Vec::is_empty))
+            .unwrap_or(false);
+    let legacy = legacy_only
         .then(|| {
             gremlin
                 .state
@@ -860,11 +871,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("x:"));
-        assert!(!gremlin
-            .state
-            .state_dir()
-            .join("native_accounting.jsonl")
-            .exists());
+        assert!(!gremlin.state.state_dir().join("log").exists());
     }
 
     #[tokio::test]
@@ -898,11 +905,13 @@ mod tests {
                             .unwrap();
                             assert_eq!(totals["token_usage"]["prompt_tokens"], 17);
                             assert_eq!(totals["token_usage"]["turns"], 2);
-                            let journal: serde_json::Value = serde_json::from_slice(
-                                &std::fs::read(path.join("native_accounting.json")).unwrap(),
-                            )
-                            .unwrap();
-                            assert!(journal.to_string().contains("reported_aggregate"));
+                            assert!(path.join("usage_checkpoint.json").exists());
+                            let journal = crate::executor::accounting_test_support::records(&path);
+                            assert_eq!(journal.len(), 1);
+                            assert_eq!(
+                                journal[0].kind,
+                                crate::executor::accounting::UsageRecordKind::ReportedAggregate
+                            );
                             observed.fetch_add(1, Ordering::SeqCst);
                         }
                         true
@@ -1107,7 +1116,7 @@ mod tests {
     }
 
     fn seed_native_usage(gremlin: &Gremlin, stage: &str, kind: &str, tokens: u64) {
-        let record = serde_json::from_value(json!({
+        let record: crate::executor::accounting::UsageRecord = serde_json::from_value(json!({
             "corr_id": format!("r:{}:s:{stage}:x:{stage}", gremlin.id),
             "stage_path": stage,
             "usage": {
@@ -1117,8 +1126,21 @@ mod tests {
             }
         }))
         .unwrap();
+        let dispatch = crate::events::DispatchEvent::new(
+            record.corr_id.clone(),
+            crate::events::EventKind::ModelCallUsage {
+                usage: record.usage.clone(),
+            },
+        )
+        .with_context(gremlins_magic_bus::EventContext {
+            model: Some("test-model".into()),
+            task_kind: Some("test-task".into()),
+        });
+        let bytes = crate::log_record::encode_usage_line(&dispatch, &record.stage_path)
+            .unwrap()
+            .into_bytes();
         let store = gremlin.state.store_ref();
-        store.native_accounting(Some(&record)).unwrap();
+        store.native_accounting_event(&record, &bytes).unwrap();
     }
 
     struct RunFixture {
@@ -1658,7 +1680,7 @@ mod tests {
                     seed_native_usage(&fixture.gremlin, stage, kind, tokens);
                     if !compact {
                         let gremlin = &fixture.gremlin;
-                        assert!(gremlin.state.store_ref().exists("native_accounting.json"), "{name}: native journal");
+                        assert!(gremlin.state.store_ref().exists("usage_checkpoint.json"), "{name}: native journal");
                         assert_eq!(native_prompt_tokens(gremlin), Some(57), "{name}: native balance");
                         assert_migrated_balances(name, gremlin, [40, 11, 57]);
                         fixture.reopen();
@@ -1692,6 +1714,41 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[test]
+    fn session_chat_snapshots_legacy_balance_after_baseline_only_checkpoint() {
+        for field in [
+            "session_chat_outer_usage",
+            "home_outer_usage",
+            "token_usage",
+        ] {
+            let mut fixture = RunFixture::with_state(
+                true,
+                json!({"token_usage": {"prompt_tokens": 900}, field: {"prompt_tokens": 40}}),
+            );
+            let store = fixture.gremlin.state.store_ref();
+            store.recover_native_accounting().unwrap();
+            let checkpoint: serde_json::Value = serde_json::from_reader(
+                store
+                    .open(
+                        "usage_checkpoint.json",
+                        crate::executor::state::BlobMode::Read,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(checkpoint["records"], json!([]));
+            fixture.reopen();
+            assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(40), "{field}");
+            assert_prompt_tokens(field, &fixture.gremlin, "session_chat_starting_usage", 40);
+
+            seed_native_usage(&fixture.gremlin, "chat-previous", "", 6);
+            fixture.state(json!({"session_chat_outer_usage": {"prompt_tokens": 999}}));
+            fixture.reopen();
+            assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(46), "{field}");
+            assert_prompt_tokens(field, &fixture.gremlin, "session_chat_starting_usage", 40);
+        }
     }
 
     fn assert_migrated_balances(name: &str, gremlin: &Gremlin, tokens: [u64; 3]) {

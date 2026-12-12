@@ -155,6 +155,8 @@ async fn replay_stage_event(command: bool, conflict: bool) {
         .build();
     let path = gremlin.state.state_dir();
     let id = gremlin.id.to_string();
+    let (_interactive, writer, log_subscription) =
+        crate::executor::supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
     let _flush_hook = command.then(|| CommandFlushHook::register(&id, finish.clone()));
     let (_guard, mut events) = crate::events::subscribe_run(&id);
     let observe = async {
@@ -192,18 +194,17 @@ async fn replay_stage_event(command: bool, conflict: bool) {
         }
         crate::events::emit_corr_event(original.corr_id(), replay);
         finish.notify_one();
-        (
-            before,
-            rows,
-            original.corr_id().stage_run_id().unwrap().to_owned(),
-        )
+        (before, rows, original.corr_id().clone())
     };
-    let (result, (before, rows, stage_run_id)) =
+    let (result, (before, rows, original_corr)) =
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             tokio::join!(gremlin.run(None), observe)
         })
         .await
         .expect("replay pipeline stalled");
+    drop(log_subscription);
+    writer.close().await;
+    let stage_run_id = original_corr.stage_run_id().unwrap().to_owned();
     if conflict {
         let error = result.unwrap_err();
         assert!(
@@ -216,7 +217,16 @@ async fn replay_stage_event(command: bool, conflict: bool) {
         assert_eq!(result.unwrap(), 0);
     }
     let journal = records(&path);
-    assert_eq!(journal.len(), 1);
+    assert_eq!(journal.len(), 1, "writer must not append replayed usage");
+    assert_eq!(
+        journal[0].corr_id, original_corr,
+        "retain the full usage identity"
+    );
+    let log = std::fs::read_to_string(path.join("log")).unwrap();
+    assert!(log.lines().any(|line| matches!(
+        crate::log_record::LogRecord::decode(line).unwrap().event,
+        EventKind::UsageCommitted {}
+    )));
     assert_eq!(
         journal[0].corr_id.stage_run_id(),
         Some(stage_run_id.as_str())
@@ -337,13 +347,25 @@ async fn native_stage_retry_persists_two_requests_and_reopen_replay_is_unchanged
     let row_bytes = std::fs::read(path.join("token_usage.jsonl")).unwrap();
     drop(gremlin);
     let reopened = FileSystemStateStore::from_path(path.clone());
-    reopened.native_accounting(None).unwrap();
+    reopened.recover_native_accounting().unwrap();
     assert_eq!(std::fs::read(path.join("state.json")).unwrap(), state_bytes);
     assert_eq!(
         std::fs::read(path.join("token_usage.jsonl")).unwrap(),
         row_bytes
     );
-    reopened.native_accounting(Some(&journal[0])).unwrap();
+    let log = std::fs::read_to_string(path.join("log")).unwrap();
+    let line = log
+        .split_inclusive('\n')
+        .find(|line| {
+            let dispatch = crate::log_record::LogRecord::decode(line).unwrap();
+            dispatch.corr_id == journal[0].corr_id
+                && matches!(dispatch.event, crate::events::EventKind::ModelCallUsage { usage }
+                    if usage.request_id == journal[0].usage.request_id)
+        })
+        .expect("original usage dispatch");
+    reopened
+        .native_accounting_event(&journal[0], line.as_bytes())
+        .unwrap();
     assert_eq!(records(&path).len(), 2);
     assert_eq!(std::fs::read(path.join("state.json")).unwrap(), state_bytes);
     assert_eq!(
@@ -582,7 +604,7 @@ async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage(
 
     let reopened = FileSystemStateStore::from_path(path.clone());
     for _ in 0..2 {
-        reopened.native_accounting(None).unwrap();
+        reopened.recover_native_accounting().unwrap();
         assert_eq!(usage_rows(&path), original_rows);
         assert_eq!(
             read_json(&path, "state.json")["token_usage"],
@@ -641,7 +663,7 @@ async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage(
     std::fs::write(path.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
     std::fs::remove_file(path.join("token_usage.jsonl")).unwrap();
     FileSystemStateStore::from_path(path.clone())
-        .native_accounting(None)
+        .recover_native_accounting()
         .unwrap();
     assert_eq!(usage_rows(&path), rows);
     assert_eq!(read_json(&path, "state.json")["token_usage"], totals);
@@ -699,7 +721,7 @@ async fn command_then_native_pipeline_recovers_sum_without_double_counting() {
     std::fs::write(path.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
     std::fs::remove_file(path.join("token_usage.jsonl")).unwrap();
     FileSystemStateStore::from_path(path.clone())
-        .native_accounting(None)
+        .recover_native_accounting()
         .unwrap();
     assert_eq!(read_json(&path, "state.json")["token_usage"], totals);
     assert_eq!(usage_rows(&path), rows);

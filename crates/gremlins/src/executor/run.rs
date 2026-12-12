@@ -431,7 +431,7 @@ impl Gremlin {
             .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
         // Replay an interrupted native projection even when this run only uses
         // command/exec stages and never starts a native accounting collector.
-        self.state.store_handle().native_accounting(None)?;
+        self.state.store_handle().recover_native_accounting()?;
         self.init_runtime(resume_from).await?;
 
         let bootstrap = self.definition.bootstrap();
@@ -627,7 +627,7 @@ mod tests {
 
     fn corrupt_accounting(gremlin: &Gremlin) {
         std::fs::write(
-            gremlin.state.state_dir().join("native_accounting.json"),
+            gremlin.state.state_dir().join("usage_checkpoint.json"),
             b"invalid journal",
         )
         .unwrap();
@@ -1727,10 +1727,17 @@ mod tests {
             }))
             .unwrap(),
         };
+        let dispatch = crate::events::DispatchEvent::new(
+            record.corr_id.clone(),
+            EventKind::ModelCallUsage {
+                usage: record.usage.clone(),
+            },
+        );
+        let line = crate::log_record::encode_usage_line(&dispatch, &record.stage_path).unwrap();
         gremlin
             .state
             .store_handle()
-            .native_accounting(Some(&record))
+            .native_accounting_event(&record, line.as_bytes())
             .unwrap();
         // Simulate interruption after the journal commit but before either
         // derived projection was written.

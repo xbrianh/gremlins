@@ -11,13 +11,7 @@ use crate::events::{
 
 use super::state::{StateError, StateStore};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsageRecordKind {
-    #[default]
-    Request,
-    ReportedAggregate,
-}
+pub use crate::events::UsageRecordKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
@@ -62,16 +56,6 @@ impl ModelCallUsage {
             raw: serde_json::Value::Null,
             usage: usage.clone(),
         })
-    }
-}
-
-impl EventKind {
-    fn usage_record_parts(&self) -> Option<(UsageRecordKind, &ModelCallUsage)> {
-        match self {
-            Self::ModelCallUsage { usage } => Some((UsageRecordKind::Request, usage)),
-            Self::ReportedAggregate { usage } => Some((UsageRecordKind::ReportedAggregate, usage)),
-            _ => None,
-        }
     }
 }
 
@@ -335,7 +319,7 @@ impl AccountingCollector {
 }
 
 async fn recover(store: Arc<dyn StateStore + Send + Sync>, failure: &mut Option<Arc<StateError>>) {
-    let result = tokio::task::spawn_blocking(move || store.native_accounting(None)).await;
+    let result = tokio::task::spawn_blocking(move || store.recover_native_accounting()).await;
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
@@ -354,10 +338,7 @@ async fn capture_blocking(
     event: DispatchEvent<EventKind>,
     failure: &mut Option<Arc<StateError>>,
 ) {
-    if !matches!(
-        event.kind(),
-        EventKind::ModelCallUsage { .. } | EventKind::ReportedAggregate { .. }
-    ) {
+    if !event.kind().is_usage() {
         return;
     }
     let run = run.to_owned();
@@ -399,12 +380,15 @@ fn capture(
     };
     let result = (|| {
         let path = paths.resolve(run, event.corr_id(), kind)?;
-        store.native_accounting(Some(&UsageRecord {
+        let record = UsageRecord {
             kind,
             corr_id: event.corr_id().clone(),
             stage_path: path,
             usage: usage.clone(),
-        }))
+        };
+        let line = crate::log_record::encode_usage_line(event, &record.stage_path)
+            .map_err(|error| StateError::Other(error.to_string()))?;
+        store.native_accounting_event(&record, line.as_bytes())
     })();
     match result {
         Ok(()) => crate::events::emit_usage_committed(&CorrId::new().with_run(run)),
