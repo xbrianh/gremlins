@@ -54,7 +54,6 @@ fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
         EventKind::Done {
             text: String::new(),
             summary: String::new(),
-            usage: None,
         },
     );
     drop(subscriber);

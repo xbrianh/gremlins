@@ -24,8 +24,7 @@ async fn retry_live_usage_charges_failed_attempt_without_replacing_last_prompt()
         assert_eq!((attempt.completed, attempt.usage.turns), outcome);
     }
     assert_eq!(live.len(), 1);
-    assert_totals("retry live", &json!(live[0].0), [30, 3, 15, 1]);
-    assert_eq!(live[0].1, Some(20));
+    assert_eq!(live[0], (Some(20), Some(10)));
 }
 
 use super::tests::run_test_loop;
@@ -86,11 +85,44 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
         "execution",
         [110_060, 11_006, 65_030, 5],
     );
-    let (_, live) = usage_events(crate::test_support::drain_events(&mut events));
-    assert_eq!(live.len(), 2);
-    let (usage, last_prompt, last_cached) = live.last().unwrap();
-    assert_eq!(usage.prompt_tokens, Some(110_000));
-    assert_eq!((*last_prompt, *last_cached), (Some(60_000), Some(40_000)));
+    let events = crate::test_support::drain_events(&mut events);
+    let context_events: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.kind(), EventKind::TokenUsage { .. }))
+        .collect();
+    assert_eq!(context_events.len(), 2);
+    for (event, (prompt, cached)) in context_events
+        .iter()
+        .zip([(50_000, 25_000), (60_000, 40_000)])
+    {
+        assert!(
+            event.corr_id().task().is_none(),
+            "nested context leaked: {event:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(event.kind()).unwrap(),
+            json!({
+                "type": "token_usage",
+                "last_prompt_tokens": prompt,
+                "last_cached_input_tokens": cached,
+            }),
+            "context events must serialize without counters or cost",
+        );
+    }
+    let done_events: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.kind(), EventKind::Done { .. }))
+        .collect();
+    assert_eq!(done_events.len(), 1);
+    let done = serde_json::to_value(done_events[0].kind()).unwrap();
+    assert_eq!(done.as_object().unwrap().len(), 3);
+    assert!(done.get("usage").is_none());
+    assert!(done.get("cost_usd").is_none());
+    let (_, live) = usage_events(events);
+    assert_eq!(
+        live,
+        [(Some(50_000), Some(25_000)), (Some(60_000), Some(40_000))]
+    );
     for (tokens, cached, model) in [
         (10, 5, "nested-model"),
         (20, 10, "implement-model"),

@@ -68,23 +68,6 @@ fn usage_stats(
     }
 }
 
-pub(super) fn event_usage(baseline: Option<&UsageStats>, usage: &UsageStats) -> UsageStats {
-    let Some(baseline) = baseline else {
-        return usage.clone();
-    };
-    UsageStats {
-        turns: baseline.turns + usage.turns,
-        prompt_tokens: add_opt(baseline.prompt_tokens, usage.prompt_tokens),
-        completion_tokens: add_opt(baseline.completion_tokens, usage.completion_tokens),
-        cached_input_tokens: add_opt(baseline.cached_input_tokens, usage.cached_input_tokens),
-        cache_creation_input_tokens: add_opt(
-            baseline.cache_creation_input_tokens,
-            usage.cache_creation_input_tokens,
-        ),
-        reasoning_tokens: add_opt(baseline.reasoning_tokens, usage.reasoning_tokens),
-    }
-}
-
 fn completed_run(
     text: Option<String>,
     summary: Option<String>,
@@ -306,7 +289,6 @@ pub(super) async fn handle_done_decision(
                     _ = state.route.emit_async(EventKind::Done {
                         text: result_text.clone(),
                         summary: done_summary.clone(),
-                        usage: Some(event_usage(state.usage_baseline.as_ref(), &usage)),
                     }) => {}
                 }
             }
@@ -541,7 +523,7 @@ pub(super) async fn emit_turn_artifacts(
                 text: text.to_string(),
                 tool_calls: tool_calls.iter().map(format_tool_call).collect(),
                 stats: turn_stats.clone(),
-                totals: Some(event_usage(state.usage_baseline.as_ref(), totals)),
+                totals: UsageStats::combine(state.usage_baseline.as_ref(), Some(totals)),
             },
         )
         .await?;
@@ -565,13 +547,13 @@ pub(super) async fn emit_turn_artifacts(
 
 #[cfg(test)]
 mod tests {
-    use super::{event_usage, usage_stats};
+    use super::{usage_stats, UsageStats};
 
     #[test]
     fn event_baseline_preserves_missing_counters_and_reported_zero() {
         let local = usage_stats(1, None, Some(0), Some(3), None, None);
         let baseline = usage_stats(2, Some(9), None, Some(4), None, None);
-        let combined = event_usage(Some(&baseline), &local);
+        let combined = UsageStats::combine(Some(&baseline), Some(&local)).unwrap();
         assert_eq!(combined.turns, 3);
         assert_eq!(combined.prompt_tokens, Some(9));
         assert_eq!(combined.completion_tokens, Some(0));
@@ -579,7 +561,7 @@ mod tests {
         assert_eq!(combined.cache_creation_input_tokens, None);
         assert_eq!(combined.reasoning_tokens, None);
         assert_eq!(
-            serde_json::to_value(event_usage(None, &local)).unwrap(),
+            serde_json::to_value(UsageStats::combine(None, Some(&local))).unwrap(),
             serde_json::to_value(&local).unwrap(),
         );
         assert_eq!(local.turns, 1);

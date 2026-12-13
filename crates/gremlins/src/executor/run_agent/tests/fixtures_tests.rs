@@ -25,8 +25,6 @@ fn emit_usage(params: &RunParams, usage: UsageStats) {
         EventKind::TokenUsage {
             last_prompt_tokens: usage.prompt_tokens,
             last_cached_input_tokens: usage.cached_input_tokens,
-            usage,
-            cost_usd: None,
         },
     );
 }
@@ -147,10 +145,8 @@ impl Backend for UsageBackend {
                 emit_corr_event(
                     &CorrId::new().with_run("another-run"),
                     EventKind::TokenUsage {
-                        usage: prompt_usage(9999),
                         last_prompt_tokens: Some(9999),
                         last_cached_input_tokens: None,
-                        cost_usd: None,
                     },
                 );
             }

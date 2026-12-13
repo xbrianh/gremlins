@@ -74,10 +74,6 @@ pub enum EventKind {
     RunRemoved {},
     #[serde(rename = "token_usage")]
     TokenUsage {
-        #[serde(flatten)]
-        usage: UsageStats,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_prompt_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,12 +119,7 @@ pub enum EventKind {
         totals: Option<UsageStats>,
     },
     #[serde(rename = "done")]
-    Done {
-        text: String,
-        summary: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<UsageStats>,
-    },
+    Done { text: String, summary: String },
     #[serde(rename = "stream_chunk")]
     StreamChunk { text: String },
     #[serde(rename = "reasoning_chunk")]
@@ -274,6 +265,43 @@ impl EventKind {
 mod tests {
     use super::{EventKind, LogLevel};
     use crate::events::ModelCallUsage;
+
+    #[test]
+    fn legacy_token_usage_ignores_running_totals() {
+        let event: EventKind = serde_json::from_str(
+            r#"{"type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":7}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            event,
+            EventKind::TokenUsage {
+                last_prompt_tokens: Some(7),
+                last_cached_input_tokens: None
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({
+                "type": "token_usage", "last_prompt_tokens": 7
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_done_ignores_usage() {
+        let event: EventKind =
+            serde_json::from_str(r#"{"type":"done","text":"t","summary":"s","usage":{"turns":1}}"#)
+                .unwrap();
+        assert!(
+            matches!(&event, EventKind::Done { text, summary } if text == "t" && summary == "s")
+        );
+        assert_eq!(
+            serde_json::to_value(event).unwrap(),
+            serde_json::json!({
+                "type": "done", "text": "t", "summary": "s"
+            })
+        );
+    }
 
     #[test]
     fn log_levels_convert_in_both_directions() {

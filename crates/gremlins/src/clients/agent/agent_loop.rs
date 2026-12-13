@@ -1169,9 +1169,7 @@ pub(crate) async fn run_agent_loop_core(
         };
         let totals = state.fold_turn_usage(turn.turn_usage.as_ref());
 
-        // ── Emit cumulative token usage ─────
-        // Nested loops fold into the parent's totals; only the outer loop
-        // reports so usage is never double-counted.
+        // Only outer turns publish the current context-window observation.
         if !nested {
             let (last_prompt, last_cached) = turn
                 .turn_stats
@@ -1179,8 +1177,6 @@ pub(crate) async fn run_agent_loop_core(
                 .map(|ts| (ts.prompt_tokens, ts.cached_input_tokens))
                 .unwrap_or((None, None));
             state.route.emit(EventKind::TokenUsage {
-                usage: super::turn_flow::event_usage(state.usage_baseline.as_ref(), &totals),
-                cost_usd: None,
                 last_prompt_tokens: last_prompt,
                 last_cached_input_tokens: last_cached,
             });
@@ -2222,22 +2218,17 @@ mod tests {
         let mut seen = [false; 3];
         for event in drain_events(rx) {
             let usage = match event.kind() {
-                EventKind::Done {
-                    text,
-                    summary,
-                    usage,
-                } => {
+                EventKind::Done { text, summary } => {
                     assert_eq!(text, "final prose");
                     assert_eq!(summary, "separate summary");
                     seen[0] = true;
-                    usage.as_ref().unwrap()
+                    continue;
                 }
                 EventKind::TurnComplete { totals, .. } => {
                     seen[1] = true;
                     totals.as_ref().unwrap()
                 }
                 EventKind::TokenUsage {
-                    usage,
                     last_prompt_tokens,
                     last_cached_input_tokens,
                     ..
@@ -2245,7 +2236,7 @@ mod tests {
                     assert_eq!(*last_prompt_tokens, local.prompt_tokens);
                     assert_eq!(*last_cached_input_tokens, local.cached_input_tokens);
                     seen[2] = true;
-                    usage
+                    continue;
                 }
                 _ => continue,
             };

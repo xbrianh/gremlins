@@ -331,7 +331,7 @@ impl Transport<MockScript> for PendingTransport {
 
 use crate::events::{CorrId, EventKind};
 type Attempts = Vec<(CorrId, crate::events::ModelCallUsage)>;
-type LiveUsage = Vec<(crate::events::UsageStats, Option<u64>, Option<u64>)>;
+type LiveUsage = Vec<(Option<u64>, Option<u64>)>;
 
 pub(crate) fn usage_events(
     events: Vec<crate::events::DispatchEvent<EventKind>>,
@@ -344,15 +344,9 @@ pub(crate) fn usage_events(
                 attempts.push((event.corr_id().clone(), usage.clone()))
             }
             EventKind::TokenUsage {
-                usage,
                 last_prompt_tokens,
                 last_cached_input_tokens,
-                ..
-            } => live.push((
-                usage.clone(),
-                *last_prompt_tokens,
-                *last_cached_input_tokens,
-            )),
+            } => live.push((*last_prompt_tokens, *last_cached_input_tokens)),
             _ => {}
         }
     }

@@ -62,8 +62,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             usage: None,
         },
         TokenUsage {
-            usage: usage(),
-            cost_usd: Some(0.25),
             last_prompt_tokens: Some(10),
             last_cached_input_tokens: Some(2),
         },
@@ -105,7 +103,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         Done {
             text: "done".into(),
             summary: "summary".into(),
-            usage: Some(usage()),
         },
         StreamChunk {
             text: "stream\nchunk".into(),

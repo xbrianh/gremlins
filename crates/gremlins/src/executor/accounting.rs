@@ -24,7 +24,8 @@ pub struct UsageRecord {
 }
 
 impl ModelCallUsage {
-    /// Build a stage's reported aggregate without inventing absent token counters.
+    /// Build a stage aggregate without inventing absent token counters.
+    /// Failed runs journal an empty, unreported row to commit failure accounting.
     pub(crate) fn stage_aggregate(
         stage_run_id: &str,
         provider: &str,
@@ -34,6 +35,12 @@ impl ModelCallUsage {
         usage: &UsageStats,
         cost_usd: Option<f64>,
     ) -> Option<Self> {
+        let empty = UsageStats::default();
+        let (usage, cost_usd) = if completed {
+            (usage, cost_usd)
+        } else {
+            (&empty, None)
+        };
         let reported = [
             usage.prompt_tokens,
             usage.completion_tokens,
@@ -44,7 +51,7 @@ impl ModelCallUsage {
         .iter()
         .any(|tokens| tokens.is_some());
         let cost_usd = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);
-        if !reported && usage.turns == 0 && cost_usd.is_none() {
+        if completed && !reported && usage.turns == 0 && cost_usd.is_none() {
             return None;
         }
         Some(Self {

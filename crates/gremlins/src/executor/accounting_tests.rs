@@ -344,9 +344,14 @@ async fn aggregate_overrides_are_isolated_by_source_run() {
 
 #[test]
 fn stage_aggregate_omits_empty_usage() {
-    for completed in [false, true] {
-        assert!(aggregate_usage(json!({"turns": 0}), completed).is_none());
-    }
+    assert!(aggregate_usage(json!({"turns": 0}), true).is_none());
+    let failed = aggregate_usage(json!({"turns": 0}), false).unwrap();
+    assert!(!failed.reported);
+    assert!(!failed.completed);
+    assert_eq!(
+        serde_json::to_value(failed.usage).unwrap(),
+        json!({"turns": 0})
+    );
 }
 
 #[test]
@@ -357,14 +362,14 @@ fn stage_aggregate_preserves_turns_without_reporting_tokens() {
         assert_eq!(aggregate.completed, completed);
         assert_eq!(
             serde_json::to_value(&aggregate.usage).unwrap(),
-            json!({"turns": 7})
+            json!({"turns": if completed { 7 } else { 0 }})
         );
         let mut record = record("aggregate-turns", "execution", "unused", 0);
         record.kind = UsageRecordKind::ReportedAggregate;
         record.usage = aggregate;
         assert_eq!(
             counters(&record).unwrap(),
-            BTreeMap::from([("turns".into(), 7)])
+            BTreeMap::from([("turns".into(), if completed { 7 } else { 0 })])
         );
     }
 }
@@ -381,7 +386,7 @@ fn stage_aggregate_reports_each_present_token_including_zero() {
         for tokens in [0, 19] {
             let mut usage = json!({"turns": 0});
             usage[field] = json!(tokens);
-            let aggregate = aggregate_usage(usage.clone(), false).unwrap();
+            let aggregate = aggregate_usage(usage.clone(), true).unwrap();
             assert!(aggregate.reported, "{field}={tokens}");
             assert_eq!(serde_json::to_value(aggregate.usage).unwrap(), usage);
         }
@@ -416,11 +421,15 @@ fn stage_aggregate_preserves_metadata_completion_and_usage() {
         assert_eq!(aggregate.model, "model-name");
         assert_eq!(aggregate.agent_id, "agent-name");
         assert_eq!(aggregate.completed, completed);
-        assert!(aggregate.reported);
+        assert_eq!(aggregate.reported, completed);
         assert!(aggregate.raw.is_null());
         assert_eq!(
             serde_json::to_value(aggregate.usage).unwrap(),
-            serde_json::to_value(&usage).unwrap()
+            if completed {
+                serde_json::to_value(&usage).unwrap()
+            } else {
+                json!({"turns": 0})
+            }
         );
     }
 }

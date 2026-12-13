@@ -129,7 +129,6 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
         EventKind::Done {
             text: "stale completion".into(),
             summary: "stale summary".into(),
-            usage: None,
         },
         EventKind::Error {
             message: "failed stale".into(),

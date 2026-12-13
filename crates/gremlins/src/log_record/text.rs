@@ -438,12 +438,12 @@ mod tests {
                 "{value}"
             );
         }
-        let record = display_record(EventKind::TokenUsage {
-            usage: serde_json::from_value(serde_json::json!({"turns": 0})).unwrap(),
-            cost_usd: None,
-            last_prompt_tokens: None,
-            last_cached_input_tokens: None,
-        });
+        let record = display_record(
+            serde_json::from_str(
+                r#"{"type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":7}"#,
+            )
+            .unwrap(),
+        );
         assert!(record.render_text("owner").is_empty());
         let record = display_record(
             serde_json::from_value(serde_json::json!({

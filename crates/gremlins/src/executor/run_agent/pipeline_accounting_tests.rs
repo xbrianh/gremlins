@@ -15,6 +15,44 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[test]
+fn failed_stage_aggregate_discards_usage_and_cost() {
+    for (usage, cost) in [UsageStats::default(), command_usage(3, 17)]
+        .into_iter()
+        .flat_map(|usage| {
+            [
+                None,
+                Some(0.0),
+                Some(0.5),
+                Some(-0.5),
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                Some(f64::NEG_INFINITY),
+            ]
+            .into_iter()
+            .map(move |cost| (usage.clone(), cost))
+        })
+    {
+        let aggregate = crate::events::ModelCallUsage::stage_aggregate(
+            "stage", "cmd", "model", "agent", false, &usage, cost,
+        )
+        .unwrap();
+        assert_eq!(aggregate.request_id, "stage:aggregate");
+        assert_eq!(aggregate.request_kind, "stage_aggregate");
+        assert_eq!(aggregate.provider, "cmd");
+        assert_eq!(aggregate.model, "model");
+        assert_eq!(aggregate.agent_id, "agent");
+        assert!(!aggregate.completed);
+        assert!(!aggregate.reported);
+        assert_eq!(aggregate.cost_usd, None);
+        assert_eq!(aggregate.raw, Value::Null);
+        assert_eq!(
+            serde_json::to_value(&aggregate.usage).unwrap(),
+            serde_json::json!({"turns": 0})
+        );
+    }
+}
+
+#[test]
 fn stage_aggregate_sanitizes_cost_without_inventing_tokens() {
     let usage: UsageStats = serde_json::from_value(serde_json::json!({"turns": 0})).unwrap();
     for cost in [
@@ -520,6 +558,25 @@ fn assert_totals(path: &std::path::Path, id: &str, tokens: u64) {
     assert_eq!(listing.view.usage.prompt_tokens, Some(tokens));
 }
 
+fn assert_count_free_failure_totals(path: &std::path::Path, id: &str) {
+    let state = crate::executor::accounting_test_support::read_json(path, "state.json");
+    assert_eq!(state["token_usage"], serde_json::json!({"turns": 0}));
+    assert_eq!(state["usage_revision"], 1);
+    assert!(state.get("total_cost_usd").is_none());
+    let listing = list_runs()
+        .into_iter()
+        .find(|run| run.view.id == id)
+        .unwrap();
+    assert_eq!(
+        listing.view.usage,
+        crate::usage::RunUsage {
+            revision: Some(1),
+            turns: Some(0),
+            ..Default::default()
+        }
+    );
+}
+
 struct CommandBackend {
     fail: bool,
     invocation: Mutex<Option<crate::events::CorrId>>,
@@ -552,8 +609,6 @@ impl Backend for CommandBackend {
                 EventKind::TokenUsage {
                     last_prompt_tokens: usage.prompt_tokens,
                     last_cached_input_tokens: usage.cached_input_tokens,
-                    usage,
-                    cost_usd: Some(9.0),
                 },
             );
         }
@@ -614,7 +669,7 @@ fn assert_command_journal(
     assert_eq!(record.corr_id.stage(), Some("pipeline.A"));
     assert!(record.corr_id.stage_run_id().is_some());
     assert_eq!(record.stage_path, "pipeline/A");
-    assert!(record.usage.reported);
+    assert_eq!(record.usage.reported, !backend.fail);
     assert_eq!(record.usage.provider, "cmd");
     assert!(!record.usage.model.is_empty());
     assert_eq!(
@@ -629,7 +684,14 @@ fn assert_command_journal(
         if backend.fail { None } else { Some(0.5) }
     );
     assert!(record.usage.raw.is_null());
-    assert_eq!(record.usage.usage.prompt_tokens, Some(tokens));
+    if backend.fail {
+        assert_eq!(
+            serde_json::to_value(&record.usage.usage).unwrap(),
+            serde_json::json!({"turns": 0})
+        );
+    } else {
+        assert_eq!(record.usage.usage.prompt_tokens, Some(tokens));
+    }
     assert_eq!(record.usage.usage.turns, turns);
     let rows = usage_rows(path);
     assert_eq!(rows.len(), 1);
@@ -639,11 +701,24 @@ fn assert_command_journal(
         rows[0]["stage_run_id"],
         record.corr_id.stage_run_id().unwrap()
     );
-    assert_eq!(rows[0]["prompt_tokens"], tokens);
-    assert_eq!(rows[0]["completion_tokens"], tokens / 10);
-    assert_eq!(rows[0]["cached_input_tokens"], 3);
-    assert_eq!(rows[0]["cache_creation_input_tokens"], 2);
-    assert_eq!(rows[0]["reasoning_tokens"], 1);
+    if backend.fail {
+        for field in [
+            "prompt_tokens",
+            "completion_tokens",
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_tokens",
+        ] {
+            assert!(rows[0].get(field).is_none(), "{field} must remain absent");
+        }
+        assert!(rows[0].get("cost_usd").is_none());
+    } else {
+        assert_eq!(rows[0]["prompt_tokens"], tokens);
+        assert_eq!(rows[0]["completion_tokens"], tokens / 10);
+        assert_eq!(rows[0]["cached_input_tokens"], 3);
+        assert_eq!(rows[0]["cache_creation_input_tokens"], 2);
+        assert_eq!(rows[0]["reasoning_tokens"], 1);
+    }
     assert_eq!(rows[0]["turns"], turns);
     let totals = crate::executor::accounting_test_support::read_json(path, "state.json");
     for field in [
@@ -654,12 +729,26 @@ fn assert_command_journal(
         "reasoning_tokens",
         "turns",
     ] {
-        assert_eq!(totals["token_usage"][field], rows[0][field], "{field}");
+        if backend.fail {
+            if field == "turns" {
+                assert_eq!(totals["token_usage"][field], 0);
+            } else {
+                assert!(
+                    totals["token_usage"].get(field).is_none(),
+                    "{field} must remain absent"
+                );
+            }
+        } else {
+            assert_eq!(totals["token_usage"][field], rows[0][field], "{field}");
+        }
+    }
+    if backend.fail {
+        assert!(totals.get("total_cost_usd").is_none());
     }
 }
 
 #[tokio::test]
-async fn command_pipeline_success_and_failure_persist_invocation_aggregates() {
+async fn command_pipeline_persists_invocation_aggregate_on_success_and_failure() {
     for fail in [false, true] {
         let spec = if fail {
             "cmd/pipeline-accounting-failure"
@@ -692,8 +781,19 @@ async fn command_pipeline_success_and_failure_persist_invocation_aggregates() {
                         backend.invocation.lock().unwrap().as_ref().unwrap()
                     );
                 }
-                EventKind::UsageCommitted { .. } if !closed => {
+                EventKind::UsageCommitted { revision, usage } if !closed => {
                     assert_eq!(aggregates, 1);
+                    assert_eq!(*revision, Some(1));
+                    if fail {
+                        assert_eq!(
+                            *usage,
+                            Some(crate::usage::RunUsage {
+                                revision: Some(1),
+                                turns: Some(0),
+                                ..Default::default()
+                            })
+                        );
+                    }
                     commits += 1;
                 }
                 EventKind::StageBoundary {
@@ -710,9 +810,13 @@ async fn command_pipeline_success_and_failure_persist_invocation_aggregates() {
         assert!(closed);
         assert_eq!(aggregates, 1);
         assert_eq!(commits, 1);
-        let (tokens, turns) = if fail { (100, 3) } else { (120, 4) };
+        let (tokens, turns) = if fail { (0, 0) } else { (120, 4) };
         assert_command_journal(&path, &backend, tokens, turns);
-        assert_totals(&path, gremlin.id.as_str(), tokens);
+        if fail {
+            assert_count_free_failure_totals(&path, gremlin.id.as_str());
+        } else {
+            assert_totals(&path, gremlin.id.as_str(), tokens);
+        }
     }
 }
 
