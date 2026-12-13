@@ -54,7 +54,7 @@ fn status_modifier(status: &str) -> Modifier {
 fn kind_glyph(kind: &RowKind) -> &'static str {
     match kind {
         RowKind::Run => glyph::KIND_RUN,
-        RowKind::Stage(StageKind::Agent) => glyph::KIND_AGENT,
+        RowKind::Stage(StageKind::Agent) | RowKind::Task => glyph::KIND_AGENT,
         RowKind::Stage(StageKind::Exec) => glyph::KIND_EXEC,
         RowKind::Stage(StageKind::Sequence(_)) => glyph::KIND_SEQUENCE,
         RowKind::Stage(StageKind::Parallel(_)) => glyph::KIND_PARALLEL,
@@ -502,6 +502,7 @@ mod tests {
             (RowKind::Stage(StageKind::Sequence("sequence".into())), "≡"),
             (RowKind::Stage(StageKind::Parallel("parallel".into())), "‖"),
             (RowKind::Child, "◦"),
+            (RowKind::Task, "◇"),
         ];
         for (kind, glyph) in kinds {
             let mut row = stage("plan", vec![false], Status::Running);

@@ -27,6 +27,21 @@ impl Selection {
                     .with_stage(path.as_str()),
                 true,
             ),
+            RowKey::Task {
+                path,
+                stage_run_id,
+                task,
+            } => LogFollow::start_scoped(
+                &self.run,
+                tail,
+                Format::Json,
+                CorrId::new()
+                    .with_run(self.run.as_str())
+                    .with_stage(path.as_str())
+                    .with_stage_run_id(stage_run_id.as_str())
+                    .with_task(task.as_str()),
+                true,
+            ),
             RowKey::Child(id) => LogFollow::start_scoped(
                 &self.run,
                 tail,
@@ -279,6 +294,64 @@ mod tests {
                 .start()
                 .unwrap();
             assert_eq!(lines, vec![odd]);
+        });
+    }
+
+    #[test]
+    fn sandbox_task_selection_scopes_history_and_follow() {
+        sandbox("sandbox_task_selection_scopes_history_and_follow", || {
+            let scope = CorrId::new()
+                .with_run("R")
+                .with_stage("inspect:debug\\x")
+                .with_stage_run_id("invocation:1")
+                .with_task("review:code\\x");
+            let record = |corr: CorrId| {
+                let value = json!({"ts":1,"seq":1,"corr_id":corr.to_string(),
+                    "event":{"type":"log_line","level":"info","line":"task-output"}});
+                serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
+            };
+            let own = record(scope.clone());
+            let descendant = record(scope.clone().with_task("review:code\\x.child"));
+            let excluded = [
+                record(scope.clone().with_run(CHILD_RUN)),
+                record(scope.clone().with_stage("other")),
+                record(scope.clone().with_stage_run_id("invocation:2")),
+                record(scope.clone().with_task("review:code\\xy")),
+                record(CorrId::new().with_run("R").with_stage("inspect:debug\\x")),
+            ];
+            let mut records = vec![own.clone(), descendant.clone()];
+            records.extend(
+                (0..WATCH_STREAM_MAX_LINES + 5).map(|i| excluded[i % excluded.len()].clone()),
+            );
+            let path = log_fixture(&records);
+            let (mut execution_follow, execution_lines) = selection(RowKey::Execution {
+                path: "inspect:debug\\x".into(),
+                stage_run_id: "invocation:1".into(),
+            })
+            .start()
+            .unwrap();
+            assert_eq!(
+                execution_lines,
+                records[records.len() - WATCH_STREAM_MAX_LINES..],
+                "Execution rows retain the unfiltered whole-run view"
+            );
+            let selected = selection(RowKey::Task {
+                path: "inspect:debug\\x".into(),
+                stage_run_id: "invocation:1".into(),
+                task: "review:code\\x".into(),
+            });
+            let (mut follow, lines) = selected.start().unwrap();
+            assert_eq!(lines, vec![own.clone(), descendant.clone()]);
+            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            for line in excluded.iter().chain([&own, &descendant]) {
+                writeln!(writer, "{line}").unwrap();
+            }
+            let mut appended = excluded.to_vec();
+            appended.extend([own.clone(), descendant.clone()]);
+            assert_eq!(execution_follow.tick().lines, appended);
+            assert!(execution_follow.tick().lines.is_empty());
+            assert_eq!(follow.tick().lines, vec![own, descendant]);
+            assert!(follow.tick().lines.is_empty());
         });
     }
 

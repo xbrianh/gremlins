@@ -109,6 +109,19 @@ impl Executions {
         false
     }
 
+    pub fn is_closed(&self, path: &str, id: &str) -> bool {
+        self.closed()
+            .any(|(p, execution)| p == path && execution == id)
+    }
+
+    pub fn closed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.recorded
+            .iter()
+            .chain(&self.pending)
+            .filter(|entry| entry.status == Status::Done)
+            .map(|entry| (entry.path.as_str(), entry.stage_run_id.as_str()))
+    }
+
     pub fn pending(&self) -> &[Execution] {
         &self.pending
     }
@@ -206,6 +219,27 @@ mod tests {
             stage_run_id: id.into(),
             status,
         }
+    }
+
+    #[test]
+    fn closed_covers_recorded_and_pending_exact_identities() {
+        let mut executions = Executions::default();
+        executions.record("work".into(), "live".into(), Status::Done, true);
+        executions.record("work".into(), "running".into(), Status::Running, true);
+        executions.buffer("work".into(), "pending".into(), Status::Done, true, 0);
+        assert!(executions.is_closed("work", "live"));
+        assert!(executions.is_closed("work", "pending"));
+        assert!(!executions.is_closed("other", "live"));
+        assert!(!executions.is_closed("work", "running"));
+        assert!(!executions.is_closed("work", "missing"));
+        assert_eq!(
+            executions.closed().collect::<Vec<_>>(),
+            vec![("work", "live"), ("work", "pending")]
+        );
+        executions.drain_pending().for_each(drop);
+        assert!(!executions.is_closed("work", "pending"));
+        executions.record("work".into(), "live".into(), Status::Running, true);
+        assert!(executions.closed().next().is_none());
     }
 
     #[test]

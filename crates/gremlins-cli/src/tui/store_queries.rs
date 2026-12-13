@@ -104,7 +104,7 @@ pub(super) fn read_watch_usage(gremlin: &Gremlin, scopes: RowScopes) -> Result<W
 #[derive(Debug, Default)]
 pub(crate) struct WatchHistory {
     pub tries: Option<Value>,
-    pub statuses: Vec<(RowKey, super::stage_tree::Status)>,
+    pub statuses: super::stage_tree::TreeStatuses,
 }
 
 /// Replay lifecycle records from the whole persisted log by streaming,
@@ -120,7 +120,10 @@ fn watch_history(
     tree.batch_executions(|tree| {
         if let Ok(blob) = gremlin.open_log() {
             let _ = crate::daemon_client::LineFollower::scan(blob, |line| {
-                if !(line.contains("stage_boundary") || line.contains("\"run_")) {
+                if !(line.contains("stage_boundary")
+                    || line.contains("\"run_")
+                    || line.contains("k:"))
+                {
                     return;
                 }
                 if let Ok(record) = gremlins::log_record::LogRecord::decode(&line) {
