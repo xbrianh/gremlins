@@ -4,11 +4,17 @@ use std::{
     panic::{catch_unwind, UnwindSafe},
 };
 
-use gremlins::executor::gremlin::{list_runs, Gremlin, RunListing};
+use gremlins::executor::gremlin::{list_runs, Gremlin, RunListing, RunUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{app::App, commands::StoreQuery, render_context::Target};
+use super::{
+    app::App,
+    commands::StoreQuery,
+    render_context::Target,
+    stage_tree::{RowKey, RowScopes},
+};
+
 use crate::{display, presentation::Usage};
 
 #[derive(Debug)]
@@ -34,6 +40,11 @@ pub(super) enum ResultEvent {
         /// independent of any output-tail limit.
         history: WatchHistory,
     },
+    WatchUsage {
+        subscription: u64,
+        id: String,
+        result: Result<WatchUsage, String>,
+    },
     WatchTries {
         subscription: u64,
         id: String,
@@ -45,10 +56,55 @@ pub(super) enum ResultEvent {
     },
 }
 
+#[derive(Debug)]
+pub(super) struct WatchUsage {
+    pub revision: u64,
+    pub totals: std::collections::HashMap<RowKey, RunUsage>,
+}
+
+pub(super) fn fetch_watch_usage(
+    sender: &mpsc::UnboundedSender<ResultEvent>,
+    subscription: u64,
+    id: String,
+    scopes: RowScopes,
+) {
+    let sender = sender.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = store_read("watch usage", || {
+            let gremlin = Gremlin::from(&id).map_err(|error| error.to_string())?;
+            read_watch_usage(&gremlin, scopes)
+        })
+        .and_then(|result| result);
+        let _ = sender.send(ResultEvent::WatchUsage {
+            subscription,
+            id,
+            result,
+        });
+    });
+}
+
+pub(super) fn read_watch_usage(gremlin: &Gremlin, scopes: RowScopes) -> Result<WatchUsage, String> {
+    let ledger = gremlin.usage_ledger().map_err(|error| error.to_string())?;
+    let run = gremlin.id.to_string();
+    Ok(WatchUsage {
+        revision: ledger.revision(),
+        totals: scopes
+            .into_iter()
+            .map(|(key, scopes)| {
+                let usage = match &key {
+                    RowKey::Stage(path) => ledger.totals_for_stage(&run, path, &scopes[1..]),
+                    _ => ledger.totals(&scopes),
+                };
+                (key, usage)
+            })
+            .collect(),
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct WatchHistory {
     pub tries: Option<Value>,
-    pub statuses: Vec<(super::stage_tree::RowKey, super::stage_tree::Status)>,
+    pub statuses: Vec<(RowKey, super::stage_tree::Status)>,
 }
 
 /// Replay lifecycle records from the whole persisted log by streaming,

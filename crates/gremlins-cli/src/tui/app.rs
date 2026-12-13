@@ -622,6 +622,26 @@ impl App {
         }
     }
 
+    pub(super) fn apply_watch_usage(
+        &mut self,
+        subscription_ok: bool,
+        id: &str,
+        result: Result<super::store_queries::WatchUsage, String>,
+    ) {
+        if !subscription_ok || self.watch_following.as_deref() != Some(id) {
+            return;
+        }
+        if let Some(tree) = &mut self.watch_tree {
+            tree.finish_usage();
+            match result {
+                Ok(usage) => {
+                    tree.apply_usage(usage.revision, usage.totals);
+                }
+                Err(error) => log::warn!("watch usage for {id}: {error}"),
+            }
+        }
+    }
+
     pub fn apply_watch_tries(
         &mut self,
         subscription_ok: bool,

@@ -73,6 +73,11 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             app.on_stage_transition(run, stage, sub_stage);
         }
         EventKind::UsageCommitted { revision, usage } => {
+            if let Some(tree) = &mut app.watch_tree {
+                if tree.covers_run(&run) {
+                    tree.request_usage();
+                }
+            }
             app.active_runs
                 .entry(run)
                 .or_default()

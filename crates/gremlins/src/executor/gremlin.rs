@@ -28,6 +28,7 @@
 
 mod definition_read;
 mod status;
+pub use super::accounting::UsageLedger;
 pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
@@ -362,6 +363,11 @@ impl Gremlin {
             .unwrap_or_default();
         view.bail_info = self.state.stage_error();
         view
+    }
+
+    /// Read native accounting without recovery, projection writes, or runtime initialization.
+    pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
+        super::state::read_usage_ledger(&self.state.state_dir())
     }
 
     /// Read active stage invocations without initializing the runtime.

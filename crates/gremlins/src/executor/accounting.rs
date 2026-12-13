@@ -11,6 +11,9 @@ use crate::events::{
 
 use super::state::{StateError, StateStore};
 
+mod ledger;
+pub use ledger::UsageLedger;
+
 pub use crate::events::UsageRecordKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

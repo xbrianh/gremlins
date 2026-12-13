@@ -1,9 +1,11 @@
 //! Presentation of the precomputed stage outline.
 
 use super::{RowKey, RowKind, StageKind, StageRow};
+use crate::presentation::{format_cost_usd, format_token_count};
 use crate::tui::{
     motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
 };
+use gremlins::executor::gremlin::RunUsage;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -11,7 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 use unicode_width::UnicodeWidthStr;
 
 fn connector(row: &StageRow, width: usize) -> String {
@@ -123,6 +125,106 @@ fn row_line(
     })
 }
 
+fn usage_cells(usage: Option<&RunUsage>) -> [String; 4] {
+    let usage = usage.copied().unwrap_or_default();
+    [
+        format_token_count(usage.prompt_tokens),
+        format_token_count(usage.completion_tokens),
+        format_token_count(usage.turns),
+        format_cost_usd(usage.cost_usd),
+    ]
+}
+
+/// Snapshot-formatted cells; redraws only look up visible rows.
+#[derive(Debug)]
+pub(super) struct UsageCache {
+    cells: HashMap<RowKey, [String; 4]>,
+    unknown: [String; 4],
+    widths: [usize; 4],
+}
+
+impl Default for UsageCache {
+    fn default() -> Self {
+        let unknown = usage_cells(None);
+        let widths = std::array::from_fn(|index| unknown[index].width());
+        Self {
+            cells: HashMap::new(),
+            unknown,
+            widths,
+        }
+    }
+}
+
+impl UsageCache {
+    pub(super) fn apply(&mut self, usage: &HashMap<RowKey, RunUsage>, rows: &[StageRow]) {
+        self.cells = usage
+            .iter()
+            .map(|(key, usage)| (key.clone(), usage_cells(Some(usage))))
+            .collect();
+        self.refresh_widths(rows);
+    }
+
+    // Structural changes may add rows whose usage arrived before their definition.
+    pub(super) fn refresh_widths(&mut self, rows: &[StageRow]) {
+        let mut widths = std::array::from_fn(|index| self.unknown[index].width());
+        for row in rows {
+            for (width, cell) in widths.iter_mut().zip(self.cells(&row.key)) {
+                *width = (*width).max(cell.width());
+            }
+        }
+        self.widths = widths;
+    }
+
+    fn cells(&self, key: &RowKey) -> &[String; 4] {
+        self.cells.get(key).unwrap_or(&self.unknown)
+    }
+}
+
+struct UsageColumns {
+    widths: [usize; 4],
+    count: usize,
+}
+
+impl UsageColumns {
+    fn new(widths: [usize; 4], width: usize) -> Self {
+        let mut count = widths.len();
+        while count > 0 && width.saturating_sub(Self::reserved(&widths[..count])) < 12 {
+            count -= 1;
+        }
+        Self { widths, count }
+    }
+
+    fn reserved(widths: &[usize]) -> usize {
+        widths.iter().map(|width| width + 1).sum()
+    }
+
+    fn row_line(
+        &self,
+        row: &StageRow,
+        status: &str,
+        is_current: bool,
+        is_cursor: bool,
+        width: usize,
+        cells: &[String; 4],
+    ) -> Line<'static> {
+        let widths = &self.widths[..self.count];
+        let name_width = width.saturating_sub(Self::reserved(widths));
+        let mut line = row_line(row, status, is_current, is_cursor, name_width);
+        if self.count > 0 {
+            line.spans.push(Span::raw(
+                " ".repeat(name_width.saturating_sub(line.width())),
+            ));
+            for (cell, width) in cells.iter().zip(widths) {
+                line.spans.push(Span::styled(
+                    format!(" {}{cell}", " ".repeat(width.saturating_sub(cell.width()))),
+                    Style::default().fg(DEFAULT_THEME.subtle),
+                ));
+            }
+        }
+        line
+    }
+}
+
 fn scroll_window(selected: usize, height: usize, len: usize) -> Range<usize> {
     if height == 0 || len == 0 {
         return 0..0;
@@ -143,6 +245,8 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    // Cached maxima include off-screen rows, keeping columns stable when scrolling.
+    let columns = UsageColumns::new(tree.usage_cache.widths, area.width as usize);
     let current = tree.current_stage();
     let window = scroll_window(tree.cursor_index(), area.height as usize, tree.rows.len());
     for (y, index) in window.enumerate() {
@@ -156,12 +260,13 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
             row.status.as_str()
         };
         let is_current = matches!(&row.key, RowKey::Stage(path) if current == Some(path.as_str()));
-        Paragraph::new(row_line(
+        Paragraph::new(columns.row_line(
             row,
             status,
             is_current,
             row.key == tree.cursor,
             area.width as usize,
+            tree.usage_cache.cells(&row.key),
         ))
         .render(Rect::new(area.x, area.y + y as u16, area.width, 1), buf);
     }
@@ -429,6 +534,153 @@ mod tests {
         let line = row_line(&row, "done", false, false, 20);
         assert_eq!(line.spans[1].content, "  ");
         assert_eq!(line.style, Style::default());
+    }
+
+    fn render_tree(tree: &StageTree, width: u16, height: u16) -> Buffer {
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(tree);
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        render(area, &mut buf, &ctx);
+        buf
+    }
+
+    fn sample_usage() -> RunUsage {
+        RunUsage {
+            prompt_tokens: Some(1234),
+            completion_tokens: Some(56),
+            turns: Some(7),
+            cost_usd: Some(0.25),
+            ..RunUsage::default()
+        }
+    }
+
+    #[test]
+    fn usage_cache_refreshes_on_snapshots_and_structural_changes() {
+        let mut tree = StageTree::new("root".into());
+        let row = stage("later", vec![false], Status::Done);
+        assert_eq!(tree.usage_cache.cells(&row.key), &["-", "-", "-", "-"]);
+        tree.apply_usage(2, [(row.key.clone(), sample_usage())]);
+        // Values for rows not yet attached do not widen the outline.
+        assert_eq!(tree.usage_cache.widths, [1; 4]);
+        tree.rows.push(row);
+        tree.rebuild_connectors();
+        assert_eq!(tree.usage_cache.widths, [5, 2, 1, 7]);
+        assert!(!tree.apply_usage(1, []));
+        assert_eq!(tree.usage_cache.widths, [5, 2, 1, 7]);
+        tree.apply_usage(2, []);
+        assert_eq!(tree.usage_cache.widths, [1; 4]);
+        assert_eq!(
+            tree.usage_cache.cells(&tree.rows[1].key),
+            &["-", "-", "-", "-"]
+        );
+    }
+
+    #[test]
+    fn usage_columns_align_using_offscreen_rows_and_stay_stable_when_scrolling() {
+        let mut tree = StageTree::new("root".into());
+        tree.rows.push(stage("small", vec![true], Status::Done));
+        tree.rows.push(stage("large", vec![false], Status::Done));
+        let mut small = sample_usage();
+        small.prompt_tokens = Some(1);
+        small.completion_tokens = Some(2);
+        let mut large = sample_usage();
+        large.prompt_tokens = Some(123456789);
+        large.completion_tokens = Some(12345);
+        large.turns = Some(123);
+        tree.apply_usage(
+            1,
+            [
+                (tree.rows[1].key.clone(), small),
+                (tree.rows[2].key.clone(), large),
+            ],
+        );
+        let first = render_tree(&tree, 60, 2);
+        assert!(text(&first)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with(&format!(" {:>11} {:>6} {:>3} $0.2500", 1, 2, 7)));
+        tree.cursor = tree.rows[2].key.clone();
+        let scrolled = render_tree(&tree, 60, 2);
+        for x in 30..60 {
+            assert_eq!(first[(x, 1)].symbol(), scrolled[(x, 0)].symbol());
+        }
+        // All four values end at the same positions despite differing lengths.
+        for (x, symbol) in [(40, "1"), (47, "2"), (51, "7"), (59, "0")] {
+            assert_eq!(first[(x, 1)].symbol(), symbol);
+        }
+    }
+
+    #[test]
+    fn usage_columns_drop_from_the_right_and_reserve_twelve_name_cells() {
+        let mut tree = StageTree::new("root".into());
+        tree.apply_usage(1, [(tree.rows[0].key.clone(), sample_usage())]);
+        // Widths including separators: input 6, output 3, turns 2, cost 8.
+        for (width, suffix) in [
+            (31, "1,234 56 7 $0.2500"),
+            (30, "1,234 56 7"),
+            (22, "1,234 56"),
+            (20, "1,234"),
+            (17, ""),
+        ] {
+            let buf = render_tree(&tree, width, 1);
+            let rendered = text(&buf);
+            if suffix.is_empty() {
+                assert!(!rendered.contains("1,234"));
+            } else {
+                assert!(rendered.ends_with(suffix), "{width}: {rendered:?}");
+            }
+            assert!(rendered.contains('◈'));
+        }
+        for width in 0..=2 {
+            let _ = render_tree(&tree, width, 1);
+        }
+    }
+
+    #[test]
+    fn usage_columns_keep_missing_distinct_from_zero() {
+        let mut tree = StageTree::new("root".into());
+        tree.rows.push(stage("zero", vec![false], Status::Done));
+        tree.apply_usage(
+            1,
+            [(
+                tree.rows[1].key.clone(),
+                RunUsage {
+                    prompt_tokens: Some(0),
+                    completion_tokens: Some(0),
+                    turns: Some(0),
+                    cost_usd: Some(0.0),
+                    ..RunUsage::default()
+                },
+            )],
+        );
+        let buf = render_tree(&tree, 40, 2);
+        let rendered = text(&buf);
+        let lines: Vec<_> = rendered.lines().collect();
+        assert!(lines[0].ends_with("- - -       -"));
+        assert!(lines[1].ends_with("0 0 0 $0.0000"));
+    }
+
+    #[test]
+    fn usage_columns_preserve_unicode_name_status_marker_and_cursor_styles() {
+        let mut tree = StageTree::new("root".into());
+        tree.rows
+            .push(stage("界界界界界界界界", vec![false], Status::Running));
+        tree.cursor = tree.rows[1].key.clone();
+        tree.apply_usage(1, [(tree.rows[1].key.clone(), sample_usage())]);
+        let buf = render_tree(&tree, 31, 2);
+        assert!(text(&buf).contains('…'));
+        assert_eq!(buf[(2, 1)].symbol(), "▶");
+        assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
+        assert_eq!(buf[(6, 1)].fg, DEFAULT_THEME.sunburst);
+        assert!(buf[(6, 1)].modifier.contains(Modifier::BOLD));
+        for x in [2, 6, 30] {
+            assert!(buf[(x, 1)].modifier.contains(Modifier::REVERSED));
+        }
+        assert_eq!(buf[(30, 1)].symbol(), "0");
+        assert_eq!(buf[(30, 1)].fg, DEFAULT_THEME.subtle);
     }
 
     #[test]

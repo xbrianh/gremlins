@@ -40,6 +40,8 @@ mod identity_tests;
 mod task_tests;
 #[cfg(test)]
 mod watch_tree_tests;
+#[cfg(test)]
+mod watch_usage_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -907,6 +909,13 @@ fn handle_store_result<B: ratatui::backend::Backend>(
                 history,
             );
         }
+        store_queries::ResultEvent::WatchUsage {
+            subscription,
+            id,
+            result,
+        } => {
+            app.apply_watch_usage(*watch_follow_handle == Some(subscription), &id, result);
+        }
         store_queries::ResultEvent::WatchTries {
             subscription,
             id,
@@ -1603,6 +1612,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         interrupt.disarm_if_stale(&app, Instant::now());
         // A child run whose parallel group is ambiguous needs fresher persisted tries.
         if let (Some(subscription), Some(tree)) = (watch_follow_handle, app.watch_tree.as_mut()) {
+            if let Some(scopes) = tree.take_usage_request() {
+                store_queries::fetch_watch_usage(
+                    &store_tx,
+                    subscription,
+                    tree.run_id.clone(),
+                    scopes,
+                );
+            }
             if tree.take_tries_request() {
                 store_queries::fetch_watch_tries(&store_tx, subscription, tree.run_id.clone());
             }

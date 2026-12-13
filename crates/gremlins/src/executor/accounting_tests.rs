@@ -63,6 +63,353 @@ trait AccountingEventFixture: StateStore {
 
 impl<T: StateStore + ?Sized> AccountingEventFixture for T {}
 
+fn ledger_gremlin(dir: &Path) -> crate::executor::gremlin::Gremlin {
+    crate::executor::test_harness::GremlinBuilder::new([])
+        .stub()
+        .id("gr-ledger")
+        .at(dir.to_path_buf(), None, dir.to_path_buf())
+}
+
+fn ledger_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
+    let (dir, store) = seed(json!({"token_usage":{"prompt_tokens":9999}}));
+    let first = record("run", "one", "first", 7);
+    store.account_event(&first).unwrap();
+    store.recover_native_accounting().unwrap();
+    let second = record("run", "two", "second", 11);
+    let skipped = record("run", "pre-offset", "not-in-checkpoint", 1000);
+    let mut bytes = log_line(&skipped);
+    bytes.extend(log_line(&first));
+    bytes.extend(log_line(&second));
+    bytes.extend(log_line(&second));
+    bytes.extend(b"not json\n{\"event\":{\"type\":\"unrelated\"}}\n");
+    let tail = record("run", "three", "tail", 100);
+    let tail_line = log_line(&tail);
+    bytes.extend(&tail_line[..tail_line.len() - 1]);
+    std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), &bytes).unwrap();
+    // The distinct pre-offset record is absent from the checkpoint: replaying from zero
+    // would incorrectly add 1000 tokens, even with request deduplication.
+    let mut checkpoint = read_json(dir.path(), "usage_checkpoint.json");
+    assert_eq!(checkpoint["records"].as_array().unwrap().len(), 1);
+    assert_eq!(checkpoint["records"][0]["usage"]["request_id"], "first");
+    checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
+    std::fs::write(
+        dir.path().join("usage_checkpoint.json"),
+        checkpoint.to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("token_usage.jsonl"), b"invalid projection").unwrap();
+    std::fs::write(dir.path().join("state.json"), b"invalid summary").unwrap();
+    let before = ledger_files(dir.path());
+    let gremlin = ledger_gremlin(dir.path());
+    let ledger = gremlin.usage_ledger().unwrap();
+    assert_eq!(ledger.revision(), 2);
+    let total = ledger.totals(&[CorrId::new().with_run("run")]);
+    assert_eq!(total.prompt_tokens, Some(18));
+    assert_eq!(total.turns, Some(2));
+    assert_eq!(total.cost_usd, None);
+    assert!(gremlin.definition.is_stub());
+    assert_eq!(ledger_files(dir.path()), before);
+    std::fs::write(
+        dir.path().join(super::super::state::RUN_LOG_BLOB),
+        [bytes, b"\n".to_vec()].concat(),
+    )
+    .unwrap();
+    assert_eq!(gremlin.usage_ledger().unwrap().revision(), 3);
+    assert_eq!(ledger.revision(), 2, "snapshot is immutable");
+}
+
+#[test]
+fn usage_ledger_prefix_union_and_native_counter_semantics() {
+    let (dir, _) = seed(json!({}));
+    let mut first = record("run", "one", "first", 0);
+    first.corr_id = first.corr_id.with_stage("inspect.left");
+    first.usage.cost_usd = Some(0.0);
+    first.usage.usage.turns = 9;
+    let mut aggregate = record("run", "two", "aggregate", 13);
+    aggregate.kind = UsageRecordKind::ReportedAggregate;
+    aggregate.corr_id = aggregate.corr_id.with_stage("inspect.right");
+    aggregate.usage.usage.turns = 4;
+    aggregate.usage.cost_usd = Some(0.25);
+    let mut failed = record("run", "three", "failed", 999);
+    failed.corr_id = failed.corr_id.with_stage("inspection");
+    failed.usage.reported = false;
+    failed.usage.completed = false;
+    let bytes: Vec<u8> = [&first, &aggregate, &failed]
+        .into_iter()
+        .flat_map(log_line)
+        .collect();
+    std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), bytes).unwrap();
+    let ledger = ledger_gremlin(dir.path()).usage_ledger().unwrap();
+    let prefix = CorrId::new().with_run("run").with_stage("inspect");
+    let total = ledger.totals(&[prefix.clone(), first.corr_id.clone(), prefix]);
+    assert_eq!(total.revision, 3);
+    assert_eq!(total.prompt_tokens, Some(13));
+    assert_eq!(total.completion_tokens, None);
+    assert_eq!(total.turns, Some(5));
+    assert_eq!(total.cost_usd, Some(0.25));
+    let zero = ledger.totals(&[first.corr_id]);
+    assert_eq!(zero.prompt_tokens, Some(0));
+    assert_eq!(zero.cost_usd, Some(0.0));
+    let failed = ledger.totals(&[failed.corr_id]);
+    assert_eq!(failed.prompt_tokens, None);
+    assert_eq!(failed.turns, Some(0));
+    for prefixes in [vec![], vec![CorrId::new().with_run("other")]] {
+        assert_eq!(
+            ledger.totals(&prefixes),
+            crate::usage::RunUsage {
+                revision: 3,
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
+    let (dir, store) = seed(json!({}));
+    for (run, stage, tokens) in [
+        ("run", "inspect", 2),
+        ("run", "inspect.plan", 3),
+        ("run", "inspection", 100),
+        ("run.sibling", "inspect", 1000),
+        ("run.attached", "unrelated", 7),
+        ("run.attached.nested", "inspect", 11),
+        ("run.attached-other", "inspect", 10000),
+    ] {
+        let mut entry = record(run, run, &format!("{run}:{stage}"), tokens);
+        entry.corr_id = entry.corr_id.with_stage(stage);
+        store.account_event(&entry).unwrap();
+    }
+    let ledger = ledger_gremlin(dir.path()).usage_ledger().unwrap();
+    let direct = ledger.totals_for_stage("run", "inspect", &[]);
+    assert_eq!(direct.revision, 7);
+    assert_eq!(direct.prompt_tokens, Some(5));
+    assert_eq!(direct.turns, Some(2));
+    let attached = CorrId::new().with_run("run.attached");
+    let nested = CorrId::new().with_run("run.attached.nested");
+    let total = ledger.totals_for_stage("run", "inspect", &[attached.clone(), nested, attached]);
+    assert_eq!(total.revision, 7);
+    assert_eq!(total.prompt_tokens, Some(23));
+    assert_eq!(total.turns, Some(4));
+    assert_eq!(total.completion_tokens, None);
+    assert_eq!(total.cost_usd, None);
+    // General prefix totals still include descendant runs with the same stage.
+    assert_eq!(
+        ledger
+            .totals(&[CorrId::new().with_run("run").with_stage("inspect")])
+            .prompt_tokens,
+        Some(11016)
+    );
+}
+
+#[test]
+fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
+    let (dir, store) = seed(json!({}));
+    let mut plan = record("run", "plan", "plan-request", 7);
+    plan.corr_id = plan.corr_id.with_stage("inspect.plan");
+    plan.usage.usage.completion_tokens = Some(0);
+    let mut reported = record("run", "investigate", "reported-failure", 11);
+    reported.corr_id = reported.corr_id.with_stage("inspect.investigate");
+    reported.usage.completed = false;
+    let mut unreported = record("run", "investigate", "unreported-failure", 999);
+    unreported.corr_id = unreported.corr_id.with_stage("inspect.investigate");
+    unreported.usage.reported = false;
+    unreported.usage.completed = false;
+    let mut child = record("run.verify.1.left", "check", "child-request", 13);
+    child.corr_id = child.corr_id.with_stage("check");
+    for entry in [&plan, &reported, &unreported, &child] {
+        store.account_event(entry).unwrap();
+    }
+
+    let gremlin = ledger_gremlin(dir.path());
+    let before = ledger_files(dir.path());
+    let ledger = gremlin.usage_ledger().unwrap();
+    let revision = read_json(dir.path(), "state.json")["usage_revision"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(revision, 4);
+    assert_eq!(ledger.revision(), revision);
+    let run = CorrId::new().with_run("run");
+    let inspect = run.clone().with_stage("inspect");
+    let inspected = ledger.totals(std::slice::from_ref(&inspect));
+    assert_eq!(inspected.prompt_tokens, Some(18));
+    assert_eq!(inspected.completion_tokens, Some(0));
+    assert_eq!(inspected.turns, Some(1));
+    assert_eq!(
+        ledger.totals(&[plan.corr_id.clone()]).prompt_tokens,
+        Some(7)
+    );
+    let failed = ledger.totals(&[reported.corr_id.clone()]);
+    assert_eq!(failed.prompt_tokens, Some(11));
+    assert_eq!(failed.turns, Some(0));
+    let checked = ledger.totals(&[run.clone().with_stage("check")]);
+    assert_eq!(checked.prompt_tokens, Some(13));
+    assert_eq!(checked.turns, Some(1));
+    let exec = ledger.totals(&[run.clone().with_stage("exec")]);
+    assert_eq!(exec.prompt_tokens, None);
+    assert_eq!(exec.completion_tokens, None);
+    assert_eq!(exec.turns, None);
+    let total = ledger.totals(std::slice::from_ref(&run));
+    assert_eq!(total.prompt_tokens, Some(31));
+    assert_eq!(total.completion_tokens, Some(0));
+    assert_eq!(total.turns, Some(2));
+    assert_eq!(
+        ledger.totals(&[
+            run.clone(),
+            inspect,
+            plan.corr_id.clone(),
+            child.corr_id.clone(),
+            run.clone(),
+        ]),
+        total
+    );
+    assert_eq!(ledger_files(dir.path()), before);
+
+    store.account_event(&reported).unwrap();
+    let duplicate_revision = read_json(dir.path(), "state.json")["usage_revision"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(duplicate_revision, revision);
+    let duplicate = gremlin.usage_ledger().unwrap();
+    assert_eq!(duplicate.revision(), duplicate_revision);
+    assert_eq!(duplicate.totals(std::slice::from_ref(&run)), total);
+
+    let log_path = dir.path().join(super::super::state::RUN_LOG_BLOB);
+    let mut bytes = std::fs::read(&log_path).unwrap();
+    let tail = log_line(&record("run", "tail", "torn-request", 100));
+    bytes.extend_from_slice(&tail[..tail.len() - 1]);
+    std::fs::write(&log_path, &bytes).unwrap();
+    let before_tail_read = ledger_files(dir.path());
+    let torn = gremlin.usage_ledger().unwrap();
+    assert_eq!(torn.revision(), duplicate_revision);
+    assert_eq!(torn.totals(&[run]), total);
+    assert_eq!(ledger_files(dir.path()), before_tail_read);
+    assert_eq!(std::fs::read(&log_path).unwrap(), bytes);
+}
+
+#[test]
+fn usage_ledger_checkpoint_only_and_log_only_agree() {
+    let (dir, store) = seed(json!({}));
+    let mut entry = record("run.child", "execution", "request", 3);
+    entry.usage.usage.completion_tokens = Some(5);
+    entry.usage.usage.reasoning_tokens = Some(2);
+    entry.usage.usage.cached_input_tokens = Some(1);
+    entry.usage.usage.cache_creation_input_tokens = Some(4);
+    entry.usage.cost_usd = Some(0.125);
+    store.account_event(&entry).unwrap();
+    store.recover_native_accounting().unwrap();
+    let gremlin = ledger_gremlin(dir.path());
+    let prefix = CorrId::new().with_run("run");
+    let expected = gremlin
+        .usage_ledger()
+        .unwrap()
+        .totals(std::slice::from_ref(&prefix));
+    assert_eq!(expected.prompt_tokens, Some(3));
+    assert_eq!(expected.completion_tokens, Some(5));
+    assert_eq!(expected.reasoning_tokens, Some(2));
+    assert_eq!(expected.cached_input_tokens, Some(1));
+    assert_eq!(expected.cache_creation_input_tokens, Some(4));
+    assert_eq!(expected.cost_usd, Some(0.125));
+    let log_path = dir.path().join(super::super::state::RUN_LOG_BLOB);
+    let log = std::fs::read(&log_path).unwrap();
+    std::fs::remove_file(&log_path).unwrap();
+    assert_eq!(
+        gremlin
+            .usage_ledger()
+            .unwrap()
+            .totals(std::slice::from_ref(&prefix)),
+        expected
+    );
+    std::fs::write(&log_path, log).unwrap();
+    std::fs::remove_file(dir.path().join("usage_checkpoint.json")).unwrap();
+    assert_eq!(gremlin.usage_ledger().unwrap().totals(&[prefix]), expected);
+    assert_eq!(
+        gremlin
+            .usage_ledger()
+            .unwrap()
+            .totals(&[CorrId::new().with_run("ru")])
+            .prompt_tokens,
+        None
+    );
+    assert_eq!(
+        gremlin
+            .usage_ledger()
+            .unwrap()
+            .totals(&[CorrId::new().with_stage_run_id("other")])
+            .prompt_tokens,
+        None
+    );
+}
+
+#[test]
+fn usage_ledger_empty_legacy_store_ignores_derived_totals() {
+    let (dir, _) =
+        seed(json!({"usage_revision":42,"token_usage":{"prompt_tokens":900},"total_cost_usd":9}));
+    std::fs::write(dir.path().join("token_usage.jsonl"), b"legacy\n").unwrap();
+    let before = ledger_files(dir.path());
+    let ledger = ledger_gremlin(dir.path()).usage_ledger().unwrap();
+    assert_eq!(ledger.revision(), 0);
+    assert_eq!(ledger.totals(&[CorrId::new()]), Default::default());
+    assert_eq!(ledger_files(dir.path()), before);
+}
+
+#[test]
+fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
+    for case in ["conflict", "malformed", "checkpoint", "overflow"] {
+        let (dir, store) = seed(json!({}));
+        let first = record("run", "one", "first", 7);
+        store.account_event(&first).unwrap();
+        store.recover_native_accounting().unwrap();
+        let offset = read_json(dir.path(), "usage_checkpoint.json")["log_offset"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut log = vec![b' '; offset];
+        match case {
+            "checkpoint" => {
+                std::fs::write(dir.path().join("usage_checkpoint.json"), b"broken").unwrap()
+            }
+            "malformed" => {
+                log.extend(b"{\"event\":{\"type\":\"model_call_usage\"}}\n");
+                std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), log).unwrap();
+            }
+            _ => {
+                let second = record(
+                    "run",
+                    "one",
+                    if case == "conflict" {
+                        "first"
+                    } else {
+                        "second"
+                    },
+                    if case == "conflict" { 8 } else { u64::MAX },
+                );
+                std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), {
+                    log.extend(log_line(&second));
+                    log
+                })
+                .unwrap();
+            }
+        }
+        let before = ledger_files(dir.path());
+        assert!(ledger_gremlin(dir.path()).usage_ledger().is_err(), "{case}");
+        assert_eq!(ledger_files(dir.path()), before, "{case}");
+    }
+}
+
 fn aggregate_usage(value: Value, completed: bool) -> Option<ModelCallUsage> {
     let usage: UsageStats = serde_json::from_value(value).unwrap();
     ModelCallUsage::stage_aggregate(
