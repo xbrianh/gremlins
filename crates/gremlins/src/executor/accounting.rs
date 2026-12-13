@@ -18,7 +18,6 @@ pub struct UsageRecord {
     pub kind: UsageRecordKind,
     #[serde(with = "corr_serde")]
     pub corr_id: CorrId,
-    pub stage_path: String,
     pub usage: ModelCallUsage,
 }
 
@@ -124,20 +123,21 @@ pub(crate) fn add(
     Ok(())
 }
 
-struct StagePaths;
+/// Validate invocation identity without allocating a projection path.
+fn validate_identity(corr: &CorrId) -> Result<&str, StateError> {
+    let stage = corr
+        .stage()
+        .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
+    corr.stage_run_id()
+        .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
+    corr.run()
+        .ok_or_else(|| StateError::Other("usage missing r: (run) segment".into()))?;
+    Ok(stage)
+}
 
-impl StagePaths {
-    /// Validate invocation identity before resolving its accounting projection path.
-    fn resolve(&self, corr: &CorrId) -> Result<String, StateError> {
-        let stage = corr
-            .stage()
-            .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
-        corr.stage_run_id()
-            .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
-        corr.run()
-            .ok_or_else(|| StateError::Other("usage missing r: (run) segment".into()))?;
-        Ok(stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"))
-    }
+/// Derive the accounting projection path from a validated invocation identity.
+pub(crate) fn projection_path(corr: &CorrId) -> Result<String, StateError> {
+    Ok(validate_identity(corr)?.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"))
 }
 type Registry = Mutex<HashMap<String, Weak<AccountingCollector>>>;
 fn registry() -> &'static Registry {
@@ -238,7 +238,7 @@ async fn capture_blocking(
     let store = store.clone();
     match tokio::task::spawn_blocking(move || {
         let mut failure = None;
-        capture(&run, &*store, &StagePaths, &event, &mut failure);
+        capture(&run, &*store, &event, &mut failure);
         failure
     })
     .await
@@ -256,7 +256,6 @@ async fn capture_blocking(
 fn capture(
     run: &str,
     store: &dyn StateStore,
-    paths: &StagePaths,
     event: &DispatchEvent<EventKind>,
     failure: &mut Option<Arc<StateError>>,
 ) {
@@ -271,14 +270,13 @@ fn capture(
         return;
     };
     let result = (|| {
-        let path = paths.resolve(event.corr_id())?;
+        validate_identity(event.corr_id())?;
         let record = UsageRecord {
             kind,
             corr_id: event.corr_id().clone(),
-            stage_path: path,
             usage: usage.clone(),
         };
-        let line = crate::log_record::encode_usage_line(event, &record.stage_path)
+        let line = crate::log_record::encode_usage_line(event)
             .map_err(|error| StateError::Other(error.to_string()))?;
         store.native_accounting_event(&record, line.as_bytes())
     })();

@@ -390,9 +390,8 @@ pub trait StateStore: Send + Sync + Debug {
             let journal: NativeJournal =
                 serde_json::from_reader(self.open(USAGE_CHECKPOINT, BlobMode::Read)?)?;
             for record in journal.records {
-                // Unknown legacy kinds are conversational. New producers mark compaction explicitly.
                 if record.corr_id.run() == Some(run_id)
-                    && record.usage.agent_id.is_empty()
+                    && record.corr_id.task().is_none()
                     && record.usage.request_kind != "compaction"
                 {
                     add(&mut total, counters(&record)?)?;

@@ -1702,10 +1702,9 @@ mod tests {
             kind: crate::executor::accounting::UsageRecordKind::Request,
             corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
-                .with_stage("agent")
+                .with_stage("pipeline.agent")
                 .with_stage_run_id("interrupted-execution")
                 .with_turn(1),
-            stage_path: "pipeline/agent".into(),
             usage: serde_json::from_value(serde_json::json!({
                 "request_id": "interrupted-request", "provider": "test", "model": "test",
                 "agent_id": "agent", "request_kind": "", "reported": true, "completed": true,
@@ -1719,7 +1718,7 @@ mod tests {
                 usage: record.usage.clone(),
             },
         );
-        let line = crate::log_record::encode_usage_line(&dispatch, &record.stage_path).unwrap();
+        let line = crate::log_record::encode_usage_line(&dispatch).unwrap();
         gremlin
             .state
             .store_handle()

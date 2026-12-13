@@ -134,7 +134,10 @@ fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, Str
         read_json(path, "state.json")["token_usage"]["prompt_tokens"],
         tokens
     );
-    let mut actual: Vec<_> = journal.iter().map(|r| r.stage_path.as_str()).collect();
+    let mut actual: Vec<_> = journal
+        .iter()
+        .map(|r| crate::executor::accounting::projection_path(&r.corr_id).unwrap())
+        .collect();
     actual.sort_unstable();
     let mut expected_paths = paths.to_vec();
     expected_paths.sort_unstable();
@@ -178,7 +181,7 @@ fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, Str
         .iter()
         .map(|record| {
             (
-                record.stage_path.replace('/', "."),
+                record.corr_id.stage().unwrap().to_owned(),
                 record.corr_id.run().unwrap().to_owned(),
             )
         })

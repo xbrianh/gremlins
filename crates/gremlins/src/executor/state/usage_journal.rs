@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::super::accounting::{add, counters, UsageRecord};
+use super::super::accounting::{add, counters, projection_path, UsageRecord};
 use super::{
     acquire_lock, durable_replace, read_json_map, StateError, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
 };
@@ -27,14 +27,16 @@ pub(super) struct NativeJournal {
     #[serde(skip)]
     cost_usd: Option<f64>,
     #[serde(skip)]
-    stages: BTreeMap<(String, String), (String, BTreeMap<String, u64>)>,
+    stages: BTreeMap<(String, String, String), BTreeMap<String, u64>>,
 }
 
 impl NativeJournal {
     fn index_record(&mut self, record: &UsageRecord) -> Result<bool, StateError> {
+        let path = projection_path(&record.corr_id)?;
         let key = (
             record.corr_id.run().unwrap_or_default().into(),
             record.corr_id.stage_run_id().unwrap_or_default().into(),
+            path,
         );
         if let Some(index) = self.index.get(&record.usage.request_id) {
             if serde_json::to_value(&self.records[*index])? != serde_json::to_value(record)? {
@@ -55,14 +57,8 @@ impl NativeJournal {
             None => self.cost_usd,
         };
         let values = counters(record)?;
-        let stage = self
-            .stages
-            .entry(key)
-            .or_insert_with(|| (record.stage_path.clone(), Default::default()));
-        if stage.0 != record.stage_path {
-            return Err(StateError::Other("inconsistent native stage path".into()));
-        }
-        add(&mut stage.1, values.clone())?;
+        let stage = self.stages.entry(key).or_default();
+        add(stage, values.clone())?;
         add(&mut self.totals, values)?;
         self.cost_usd = cost_usd;
         self.index
@@ -189,15 +185,12 @@ fn fold_log_from(path: &Path, offset: u64) -> Result<(Vec<UsageRecord>, u64), St
             || parts.corr_id.run().is_none()
             || parts.corr_id.stage_run_id().is_none()
             || parts.corr_id.stage().is_none()
-            || parts.stage_path.is_none()
         {
             return Err(StateError::Other("invalid usage log identity".into()));
         }
-        let stage_path = parts.stage_path.unwrap();
         records.push(UsageRecord {
             kind: parts.kind,
             corr_id: parts.corr_id,
-            stage_path,
             usage: parts.usage,
         });
     }
@@ -218,7 +211,6 @@ fn validate_usage_line(record: &UsageRecord, line: Option<&[u8]>) -> Result<(), 
     }
     if parts.corr_id != record.corr_id
         || serde_json::to_value(&parts.usage)? != serde_json::to_value(&record.usage)?
-        || parts.stage_path.as_deref() != Some(record.stage_path.as_str())
     {
         return Err(StateError::Other(
             "native usage event payload mismatch".into(),
@@ -284,7 +276,7 @@ fn project(
 ) -> Result<(), StateError> {
     let root = sf.parent().unwrap();
     let mut rows = String::new();
-    for ((run, execution), (path, usage)) in &journal.stages {
+    for ((run, execution, path), usage) in &journal.stages {
         let mut row = serde_json::to_value(usage)?.as_object().unwrap().clone();
         row.insert("stage".into(), Value::String(path.replace('/', ".")));
         row.insert("run_id".into(), Value::String(run.clone()));

@@ -45,13 +45,9 @@ pub(crate) fn records(dir: &Path) -> Vec<UsageRecord> {
         .lines()
         .filter_map(|line| {
             let record = crate::log_record::decode_usage_line(line.as_bytes()).unwrap()?;
-            let stage_path = record
-                .stage_path
-                .unwrap_or_else(|| record.corr_id.stage().unwrap().replace('.', "/"));
             Some(UsageRecord {
                 kind: record.kind,
                 corr_id: record.corr_id,
-                stage_path,
                 usage: record.usage,
             })
         })

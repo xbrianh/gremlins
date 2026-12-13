@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(rows[0]["stage"], "compact");
         let records = crate::executor::accounting_test_support::records(&gremlin.state.state_dir());
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].stage_path, "compact");
+        assert_eq!(records[0].corr_id.stage(), Some("compact"));
         // Not sticky: later flushes stay healthy.
         gremlin.flush_accounting().await.unwrap();
     }

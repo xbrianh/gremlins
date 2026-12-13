@@ -312,7 +312,8 @@ fn assert_request_records(
     assert!(
         records
             .iter()
-            .all(|r| r.stage_path == "plan" && r.corr_id.stage_run_id() == Some(execution)),
+            .all(|r| r.corr_id.stage() == Some("plan")
+                && r.corr_id.stage_run_id() == Some(execution)),
         "{case}: execution correlation"
     );
     records

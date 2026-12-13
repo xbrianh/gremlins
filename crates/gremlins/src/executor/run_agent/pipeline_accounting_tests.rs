@@ -501,7 +501,7 @@ async fn native_stage_retry_persists_two_requests_and_reopen_replay_is_unchanged
     for record in &journal {
         assert_eq!(record.kind, UsageRecordKind::Request);
         assert_eq!(record.corr_id.stage_run_id(), Some(stage_run_id));
-        assert_eq!(record.stage_path, "pipeline/A");
+        assert_eq!(record.corr_id.stage(), Some("pipeline.A"));
     }
     assert_eq!(journal[0].usage.usage.prompt_tokens, Some(10));
     assert!(!journal[0].usage.completed);
@@ -667,7 +667,6 @@ fn assert_command_journal(
     );
     assert_eq!(record.corr_id.stage(), Some("pipeline.A"));
     assert!(record.corr_id.stage_run_id().is_some());
-    assert_eq!(record.stage_path, "pipeline/A");
     assert_eq!(record.usage.reported, !backend.fail);
     assert_eq!(record.usage.provider, "cmd");
     assert!(!record.usage.model.is_empty());
