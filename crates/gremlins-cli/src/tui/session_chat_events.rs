@@ -325,6 +325,18 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             });
             screen_app::compose(live_area, app, None)?;
         }
+        gremlins::events::EventKind::LogLine { level, line } => {
+            let label = match level {
+                gremlins::events::LogLevel::Warn => Some("warn"),
+                gremlins::events::LogLevel::Error => Some("error"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                live_area.with_target_transcript(&session_chat, |transcript, _| {
+                    transcript.push_transcript_line(format!("{label}: {line}"));
+                });
+            }
+        }
         gremlins::events::EventKind::SystemWarning { message: msg, .. } => {
             if !live_area.target_has_current_turn(&session_chat) {
                 return Ok(());
@@ -337,4 +349,132 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gremlins::events::{EventKind, LogLevel};
+    use ratatui::backend::TestBackend;
+
+    fn emit(
+        app: &mut App,
+        live: &mut LiveArea<TestBackend>,
+        level: LogLevel,
+        line: &str,
+        turn: Option<&str>,
+    ) {
+        apply_session_chat_event(
+            app,
+            live,
+            &mut SessionChatInterrupt::default(),
+            EventKind::LogLine {
+                level,
+                line: line.into(),
+            },
+            turn.map(str::to_owned),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
+        screen_app::compose(live, app, None).unwrap();
+        let buffer = live.backend().buffer();
+        let area = buffer.area;
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn log_lines_show_only_warn_and_error_without_ending_turn() {
+        let mut app = App::new();
+        let target = app.session_chat_target();
+        app.conversations.begin_session_chat_turn("current".into());
+        app.set_conversation_status(target.clone(), ConversationStatus::Running);
+        app.active_request = true;
+        let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
+        screen_app::sync_app_state(&mut live, &app);
+        live.submit_prompt("prompt".into());
+        live.push_response("response in progress");
+
+        for (level, text) in [
+            (LogLevel::Info, "hidden-info"),
+            (LogLevel::Debug, "hidden-debug"),
+            (LogLevel::Warn, "visible-warning"),
+            (LogLevel::Error, "visible-error"),
+        ] {
+            emit(&mut app, &mut live, level, text, Some("current"));
+        }
+        let text = rendered(&app, &mut live);
+        assert!(text.contains("warn: visible-warning"));
+        assert!(text.contains("error: visible-error"));
+        assert!(!text.contains("hidden-info"));
+        assert!(!text.contains("hidden-debug"));
+        assert!(text.contains("response in progress"));
+        assert_eq!(app.conversations.session_chat_turn(), Some("current"));
+        assert_eq!(
+            app.conversation_status(&target),
+            ConversationStatus::Running
+        );
+        assert!(app.active_request);
+        assert!(live.target_has_current_turn(&target));
+    }
+
+    #[test]
+    fn log_lines_keep_turn_isolation_and_background_ownership() {
+        let mut app = App::new();
+        let target = app.session_chat_target();
+        app.conversations.begin_session_chat_turn("current".into());
+        let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
+        screen_app::sync_app_state(&mut live, &app);
+        let other = super::super::app::Target::from_run("other");
+        screen_app::select_conversation(&mut live, &mut app, other.clone());
+        app.replace_input("other draft");
+
+        for turn in [None, Some(""), Some("stale")] {
+            emit(
+                &mut app,
+                &mut live,
+                LogLevel::Warn,
+                "rejected-warning",
+                turn,
+            );
+            emit(&mut app, &mut live, LogLevel::Error, "rejected-error", turn);
+        }
+        emit(
+            &mut app,
+            &mut live,
+            LogLevel::Warn,
+            "parked-warning",
+            Some("current"),
+        );
+        emit(
+            &mut app,
+            &mut live,
+            LogLevel::Error,
+            "parked-error",
+            Some("current"),
+        );
+        assert_eq!(app.selected_target, other);
+        assert_eq!(app.input.text(), "other draft");
+        let text = rendered(&app, &mut live);
+        assert!(!text.contains("parked-warning"));
+        assert!(!text.contains("parked-error"));
+        assert!(!text.contains("rejected-"));
+        assert_eq!(app.conversations.session_chat_turn(), Some("current"));
+
+        screen_app::select_conversation(&mut live, &mut app, target);
+        let text = rendered(&app, &mut live);
+        assert!(text.contains("warn: parked-warning"));
+        assert!(text.contains("error: parked-error"));
+        assert!(!text.contains("rejected-"));
+    }
 }

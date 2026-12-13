@@ -72,6 +72,8 @@ pub(super) struct ToolJob {
 pub(super) struct LoopState {
     pub(super) system_prompt: Option<String>,
     pub(super) conv: Box<dyn Conversation>,
+    pub(super) transcript_start: usize,
+    pub(super) transcript: Vec<Message>,
     pub(super) turns: usize,
     pub(super) turn_num: usize,
     pub(super) turn_retries: usize,
@@ -168,6 +170,9 @@ impl LoopState {
         route: EventRoute,
     ) -> Self {
         let mut conv = prepopulated_conversation;
+        // Exclude prior history and replace any previous pending prompt; the
+        // current run's transcript begins with the prompt installed below.
+        let transcript_start = conv.history_len();
         // Always apply the stage prompt so chat continuations (built by
         // run.rs with an empty "" initial prompt) receive the stage
         // instructions in their first user message.
@@ -179,6 +184,8 @@ impl LoopState {
         Self {
             system_prompt,
             conv,
+            transcript_start,
+            transcript: Vec::new(),
             turns: 0,
             turn_num: 0,
             turn_retries: 0,
@@ -211,6 +218,16 @@ impl LoopState {
             self.route.emit(EventKind::info(msg));
         } else {
             log::info!("{msg}");
+        }
+    }
+
+    /// Emit a visible warning, including for checks whose retry budget is exhausted.
+    pub(super) fn hook_warn(&self, msg: &str) {
+        if !self.event_payload_id.is_empty() {
+            self.route
+                .emit(EventKind::log_line(crate::events::LogLevel::Warn, msg));
+        } else {
+            log::warn!("{msg}");
         }
     }
 
@@ -335,6 +352,16 @@ impl LoopState {
             max_tokens: opts.max_tokens,
         };
         self.conv.set_request_context(context.clone());
+        // Archive committed run messages before render_turn can compact them.
+        // Leave the pending prompt live so operator edits are captured on commit.
+        let committed = self.conv.history_len();
+        self.transcript.extend(
+            self.conv
+                .messages_from(self.transcript_start)
+                .into_iter()
+                .take(committed - self.transcript_start),
+        );
+        self.transcript_start = committed;
         let script = self
             .conv
             .render_turn(nested, effective_system)
@@ -345,6 +372,7 @@ impl LoopState {
                 }
             })?;
 
+        self.transcript_start = self.conv.history_len();
         context.system = script.system_prompt.or_else(|| opts.preamble.clone());
         self.conv.set_request_context(context.clone());
         let mut messages = script.messages;
@@ -1388,7 +1416,7 @@ mod tests {
             .completion("effective-model")
             .into();
         let conv =
-            StandardConversation::new("pending", false, Some(vec![Message::user("history")]), None);
+            StandardConversation::new("stale", false, Some(vec![Message::user("history")]), None);
         let mut state = LoopState::new(
             Some("system".into()),
             "pending",
@@ -1404,6 +1432,11 @@ mod tests {
                 CorrId::new().with_run("context-test"),
                 EventContext::default(),
             ),
+        );
+        assert_eq!(state.transcript_start, 1);
+        assert_eq!(
+            state.conv.messages_from(state.transcript_start),
+            vec![Message::user("pending")]
         );
         state.route.context = EventContext {
             model: Some("effective-model".into()),
@@ -3353,3 +3386,6 @@ mod input_tests;
 
 #[cfg(test)]
 mod task_corr_tests;
+
+#[cfg(test)]
+mod done_check_tests;

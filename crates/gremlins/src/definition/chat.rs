@@ -22,6 +22,7 @@ use crate::clients::client::ModelURI;
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
+use crate::stage_spec::done_check::require_answer_text;
 
 use super::{DefinitionError, ExecutorStage, GremlinDefinition};
 
@@ -250,7 +251,7 @@ impl GremlinDefinition for ChatDefinition {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             landscape: true,
-            done_check: None,
+            done_check: Some(require_answer_text()),
         };
 
         Ok(ExecutorStage::Agent {
@@ -324,6 +325,39 @@ mod tests {
         // No more pending — Done.
         let stage = def.next_stage().await.unwrap();
         assert!(matches!(stage, ExecutorStage::Done));
+    }
+
+    #[tokio::test]
+    async fn chat_stages_require_answer_text() {
+        use crate::clients::CancelToken;
+        use crate::stage_spec::done_check::{DoneContext, DoneMessage, DoneRole, DoneVerdict};
+
+        let model = model("openai/gpt-4");
+        let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone(), "sys".into());
+        def.set_pending("hello", &model, "sys", None);
+        let ExecutorStage::Agent { stage, .. } = def.next_stage().await.unwrap() else {
+            panic!("expected agent stage");
+        };
+        let check = stage.done_check.expect("chat must attach an answer check");
+        let mut ctx = DoneContext {
+            summary: "finished".into(),
+            transcript: Vec::new(),
+            cwd: ".".into(),
+            outputs: Vec::new(),
+            cancel: CancelToken::new(),
+        };
+        assert_eq!(
+            check.call(ctx.clone()).await,
+            DoneVerdict::Retry("No answer text was written. Write the complete answer as ordinary assistant text, then call Done alone.".into())
+        );
+        ctx.transcript.push(DoneMessage {
+            role: DoneRole::Assistant,
+            text: "Hello!".into(),
+            reasoning: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        });
+        assert_eq!(check.call(ctx).await, DoneVerdict::Accept);
     }
 
     #[tokio::test]

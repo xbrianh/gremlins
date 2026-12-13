@@ -3133,6 +3133,7 @@ mod tests {
             .await
             .call(DoneContext {
                 summary: "done".to_string(),
+                transcript: vec![],
                 cwd: workspace_path(&child),
                 outputs: Vec::new(),
                 cancel: CancelToken::new(),

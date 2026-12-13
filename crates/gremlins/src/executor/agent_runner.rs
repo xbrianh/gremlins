@@ -930,6 +930,7 @@ mod tests {
         let verdict = check
             .call(DoneContext {
                 summary: String::new(),
+                transcript: vec![],
                 cwd: cwd.clone(),
                 outputs: vec![],
                 cancel: CancelToken::new(),

@@ -5,7 +5,7 @@ use super::{
     ChatEvent, SessionEvent,
 };
 use super::{ChatContext, ChatRoute, Execution};
-use gremlins::events::{CorrId, EventKind};
+use gremlins::events::{CorrId, EventKind, LogLevel};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::{
@@ -321,7 +321,14 @@ pub(crate) fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
     }
     let record = gremlins::log_record::LogRecord::from_value(&frame).ok()?;
     let corr = &record.corr_id;
-    if corr.run() != Some(run) || !record.event.is_chat_event() {
+    let visible_log = matches!(
+        record.event,
+        EventKind::LogLine {
+            level: LogLevel::Warn | LogLevel::Error,
+            ..
+        }
+    );
+    if corr.run() != Some(run) || !(record.event.is_chat_event() || visible_log) {
         return None;
     }
     let turn = corr.turn_token().map(str::to_owned);
@@ -370,6 +377,39 @@ mod tests {
             "A"
         )
         .is_none());
+    }
+
+    #[test]
+    fn warning_and_error_logs_forward_with_execution_identity() {
+        for level in ["warn", "error"] {
+            let frame = json!({"ts":1, "seq":2,
+                "corr_id":"r:A:s:chat:x:inv:q:t1:y:agent",
+                "event":{"type":"log_line", "level":level,
+                    "line":"done-check retry dropped: answer required"}});
+            let (event, turn, route, context) = forward_frame(frame.clone(), "A").unwrap();
+            assert!(matches!(event, EventKind::LogLine { level: actual, line }
+                if actual == if level == "warn" { LogLevel::Warn } else { LogLevel::Error }
+                    && line == "done-check retry dropped: answer required"));
+            assert_eq!(turn.as_deref(), Some("t1"));
+            assert!(matches!(route,
+                Some(ChatRoute::Execution(Execution { run_id, stage_run_id, .. }))
+                if run_id == "A" && stage_run_id == "inv"));
+            assert_eq!(
+                context.unwrap().corr_id.to_string(),
+                "r:A:s:chat:x:inv:q:t1:y:agent"
+            );
+            assert!(forward_frame(frame, "B").is_none());
+        }
+    }
+
+    #[test]
+    fn informational_and_debug_logs_remain_filtered() {
+        for level in ["info", "debug"] {
+            let frame = json!({"ts":1, "seq":2,
+                "corr_id":"r:A:s:chat:x:inv:q:t1:y:agent",
+                "event":{"type":"log_line", "level":level, "line":"internal detail"}});
+            assert!(forward_frame(frame, "A").is_none());
+        }
     }
 
     #[test]

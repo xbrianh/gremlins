@@ -551,13 +551,17 @@ impl Conversation for StandardConversation {
         self.next_prompt = PendingPrompt::new(next_prompt);
     }
 
-    fn messages(&self) -> Vec<Message> {
+    fn history_len(&self) -> usize {
+        self.finalized_messages
+            .as_ref()
+            .map_or(self.history.len(), Vec::len)
+    }
+
+    fn messages_from(&self, start: usize) -> Vec<Message> {
         if let Some(ref finalized) = self.finalized_messages {
-            return finalized.clone();
+            return finalized.get(start..).unwrap_or_default().to_vec();
         }
-        let mut all = self.history.clone();
-        self.next_prompt.append_pending_to(&mut all);
-        all
+        self.next_prompt.messages_from(&self.history, start)
     }
 
     fn compacted_prefix(&self) -> bool {

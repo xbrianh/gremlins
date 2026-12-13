@@ -101,6 +101,80 @@ fn completed_run(
     }
 }
 
+fn assessment_transcript(
+    state: &LoopState,
+    turn: &CompletedTurn,
+) -> Vec<crate::stage_spec::done_check::DoneMessage> {
+    use crate::stage_spec::done_check::{DoneMessage, DoneRole, DoneToolCall, DoneToolResult};
+    use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
+    use rig_core::completion::Message;
+
+    let mut messages = state.transcript.clone();
+    messages.extend(state.conv.messages_from(state.transcript_start));
+    messages.push(crate::clients::format::assistant_tool_message(
+        &turn.text,
+        &turn.reasoning_items,
+        &turn.tool_calls,
+        true,
+        None,
+    ));
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            let mut result = DoneMessage {
+                role: DoneRole::User,
+                text: String::new(),
+                reasoning: vec![],
+                tool_calls: vec![],
+                tool_results: vec![],
+            };
+            match message {
+                Message::User { content } => {
+                    for item in content {
+                        match item {
+                            UserContent::Text(text) => result.text.push_str(&text.text),
+                            UserContent::ToolResult(tool) => {
+                                let mut text = String::new();
+                                for content in tool.content {
+                                    if let ToolResultContent::Text(content) = content {
+                                        text.push_str(&content.text);
+                                    }
+                                }
+                                result.tool_results.push(DoneToolResult {
+                                    id: tool.call.to_string(),
+                                    text,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Message::Assistant(message) => {
+                    result.role = DoneRole::Assistant;
+                    for item in message.content {
+                        match item {
+                            AssistantContent::Text(text) => result.text.push_str(&text.text),
+                            AssistantContent::Reasoning(reasoning) => {
+                                result.reasoning.push(reasoning.text)
+                            }
+                            AssistantContent::ToolCall(call) => {
+                                result.tool_calls.push(DoneToolCall {
+                                    id: call.id.to_string(),
+                                    name: call.function.name.to_string(),
+                                    arguments: call.function.arguments_value(),
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Message::System { .. } => return None,
+            }
+            Some(result)
+        })
+        .collect()
+}
+
 /// Inspect the assistant's tool calls for a Done signal and act on it.
 pub(super) async fn handle_done_decision(
     state: &mut LoopState,
@@ -166,7 +240,8 @@ pub(super) async fn handle_done_decision(
                 .to_string();
             state.hook_log(&format!("{prefix}tool: Done {}", trunc(&done_summary, 200)));
             if let (false, Some(done)) = (nested, done) {
-                match assess(done, tool_ctx.cwd.as_deref(), &done_summary, cancel).await? {
+                let transcript = assessment_transcript(state, turn);
+                match assess(done, tool_ctx.cwd.as_deref(), &done_summary, &transcript, cancel).await? {
                     Assessment::Accept => {}
                     Assessment::Retry(reminder) if state.reminder_budget > 0 => {
                         state.reminder_budget -= 1;
@@ -188,7 +263,10 @@ pub(super) async fn handle_done_decision(
                         );
                         return Ok(DoneDecision::RetryNeeded);
                     }
-                    Assessment::Retry(_) => {}
+                    Assessment::Retry(diagnostic) => state.hook_warn(&format!(
+                        "Done check was not satisfied; reminder budget is exhausted; Done was accepted: {}",
+                        trunc(&diagnostic, 1000),
+                    )),
                 }
             }
 
@@ -303,7 +381,13 @@ pub(super) async fn handle_empty_turn(
                     cancel,
                     &signal,
                     || super::done_assess::grace_for(done, false),
-                    missing_outputs(done, cwd, "", &signal),
+                    missing_outputs(
+                        done,
+                        cwd,
+                        "",
+                        || assessment_transcript(state, turn),
+                        &signal,
+                    ),
                 )
                 .await?
             }
