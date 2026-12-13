@@ -2648,6 +2648,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_turn_retries_after_tool_without_changing_messages() {
+        let id = "empty_turn_retries_after_tool";
+        let mut fixture = LoopFixture::new().identified(id);
+        let (_sub, mut bus_rx) = subscribe_run(id);
+        fixture.nudge_budget(1);
+        let file = fixture.file("x.txt", "content");
+        let result = fixture
+            .run(
+                "read then answer",
+                [
+                    scripted_turn([read_call("c1", &file)]),
+                    text_turn(""),
+                    reply_turn("the answer", "x"),
+                ],
+            )
+            .await;
+
+        assert_text(&result, "the answer");
+        let requests = fixture.model.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].chat_history, requests[2].chat_history);
+        for message in done_history(&result) {
+            if let Message::Assistant(message) = message {
+                assert!(message.content.iter().any(|item| match item {
+                    AssistantContent::Text(text) => !text.text.is_empty(),
+                    _ => true,
+                }));
+            }
+        }
+        let events = drain_kinds(&mut bus_rx);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event,
+                    EventKind::LogLine { line, .. }
+                        if line == "empty turn — retrying (remaining_budget=0)"
+                ))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|event| matches!(event,
+            EventKind::LogLine { line, .. } if line.contains("(exhausted)")
+        )));
+    }
+
+    #[tokio::test]
+    async fn empty_turn_retries_original_first_prompt() {
+        let mut fixture = LoopFixture::new();
+        fixture.nudge_budget(1);
+        let result = fixture
+            .run("original prompt", [text_turn(""), reply_turn("hi", "x")])
+            .await;
+        assert_text(&result, "hi");
+        let requests = fixture.model.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].chat_history, requests[1].chat_history);
+        let content = user_content(requests[1].chat_history.last().unwrap()).unwrap();
+        assert!(matches!(content.last(), Some(UserContent::Text(text))
+            if text.text == "original prompt"));
+    }
+
+    #[tokio::test]
+    async fn empty_turn_exhausts_without_retry_budget() {
+        let id = "empty_turn_exhausts_without_retry_budget";
+        let mut fixture = LoopFixture::new().identified(id);
+        let (_sub, mut bus_rx) = subscribe_run(id);
+        fixture.nudge_budget(0);
+        let file = fixture.file("x.txt", "content");
+        let result = fixture
+            .run(
+                "read then answer",
+                [
+                    scripted_turn([read_call("c1", &file)]),
+                    text_turn(""),
+                    reply_turn("the answer", "x"),
+                ],
+            )
+            .await;
+        assert_text(&result, "");
+        assert_eq!(fixture.model.requests().len(), 2);
+        let events = drain_kinds(&mut bus_rx);
+        assert!(events.iter().any(|event| matches!(event,
+            EventKind::LogLine { line, .. } if line.contains("(exhausted)")
+        )));
+        assert!(!events.iter().any(|event| matches!(event,
+            EventKind::LogLine { line, .. } if line.starts_with("empty turn — retrying")
+        )));
+    }
+
+    #[tokio::test]
     async fn mixed_done_with_other_tools_is_rejected() {
         let _env = crate::test_support::EnvGuard::lock();
         let mut fixture = LoopFixture::new().identified("mixed_done_with_other_tools_is_rejected");

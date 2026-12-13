@@ -275,7 +275,7 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
         3,
         "earlier answers, reasoning and summary cannot satisfy chat check",
     );
-    fixture.assert_request_text(2, "No answer text was written.");
+    fixture.assert_request_text(2, "No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.");
     let requests = fixture.model.requests();
     let Message::User { content } = requests[1]
         .chat_history
