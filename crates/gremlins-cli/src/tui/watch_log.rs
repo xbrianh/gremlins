@@ -15,7 +15,6 @@ impl Selection {
     fn start(&self) -> Result<(LogFollow, Vec<String>), String> {
         let tail = Some(WATCH_STREAM_MAX_LINES);
         match &self.row {
-            RowKey::Root => LogFollow::start(&self.run, tail, Format::Json, None),
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
             // bounded tail, so child records cannot crowd out the stage's own.
@@ -35,6 +34,9 @@ impl Selection {
                 CorrId::new().with_run(id.as_str()),
                 false,
             ),
+            RowKey::Root | RowKey::Execution { .. } => {
+                LogFollow::start(&self.run, tail, Format::Json, None)
+            }
         }
     }
 }

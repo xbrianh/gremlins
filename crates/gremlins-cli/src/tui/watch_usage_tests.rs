@@ -3,7 +3,7 @@ use super::{
     bus_events,
     screen::LiveArea,
     screen_app,
-    stage_tree::{RowKey, StageTree},
+    stage_tree::{RowKey, StageTree, Status},
     store_queries::{self, WatchUsage},
     watch_seed::WatchSeeds,
 };
@@ -44,10 +44,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pipeline.json5");
-        std::fs::write(
-            &path,
+        Self::with_definition(
             r#"{default_model: "cmd/true", stages: [
             {name: "inspect", type: "sequence", body: [
                 {name: "agent", type: "agent", options: {prompt: "Inspect"}},
@@ -55,7 +52,12 @@ impl Fixture {
                 {name: "fork", type: "parallel", body: [
                     {name: "worker", type: "exec", options: {cmds: ["true"]}}]}]}]}"#,
         )
-        .unwrap();
+    }
+
+    fn with_definition(source: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipeline.json5");
+        std::fs::write(&path, source).unwrap();
         let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
         let gremlin = Gremlin::init(
             "watch-usage",
@@ -74,17 +76,19 @@ impl Fixture {
         let child = format!("{id}.fork.1.worker");
         let mut tree = StageTree::new(id.clone());
         tree.load(&definition);
-        tree.observe_record(&bus_record(
-            &child,
-            EventKind::RunStarted {
-                definition: "child".into(),
-                stage: String::new(),
-            },
-        ));
-        assert!(tree
-            .rows
-            .iter()
-            .any(|row| row.key == RowKey::Child(child.clone())));
+        if source.contains("fork") {
+            tree.observe_record(&bus_record(
+                &child,
+                EventKind::RunStarted {
+                    definition: "child".into(),
+                    stage: String::new(),
+                },
+            ));
+            assert!(tree
+                .rows
+                .iter()
+                .any(|row| row.key == RowKey::Child(child.clone())));
+        }
         let mut app = App::new();
         app.on_run_started(id.clone(), "pipeline".into(), String::new());
         app.show_runs();
@@ -105,12 +109,23 @@ impl Fixture {
     }
 
     fn commit(&self, run: &str, stage: &str, request: &str, tokens: u64) -> RunUsage {
+        self.commit_execution(run, stage, request, request, tokens)
+    }
+
+    fn commit_execution(
+        &self,
+        run: &str,
+        stage: &str,
+        execution: &str,
+        request: &str,
+        tokens: u64,
+    ) -> RunUsage {
         let record = UsageRecord {
             kind: UsageRecordKind::Request,
             corr_id: CorrId::new()
                 .with_run(run)
                 .with_stage(stage)
-                .with_stage_run_id(request)
+                .with_stage_run_id(execution)
                 .with_turn(1),
             usage: serde_json::from_value(json!({
                 "request_id": request, "provider": "test", "model": "test", "agent_id": "agent",
@@ -170,6 +185,183 @@ impl Fixture {
 
 fn stage(path: &str) -> RowKey {
     RowKey::Stage(path.into())
+}
+
+fn execution(path: &str, stage_run_id: &str) -> RowKey {
+    RowKey::Execution {
+        path: path.into(),
+        stage_run_id: stage_run_id.into(),
+    }
+}
+
+fn execution_fixture() -> Fixture {
+    Fixture::with_definition(
+        r#"{default_model: "cmd/true", stages: [
+            {name: "loop", type: "sequence", "max-iterations": 3, body: [
+                {name: "work", type: "agent", options: {prompt: "Work"}},
+                {name: "check", type: "exec", options: {cmds: ["true"]}}]}]}"#,
+    )
+}
+
+fn boundary(run: &str, path: &str, invocation: &str, kind: &str, active: bool) -> LogRecord {
+    bus_record(
+        run,
+        EventKind::StageBoundary {
+            stage: path.into(),
+            stage_run_id: invocation.into(),
+            stage_type: kind.into(),
+            active,
+        },
+    )
+}
+
+#[test]
+fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
+    let mut f = execution_fixture();
+    let id = f.gremlin.id.to_string();
+    for (invocation, active) in [("a", true), ("a", false), ("b", true)] {
+        f.tree()
+            .observe_record(&boundary(&id, "loop.work", invocation, "agent", active));
+    }
+    f.tree()
+        .observe_record(&boundary(&id, "loop.check", "check", "exec", false));
+    f.commit_execution(&id, "loop.work", "a", "request-a", 1000);
+    f.commit_execution(&id, "loop.work", "b", "request-b", 300);
+    assert!(f.tree().take_usage_request().is_some());
+    f.apply(f.read());
+    assert_eq!(f.tokens(execution("loop.work", "a")), Some(1000));
+    assert_eq!(f.tokens(execution("loop.work", "b")), Some(300));
+    assert_eq!(f.tokens(stage("loop.work")), Some(1300));
+    assert_eq!(f.tokens(stage("loop")), Some(1300));
+    assert_eq!(f.tokens(stage("loop.check")), None);
+    assert_eq!(f.tokens(RowKey::Root), Some(1300));
+    assert_eq!(
+        f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
+        f.gremlin.status_view().usage
+    );
+
+    let committed = f.commit_execution(&id, "loop.work", "b", "request-b-next", 50);
+    f.pushed(&id, committed);
+    assert!(f.tree().take_usage_request().is_some());
+    f.apply(f.read());
+    assert_eq!(f.tokens(execution("loop.work", "a")), Some(1000));
+    assert_eq!(f.tokens(execution("loop.work", "b")), Some(350));
+    assert_eq!(f.tokens(stage("loop.work")), Some(1350));
+    assert_eq!(f.tokens(stage("loop")), Some(1350));
+    assert_eq!(f.tokens(RowKey::Root), Some(1350));
+    assert_eq!(
+        f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
+        f.gremlin.status_view().usage
+    );
+    assert!(f.tree().take_usage_request().is_none());
+}
+
+#[test]
+fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
+    const CHILD: &str = "GREMLINS_WATCH_USAGE_HISTORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let completed = root.path().join("completed");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tui::watch_usage_tests::persisted_execution_history_seeds_hidden_and_repeated_invocations",
+                "--nocapture",
+            ])
+            .env(CHILD, &completed)
+            .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && completed.is_file(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        gremlins::config::init_global().unwrap();
+        let mut f = execution_fixture();
+        let id = f.gremlin.id.to_string();
+        let definition = f.gremlin.definition_snapshot().unwrap();
+        let mut records = Vec::new();
+        for (path, invocation, kind, active) in [
+            ("loop", "loop-run", "sequence", true),
+            ("loop.work", "a", "agent", true),
+            ("loop.work", "a", "agent", false),
+            ("loop.check", "check", "exec", true),
+            ("loop.check", "check", "exec", false),
+            ("loop.work", "b", "agent", true),
+        ] {
+            let record = boundary(&id, path, invocation, kind, active);
+            f.tree().observe_record(&record);
+            records.push(serde_json::to_string(&record).unwrap());
+        }
+        let expected = f.tree().statuses();
+        for (key, status) in [
+            (execution("loop.work", "a"), Status::Done),
+            (execution("loop.work", "b"), Status::Running),
+            (execution("loop.check", "check"), Status::Done),
+        ] {
+            assert!(expected.contains(&(key, status)), "{expected:?}");
+        }
+        assert!(!f
+            .tree()
+            .rows
+            .iter()
+            .any(|row| row.key == execution("loop.check", "check")));
+        let persisted = gremlins::config::state_root().join(format!("{id}-0001"));
+        std::fs::create_dir_all(&persisted).unwrap();
+        std::fs::write(persisted.join("state.json"), json!({"id": id}).to_string()).unwrap();
+        std::fs::copy(
+            f.gremlin.status_view().state_dir.join("definition.json"),
+            persisted.join("definition.json"),
+        )
+        .unwrap();
+        std::fs::write(persisted.join("log"), format!("{}\n", records.join("\n"))).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        store_queries::fetch_watch_definition(&tx, 7, id.clone());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let store_queries::ResultEvent::WatchDefinition {
+            subscription,
+            definition: saved,
+            history,
+            ..
+        } = result
+        else {
+            panic!("unexpected store result");
+        };
+        assert_eq!(subscription, 7);
+        let mut seeded = StageTree::new(id.clone());
+        seeded.load(&saved.unwrap());
+        seeded.set_tries(history.tries.as_ref());
+        assert_eq!(history.statuses.len(), expected.len());
+        for entry in &expected {
+            assert!(history.statuses.contains(entry), "missing {entry:?}");
+        }
+        seeded.seed(history.statuses);
+        assert_eq!(seeded.rows, f.tree().rows);
+        assert_eq!(seeded.statuses().len(), expected.len());
+        for entry in &expected {
+            assert!(
+                seeded.statuses().contains(entry),
+                "missing seeded {entry:?}"
+            );
+        }
+        let before = seeded.rows.clone();
+        seeded.observe_record(&boundary(&id, "loop.work", "b", "agent", true));
+        assert_eq!(seeded.rows, before);
+        assert_eq!(seeded.statuses().len(), expected.len());
+        let mut reloaded = StageTree::new(id);
+        reloaded.load(&definition);
+        reloaded.seed(seeded.statuses());
+        assert_eq!(reloaded.rows, seeded.rows);
+    });
+    std::fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
 }
 
 #[test]

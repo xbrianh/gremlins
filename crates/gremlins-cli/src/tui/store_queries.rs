@@ -117,16 +117,18 @@ fn watch_history(
     let mut tree = super::stage_tree::StageTree::new(gremlin.id.to_string());
     tree.load(definition);
     tree.set_tries(tries.as_ref());
-    if let Ok(blob) = gremlin.open_log() {
-        let _ = crate::daemon_client::LineFollower::scan(blob, |line| {
-            if !(line.contains("stage_boundary") || line.contains("\"run_")) {
-                return;
-            }
-            if let Ok(record) = gremlins::log_record::LogRecord::decode(&line) {
-                tree.observe_record(&record);
-            }
-        });
-    }
+    tree.batch_executions(|tree| {
+        if let Ok(blob) = gremlin.open_log() {
+            let _ = crate::daemon_client::LineFollower::scan(blob, |line| {
+                if !(line.contains("stage_boundary") || line.contains("\"run_")) {
+                    return;
+                }
+                if let Ok(record) = gremlins::log_record::LogRecord::decode(&line) {
+                    tree.observe_record(&record);
+                }
+            });
+        }
+    });
     WatchHistory {
         tries,
         statuses: tree.statuses(),
