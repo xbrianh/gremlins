@@ -249,6 +249,8 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
     )));
     let draft_path = fixture.path.join("draft.txt");
     std::fs::write(&draft_path, "draft context").unwrap();
+    let notes_path = fixture.path.join("notes.txt");
+    std::fs::write(&notes_path, "supporting notes").unwrap();
     let run = fixture
         .run(
             &stage.prompts[0],
@@ -256,6 +258,7 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
                 scripted_turn([
                     MockStreamEvent::text("Here is a draft"),
                     read_call("read-draft", &draft_path),
+                    read_call("read-notes", &notes_path),
                 ]),
                 scripted_turn([
                     MockStreamEvent::reasoning("reasoning is not a visible answer"),
@@ -273,6 +276,35 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
         "earlier answers, reasoning and summary cannot satisfy chat check",
     );
     fixture.assert_request_text(2, "No answer text was written.");
+    let requests = fixture.model.requests();
+    let Message::User { content } = requests[1]
+        .chat_history
+        .last()
+        .expect("tool continuation")
+        .as_ref()
+    else {
+        panic!("tool continuation must be a user message");
+    };
+    use rig_core::completion::message::{ToolResultContent, UserContent};
+    let [UserContent::ToolResult(draft), UserContent::ToolResult(notes), UserContent::Text(continuation)] =
+        content.as_slice()
+    else {
+        panic!("both tool results and continuation must share one user message");
+    };
+    for (result, id, payload) in [
+        (draft, "read-draft", "draft context"),
+        (notes, "read-notes", "supporting notes"),
+    ] {
+        assert_eq!(result.call.to_string(), id);
+        assert!(
+            result.content.iter().any(|block| matches!(
+                block,
+                ToolResultContent::Text(text) if text.text.contains(payload)
+            )),
+            "missing payload for {id}"
+        );
+    }
+    assert_eq!(continuation.text, "Continue.");
     let messages = run
         .conversation
         .as_ref()
