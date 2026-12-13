@@ -79,6 +79,66 @@ async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_hist
     );
 }
 
+#[tokio::test]
+async fn assessment_preserves_run_transcript_across_compaction_with_history() {
+    use crate::clients::agent::scripted::ContextProbe;
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let captured = observed.clone();
+    let check = DoneCheck::new(move |ctx| {
+        captured.lock().unwrap().push(ctx);
+        async { DoneVerdict::Accept }
+    });
+    let compactions = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(ContextProbe {
+        provider: "mock",
+        seen: compactions.clone(),
+    });
+    let history = (0..20)
+        .flat_map(|_| {
+            [
+                Message::user("old prompt"),
+                Message::assistant("old answer"),
+            ]
+        })
+        .collect();
+    let mut conversation = StandardConversation::new("unused", true, Some(history), Some(backend));
+    conversation.set_compaction_threshold_tokens(0);
+    let mut fixture = LoopFixture::assessed(12, assessment(check));
+    fixture.configure(|ctx| ctx.completion_nudge_budget = 10);
+    fixture.conversation(Box::new(conversation));
+    let mut turns: Vec<_> = (0..10)
+        .map(|index| {
+            vec![
+                MockStreamEvent::text(format!("answer {index}")),
+                MockStreamEvent::final_response(Usage::new().input_tokens(1).output_tokens(1)),
+            ]
+        })
+        .collect();
+    turns.push(finished_turn("done", "finished"));
+    let run = fixture.run("current prompt", turns).await;
+    assert_eq!(run.exit_code, 0);
+    assert!(!compactions.lock().unwrap().is_empty(), "must compact");
+    let contexts = observed.lock().unwrap();
+    assert_eq!(contexts.len(), 1);
+    let transcript = &contexts[0].transcript;
+    assert_eq!(transcript[0].text, "current prompt");
+    for index in 0..10 {
+        assert_eq!(
+            transcript
+                .iter()
+                .filter(|message| message.text == format!("answer {index}"))
+                .count(),
+            1,
+            "each answer survives compaction exactly once",
+        );
+    }
+    assert!(transcript.iter().all(|message| {
+        !message.text.contains("old prompt") && !message.text.contains("old answer")
+    }));
+    assert_eq!(transcript.last().unwrap().tool_calls[0].name, "Done");
+}
+
 async fn always_retry_accepts_after_budget(budget: usize, id: &str) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();

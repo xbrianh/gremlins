@@ -73,6 +73,7 @@ pub(super) struct LoopState {
     pub(super) system_prompt: Option<String>,
     pub(super) conv: Box<dyn Conversation>,
     pub(super) transcript_start: usize,
+    pub(super) transcript: Vec<Message>,
     pub(super) turns: usize,
     pub(super) turn_num: usize,
     pub(super) turn_retries: usize,
@@ -184,6 +185,7 @@ impl LoopState {
             system_prompt,
             conv,
             transcript_start,
+            transcript: Vec::new(),
             turns: 0,
             turn_num: 0,
             turn_retries: 0,
@@ -350,6 +352,16 @@ impl LoopState {
             max_tokens: opts.max_tokens,
         };
         self.conv.set_request_context(context.clone());
+        // Archive committed run messages before render_turn can compact them.
+        // Leave the pending prompt live so operator edits are captured on commit.
+        let committed = self.conv.history_len();
+        self.transcript.extend(
+            self.conv
+                .messages_from(self.transcript_start)
+                .into_iter()
+                .take(committed - self.transcript_start),
+        );
+        self.transcript_start = committed;
         let script = self
             .conv
             .render_turn(nested, effective_system)
@@ -360,6 +372,7 @@ impl LoopState {
                 }
             })?;
 
+        self.transcript_start = self.conv.history_len();
         context.system = script.system_prompt.or_else(|| opts.preamble.clone());
         self.conv.set_request_context(context.clone());
         let mut messages = script.messages;

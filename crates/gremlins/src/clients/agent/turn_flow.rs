@@ -109,7 +109,8 @@ fn assessment_transcript(
     use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
     use rig_core::completion::Message;
 
-    let mut messages = state.conv.messages_from(state.transcript_start);
+    let mut messages = state.transcript.clone();
+    messages.extend(state.conv.messages_from(state.transcript_start));
     messages.push(crate::clients::format::assistant_tool_message(
         &turn.text,
         &turn.reasoning_items,
