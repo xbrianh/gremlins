@@ -109,6 +109,7 @@ pub mod accounting;
 pub mod agent_runner;
 pub mod bootstrap;
 pub(crate) mod chat_conversation;
+pub mod daemon_log_level;
 pub(crate) mod dsl_done;
 pub mod exec_runner;
 pub mod gremlin;

@@ -381,7 +381,10 @@ async fn spawn_fresh_chat_gremlin(
     let chat_run_id = session_task.get_chat_run_id().await;
     let id = match &chat_run_id {
         Some(id) => id.clone(),
-        None => registry.reserve_chat_id().await,
+        None => registry
+            .reserve_chat_id()
+            .await
+            .map_err(|error| error_response(&error))?,
     };
     // Parking commits the reservation atomically; every setup failure leaves
     // the advertised identity owned by the session until retry or teardown.
@@ -495,7 +498,7 @@ pub(crate) fn create_chat_gremlin(
     .unwrap()
     .clone();
 
-    let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ true)
+    let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
         .map_err(|e| format!("failed to write state: {e}"))?;
 
     // Chat definitions are never serialized — skip the definition.json blob.

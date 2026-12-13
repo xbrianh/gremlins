@@ -408,7 +408,7 @@ pub(crate) enum SessionTaskMsg {
         respond: oneshot::Sender<Result<String, String>>,
     },
     CompleteReplacement {
-        id: String,
+        result: Result<String, String>,
         respond: oneshot::Sender<Result<String, String>>,
     },
     /// Move a parked gremlin out of the session (a turn is starting).
@@ -982,19 +982,20 @@ async fn run_session_task(
                 let registry = Arc::clone(&registry);
                 tokio::spawn(async move {
                     complete_chat_retirement(retirement, &registry).await;
-                    let id = registry.reserve_chat_id().await;
+                    let result = registry.reserve_chat_id().await;
                     let _ = done_tx.send(true);
-                    let _ = sender.send(SessionTaskMsg::CompleteReplacement { id, respond });
+                    let _ = sender.send(SessionTaskMsg::CompleteReplacement { result, respond });
                 });
             }
-            SessionTaskMsg::CompleteReplacement { id, respond } => {
+            SessionTaskMsg::CompleteReplacement { result, respond } => {
                 state.retirement_done = None;
                 let result = if state.closed || state.torn_down {
                     Err("session is closed".to_string())
                 } else {
-                    state.chat_ids.insert(id.clone());
-                    state.reserved_chat_run_id = Some(id.clone());
-                    Ok(id)
+                    result.inspect(|id| {
+                        state.chat_ids.insert(id.clone());
+                        state.reserved_chat_run_id = Some(id.clone());
+                    })
                 };
                 let _ = respond.send(result);
             }

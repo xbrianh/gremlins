@@ -1069,7 +1069,7 @@ These are the architectural rules that govern every bus interaction:
 4. **All daemon events and logs, at every level, go through the bus.**
    Files such as a run's log and `executor.log` are bus subscribers, not
    producer-side sinks. Messages belonging to no gremlin use `d:<subsystem>`;
-   `executor.log` receives both roots, while run logs receive only `r:` events.
+   `executor.log` receives only `d:` daemon-root records, while run logs receive only `r:` events; run-root records are excluded from `executor.log` at every level.
    The CLI/TUI is an explicit exception: its `env_logger` writes to stderr
    (redirected to `tui.log` in the TUI), without installing daemon subscribers.
    Early startup diagnostics are the other exception: direct `executor.log`

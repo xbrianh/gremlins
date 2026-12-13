@@ -524,6 +524,12 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         Err(e) => return error_response(&format!("gremlin {id}: {e}")),
     };
 
+    if gremlin.state.read_str("kind") == "chat" {
+        return error_response(&format!(
+            "gremlin {id} is a chat gremlin and cannot be resumed"
+        ));
+    }
+
     match gremlin.state.store_ref().recover_resume() {
         Ok(true) => {
             gremlin = match Gremlin::from(id) {

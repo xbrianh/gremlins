@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use gremlins::events::{CorrId, EventKind, LogLevel, Subsystem};
 use gremlins_magic_bus::{Bus, DispatchEvent, ReceiverHalf, Subscriber, SubscriberRegistration};
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{Log, Metadata, Record};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::formatting::write_event;
@@ -31,7 +31,6 @@ pub(super) enum State {
 
 pub(super) struct BusLogger {
     pub(super) state: Mutex<State>,
-    pub(super) threshold: LevelFilter,
     pub(super) bus: &'static Bus<EventKind>,
 }
 
@@ -53,7 +52,7 @@ impl Log for BusLogger {
         );
         match &mut *state {
             State::Buffer(events) => events.push(event),
-            State::Direct(file) => write_event(file, self.threshold, &event),
+            State::Direct(file) => write_event(file, &event),
             State::Bus => {
                 self.bus.emit(event);
             }
@@ -80,7 +79,7 @@ impl BusLogger {
             .append(true)
             .open(root.join("executor.log"))?;
         for event in events.drain(..) {
-            write_event(&mut file, self.threshold, &event);
+            write_event(&mut file, &event);
         }
         *state = State::Direct(file);
         Ok(())
@@ -145,10 +144,10 @@ daemon_logging_tests! {
 
         #[test]
         fn switch_errors_preserve_state() {
+            let _level = crate::daemon_logging::test_level::set(log::LevelFilter::Info);
             let bus = Box::leak(Box::new(Bus::new()));
             let logger = BusLogger {
                 state: Mutex::new(State::Buffer(vec![record("queued".into())])),
-                threshold: LevelFilter::Info,
                 bus,
             };
 

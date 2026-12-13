@@ -58,6 +58,11 @@ fn model_help() -> String {
 
 #[derive(Subcommand)]
 enum Cmds {
+    /// Query or change the running daemon's log level.
+    LogLevel {
+        /// New daemon log level; omit to query the current level.
+        level: Option<String>,
+    },
     /// Start a definition as a detached background gremlin.
     Launch {
         /// Gremlin definition: a bare name (resolved under .gremlins/) or a path.
@@ -310,6 +315,8 @@ async fn start_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 
 #[cfg(test)]
 mod copilot_cli_tests;
+#[cfg(test)]
+mod log_level_cli_tests;
 
 async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
     if matches!(&cli.command, Some(Cmds::Serve { .. })) {
@@ -388,6 +395,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
         Some(Cmds::Bundle { definition }) => bundle(&definition).await,
         Some(Cmds::Serve { lock_fd }) => serve_daemon(lock_fd).await,
         Some(Cmds::Version) => version_cmd().await,
+        Some(Cmds::LogLevel { level }) => log_level_cmd(level).await,
         Some(Cmds::ListModels { backend }) => list_models_cmd(&backend).await,
         Some(Cmds::Auth { command }) => match command {
             AuthCmds::ChatGpt {
@@ -424,9 +432,31 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 // Socket helpers
 // ---------------------------------------------------------------------------
 
-/// Send a request to the executor and return the response.
-///
-/// Checks CLI/daemon version match before dispatching the caller's request.
+async fn log_level_cmd(level: Option<String>) -> Result<(), String> {
+    config::init_global().map_err(|e| e.to_string())?;
+    let is_set = level.is_some();
+    let response = executor_request(SessionRequest::LogLevel { level }).await?;
+    println!("{}", log_level_output(&response, is_set)?);
+    Ok(())
+}
+
+fn log_level_output(response: &serde_json::Value, is_set: bool) -> Result<String, String> {
+    check_error(response)?;
+    let level = response["level"]
+        .as_str()
+        .ok_or("missing daemon log level in response")?;
+    if is_set {
+        let previous = response["previous"]
+            .as_str()
+            .ok_or("missing previous daemon log level in response")?;
+        Ok(format!("daemon log level: {previous} -> {level}"))
+    } else {
+        Ok(format!("daemon log level: {level}"))
+    }
+}
+
+/// Send a request after checking the CLI/daemon version match.
+/// Returns the daemon response; callers must check it for errors.
 async fn executor_request(request: SessionRequest) -> Result<serde_json::Value, String> {
     let session = spawn::ensure_executor().await?;
     let result = session.execute(request).await;
@@ -619,8 +649,19 @@ async fn status_external(args: &[OsString]) -> Result<(), String> {
 
 /// Known subcommand names (including hidden `serve`).
 const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "launch", "ls", "info", "stop", "resume", "log", "debug", "clean", "rm", "land", "auth",
+    "launch",
+    "ls",
+    "info",
+    "stop",
+    "resume",
+    "log",
+    "debug",
+    "clean",
+    "rm",
+    "land",
+    "auth",
     "serve",
+    "log-level",
 ];
 
 /// If `arg` looks like a mistyped subcommand, return the closest match by

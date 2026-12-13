@@ -9,6 +9,7 @@ use crate::executor::supervisor::{chat, session_task::spawn_session_task, Cancel
 use serde_json::json;
 
 struct Fixture {
+    run_id: String,
     registry: Arc<RunRegistry>,
     inputs: InputRegistry,
     _gremlin: crate::executor::gremlin::Gremlin,
@@ -17,8 +18,9 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let run_id = format!("owner-{}", uuid::Uuid::new_v4());
         let gremlin = chat::create_chat_gremlin(
-            "owner",
+            &run_id,
             &ModelURI::parse("cmd/echo").unwrap(),
             "helpful",
             dir.path(),
@@ -31,16 +33,17 @@ impl Fixture {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let gremlin = registry
-            .register_chat_gremlin("owner".into(), gremlin, CancelToken::new())
+            .register_chat_gremlin(run_id.clone(), gremlin, CancelToken::new())
             .await;
         let inputs = InputRegistry::default();
         registry
-            .get_run_interactive("owner")
+            .get_run_interactive(&run_id)
             .await
             .unwrap()
             .0
             .set_input_registry(inputs.clone());
         Self {
+            run_id,
             registry,
             inputs,
             _gremlin: gremlin,
@@ -50,7 +53,7 @@ impl Fixture {
     fn inbox(&self) -> (InputReceiver, Arc<InputRevoker>) {
         self.inputs.register_with_nonce(
             ExecutionIdentity {
-                run_id: "owner".into(),
+                run_id: self.run_id.clone(),
                 stage_name: "build".into(),
                 stage_run_id: "execution".into(),
             },
@@ -60,11 +63,11 @@ impl Fixture {
     }
     fn claim(&self) -> crate::executor::supervisor::run_registry::ControllerClaim {
         self.registry
-            .claim_controller("owner", "execution")
+            .claim_controller(&self.run_id, "execution")
             .unwrap()
     }
     fn request(&self) -> Value {
-        json!({"op":"input", "target":"r:owner:s:build:x:execution", "nonce":7, "req_id":"bind"})
+        json!({"op":"input", "target":format!("r:{}:s:build:x:execution", self.run_id), "nonce":7, "req_id":"bind"})
     }
 }
 
@@ -313,7 +316,7 @@ async fn detach_releases_controller_before_original_receipt_settles() {
     });
     assert_eq!(
         frames.recv().await.unwrap(),
-        json!({"type":"input_bound", "target":"r:owner:s:build:x:execution", "req_id":"bind"})
+        json!({"type":"input_bound", "target":fixture.request()["target"], "req_id":"bind"})
     );
     for command in [
         json!({"cmd":"message","req_id":"fix","text":"correct"}),

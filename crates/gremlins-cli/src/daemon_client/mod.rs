@@ -59,6 +59,9 @@ pub(crate) enum SessionEvent {
 }
 pub(crate) enum SessionRequest {
     Version,
+    LogLevel {
+        level: Option<String>,
+    },
     CliStatus {
         id: String,
     },
@@ -447,6 +450,13 @@ impl DaemonSession {
             }
             SessionRequest::Version => {
                 return self.transport.request(true, json!({"op":"version"})).await
+            }
+            SessionRequest::LogLevel { level } => {
+                let mut request = json!({"op":"log_level"});
+                if let Some(level) = level {
+                    request["level"] = json!(level);
+                }
+                (true, request)
             }
             SessionRequest::Snapshot { id } => (true, json!({"op":"snapshot","id":id})),
             SessionRequest::ResumeWithOptions { id, stage, model } => {

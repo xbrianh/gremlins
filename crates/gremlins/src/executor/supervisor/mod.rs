@@ -342,6 +342,8 @@ pub(crate) async fn dispatch_op(
         "artifact" => handle_artifact(request, registry).await,
         "snapshot" => handle_snapshot(request, registry).await,
         "model" => handle_model(request).await,
+        "log_level" => crate::executor::daemon_log_level::apply(request)
+            .map_or_else(|message| error_response(&message), ok_response),
         _ => error_response(&format!("unknown op: {op:?}")),
     };
     let _ = writer.write_json_line(&resp).await;

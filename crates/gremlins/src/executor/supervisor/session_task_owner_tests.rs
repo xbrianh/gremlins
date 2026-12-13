@@ -10,7 +10,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
-        let id = registry.reserve_chat_id().await;
+        let id = registry.reserve_chat_id().await.unwrap();
         let gremlin = create_chat_gremlin(
             &id,
             &ModelURI::parse("cmd/echo").unwrap(),
@@ -233,12 +233,13 @@ async fn nested_stage_input_requires_exact_path() {
 
 #[tokio::test]
 async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
+    let _sandbox = crate::test_support::Sandbox::new();
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let mut state = SessionState::new("sess-model-owner".into());
     assert_eq!(state.session_chat_model(&registry).await, None);
-    let id = registry.reserve_chat_id().await;
+    let id = registry.reserve_chat_id().await.unwrap();
     let live = create_chat_gremlin(
         &id,
         &ModelURI::parse("cmd/echo").unwrap(),
@@ -256,7 +257,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let live = registry
         .register_chat_gremlin(id.clone(), live, CancelToken::new())
         .await;
-    let parked_id = registry.reserve_chat_id().await;
+    let parked_id = registry.reserve_chat_id().await.unwrap();
     let parked = create_chat_gremlin(
         &parked_id,
         &ModelURI::parse("cmd/echo").unwrap(),
@@ -314,7 +315,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
         registry.clone(),
         None,
     );
-    let id = registry.reserve_chat_id().await;
+    let id = registry.reserve_chat_id().await.unwrap();
     assert!(session.reserve_chat_run_id(&id).await);
     let gremlin = create_chat_gremlin(
         &id,
