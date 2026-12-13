@@ -503,6 +503,10 @@ model-profiles:
       Implement: profile/worker
   worker:
     model: cmd/worker
+  broken:
+    model: cmd/echo
+    task-models:
+      Scout: profile/missing
 default-task-models:
   Implement: cmd/global
   Scout: cmd/scout
@@ -548,6 +552,15 @@ default-task-models:
     }))
     .await;
     assert_eq!(missing["type"], "error");
+    assert_eq!(std::fs::read(&override_path).unwrap(), saved);
+    assert_eq!(handle_model(&serde_json::json!({"op": "model"})).await, set);
+
+    let broken = handle_model(&serde_json::json!({
+        "op": "model", "model": "profile/broken"
+    }))
+    .await;
+    assert_eq!(broken["type"], "error");
+    assert!(broken["message"].as_str().unwrap().contains("missing"));
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
     assert_eq!(handle_model(&serde_json::json!({"op": "model"})).await, set);
 

@@ -245,3 +245,109 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
     assert!(format!("{:?}", scout.requests()[0]).contains("profile scout request"));
     session.teardown(true).await;
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn removed_global_scout_model_is_not_restored_on_reused_chat_turn() {
+    use crate::clients::client::install_test_backend;
+    use crate::config;
+    use crate::executor::supervisor::{
+        chat::handle_chat, rpc::ReplyWriter, run_registry::RunRegistry,
+        session_task::spawn_session_task,
+    };
+    use crate::test_support::Sandbox;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let parent_spec = format!("openai/chat-parent-{suffix}");
+    let scout_spec = format!("openai/chat-scout-{suffix}");
+    let sandbox = Sandbox::with_config(Some(&format!(
+        "tui-model: {parent_spec}\ndefault-task-models:\n  Scout: {scout_spec}\n"
+    )));
+    let parent = named_mock(
+        "chat-parent",
+        [
+            scripted_turn([task_call("scout-profile", "Scout", "profile scout request")]),
+            reply_turn("profile complete", "done"),
+            scripted_turn([task_call("scout-reused", "Scout", "reused scout request")]),
+            reply_turn("inherited reused scout", "scout done"),
+            reply_turn("reused complete", "done"),
+        ],
+    );
+    let scout = named_mock(
+        "profile-scout",
+        [reply_turn("distinct profile scout", "scout done")],
+    );
+    for (spec, script) in [(&parent_spec, &parent), (&scout_spec, &scout)] {
+        install_test_backend(
+            &crate::model_uri::ModelURI::parse(spec).unwrap().to_string(),
+            Arc::new(ChatScriptBackend(script.clone())),
+        );
+    }
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+    let mut chat_id = None;
+
+    for (index, expected_requests) in [2, 5].into_iter().enumerate() {
+        if index == 1 {
+            std::fs::write(
+                sandbox.join("config/settings.yaml"),
+                format!("tui-model: {parent_spec}\n"),
+            )
+            .unwrap();
+            config::init_global().unwrap();
+        }
+        handle_chat(
+            &json!({"text": format!("turn {index}"), "turn": format!("turn-{index}"), "project_root": sandbox.path()}),
+            &writer, &registry, &session,
+        ).await;
+        let reply: serde_json::Value =
+            serde_json::from_str(&replies.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["type"], "ok", "{reply}");
+        let id = reply["chat_run_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            chat_id.get_or_insert(id.clone()),
+            &id,
+            "chat identity must survive reuse"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if parent.requests().len() >= expected_requests && session.is_idle_for_chat().await
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scripted chat turn must finish");
+        assert_eq!(parent.requests().len(), expected_requests);
+        assert_eq!(
+            scout.requests().len(),
+            1,
+            "removed global Scout must not be restored from cached chat defaults"
+        );
+    }
+    let requests = parent.requests();
+    for (index, marker) in [(1, "distinct profile scout"), (4, "inherited reused scout")] {
+        assert!(
+            request_tool_results(&requests[index])
+                .iter()
+                .any(|result| result.contains(marker)),
+            "missing child result {marker}"
+        );
+    }
+    assert!(format!("{:?}", scout.requests()[0]).contains("profile scout request"));
+    session.teardown(true).await;
+}

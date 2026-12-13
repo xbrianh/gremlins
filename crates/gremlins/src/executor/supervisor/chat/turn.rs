@@ -296,6 +296,9 @@ async fn run_turn(
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
     let definition_checkpoint = gremlin.definition.clone_box();
+    // The request supplies the complete task map, including current global
+    // defaults. Do not merge defaults cached when this chat was created.
+    gremlin.runtime_config.default_task_models = None;
     // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
     // the agent stage on demand.
     gremlin

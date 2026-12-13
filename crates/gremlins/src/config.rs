@@ -962,20 +962,24 @@ pub(crate) fn resolve_tui_chat_model(config: &Config) -> Result<Option<TuiChatMo
         if spec.trim().is_empty() {
             continue;
         }
-        let resolved = resolve_model_reference(&spec, config)?;
-        let profile = profile_name(&spec);
-        let profile_tasks = profile
-            .and_then(|name| config.model_profiles().get(name))
-            .and_then(|profile| profile.task_models.as_ref());
-        let task_models = merge_task_models(profile_tasks, config.default_task_models(), config)?;
-        return Ok(Some((
-            source,
-            resolved,
-            task_models,
-            profile.map(String::from),
-        )));
+        return resolve_tui_model_spec(source, &spec, config).map(Some);
     }
     Ok(None)
+}
+
+/// Resolve a candidate TUI selection without reading or changing the persisted override.
+pub(crate) fn resolve_tui_model_spec(
+    source: TuiModelLayer,
+    spec: &str,
+    config: &Config,
+) -> Result<TuiChatModel, String> {
+    let resolved = resolve_model_reference(spec, config)?;
+    let profile = profile_name(spec);
+    let profile_tasks = profile
+        .and_then(|name| config.model_profiles().get(name))
+        .and_then(|profile| profile.task_models.as_ref());
+    let task_models = merge_task_models(profile_tasks, config.default_task_models(), config)?;
+    Ok((source, resolved, task_models, profile.map(String::from)))
 }
 
 /// Extract a profile name from a `profile/<name>` model reference.

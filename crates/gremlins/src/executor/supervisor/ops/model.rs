@@ -36,10 +36,11 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
             return error_response("missing 'model' field");
         }
 
-        let resolved = match config::resolve_model_reference(spec, &cfg) {
-            Ok(resolved) => resolved,
-            Err(e) => return error_response(&format!("invalid model: {e}")),
-        };
+        let (_, resolved, _, _) =
+            match config::resolve_tui_model_spec(config::TuiModelLayer::Override, spec, &cfg) {
+                Ok(selection) => selection,
+                Err(e) => return error_response(&format!("invalid model: {e}")),
+            };
         if let Err(e) = LlmClient::parse(&resolved) {
             return error_response(&format!("invalid model spec {resolved:?}: {e}"));
         }
