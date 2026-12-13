@@ -31,6 +31,22 @@ impl PendingPrompt {
         messages
     }
 
+    pub(crate) fn after_tools(results: Vec<Message>) -> Self {
+        let mut results = results.into_iter();
+        let Some(mut prompt) = results.next() else {
+            return Self::new(Self::continuation());
+        };
+        if let Message::User { content } = &mut prompt {
+            for result in results {
+                if let Message::User { content: blocks } = result {
+                    content.extend(blocks);
+                }
+            }
+            content.push(UserContent::text("Continue."));
+        }
+        Self::new(prompt)
+    }
+
     pub(crate) fn commit(&mut self, history: &mut Vec<Message>, response: Message) {
         history.push(self.0.take().unwrap_or_else(Self::continuation));
         history.push(response);
@@ -469,8 +485,7 @@ impl Conversation for ConversationStub {
     }
 
     fn finish_turn(&mut self, results: Vec<rig_core::completion::Message>) {
-        self.history.extend(results);
-        self.set_next_prompt("Continue.");
+        self.next_prompt = PendingPrompt::after_tools(results);
     }
 
     fn record_interrupted_response(&mut self, text: String, reasoning: &[Reasoning]) {

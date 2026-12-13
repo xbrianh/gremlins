@@ -362,8 +362,7 @@ impl Conversation for StandardConversation {
     }
 
     fn finish_turn(&mut self, results: Vec<Message>) {
-        self.history.extend(results);
-        self.set_next_prompt("Continue.");
+        self.next_prompt = PendingPrompt::after_tools(results);
     }
 
     fn record_interrupted_response(&mut self, text: String, reasoning: &[Reasoning]) {
