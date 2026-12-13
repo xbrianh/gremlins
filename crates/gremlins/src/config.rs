@@ -926,7 +926,12 @@ impl TuiModelLayer {
     }
 }
 
-pub(crate) type TuiChatModel = (TuiModelLayer, String, Option<IndexMap<String, String>>);
+pub(crate) type TuiChatModel = (
+    TuiModelLayer,
+    String,
+    Option<IndexMap<String, String>>,
+    Option<String>,
+);
 
 /// Resolve the model used by the TUI chat and by `/model`.
 ///
@@ -934,8 +939,9 @@ pub(crate) type TuiChatModel = (TuiModelLayer, String, Option<IndexMap<String, S
 /// (settings.yaml), with each chosen value run through profile resolution.
 /// Empty strings are filtered on load for both settings keys and here for the
 /// override. This function deliberately does **not** mutate
-/// [`Config::default_model`]. Returns the layer, concrete model, and effective
-/// task-model map: profile entries override global defaults at every layer.
+/// [`Config::default_model`]. Returns the layer, concrete model, effective
+/// task-model map, and profile name from the same selected spec. Profile task
+/// entries override global defaults at every layer.
 pub(crate) fn resolve_tui_chat_model(config: &Config) -> Result<Option<TuiChatModel>, String> {
     let override_spec = load_tui_model_override()?;
     let layers = [
@@ -957,11 +963,17 @@ pub(crate) fn resolve_tui_chat_model(config: &Config) -> Result<Option<TuiChatMo
             continue;
         }
         let resolved = resolve_model_reference(&spec, config)?;
-        let profile_tasks = profile_name(&spec)
+        let profile = profile_name(&spec);
+        let profile_tasks = profile
             .and_then(|name| config.model_profiles().get(name))
             .and_then(|profile| profile.task_models.as_ref());
         let task_models = merge_task_models(profile_tasks, config.default_task_models(), config)?;
-        return Ok(Some((source, resolved, task_models)));
+        return Ok(Some((
+            source,
+            resolved,
+            task_models,
+            profile.map(String::from),
+        )));
     }
     Ok(None)
 }
@@ -1658,21 +1670,24 @@ model-profiles:
         let cfg = Config::load().unwrap();
 
         // No override: tui-model beats default-model.
-        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
         assert_eq!(spec, "cmd/tui");
 
         // A written override wins over both settings layers.
         write_tui_model_override("cmd/override").unwrap();
-        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::Override);
         assert_eq!(spec, "cmd/override");
 
         // Clearing the override restores the settings precedence.
         clear_tui_model_override().unwrap();
-        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
         assert_eq!(spec, "cmd/tui");
@@ -1683,7 +1698,8 @@ model-profiles:
         let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
         let cfg = Config::load().unwrap();
 
-        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile, None);
         assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::DefaultModel);
         assert_eq!(spec, "cmd/default");
@@ -1727,7 +1743,8 @@ default-task-models:
                     );
                 }
             }
-            let (source, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            assert_eq!(profile.as_deref(), Some("chat"));
             assert_eq!(source, layer);
             assert_eq!(model, "cmd/chat");
             assert_eq!(tasks.as_ref(), Some(&expected));
@@ -1757,7 +1774,8 @@ default-task-models:
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("cmd/default".to_string()),
                 TuiModelLayer::Override => write_tui_model_override("cmd/default").unwrap(),
             }
-            let (source, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            let (source, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            assert_eq!(profile, None);
             assert_eq!(source, layer);
             assert_eq!(model, "cmd/default");
             assert_eq!(
@@ -1778,19 +1796,22 @@ default-task-models:
             ("Implement".to_string(), "openai/i".to_string()),
         ]);
         write_tui_model_override("profile/fast").unwrap();
-        let (layer, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile.as_deref(), Some("fast"));
         assert_eq!(layer, TuiModelLayer::Override);
         assert_eq!(model, "openai/a");
         assert_eq!(tasks, Some(profile_tasks.clone()));
 
         clear_tui_model_override().unwrap();
-        let (layer, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (layer, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile.as_deref(), Some("fast"));
         assert_eq!(layer, TuiModelLayer::TuiModel);
         assert_eq!(model, "openai/a");
         assert_eq!(tasks, Some(profile_tasks));
 
         write_tui_model_override("openai/concrete").unwrap();
-        let (_, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (_, model, tasks, profile) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(profile, None);
         assert_eq!(model, "openai/concrete");
         assert_eq!(
             tasks,

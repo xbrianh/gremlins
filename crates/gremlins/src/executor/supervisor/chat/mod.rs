@@ -200,7 +200,7 @@ pub(crate) async fn handle_chat(
     //    `ModelURI` shape check remains before the spec goes into the
     //    per-turn chat definition.
     let (chat_model, task_models) = match config::resolve_tui_chat_model(&cfg) {
-        Ok(Some((_source, spec, task_models))) => match ModelURI::parse(&spec) {
+        Ok(Some((_source, spec, task_models, _profile))) => match ModelURI::parse(&spec) {
             Ok(uri) => (uri, task_models),
             Err(e) => {
                 let resp = error_response(&format!("invalid chat model {spec:?}: {e}"));

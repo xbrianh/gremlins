@@ -49,23 +49,12 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
     }
 
     match config::resolve_tui_chat_model(&cfg) {
-        Ok(Some((source, spec, task_models))) => {
-            let raw_spec = match source {
-                config::TuiModelLayer::Override => match config::load_tui_model_override() {
-                    Ok(spec) => spec,
-                    Err(e) => return error_response(&e),
-                },
-                config::TuiModelLayer::TuiModel => cfg.tui_model().map(String::from),
-                config::TuiModelLayer::DefaultModel => cfg.default_model().map(String::from),
-            };
-            let profile = raw_spec.as_deref().and_then(config::profile_name);
-            ok_response(serde_json::json!({
-                "model": spec,
-                "source": source.as_str(),
-                "profile": profile,
-                "task_models": task_models,
-            }))
-        }
+        Ok(Some((source, spec, task_models, profile))) => ok_response(serde_json::json!({
+            "model": spec,
+            "source": source.as_str(),
+            "profile": profile,
+            "task_models": task_models,
+        })),
         Ok(None) => ok_response(serde_json::json!({
             "model": Value::Null,
             "source": Value::Null,
