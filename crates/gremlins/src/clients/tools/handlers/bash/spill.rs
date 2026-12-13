@@ -27,7 +27,7 @@ fn spill_path(dir: &Path, id: &str) -> PathBuf {
 }
 
 /// Resolve both spill components relative to directory handles, never through symlinks.
-fn create_spill(dir: &Path, name: &str) -> io::Result<File> {
+fn create_spill(dir: &Path, name: &CString) -> io::Result<(File, File)> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -48,7 +48,6 @@ fn create_spill(dir: &Path, name: &str) -> io::Result<File> {
     }
     // SAFETY: openat returned a new, owned descriptor.
     let spill = unsafe { File::from_raw_fd(fd) };
-    let name = CString::new(name)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: spill is live and name is NUL-terminated; mode accompanies O_CREAT.
     let fd = unsafe { libc::openat(spill.as_raw_fd(), name.as_ptr(), flags, 0o600) };
@@ -56,7 +55,7 @@ fn create_spill(dir: &Path, name: &str) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: openat returned a new, owned descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    Ok((spill, unsafe { File::from_raw_fd(fd) }))
 }
 
 async fn write_spill(dir: &Path, path: &Path, body: &str) -> io::Result<PathBuf> {
@@ -64,9 +63,22 @@ async fn write_spill(dir: &Path, path: &Path, body: &str) -> io::Result<PathBuf>
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid spill filename"))?;
-    let mut file = tokio::fs::File::from_std(create_spill(dir, name)?);
-    file.write_all(body.as_bytes()).await?;
-    file.flush().await?;
+    let name = CString::new(name)?;
+    let (spill_dir, file) = create_spill(dir, &name)?;
+    let mut file = tokio::fs::File::from_std(file);
+    let written = async {
+        file.write_all(body.as_bytes()).await?;
+        file.flush().await
+    }
+    .await;
+    if let Err(error) = written {
+        drop(file);
+        // Remove the partial file relative to the already-opened spill
+        // directory so a failed (e.g. ENOSPC) spill does not keep the disk full.
+        // SAFETY: spill_dir is live and name is NUL-terminated.
+        unsafe { libc::unlinkat(spill_dir.as_raw_fd(), name.as_ptr(), 0) };
+        return Err(error);
+    }
     Ok(path.to_path_buf())
 }
 
@@ -112,6 +124,16 @@ fn format_fallback(prefix: &str, body: &str, cap: usize) -> String {
     truncate_with_marker(&excerpt, cap, &marker)
 }
 
+/// Cap a result that is never spilled (timeouts, spawn/read errors).
+pub(super) fn cap_plain(text: String) -> String {
+    let cap = crate::config::max_tool_output_bytes();
+    if cap == 0 || text.len() as u64 <= cap {
+        return text;
+    }
+    let cap = cap as usize;
+    format_fallback("", &text, cap)
+}
+
 pub(super) async fn finalize_output(
     artifact_dir: Option<&Path>,
     id: &str,
@@ -132,7 +154,10 @@ pub(super) async fn finalize_output(
         };
     }
     let cap = cap as usize;
-    if let Some(dir) = artifact_dir {
+    // Absolutize against the harness cwd (where the file is created) so the
+    // advertised path is readable regardless of the tool's `cwd`.
+    let artifact_dir = artifact_dir.and_then(|dir| std::path::absolute(dir).ok());
+    if let Some(dir) = artifact_dir.as_deref() {
         let base = spill_path(dir, id);
         let mut path = base.clone();
         for _ in 0..16 {

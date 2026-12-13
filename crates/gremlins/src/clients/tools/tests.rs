@@ -668,6 +668,7 @@ async fn bash_interleaved_stdout_stderr_preserves_stdout_then_stderr() {
 
 #[tokio::test]
 async fn bash_timeout_kills_slow_command() {
+    let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
     let args = serde_json::json!({"command": "sleep 10", "timeout": 1}).to_string();
@@ -676,8 +677,45 @@ async fn bash_timeout_kills_slow_command() {
 }
 
 #[tokio::test]
+async fn bash_timeout_result_honors_output_cap() {
+    let _env = EnvGuard::lock();
+    let dir = tmp();
+    let c = ctx(&dir);
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
+    let args = serde_json::json!({"command": "sleep 10", "timeout": 1}).to_string();
+    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
+    std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
+    assert!(out.len() <= 5, "{out:?}");
+}
+
+#[tokio::test]
+async fn bash_spill_relative_artifact_dir_hint_is_absolute() {
+    let _env = EnvGuard::lock();
+    let worktree = tempfile::tempdir().unwrap();
+    let mut c = ctx(worktree.path());
+    let rel = format!("target/spill-rel-test-{}", uuid::Uuid::new_v4());
+    std::fs::create_dir_all(&rel).unwrap();
+    c.artifact_dir = Some(std::path::PathBuf::from(&rel));
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
+    let args = serde_json::json!({"command": "head -c 4000 /dev/zero | tr '\\0' x"}).to_string();
+    let (result, _) = bash_invoke(&c, &args, "rel-id").await;
+    std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
+    let _ = std::fs::remove_dir_all(&rel);
+    let hint = result.lines().next().unwrap();
+    let path = hint
+        .split(" saved to ")
+        .nth(1)
+        .unwrap()
+        .split(" — ")
+        .next()
+        .unwrap();
+    assert!(std::path::Path::new(path).is_absolute(), "{hint}");
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn bash_timeout_kills_descendant_process_group() {
+    let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
     let child_pid = dir.join("child.pid");
@@ -721,6 +759,7 @@ async fn bash_timeout_kills_descendant_process_group() {
 
 #[tokio::test]
 async fn bash_timeout_zero_is_clamped() {
+    let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
     let args = serde_json::json!({"command": "echo ok", "timeout": 0}).to_string();

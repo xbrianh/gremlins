@@ -274,6 +274,16 @@ pub(crate) async fn bash_invoke(
     args_json: &str,
     id: &str,
 ) -> (String, Option<i32>) {
+    match run_bash(ctx, args_json, id).await {
+        // Completed runs are capped (and spilled) inside `run_bash`.
+        (text, Some(code)) => (text, Some(code)),
+        // Timeouts and errors bypass spilling but must still honor the cap,
+        // since dispatch-level capping is disabled for Bash.
+        (text, None) => (spill::cap_plain(text), None),
+    }
+}
+
+async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> (String, Option<i32>) {
     let args = match parse_args(args_json) {
         Ok(v) => v,
         Err(e) => return (e, None),
