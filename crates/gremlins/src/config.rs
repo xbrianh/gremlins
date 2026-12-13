@@ -798,7 +798,8 @@ fn tui_model_override_path() -> PathBuf {
 }
 
 /// One `tui.json` override file. This file is written by the supervisor's
-/// `/model` op and is never hand-managed by the operator.
+/// `/model` op and is never hand-managed by the operator. The model may be a
+/// concrete provider/model spec or a `profile/<name>` reference.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TuiModelOverrideFile {
@@ -851,11 +852,10 @@ pub(crate) fn load_tui_model_override() -> Result<Option<String>, String> {
     }
 }
 
-/// Atomically persist a resolved concrete model spec to `tui.json`.
+/// Atomically persist a model spec or profile reference to `tui.json`.
 ///
-/// The daemon resolves and validates a spec before calling this, so the file
-/// always carries a concrete provider/model string rather than a profile
-/// reference.
+/// The daemon resolves and validates a spec before calling this, but preserves
+/// profile references so their task-model defaults remain available.
 pub(crate) fn write_tui_model_override(spec: &str) -> Result<(), String> {
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
@@ -926,16 +926,17 @@ impl TuiModelLayer {
     }
 }
 
+pub(crate) type TuiChatModel = (TuiModelLayer, String, Option<IndexMap<String, String>>);
+
 /// Resolve the model used by the TUI chat and by `/model`.
 ///
 /// Precedence is `tui.json` → `tui-model` (settings.yaml) → `default-model`
 /// (settings.yaml), with each chosen value run through profile resolution.
 /// Empty strings are filtered on load for both settings keys and here for the
 /// override. This function deliberately does **not** mutate
-/// [`Config::default_model`].
-pub(crate) fn resolve_tui_chat_model(
-    config: &Config,
-) -> Result<Option<(TuiModelLayer, String)>, String> {
+/// [`Config::default_model`]. Returns the layer, concrete model, and effective
+/// task-model map: profile entries override global defaults at every layer.
+pub(crate) fn resolve_tui_chat_model(config: &Config) -> Result<Option<TuiChatModel>, String> {
     let override_spec = load_tui_model_override()?;
     let layers = [
         (TuiModelLayer::Override, override_spec),
@@ -955,7 +956,12 @@ pub(crate) fn resolve_tui_chat_model(
         if spec.trim().is_empty() {
             continue;
         }
-        return resolve_model_reference(&spec, config).map(|resolved| Some((source, resolved)));
+        let resolved = resolve_model_reference(&spec, config)?;
+        let profile_tasks = profile_name(&spec)
+            .and_then(|name| config.model_profiles().get(name))
+            .and_then(|profile| profile.task_models.as_ref());
+        let task_models = merge_task_models(profile_tasks, config.default_task_models(), config)?;
+        return Ok(Some((source, resolved, task_models)));
     }
     Ok(None)
 }
@@ -1652,19 +1658,22 @@ model-profiles:
         let cfg = Config::load().unwrap();
 
         // No override: tui-model beats default-model.
-        let (source, spec) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
         assert_eq!(spec, "cmd/tui");
 
         // A written override wins over both settings layers.
         write_tui_model_override("cmd/override").unwrap();
-        let (source, spec) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::Override);
         assert_eq!(spec, "cmd/override");
 
         // Clearing the override restores the settings precedence.
         clear_tui_model_override().unwrap();
-        let (source, spec) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::TuiModel);
         assert_eq!(spec, "cmd/tui");
     }
@@ -1674,9 +1683,154 @@ model-profiles:
         let _sandbox = Sandbox::with_config(Some(r#"default-model: "cmd/default""#));
         let cfg = Config::load().unwrap();
 
-        let (source, spec) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        let (source, spec, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(tasks, None);
         assert_eq!(source, TuiModelLayer::DefaultModel);
         assert_eq!(spec, "cmd/default");
+    }
+
+    #[test]
+    fn test_resolve_tui_chat_model_profile_tasks_at_every_layer() {
+        let _sandbox = Sandbox::with_config(Some(
+            r#"default-model: profile/chat
+model-profiles:
+  chat:
+    model: cmd/chat
+    task-models:
+      Implement: profile/worker
+  worker:
+    model: cmd/worker
+default-task-models:
+  Implement: cmd/global
+  Scout: profile/worker
+"#,
+        ));
+        let mut cfg = Config::load().unwrap();
+        let expected = IndexMap::from([
+            ("Implement".to_string(), "cmd/worker".to_string()),
+            ("Scout".to_string(), "cmd/worker".to_string()),
+        ]);
+
+        for layer in [
+            TuiModelLayer::DefaultModel,
+            TuiModelLayer::TuiModel,
+            TuiModelLayer::Override,
+        ] {
+            match layer {
+                TuiModelLayer::DefaultModel => {}
+                TuiModelLayer::TuiModel => cfg.tui_model = Some("profile/chat".to_string()),
+                TuiModelLayer::Override => {
+                    write_tui_model_override("profile/chat").unwrap();
+                    assert_eq!(
+                        load_tui_model_override().unwrap().as_deref(),
+                        Some("profile/chat")
+                    );
+                }
+            }
+            let (source, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            assert_eq!(source, layer);
+            assert_eq!(model, "cmd/chat");
+            assert_eq!(tasks.as_ref(), Some(&expected));
+            assert_eq!(cfg.default_model(), Some("profile/chat"));
+        }
+    }
+
+    #[test]
+    fn test_resolve_tui_chat_model_concrete_uses_global_tasks_at_every_layer() {
+        let _sandbox = Sandbox::with_config(Some(
+            r#"default-model: cmd/default
+model-profiles:
+  worker:
+    model: cmd/worker
+default-task-models:
+  Implement: profile/worker
+"#,
+        ));
+        let mut cfg = Config::load().unwrap();
+        for layer in [
+            TuiModelLayer::DefaultModel,
+            TuiModelLayer::TuiModel,
+            TuiModelLayer::Override,
+        ] {
+            match layer {
+                TuiModelLayer::DefaultModel => {}
+                TuiModelLayer::TuiModel => cfg.tui_model = Some("cmd/default".to_string()),
+                TuiModelLayer::Override => write_tui_model_override("cmd/default").unwrap(),
+            }
+            let (source, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+            assert_eq!(source, layer);
+            assert_eq!(model, "cmd/default");
+            assert_eq!(
+                tasks.unwrap(),
+                IndexMap::from([("Implement".to_string(), "cmd/worker".to_string())])
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_tui_chat_model_fast_profile_overrides_global_scout() {
+        let _sandbox = Sandbox::with_config(Some(
+            "tui-model: profile/fast\nmodel-profiles:\n  fast:\n    model: openai/a\n    task-models:\n      Scout: openai/s\ndefault-task-models:\n  Scout: openai/g\n  Implement: openai/i\n",
+        ));
+        let cfg = Config::load().unwrap();
+        let profile_tasks = IndexMap::from([
+            ("Scout".to_string(), "openai/s".to_string()),
+            ("Implement".to_string(), "openai/i".to_string()),
+        ]);
+        write_tui_model_override("profile/fast").unwrap();
+        let (layer, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(layer, TuiModelLayer::Override);
+        assert_eq!(model, "openai/a");
+        assert_eq!(tasks, Some(profile_tasks.clone()));
+
+        clear_tui_model_override().unwrap();
+        let (layer, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(layer, TuiModelLayer::TuiModel);
+        assert_eq!(model, "openai/a");
+        assert_eq!(tasks, Some(profile_tasks));
+
+        write_tui_model_override("openai/concrete").unwrap();
+        let (_, model, tasks) = resolve_tui_chat_model(&cfg).unwrap().unwrap();
+        assert_eq!(model, "openai/concrete");
+        assert_eq!(
+            tasks,
+            Some(IndexMap::from([
+                ("Scout".to_string(), "openai/g".to_string()),
+                ("Implement".to_string(), "openai/i".to_string()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_resolve_tui_chat_model_missing_profile_does_not_fall_back() {
+        let _sandbox =
+            Sandbox::with_config(Some("default-model: cmd/default\ntui-model: cmd/tui\n"));
+        let mut cfg = Config::load().unwrap();
+        write_tui_model_override("profile/missing").unwrap();
+        assert_eq!(
+            resolve_tui_chat_model(&cfg).unwrap_err(),
+            "unknown model profile \"missing\""
+        );
+        clear_tui_model_override().unwrap();
+        cfg.tui_model = Some("profile/missing".to_string());
+        assert!(resolve_tui_chat_model(&cfg).is_err());
+        cfg.tui_model = None;
+        cfg.default_model = Some("profile/missing".to_string());
+        assert!(resolve_tui_chat_model(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_resolve_tui_chat_model_missing_task_profile_is_an_error() {
+        let _sandbox = Sandbox::with_config(Some("default-model: cmd/default\n"));
+        let mut cfg = Config::load().unwrap();
+        cfg.default_task_models = Some(IndexMap::from([(
+            "Implement".to_string(),
+            "profile/missing".to_string(),
+        )]));
+        assert_eq!(
+            resolve_tui_chat_model(&cfg).unwrap_err(),
+            "unknown model profile \"missing\""
+        );
     }
 
     #[test]

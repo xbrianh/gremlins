@@ -30,6 +30,8 @@ pub(crate) struct PromptMsg {
     pub(crate) turn: Option<String>,
     /// The model to run this turn with.
     pub(crate) chat_model: ModelURI,
+    /// Effective delegation models resolved alongside this turn's chat model.
+    pub(crate) task_models: Option<indexmap::IndexMap<String, String>>,
     /// The base system prompt for this turn.
     pub(crate) system_prompt: String,
     /// The operator's project root.

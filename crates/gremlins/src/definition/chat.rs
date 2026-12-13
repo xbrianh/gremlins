@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 
 use crate::clients::client::ModelURI;
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
@@ -23,6 +24,14 @@ use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
 
 use super::{DefinitionError, ExecutorStage, GremlinDefinition};
+
+#[derive(Debug, Clone)]
+struct PendingTurn {
+    prompt: String,
+    model: ModelURI,
+    system_prompt: String,
+    task_models: Option<IndexMap<String, String>>,
+}
 
 /// A stage-factory definition for the persistent chat-session gremlin.
 ///
@@ -45,8 +54,8 @@ pub struct ChatDefinition {
     /// Zero-based turn counter. Incremented by [`next_stage`].
     turn: usize,
     /// Operator input queued by the supervisor, consumed by the next
-    /// `next_stage` call: `(prompt_text, model, system_prompt)`.
-    pending: Option<(String, ModelURI, String)>,
+    /// `next_stage` call.
+    pending: Option<PendingTurn>,
     /// Set when a soft interrupt ends the current turn. Cleared when the
     /// next `set_pending` call prepends the interrupt notice.
     interrupted: bool,
@@ -79,14 +88,25 @@ impl ChatDefinition {
     ///
     /// When the `interrupted` flag is set (from a preceding soft interrupt),
     /// an interrupt notice is prepended to the prompt and the flag is cleared.
-    pub fn set_pending(&mut self, prompt: &str, model: &ModelURI, system_prompt: &str) {
+    pub fn set_pending(
+        &mut self,
+        prompt: &str,
+        model: &ModelURI,
+        system_prompt: &str,
+        task_models: Option<IndexMap<String, String>>,
+    ) {
         let text = if self.interrupted {
             self.interrupted = false;
             format!("Your previous response was interrupted.\n\n{prompt}")
         } else {
             prompt.to_string()
         };
-        self.pending = Some((text, model.clone(), system_prompt.to_string()));
+        self.pending = Some(PendingTurn {
+            prompt: text,
+            model: model.clone(),
+            system_prompt: system_prompt.to_string(),
+            task_models,
+        });
     }
 
     /// Mark the definition as interrupted so the next [`set_pending`] call
@@ -200,7 +220,12 @@ impl GremlinDefinition for ChatDefinition {
     ///
     /// Returns [`ExecutorStage::Done`] when no prompt has been queued.
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError> {
-        let (prompt, model, system_prompt) = match self.pending.take() {
+        let PendingTurn {
+            prompt,
+            model,
+            system_prompt,
+            task_models,
+        } = match self.pending.take() {
             Some(p) => p,
             None => return Ok(ExecutorStage::Done),
         };
@@ -231,7 +256,7 @@ impl GremlinDefinition for ChatDefinition {
         Ok(ExecutorStage::Agent {
             stage: agent,
             model: Some(model),
-            task_models: None,
+            task_models,
         })
     }
 }
@@ -290,7 +315,7 @@ mod tests {
             model("openai/gpt-4"),
             "sys".into(),
         );
-        def.set_pending("hello", &model("openai/gpt-4"), "sys");
+        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
         let stage = def.next_stage().await.unwrap();
         assert_eq!(stage.name(), "chat-0001");
         assert_eq!(stage.stage_type(), "agent");
@@ -302,6 +327,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_models_are_consumed_and_reset_per_turn() {
+        let model = model("openai/gpt-4");
+        let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone(), "sys".into());
+        let tasks = IndexMap::from([("Scout".into(), "mock/scout".into())]);
+        def.set_pending("first", &model, "sys", Some(tasks.clone()));
+        let ExecutorStage::Agent { task_models, .. } = def.next_stage().await.unwrap() else {
+            panic!("expected agent stage");
+        };
+        assert_eq!(task_models, Some(tasks));
+        def.set_pending("second", &model, "sys", None);
+        let ExecutorStage::Agent { task_models, .. } = def.next_stage().await.unwrap() else {
+            panic!("expected agent stage");
+        };
+        assert_eq!(task_models, None);
+    }
+
+    #[tokio::test]
     async fn successive_turns_increment_counter() {
         let mut def = ChatDefinition::new(
             "chat".into(),
@@ -309,13 +351,13 @@ mod tests {
             model("openai/gpt-4"),
             "sys".into(),
         );
-        def.set_pending("turn 1", &model("openai/gpt-4"), "sys");
+        def.set_pending("turn 1", &model("openai/gpt-4"), "sys", None);
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0001");
 
-        def.set_pending("turn 2", &model("openai/gpt-4"), "sys");
+        def.set_pending("turn 2", &model("openai/gpt-4"), "sys", None);
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0002");
 
-        def.set_pending("turn 3", &model("openai/gpt-4"), "sys");
+        def.set_pending("turn 3", &model("openai/gpt-4"), "sys", None);
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0003");
     }
 
@@ -329,7 +371,7 @@ mod tests {
         );
         def.goto("chat-0003");
         // counter is now 3, so next stage is chat-0004
-        def.set_pending("turn 4", &model("openai/gpt-4"), "sys");
+        def.set_pending("turn 4", &model("openai/gpt-4"), "sys", None);
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0004");
     }
 
@@ -341,13 +383,13 @@ mod tests {
             model("openai/gpt-4"),
             "sys".into(),
         );
-        def.set_pending("t1", &model("openai/gpt-4"), "sys");
+        def.set_pending("t1", &model("openai/gpt-4"), "sys", None);
         let _ = def.next_stage().await.unwrap();
 
         def.goto("no-such-stage");
         assert!(def.is_at_start());
 
-        def.set_pending("t1 again", &model("openai/gpt-4"), "sys");
+        def.set_pending("t1 again", &model("openai/gpt-4"), "sys", None);
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0001");
     }
 
@@ -359,7 +401,7 @@ mod tests {
             model("openai/gpt-4"),
             "sys".into(),
         );
-        def.set_pending("hello", &model("openai/gpt-4"), "sys");
+        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
 
         let mut cloned: Box<dyn GremlinDefinition> = def.clone_box();
         // The clone should still have the pending prompt — verify by
@@ -433,7 +475,7 @@ mod tests {
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<ChatDefinition>())
             .expect("must downcast to ChatDefinition");
-        chat.set_pending("hello", &model("openai/gpt-4"), "sys");
+        chat.set_pending("hello", &model("openai/gpt-4"), "sys", None);
 
         // Now call next_stage() through the boxed trait — it must
         // consume the pending prompt and produce chat-0001.
@@ -457,7 +499,7 @@ mod tests {
             "sys".into(),
         );
         def.mark_interrupted();
-        def.set_pending("hello", &model("openai/gpt-4"), "sys");
+        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
 
         let stage = def.next_stage().await.unwrap();
         match stage {
@@ -479,7 +521,7 @@ mod tests {
         }
 
         // The flag is cleared; a second set_pending must not inject the notice.
-        def.set_pending("world", &model("openai/gpt-4"), "sys");
+        def.set_pending("world", &model("openai/gpt-4"), "sys", None);
         let stage = def.next_stage().await.unwrap();
         match stage {
             ExecutorStage::Agent { stage: agent, .. } => {
@@ -505,9 +547,9 @@ mod tests {
             model("openai/gpt-4"),
             "sys".into(),
         );
-        def.set_pending("hello", &model("openai/gpt-4"), "sys");
+        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
 
-        let (text, _, _) = def.pending.expect("pending must be set");
+        let PendingTurn { prompt: text, .. } = def.pending.expect("pending must be set");
         assert_eq!(text, "hello");
         assert!(
             !text.contains("interrupted"),
@@ -527,9 +569,9 @@ mod tests {
         );
         def.mark_interrupted();
         def.clear_interrupted();
-        def.set_pending("hello", &model("openai/gpt-4"), "sys");
+        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
 
-        let (text, _, _) = def.pending.expect("pending must be set");
+        let PendingTurn { prompt: text, .. } = def.pending.expect("pending must be set");
         assert_eq!(text, "hello");
         assert!(
             !text.contains("interrupted"),

@@ -499,6 +499,13 @@ tui-model: "cmd/tui"
 model-profiles:
   fast:
     model: cmd/echo
+    task-models:
+      Implement: profile/worker
+  worker:
+    model: cmd/worker
+default-task-models:
+  Implement: cmd/global
+  Scout: cmd/scout
 "#,
     ));
 
@@ -507,22 +514,82 @@ model-profiles:
     assert_eq!(show["model"], "cmd/tui");
     assert_eq!(show["source"], "tui-model");
 
-    let set = handle_model(&serde_json::json!({"op": "model", "model": "profile/fast"})).await;
+    assert_eq!(show["profile"], Value::Null);
+    assert_eq!(
+        show["task_models"],
+        serde_json::json!({
+            "Implement": "cmd/global", "Scout": "cmd/scout"
+        })
+    );
+
+    let set = handle_model(&serde_json::json!({"op": "model", "model": "  profile/fast  "})).await;
     assert_eq!(set.get("type").and_then(Value::as_str), Some("ok"));
     assert_eq!(set["model"], "cmd/echo");
     assert_eq!(set["source"], "tui.json");
+    assert_eq!(set["profile"], "fast");
+    assert_eq!(
+        set["task_models"],
+        serde_json::json!({
+            "Implement": "cmd/worker", "Scout": "cmd/scout"
+        })
+    );
+    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
+    let saved = std::fs::read(&override_path).unwrap();
+    let persisted: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(persisted["model"], "profile/fast");
 
     let show_after_set = handle_model(&serde_json::json!({"op": "model"})).await;
     assert_eq!(show_after_set["model"], "cmd/echo");
-    assert_eq!(show_after_set["source"], "tui.json");
+    assert_eq!(show_after_set, set);
+    assert_eq!(std::fs::read(&override_path).unwrap(), saved);
+
+    let missing = handle_model(&serde_json::json!({
+        "op": "model", "model": "profile/missing"
+    }))
+    .await;
+    assert_eq!(missing["type"], "error");
+    assert_eq!(std::fs::read(&override_path).unwrap(), saved);
+    assert_eq!(handle_model(&serde_json::json!({"op": "model"})).await, set);
 
     let clear = handle_model(&serde_json::json!({"op": "model", "clear": true})).await;
     assert_eq!(clear.get("type").and_then(Value::as_str), Some("ok"));
     assert_eq!(clear["model"], "cmd/tui");
     assert_eq!(clear["source"], "tui-model");
+    assert_eq!(clear["profile"], Value::Null);
+    assert_eq!(clear["task_models"], show["task_models"]);
 
     let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
     assert!(!override_path.exists());
+}
+
+#[tokio::test]
+async fn model_op_reports_profile_from_winning_settings_layer() {
+    for (settings, source) in [
+        ("default-model: profile/fast\n", "default-model"),
+        (
+            "default-model: cmd/default\ntui-model: profile/fast\n",
+            "tui-model",
+        ),
+    ] {
+        let settings = format!("{settings}model-profiles:\n  fast:\n    model: cmd/echo\n");
+        let _sandbox = Sandbox::with_config(Some(&settings));
+        let response = handle_model(&serde_json::json!({"op": "model"})).await;
+        assert_eq!(response["type"], "ok");
+        assert_eq!(response["model"], "cmd/echo");
+        assert_eq!(response["source"], source);
+        assert_eq!(response["profile"], "fast");
+        assert_eq!(response.get("task_models"), Some(&Value::Null));
+    }
+}
+
+#[tokio::test]
+async fn model_op_unconfigured_reports_null_fields() {
+    let _sandbox = Sandbox::with_config(Some(""));
+    let response = handle_model(&serde_json::json!({"op": "model"})).await;
+    assert_eq!(response["type"], "ok");
+    for field in ["model", "source", "profile", "task_models"] {
+        assert_eq!(response.get(field), Some(&Value::Null), "{field}");
+    }
 }
 
 #[tokio::test]

@@ -2638,7 +2638,19 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
                 resp.get("source").and_then(|v| v.as_str()),
             ) {
                 (Some(model), Some(source)) => {
-                    vec![format!("chat model: {model} (source: {source})")]
+                    let mut summary = format!("chat model: {model} (source: {source})");
+                    if let Some(profile) = resp.get("profile").and_then(|v| v.as_str()) {
+                        summary.push_str(&format!(" profile: {profile}"));
+                    }
+                    let mut lines = vec![summary];
+                    if let Some(task_models) = resp.get("task_models").and_then(|v| v.as_object()) {
+                        for (kind, model) in task_models {
+                            if let Some(model) = model.as_str() {
+                                lines.push(format!("  {kind}: {model}"));
+                            }
+                        }
+                    }
+                    lines
                 }
                 _ => {
                     vec![resp
@@ -3603,12 +3615,33 @@ mod tests {
             "type": "ok",
             "model": "cmd/echo",
             "source": "tui.json",
+            "profile": null,
+            "task_models": null,
         });
         let lines = format_socket_response("model", &resp);
         assert_eq!(
             lines,
             vec!["chat model: cmd/echo (source: tui.json)".to_string()]
         );
+    }
+
+    #[test]
+    fn format_model_response_shows_profile_and_task_models() {
+        let resp = serde_json::json!({
+            "type": "ok",
+            "model": "openai/a",
+            "source": "tui.json",
+            "profile": "fast",
+            "task_models": {"Scout": "openai/s", "Implement": "openai/i"},
+        });
+        let lines = format_socket_response("model", &resp);
+        assert_eq!(
+            lines[0],
+            "chat model: openai/a (source: tui.json) profile: fast"
+        );
+        assert_eq!(lines.len(), 3);
+        assert!(lines.contains(&"  Scout: openai/s".to_string()));
+        assert!(lines.contains(&"  Implement: openai/i".to_string()));
     }
 
     #[test]
