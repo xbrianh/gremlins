@@ -31,6 +31,28 @@ impl PendingPrompt {
         messages
     }
 
+    /// Merge tool results into one continuation, rejecting unexpected message roles.
+    ///
+    /// # Panics
+    /// Panics if any result is not a user message.
+    pub(crate) fn after_tools(results: Vec<Message>) -> Self {
+        let mut results = results.into_iter();
+        let Some(mut prompt) = results.next() else {
+            return Self::new(Self::continuation());
+        };
+        let Message::User { content } = &mut prompt else {
+            panic!("tool results must be user messages");
+        };
+        for result in results {
+            let Message::User { content: blocks } = result else {
+                panic!("tool results must be user messages");
+            };
+            content.extend(blocks);
+        }
+        content.push(UserContent::text("Continue."));
+        Self::new(prompt)
+    }
+
     pub(crate) fn commit(&mut self, history: &mut Vec<Message>, response: Message) {
         history.push(self.0.take().unwrap_or_else(Self::continuation));
         history.push(response);
@@ -469,8 +491,7 @@ impl Conversation for ConversationStub {
     }
 
     fn finish_turn(&mut self, results: Vec<rig_core::completion::Message>) {
-        self.history.extend(results);
-        self.set_next_prompt("Continue.");
+        self.next_prompt = PendingPrompt::after_tools(results);
     }
 
     fn record_interrupted_response(&mut self, text: String, reasoning: &[Reasoning]) {
@@ -627,7 +648,7 @@ impl Conversation for ConversationStub {
 
 #[cfg(test)]
 mod transcript_tests {
-    use super::{Conversation, ConversationStub};
+    use super::{Conversation, ConversationStub, PendingPrompt};
     use crate::clients::naked_conversation::NakedConversation;
     use crate::conversation::standard::StandardConversation;
     use rig_core::completion::Message;
@@ -641,6 +662,32 @@ mod transcript_tests {
             );
         }
         assert!(conv.messages_from(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn empty_tool_results_use_plain_continuation() {
+        assert_eq!(
+            PendingPrompt::after_tools(vec![]).for_request(),
+            Message::user("Continue.")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "tool results must be user messages")]
+    fn tool_results_reject_non_user_first_message() {
+        PendingPrompt::after_tools(vec![
+            Message::assistant("unexpected"),
+            Message::user("result"),
+        ]);
+    }
+
+    #[test]
+    #[should_panic(expected = "tool results must be user messages")]
+    fn tool_results_reject_non_user_later_message() {
+        PendingPrompt::after_tools(vec![
+            Message::user("result"),
+            Message::assistant("unexpected"),
+        ]);
     }
 
     #[test]

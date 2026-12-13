@@ -61,16 +61,13 @@ fn previous_turn_boundary(history: &[Message], mut cut: usize) -> usize {
     cut
 }
 
-/// True when the message is a user message containing exclusively tool
-/// results (no mixed text + tool-result blocks).
+/// Tool results belong to the preceding call, even when accompanied by
+/// continuation text or operator instructions.
 fn is_user_tool_result(msg: &Message) -> bool {
     match msg {
-        Message::User { content } => {
-            !content.is_empty()
-                && content
-                    .iter()
-                    .all(|c| matches!(c, UserContent::ToolResult(_)))
-        }
+        Message::User { content } => content
+            .iter()
+            .any(|c| matches!(c, UserContent::ToolResult(_))),
         _ => false,
     }
 }
@@ -567,6 +564,44 @@ mod tests {
         let cut = compaction_cut_index(&h, 10);
         assert!(cut > 0, "cut should be > 0 for 20 pairs with keep 10");
         assert!(cut < h.len(), "cut should be inside the history");
+    }
+
+    #[test]
+    fn cut_preserves_repeated_tool_calls_with_mixed_continuations() {
+        use crate::clients::conversation::PendingPrompt;
+        use rig_core::completion::message::{ToolCall, ToolFunction, ToolName};
+
+        let mut history = paired_history(2);
+        let turn_start = history.len();
+        history.push(user_msg("Read the files."));
+        for id in ["call-1", "call-2"] {
+            let call = ToolCall::from_wire(
+                id,
+                ToolFunction::new(
+                    ToolName::new("Read").unwrap(),
+                    serde_json::json!({"file_path": "a.rs"}),
+                ),
+            );
+            history.push(Message::Assistant(AssistantMessage::new(vec![
+                AssistantContent::ToolCall(call.clone()),
+            ])));
+            let mut pending = PendingPrompt::after_tools(vec![Message::tool_result(
+                call.id,
+                call.function.name,
+                "file contents",
+            )]);
+            pending.inject_operator("Keep going.");
+            history.push(pending.for_request());
+
+            // A trailing mixed result must stay with its call too.
+            assert_eq!(compaction_cut_index(&history, 1), turn_start);
+        }
+        history.push(asst_msg("The files have been read."));
+        assert_eq!(compaction_cut_index(&history, 1), turn_start);
+
+        history.extend(paired_history(1));
+        assert_eq!(compaction_cut_index(&history, 1), history.len() - 2);
+        assert_eq!(compaction_cut_index(&history, 2), turn_start);
     }
 
     /// Build a history with `pairs` user→assistant exchanges.
