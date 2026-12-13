@@ -694,6 +694,18 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
         }
         let text = value["text"].as_str().unwrap_or("");
         match kind {
+            "log_line" => {
+                if let Some(gremlins::events::EventKind::LogLine { level, line }) =
+                    record.as_ref().map(|record| &record.event)
+                {
+                    let label = match level {
+                        gremlins::events::LogLevel::Warn => "warn",
+                        gremlins::events::LogLevel::Error => "error",
+                        _ => return,
+                    };
+                    live.push_transcript_line(format!("{label}: {line}"));
+                }
+            }
             "exec_output" => {
                 live.push_exec_output_record(text, value["is_stderr"] == true);
             }
@@ -3224,6 +3236,41 @@ mod attachment_tests {
             attachment.target = Some(target.clone());
         }
         assert_count(&mut live, &app, "stage review: started", 2);
+    }
+
+    #[test]
+    fn passive_watch_renders_only_warning_and_error_logs_for_owning_invocation() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        let target = Target::invocation("run", "review", "execution");
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
+        attachment.target = Some(target.clone());
+        for (level, line) in [
+            ("debug", "hidden debug"),
+            ("info", "hidden info"),
+            ("warn", "warning detail"),
+            ("error", "error detail"),
+        ] {
+            for execution in ["sibling", "execution"] {
+                passive_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    record(
+                        execution,
+                        serde_json::json!({
+                            "type":"log_line", "level":level,
+                            "line": if execution == "sibling" { "sibling leak" } else { line }
+                        }),
+                    ),
+                );
+            }
+        }
+        assert_count(&mut live, &app, "warn: warning detail", 1);
+        assert_count(&mut live, &app, "error: error detail", 1);
+        for hidden in ["hidden debug", "hidden info", "sibling leak"] {
+            assert_count(&mut live, &app, hidden, 0);
+        }
+        assert_ne!(app.conversation_status(&target), ConversationStatus::Ended);
     }
 
     #[test]

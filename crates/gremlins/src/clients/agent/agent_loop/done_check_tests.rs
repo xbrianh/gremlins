@@ -1,0 +1,205 @@
+use super::*;
+use crate::clients::agent::scripted::{
+    done_call, finished_turn, reply_turn, scripted_turn, LoopFixture,
+};
+use crate::conversation::standard::StandardConversation;
+use crate::definition::{chat::ChatDefinition, ExecutorStage, GremlinDefinition};
+use crate::events::{subscribe_run, LogLevel};
+use crate::stage_spec::done_check::{DoneCheck, DoneMessage, DoneRole, DoneToolCall, DoneVerdict};
+use crate::test_support::drain_events;
+use rig_core::test_utils::MockStreamEvent;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+
+fn assessment(check: DoneCheck) -> DoneAssessment {
+    DoneAssessment {
+        check: Some(check),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_history() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let captured = observed.clone();
+    let check = DoneCheck::new(move |ctx| {
+        captured.lock().unwrap().push(ctx);
+        async { DoneVerdict::Accept }
+    });
+    let mut fixture = LoopFixture::assessed(1, assessment(check));
+    fixture.conversation(Box::new(StandardConversation::new(
+        "unused",
+        false,
+        Some(vec![
+            Message::user("old prompt"),
+            Message::assistant("old answer"),
+        ]),
+        None,
+    )));
+    let run = fixture
+        .run(
+            "current prompt",
+            [scripted_turn([
+                MockStreamEvent::reasoning("current reasoning"),
+                MockStreamEvent::text("current answer"),
+                done_call("current-done", "current summary"),
+            ])],
+        )
+        .await;
+    assert_eq!(run.exit_code, 0);
+    fixture.assert_request_count(1, "accepting check completes immediately");
+    let contexts = observed.lock().unwrap();
+    assert_eq!(contexts.len(), 1);
+    assert_eq!(contexts[0].summary, "current summary");
+    assert_eq!(contexts[0].cwd, fixture.path);
+    assert_eq!(
+        contexts[0].transcript,
+        vec![
+            DoneMessage {
+                role: DoneRole::User,
+                text: "current prompt".into(),
+                reasoning: vec![],
+                tool_calls: vec![],
+            },
+            DoneMessage {
+                role: DoneRole::Assistant,
+                text: "current answer".into(),
+                reasoning: vec!["current reasoning".into()],
+                tool_calls: vec![DoneToolCall {
+                    id: "current-done".into(),
+                    name: "Done".into(),
+                    arguments: serde_json::json!({"summary": "current summary"}),
+                }],
+            },
+        ]
+    );
+}
+
+async fn always_retry_accepts_after_budget(budget: usize, id: &str) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let check = DoneCheck::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { DoneVerdict::Retry("still unsatisfied".into()) }
+    });
+    let mut fixture = LoopFixture::assessed(budget, assessment(check)).identified(id);
+    let (_subscription, mut rx) = subscribe_run(id);
+    let run = fixture
+        .run(
+            "go",
+            (0..=budget).map(|i| finished_turn(&format!("done-{i}"), &format!("summary-{i}"))),
+        )
+        .await;
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(
+        run.summary.as_deref(),
+        Some(format!("summary-{budget}").as_str())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), budget + 1);
+    fixture.assert_request_count(budget + 1, "retry budget limits additional turns");
+    if budget > 0 {
+        fixture.assert_request_text(1, "still unsatisfied");
+    }
+    let events = drain_events(&mut rx);
+    assert!(
+        events.iter().all(|event| !matches!(
+            event.kind(),
+            EventKind::LogLine {
+                level: LogLevel::Error,
+                ..
+            }
+        )),
+        "budget exhaustion must not emit an error"
+    );
+    let warnings: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.kind() {
+            EventKind::LogLine {
+                level: LogLevel::Warn,
+                line,
+                ..
+            } => Some(line),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "only acceptance at exhaustion warns");
+    assert!(warnings[0].contains("still unsatisfied"));
+    assert!(warnings[0].contains("Done was accepted"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::Done { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn always_retry_budget_one_accepts_second_done_with_one_warning() {
+    always_retry_accepts_after_budget(1, "always-retry-budget-one").await;
+}
+
+#[tokio::test]
+async fn always_retry_budget_zero_accepts_immediately_with_one_warning() {
+    always_retry_accepts_after_budget(0, "always-retry-budget-zero").await;
+}
+
+#[tokio::test]
+async fn generated_chat_stage_retries_summary_only_done_then_accepts_visible_answer() {
+    let mut fixture = LoopFixture::new();
+    let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
+    let mut definition = ChatDefinition::new(
+        "chat".into(),
+        fixture.path.clone(),
+        model.clone(),
+        "system".into(),
+    );
+    definition.set_pending("hello", &model, "system", None);
+    let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
+        panic!("expected generated chat agent");
+    };
+    fixture.assess(1, assessment(stage.done_check.expect("chat answer check")));
+    fixture.conversation(Box::new(StandardConversation::new(
+        "unused",
+        false,
+        Some(vec![
+            Message::user("earlier prompt"),
+            Message::assistant("earlier answer"),
+        ]),
+        None,
+    )));
+    let run = fixture
+        .run(
+            &stage.prompts[0],
+            [
+                scripted_turn([
+                    MockStreamEvent::reasoning("reasoning is not a visible answer"),
+                    done_call("summary-only", "x"),
+                ]),
+                reply_turn("The answer", "x"),
+            ],
+        )
+        .await;
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(run.text_result.as_deref(), Some("The answer"));
+    assert_eq!(run.summary.as_deref(), Some("x"));
+    fixture.assert_request_count(
+        2,
+        "old answer, reasoning and summary cannot satisfy chat check",
+    );
+    fixture.assert_request_text(1, "No answer text was written.");
+    let messages = run
+        .conversation
+        .as_ref()
+        .expect("persisted conversation")
+        .messages();
+    assert!(
+        messages.windows(2).all(|pair| !matches!(
+            (&pair[0], &pair[1]),
+            (Message::User { .. }, Message::User { .. })
+        )),
+        "persisted history must not contain consecutive user messages"
+    );
+}

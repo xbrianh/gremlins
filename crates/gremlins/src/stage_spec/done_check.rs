@@ -24,11 +24,38 @@ pub struct DoneOutput {
     pub path: PathBuf,
 }
 
+/// The speaker of a transcript message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneRole {
+    User,
+    Assistant,
+}
+
+/// An owned tool call in the current run's transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoneToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// An owned message, with visible text kept separate from reasoning and tools.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoneMessage {
+    pub role: DoneRole,
+    pub text: String,
+    pub reasoning: Vec<String>,
+    pub tool_calls: Vec<DoneToolCall>,
+}
+
 /// Everything a [`DoneCheck`] may observe about one proposed `Done`.
 #[derive(Debug, Clone)]
 pub struct DoneContext {
     /// The summary the agent passed to `Done`.
     pub summary: String,
+    /// Messages from the current run's prompt through the proposed `Done`,
+    /// excluding any earlier prepopulated history.
+    pub transcript: Vec<DoneMessage>,
     /// The stage's working directory.
     pub cwd: PathBuf,
     /// The stage's required outputs (optional outputs are omitted).
@@ -47,6 +74,22 @@ pub enum DoneVerdict {
     Retry(String),
     /// The check itself failed; the run fails.
     Error(String),
+}
+
+/// Require nonblank assistant text anywhere in the current run's transcript.
+/// Reasoning, tool arguments, and the `Done` summary do not count as an answer.
+pub fn require_answer_text() -> DoneCheck {
+    DoneCheck::new(|ctx| async move {
+        if ctx
+            .transcript
+            .iter()
+            .any(|message| message.role == DoneRole::Assistant && !message.text.trim().is_empty())
+        {
+            DoneVerdict::Accept
+        } else {
+            DoneVerdict::Retry("No answer text was written. Write the complete answer as ordinary assistant text, then call Done alone.".into())
+        }
+    })
 }
 
 type CheckFn = dyn Fn(DoneContext) -> BoxFuture<'static, DoneVerdict> + Send + Sync;
@@ -96,5 +139,87 @@ impl fmt::Debug for DoneCheck {
 impl PartialEq for DoneCheck {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.check, &other.check)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(role: DoneRole, text: &str) -> DoneMessage {
+        DoneMessage {
+            role,
+            text: text.into(),
+            reasoning: Vec::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    async fn verdict(transcript: Vec<DoneMessage>) -> DoneVerdict {
+        require_answer_text()
+            .call(DoneContext {
+                summary: "A nonblank summary is not an answer".into(),
+                transcript,
+                cwd: PathBuf::from("."),
+                outputs: Vec::new(),
+                cancel: CancelToken::new(),
+            })
+            .await
+    }
+
+    fn retry() -> DoneVerdict {
+        DoneVerdict::Retry("No answer text was written. Write the complete answer as ordinary assistant text, then call Done alone.".into())
+    }
+
+    #[tokio::test]
+    async fn blank_transcript_or_assistant_text_retries() {
+        assert_eq!(verdict(Vec::new()).await, retry());
+        for text in ["", " \n\t", "\u{2003}"] {
+            assert_eq!(
+                verdict(vec![message(DoneRole::Assistant, text)]).await,
+                retry()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn user_text_is_not_an_answer() {
+        assert_eq!(
+            verdict(vec![message(DoneRole::User, "hello")]).await,
+            retry()
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_is_not_an_answer() {
+        let mut assistant = message(DoneRole::Assistant, "");
+        assistant.reasoning.push("I have solved it".into());
+        assert_eq!(verdict(vec![assistant]).await, retry());
+    }
+
+    #[tokio::test]
+    async fn tool_calls_do_not_count_but_accompanying_text_does() {
+        let mut assistant = message(DoneRole::Assistant, "");
+        assistant.tool_calls.push(DoneToolCall {
+            id: "done-1".into(),
+            name: "Done".into(),
+            arguments: serde_json::json!({"summary": "Finished"}),
+        });
+        assert_eq!(verdict(vec![assistant.clone()]).await, retry());
+        assistant.text = " Here is the answer. ".into();
+        assert_eq!(verdict(vec![assistant]).await, DoneVerdict::Accept);
+    }
+
+    #[tokio::test]
+    async fn any_nonblank_assistant_text_accepts() {
+        assert_eq!(
+            verdict(vec![
+                message(DoneRole::User, "question"),
+                message(DoneRole::Assistant, "answer"),
+                message(DoneRole::Assistant, ""),
+            ])
+            .await,
+            DoneVerdict::Accept
+        );
     }
 }

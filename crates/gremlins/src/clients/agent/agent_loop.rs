@@ -72,6 +72,7 @@ pub(super) struct ToolJob {
 pub(super) struct LoopState {
     pub(super) system_prompt: Option<String>,
     pub(super) conv: Box<dyn Conversation>,
+    pub(super) transcript_start: usize,
     pub(super) turns: usize,
     pub(super) turn_num: usize,
     pub(super) turn_retries: usize,
@@ -176,9 +177,11 @@ impl LoopState {
         // hardcoded. Apply the run's actual setting here.
         conv.set_preserve_reasoning(preserve_reasoning_in_history);
 
+        let transcript_start = conv.messages().len().saturating_sub(1);
         Self {
             system_prompt,
             conv,
+            transcript_start,
             turns: 0,
             turn_num: 0,
             turn_retries: 0,
@@ -211,6 +214,16 @@ impl LoopState {
             self.route.emit(EventKind::info(msg));
         } else {
             log::info!("{msg}");
+        }
+    }
+
+    /// Emit a visible warning, including for checks whose retry budget is exhausted.
+    pub(super) fn hook_warn(&self, msg: &str) {
+        if !self.event_payload_id.is_empty() {
+            self.route
+                .emit(EventKind::log_line(crate::events::LogLevel::Warn, msg));
+        } else {
+            log::warn!("{msg}");
         }
     }
 
@@ -3353,3 +3366,6 @@ mod input_tests;
 
 #[cfg(test)]
 mod task_corr_tests;
+
+#[cfg(test)]
+mod done_check_tests;

@@ -243,6 +243,7 @@ mod tests {
     fn ctx(cancel: Arc<CancelToken>) -> DoneContext {
         DoneContext {
             summary: "all done".into(),
+            transcript: vec![],
             cwd: std::env::temp_dir(),
             outputs: vec![],
             cancel,
