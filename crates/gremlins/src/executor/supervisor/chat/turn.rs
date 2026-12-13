@@ -194,6 +194,7 @@ async fn run_turn(
         context,
         turn,
         chat_model,
+        task_models,
         system_prompt,
         project_root,
         env,
@@ -295,6 +296,9 @@ async fn run_turn(
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
     let definition_checkpoint = gremlin.definition.clone_box();
+    // The request supplies the complete task map, including current global
+    // defaults. Do not merge defaults cached when this chat was created.
+    gremlin.runtime_config.default_task_models = None;
     // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
     // the agent stage on demand.
     gremlin
@@ -302,7 +306,7 @@ async fn run_turn(
         .as_any_mut()
         .and_then(|a| a.downcast_mut::<ChatDefinition>())
         .expect("chat gremlin must carry a ChatDefinition")
-        .set_pending(&text, &chat_model, &system_prompt);
+        .set_pending(&text, &chat_model, &system_prompt, task_models);
     // Keep the state.json `model` field in sync.
     let state_patch = serde_json::json!({ "model": chat_model.to_string() });
     if let Some(fields) = state_patch.as_object() {

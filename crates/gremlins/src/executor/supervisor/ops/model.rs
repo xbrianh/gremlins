@@ -36,26 +36,31 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
             return error_response("missing 'model' field");
         }
 
-        let resolved = match config::resolve_model_reference(spec, &cfg) {
-            Ok(resolved) => resolved,
-            Err(e) => return error_response(&format!("invalid model: {e}")),
-        };
+        let (_, resolved, _, _) =
+            match config::resolve_tui_model_spec(config::TuiModelLayer::Override, spec, &cfg) {
+                Ok(selection) => selection,
+                Err(e) => return error_response(&format!("invalid model: {e}")),
+            };
         if let Err(e) = LlmClient::parse(&resolved) {
             return error_response(&format!("invalid model spec {resolved:?}: {e}"));
         }
-        if let Err(e) = config::write_tui_model_override(&resolved) {
+        if let Err(e) = config::write_tui_model_override(spec) {
             return error_response(&e);
         }
     }
 
     match config::resolve_tui_chat_model(&cfg) {
-        Ok(Some((source, spec))) => ok_response(serde_json::json!({
+        Ok(Some((source, spec, task_models, profile))) => ok_response(serde_json::json!({
             "model": spec,
             "source": source.as_str(),
+            "profile": profile,
+            "task_models": task_models,
         })),
         Ok(None) => ok_response(serde_json::json!({
             "model": Value::Null,
             "source": Value::Null,
+            "profile": Value::Null,
+            "task_models": Value::Null,
             "message": "chat model: not configured",
         })),
         Err(e) => error_response(&format!("invalid model: {e}")),
