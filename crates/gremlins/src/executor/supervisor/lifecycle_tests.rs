@@ -58,8 +58,8 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         RunStopped {},
         RunRemoved {},
         UsageCommitted {
-            revision: None,
-            usage: None,
+            revision: 0,
+            usage: Default::default(),
         },
         TokenUsage {
             last_prompt_tokens: Some(10),

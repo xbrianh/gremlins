@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(Usage::from(RunUsage::default()), Usage::default());
         assert_eq!(
             Usage::from(RunUsage {
-                revision: None,
+                revision: 0,
                 prompt_tokens: Some(0),
                 completion_tokens: Some(2),
                 reasoning_tokens: Some(3),

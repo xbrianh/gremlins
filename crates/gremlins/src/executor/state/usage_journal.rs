@@ -1,6 +1,5 @@
 //! Native usage journal recovery, append barriers, and derived projections.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,12 +18,7 @@ const USAGE_CHECKPOINT_TEMP_PREFIX: &str = "usage_checkpoint.";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct NativeJournal {
-    #[serde(default)]
     pub(super) log_offset: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    migration_cleanup: Vec<String>,
-    baseline: BTreeMap<String, u64>,
-    legacy_rows: String,
     pub(super) records: Vec<UsageRecord>,
     #[serde(skip)]
     index: HashMap<String, usize>,
@@ -42,23 +36,6 @@ impl NativeJournal {
             record.corr_id.run().unwrap_or_default().into(),
             record.corr_id.stage_run_id().unwrap_or_default().into(),
         );
-        let mut record = Cow::Borrowed(record);
-        if let Some((stored_path, _)) = self.stages.get(&key) {
-            let local_path = record
-                .corr_id
-                .stage()
-                .map(|stage| stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"));
-            // An execution may continue billing after upgrading from scoped labels.
-            // Keep its first label, but only accept a scope-prefix removal.
-            if local_path.as_deref() == Some(record.stage_path.as_str())
-                && stored_path
-                    .strip_suffix(record.stage_path.as_str())
-                    .is_some_and(|prefix| prefix.ends_with('/'))
-            {
-                record.to_mut().stage_path = stored_path.clone();
-            }
-        }
-        let record = record.as_ref();
         if let Some(index) = self.index.get(&record.usage.request_id) {
             if serde_json::to_value(&self.records[*index])? != serde_json::to_value(record)? {
                 return Err(StateError::AccountingConflict {
@@ -101,10 +78,6 @@ impl NativeJournal {
 
     fn projected_cost(&self) -> Option<f64> {
         self.cost_usd.filter(|cost| *cost > 0.0)
-    }
-
-    fn is_baseline_only(&self, record: Option<&UsageRecord>) -> bool {
-        record.is_none() && self.records.is_empty()
     }
 
     fn fold_log(&mut self, path: &Path) -> Result<(), StateError> {
@@ -157,14 +130,9 @@ pub(super) fn cleanup_accounting_temps(root: &Path) -> Result<(), StateError> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let owned = [
-            "state.",
-            "native_accounting.",
-            USAGE_CHECKPOINT_TEMP_PREFIX,
-            "token_usage.",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix));
+        let owned = ["state.", USAGE_CHECKPOINT_TEMP_PREFIX, "token_usage."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
         let random = name.rsplit('.').nth(1).unwrap_or_default();
         if owned
             && name.ends_with(".tmp")
@@ -177,47 +145,19 @@ pub(super) fn cleanup_accounting_temps(root: &Path) -> Result<(), StateError> {
     Ok(())
 }
 
-fn numeric(value: Option<&Value>) -> Result<BTreeMap<String, u64>, StateError> {
-    value
-        .map(|v| serde_json::from_value(v.clone()).map_err(StateError::from))
-        .unwrap_or_else(|| Ok(BTreeMap::new()))
-}
-
-/// Import the sampled log prefix once, then rebuild the journal's transient indexes.
-fn load_checkpoint(
-    root: &Path,
-    state: &Map<String, Value>,
-    initial: bool,
-    log_len: u64,
-) -> Result<NativeJournal, StateError> {
+/// Load the checkpoint and rebuild the journal's transient indexes.
+fn load_checkpoint(root: &Path) -> Result<NativeJournal, StateError> {
     let journal_path = root.join(USAGE_CHECKPOINT);
     let mut journal: NativeJournal = match std::fs::read(&journal_path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::read(root.join("native_accounting.json")) {
-                Ok(bytes) => {
-                    let mut imported: NativeJournal = serde_json::from_slice(&bytes)?;
-                    imported.log_offset = log_len;
-                    imported
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => NativeJournal {
-                    log_offset: log_len,
-                    migration_cleanup: Vec::new(),
-                    baseline: numeric(state.get("token_usage"))?,
-                    legacy_rows: match std::fs::read_to_string(root.join(TOKEN_USAGE_JSONL)) {
-                        Ok(rows) => rows,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                        Err(e) => return Err(e.into()),
-                    },
-                    records: Vec::new(),
-                    index: Default::default(),
-                    totals: Default::default(),
-                    cost_usd: None,
-                    stages: Default::default(),
-                },
-                Err(e) => return Err(e.into()),
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NativeJournal {
+            log_offset: 0,
+            records: Vec::new(),
+            index: Default::default(),
+            totals: Default::default(),
+            cost_usd: None,
+            stages: Default::default(),
+        },
         Err(e) => return Err(e.into()),
     };
     // Reindex checkpoint records before folding log records through the same
@@ -225,16 +165,6 @@ fn load_checkpoint(
     let records = std::mem::take(&mut journal.records);
     for record in records {
         journal.index_record(&record)?;
-    }
-    if initial && root.join("native_accounting.jsonl").exists() {
-        let bytes = std::fs::read(root.join("native_accounting.jsonl"))?;
-        let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        for line in bytes[..complete]
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            journal.index_record(&serde_json::from_slice(line)?)?;
-        }
     }
     Ok(journal)
 }
@@ -259,17 +189,11 @@ fn fold_log_from(path: &Path, offset: u64) -> Result<(Vec<UsageRecord>, u64), St
             || parts.corr_id.run().is_none()
             || parts.corr_id.stage_run_id().is_none()
             || parts.corr_id.stage().is_none()
+            || parts.stage_path.is_none()
         {
             return Err(StateError::Other("invalid usage log identity".into()));
         }
-        let stage_path = match parts.stage_path {
-            Some(path) => path,
-            None => parts
-                .corr_id
-                .stage()
-                .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?
-                .replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"),
-        };
+        let stage_path = parts.stage_path.unwrap();
         records.push(UsageRecord {
             kind: parts.kind,
             corr_id: parts.corr_id,
@@ -334,82 +258,6 @@ fn append_usage_line(root: &Path, line: &[u8]) -> Result<(), StateError> {
     Ok(())
 }
 
-fn retire_legacy_files(root: &Path, journal: &mut NativeJournal) -> Result<(), StateError> {
-    if journal.migration_cleanup.is_empty() {
-        return Ok(());
-    }
-    for name in &journal.migration_cleanup {
-        match std::fs::remove_file(root.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    File::open(root)?.sync_all()?;
-    journal.migration_cleanup.clear();
-    durable_replace(&root.join(USAGE_CHECKPOINT), &serde_json::to_vec(journal)?)?;
-    Ok(())
-}
-
-fn preserve_legacy_rows(
-    rows_path: &Path,
-    journal: &mut NativeJournal,
-    record: Option<&UsageRecord>,
-) -> Result<(), StateError> {
-    // Only journal-owned identities are projections. Imported native rows remain baseline data.
-    match std::fs::read_to_string(rows_path) {
-        Ok(rows) => {
-            let mut legacy = String::new();
-            for line in rows.split_inclusive('\n') {
-                let native = serde_json::from_str::<Value>(line).ok().is_some_and(|row| {
-                    let run = row.get("run_id").and_then(Value::as_str);
-                    let execution = row.get("stage_run_id").and_then(Value::as_str);
-                    run.is_some()
-                        && execution.is_some()
-                        && (journal.stages.contains_key(&(
-                            run.unwrap().to_owned(),
-                            execution.unwrap().to_owned(),
-                        )) || record.is_some_and(|record| {
-                            record.corr_id.run() == run
-                                && record.corr_id.stage_run_id() == execution
-                        }))
-                });
-                if !native {
-                    legacy.push_str(line);
-                }
-            }
-            journal.legacy_rows = legacy;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
-}
-
-fn update_baseline(
-    state: &Map<String, Value>,
-    journal: &mut NativeJournal,
-) -> Result<(), StateError> {
-    // Subtract only the committed projection, preserving intervening legacy counters.
-    if let Some(marker) = state
-        .get("native_accounting_projected")
-        .filter(|_| state.contains_key("token_usage"))
-    {
-        let mut baseline = numeric(state.get("token_usage"))?;
-        for (key, value) in numeric(Some(marker))? {
-            let entry = baseline.entry(key.clone()).or_default();
-            *entry = entry.checked_sub(value).ok_or_else(|| {
-                StateError::Other("native usage projection exceeds summary".into())
-            })?;
-            if *entry == 0 && !journal.baseline.contains_key(&key) {
-                baseline.remove(&key);
-            }
-        }
-        journal.baseline = baseline;
-    }
-    Ok(())
-}
-
 fn apply_cost(state: &mut Map<String, Value>, cost: Option<f64>) -> Result<bool, StateError> {
     match cost {
         Some(cost) => {
@@ -435,13 +283,7 @@ fn project(
     checkpoint: bool,
 ) -> Result<(), StateError> {
     let root = sf.parent().unwrap();
-    let native = journal.totals.clone();
-    let mut total = journal.baseline.clone();
-    add(&mut total, native.clone())?;
-    let mut rows = journal.legacy_rows.clone();
-    if !rows.is_empty() && !rows.ends_with('\n') {
-        rows.push('\n');
-    }
+    let mut rows = String::new();
     for ((run, execution), (path, usage)) in &journal.stages {
         let mut row = serde_json::to_value(usage)?.as_object().unwrap().clone();
         row.insert("stage".into(), Value::String(path.replace('/', ".")));
@@ -457,12 +299,8 @@ fn project(
     }
     durable_replace(&root.join(TOKEN_USAGE_JSONL), rows.as_bytes())?;
     apply_cost(state, journal.projected_cost())?;
-    state.insert("token_usage".into(), serde_json::to_value(total)?);
+    state.insert("token_usage".into(), serde_json::to_value(&journal.totals)?);
     stamp_revision(state, journal)?;
-    state.insert(
-        "native_accounting_projected".into(),
-        serde_json::to_value(native)?,
-    );
     durable_replace(sf, &serde_json::to_vec(state)?)?;
     Ok(())
 }
@@ -480,16 +318,12 @@ pub(super) fn persist_native_accounting(
     let root = sf.parent().unwrap();
     cleanup_accounting_temps(root)?;
     let journal_path = root.join(USAGE_CHECKPOINT);
-    let rows_path = root.join(TOKEN_USAGE_JSONL);
     let log_path = root.join(RUN_LOG_BLOB);
     let stamp = (
         native_file_stamp(&journal_path)?,
         native_file_stamp(&log_path)?,
     );
     let initial = stamp.0.is_none();
-    // Use the pre-load sample, never a later length: concurrent ordinary
-    // log writes after that boundary must still be replayed.
-    let log_len = stamp.1.as_ref().map_or(0, |meta| meta.len);
     let mut cache = native_cache().lock().unwrap();
     let cached = cache
         .remove(sf)
@@ -498,74 +332,38 @@ pub(super) fn persist_native_accounting(
     drop(cache);
     let mut journal = match cached {
         Some(journal) => journal,
-        None => load_checkpoint(root, &state, initial, log_len)?,
+        None => load_checkpoint(root)?,
     };
     journal.fold_log(&log_path)?;
-    if initial {
-        journal.migration_cleanup = ["native_accounting.json", "native_accounting.jsonl"]
-            .into_iter()
-            .filter(|name| root.join(name).exists())
-            .map(str::to_owned)
-            .collect();
-        // The sampled prefix is imported, not replayed.
-        durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
+    if let Some(record) = record {
+        if record.usage.request_id.is_empty()
+            || record.corr_id.run().is_none()
+            || record.corr_id.stage_run_id().is_none()
+        {
+            return Err(StateError::Other(
+                "native usage requires run, stage_run_id and request_id".into(),
+            ));
+        }
+        if journal.index_record(record)? {
+            append_usage_line(
+                root,
+                line.ok_or_else(|| StateError::Other("native usage missing log event".into()))?,
+            )?;
+            // Ordinary log writers may have appended since the previous complete boundary.
+            journal.fold_log(&log_path)?;
+        }
     }
-    retire_legacy_files(root, &mut journal)?;
-    // Baseline-only checkpoints preserve legacy formatting and absence of rows.
-    if journal.is_baseline_only(record) {
-        let mut changed = apply_cost(&mut state, journal.projected_cost())?;
-        changed |= stamp_revision(&mut state, &journal)?;
-        if !state.contains_key("token_usage") && !journal.baseline.is_empty() {
-            state.insert(
-                "token_usage".into(),
-                serde_json::to_value(&journal.baseline)?,
-            );
-            changed = true;
-        }
-        if changed {
-            durable_replace(sf, &serde_json::to_vec(&state)?)?;
-        }
-        if !rows_path.exists() && !journal.legacy_rows.is_empty() {
-            durable_replace(&rows_path, journal.legacy_rows.as_bytes())?;
-        }
-        durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
-    } else {
-        preserve_legacy_rows(&rows_path, &mut journal, record)?;
-        update_baseline(&state, &mut journal)?;
-        if let Some(record) = record {
-            if record.usage.request_id.is_empty()
-                || record.corr_id.run().is_none()
-                || record.corr_id.stage_run_id().is_none()
-            {
-                return Err(StateError::Other(
-                    "native usage requires run, stage_run_id and request_id".into(),
-                ));
-            }
-            // Establish the imported baseline before the first append can commit.
-            if initial {
-                durable_replace(&journal_path, &serde_json::to_vec(&journal)?)?;
-            }
-            if journal.index_record(record)? {
-                append_usage_line(
-                    root,
-                    line.ok_or_else(|| StateError::Other("native usage missing log event".into()))?,
-                )?;
-                // Ordinary log writers may have appended since the previous complete boundary.
-                journal.fold_log(&log_path)?;
-            }
-        }
-        project(sf, &mut state, &journal, record.is_none() || initial)?;
-        let stamp = (
-            native_file_stamp(&journal_path)?,
-            native_file_stamp(&log_path)?,
-        );
-        // Bound process-local acceleration; eviction only costs a journal replay.
-        let mut cache = native_cache().lock().unwrap();
-        if cache.len() >= 64 {
-            cache.clear();
-        }
-        cache.insert(sf.to_path_buf(), (stamp, journal));
+    project(sf, &mut state, &journal, record.is_none() || initial)?;
+    let stamp = (
+        native_file_stamp(&journal_path)?,
+        native_file_stamp(&log_path)?,
+    );
+    // Bound process-local acceleration; eviction only costs a journal replay.
+    let mut cache = native_cache().lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
     }
+    cache.insert(sf.to_path_buf(), (stamp, journal));
     Ok(RunUsage::from_tree(&state))
 }
 
@@ -575,8 +373,7 @@ mod tests {
 
     fn assert_cost_projection(cost: Option<f64>, expected: Option<f64>) {
         let mut journal: NativeJournal = serde_json::from_value(serde_json::json!({
-            "baseline": {},
-            "legacy_rows": "",
+            "log_offset": 0,
             "records": [],
         }))
         .unwrap();

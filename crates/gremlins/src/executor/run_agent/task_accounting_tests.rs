@@ -205,7 +205,7 @@ async fn native_task_usage_commits_before_gated_parent_completes() {
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         tokio::join!(
-            run_agent(&node, &mut gremlin, &invocation, "", "", None, None),
+            run_agent(&node, &mut gremlin, &invocation, None, None),
             observe
         )
     })

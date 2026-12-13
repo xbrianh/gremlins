@@ -32,7 +32,7 @@ pub(crate) fn emit_usage_committed(corr: &CorrId, usage: crate::usage::RunUsage)
         corr,
         EventKind::UsageCommitted {
             revision: usage.revision,
-            usage: Some(usage),
+            usage,
         },
     );
 }

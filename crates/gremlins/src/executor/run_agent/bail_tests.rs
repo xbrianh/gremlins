@@ -201,7 +201,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(
-            run_agent(&node, &mut gremlin, &invocation, "", "", None, None),
+            run_agent(&node, &mut gremlin, &invocation, None, None),
             observe
         )
     })

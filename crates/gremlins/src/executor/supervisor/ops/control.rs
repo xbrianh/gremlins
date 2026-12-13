@@ -675,7 +675,6 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         rewind_state.insert("pid".into(), Value::Null);
         rewind_state.insert("exit_code".into(), Value::Null);
         rewind_state.insert("ended_at".into(), Value::Null);
-        rewind_state.insert("subprocess_cost_usd".into(), Value::Null);
         rewind_state.remove("parallel_attempts");
 
         let fork_result = gremlin

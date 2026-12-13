@@ -298,50 +298,6 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     assert_eq!(rows(dir.path()), projected);
 }
 
-#[tokio::test]
-async fn aggregate_overrides_are_isolated_by_source_run() {
-    let run = "aggregate-path-isolation";
-    let (dir, store) = seed(json!({}));
-    let (_left_dir, left_store) = seed(json!({}));
-    let (_right_dir, right_store) = seed(json!({}));
-    let parent = AccountingCollector::start(run, Arc::new(store)).unwrap();
-    let left_run = format!("{run}.group.1.left");
-    let right_run = format!("{run}.group.1.right");
-    let left = AccountingCollector::start(&left_run, Arc::new(left_store)).unwrap();
-    let right = AccountingCollector::start(&right_run, Arc::new(right_store)).unwrap();
-    // All three runs deliberately reuse the same execution identity.
-    parent.register_aggregate_stage_path("execution", "parent".into());
-    left.register_aggregate_stage_path("execution", "left".into());
-    right.register_aggregate_stage_path("execution", "right".into());
-    for (source, request) in [(run, "parent"), (&left_run, "left"), (&right_run, "right")] {
-        let usage = record(source, "execution", request, 10);
-        emit_corr_event(
-            &usage.corr_id,
-            EventKind::ReportedAggregate { usage: usage.usage },
-        );
-    }
-    parent.flush().await.unwrap();
-    left.flush().await.unwrap();
-    right.flush().await.unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 30);
-    let projected = rows(dir.path());
-    for (source, path) in [
-        (run, "parent"),
-        (left_run.as_str(), "left"),
-        (right_run.as_str(), "right"),
-    ] {
-        let row = projected
-            .iter()
-            .find(|row| row["run_id"] == source)
-            .unwrap();
-        assert_eq!(row["stage"], path);
-        assert_eq!(row["stage_run_id"], "execution");
-    }
-    // Child collectors must not capture their ancestor's usage.
-    assert_eq!(checkpoint_records(_left_dir.path()), 1);
-    assert_eq!(checkpoint_records(_right_dir.path()), 1);
-}
-
 #[test]
 fn stage_aggregate_omits_empty_usage() {
     assert!(aggregate_usage(json!({"turns": 0}), true).is_none());
@@ -436,59 +392,31 @@ fn stage_aggregate_preserves_metadata_completion_and_usage() {
 
 #[test]
 fn accounting_path_override_only_applies_to_valid_aggregate_identity() {
-    let paths = StagePaths::default();
-    paths.register_aggregate("path-test", "execution", "legacy/path");
-    let corr = CorrId::new()
-        .with_run("path-test")
-        .with_stage("pipeline.agent")
-        .with_stage_run_id("execution");
-    assert_eq!(
-        paths
-            .resolve(&corr, UsageRecordKind::ReportedAggregate)
-            .unwrap(),
-        "legacy/path"
-    );
-    assert_eq!(
-        paths.resolve(&corr, UsageRecordKind::Request).unwrap(),
-        "pipeline/agent"
-    );
-    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        assert!(paths
-            .resolve(
-                &CorrId::new()
-                    .with_run("path-test")
-                    .with_stage_run_id("execution"),
-                kind,
-            )
-            .is_err());
-        assert!(paths
-            .resolve(
-                &CorrId::new()
-                    .with_run("path-test")
-                    .with_stage("pipeline.agent"),
-                kind,
-            )
-            .is_err());
-    }
+    let paths = StagePaths;
+    assert!(paths
+        .resolve(
+            &CorrId::new()
+                .with_run("path-test")
+                .with_stage_run_id("execution"),
+        )
+        .is_err());
+    assert!(paths
+        .resolve(
+            &CorrId::new()
+                .with_run("path-test")
+                .with_stage("pipeline.agent"),
+        )
+        .is_err());
     let unregistered = CorrId::new()
         .with_run("path-test")
         .with_stage("pipeline.agent")
         .with_stage_run_id("other-execution");
-    assert_eq!(
-        paths
-            .resolve(&unregistered, UsageRecordKind::ReportedAggregate)
-            .unwrap(),
-        "pipeline/agent"
-    );
+    assert_eq!(paths.resolve(&unregistered).unwrap(), "pipeline/agent");
 }
 
 #[test]
 fn legacy_record_defaults_to_request_and_aggregate_preserves_turns() {
-    let request = record("legacy-kind", "execution", "request", 7);
-    let mut value = serde_json::to_value(&request).unwrap();
-    value.as_object_mut().unwrap().remove("kind");
-    let mut restored: UsageRecord = serde_json::from_value(value).unwrap();
-    assert_eq!(restored.kind, UsageRecordKind::Request);
+    let mut restored = record("kind", "execution", "request", 7);
     restored.usage.usage.turns = 12;
     assert_eq!(counters(&restored).unwrap()["turns"], 1);
     restored.kind = UsageRecordKind::ReportedAggregate;
@@ -603,7 +531,6 @@ async fn aggregate_missing_execution_fails_without_commit() {
             .to_string()
             .contains("x:"));
     }
-    assert!(totals(dir.path()).is_null());
     assert_eq!(checkpoint_records(dir.path()), 0);
     assert!(!dir.path().join("log").exists());
     while let Ok(event) = receiver.try_recv() {
@@ -730,165 +657,6 @@ fn default_event_write_is_unsupported() {
         .is_err());
 }
 
-#[test]
-fn legacy_files_created_after_checkpoint_survive_accounting_and_recovery() {
-    let (dir, store) = seed(json!({}));
-    store.recover_native_accounting().unwrap();
-    assert!(dir.path().join("usage_checkpoint.json").exists());
-    let files = ["native_accounting.json", "native_accounting.jsonl"];
-    for name in files {
-        std::fs::write(dir.path().join(name), format!("unrelated {name}\n")).unwrap();
-    }
-    let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
-    store
-        .account_event(&record("keep-legacy", "execution", "first", 3))
-        .unwrap();
-    store.recover_native_accounting().unwrap();
-    let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-    reopened.recover_native_accounting().unwrap();
-    reopened
-        .account_event(&record("keep-legacy", "execution", "next", 2))
-        .unwrap();
-    reopened.recover_native_accounting().unwrap();
-    assert_eq!(totals(dir.path()), json!({"prompt_tokens": 5, "turns": 2}));
-    assert_eq!(checkpoint_records(dir.path()), 2);
-    for (name, bytes) in files.iter().zip(before) {
-        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-    }
-}
-
-#[tokio::test]
-async fn fresh_checkpoint_preserves_legacy_files() {
-    let initial = json!({"cmd": "legacy", "token_usage": {"prompt_tokens": 7}});
-    let (dir, store) = seed(initial.clone());
-    let legacy = "{\"stage\":\"cmd\",\"prompt_tokens\":7}\n";
-    std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
-    let collector = AccountingCollector::start("no-native-journal", Arc::new(store)).unwrap();
-    collector.flush().await.unwrap();
-    let mut expected = initial.clone();
-    expected["usage_revision"] = json!(0);
-    assert_eq!(read_json(dir.path(), "state.json"), expected);
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap(),
-        legacy
-    );
-    let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-    assert_eq!(checkpoint["baseline"], initial["token_usage"]);
-    assert_eq!(checkpoint["legacy_rows"], legacy);
-    assert_eq!(checkpoint["records"], json!([]));
-    assert_eq!(checkpoint["log_offset"], 0);
-    assert!(!dir.path().join("native_accounting.json").exists());
-    assert!(!dir.path().join("native_accounting.jsonl").exists());
-}
-
-#[tokio::test]
-async fn first_aggregate_commit_preserves_legacy_baseline_across_projection_loss() {
-    let run = "aggregate-legacy-recovery";
-    let (dir, store) = seed(json!({
-        "cmd": "keep",
-        "token_usage": {"prompt_tokens": 40, "turns": 3}
-    }));
-    let legacy_row = json!({"stage": "legacy.cmd", "prompt_tokens": 40, "turns": 3});
-    std::fs::write(
-        dir.path().join("token_usage.jsonl"),
-        format!("{legacy_row}\n"),
-    )
-    .unwrap();
-    assert!(!dir.path().join("native_accounting.json").exists());
-    assert!(!dir.path().join("native_accounting.jsonl").exists());
-
-    let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
-    let mut aggregate = record(run, "execution", "execution:aggregate", 17);
-    aggregate.usage.usage.turns = 2;
-    emit_corr_event(
-        &aggregate.corr_id,
-        EventKind::ReportedAggregate {
-            usage: aggregate.usage,
-        },
-    );
-    collector.flush().await.unwrap();
-    drop(collector);
-
-    let expected_totals = json!({"prompt_tokens": 57, "turns": 5});
-    let expected_rows = vec![
-        legacy_row,
-        json!({
-            "stage": "pipeline.agent", "run_id": run,
-            "stage_run_id": "execution", "prompt_tokens": 17, "turns": 2
-        }),
-    ];
-    assert_eq!(totals(dir.path()), expected_totals);
-    assert_eq!(rows(dir.path()), expected_rows);
-    assert_eq!(checkpoint_records(dir.path()), 1);
-    assert_eq!(
-        read_json(dir.path(), "usage_checkpoint.json")["records"][0]["kind"],
-        "reported_aggregate"
-    );
-
-    for _ in 0..2 {
-        let mut state = read_json(dir.path(), "state.json");
-        state.as_object_mut().unwrap().remove("token_usage");
-        std::fs::write(dir.path().join("state.json"), state.to_string()).unwrap();
-        std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
-
-        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        for _ in 0..2 {
-            reopened.recover_native_accounting().unwrap();
-            assert_eq!(totals(dir.path()), expected_totals);
-            assert_eq!(rows(dir.path()), expected_rows);
-            assert_eq!(checkpoint_records(dir.path()), 1);
-            assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-        }
-    }
-}
-
-#[tokio::test]
-async fn scoped_stage_append_is_preserved_by_native_recovery() {
-    use super::super::state::BlobMode;
-    use std::io::{Read, Write};
-    let (_dir, store) = seed(json!({}));
-    let checkout = store.checkout_registry(&[]).await.unwrap();
-    let scoped = checkout.store;
-    scoped
-        .open("state.json", BlobMode::Write)
-        .unwrap()
-        .write_all(b"{}")
-        .unwrap();
-    scoped
-        .account_event(&record("scoped", "execution", "first", 3))
-        .unwrap();
-    let command = HashMap::from([("prompt_tokens".into(), 6)]);
-    scoped.accumulate_token_usage(&command);
-    scoped
-        .append_stage_usage("{\"stage\":\"cmd\",\"prompt_tokens\":6}")
-        .unwrap();
-    scoped
-        .account_event(&record("scoped", "execution", "next", 2))
-        .unwrap();
-    scoped.recover_native_accounting().unwrap();
-    assert_eq!(
-        scoped.read_field("token_usage"),
-        Some(json!({"prompt_tokens": 11, "turns": 2}))
-    );
-    let mut projected = String::new();
-    scoped
-        .open("token_usage.jsonl", BlobMode::Read)
-        .unwrap()
-        .read_to_string(&mut projected)
-        .unwrap();
-    let projected: Vec<Value> = projected
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(projected.len(), 2);
-    assert!(projected
-        .iter()
-        .any(|row| row["stage"] == "cmd" && row["prompt_tokens"] == 6));
-    assert!(projected
-        .iter()
-        .any(|row| row["stage_run_id"] == "execution" && row["prompt_tokens"] == 5));
-}
-
 fn log_line(entry: &UsageRecord) -> Vec<u8> {
     let event = match entry.kind {
         UsageRecordKind::Request => EventKind::ModelCallUsage {
@@ -909,43 +677,6 @@ fn log_line(entry: &UsageRecord) -> Vec<u8> {
 }
 
 #[test]
-fn recovery_derives_absent_paths_for_own_and_descendant_usage() {
-    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        for source in ["parent", "parent.child"] {
-            let initial = json!({"id": "parent", "cmd": "keep"});
-            let (dir, store) = seed(initial.clone());
-            store.recover_native_accounting().unwrap();
-            let mut pending = record(source, "execution", "pending", 9);
-            pending.kind = kind;
-            let mut value: Value = serde_json::from_slice(&log_line(&pending)).unwrap();
-            value
-                .as_object_mut()
-                .unwrap()
-                .remove("accounting_stage_path");
-            let log = format!("{value}\n");
-            std::fs::write(dir.path().join("log"), &log).unwrap();
-            for _ in 0..2 {
-                let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-                reopened.recover_native_accounting().unwrap();
-                assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-                assert_eq!(rows(dir.path())[0]["stage"], "pipeline.agent");
-                assert_eq!(rows(dir.path())[0]["run_id"], source);
-                assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-                assert_eq!(checkpoint_records(dir.path()), 1);
-                assert_eq!(
-                    read_json(dir.path(), "usage_checkpoint.json")["records"][0]["stage_path"],
-                    "pipeline/agent"
-                );
-                assert_eq!(
-                    std::fs::read_to_string(dir.path().join("log")).unwrap(),
-                    log
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn recovery_preserves_mixed_stored_and_derived_descendant_paths() {
     for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
         let (dir, store) = seed(json!({"id": "mixed-parent", "cmd": "keep"}));
@@ -953,29 +684,19 @@ fn recovery_preserves_mixed_stored_and_derived_descendant_paths() {
         let mut legacy = record("mixed-parent.child", "legacy-execution", "legacy", 7);
         legacy.kind = kind;
         legacy.stage_path = "outer/legacy/pipeline/agent".into();
-        let mut derived = record("mixed-parent.child", "derived-execution", "derived", 11);
-        derived.kind = kind;
-        let mut value: Value = serde_json::from_slice(&log_line(&derived)).unwrap();
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("accounting_stage_path");
-        let mut log = log_line(&legacy);
-        log.extend_from_slice(format!("{value}\n").as_bytes());
+        let log = log_line(&legacy);
         std::fs::write(dir.path().join("log"), &log).unwrap();
 
         let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
         reopened.recover_native_accounting().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 7, "turns": 1}));
         assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
         let projected = rows(dir.path());
-        assert_eq!(projected.len(), 2);
+        assert_eq!(projected.len(), 1);
         let journal = read_json(dir.path(), "usage_checkpoint.json");
-        assert_eq!(checkpoint_records(dir.path()), 2);
-        for (execution, path) in [
-            ("legacy-execution", "outer/legacy/pipeline/agent"),
-            ("derived-execution", "pipeline/agent"),
-        ] {
+        assert_eq!(checkpoint_records(dir.path()), 1);
+        {
+            let (execution, path) = ("legacy-execution", "outer/legacy/pipeline/agent");
             let row = projected
                 .iter()
                 .find(|row| row["stage_run_id"] == execution)
@@ -1006,197 +727,13 @@ fn recovery_preserves_mixed_stored_and_derived_descendant_paths() {
 }
 
 #[test]
-fn recovered_legacy_execution_accepts_child_local_charges() {
-    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        let (dir, store) = seed(json!({"id": "upgrade-parent"}));
-        store.recover_native_accounting().unwrap();
-        let mut legacy = record("upgrade-parent.group.1.child", "execution", "legacy", 7);
-        legacy.kind = kind;
-        legacy.stage_path = "outer/group/pipeline/agent".into();
-        std::fs::write(dir.path().join("log"), log_line(&legacy)).unwrap();
-        store.recover_native_accounting().unwrap();
-
-        let mut next = record("upgrade-parent.group.1.child", "execution", "next", 11);
-        next.kind = kind;
-        store.account_event(&next).unwrap();
-        store.recover_native_accounting().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 18, "turns": 2}));
-        let projected = rows(dir.path());
-        assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0]["stage"], "outer.group.pipeline.agent");
-        assert_eq!(projected[0]["run_id"], "upgrade-parent.group.1.child");
-        assert_eq!(projected[0]["prompt_tokens"], 18);
-        assert_eq!(checkpoint_records(dir.path()), 2);
-        for entry in read_json(dir.path(), "usage_checkpoint.json")["records"]
-            .as_array()
-            .unwrap()
-        {
-            assert_eq!(entry["stage_path"], legacy.stage_path);
-        }
-
-        let files = [
-            "state.json",
-            "token_usage.jsonl",
-            "usage_checkpoint.json",
-            "log",
-        ];
-        let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
-        // Force a checkpoint reload instead of reusing the process-local journal.
-        std::fs::write(dir.path().join("usage_checkpoint.json"), &before[2]).unwrap();
-        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        reopened.recover_native_accounting().unwrap();
-        reopened.account_event(&next).unwrap();
-        reopened.account_event(&legacy).unwrap();
-        for (name, bytes) in files.iter().zip(&before) {
-            assert_eq!(&std::fs::read(dir.path().join(name)).unwrap(), bytes);
-        }
-
-        let mut conflict = next.clone();
-        conflict.usage.request_id = legacy.usage.request_id.clone();
-        assert!(reopened.account_event(&conflict).is_err());
-        for path in ["agent", "other/agent", "x/pipeline/agent"] {
-            let mut unrelated = record("upgrade-parent.group.1.child", "execution", "bad", 19);
-            unrelated.kind = kind;
-            unrelated.stage_path = path.into();
-            assert!(reopened.account_event(&unrelated).is_err());
-        }
-        for (name, bytes) in files.iter().zip(before) {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-        }
-    }
-}
-
-#[test]
-fn empty_log_recovery_preserves_legacy_state_without_creating_rows() {
-    for initial in [
-        json!({"cmd": "keep"}),
-        json!({"cmd": "keep", "token_usage": {"prompt_tokens": 7}}),
-    ] {
-        let (dir, store) = seed(initial.clone());
-        std::fs::write(dir.path().join("log"), b"").unwrap();
-        let mut expected = initial.clone();
-        expected["usage_revision"] = json!(0);
-        for _ in 0..2 {
-            store.recover_native_accounting().unwrap();
-            assert_eq!(read_json(dir.path(), "state.json"), expected);
-            assert!(!dir.path().join("token_usage.jsonl").exists());
-            assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), b"");
-            let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-            assert_eq!(
-                checkpoint["baseline"],
-                initial.get("token_usage").cloned().unwrap_or(json!({}))
-            );
-            assert_eq!(checkpoint["records"], json!([]));
-            assert_eq!(checkpoint["log_offset"], 0);
-        }
-    }
-}
-
-#[test]
-fn baseline_only_checkpoint_restores_lost_legacy_projections() {
-    let (dir, store) = seed(json!({
-        "cmd": "keep", "token_usage": {"prompt_tokens": 40, "turns": 3}
-    }));
-    let legacy = "{\"stage\":\"cmd\",\"prompt_tokens\":40,\"turns\":3}\n";
-    std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
-    store.recover_native_accounting().unwrap();
-    assert_eq!(checkpoint_records(dir.path()), 0);
-    for _ in 0..2 {
-        std::fs::remove_file(dir.path().join("token_usage.jsonl")).unwrap();
-        std::fs::write(dir.path().join("state.json"), "{\"cmd\":\"keep\"}").unwrap();
-        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        for _ in 0..2 {
-            reopened.recover_native_accounting().unwrap();
-            assert_eq!(totals(dir.path()), json!({"prompt_tokens": 40, "turns": 3}));
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap(),
-                legacy
-            );
-            assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-            assert_eq!(store_snapshot(dir.path()).revision, Some(0));
-            assert_eq!(checkpoint_records(dir.path()), 0);
-            assert!(!dir.path().join("log").exists());
-        }
-    }
-}
-
-#[test]
-fn missing_state_id_allows_own_usage_path_derivation() {
-    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        let (dir, store) = seed(json!({"cmd": "keep"}));
-        store.recover_native_accounting().unwrap();
-        let mut pending = record("own-run", "execution", "pending", 9);
-        pending.kind = kind;
-        let mut value: Value = serde_json::from_slice(&log_line(&pending)).unwrap();
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("accounting_stage_path");
-        let log = format!("{value}\n");
-        std::fs::write(dir.path().join("log"), &log).unwrap();
-        for _ in 0..2 {
-            let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-            reopened.recover_native_accounting().unwrap();
-            assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
-            assert_eq!(rows(dir.path())[0]["stage"], "pipeline.agent");
-            assert_eq!(checkpoint_records(dir.path()), 1);
-            assert_eq!(
-                read_json(dir.path(), "usage_checkpoint.json")["records"][0]["stage_path"],
-                "pipeline/agent"
-            );
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("log")).unwrap(),
-                log
-            );
-        }
-    }
-}
-
-#[test]
-fn ordinary_log_recovery_preserves_legacy_projections() {
-    for initial in [
-        json!({"cmd": "keep"}),
-        json!({"token_usage": {"prompt_tokens": 7}}),
-    ] {
-        for legacy_rows in [None, Some("{\"stage\":\"cmd\",\"prompt_tokens\":7}\n")] {
-            let (dir, store) = seed(initial.clone());
-            if let Some(rows) = legacy_rows {
-                std::fs::write(dir.path().join("token_usage.jsonl"), rows).unwrap();
-            }
-            let log = "{\"event\":{\"type\":\"log\",\"message\":\"ordinary output\"}}\n";
-            std::fs::write(dir.path().join("log"), log).unwrap();
-            let mut expected = initial.clone();
-            expected["usage_revision"] = json!(0);
-            for _ in 0..2 {
-                store.recover_native_accounting().unwrap();
-                assert_eq!(read_json(dir.path(), "state.json"), expected);
-                let rows = std::fs::read_to_string(dir.path().join("token_usage.jsonl"));
-                match legacy_rows {
-                    Some(expected) => assert_eq!(rows.unwrap(), expected),
-                    None => assert_eq!(rows.unwrap_err().kind(), std::io::ErrorKind::NotFound),
-                }
-                let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-                assert_eq!(checkpoint["records"], json!([]));
-                assert_eq!(checkpoint["log_offset"], log.len());
-                assert_eq!(
-                    std::fs::read_to_string(dir.path().join("log")).unwrap(),
-                    log
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn recovery_replays_complete_log_ahead_of_both_projections() {
     for partial_tail in [false, true] {
-        let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 40}, "cmd": "keep"}));
-        let legacy = "{\"stage\":\"cmd\",\"prompt_tokens\":40}\n";
-        std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
+        let (dir, store) = seed(json!({"cmd": "keep"}));
         std::fs::write(
             dir.path().join("usage_checkpoint.json"),
             json!({
-                "baseline": {"prompt_tokens": 40}, "legacy_rows": legacy, "records": [], "log_offset": 0
+                "records": [], "log_offset": 0
             })
             .to_string(),
         )
@@ -1209,18 +746,18 @@ fn recovery_replays_complete_log_ahead_of_both_projections() {
         }
         std::fs::write(dir.path().join("log"), &interrupted).unwrap();
         store.recover_native_accounting().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 49, "turns": 1}));
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 9, "turns": 1}));
         assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
         assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), interrupted);
-        assert_eq!(rows(dir.path()).len(), 2);
-        assert_eq!(rows(dir.path())[1]["prompt_tokens"], 9);
+        assert_eq!(rows(dir.path()).len(), 1);
+        assert_eq!(rows(dir.path())[0]["prompt_tokens"], 9);
         store.account_event(&pending).unwrap();
         store
             .account_event(&record("log-recovery", "execution", "next", 3))
             .unwrap();
         store.recover_native_accounting().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 52, "turns": 2}));
-        assert_eq!(rows(dir.path()).len(), 2);
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
+        assert_eq!(rows(dir.path()).len(), 1);
         assert_eq!(checkpoint_records(dir.path()), 2);
     }
 }
@@ -1262,7 +799,7 @@ fn recovery_ignores_torn_log_tail_without_truncation() {
     std::fs::write(
         dir.path().join("usage_checkpoint.json"),
         json!({
-            "baseline": {}, "legacy_rows": "", "records": [], "log_offset": 0
+            "records": [], "log_offset": 0
         })
         .to_string(),
     )
@@ -1273,8 +810,6 @@ fn recovery_ignores_torn_log_tail_without_truncation() {
     std::fs::write(dir.path().join("log"), &partial).unwrap();
     store.recover_native_accounting().unwrap();
     assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), partial);
-    assert!(totals(dir.path()).is_null());
-    assert!(!dir.path().join("token_usage.jsonl").exists());
     store.account_event(&pending).unwrap();
     assert!(std::fs::read(dir.path().join("log"))
         .unwrap()
@@ -1360,42 +895,6 @@ fn mismatched_record_and_log_event_rejected_without_disk_changes() {
 }
 
 #[test]
-fn initial_baseline_checkpoint_then_fsynced_log_recovers_before_projections() {
-    use std::io::Write;
-    let initial = json!({"cmd": "keep", "token_usage": {"prompt_tokens": 40, "turns": 3}});
-    let (dir, store) = seed(initial.clone());
-    let legacy = "{\"stage\":\"cmd\",\"prompt_tokens\":40,\"turns\":3}\n";
-    std::fs::write(dir.path().join("token_usage.jsonl"), legacy).unwrap();
-    store.recover_native_accounting().unwrap();
-    assert_eq!(checkpoint_records(dir.path()), 0);
-    let pending = record("first-append", "execution", "pending", 9);
-    let log = log_line(&pending);
-    let mut file = std::fs::File::create(dir.path().join("log")).unwrap();
-    file.write_all(&log).unwrap();
-    file.sync_all().unwrap();
-    std::fs::File::open(dir.path()).unwrap().sync_all().unwrap();
-    drop(file);
-    let mut expected = initial.clone();
-    expected["usage_revision"] = json!(0);
-    assert_eq!(read_json(dir.path(), "state.json"), expected);
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("token_usage.jsonl")).unwrap(),
-        legacy
-    );
-    for _ in 0..2 {
-        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        reopened.recover_native_accounting().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 49, "turns": 4}));
-        assert_eq!(rows(dir.path()).len(), 2);
-        assert_eq!(rows(dir.path())[0]["prompt_tokens"], 40);
-        assert_eq!(rows(dir.path())[1]["prompt_tokens"], 9);
-        assert_eq!(checkpoint_records(dir.path()), 1);
-        assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-        assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
-    }
-}
-
-#[test]
 fn malformed_usage_log_record_does_not_rewrite_projections() {
     let (dir, store) = seed(json!({"cmd": "keep"}));
     store
@@ -1413,66 +912,6 @@ fn malformed_usage_log_record_does_not_rewrite_projections() {
         assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
     }
     assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
-}
-
-#[test]
-fn recovery_imports_old_journal_and_wal_filenames_once() {
-    let (dir, store) = seed(json!({"cmd": "keep", "token_usage": {"prompt_tokens": 40}}));
-    let legacy = "{\"stage\":\"legacy\",\"prompt_tokens\":40}\n";
-    let first = record("old-import", "execution", "first", 9);
-    let next = record("old-import", "execution", "next", 3);
-    let journal =
-        json!({"baseline": {"prompt_tokens": 40}, "legacy_rows": legacy, "records": [first]})
-            .to_string();
-    let wal = format!(
-        "{}\n{}\n",
-        serde_json::to_string(&first).unwrap(),
-        serde_json::to_string(&next).unwrap()
-    );
-    std::fs::write(dir.path().join("native_accounting.json"), &journal).unwrap();
-    std::fs::write(dir.path().join("native_accounting.jsonl"), &wal).unwrap();
-    for _ in 0..2 {
-        store.recover_native_accounting().unwrap();
-        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 52, "turns": 2}));
-        assert_eq!(rows(dir.path()).len(), 2);
-        assert_eq!(rows(dir.path())[1]["prompt_tokens"], 12);
-        assert_eq!(checkpoint_records(dir.path()), 2);
-        assert_eq!(read_json(dir.path(), "state.json")["cmd"], "keep");
-        assert!(!dir.path().join("native_accounting.json").exists());
-        assert!(!dir.path().join("native_accounting.jsonl").exists());
-        let files = ["state.json", "token_usage.jsonl", "usage_checkpoint.json"];
-        let before = files.map(|name| std::fs::read(dir.path().join(name)).unwrap());
-        store.recover_native_accounting().unwrap();
-        for (name, bytes) in files.iter().zip(before) {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
-        }
-    }
-}
-
-#[test]
-fn recovery_retries_interrupted_migration_cleanup() {
-    let (dir, store) = seed(json!({}));
-    store.recover_native_accounting().unwrap();
-    let mut checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-    checkpoint["migration_cleanup"] = json!(["native_accounting.json", "native_accounting.jsonl"]);
-    std::fs::write(
-        dir.path().join("usage_checkpoint.json"),
-        checkpoint.to_string(),
-    )
-    .unwrap();
-    // One deletion completed before the crash; the other still needs retrying.
-    std::fs::write(dir.path().join("native_accounting.jsonl"), "old journal").unwrap();
-    store.recover_native_accounting().unwrap();
-    assert!(!dir.path().join("native_accounting.jsonl").exists());
-    assert!(read_json(dir.path(), "usage_checkpoint.json")
-        .get("migration_cleanup")
-        .is_none());
-    std::fs::write(dir.path().join("native_accounting.jsonl"), "unrelated").unwrap();
-    store.recover_native_accounting().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("native_accounting.jsonl")).unwrap(),
-        "unrelated"
-    );
 }
 
 #[test]
@@ -1614,7 +1053,7 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
 
 #[test]
 fn durable_dedup_survives_store_reopen() {
-    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 7}}));
+    let (dir, store) = seed(json!({}));
     let first = record("dedup", "execution", "request-1", 11);
     store.account_event(&first).unwrap();
     let before = std::fs::read(dir.path().join("token_usage.jsonl")).unwrap();
@@ -1622,7 +1061,7 @@ fn durable_dedup_survives_store_reopen() {
     let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
     reopened.account_event(&first).unwrap();
     reopened.recover_native_accounting().unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 18);
+    assert_eq!(totals(dir.path())["prompt_tokens"], 11);
     assert_eq!(
         std::fs::read(dir.path().join("token_usage.jsonl")).unwrap(),
         before
@@ -1631,7 +1070,7 @@ fn durable_dedup_survives_store_reopen() {
     // Another request in the same model turn is not a duplicate.
     let second = record("dedup", "execution", "request-2", 3);
     reopened.account_event(&second).unwrap();
-    assert_eq!(totals(dir.path())["prompt_tokens"], 21);
+    assert_eq!(totals(dir.path())["prompt_tokens"], 14);
     assert_eq!(rows(dir.path()).len(), 1);
 }
 
@@ -1697,71 +1136,36 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
 
 #[test]
 fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
-    for baseline in [0, 40] {
-        let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": baseline}}));
-        let legacy = if baseline == 0 {
-            String::new()
-        } else {
-            format!("{{\"stage\":\"legacy\",\"prompt_tokens\":{baseline}}}\n")
-        };
-        std::fs::write(dir.path().join("token_usage.jsonl"), &legacy).unwrap();
-        let first = record("interrupted", "execution", "first", 9);
-        std::fs::write(
-            dir.path().join("usage_checkpoint.json"),
-            json!({
-                "baseline": {"prompt_tokens": baseline},
-                "legacy_rows": legacy, "records": [first.clone()], "log_offset": 0
-            })
-            .to_string(),
-        )
-        .unwrap();
-        // Replay the duplicate directly, with neither projection committed.
-        store.account_event(&first).unwrap();
-        store
-            .account_event(&record("interrupted", "execution", "next", 3))
-            .unwrap();
-        store.recover_native_accounting().unwrap();
-        let summary = read_json(dir.path(), "state.json");
-        assert_eq!(
-            summary["token_usage"],
-            json!({"prompt_tokens": baseline + 12, "turns": 2})
-        );
-        let projected = rows(dir.path());
-        assert_eq!(projected.len(), if baseline == 0 { 1 } else { 2 });
-        let native = projected
-            .iter()
-            .find(|row| row["stage_run_id"] == "execution")
-            .unwrap();
-        assert_eq!(native["run_id"], "interrupted");
-        assert_eq!(native["prompt_tokens"], 12);
-        assert_eq!(native["turns"], 2);
-    }
-}
-
-#[test]
-fn imported_native_rows_survive_local_projection() {
-    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 17}}));
-    let imported = concat!(
-        "{\"run_id\":\"foreign\",\"stage_run_id\":\"execution\",\"stage\":\"pipeline.agent\",\"prompt_tokens\":10}\n",
-        "{\"run_id\":\"local\",\"stage_run_id\":\"imported\",\"stage\":\"pipeline.agent\",\"prompt_tokens\":7}\n"
-    );
-    std::fs::write(dir.path().join("token_usage.jsonl"), imported).unwrap();
-    let first = record("local", "execution", "first", 3);
-    store.account_event(&first).unwrap();
+    let (dir, store) = seed(json!({}));
+    let first = record("interrupted", "execution", "first", 9);
+    std::fs::write(
+        dir.path().join("usage_checkpoint.json"),
+        json!({
+            "records": [first.clone()], "log_offset": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Replay the duplicate directly, with neither projection committed.
     store.account_event(&first).unwrap();
     store
-        .account_event(&record("local", "execution", "next", 2))
+        .account_event(&record("interrupted", "execution", "next", 3))
         .unwrap();
     store.recover_native_accounting().unwrap();
-    assert!(
-        std::fs::read_to_string(dir.path().join("token_usage.jsonl"))
-            .unwrap()
-            .starts_with(imported)
+    let summary = read_json(dir.path(), "state.json");
+    assert_eq!(
+        summary["token_usage"],
+        json!({"prompt_tokens": 12, "turns": 2})
     );
     let projected = rows(dir.path());
-    assert_eq!(projected.len(), 3);
-    assert_eq!(projected[2]["prompt_tokens"], 5);
-    assert_eq!(totals(dir.path())["prompt_tokens"], 22);
+    assert_eq!(projected.len(), 1);
+    let native = projected
+        .iter()
+        .find(|row| row["stage_run_id"] == "execution")
+        .unwrap();
+    assert_eq!(native["run_id"], "interrupted");
+    assert_eq!(native["prompt_tokens"], 12);
+    assert_eq!(native["turns"], 2);
 }
 
 #[tokio::test]
@@ -1811,7 +1215,6 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
         }
         let rows_path = dir.path().join("token_usage.jsonl");
         assert!(!rows_path.exists() || std::fs::read_to_string(rows_path).unwrap().is_empty());
-        assert!(totals(dir.path()).is_null());
         while let Ok(event) = receiver.try_recv() {
             assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
         }
@@ -2068,61 +1471,28 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
 
 #[test]
 fn stage_paths_derives_descendant_path_without_setup_for_both_kinds() {
-    let paths = StagePaths::default();
+    let paths = StagePaths;
     let corr = CorrId::new()
         .with_run("scope-test.group.1.child")
         .with_stage("pipeline.agent")
         .with_stage_run_id("execution");
-    for kind in [UsageRecordKind::Request, UsageRecordKind::ReportedAggregate] {
-        assert_eq!(paths.resolve(&corr, kind).unwrap(), "pipeline/agent");
-    }
-}
-
-#[test]
-fn stage_paths_uses_own_paths_and_isolates_aggregate_sources() {
-    let paths = StagePaths::default();
-    let run = "paths-join";
-    let left = "paths-join.group.1.left";
-    let right = "paths-join.group.1.right";
-    paths.register_aggregate(run, "execution", "parent");
-    paths.register_aggregate(left, "execution", "legacy/left");
-    paths.register_aggregate(right, "execution", "legacy/right");
-    for (source, request_path, aggregate_path) in [
-        (run, "pipeline/agent", "parent"),
-        (left, "pipeline/agent", "legacy/left"),
-        (right, "pipeline/agent", "legacy/right"),
-    ] {
-        let corr = CorrId::new()
-            .with_run(source)
-            .with_stage("pipeline.agent")
-            .with_stage_run_id("execution");
-        assert_eq!(
-            paths.resolve(&corr, UsageRecordKind::Request).unwrap(),
-            request_path
-        );
-        assert_eq!(
-            paths
-                .resolve(&corr, UsageRecordKind::ReportedAggregate)
-                .unwrap(),
-            aggregate_path
-        );
-    }
+    assert_eq!(paths.resolve(&corr).unwrap(), "pipeline/agent");
 }
 
 #[test]
 fn usage_revision_tracks_unique_requests_and_duplicates_return_current_snapshot() {
-    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 7}}));
+    let (dir, store) = seed(json!({}));
     let first = record("revision", "execution", "first", 11);
     let initial = store.account_event(&first).unwrap();
-    assert_eq!(initial.revision, Some(1));
-    assert_eq!(initial.prompt_tokens, Some(18));
+    assert_eq!(initial.revision, 1);
+    assert_eq!(initial.prompt_tokens, Some(11));
     assert_eq!(initial.turns, Some(1));
     assert_eq!(store.account_event(&first).unwrap(), initial);
 
     let second = record("revision", "execution", "second", 3);
     let current = store.account_event(&second).unwrap();
-    assert_eq!(current.revision, Some(2));
-    assert_eq!(current.prompt_tokens, Some(21));
+    assert_eq!(current.revision, 2);
+    assert_eq!(current.prompt_tokens, Some(14));
     assert_eq!(current.turns, Some(2));
     assert_eq!(store.account_event(&first).unwrap(), current);
     assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 2);
@@ -2150,7 +1520,7 @@ fn store_snapshot(dir: &Path) -> super::super::gremlin::RunUsage {
 
 #[test]
 fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twice() {
-    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 40}}));
+    let (dir, store) = seed(json!({}));
     let first = record("revision-recovery", "execution", "first", 9);
     store.account_event(&first).unwrap();
     store.recover_native_accounting().unwrap();
@@ -2170,8 +1540,8 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
     let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
     reopened.recover_native_accounting().unwrap();
     let recovered = store_snapshot(dir.path());
-    assert_eq!(recovered.revision, Some(2));
-    assert_eq!(recovered.prompt_tokens, Some(52));
+    assert_eq!(recovered.revision, 2);
+    assert_eq!(recovered.prompt_tokens, Some(12));
     assert_eq!(recovered.turns, Some(2));
     assert_eq!(rows(dir.path())[0]["prompt_tokens"], 12);
 
@@ -2179,73 +1549,7 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
     assert_eq!(reopened.account_event(&first).unwrap(), recovered);
     assert_eq!(reopened.account_event(&second).unwrap(), recovered);
     let third = record("revision-recovery", "execution", "third", 1);
-    assert_eq!(reopened.account_event(&third).unwrap().revision, Some(3));
-}
-
-#[test]
-fn usage_revision_rebuilds_unique_record_count_ignoring_checkpoint_revision() {
-    let (dir, store) = seed(json!({}));
-    let first = record("old-checkpoint", "execution", "first", 9);
-    let second = record("old-checkpoint", "execution", "second", 3);
-    store.account_event(&first).unwrap();
-    store.account_event(&second).unwrap();
-    store.recover_native_accounting().unwrap();
-    drop(store);
-    let mut checkpoint = read_json(dir.path(), "usage_checkpoint.json");
-    checkpoint["revision"] = json!(99);
-    // Old checkpoints may contain duplicate records; they are not generations.
-    let records = checkpoint["records"].as_array_mut().unwrap();
-    records.push(records[0].clone());
-    std::fs::write(
-        dir.path().join("usage_checkpoint.json"),
-        serde_json::to_vec(&checkpoint).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
-    let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-    reopened.recover_native_accounting().unwrap();
-    let snapshot = reopened.account_event(&first).unwrap();
-    assert_eq!(snapshot.revision, Some(2));
-    assert_eq!(snapshot.prompt_tokens, Some(12));
-    assert_eq!(checkpoint_records(dir.path()), 2);
-
-    assert_eq!(
-        reopened
-            .account_event(&record("old-checkpoint", "execution", "third", 1))
-            .unwrap()
-            .revision,
-        Some(3)
-    );
-}
-
-#[test]
-fn usage_revision_is_unknown_until_baseline_only_native_recovery() {
-    let initial = json!({"token_usage": {"prompt_tokens": 7, "turns": 0}});
-    let (dir, _store) = seed(initial.clone());
-    let mut expected = store_snapshot(dir.path());
-    assert_eq!(expected.revision, None);
-    assert_eq!(expected.prompt_tokens, Some(7));
-    expected.revision = Some(0);
-    for _ in 0..2 {
-        let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        reopened.recover_native_accounting().unwrap();
-        assert_eq!(store_snapshot(dir.path()), expected);
-        assert_eq!(
-            read_json(dir.path(), "state.json")["token_usage"],
-            initial["token_usage"]
-        );
-        assert_eq!(read_json(dir.path(), "state.json")["usage_revision"], 0);
-
-        assert_eq!(checkpoint_records(dir.path()), 0);
-        assert!(!dir.path().join("token_usage.jsonl").exists());
-    }
-    for revision in [json!(null), json!(-1), json!("2"), json!(1.5)] {
-        let tree = json!({"usage_revision": revision});
-        assert_eq!(
-            super::super::gremlin::RunUsage::from_tree(tree.as_object().unwrap()).revision,
-            None
-        );
-    }
+    assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
 }
 
 fn assert_committed_snapshot(event: &EventKind, dir: &Path) {
@@ -2253,21 +1557,20 @@ fn assert_committed_snapshot(event: &EventKind, dir: &Path) {
         panic!("expected usage commit, got {event:?}");
     };
     let projected = store_snapshot(dir);
-    assert!(revision.is_some());
     assert_eq!(*revision, projected.revision);
-    assert_eq!(usage.as_ref(), Some(&projected));
+    assert_eq!(usage, &projected);
 }
 
 #[tokio::test]
 async fn committed_payload_tracks_each_projection_and_duplicate() {
     let run = "accounting-commit-snapshots";
-    let (dir, store) = seed(json!({"token_usage": {"prompt_tokens": 7}}));
+    let (dir, store) = seed(json!({}));
     let collector = AccountingCollector::start(run, Arc::new(store)).unwrap();
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     for (request, tokens, revision, total) in [
-        ("first", 11, 1, 18),
-        ("second", 3, 2, 21),
-        ("first", 11, 2, 21),
+        ("first", 11, 1, 11),
+        ("second", 3, 2, 14),
+        ("first", 11, 2, 14),
     ] {
         let entry = record(run, "execution", request, tokens);
         emit_corr_event(
@@ -2280,7 +1583,7 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
                     if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
                         assert_committed_snapshot(event.kind(), dir.path());
                         let projected = store_snapshot(dir.path());
-                        assert_eq!(projected.revision, Some(revision));
+                        assert_eq!(projected.revision, revision);
                         assert_eq!(projected.prompt_tokens, Some(total));
                         break;
                     }

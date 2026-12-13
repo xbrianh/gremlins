@@ -42,10 +42,9 @@ impl From<LogLevel> for log::Level {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageRecordKind {
-    #[default]
     Request,
     ReportedAggregate,
 }
@@ -99,10 +98,8 @@ pub enum EventKind {
     /// Signals that usage accounting has been committed; not a chat or stream event.
     #[serde(rename = "usage_committed")]
     UsageCommitted {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revision: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<crate::usage::RunUsage>,
+        revision: u64,
+        usage: crate::usage::RunUsage,
     },
 
     // ── From InteractiveEvent ─────────────────────────────────────────
@@ -146,8 +143,6 @@ pub enum EventKind {
     // ── Stage-stream protocol ─────────────────────────────────────────
     #[serde(rename = "stage_boundary")]
     StageBoundary {
-        // Legacy boundaries predate stage-run identities; new producers always supply one.
-        #[serde(default)]
         stage_run_id: String,
         stage: String,
         stage_type: String,
@@ -267,43 +262,6 @@ mod tests {
     use crate::events::ModelCallUsage;
 
     #[test]
-    fn legacy_token_usage_ignores_running_totals() {
-        let event: EventKind = serde_json::from_str(
-            r#"{"type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":7}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            event,
-            EventKind::TokenUsage {
-                last_prompt_tokens: Some(7),
-                last_cached_input_tokens: None
-            }
-        ));
-        assert_eq!(
-            serde_json::to_value(event).unwrap(),
-            serde_json::json!({
-                "type": "token_usage", "last_prompt_tokens": 7
-            })
-        );
-    }
-
-    #[test]
-    fn legacy_done_ignores_usage() {
-        let event: EventKind =
-            serde_json::from_str(r#"{"type":"done","text":"t","summary":"s","usage":{"turns":1}}"#)
-                .unwrap();
-        assert!(
-            matches!(&event, EventKind::Done { text, summary } if text == "t" && summary == "s")
-        );
-        assert_eq!(
-            serde_json::to_value(event).unwrap(),
-            serde_json::json!({
-                "type": "done", "text": "t", "summary": "s"
-            })
-        );
-    }
-
-    #[test]
     fn log_levels_convert_in_both_directions() {
         for (external, internal) in [
             (log::Level::Error, LogLevel::Error),
@@ -419,24 +377,13 @@ mod tests {
     }
 
     #[test]
-    fn usage_committed_round_trips_without_payload_and_is_not_chat_or_stream() {
+    fn usage_committed_is_not_chat_or_stream() {
         let event = EventKind::UsageCommitted {
-            revision: None,
-            usage: None,
+            revision: 0,
+            usage: Default::default(),
         };
-        let expected = serde_json::json!({"type": "usage_committed"});
-        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
-        let decoded: EventKind = serde_json::from_value(expected.clone()).unwrap();
-        assert!(matches!(
-            decoded,
-            EventKind::UsageCommitted {
-                revision: None,
-                usage: None
-            }
-        ));
-        assert!(!decoded.is_chat_event());
-        assert!(!decoded.is_stream_event());
-        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+        assert!(!event.is_chat_event());
+        assert!(!event.is_stream_event());
     }
 
     #[test]
@@ -530,19 +477,13 @@ mod tests {
 
     #[test]
     fn stage_boundary_preserves_invocation_payload() {
-        let legacy = serde_json::json!({
+        let current = serde_json::json!({
             "type": "stage_boundary",
+            "stage_run_id": "stage-run-id",
             "stage": "agent",
             "stage_type": "agent",
             "active": true
         });
-        let event: EventKind = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(
-            matches!(event, EventKind::StageBoundary { stage_run_id, .. } if stage_run_id.is_empty())
-        );
-
-        let mut current = legacy;
-        current["stage_run_id"] = "stage-run-id".into();
         let event: EventKind = serde_json::from_value(current.clone()).unwrap();
         assert_eq!(serde_json::to_value(event).unwrap(), current);
     }

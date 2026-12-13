@@ -368,11 +368,11 @@ mod tests {
                 Some("→ build/test"),
             ),
             (
-                serde_json::json!({"type":"stage_boundary","stage":"build","stage_type":"exec","active":true}),
+                serde_json::json!({"type":"stage_boundary","stage_run_id":"1","stage":"build","stage_type":"exec","active":true}),
                 Some("stage build (exec) started"),
             ),
             (
-                serde_json::json!({"type":"stage_boundary","stage":"build","stage_type":"exec","active":false}),
+                serde_json::json!({"type":"stage_boundary","stage_run_id":"1","stage":"build","stage_type":"exec","active":false}),
                 Some("stage build (exec) ended"),
             ),
             (
@@ -413,7 +413,10 @@ mod tests {
                 None,
             ),
             (serde_json::json!({"type":"stream_reset"}), None),
-            (serde_json::json!({"type":"usage_committed"}), None),
+            (
+                serde_json::json!({"type":"usage_committed","revision":1,"usage":{"revision":1}}),
+                None,
+            ),
         ];
         for (value, expected) in cases {
             let record = display_record(serde_json::from_value(value.clone()).unwrap());

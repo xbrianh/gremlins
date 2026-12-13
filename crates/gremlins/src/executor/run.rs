@@ -138,16 +138,8 @@ async fn run_stage_scoped(
             {
                 gremlin.ensure_accounting()?;
             }
-            crate::executor::run_agent::run_agent(
-                stage,
-                gremlin,
-                &invocation,
-                scope,
-                &stage_usage_path,
-                enc_model,
-                enc_tm,
-            )
-            .await
+            crate::executor::run_agent::run_agent(stage, gremlin, &invocation, enc_model, enc_tm)
+                .await
         }
         ExecutorStage::Exec { .. } => {
             crate::executor::run_exec::run_exec(stage, gremlin, &invocation, enc_model, enc_tm)
@@ -655,7 +647,7 @@ mod tests {
         gremlin.finish(0).await.unwrap();
 
         let projected = super::super::gremlin::RunUsage::from_tree(&gremlin.state.state_tree());
-        assert_eq!(projected.revision, Some(0));
+        assert_eq!(projected.revision, 0);
         let events = subscription.drain();
         assert!(!events
             .iter()
@@ -669,7 +661,7 @@ mod tests {
         match commits[0].kind() {
             EventKind::UsageCommitted { revision, usage } => {
                 assert_eq!(*revision, projected.revision);
-                assert_eq!(usage.as_ref(), Some(&projected));
+                assert_eq!(usage, &projected);
             }
             _ => unreachable!(),
         }

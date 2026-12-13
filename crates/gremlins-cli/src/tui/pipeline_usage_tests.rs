@@ -40,7 +40,7 @@ fn listing(tokens: u64, turns: u64, revision: u64, status: &str, stage: &str) ->
     view.status = status.into();
     view.stage = stage.into();
     view.usage = RunUsage {
-        revision: Some(revision),
+        revision,
         prompt_tokens: Some(tokens),
         turns: Some(turns),
         ..Default::default()
@@ -108,7 +108,7 @@ impl Watch {
 
 fn committed(tokens: u64, turns: u64, revision: u64) -> Value {
     let usage = RunUsage {
-        revision: Some(revision),
+        revision,
         prompt_tokens: Some(tokens),
         turns: Some(turns),
         ..Default::default()
@@ -145,22 +145,6 @@ fn equal_and_unrevisioned_snapshots_apply_without_forgetting_revision() {
     watch.bus(None, committed(12800, 3, 3));
     watch.snapshot(13000, 4, 3, "running", "B");
     watch.retained(13000);
-    let mut unrevisioned = listing(14000, 5, 3, "done", "B");
-    unrevisioned.view.usage.revision = None;
-    store_queries::reconcile_store_snapshot(
-        &mut watch.app,
-        watch.generation,
-        watch.generation,
-        &[unrevisioned],
-    );
-    watch.retained(14000);
-    assert_eq!(watch.app.active_runs["pipeline"].usage_revision, Some(3));
-    assert_eq!(watch.app.active_runs["pipeline"].turns, Some(5));
-    watch.bus(None, committed(800, 2, 2));
-    watch.snapshot(800, 2, 2, "stopped", "B");
-    watch.retained(14000);
-    assert_eq!(watch.app.active_runs["pipeline"].status, "stopped");
-    assert_eq!(watch.app.active_runs["pipeline"].usage_revision, Some(3));
 }
 
 #[test]
@@ -180,7 +164,6 @@ fn watch_pipeline_trace_retains_a_during_b_and_pushes_before_b_returns() {
     watch.bus(Some("A"), usage(12000, 1, Some(12000)));
     let effects = watch.bus(None, committed(12000, 1, 1));
     assert!(!effects.refresh_status);
-    assert!(!effects.usage_committed);
     watch.retained(12000);
     assert_eq!(watch.app.active_runs["pipeline"].turns, Some(1));
 
@@ -214,7 +197,6 @@ fn watch_pipeline_trace_retains_a_during_b_and_pushes_before_b_returns() {
     // Stream drop commits B before backend return or RunCompleted.
     let effects = watch.bus(None, committed(12800, 2, 2));
     assert!(!effects.refresh_status);
-    assert!(!effects.usage_committed);
     assert!(!effects.close_follow);
     watch.retained(12800);
     assert_eq!(watch.app.active_runs["pipeline"].turns, Some(2));
@@ -238,7 +220,6 @@ fn watch_pipeline_trace_retains_a_during_b_and_pushes_before_b_returns() {
     watch.retained(12800);
     let effects = watch.bus(None, committed(12800, 2, 2));
     assert!(!effects.refresh_status);
-    assert!(!effects.usage_committed);
     watch.retained(12800);
     watch.bus(None, json!({"type":"run_completed", "exit_code":0}));
     watch.retained(12800);

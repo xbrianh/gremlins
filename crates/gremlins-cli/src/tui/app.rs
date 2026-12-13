@@ -1049,7 +1049,7 @@ mod tests {
             cache_creation_input_tokens: Some(10),
             turns: Some(2),
             cost_usd: Some(0.5),
-            revision: None,
+            revision: 0,
         };
         app.upsert_run_from_listing(&listing);
         let run = app.active_runs.get_mut("listed").unwrap();
@@ -1096,7 +1096,7 @@ mod tests {
             cache_creation_input_tokens: Some(400),
             turns: Some(8),
             cost_usd: Some(0.8),
-            revision: None,
+            revision: 0,
         };
         app.upsert_run_from_listing(&listing);
         app.on_token_usage("listed".into(), Some(500), Some(200));
@@ -1129,12 +1129,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-        for (revision, tokens, expected) in [
-            (Some(1), 100, 12800),
-            (None, 800, 800),
-            (Some(1), 100, 800),
-            (Some(2), 900, 900),
-        ] {
+        for (revision, tokens, expected) in [(1, 100, 12800), (2, 900, 900)] {
             listing.view.status = "done".into();
             listing.view.stage = "B".into();
             listing.view.definition = "updated".into();
@@ -1155,7 +1150,7 @@ mod tests {
             assert_eq!(run.project, "/new/project");
         }
         listing.view.status = "stopped".into();
-        listing.view.usage.revision = Some(1);
+        listing.view.usage.revision = 1;
         let removed = crate::tui::store_queries::reconcile_store_snapshot(
             &mut app,
             1,
@@ -1166,7 +1161,7 @@ mod tests {
         assert_eq!(app.active_runs["listed"].status, "stopped");
         assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
         assert_eq!(app.active_runs["listed"].usage_revision, Some(2));
-        listing.view.usage.revision = Some(3);
+        listing.view.usage.revision = 3;
         app.upsert_run_from_listing(&listing);
         assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
         assert_eq!(app.active_runs["listed"].usage_revision, Some(3));

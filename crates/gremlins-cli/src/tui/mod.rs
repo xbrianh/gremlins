@@ -2409,9 +2409,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     if effects.close_follow {
                         close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                     }
-                    if effects.usage_committed {
-                        status_reads.usage_committed(&store_tx);
-                    } else if effects.refresh_status {
+                    if effects.refresh_status {
                         status_reads.refresh(&store_tx);
                     }
                 }

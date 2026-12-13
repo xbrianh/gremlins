@@ -4569,14 +4569,9 @@ mod native_storage_tests {
     #[test]
     fn accounting_cleanup_only_removes_owned_random_temps() {
         let dir = tempfile::tempdir().unwrap();
-        let orphan = dir
-            .path()
-            .join("native_accounting.0123456789abcdef01234567.tmp");
         let unrelated = dir.path().join("notes.0123456789abcdef01234567.tmp");
-        std::fs::write(&orphan, "partial").unwrap();
         std::fs::write(&unrelated, "keep").unwrap();
         cleanup_accounting_temps(dir.path()).unwrap();
-        assert!(!orphan.exists());
         assert!(unrelated.exists());
     }
 
@@ -4585,12 +4580,7 @@ mod native_storage_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state.json");
         std::fs::write(&state, b"{\"cmd\":\"keep\"}").unwrap();
-        for prefix in [
-            "state",
-            "native_accounting",
-            "usage_checkpoint",
-            "token_usage",
-        ] {
+        for prefix in ["state", "usage_checkpoint", "token_usage"] {
             std::fs::write(
                 dir.path()
                     .join(format!("{prefix}.0123456789abcdef01234567.tmp")),
@@ -4601,26 +4591,20 @@ mod native_storage_tests {
         let unrelated = dir.path().join("state.manual.tmp");
         std::fs::write(&unrelated, b"keep").unwrap();
         persist_native_accounting(&state, None, None).unwrap();
-        assert_eq!(
-            std::fs::read(&state).unwrap(),
-            b"{\"cmd\":\"keep\",\"usage_revision\":0}"
-        );
         assert!(unrelated.exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
-        assert!(!dir.path().join("native_accounting.json").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
         let checkpoint: NativeJournal = serde_json::from_slice(
             &std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(checkpoint.log_offset, 0);
         assert!(checkpoint.records.is_empty());
-        assert!(!dir.path().join(TOKEN_USAGE_JSONL).exists());
     }
 
     #[test]
     fn failed_replace_removes_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("native_accounting.json");
+        let target = dir.path().join("usage_checkpoint.json");
         std::fs::create_dir(&target).unwrap();
         assert!(durable_replace(&target, b"{}").is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);

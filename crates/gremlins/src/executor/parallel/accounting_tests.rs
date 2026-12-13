@@ -662,8 +662,8 @@ async fn command_child_cost_is_live_before_join_and_not_doubled_at_join() {
                         let projected = crate::executor::gremlin::RunUsage::from_tree(
                             read_json(&path, "state.json").as_object().unwrap(),
                         );
-                        assert_eq!(*revision, Some(1));
-                        assert_eq!(usage.as_ref(), Some(&projected));
+                        assert_eq!(*revision, 1);
+                        assert_eq!(usage, &projected);
                         assert_eq!(projected.revision, *revision);
                         assert_eq!(projected.cost_usd, Some(0.25));
                         assert_eq!(projected.prompt_tokens, Some(12));

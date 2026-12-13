@@ -15,7 +15,6 @@ pub use crate::events::UsageRecordKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageRecord {
-    #[serde(default)]
     pub kind: UsageRecordKind,
     #[serde(with = "corr_serde")]
     pub corr_id: CorrId,
@@ -125,49 +124,19 @@ pub(crate) fn add(
     Ok(())
 }
 
-#[derive(Default)]
-struct StagePaths {
-    state: Mutex<StagePathState>,
-}
-
-#[derive(Default)]
-struct StagePathState {
-    aggregates: HashMap<(String, String), String>,
-}
+struct StagePaths;
 
 impl StagePaths {
-    fn register_aggregate(&self, source: &str, stage_run_id: &str, path: &str) {
-        self.state.lock().unwrap().aggregates.insert(
-            (source.to_owned(), stage_run_id.to_owned()),
-            path.to_owned(),
-        );
-    }
-
     /// Validate invocation identity before resolving its accounting projection path.
-    fn resolve(&self, corr: &CorrId, kind: UsageRecordKind) -> Result<String, StateError> {
+    fn resolve(&self, corr: &CorrId) -> Result<String, StateError> {
         let stage = corr
             .stage()
             .ok_or_else(|| StateError::Other("usage missing s: (stage) segment".into()))?;
-        let stage_run_id = corr
-            .stage_run_id()
+        corr.stage_run_id()
             .ok_or_else(|| StateError::Other("usage missing x: (stage_run_id) segment".into()))?;
-        let source = corr
-            .run()
+        corr.run()
             .ok_or_else(|| StateError::Other("usage missing r: (run) segment".into()))?;
-        if kind == UsageRecordKind::Request {
-            return Ok(stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"));
-        }
-        let state = self.state.lock().unwrap();
-        // Overrides change only aggregate projection, never invocation attribution.
-        Ok((kind == UsageRecordKind::ReportedAggregate)
-            .then(|| {
-                state
-                    .aggregates
-                    .get(&(source.to_owned(), stage_run_id.to_owned()))
-            })
-            .flatten()
-            .cloned()
-            .unwrap_or_else(|| stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/")))
+        Ok(stage.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"))
     }
 }
 type Registry = Mutex<HashMap<String, Weak<AccountingCollector>>>;
@@ -176,26 +145,12 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(Default::default)
 }
 
-/// Both callbacks run under the registry lock: keep them brief and never re-enter
-/// the registry or perform blocking work beyond the short path-state updates.
-fn for_each_live_collector(filter: impl Fn(&str) -> bool, mut f: impl FnMut(&AccountingCollector)) {
-    for (run, collector) in registry().lock().unwrap().iter() {
-        if filter(run) {
-            if let Some(collector) = collector.upgrade() {
-                f(&collector);
-            }
-        }
-    }
-}
-
 /// One lossless subscription per exact run. The task does not own this handle;
 /// dropping the last handle unsubscribes. Keep it for the whole run if possible.
 pub struct AccountingCollector {
-    run_id: String,
     commands:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), StateError>>>,
     _subscriber: Subscriber<EventKind>,
-    paths: Arc<StagePaths>,
 }
 
 impl AccountingCollector {
@@ -213,12 +168,9 @@ impl AccountingCollector {
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<
             tokio::sync::oneshot::Sender<Result<(), StateError>>,
         >();
-        let paths = Arc::new(StagePaths::default());
         let handle = Arc::new(Self {
-            run_id: run_id.to_owned(),
             commands,
             _subscriber: subscriber,
-            paths: paths.clone(),
         });
         registry.insert(run_id.to_owned(), Arc::downgrade(&handle));
         let run_id = run_id.to_owned();
@@ -232,7 +184,7 @@ impl AccountingCollector {
                         // Producers have returned before this barrier. Drain everything
                         // already queued, not just events selected before the command.
                         while let Ok(event) = receiver.try_recv() {
-                            capture_blocking(&run_id, &store, &paths, event, &mut failure).await;
+                            capture_blocking(&run_id, &store, event, &mut failure).await;
                         }
                         recover(store.clone(), &mut failure).await;
                         let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Shared(e.clone())));
@@ -240,7 +192,7 @@ impl AccountingCollector {
                     }
                     event = receiver.recv() => {
                         match event {
-                            Recv::Event(event) => capture_blocking(&run_id, &store, &paths, event, &mut failure).await,
+                            Recv::Event(event) => capture_blocking(&run_id, &store, event, &mut failure).await,
                             _ => { failure.get_or_insert_with(|| Arc::new(StateError::Other("native accounting subscription closed or lagged".into()))); break; }
                         }
                     }
@@ -248,22 +200,6 @@ impl AccountingCollector {
             }
         });
         Ok(handle)
-    }
-
-    /// Register the executor's legacy projection path without changing event attribution.
-    /// Capture still requires both s: and x: on the invocation CorrId.
-    pub(crate) fn register_aggregate_stage_path(&self, stage_run_id: &str, path: String) {
-        self.paths
-            .register_aggregate(&self.run_id, stage_run_id, &path);
-        // Ancestors project this source run using the same local override.
-        for_each_live_collector(
-            |run| run != self.run_id && CorrId::is_self_or_descendant(&self.run_id, run),
-            |collector| {
-                collector
-                    .paths
-                    .register_aggregate(&self.run_id, stage_run_id, &path)
-            },
-        );
     }
 
     pub async fn flush(&self) -> Result<(), StateError> {
@@ -292,7 +228,6 @@ async fn recover(store: Arc<dyn StateStore + Send + Sync>, failure: &mut Option<
 async fn capture_blocking(
     run: &str,
     store: &Arc<dyn StateStore + Send + Sync>,
-    paths: &Arc<StagePaths>,
     event: DispatchEvent<EventKind>,
     failure: &mut Option<Arc<StateError>>,
 ) {
@@ -301,10 +236,9 @@ async fn capture_blocking(
     }
     let run = run.to_owned();
     let store = store.clone();
-    let paths = paths.clone();
     match tokio::task::spawn_blocking(move || {
         let mut failure = None;
-        capture(&run, &*store, &paths, &event, &mut failure);
+        capture(&run, &*store, &StagePaths, &event, &mut failure);
         failure
     })
     .await
@@ -337,7 +271,7 @@ fn capture(
         return;
     };
     let result = (|| {
-        let path = paths.resolve(event.corr_id(), kind)?;
+        let path = paths.resolve(event.corr_id())?;
         let record = UsageRecord {
             kind,
             corr_id: event.corr_id().clone(),

@@ -162,7 +162,7 @@ impl ActiveRun {
             self.cache_creation_input_tokens = None;
             self.turns = Some(0);
         }
-        self.usage_revision = usage.revision.or(self.usage_revision);
+        self.usage_revision = Some(usage.revision);
         self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
         self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
         self.reasoning_tokens = usage.reasoning_tokens.or(self.reasoning_tokens);
@@ -186,12 +186,10 @@ impl ActiveRun {
         self.apply_totals(usage, true);
     }
 
-    fn accepts_revision(&self, revision: Option<u64>, strict: bool) -> bool {
-        match (self.usage_revision, revision) {
-            (Some(current), Some(incoming)) => {
-                incoming > current || (!strict && incoming == current)
-            }
-            _ => true,
+    fn accepts_revision(&self, revision: u64, strict: bool) -> bool {
+        match self.usage_revision {
+            Some(current) => revision > current || (!strict && revision == current),
+            None => true,
         }
     }
 
@@ -200,10 +198,10 @@ impl ActiveRun {
         revision: u64,
         mut usage: gremlins::executor::gremlin::RunUsage,
     ) {
-        if !self.accepts_revision(Some(revision), true) {
+        if !self.accepts_revision(revision, true) {
             return;
         }
-        usage.revision = Some(revision);
+        usage.revision = revision;
         self.apply_totals(&usage, true);
     }
 

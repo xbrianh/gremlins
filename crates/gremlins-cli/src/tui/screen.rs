@@ -4172,7 +4172,7 @@ Buffer:
                 "type": kind, "text": "new output", "summary": "finished",
                 "id": "t1", "name": "Bash", "call": "Bash(echo)", "output": "tool output",
                 "is_stderr": false, "tool_calls": [],
-                "turn": 1, "stage": "implement", "stage_type": "agent", "active": true,
+                "turn": 1, "stage_run_id": "1", "stage": "implement", "stage_type": "agent", "active": true,
                 "ts": "now", "seq": 1,
                 "corr_id": "r:run:s:agent:k:2.a3f1:x:b:y:agent"
             });
@@ -4549,7 +4549,7 @@ Buffer:
             ),
             (
                 "stage_boundary",
-                serde_json::json!({"type":"stage_boundary","stage":"implement","stage_type":"agent","active":true}),
+                serde_json::json!({"type":"stage_boundary","stage_run_id":"1","stage":"implement","stage_type":"agent","active":true}),
                 "stage_boundary",
             ),
         ] {

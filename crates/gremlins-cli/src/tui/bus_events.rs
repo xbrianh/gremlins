@@ -10,7 +10,6 @@ use super::watch_seed::WatchSeeds;
 pub(super) struct BusEffects {
     pub(super) close_follow: bool,
     pub(super) refresh_status: bool,
-    pub(super) usage_committed: bool,
 }
 
 /// Observe live boundaries before applying run-list lifecycle updates.
@@ -74,15 +73,10 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
             app.on_stage_transition(run, stage, sub_stage);
         }
         EventKind::UsageCommitted { revision, usage } => {
-            if let (Some(revision), Some(usage)) = (revision, usage) {
-                app.active_runs
-                    .entry(run)
-                    .or_default()
-                    .apply_pushed_usage(revision, usage);
-            } else {
-                effects.refresh_status = true;
-                effects.usage_committed = true;
-            }
+            app.active_runs
+                .entry(run)
+                .or_default()
+                .apply_pushed_usage(revision, usage);
         }
         EventKind::Bail { reason } => log::info!("[{run}] bail: {reason}"),
         EventKind::TokenUsage {
@@ -174,6 +168,7 @@ mod bus_record_tests {
         serde_json::json!({
             "type":"usage_committed", "revision":revision,
             "usage":{
+                "revision":revision,
                 "prompt_tokens":100, "completion_tokens":20, "reasoning_tokens":5,
                 "cached_input_tokens":40, "cache_creation_input_tokens":10,
                 "turns":3, "cost_usd":0.25
@@ -203,7 +198,6 @@ mod bus_record_tests {
 
     fn assert_no_effects(effects: BusEffects) {
         assert!(!effects.refresh_status);
-        assert!(!effects.usage_committed);
         assert!(!effects.close_follow);
     }
 
@@ -242,7 +236,7 @@ mod bus_record_tests {
             &mut app,
             record(
                 "A",
-                serde_json::json!({"type":"usage_committed", "revision":9, "usage":{}}),
+                serde_json::json!({"type":"usage_committed", "revision":9, "usage":{"revision":9}}),
             ),
         ));
         let run = &app.active_runs["A"];
@@ -297,32 +291,6 @@ mod bus_record_tests {
         assert!(run.project.is_empty());
         assert_eq!(run.last_prompt_tokens, None);
         assert_eq!(run.last_cached_input_tokens, None);
-    }
-
-    #[test]
-    fn incomplete_usage_committed_requests_legacy_refresh_without_mutation() {
-        for event in [
-            serde_json::json!({"type":"usage_committed"}),
-            serde_json::json!({"type":"usage_committed", "revision":8}),
-            serde_json::json!({"type":"usage_committed", "usage":{"prompt_tokens":999}}),
-            serde_json::json!({"type":"usage_committed", "revision":null, "usage":{}}),
-            serde_json::json!({"type":"usage_committed", "revision":8, "usage":null}),
-        ] {
-            let mut app = App::new();
-            app.active_runs.insert("A".into(), populated_run());
-            app.watch_following = Some("A".into());
-            app.watch_follow_error = Some("old error".into());
-            let before = format!("{:?}", app.active_runs["A"]);
-            for run in ["A", "unknown"] {
-                let effects = apply_bus_record(&mut app, record(run, event.clone()));
-                assert!(effects.refresh_status);
-                assert!(effects.usage_committed);
-                assert!(!effects.close_follow);
-                assert_eq!(app.active_runs.len(), 1);
-                assert_eq!(format!("{:?}", app.active_runs["A"]), before);
-                assert_live_context_preserved(&app);
-            }
-        }
     }
 
     #[test]

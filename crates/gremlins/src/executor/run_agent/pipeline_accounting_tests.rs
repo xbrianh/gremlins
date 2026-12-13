@@ -149,7 +149,6 @@ async fn real_command_stream_json_cost_only_and_plain_text_without_usage() {
             assert_eq!(usage_rows(&path).len(), 1);
         } else {
             assert!(journal.is_empty());
-            assert!(!path.join("token_usage.jsonl").exists());
         }
         let rows = std::fs::read(path.join("token_usage.jsonl")).ok();
         drop(gremlin);
@@ -570,7 +569,7 @@ fn assert_count_free_failure_totals(path: &std::path::Path, id: &str) {
     assert_eq!(
         listing.view.usage,
         crate::usage::RunUsage {
-            revision: Some(1),
+            revision: 1,
             turns: Some(0),
             ..Default::default()
         }
@@ -783,15 +782,15 @@ async fn command_pipeline_persists_invocation_aggregate_on_success_and_failure()
                 }
                 EventKind::UsageCommitted { revision, usage } if !closed => {
                     assert_eq!(aggregates, 1);
-                    assert_eq!(*revision, Some(1));
+                    assert_eq!(*revision, 1);
                     if fail {
                         assert_eq!(
                             *usage,
-                            Some(crate::usage::RunUsage {
-                                revision: Some(1),
+                            crate::usage::RunUsage {
+                                revision: 1,
                                 turns: Some(0),
                                 ..Default::default()
-                            })
+                            }
                         );
                     }
                     commits += 1;
