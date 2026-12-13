@@ -32,13 +32,7 @@ impl PendingPrompt {
     }
 
     pub(crate) fn commit(&mut self, history: &mut Vec<Message>, response: Message) {
-        let prompt = self.0.take().unwrap_or_else(Self::continuation);
-        match (history.last_mut(), prompt) {
-            (Some(Message::User { content }), Message::User { content: next }) => {
-                content.extend(next);
-            }
-            (_, prompt) => history.push(prompt),
-        }
+        history.push(self.0.take().unwrap_or_else(Self::continuation));
         history.push(response);
     }
 
@@ -633,7 +627,7 @@ impl Conversation for ConversationStub {
 
 #[cfg(test)]
 mod transcript_tests {
-    use super::{Conversation, ConversationStub};
+    use super::{Conversation, ConversationStub, PendingPrompt};
     use crate::clients::naked_conversation::NakedConversation;
     use crate::conversation::standard::StandardConversation;
     use rig_core::completion::Message;
@@ -647,6 +641,22 @@ mod transcript_tests {
             );
         }
         assert!(conv.messages_from(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn commits_preserve_adjacent_user_messages() {
+        for prompt in [Some(Message::user("current")), None] {
+            let previous = Message::user("previous");
+            let response = Message::assistant("response");
+            let expected_prompt = prompt.clone().unwrap_or_else(|| Message::user("Continue."));
+            let mut history = vec![previous.clone()];
+            let mut pending = PendingPrompt(prompt);
+
+            pending.commit(&mut history, response.clone());
+
+            assert_eq!(history, vec![previous, expected_prompt, response]);
+            assert!(pending.0.is_none());
+        }
     }
 
     #[test]
@@ -671,6 +681,15 @@ mod transcript_tests {
 
             conv.record_interrupted_response("response".into(), &[]);
             let committed = conv.messages();
+            assert_eq!(
+                committed,
+                vec![
+                    history[0].clone(),
+                    Message::user("current"),
+                    Message::assistant("response"),
+                ]
+            );
+            assert_eq!(conv.messages_from(boundary), committed[boundary..]);
             assert_eq!(conv.history_len(), committed.len());
             assert_suffixes(&*conv, &committed);
 
