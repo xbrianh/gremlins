@@ -99,7 +99,7 @@ pub fn require_answer_text() -> DoneCheck {
         {
             DoneVerdict::Accept
         } else {
-            DoneVerdict::Retry("No answer text was written. Write the complete answer as ordinary assistant text, then call Done alone.".into())
+            DoneVerdict::Retry("No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.".into())
         }
     })
 }
@@ -181,7 +181,7 @@ mod tests {
     }
 
     fn retry() -> DoneVerdict {
-        DoneVerdict::Retry("No answer text was written. Write the complete answer as ordinary assistant text, then call Done alone.".into())
+        DoneVerdict::Retry("No answer text was written in the reply that called Done. In your next reply, write the complete answer as ordinary assistant text and call Done in that same reply, as its only tool call.".into())
     }
 
     #[tokio::test]

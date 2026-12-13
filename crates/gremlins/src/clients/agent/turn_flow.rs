@@ -373,6 +373,19 @@ pub(super) async fn handle_empty_turn(
         state.completion_nudge_budget,
     );
 
+    if text.is_empty()
+        && reasoning.is_empty()
+        && !state.single_turn
+        && state.completion_nudge_budget > 0
+    {
+        state.completion_nudge_budget -= 1;
+        state.hook_log(&format!(
+            "empty turn — retrying (remaining_budget={})",
+            state.completion_nudge_budget,
+        ));
+        return Ok(EmptyTurnAction::ContinueLoop);
+    }
+
     if !nested && state.reminder_budget > 0 && !text.is_empty() {
         let reminder = match done {
             Some(done) => {
