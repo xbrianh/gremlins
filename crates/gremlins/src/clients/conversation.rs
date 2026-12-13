@@ -23,8 +23,12 @@ impl PendingPrompt {
         self.0.clone().unwrap_or_else(Self::continuation)
     }
 
-    pub(crate) fn append_pending_to(&self, messages: &mut Vec<Message>) {
-        messages.extend(self.0.iter().cloned());
+    pub(crate) fn messages_from(&self, history: &[Message], start: usize) -> Vec<Message> {
+        let mut messages = history.get(start..).unwrap_or_default().to_vec();
+        if start <= history.len() {
+            messages.extend(self.0.iter().cloned());
+        }
+        messages
     }
 
     pub(crate) fn commit(&mut self, history: &mut Vec<Message>, response: Message) {
@@ -226,8 +230,18 @@ pub(crate) trait Conversation: Send + Sync {
         next_prompt: rig_core::completion::Message,
     );
 
+    /// The committed history count, excluding any pending user prompt.
+    /// Once finalized, counts the full finalized transcript.
+    fn history_len(&self) -> usize;
+
+    /// Clone only the transcript suffix starting at `start`, including any pending prompt.
+    /// Returns an empty vector when `start` is past the transcript end.
+    fn messages_from(&self, start: usize) -> Vec<rig_core::completion::Message>;
+
     /// The full durable message transcript (history + pending user prompt).
-    fn messages(&self) -> Vec<rig_core::completion::Message>;
+    fn messages(&self) -> Vec<rig_core::completion::Message> {
+        self.messages_from(0)
+    }
 
     /// Update the preserve-reasoning flag. Called by `LoopState::new` so that
     /// conversations built from raw messages (chat continuation) inherit the
@@ -593,16 +607,72 @@ impl Conversation for ConversationStub {
         self.next_prompt = PendingPrompt::new(next_prompt);
     }
 
-    fn messages(&self) -> Vec<rig_core::completion::Message> {
+    fn history_len(&self) -> usize {
+        self.finalized_messages
+            .as_ref()
+            .map_or(self.history.len(), Vec::len)
+    }
+
+    fn messages_from(&self, start: usize) -> Vec<rig_core::completion::Message> {
         if let Some(ref msgs) = self.finalized_messages {
-            return msgs.clone();
+            return msgs.get(start..).unwrap_or_default().to_vec();
         }
-        let mut msgs = self.history.clone();
-        self.next_prompt.append_pending_to(&mut msgs);
-        msgs
+        self.next_prompt.messages_from(&self.history, start)
     }
 
     fn set_preserve_reasoning(&mut self, preserve: bool) {
         self.preserve_reasoning = preserve;
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::{Conversation, ConversationStub};
+    use crate::clients::naked_conversation::NakedConversation;
+    use crate::conversation::standard::StandardConversation;
+    use rig_core::completion::Message;
+
+    fn assert_suffixes(conv: &dyn Conversation, expected: &[Message]) {
+        assert_eq!(conv.messages(), expected);
+        for start in 0..=expected.len() + 1 {
+            assert_eq!(
+                conv.messages_from(start),
+                expected.get(start..).unwrap_or_default()
+            );
+        }
+        assert!(conv.messages_from(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn transcript_ranges_cover_pending_committed_and_finalized_messages() {
+        let history = vec![Message::user("previous")];
+        let conversations: Vec<Box<dyn Conversation>> = vec![
+            Box::new(ConversationStub::with_history("stale", history.clone())),
+            Box::new(NakedConversation::with_history("stale", history.clone())),
+            Box::new(StandardConversation::new(
+                "stale",
+                false,
+                Some(history.clone()),
+                None,
+            )),
+        ];
+        for mut conv in conversations {
+            assert_eq!(conv.history_len(), history.len());
+            let boundary = conv.history_len();
+            conv.set_next_prompt("current");
+            assert_eq!(conv.messages_from(boundary), vec![Message::user("current")]);
+            assert_suffixes(&*conv, &[history[0].clone(), Message::user("current")]);
+
+            conv.record_interrupted_response("response".into(), &[]);
+            let committed = conv.messages();
+            assert_eq!(conv.history_len(), committed.len());
+            assert_suffixes(&*conv, &committed);
+
+            conv.set_next_prompt("finish");
+            assert_eq!(conv.history_len(), committed.len());
+            let artifact = conv.finalize(1, "finished", &[], None);
+            assert_eq!(conv.history_len(), artifact.messages.len());
+            assert_suffixes(&*conv, &artifact.messages);
+        }
     }
 }

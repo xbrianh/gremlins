@@ -62,11 +62,13 @@ async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_hist
                 text: "current prompt".into(),
                 reasoning: vec![],
                 tool_calls: vec![],
+                tool_results: vec![],
             },
             DoneMessage {
                 role: DoneRole::Assistant,
                 text: "current answer".into(),
                 reasoning: vec!["current reasoning".into()],
+                tool_results: vec![],
                 tool_calls: vec![DoneToolCall {
                     id: "current-done".into(),
                     name: "Done".into(),
@@ -80,8 +82,23 @@ async fn non_chat_check_sees_current_prompt_text_reasoning_and_done_without_hist
 async fn always_retry_accepts_after_budget(budget: usize, id: &str) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let check = DoneCheck::new(move |_| {
-        counter.fetch_add(1, Ordering::SeqCst);
+    let check = DoneCheck::new(move |ctx| {
+        let attempt = counter.fetch_add(1, Ordering::SeqCst);
+        if attempt > 0 {
+            let result_message = ctx
+                .transcript
+                .iter()
+                .find(|message| {
+                    message
+                        .tool_results
+                        .iter()
+                        .any(|result| result.id == "done-0")
+                })
+                .expect("rejected Done retains its tool-result provenance");
+            let result = &result_message.tool_results[0];
+            assert!(result.text.contains("still unsatisfied"));
+            assert_eq!(result_message.tool_results.len(), 1);
+        }
         async { DoneVerdict::Retry("still unsatisfied".into()) }
     });
     let mut fixture = LoopFixture::assessed(budget, assessment(check)).identified(id);

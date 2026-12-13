@@ -327,13 +327,15 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         }
         gremlins::events::EventKind::LogLine { level, line } => {
             let label = match level {
-                gremlins::events::LogLevel::Warn => "warn",
-                gremlins::events::LogLevel::Error => "error",
-                _ => return Ok(()),
+                gremlins::events::LogLevel::Warn => Some("warn"),
+                gremlins::events::LogLevel::Error => Some("error"),
+                _ => None,
             };
-            live_area.with_target_transcript(&session_chat, |transcript, _| {
-                transcript.push_transcript_line(format!("{label}: {line}"));
-            });
+            if let Some(label) = label {
+                live_area.with_target_transcript(&session_chat, |transcript, _| {
+                    transcript.push_transcript_line(format!("{label}: {line}"));
+                });
+            }
         }
         gremlins::events::EventKind::SystemWarning { message: msg, .. } => {
             if !live_area.target_has_current_turn(&session_chat) {

@@ -169,6 +169,9 @@ impl LoopState {
         route: EventRoute,
     ) -> Self {
         let mut conv = prepopulated_conversation;
+        // Exclude prior history and replace any previous pending prompt; the
+        // current run's transcript begins with the prompt installed below.
+        let transcript_start = conv.history_len();
         // Always apply the stage prompt so chat continuations (built by
         // run.rs with an empty "" initial prompt) receive the stage
         // instructions in their first user message.
@@ -177,7 +180,6 @@ impl LoopState {
         // hardcoded. Apply the run's actual setting here.
         conv.set_preserve_reasoning(preserve_reasoning_in_history);
 
-        let transcript_start = conv.messages().len().saturating_sub(1);
         Self {
             system_prompt,
             conv,
@@ -1401,7 +1403,7 @@ mod tests {
             .completion("effective-model")
             .into();
         let conv =
-            StandardConversation::new("pending", false, Some(vec![Message::user("history")]), None);
+            StandardConversation::new("stale", false, Some(vec![Message::user("history")]), None);
         let mut state = LoopState::new(
             Some("system".into()),
             "pending",
@@ -1417,6 +1419,11 @@ mod tests {
                 CorrId::new().with_run("context-test"),
                 EventContext::default(),
             ),
+        );
+        assert_eq!(state.transcript_start, 1);
+        assert_eq!(
+            state.conv.messages_from(state.transcript_start),
+            vec![Message::user("pending")]
         );
         state.route.context = EventContext {
             model: Some("effective-model".into()),

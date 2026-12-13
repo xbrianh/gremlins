@@ -699,11 +699,13 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     record.as_ref().map(|record| &record.event)
                 {
                     let label = match level {
-                        gremlins::events::LogLevel::Warn => "warn",
-                        gremlins::events::LogLevel::Error => "error",
-                        _ => return,
+                        gremlins::events::LogLevel::Warn => Some("warn"),
+                        gremlins::events::LogLevel::Error => Some("error"),
+                        _ => None,
                     };
-                    live.push_transcript_line(format!("{label}: {line}"));
+                    if let Some(label) = label {
+                        live.push_transcript_line(format!("{label}: {line}"));
+                    }
                 }
             }
             "exec_output" => {

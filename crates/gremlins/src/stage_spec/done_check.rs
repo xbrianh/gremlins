@@ -39,6 +39,13 @@ pub struct DoneToolCall {
     pub arguments: serde_json::Value,
 }
 
+/// Text returned by a tool, identified by its originating tool-call ID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoneToolResult {
+    pub id: String,
+    pub text: String,
+}
+
 /// An owned message, with visible text kept separate from reasoning and tools.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DoneMessage {
@@ -46,6 +53,8 @@ pub struct DoneMessage {
     pub text: String,
     pub reasoning: Vec<String>,
     pub tool_calls: Vec<DoneToolCall>,
+    /// Tool output is not user-authored text, even in a user-role message.
+    pub tool_results: Vec<DoneToolResult>,
 }
 
 /// Everything a [`DoneCheck`] may observe about one proposed `Done`.
@@ -152,6 +161,7 @@ mod tests {
             text: text.into(),
             reasoning: Vec::new(),
             tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         }
     }
 

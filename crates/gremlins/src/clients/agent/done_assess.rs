@@ -98,11 +98,12 @@ pub(crate) fn artifact_reminder(missing: &[&DoneOutput]) -> String {
 
 /// The reminder text for unmet required outputs, or `None` when satisfied.
 /// Uses the stage's artifact predicate when present, else a file check.
+/// Materializes the transcript only when the artifact predicate needs it.
 pub(crate) async fn missing_outputs(
     done: &DoneAssessment,
     cwd: Option<&Path>,
     summary: &str,
-    transcript: &[DoneMessage],
+    transcript: impl FnOnce() -> Vec<DoneMessage>,
     cancel: &Arc<CancelToken>,
 ) -> Result<Option<String>, ClientError> {
     if let Some(artifact) = &done.artifact {
@@ -111,7 +112,7 @@ pub(crate) async fn missing_outputs(
                 summary: summary.to_string(),
                 cwd: cwd.map(Path::to_path_buf).unwrap_or_default(),
                 outputs: done.outputs.clone(),
-                transcript: transcript.to_vec(),
+                transcript: transcript(),
                 cancel: cancel.clone(),
             })
             .await;
@@ -147,7 +148,9 @@ pub(crate) async fn assess(
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        if let Some(reminder) = missing_outputs(done, cwd, summary, transcript, &signal).await? {
+        if let Some(reminder) =
+            missing_outputs(done, cwd, summary, || transcript.to_vec(), &signal).await?
+        {
             return Ok(Assessment::Retry(format!(
                 "Done rejected: {reminder}\nWrite each file using the Write tool, then call Done."
             )));
@@ -247,6 +250,44 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn missing_outputs_builds_transcript_only_for_artifact_checks() {
+        let cancel = CancelToken::new();
+        let mut done = DoneAssessment {
+            check: Some(DoneCheck::new(|_| async { DoneVerdict::Accept })),
+            ..Default::default()
+        };
+        assert!(missing_outputs(
+            &done,
+            None,
+            "",
+            || panic!("native check does not inspect empty turns"),
+            &cancel
+        )
+        .await
+        .unwrap()
+        .is_none());
+        done.artifact = Some(DoneCheck::new(|ctx| async move {
+            assert!(ctx.transcript.is_empty());
+            DoneVerdict::Accept
+        }));
+        let calls = AtomicUsize::new(0);
+        assert!(missing_outputs(
+            &done,
+            None,
+            "",
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            },
+            &cancel
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     fn output(path: std::path::PathBuf) -> DoneOutput {
         DoneOutput {

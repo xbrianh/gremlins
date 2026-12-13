@@ -105,11 +105,11 @@ fn assessment_transcript(
     state: &LoopState,
     turn: &CompletedTurn,
 ) -> Vec<crate::stage_spec::done_check::DoneMessage> {
-    use crate::stage_spec::done_check::{DoneMessage, DoneRole, DoneToolCall};
+    use crate::stage_spec::done_check::{DoneMessage, DoneRole, DoneToolCall, DoneToolResult};
     use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
     use rig_core::completion::Message;
 
-    let mut messages = state.conv.messages();
+    let mut messages = state.conv.messages_from(state.transcript_start);
     messages.push(crate::clients::format::assistant_tool_message(
         &turn.text,
         &turn.reasoning_items,
@@ -119,13 +119,13 @@ fn assessment_transcript(
     ));
     messages
         .into_iter()
-        .skip(state.transcript_start)
         .filter_map(|message| {
             let mut result = DoneMessage {
                 role: DoneRole::User,
                 text: String::new(),
                 reasoning: vec![],
                 tool_calls: vec![],
+                tool_results: vec![],
             };
             match message {
                 Message::User { content } => {
@@ -133,11 +133,16 @@ fn assessment_transcript(
                         match item {
                             UserContent::Text(text) => result.text.push_str(&text.text),
                             UserContent::ToolResult(tool) => {
+                                let mut text = String::new();
                                 for content in tool.content {
-                                    if let ToolResultContent::Text(text) = content {
-                                        result.text.push_str(&text.text);
+                                    if let ToolResultContent::Text(content) = content {
+                                        text.push_str(&content.text);
                                     }
                                 }
+                                result.tool_results.push(DoneToolResult {
+                                    id: tool.call.to_string(),
+                                    text,
+                                });
                             }
                             _ => {}
                         }
@@ -371,12 +376,17 @@ pub(super) async fn handle_empty_turn(
         let reminder = match done {
             Some(done) => {
                 let signal = CancelToken::new();
-                let transcript = assessment_transcript(state, turn);
                 super::done_assess::cancellable(
                     cancel,
                     &signal,
                     || super::done_assess::grace_for(done, false),
-                    missing_outputs(done, cwd, "", &transcript, &signal),
+                    missing_outputs(
+                        done,
+                        cwd,
+                        "",
+                        || assessment_transcript(state, turn),
+                        &signal,
+                    ),
                 )
                 .await?
             }

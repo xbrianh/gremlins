@@ -355,6 +355,7 @@ mod tests {
             text: "Hello!".into(),
             reasoning: Vec::new(),
             tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         });
         assert_eq!(check.call(ctx).await, DoneVerdict::Accept);
     }

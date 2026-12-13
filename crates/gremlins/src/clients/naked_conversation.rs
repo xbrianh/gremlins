@@ -190,13 +190,17 @@ impl Conversation for NakedConversation {
         unreachable!("NakedConversation: done_rejected called in multi-turn path")
     }
 
-    fn messages(&self) -> Vec<rig_core::completion::Message> {
+    fn history_len(&self) -> usize {
+        self.finalized_messages
+            .as_ref()
+            .map_or(self.history.len(), Vec::len)
+    }
+
+    fn messages_from(&self, start: usize) -> Vec<rig_core::completion::Message> {
         if let Some(ref msgs) = self.finalized_messages {
-            return msgs.clone();
+            return msgs.get(start..).unwrap_or_default().to_vec();
         }
-        let mut msgs = self.history.clone();
-        self.next_prompt.append_pending_to(&mut msgs);
-        msgs
+        self.next_prompt.messages_from(&self.history, start)
     }
 
     fn set_preserve_reasoning(&mut self, preserve: bool) {
