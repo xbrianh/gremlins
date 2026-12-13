@@ -384,6 +384,38 @@ impl RunRegistry {
         true
     }
 
+    /// Check membership before parsing, holding `runs` through the change.
+    /// Lock order: `runs` -> events `LEVELS`; never acquire them in reverse.
+    pub(crate) async fn apply_run_log_level(
+        &self,
+        id: &str,
+        parse_level: impl FnOnce() -> Result<Option<crate::events::RunLogLevel>, String>,
+    ) -> Result<
+        (
+            crate::events::RunLogLevel,
+            Option<crate::events::RunLogLevel>,
+        ),
+        String,
+    > {
+        let runs = self.runs.write().await;
+        let handle = runs
+            .get(id)
+            .ok_or_else(|| format!("gremlin {id} is not running"))?;
+        let requested = parse_level()?;
+        let previous = crate::events::run_log_level(id);
+        if let Some(level) = requested {
+            handle.store.patch(
+                &[],
+                &serde_json::Map::from_iter([(
+                    "log_level".to_string(),
+                    serde_json::json!(level.to_string()),
+                )]),
+            );
+            crate::events::set_run_log_level(id, level);
+        }
+        Ok((previous, requested))
+    }
+
     // ── Stop ────────────────────────────────────────────────────────────
 
     /// Stop a run: remove from map, cancel/abort task, publish terminal state,
@@ -414,10 +446,7 @@ impl RunRegistry {
                 );
             }
         }
-        handle.log_sub = None;
-        if let Some(writer) = handle.log_writer.take() {
-            writer.close().await;
-        }
+        close_run_log(&mut handle, id).await;
         handle.store.write_terminal_state(1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
 
@@ -620,10 +649,7 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        handle.log_sub = None;
-        if let Some(writer) = handle.log_writer.take() {
-            writer.close().await;
-        }
+        close_run_log(handle, &id).await;
         handle.store.write_terminal_state(result);
         let handle = runs.remove(&id).expect("completed run remains registered");
         drop(runs);
@@ -713,7 +739,28 @@ struct LaunchCommon {
     log_sub: Option<Subscriber<EventKind>>,
 }
 
+async fn close_run_log(handle: &mut RunHandle, id: &str) {
+    handle.log_sub = None;
+    if let Some(writer) = handle.log_writer.take() {
+        writer.close().await;
+    }
+    crate::events::remove_run_log_level(id);
+}
+
+fn apply_persisted_log_level(gremlin: &Gremlin) {
+    let value = gremlin.state.store_handle().read_field("log_level");
+    let level = crate::events::RunLogLevel::from_json(value.as_ref())
+        .ok()
+        .flatten();
+    if let Some(level) = level {
+        crate::events::set_run_log_level(&gremlin.id, level);
+    } else {
+        crate::events::remove_run_log_level(&gremlin.id);
+    }
+}
+
 fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCommon {
+    apply_persisted_log_level(gremlin);
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
     let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin);
     let store = gremlin.state.store_handle();

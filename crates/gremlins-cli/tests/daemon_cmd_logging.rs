@@ -110,9 +110,18 @@ impl Drop for ScriptGates {
     }
 }
 
-fn live_log_level(root: &Path, level: Option<&str>, expected: &str, previous: &str) {
+fn live_log_level(
+    root: &Path,
+    id: Option<&str>,
+    level: Option<&str>,
+    expected: &str,
+    previous: &str,
+) {
     let mut command = cli(root, None);
     command.arg("log-level");
+    if let Some(id) = id {
+        command.args(["--id", id]);
+    }
     if let Some(level) = level {
         command.arg(level);
     }
@@ -123,12 +132,42 @@ fn live_log_level(root: &Path, level: Option<&str>, expected: &str, previous: &s
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let id = id.unwrap_or("daemon");
     let expected_output = if level.is_some() {
-        format!("daemon log level: {previous} -> {expected}\n")
+        format!("{id} log level: {previous} -> {expected}\n")
     } else {
-        format!("daemon log level: {expected}\n")
+        format!("{id} log level: {expected}\n")
     };
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_output);
+}
+
+fn wait_for_stage_boundary(state_root: &Path, phase: &str) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        for entry in fs::read_dir(state_root).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(blob) = fs::read_to_string(path.join("log")) else {
+                continue;
+            };
+            // Boundaries bypass log thresholds and follow the phase's cmd output.
+            let completed = blob
+                .lines()
+                .filter_map(|line| LogRecord::decode(line).ok())
+                .any(|record| {
+                    matches!(record.event,
+                    EventKind::StageBoundary { stage, active: false, .. } if stage == phase)
+                });
+            if completed {
+                assert!(
+                    !path.join("finished").exists(),
+                    "script exited before final gate"
+                );
+                return path;
+            }
+        }
+        assert!(Instant::now() < deadline, "phase {phase} was not persisted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn wait_for_phase(state_root: &Path, phase: &str) -> PathBuf {
@@ -201,7 +240,7 @@ wait_gate finish
         String::from_utf8_lossy(&output.stderr)
     );
     let state_root = root.path().join("state");
-    live_log_level(root.path(), None, "info", "info");
+    live_log_level(root.path(), None, None, "info", "info");
     let invalid = cli(root.path(), None)
         .args(["log-level", "loud"])
         .output()
@@ -217,7 +256,7 @@ wait_gate finish
         "stderr={}",
         String::from_utf8_lossy(&invalid.stderr)
     );
-    live_log_level(root.path(), None, "info", "info");
+    live_log_level(root.path(), None, None, "info", "info");
     let mut active_run = None;
     for (phase, previous) in [
         ("initial", "info"),
@@ -227,8 +266,8 @@ wait_gate finish
         ("info", "off"),
     ] {
         if phase != "initial" {
-            live_log_level(root.path(), Some(phase), phase, previous);
-            live_log_level(root.path(), None, phase, phase);
+            live_log_level(root.path(), None, Some(phase), phase, previous);
+            live_log_level(root.path(), None, None, phase, phase);
         }
         fs::write(root.path().join(format!("gate-{phase}")), "").unwrap();
         let run = wait_for_phase(&state_root, phase);
@@ -286,6 +325,169 @@ wait_gate finish
             assert_eq!(*actual, level, "{message}");
             assert!(record.corr_id.run().is_some(), "{blob}");
             assert!(record.corr_id.daemon().is_none(), "{blob}");
+            // Count across all correlations to catch fallback d:cmd duplicates too.
+            let entries: Vec<_> = daemon
+                .lines()
+                .filter(|line| line.ends_with(&message))
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "run event leaked into daemon log: {message}\n{daemon}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scripted_cmd_logging_live_run_log_level() {
+    let root = tempfile::tempdir().unwrap();
+    init_repo(root.path());
+    let definition = scripted_definition(root.path());
+    let _gates = ScriptGates(root.path().to_path_buf());
+    let mut pipeline: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&definition).unwrap()).unwrap();
+    pipeline["stages"] = ["initial", "warn", "debug", "off", "info", "finish"]
+        .into_iter()
+        .map(|phase| {
+            serde_json::json!({
+                "name": phase,
+                "type": "agent",
+                "prompts": [phase]
+            })
+        })
+        .collect();
+    fs::write(
+        &definition,
+        serde_json::to_string_pretty(&pipeline).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("agent.sh"),
+        r#"cat >/dev/null
+root=$(dirname "$0")
+wait_gate() {
+    attempts=0
+    while [ ! -f "$root/gate-$1" ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 600 ] || exit 1
+        sleep 0.05
+    done
+}
+for phase in initial warn debug off info finish; do
+    [ -f "$root/done-$phase" ] && continue
+    wait_gate "$phase"
+    if [ "$phase" != finish ]; then
+        printf '%s\n' "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"live-$phase-warning\"},{\"type\":\"tool_result\",\"content\":\"live-$phase-info\"}]}}"
+    fi
+    touch "$root/done-$phase"
+    break
+done
+"#,
+    )
+    .unwrap();
+    let output = cli(root.path(), None)
+        .arg("launch")
+        .arg(&definition)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state_root = root.path().join("state");
+    let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    live_log_level(root.path(), Some(&id), None, "info", "info");
+    let invalid = cli(root.path(), None)
+        .args(["log-level", "--id", &id, "loud"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success(), "invalid level must exit nonzero");
+    assert!(
+        invalid.stdout.is_empty(),
+        "invalid level printed success output"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("accepted log levels: off, error, warn, info, debug"),
+        "stderr={}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    live_log_level(root.path(), Some(&id), None, "info", "info");
+    let mut active_run = None;
+    for (phase, previous) in [
+        ("initial", "info"),
+        ("warn", "info"),
+        ("debug", "warn"),
+        ("off", "debug"),
+        ("info", "off"),
+    ] {
+        if phase != "initial" {
+            live_log_level(root.path(), Some(&id), Some(phase), phase, previous);
+            live_log_level(root.path(), Some(&id), None, phase, phase);
+        }
+        fs::write(root.path().join(format!("gate-{phase}")), "").unwrap();
+        let run = wait_for_stage_boundary(&state_root, phase);
+        if let Some(active) = &active_run {
+            assert_eq!(&run, active, "all phases must use the same live run");
+        } else {
+            active_run = Some(run);
+        }
+    }
+    fs::write(root.path().join("gate-finish"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let state_dir = finished_run(&state_root, deadline);
+    assert_eq!(Some(&state_dir), active_run.as_ref());
+    // Wait for shutdown to drain the asynchronous daemon log writer.
+    let _lock = loop {
+        if let Some(lock) =
+            gremlins::executor::socket::GremlinsDaemonLock::try_acquire(&state_root).unwrap()
+        {
+            break lock;
+        }
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let daemon = fs::read_to_string(state_root.join("executor.log")).unwrap();
+    assert_no_run_records(&daemon);
+    let blob = fs::read_to_string(state_dir.join("log")).unwrap();
+    let records: Vec<_> = blob
+        .lines()
+        .map(|line| LogRecord::decode(line).unwrap())
+        .collect();
+    assert!(!records.is_empty());
+    assert!(records
+        .iter()
+        .all(|record| record.corr_id.daemon().is_none()));
+    for phase in ["initial", "warn", "debug", "off", "info"] {
+        for (level, message) in [
+            (
+                LogLevel::Warn,
+                format!("result ERROR: live-{phase}-warning"),
+            ),
+            (LogLevel::Info, format!("result: live-{phase}-info")),
+        ] {
+            let matching: Vec<_> = records.iter().filter(|record| {
+                matches!(&record.event, EventKind::LogLine { line, .. } if line == &message)
+            }).collect();
+            assert_eq!(
+                matching.len(),
+                usize::from(match level {
+                    LogLevel::Warn => phase != "off",
+                    LogLevel::Info => matches!(phase, "initial" | "debug" | "info"),
+                    _ => unreachable!(),
+                }),
+                "unexpected persisted event count: {message}\n{blob}"
+            );
+            if let Some(record) = matching.first() {
+                let EventKind::LogLine { level: actual, .. } = &record.event else {
+                    unreachable!()
+                };
+                assert_eq!(*actual, level, "{message}");
+                assert!(record.corr_id.run().is_some(), "{blob}");
+                assert!(record.corr_id.daemon().is_none(), "{blob}");
+            }
             // Count across all correlations to catch fallback d:cmd duplicates too.
             let entries: Vec<_> = daemon
                 .lines()

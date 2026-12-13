@@ -5,6 +5,7 @@ mod resume_dispatch;
 mod resume_history;
 mod resume_model;
 mod resume_runtime_default;
+mod run_log_level;
 
 use super::chat::{add_usage_stats, usage_stats_from_state};
 use super::{

@@ -2,6 +2,7 @@
 //! Re-exports from focused submodules.
 
 pub(crate) mod control;
+pub(crate) mod log_level;
 pub(crate) mod model;
 pub(crate) mod query;
 
@@ -101,6 +102,8 @@ pub(crate) async fn handle_create_session(
 
 // Query ops
 pub(crate) use query::{handle_artifact, handle_snapshot, handle_status};
+
+pub(crate) use log_level::handle_log_level;
 
 // Model ops
 pub(crate) use model::{handle_chat_model, handle_compact, handle_model};

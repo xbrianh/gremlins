@@ -398,6 +398,7 @@ async fn log_level_control_requests_preserve_json_and_report_errors() {
         let task = tokio::spawn(async move {
             session
                 .execute(SessionRequest::LogLevel {
+                    id: None,
                     level: level.map(str::to_owned),
                 })
                 .await
@@ -420,6 +421,114 @@ async fn log_level_control_requests_preserve_json_and_report_errors() {
         };
         reply.send(response).unwrap();
         assert_eq!(bounded(task).await.unwrap(), result);
+    }
+    f.session.close().await;
+}
+
+#[tokio::test]
+async fn per_run_log_level_control_requests_preserve_json_and_report_errors() {
+    let mut f = Fixture::new();
+    for (id, level, response, expected) in [
+        (
+            Some("run-123"),
+            None,
+            Ok(json!({"type":"ok", "id":"run-123", "level":"info"})),
+            json!({"op":"log_level", "id":"run-123"}),
+        ),
+        (
+            Some("run-123"),
+            Some("debug"),
+            Ok(json!({"type":"ok", "id":"run-123", "level":"debug", "previous":"info"})),
+            json!({"op":"log_level", "id":"run-123", "level":"debug"}),
+        ),
+        (
+            Some("run-123"),
+            Some("invalid"),
+            Ok(json!({"type":"error", "message":"invalid log level"})),
+            json!({"op":"log_level", "id":"run-123", "level":"invalid"}),
+        ),
+    ] {
+        let session = f.session.clone();
+        let task = tokio::spawn(async move {
+            session
+                .execute(SessionRequest::LogLevel {
+                    id: id.map(str::to_owned),
+                    level: level.map(str::to_owned),
+                })
+                .await
+        });
+        let Operation::Request {
+            control,
+            request,
+            reply,
+        } = bounded(f.operations.recv()).await.unwrap()
+        else {
+            panic!("expected control request")
+        };
+        assert!(control);
+        assert_eq!(request, expected);
+        let result = match &response {
+            Ok(value) if value["type"] == "error" => {
+                Err(value["message"].as_str().unwrap().to_owned())
+            }
+            _ => response.clone(),
+        };
+        reply.send(response).unwrap();
+        assert_eq!(bounded(task).await.unwrap(), result);
+    }
+    f.session.close().await;
+}
+
+#[tokio::test]
+async fn launch_requests_preserve_explicit_log_levels_and_omit_default() {
+    let mut f = Fixture::new();
+    for level in [
+        Some("off"),
+        Some("debug"),
+        Some("info"),
+        Some("warn"),
+        Some("error"),
+        None,
+    ] {
+        let session = f.session.clone();
+        let task = tokio::spawn(async move {
+            session
+                .execute(SessionRequest::LaunchWithOptions {
+                    definition: "workflow.yaml".into(),
+                    args: vec!["hello".into()],
+                    project_root: "/project".into(),
+                    ephemeral: true,
+                    model: Some("test-model".into()),
+                    log_level: level.map(str::to_owned),
+                })
+                .await
+        });
+        let Operation::Request {
+            control,
+            request,
+            reply,
+        } = bounded(f.operations.recv()).await.unwrap()
+        else {
+            panic!("expected control request")
+        };
+        assert!(control);
+        let mut expected = json!({
+            "op":"launch",
+            "definition":"workflow.yaml",
+            "args":["hello"],
+            "project_root":"/project",
+            "ephemeral":true,
+            "model":"test-model"
+        });
+        if let Some(level) = level {
+            expected["log_level"] = json!(level);
+        } else {
+            assert!(request.get("log_level").is_none());
+        }
+        assert_eq!(request, expected);
+        let response = json!({"type":"ok", "id":"run-123"});
+        reply.send(Ok(response.clone())).unwrap();
+        assert_eq!(bounded(task).await.unwrap(), Ok(response));
     }
     f.session.close().await;
 }

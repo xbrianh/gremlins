@@ -97,14 +97,27 @@ fn checked(corr_id: &CorrId, event: EventKind) -> DispatchEvent<EventKind> {
     DispatchEvent::new(corr_id.clone(), event)
 }
 
+fn should_emit(corr_id: &CorrId, kind: &EventKind) -> bool {
+    match (corr_id.run(), kind) {
+        (Some(run), EventKind::LogLine { level, .. }) => super::run_log_level(run).allows(*level),
+        _ => true,
+    }
+}
+
 /// Emit at the producer with its captured correlation identity.
 pub fn emit_corr_event(corr_id: &CorrId, event: EventKind) {
+    if !should_emit(corr_id, &event) {
+        return;
+    }
     let event = checked(corr_id, event);
     init_bus().emit(event);
 }
 
 /// Emit with descriptive context and the producer's captured correlation identity.
 pub fn emit_corr_event_with_context(corr_id: &CorrId, context: EventContext, kind: EventKind) {
+    if !should_emit(corr_id, &kind) {
+        return;
+    }
     let event = checked(corr_id, kind).with_context(context);
     init_bus().emit(event);
 }
@@ -115,12 +128,18 @@ pub async fn emit_corr_event_async_with_context(
     context: EventContext,
     kind: EventKind,
 ) {
+    if !should_emit(corr_id, &kind) {
+        return;
+    }
     let event = checked(corr_id, kind).with_context(context);
     init_bus().emit_async(event).await;
 }
 
 /// Await delivery using the producer's captured correlation identity.
 pub async fn emit_corr_event_async(corr_id: &CorrId, event: EventKind) {
+    if !should_emit(corr_id, &event) {
+        return;
+    }
     let event = checked(corr_id, event);
     init_bus().emit_async(event).await;
 }
