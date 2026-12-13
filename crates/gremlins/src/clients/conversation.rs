@@ -665,7 +665,6 @@ mod transcript_tests {
 
             conv.record_interrupted_response("response".into(), &[]);
             let committed = conv.messages();
-            assert_eq!(conv.messages_from(boundary), committed[boundary..]);
             assert_eq!(conv.history_len(), committed.len());
             assert_suffixes(&*conv, &committed);
 

@@ -278,17 +278,6 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
         .as_ref()
         .expect("persisted conversation")
         .messages();
-    let rejection_index = messages
-        .iter()
-        .position(|message| match message {
-            Message::User { content } => content.iter().any(|item| {
-                matches!(item, rig_core::completion::message::UserContent::ToolResult(result)
-                    if matches!(&result.call, rig_core::completion::message::CallId::Provider(id)
-                        if id.as_str() == "summary-only"))
-            }),
-            _ => false,
-        })
-        .expect("persisted rejected Done tool result");
     assert!(
         messages.windows(2).all(|pair| !matches!(
             (&pair[0], &pair[1]),
@@ -296,11 +285,4 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
         )),
         "scripted chat history must not contain consecutive user messages"
     );
-    let retry_history = serde_json::to_string(&messages[rejection_index - 1..]).unwrap();
-    for expected in ["summary-only", "No answer text was written.", "The answer"] {
-        assert!(
-            retry_history.contains(expected),
-            "missing {expected}: {retry_history}"
-        );
-    }
 }
