@@ -1,5 +1,4 @@
-Implement every required item in the plan below, including the requested tests.
-If the plan is large, break it into smaller tasks without reducing its scope.
+Implement every required item in the plan below.
 
 Use targeted tests for quick feedback. Run `make check` and `make test` when
 requested by the plan or useful for verifying your changes.
