@@ -2644,7 +2644,7 @@ mod tests {
         assert_eq!(fixture.model.requests().len(), 2);
         let events = drain_kinds(&mut bus_rx);
         assert!(events.iter().any(|event| matches!(event, EventKind::LogLine { line, .. } if line.starts_with("empty turn — nudging agent"))));
-        fixture.assert_request_text(1, "call the Done tool");
+        fixture.assert_request_text(1, "same turn that calls Done");
     }
 
     #[tokio::test]

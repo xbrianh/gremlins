@@ -413,8 +413,10 @@ pub(super) async fn handle_empty_turn(
             "empty turn — nudging agent (remaining_budget={})",
             state.completion_nudge_budget,
         ));
-        let nudge_msg = "You produced text but no tool calls. If the request is unfinished, \
-             continue the work now. Only call the Done tool when the request is fulfilled.";
+        let nudge_msg = "You wrote text but made no tool call. If the request is unfinished, \
+             continue the work now. If it is finished, write the complete answer again as ordinary \
+             assistant text in the same turn that calls Done. Text from earlier turns is not shown \
+             to the user.";
         state
             .conv
             .record_turn(text, reasoning_items, &[], input_tokens, None);

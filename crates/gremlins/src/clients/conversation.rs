@@ -32,7 +32,13 @@ impl PendingPrompt {
     }
 
     pub(crate) fn commit(&mut self, history: &mut Vec<Message>, response: Message) {
-        history.push(self.0.take().unwrap_or_else(Self::continuation));
+        let prompt = self.0.take().unwrap_or_else(Self::continuation);
+        match (history.last_mut(), prompt) {
+            (Some(Message::User { content }), Message::User { content: next }) => {
+                content.extend(next);
+            }
+            (_, prompt) => history.push(prompt),
+        }
         history.push(response);
     }
 

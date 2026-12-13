@@ -1,6 +1,6 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    done_call, finished_turn, reply_turn, scripted_turn, LoopFixture,
+    done_call, finished_turn, read_call, reply_turn, scripted_turn, LoopFixture,
 };
 use crate::conversation::standard::StandardConversation;
 use crate::definition::{chat::ChatDefinition, ExecutorStage, GremlinDefinition};
@@ -224,7 +224,7 @@ async fn always_retry_budget_zero_accepts_immediately_with_one_warning() {
 }
 
 #[tokio::test]
-async fn generated_chat_stage_retries_summary_only_done_then_accepts_visible_answer() {
+async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_answer() {
     let mut fixture = LoopFixture::new();
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
     let mut definition = ChatDefinition::new(
@@ -247,10 +247,16 @@ async fn generated_chat_stage_retries_summary_only_done_then_accepts_visible_ans
         ]),
         None,
     )));
+    let draft_path = fixture.path.join("draft.txt");
+    std::fs::write(&draft_path, "draft context").unwrap();
     let run = fixture
         .run(
             &stage.prompts[0],
             [
+                scripted_turn([
+                    MockStreamEvent::text("Here is a draft"),
+                    read_call("read-draft", &draft_path),
+                ]),
                 scripted_turn([
                     MockStreamEvent::reasoning("reasoning is not a visible answer"),
                     done_call("summary-only", "x"),
@@ -263,10 +269,10 @@ async fn generated_chat_stage_retries_summary_only_done_then_accepts_visible_ans
     assert_eq!(run.text_result.as_deref(), Some("The answer"));
     assert_eq!(run.summary.as_deref(), Some("x"));
     fixture.assert_request_count(
-        2,
-        "old answer, reasoning and summary cannot satisfy chat check",
+        3,
+        "earlier answers, reasoning and summary cannot satisfy chat check",
     );
-    fixture.assert_request_text(1, "No answer text was written.");
+    fixture.assert_request_text(2, "No answer text was written.");
     let messages = run
         .conversation
         .as_ref()
@@ -277,6 +283,6 @@ async fn generated_chat_stage_retries_summary_only_done_then_accepts_visible_ans
             (&pair[0], &pair[1]),
             (Message::User { .. }, Message::User { .. })
         )),
-        "persisted history must not contain consecutive user messages"
+        "persisted history must not contain consecutive user messages: {messages:#?}"
     );
 }

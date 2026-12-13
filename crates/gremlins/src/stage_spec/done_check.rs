@@ -85,14 +85,17 @@ pub enum DoneVerdict {
     Error(String),
 }
 
-/// Require nonblank assistant text anywhere in the current run's transcript.
+/// Require nonblank text in the last assistant message of the current run's transcript.
+/// Earlier assistant text does not count as an answer.
 /// Reasoning, tool arguments, and the `Done` summary do not count as an answer.
 pub fn require_answer_text() -> DoneCheck {
     DoneCheck::new(|ctx| async move {
         if ctx
             .transcript
             .iter()
-            .any(|message| message.role == DoneRole::Assistant && !message.text.trim().is_empty())
+            .rev()
+            .find(|message| message.role == DoneRole::Assistant)
+            .is_some_and(|message| !message.text.trim().is_empty())
         {
             DoneVerdict::Accept
         } else {
@@ -221,12 +224,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_nonblank_assistant_text_accepts() {
+    async fn earlier_text_with_blank_done_retries() {
+        for text in ["", " \n\t", "\u{2003}"] {
+            let mut done = message(DoneRole::Assistant, text);
+            done.tool_calls.push(DoneToolCall {
+                id: "done-1".into(),
+                name: "Done".into(),
+                arguments: serde_json::json!({"summary": "Finished"}),
+            });
+            assert_eq!(
+                verdict(vec![
+                    message(DoneRole::User, "question"),
+                    message(DoneRole::Assistant, "earlier answer"),
+                    done,
+                ])
+                .await,
+                retry()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn last_assistant_text_accepts() {
         assert_eq!(
             verdict(vec![
-                message(DoneRole::User, "question"),
-                message(DoneRole::Assistant, "answer"),
                 message(DoneRole::Assistant, ""),
+                message(DoneRole::Assistant, " answer "),
+                message(DoneRole::User, ""),
             ])
             .await,
             DoneVerdict::Accept
