@@ -2773,11 +2773,12 @@ mod tests {
             let turn = |event| vec![event, MockStreamEvent::final_response(usage)];
             let done = || turn(done_call("done", "ok"));
             // Fork and unmapped tasks use the parent's model. Fresh children
-            // need >10 completed exchanges before render_turn can compact;
-            // forked children can compact after their first read turn.
+            // need >10 completed exchanges before render_turn can compact.
+            // Reasoning-only turns elicit user continuations; consecutive tool
+            // calls would remain within a single exchange.
             let child_turns = || {
                 (0..11)
-                    .map(|i| turn(read_call(&format!("read-{i}"), "/dev/null")))
+                    .map(|_| turn(MockStreamEvent::reasoning("thinking")))
                     .chain([done()])
                     .collect::<Vec<_>>()
             };
