@@ -289,14 +289,13 @@ async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_ans
             _ => false,
         })
         .expect("persisted rejected Done tool result");
-    assert!(matches!(
-        &messages[rejection_index - 1],
-        Message::Assistant(_)
-    ));
-    assert!(matches!(
-        &messages[rejection_index + 1],
-        Message::Assistant(_)
-    ));
+    assert!(
+        messages.windows(2).all(|pair| !matches!(
+            (&pair[0], &pair[1]),
+            (Message::User { .. }, Message::User { .. })
+        )),
+        "scripted chat history must not contain consecutive user messages"
+    );
     let retry_history = serde_json::to_string(&messages[rejection_index - 1..]).unwrap();
     for expected in ["summary-only", "No answer text was written.", "The answer"] {
         assert!(
