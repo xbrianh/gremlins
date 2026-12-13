@@ -18,7 +18,8 @@ the defaults.
 | File | Tool | Notes |
 |---|---|---|
 | `mod.rs` | — | Module declarations and `default_registry()` — the single place all 12 handlers are wired into a `ToolRegistry`. |
-| `bash.rs` | Bash | Shell command execution. Spawns a process group via `command-group` so timeouts kill the whole tree. Streams stdout/stderr line-by-line with `LineScanner` for TUI live output. Applies environment variables via `apply_env_to_command`. |
+| `bash.rs` | Bash | Shell command execution. Owns process groups and timeout enforcement, stdout/stderr live streaming with `LineScanner`, and environment injection via `apply_env_to_command`. Delegates completed-output capping and spills to `bash/spill.rs`; keeps dispatch capping disabled and returns the structured exit code unchanged. |
+| `bash/spill.rs` | Bash | Runtime-independent `finalize_output` takes an optional artifact directory, call ID, body, and exit code. Owns sanitized spill paths, descriptor-relative safe file creation, asynchronous write/flush, and 16 collision attempts with UUID fallback names. Pure formatting reserves prefix/hint/marker overhead before any file creation and uses the shared UTF-8-safe truncator. Spills under `artifact_dir/.spill` are ephemeral, not registered pipeline artifacts. |
 | `done.rs` | Done | Completion signal. Returns its `summary` argument as prose. The only handler with `completion() == true` — the loop consults this to detect turn-end. |
 | `edit.rs` | Edit | Batched file editing. `parse_edits` normalizes input formats, `apply_edits` applies chained search-and-replace with scope disambiguation, `render_success` produces context windows around changes, `edit_not_found_diagnostic` generates divergence reports for failed matches. The only handler with `repair_args()`. |
 | `glob.rs` | Glob | File globbing. Wraps the `glob` crate with sandbox-aware path resolution. |
@@ -82,6 +83,7 @@ Most trait methods keep their defaults. Here's what each handler overrides:
 | Change Bash sandbox policy | `bash.rs::sandbox_check` and `sandbox.rs::bash_check` |
 | Change how Edit matches/disambiguates | `edit.rs` — `find_all_matches`, `apply_edits`, `edit_not_found_diagnostic` |
 | Understand live Bash output streaming | `bash.rs` — `LineScanner`, `read_both_streams`, `emit_live_lines` |
+| Change Bash output capping or spill layout | `bash/spill.rs` — `finalize_output`, `prepare_spill`, `SpillFormat::render`, `format_fallback`, `spill_path`, `write_spill` |
 | Change how ProcessGroupGuard works | `bash.rs` — `ProcessGroupGuard`, `Drop` impl |
 | Change Grep context behavior | `grep.rs` — `GrepCollector::append_file_matches`, `scan_file` |
 | Understand Task fan-out | `task.rs::invoke` and `clients/agent/agent_loop.rs` |

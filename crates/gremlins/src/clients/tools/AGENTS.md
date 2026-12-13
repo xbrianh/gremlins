@@ -46,10 +46,12 @@ Every tool call flows through `dispatch::invoke_with_conversation`:
    splitting, cd tracking, path-token validation).
 7. **Handler invoke** — the handler's `invoke()` runs the tool. Fan-out tools
    (Task) receive the parent conversation for seeding child loops.
-8. **Output cap** — for tools with `output_cap() == true` (Read, Bash, Grep,
-   Glob, Landscape, WebSearch), the output is truncated to
+8. **Output cap** — for tools with `output_cap() == true` (Grep,
+   Glob, Landscape, WebSearch), dispatch truncates output to
    `max_tool_output_bytes()` with a per-tool marker suffix if it exceeds the
-   budget.
+   budget. Read owns its cap in its handler. Bash also owns its cap, preserving process status and
+   spilling oversized output under `AgentLoopRuntime.artifact_dir` when
+   available. Spills are ephemeral files, not registered pipeline artifacts.
 
 ### ToolHandler trait
 
@@ -105,8 +107,9 @@ compatibility with the old hand-written schema.
 - **Sandbox roots are canonicalized once per check.** `bash_check` resolves
   roots once at the top and reuses them for every token.
 - **Output capping is per-tool.** `Edit`, `Write`, `Done`, `Task`,
-  `Mischief`, and `LoadSkill` are uncapped; `Read`, `Bash`, `Grep`, `Glob`,
-  `Landscape`, and `WebSearch` are capped.
+  `Mischief`, and `LoadSkill` are uncapped. Dispatch caps `Grep`,
+  `Glob`, `Landscape`, and `WebSearch`; Read caps inside its handler, and Bash owns its cap and
+  ephemeral output spills.
 - **The global registry is a `OnceLock`.** It initializes once and is shared
   across all agent loops in the process.
 

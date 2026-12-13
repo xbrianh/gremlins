@@ -83,6 +83,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             EventContext::default(),
         ),
         cwd: Some(cwd.to_path_buf()),
+        artifact_dir: None,
         extra_env: None,
         base_env: None,
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
@@ -418,6 +419,187 @@ async fn edit_quoted_valid_json_of_the_wrong_type_remains_a_type_error() {
 }
 
 #[tokio::test]
+async fn bash_spill_output_caps() {
+    let _env = EnvGuard::lock();
+    let worktree = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let mut c = ctx(worktree.path());
+    c.artifact_dir = Some(staging.path().to_path_buf());
+    let body = "é".repeat(2000);
+    for code in [0, 7] {
+        std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
+        let args = serde_json::json!({"command": format!("printf '%s' '{body}'; exit {code}")})
+            .to_string();
+        let id = if code == 0 {
+            "call/../unsafe"
+        } else {
+            "call____unsafe"
+        };
+        let (result, exit_code) = bash_invoke(&c, &args, id).await;
+        let hint_line = result.lines().nth(if code == 0 { 0 } else { 1 }).unwrap();
+        let path = std::path::PathBuf::from(
+            hint_line
+                .split_once(" saved to ")
+                .unwrap()
+                .1
+                .strip_suffix(" — use Read to view it]")
+                .unwrap(),
+        );
+        assert!(path.starts_with(staging.path().join(".spill")));
+        assert!(result.len() <= 512);
+        assert_eq!(exit_code, Some(code));
+        let hint = format!("[output exceeded 512 bytes; raw output (4000 bytes) saved to {} — use Read to view it]", path.display());
+        assert_eq!(
+            result.lines().nth(if code == 0 { 0 } else { 1 }),
+            Some(hint.as_str())
+        );
+        if code != 0 {
+            assert_eq!(result.lines().next(), Some("[exit 7]"));
+        }
+        assert!(result.ends_with("\n[...truncated at 512 bytes...]"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let original = staging.path().join(".spill/bash-call____unsafe.txt");
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), body);
+        if code != 0 {
+            assert_ne!(path, original);
+        }
+    }
+    assert!(!worktree.path().join(".spill").exists());
+}
+
+#[tokio::test]
+async fn bash_spill_unchanged_and_fallback_paths() {
+    let _env = EnvGuard::lock();
+    let worktree = tempfile::tempdir().unwrap();
+    for (cap, body, code) in [
+        (512, "small".to_string(), 0),
+        (512, "small".to_string(), 9),
+        (0, "x".repeat(2000), 0),
+    ] {
+        let staging = tempfile::tempdir().unwrap();
+        let mut c = ctx(worktree.path());
+        c.artifact_dir = Some(staging.path().to_path_buf());
+        std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", cap.to_string());
+        let args = serde_json::json!({"command": format!("printf '%s' '{body}'; exit {code}")})
+            .to_string();
+        let (result, exit_code) = bash_invoke(&c, &args, "unchanged").await;
+        assert_eq!(
+            result,
+            if code == 0 {
+                body
+            } else {
+                format!("[exit {code}]\n{body}")
+            }
+        );
+        assert_eq!(exit_code, Some(code));
+        assert!(!staging.path().join(".spill").exists());
+    }
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "64");
+    let args =
+        serde_json::json!({"command": format!("printf '%s' '{}'", "x".repeat(200))}).to_string();
+    let mut c = ctx(worktree.path());
+    let expected = format!(
+        "{}\n[...truncated at 64 bytes...]",
+        "x".repeat(64 - "\n[...truncated at 64 bytes...]".len())
+    );
+    assert_eq!(
+        bash_invoke(&c, &args, "fallback").await,
+        (expected.clone(), Some(0))
+    );
+    let tiny_staging = tempfile::tempdir().unwrap();
+    c.artifact_dir = Some(tiny_staging.path().to_path_buf());
+    assert_eq!(
+        bash_invoke(&c, &args, "tiny").await,
+        (expected.clone(), Some(0))
+    );
+    assert!(!tiny_staging.path().join(".spill").exists());
+
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
+    let args =
+        serde_json::json!({"command": format!("printf '%s' '{}'", "x".repeat(2000))}).to_string();
+    c.artifact_dir = None;
+    let expected = bash_invoke(&c, &args, "baseline").await.0;
+    let staging = tempfile::tempdir().unwrap();
+    std::fs::write(staging.path().join(".spill"), "not a directory").unwrap();
+    c.artifact_dir = Some(staging.path().to_path_buf());
+    assert_eq!(
+        bash_invoke(&c, &args, "failed-write").await,
+        (expected, Some(0))
+    );
+}
+
+#[tokio::test]
+async fn bash_spill_rejects_symlinks_and_preserves_existing_files() {
+    use std::os::unix::fs::symlink;
+
+    let _env = EnvGuard::lock();
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
+    let worktree = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let target = worktree.path().join("protected.txt");
+    std::fs::write(&target, "untouched").unwrap();
+    let mut c = ctx(worktree.path());
+    c.artifact_dir = Some(staging.path().to_path_buf());
+    let args =
+        serde_json::json!({"command": format!("printf '%s' '{}'", "x".repeat(2000))}).to_string();
+
+    symlink(worktree.path(), staging.path().join(".spill")).unwrap();
+    let (result, code) = bash_invoke(&c, &args, "protected").await;
+    assert_eq!(code, Some(0));
+    assert!(!result.contains("saved to"));
+    assert!(!worktree.path().join("bash-protected.txt").exists());
+    std::fs::remove_file(staging.path().join(".spill")).unwrap();
+
+    std::fs::create_dir(staging.path().join(".spill")).unwrap();
+    let collision = staging.path().join(".spill/bash-protected.txt");
+    symlink(&target, &collision).unwrap();
+    let (result, _) = bash_invoke(&c, &args, "protected").await;
+    assert!(result.contains("saved to"));
+    assert!(!result.contains(&format!("saved to {} —", collision.display())));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+    assert!(std::fs::symlink_metadata(&collision)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let (result, _) = bash_invoke(&c, &args, "").await;
+    assert!(result.contains("bash-unknown.txt"));
+    assert_eq!(
+        std::fs::read_to_string(staging.path().join(".spill/bash-unknown.txt")).unwrap(),
+        "x".repeat(2000)
+    );
+}
+
+#[tokio::test]
+async fn bash_spill_large_output_is_readable_in_same_stage() {
+    let _env = EnvGuard::lock();
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
+    let worktree = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let mut c = ctx(worktree.path());
+    c.artifact_dir = Some(staging.path().to_path_buf());
+    c.sandbox = SandboxMode::Roots(vec![
+        worktree.path().to_path_buf(),
+        staging.path().to_path_buf(),
+    ]);
+    std::fs::write(
+        worktree.path().join("payload.txt"),
+        "portable payload\n".repeat(40000),
+    )
+    .unwrap();
+    let args = serde_json::json!({"command": "cat payload.txt"}).to_string();
+    let (result, code) = bash_invoke(&c, &args, "random").await;
+    let path = staging.path().join(".spill/bash-random.txt");
+    assert_eq!(code, Some(0));
+    assert!(result.contains(&format!("saved to {} — use Read", path.display())));
+    assert!(result.len() <= 1024);
+    assert!(std::fs::metadata(&path).unwrap().len() > 500000);
+    let args = serde_json::json!({"file_path": path, "limit": 2}).to_string();
+    let read = invoke("read-spill", "Read", &c, &args).await;
+    assert!(read.starts_with("1|"), "{read}");
+}
+
+#[tokio::test]
 async fn bash_echo_and_env() {
     let dir = tmp();
     let mut c = ctx(&dir);
@@ -486,6 +668,7 @@ async fn bash_interleaved_stdout_stderr_preserves_stdout_then_stderr() {
 
 #[tokio::test]
 async fn bash_timeout_kills_slow_command() {
+    let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
     let args = serde_json::json!({"command": "sleep 10", "timeout": 1}).to_string();
@@ -494,8 +677,45 @@ async fn bash_timeout_kills_slow_command() {
 }
 
 #[tokio::test]
+async fn bash_timeout_result_honors_output_cap() {
+    let _env = EnvGuard::lock();
+    let dir = tmp();
+    let c = ctx(&dir);
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
+    let args = serde_json::json!({"command": "sleep 10", "timeout": 1}).to_string();
+    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
+    std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
+    assert!(out.len() <= 5, "{out:?}");
+}
+
+#[tokio::test]
+async fn bash_spill_relative_artifact_dir_hint_is_absolute() {
+    let _env = EnvGuard::lock();
+    let worktree = tempfile::tempdir().unwrap();
+    let mut c = ctx(worktree.path());
+    let rel = format!("target/spill-rel-test-{}", uuid::Uuid::new_v4());
+    std::fs::create_dir_all(&rel).unwrap();
+    c.artifact_dir = Some(std::path::PathBuf::from(&rel));
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
+    let args = serde_json::json!({"command": "head -c 4000 /dev/zero | tr '\\0' x"}).to_string();
+    let (result, _) = bash_invoke(&c, &args, "rel-id").await;
+    std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
+    let _ = std::fs::remove_dir_all(&rel);
+    let hint = result.lines().next().unwrap();
+    let path = hint
+        .split(" saved to ")
+        .nth(1)
+        .unwrap()
+        .split(" — ")
+        .next()
+        .unwrap();
+    assert!(std::path::Path::new(path).is_absolute(), "{hint}");
+}
+
+#[tokio::test]
 #[cfg(unix)]
 async fn bash_timeout_kills_descendant_process_group() {
+    let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
     let child_pid = dir.join("child.pid");
@@ -539,6 +759,7 @@ async fn bash_timeout_kills_descendant_process_group() {
 
 #[tokio::test]
 async fn bash_timeout_zero_is_clamped() {
+    let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
     let args = serde_json::json!({"command": "echo ok", "timeout": 0}).to_string();

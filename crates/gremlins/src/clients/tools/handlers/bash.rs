@@ -1,3 +1,5 @@
+mod spill;
+
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
@@ -38,7 +40,7 @@ impl ToolHandler for BashTool {
     }
 
     fn output_cap(&self) -> bool {
-        true
+        false
     }
 
     async fn invoke(
@@ -272,6 +274,16 @@ pub(crate) async fn bash_invoke(
     args_json: &str,
     id: &str,
 ) -> (String, Option<i32>) {
+    match run_bash(ctx, args_json, id).await {
+        // Completed runs are capped (and spilled) inside `run_bash`.
+        (text, Some(code)) => (text, Some(code)),
+        // Timeouts and errors bypass spilling but must still honor the cap,
+        // since dispatch-level capping is disabled for Bash.
+        (text, None) => (spill::cap_plain(text), None),
+    }
+}
+
+async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> (String, Option<i32>) {
     let args = match parse_args(args_json) {
         Ok(v) => v,
         Err(e) => return (e, None),
@@ -346,12 +358,15 @@ pub(crate) async fn bash_invoke(
             process_group_guard.disarm();
             let mut text = String::from_utf8_lossy(&out).into_owned();
             text.push_str(&String::from_utf8_lossy(&err));
-            if status.success() {
-                (text, Some(0))
+            let code = if status.success() {
+                0
             } else {
-                let code = status.code().unwrap_or(1);
-                (format!("[exit {}]\n{text}", code), Some(code))
-            }
+                status.code().unwrap_or(1)
+            };
+            (
+                spill::finalize_output(ctx.artifact_dir.as_deref(), id, text, code).await,
+                Some(code),
+            )
         }
     }
 }
