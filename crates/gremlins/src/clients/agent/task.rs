@@ -164,15 +164,11 @@ fn make_task_runner_at_depth(
                     }
                 };
                 let selected_provider = match selected_spec.as_deref() {
-                    Some(spec) => selected
+                    Some(_) => selected
                         .backend
                         .as_ref()
                         .map(|backend| backend.name().to_owned())
-                        .unwrap_or_else(|| {
-                            crate::model_uri::ModelURI::parse(spec)
-                                .map(|uri| uri.provider().to_owned())
-                                .unwrap_or_default()
-                        }),
+                        .unwrap_or_default(),
                     None => provider,
                 };
                 let selected_model = selected.model.clone();
