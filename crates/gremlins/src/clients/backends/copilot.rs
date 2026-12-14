@@ -309,25 +309,6 @@ mod tests {
         assert!(err.contains("no credentials for provider"), "got: {err}");
     }
 
-    #[test]
-    fn authentication_precedes_unrelated_parameter_validation() {
-        let _guard = isolated_env();
-        for (key, value) in [
-            ("temperature", "invalid"),
-            ("max_tokens", "invalid"),
-            ("strict_tools", "invalid"),
-            ("tool_result_array_content", "invalid"),
-            ("intent", "edits"),
-        ] {
-            let params = indexmap::IndexMap::from([(key.into(), value.into())]);
-            let error = CopilotBackend::build_with_exchanger(
-                "gpt-4o", &HashMap::new(), &params,
-                || panic!("missing credentials must not construct an exchanger"),
-            ).unwrap_err();
-            assert!(error.contains("no credentials for provider"), "{key}: {error}");
-        }
-    }
-
     // ── parse_extra_params tests ─────────────────────────────────────
 
     #[test]

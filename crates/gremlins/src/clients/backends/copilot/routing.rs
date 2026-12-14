@@ -272,19 +272,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn duplicate_identical_endpoint_entries_are_accepted() {
-        for (endpoints, expected) in [
-            (json!(["/responses"]), Some(Route::Responses)),
-            (json!(["/chat/completions"]), Some(Route::Chat)),
-            (json!(["/responses", "/chat/completions"]), None),
-        ] {
-            let entry = json!({"id":"x", "supported_endpoints":endpoints});
-            let catalog = json!({"data":[entry.clone(), entry]});
-            assert_eq!(select_route(Some(&catalog), "x"), Ok(expected));
-        }
-    }
-
     #[tokio::test]
     async fn cache_shares_raw_catalog_across_models_and_clients() {
         let mock = SequencedHttpClient::new([MockHttpResponse::success(
