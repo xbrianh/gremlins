@@ -202,22 +202,22 @@ impl Backend for CopilotBackend {
             .native
             .effective_model(ctx.params.model.as_deref());
 
-        let (model, route) = self.state.make_model(&model_name).await?;
-        let preserve_reasoning = if route == Route::Responses {
-            crate::clients::native::PreserveReasoning::Yes
-        } else {
-            crate::clients::native::PreserveReasoning::No
-        };
-
         self.state
             .native
-            .single_attempt(
+            .single_attempt_with_history(
                 &params.prompt,
                 ctx,
                 cancel,
                 interactive,
-                preserve_reasoning,
-                async { Ok(model) },
+                async {
+                    let (model, route) = self.state.make_model(&model_name).await?;
+                    let preserve_reasoning = if route == Route::Responses {
+                        crate::clients::native::PreserveReasoning::Yes
+                    } else {
+                        crate::clients::native::PreserveReasoning::No
+                    };
+                    Ok((model, preserve_reasoning))
+                },
             )
             .await
     }

@@ -146,7 +146,7 @@ mod tests {
     // ── test helpers ────────────────────────────────────────────────
 
     impl CancelsMap {
-        fn contains(&self, gremlin_id: &str) -> bool {
+        pub(crate) fn contains(&self, gremlin_id: &str) -> bool {
             self.0.lock().unwrap().contains_key(gremlin_id)
         }
     }

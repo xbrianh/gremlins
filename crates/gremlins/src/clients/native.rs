@@ -112,12 +112,33 @@ impl<C> NativeRunState<C> {
         preserve_reasoning: PreserveReasoning,
         make_model: impl std::future::Future<Output = Result<DynModel<Completion>, ClientError>>,
     ) -> Result<CompletedRun, ClientError> {
+        self.single_attempt_with_history(prompt, ctx, cancel, interactive, async {
+            Ok((make_model.await?, preserve_reasoning))
+        })
+        .await
+    }
+
+    /// Build the model and its history policy inside the registered cancel scope.
+    pub(crate) async fn single_attempt_with_history(
+        &self,
+        prompt: &str,
+        ctx: RunContext,
+        cancel: Arc<CancelToken>,
+        interactive: InteractiveSession,
+        make_model: impl std::future::Future<
+            Output = Result<(DynModel<Completion>, PreserveReasoning), ClientError>,
+        >,
+    ) -> Result<CompletedRun, ClientError> {
         let gremlin_id = ctx.params.gremlin_id.clone().unwrap_or_default();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.cancels.insert(&gremlin_id, id, cancel.clone())?;
 
         let result = async {
-            let model = make_model.await?;
+            let (model, preserve_reasoning) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ClientError::Cancelled),
+                result = make_model => result?,
+            };
             run_agent_loop(
                 model,
                 prompt,
@@ -155,6 +176,75 @@ mod tests {
     use crate::clients::backend::Backend;
     use crate::conversation::standard::StandardConversation;
     use std::sync::Mutex;
+
+    fn discovery_state() -> NativeRunState<()> {
+        NativeRunState::new(
+            (),
+            "test-model".into(),
+            None,
+            ResolvedParams::default(),
+            "test",
+            "copilot",
+        )
+    }
+
+    fn discovery_context() -> RunContext {
+        let mut params = crate::clients::backend::RunParams::empty(crate::events::CorrId::new());
+        params.gremlin_id = Some("discovering".into());
+        assert!(params.cancel_token.is_none());
+        RunContext::from_params(params)
+    }
+
+    #[tokio::test]
+    async fn reap_cancels_pending_model_discovery() {
+        let state = discovery_state();
+        let started = tokio::sync::Notify::new();
+        let attempt = state.single_attempt_with_history(
+            "test",
+            discovery_context(),
+            CancelToken::new(),
+            InteractiveSession::unattached(),
+            async {
+                started.notify_one();
+                std::future::pending().await
+            },
+        );
+        let reap = async {
+            started.notified().await;
+            assert!(state.cancels.contains("discovering"));
+            state.reap("discovering");
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(attempt, reap)
+        })
+        .await
+        .expect("reaping must interrupt discovery without waiting for its result");
+        assert!(matches!(result, Err(ClientError::Cancelled)));
+        assert!(!state.cancels.contains("discovering"));
+    }
+
+    #[tokio::test]
+    async fn model_discovery_error_removes_registered_token() {
+        let state = discovery_state();
+        let result = state
+            .single_attempt_with_history(
+                "test",
+                discovery_context(),
+                CancelToken::new(),
+                InteractiveSession::unattached(),
+                async {
+                    assert!(state.cancels.contains("discovering"));
+                    Err(ClientError::Runtime {
+                        message: "discovery failed".into(),
+                    })
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::Runtime { message }) if message == "discovery failed")
+        );
+        assert!(!state.cancels.contains("discovering"));
+    }
 
     #[tokio::test]
     async fn configured_provider_is_only_a_fallback_and_never_inferred_from_model() {
