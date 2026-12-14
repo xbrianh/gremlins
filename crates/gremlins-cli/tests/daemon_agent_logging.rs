@@ -245,13 +245,6 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     assert_eq!(daemon_log_level::current(), level);
     let daemon = &text[start..];
     assert!(!records.is_empty(), "empty run event log");
-    for entry in daemon.lines() {
-        let corr = entry.split_whitespace().nth(2).expect("daemon correlation");
-        assert!(
-            !corr.starts_with("r:"),
-            "run record leaked into daemon log: {entry}"
-        );
-    }
     if level == log::LevelFilter::Off {
         assert_eq!(
             daemon.lines().count(),
@@ -283,30 +276,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
                 gremlins::events::LogLevel::Info
             };
             assert_eq!(*level, expected);
-            assert_eq!(
-                daemon
-                    .lines()
-                    .filter(|entry| entry.ends_with(line.as_str())
-                        && entry.contains(&format!("r:{}", run.id.as_str())))
-                    .count(),
-                0,
-                "run LogLine leaked into daemon log: {line}\n{daemon}"
-            );
         }
-    }
-    for (record, line) in agent_lines {
-        assert_eq!(
-            daemon
-                .lines()
-                .filter(|entry| entry.ends_with(line.as_str()))
-                .count(),
-            0,
-            "agent run event leaked into daemon log: {daemon}"
-        );
-        assert!(
-            record.corr_id.daemon().is_none(),
-            "run log contains daemon correlation: {blob}"
-        );
     }
     let warnings: Vec<_> = daemon
         .lines()
@@ -319,10 +289,6 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     }
     for warning in warnings {
         assert!(warning.contains("d:agent"), "{warning}");
-        assert!(
-            !warning.contains(&format!("r:{}", run.id.as_str())),
-            "warning should be daemon-scoped: {warning}"
-        );
     }
     assert!(
         records

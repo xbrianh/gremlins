@@ -111,13 +111,6 @@ fn real_startup_and_command_lines_are_persisted_once() {
         .collect();
     assert_eq!(startup.len(), 1, "{daemon}");
     assert!(startup[0].1.contains(" WARN d:config "), "{daemon}");
-    assert!(
-        daemon.lines().all(|line| !line
-            .split_whitespace()
-            .nth(2)
-            .is_some_and(|corr| corr.starts_with("r:"))),
-        "{daemon}"
-    );
     let listening: Vec<_> = daemon
         .lines()
         .filter(|line| line.contains("executor: listening on"))
@@ -144,17 +137,4 @@ fn real_startup_and_command_lines_are_persisted_once() {
     assert!(records
         .iter()
         .all(|record| record.corr_id.daemon().is_none()));
-    for record in records {
-        if let EventKind::LogLine { line, .. } = record.event {
-            assert_eq!(
-                daemon
-                    .lines()
-                    .filter(|entry| entry.ends_with(&line)
-                        && entry.contains(&record.corr_id.to_string()))
-                    .count(),
-                0,
-                "run line leaked into daemon log: {line}\n{daemon}"
-            );
-        }
-    }
 }

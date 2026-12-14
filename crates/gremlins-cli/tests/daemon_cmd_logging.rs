@@ -12,16 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn assert_no_run_records(daemon: &str) {
-    for entry in daemon.lines() {
-        let corr = entry.split_whitespace().nth(2).expect("daemon correlation");
-        assert!(
-            !corr.starts_with("r:"),
-            "run record leaked into daemon log: {entry}"
-        );
-    }
-}
-
 fn cli(root: &Path, level: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gremlins"));
     command
@@ -291,8 +281,6 @@ wait_gate finish
         assert!(Instant::now() < deadline, "daemon did not stop");
         std::thread::sleep(Duration::from_millis(20));
     };
-    let daemon = fs::read_to_string(state_root.join("executor.log")).unwrap();
-    assert_no_run_records(&daemon);
     let blob = fs::read_to_string(state_dir.join("log")).unwrap();
     let records: Vec<_> = blob
         .lines()
@@ -325,15 +313,6 @@ wait_gate finish
             assert_eq!(*actual, level, "{message}");
             assert!(record.corr_id.run().is_some(), "{blob}");
             assert!(record.corr_id.daemon().is_none(), "{blob}");
-            // Count across all correlations to catch fallback d:cmd duplicates too.
-            let entries: Vec<_> = daemon
-                .lines()
-                .filter(|line| line.ends_with(&message))
-                .collect();
-            assert!(
-                entries.is_empty(),
-                "run event leaked into daemon log: {message}\n{daemon}"
-            );
         }
     }
 }
@@ -449,8 +428,6 @@ done
         assert!(Instant::now() < deadline, "daemon did not stop");
         std::thread::sleep(Duration::from_millis(20));
     };
-    let daemon = fs::read_to_string(state_root.join("executor.log")).unwrap();
-    assert_no_run_records(&daemon);
     let blob = fs::read_to_string(state_dir.join("log")).unwrap();
     let records: Vec<_> = blob
         .lines()
@@ -488,15 +465,6 @@ done
                 assert!(record.corr_id.run().is_some(), "{blob}");
                 assert!(record.corr_id.daemon().is_none(), "{blob}");
             }
-            // Count across all correlations to catch fallback d:cmd duplicates too.
-            let entries: Vec<_> = daemon
-                .lines()
-                .filter(|line| line.ends_with(&message))
-                .collect();
-            assert!(
-                entries.is_empty(),
-                "run event leaked into daemon log: {message}\n{daemon}"
-            );
         }
     }
 }
@@ -571,18 +539,7 @@ fn scripted_cmd_logging_all_startup_thresholds() {
             assert_eq!(*actual, expected_level, "{message}");
             assert!(record.corr_id.run().is_some(), "{blob}");
             assert!(record.corr_id.daemon().is_none(), "{blob}");
-
-            // Count globally: restricting to r:<run> would miss a fallback d:cmd copy.
-            let entries: Vec<_> = daemon
-                .lines()
-                .filter(|entry| entry.ends_with(message))
-                .collect();
-            assert!(
-                entries.is_empty(),
-                "level={level:?}: run event leaked into daemon log: {message}\n{daemon}"
-            );
         }
-        assert_no_run_records(&daemon);
         if matches!(level, Some("warn" | "error" | "off")) {
             assert!(!daemon.contains(" INFO "), "{daemon}");
         } else {

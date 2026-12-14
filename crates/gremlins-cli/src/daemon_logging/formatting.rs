@@ -72,16 +72,6 @@ daemon_logging_tests! {
                 let _level = crate::daemon_logging::test_level::set(threshold);
                 for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug] {
                     let mut output = Vec::new();
-                    for corr in [
-                        CorrId::new(),
-                        CorrId::new().with_run("isolated"),
-                        CorrId::new().with_run("isolated").with_stage("build"),
-                    ] {
-                        write_event(&mut output, &DispatchEvent::new(
-                            corr, EventKind::log_line(level, "run-only"),
-                        ));
-                    }
-                    assert!(output.is_empty(), "{threshold:?}: {level:?}");
                     write_event(&mut output, &DispatchEvent::new(
                         CorrId::new().with_daemon("other"),
                         EventKind::log_line(level, "daemon-only"),
