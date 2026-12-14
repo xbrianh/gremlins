@@ -109,7 +109,14 @@ impl CopilotBackend {
                 client,
                 strict_tools,
                 tool_result_array_content,
-                native: NativeRunState::new((), model, tool_filter, resolved, "CopilotBackend"),
+                native: NativeRunState::new(
+                    (),
+                    model,
+                    tool_filter,
+                    resolved,
+                    "CopilotBackend",
+                    "copilot",
+                ),
             },
         }))
     }
@@ -235,6 +242,7 @@ mod tests {
                     None,
                     ResolvedParams::default(),
                     "test",
+                    "copilot",
                 ),
             },
         };

@@ -357,6 +357,7 @@ async fn delegated_run(
         .with_stage_run_id("execution");
     runtime.task_fn = Some(super::super::task::make_task_runner(
         model.clone(),
+        String::new(),
         selector,
         None,
         cancel.clone(),

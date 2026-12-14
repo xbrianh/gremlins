@@ -168,6 +168,20 @@ pub(crate) struct RunArtifact {
     pub(crate) final_text: String,
 }
 
+/// Opaque routing identity, independent of prompts, models, and request context.
+#[derive(Clone, Debug)]
+pub(crate) struct PromptCacheKey(String);
+
+impl PromptCacheKey {
+    pub(crate) fn new() -> Self {
+        Self(uuid::Uuid::new_v4().to_string())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Owns agent-loop conversation state: durable [`Message`] history plus the
 /// pending user prompt. The loop narrates what happened; the conversation
 /// assembles the transcript.
@@ -175,6 +189,12 @@ pub(crate) struct RunArtifact {
 pub(crate) trait Conversation: Send + Sync {
     /// Clone this conversation into a new heap allocation.
     fn clone_box(&self) -> Box<dyn Conversation>;
+
+    /// Stable for this logical conversation, including clones and continuations.
+    /// Forks and spawned children receive fresh identities. Test stubs may omit it.
+    fn prompt_cache_key(&self) -> &str {
+        ""
+    }
 
     /// Note assistant prose without committing an assistant turn to history
     /// (used to update `last_text` before completion classification decides

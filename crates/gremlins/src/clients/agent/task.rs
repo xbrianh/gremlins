@@ -51,6 +51,7 @@ fn child_runtime(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_task_runner(
     model: DynModel<Completion>,
+    provider: String,
     task_model_selector: Option<TaskModelSelector>,
     tool_filter: Option<Vec<String>>,
     cancel: Arc<crate::clients::cancel::CancelToken>,
@@ -65,6 +66,7 @@ pub(crate) fn make_task_runner(
 ) -> tools::TaskFn {
     make_task_runner_at_depth(
         model,
+        provider,
         task_model_selector,
         tool_filter,
         cancel,
@@ -84,6 +86,7 @@ pub(crate) fn make_task_runner(
 #[allow(clippy::too_many_arguments)]
 fn make_task_runner_at_depth(
     model: DynModel<Completion>,
+    provider: String,
     task_model_selector: Option<TaskModelSelector>,
     tool_filter: Option<Vec<String>>,
     cancel: Arc<crate::clients::cancel::CancelToken>,
@@ -109,6 +112,7 @@ fn make_task_runner_at_depth(
                 ..
             } = launch;
             let model = model.clone();
+            let provider = provider.clone();
             let task_model_selector = task_model_selector.clone();
             let tool_filter = tool_filter.clone();
             let cancel = cancel.clone();
@@ -159,6 +163,18 @@ fn make_task_runner_at_depth(
                         return tools::ToolOutcome::text(format!("Task error: {reason}"));
                     }
                 };
+                let selected_provider = match selected_spec.as_deref() {
+                    Some(spec) => selected
+                        .backend
+                        .as_ref()
+                        .map(|backend| backend.name().to_owned())
+                        .unwrap_or_else(|| {
+                            crate::model_uri::ModelURI::parse(spec)
+                                .map(|uri| uri.provider().to_owned())
+                                .unwrap_or_default()
+                        }),
+                    None => provider,
+                };
                 let selected_model = selected.model.clone();
                 let selected_temperature = selected.temperature;
                 let selected_max_tokens = selected.max_tokens;
@@ -179,6 +195,7 @@ fn make_task_runner_at_depth(
                 // recurse again, bounded by MAX_DEPTH along this call chain.
                 child_ctx.task_fn = Some(make_task_runner_at_depth(
                     selected_model.clone(),
+                    selected_provider.clone(),
                     task_model_selector.clone(),
                     tool_filter.clone(),
                     cancel.clone(),
@@ -208,6 +225,7 @@ fn make_task_runner_at_depth(
 
                 let result = super::agent_loop::run_agent_loop_nested(
                     selected_model.clone(),
+                    &selected_provider,
                     &task,
                     system_prompt.clone(),
                     &child_ctx,
@@ -626,6 +644,7 @@ mod tests {
             } else {
                 model.clone().erase()
             },
+            String::new(),
             selector,
             None,
             cancel,
@@ -841,7 +860,19 @@ mod tests {
         let model = inner.clone().erase();
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model, None, None, cancel, ctx, 5.0, 10, 0, None, None, None, false,
+            model,
+            String::new(),
+            None,
+            None,
+            cancel,
+            ctx,
+            5.0,
+            10,
+            0,
+            None,
+            None,
+            None,
+            false,
         );
 
         let output = runner(
@@ -899,6 +930,7 @@ mod tests {
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
             child.clone().erase(),
+            String::new(),
             Some(selector),
             None,
             cancel,
@@ -1012,6 +1044,7 @@ mod tests {
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
             parent.clone().erase(),
+            String::new(),
             Some(selector),
             None,
             cancel,
@@ -1151,6 +1184,7 @@ mod tests {
             .unwrap();
         let runner = make_task_runner(
             stage.clone().erase(),
+            String::new(),
             Some(selector),
             None,
             crate::clients::cancel::CancelToken::new(),
@@ -1327,6 +1361,7 @@ mod tests {
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
             parent.clone().erase(),
+            String::new(),
             Some(selector),
             None,
             cancel,
@@ -1375,6 +1410,7 @@ mod tests {
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner_at_depth(
             model,
+            String::new(),
             None,
             None,
             cancel,
@@ -1425,7 +1461,19 @@ mod tests {
         .erase();
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model, None, None, cancel, ctx, 5.0, 10, 0, None, None, None, false,
+            model,
+            String::new(),
+            None,
+            None,
+            cancel,
+            ctx,
+            5.0,
+            10,
+            0,
+            None,
+            None,
+            None,
+            false,
         );
 
         let handle = tokio::spawn(runner(
@@ -1466,6 +1514,7 @@ mod tests {
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
             model.clone().erase(),
+            String::new(),
             None,
             None,
             cancel,
@@ -1531,7 +1580,19 @@ mod tests {
         .erase();
         let cancel = crate::clients::cancel::CancelToken::new();
         let runner = make_task_runner(
-            model, None, None, cancel, ctx, 0.2, 10, 0, None, None, None, false,
+            model,
+            String::new(),
+            None,
+            None,
+            cancel,
+            ctx,
+            0.2,
+            10,
+            0,
+            None,
+            None,
+            None,
+            false,
         );
 
         // Ten concurrent siblings at depth 0 — none should be rejected as
@@ -1626,6 +1687,7 @@ mod tests {
             let (subscription, log_rx) = crate::events::subscribe_run(&prefix);
             let runner = make_task_runner(
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
+                String::new(),
                 None,
                 None,
                 crate::clients::cancel::CancelToken::new(),
@@ -1805,6 +1867,7 @@ mod tests {
 
             let result = run_agent_loop_nested(
                 model,
+                "",
                 "task",
                 Some("system".to_string()),
                 &ctx,

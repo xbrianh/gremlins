@@ -383,6 +383,7 @@ pub(crate) async fn run_naked(
     };
 
     let opts = LoopOpts {
+        provider: "",
         extra: task_model.extra,
         tool_filter: Some(&[]),
         tool_mode: crate::clients::tools::tool_specs::ToolMode::NoTools,

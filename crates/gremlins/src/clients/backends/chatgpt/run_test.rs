@@ -177,11 +177,7 @@ impl HttpMiddleware for ExpireSignInOnResponse {
     }
 }
 
-#[tokio::test]
-async fn oauth_run_refreshes_expired_sign_in_on_next_tool_turn() {
-    let root = tempfile::tempdir().unwrap();
-    let _env = isolated_env(root.path());
-    let path = seed_oauth();
+fn glob_response() -> MockHttpResponse {
     let first_turn = json!({
         "type": "response.completed", "response": {
             "status": "completed", "id": "resp_glob", "model": "gpt-5.4", "output": [{
@@ -190,8 +186,29 @@ async fn oauth_run_refreshes_expired_sign_in_on_next_tool_turn() {
             }]
         }
     });
+    MockHttpResponse::success_typed(format!("data: {first_turn}\n\n"), "text/event-stream")
+}
+
+fn assert_cache_identity(first: &CapturedHttpRequest, second: &CapturedHttpRequest) -> String {
+    let first_body: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+    let second_body: serde_json::Value = serde_json::from_slice(&second.body).unwrap();
+    let key = first_body["prompt_cache_key"].as_str().unwrap();
+    assert!(!key.is_empty());
+    assert_eq!(second_body["prompt_cache_key"], key);
+    for request in [first, second] {
+        assert_eq!(request.headers["session-id"].to_str().unwrap(), key);
+        assert!(!request.headers.contains_key("session_id"));
+    }
+    key.to_owned()
+}
+
+#[tokio::test]
+async fn oauth_run_refreshes_expired_sign_in_on_next_tool_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let _env = isolated_env(root.path());
+    let path = seed_oauth();
     let http = SequencedHttpClient::new([
-        MockHttpResponse::success_typed(format!("data: {first_turn}\n\n"), "text/event-stream"),
+        glob_response(),
         MockHttpResponse::success(r#"{"access_token":"next-token","refresh_token":"rotated"}"#),
         done_response(),
     ]);
@@ -211,6 +228,7 @@ async fn oauth_run_refreshes_expired_sign_in_on_next_tool_turn() {
     assert_eq!(requests[1].uri, "https://auth.openai.com/oauth/token");
     assert!(!requests[1].headers.contains_key("authorization"));
     assert_request(&requests[2], "gpt-5.4", "next-token", None);
+    assert_cache_identity(&requests[0], &requests[2]);
     let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(record["refresh_token"], "rotated");
     let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
@@ -222,6 +240,33 @@ async fn oauth_run_refreshes_expired_sign_in_on_next_tool_turn() {
             .any(|item| item["type"] == "function_call_output"),
         "second request must continue the tool turn, not replay the prompt"
     );
+}
+
+#[tokio::test]
+async fn run_honors_explicit_raw_prompt_cache_key_on_each_tool_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = isolated_env(root.path());
+    env.set(ACCESS_TOKEN_ENV, "env-token");
+    let http = SequencedHttpClient::new([glob_response(), done_response()]);
+    let key = "explicit-agent-cache-key";
+    let params = IndexMap::from([("prompt_cache_key".into(), key.into())]);
+    let backend = ChatGptBackend::build_with(
+        "gpt-5.4",
+        &HashMap::new(),
+        &params,
+        DynHttpClient::new(http.clone()),
+    )
+    .unwrap();
+
+    run(backend.as_ref(), root.path()).await;
+
+    let requests = http.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_request(request, "gpt-5.4", "env-token", None);
+    }
+    assert_eq!(assert_cache_identity(&requests[0], &requests[1]), key);
+    assert!(!result_text(&requests[1], "call_glob").is_empty());
 }
 
 const REPORT: &str = "artifact://report.txt";

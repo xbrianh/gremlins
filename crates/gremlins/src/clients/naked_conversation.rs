@@ -10,7 +10,9 @@ use rig_core::completion::message::{Origin, Reasoning};
 use rig_core::completion::Message;
 
 use super::conversation::message_text_byte_len;
-use super::conversation::{Conversation, PendingPrompt, RunArtifact, TurnScript, TurnScriptError};
+use super::conversation::{
+    Conversation, PendingPrompt, PromptCacheKey, RunArtifact, TurnScript, TurnScriptError,
+};
 
 /// A minimal [`Conversation`] implementation for shell-backed models.
 ///
@@ -20,6 +22,7 @@ use super::conversation::{Conversation, PendingPrompt, RunArtifact, TurnScript, 
 /// agent-loop transcript machinery without depending on
 /// `crate::conversation`.
 pub(crate) struct NakedConversation {
+    prompt_cache_key: PromptCacheKey,
     history: Vec<rig_core::completion::Message>,
     next_prompt: PendingPrompt,
     preserve_reasoning: bool,
@@ -30,6 +33,7 @@ pub(crate) struct NakedConversation {
 impl NakedConversation {
     pub(crate) fn with_history(prompt: &str, history: Vec<rig_core::completion::Message>) -> Self {
         Self {
+            prompt_cache_key: PromptCacheKey::new(),
             history,
             next_prompt: PendingPrompt::new(Message::user(prompt)),
             preserve_reasoning: false,
@@ -40,6 +44,7 @@ impl NakedConversation {
 
     fn box_self(&self) -> Box<dyn Conversation> {
         Box::new(Self {
+            prompt_cache_key: self.prompt_cache_key.clone(),
             history: self.history.clone(),
             next_prompt: self.next_prompt.clone(),
             preserve_reasoning: self.preserve_reasoning,
@@ -51,6 +56,10 @@ impl NakedConversation {
 
 #[async_trait]
 impl Conversation for NakedConversation {
+    fn prompt_cache_key(&self) -> &str {
+        self.prompt_cache_key.as_str()
+    }
+
     fn clone_box(&self) -> Box<dyn Conversation> {
         self.box_self()
     }
@@ -205,5 +214,27 @@ impl Conversation for NakedConversation {
 
     fn set_preserve_reasoning(&mut self, preserve: bool) {
         self.preserve_reasoning = preserve;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_key_is_owned_and_clone_stable() {
+        let mut conversation = NakedConversation::with_history("prompt", vec![]);
+        let key = conversation.prompt_cache_key().to_owned();
+        assert!(http::HeaderValue::from_str(&key).is_ok());
+        assert_ne!(
+            key,
+            NakedConversation::with_history("prompt", vec![]).prompt_cache_key()
+        );
+        assert_eq!(key, conversation.clone_box().prompt_cache_key());
+        conversation.set_next_prompt("next");
+        conversation.record_prose("answer");
+        conversation.finalize(1, "answer", &[], None);
+        assert_eq!(key, conversation.prompt_cache_key());
+        assert_eq!(key, conversation.clone_box().prompt_cache_key());
     }
 }

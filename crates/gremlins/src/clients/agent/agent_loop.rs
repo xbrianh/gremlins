@@ -358,7 +358,12 @@ impl LoopState {
                 route: self.route.clone(),
                 agent_id: chain.to_owned(),
             }),
-            provider: self.conv.request_provider().unwrap_or_default().to_owned(),
+            provider: self
+                .conv
+                .request_provider()
+                .unwrap_or(opts.provider)
+                .to_owned(),
+            prompt_cache_key: None,
             model: model.id().unwrap_or_default().to_string(),
             system: effective_system.clone(),
             tools: tool_defs.to_vec(),
@@ -366,6 +371,7 @@ impl LoopState {
             temperature: opts.temperature,
             max_tokens: opts.max_tokens,
         };
+        context.resolve_prompt_cache_key(self.conv.prompt_cache_key());
         self.conv.set_request_context(context.clone());
         // Archive committed run messages before render_turn can compact them.
         // Leave the pending prompt live so operator edits are captured on commit.
@@ -863,6 +869,10 @@ pub(crate) async fn run_agent_loop(
     // Wire up the Task runner before entering the turn loop.
     let runner = super::task::make_task_runner(
         model.clone(),
+        ctx.prepopulated_conversation
+            .request_provider()
+            .unwrap_or(opts.provider)
+            .to_owned(),
         ctx.params.task_models.clone(),
         opts.tool_filter.map(|f| f.to_vec()),
         cancel.clone(),
@@ -916,6 +926,7 @@ pub(crate) async fn run_agent_loop(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_loop_nested(
     model: DynModel<Completion>,
+    provider: &str,
     prompt: &str,
     system_prompt: Option<String>,
     tool_ctx: &AgentLoopRuntime,
@@ -932,6 +943,7 @@ pub(crate) async fn run_agent_loop_nested(
     prepopulated_conversation: Box<dyn Conversation>,
 ) -> Result<CompletedRun, ClientError> {
     let opts = LoopOpts {
+        provider,
         extra,
         tool_filter,
         tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
@@ -1296,6 +1308,7 @@ fn emit_turn_stats(prefix: &str, turn: usize, stats: Option<&TurnStats>, totals:
 #[cfg(test)]
 pub(crate) fn loop_opts(filter: Option<&[String]>) -> LoopOpts<'_> {
     LoopOpts {
+        provider: "",
         extra: None,
         tool_filter: filter,
         tool_mode: ToolMode::Full,
@@ -3498,3 +3511,6 @@ mod task_corr_tests;
 
 #[cfg(test)]
 mod done_check_tests;
+
+#[cfg(test)]
+mod cache_routing_tests;

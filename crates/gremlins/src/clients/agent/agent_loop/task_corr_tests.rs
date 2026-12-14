@@ -105,6 +105,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     runtime.route.context.model = Some("stage-model".into());
     runtime.task_fn = Some(super::super::task::make_task_runner(
         model.clone(),
+        String::new(),
         selector,
         None,
         cancel.clone(),

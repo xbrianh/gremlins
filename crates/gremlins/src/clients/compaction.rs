@@ -25,6 +25,8 @@ pub struct ResolvedRequestContext {
     pub(crate) provider: String,
     #[serde(skip)]
     pub(crate) usage_attribution: Option<UsageAttribution>,
+    #[serde(default)]
+    pub(crate) prompt_cache_key: Option<String>,
     pub(crate) model: String,
     pub(crate) system: Option<String>,
     pub(crate) tools: Vec<ToolDefinition>,
@@ -48,7 +50,21 @@ impl ResolvedRequestContext {
         if let Some(max_tokens) = self.max_tokens {
             request = request.max_tokens(max_tokens);
         }
+        request.options.cache_key = self.prompt_cache_key.clone();
         request
+    }
+
+    pub(crate) fn resolve_prompt_cache_key(&mut self, conversation_key: &str) {
+        self.prompt_cache_key = if matches!(self.provider.as_str(), "chatgpt" | "openai" | "xai") {
+            self.extra
+                .as_ref()
+                .and_then(|extra| extra.get("prompt_cache_key"))
+                .and_then(Value::as_str)
+                .or_else(|| (!conversation_key.is_empty()).then_some(conversation_key))
+                .map(str::to_owned)
+        } else {
+            None
+        };
     }
 }
 
@@ -130,6 +146,182 @@ pub(crate) fn compaction_block_as_message(block: &CompactionBlock, model: &str) 
         ])
         .with_origin(origin),
     )
+}
+
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+    use crate::clients::{backends, openai_protocol};
+    use rig_core::operation::Completion;
+    use rig_core::wire::{Body, Mode, Operation, Wire};
+    use serde_json::json;
+
+    fn context(provider: &str, extra: Option<Value>) -> ResolvedRequestContext {
+        ResolvedRequestContext {
+            provider: provider.into(),
+            usage_attribution: None,
+            prompt_cache_key: Some("stale-key".into()),
+            model: "test-model".into(),
+            system: Some("saved system".into()),
+            tools: vec![ToolDefinition {
+                name: rig_core::completion::message::ToolName::new("Lookup").unwrap(),
+                description: "saved tool".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+                annotations: Default::default(),
+            }],
+            extra,
+            temperature: Some(0.25),
+            max_tokens: Some(512),
+        }
+    }
+
+    #[test]
+    fn resolver_supports_exactly_chatgpt_openai_and_xai() {
+        let mut supported = vec![];
+        for entry in backends::registry().into_iter().filter(|e| e.name != "cmd") {
+            let supports_cache = matches!(entry.name, "chatgpt" | "openai" | "xai");
+            if supports_cache {
+                supported.push(entry.name);
+            }
+            for (raw, conversation, expected) in [
+                (None, "conversation-key", Some("conversation-key")),
+                (None, "", None),
+                (
+                    Some(json!("explicit-key")),
+                    "conversation-key",
+                    Some("explicit-key"),
+                ),
+                (Some(json!("")), "conversation-key", Some("")),
+                (
+                    Some(json!(42)),
+                    "conversation-key",
+                    Some("conversation-key"),
+                ),
+                (Some(Value::Null), "", None),
+            ] {
+                let extra = raw.map(|key| json!({"prompt_cache_key": key, "other": true}));
+                let mut context = context(entry.name, extra.clone());
+                context.resolve_prompt_cache_key(conversation);
+                assert_eq!(
+                    context.prompt_cache_key.as_deref(),
+                    if supports_cache { expected } else { None },
+                    "provider={}, extra={extra:?}",
+                    entry.name,
+                );
+                assert_eq!(context.extra, extra, "raw parameters must not be consumed");
+                assert_eq!(
+                    context.request(vec![]).options.cache_key,
+                    context.prompt_cache_key
+                );
+            }
+        }
+        supported.sort_unstable();
+        assert_eq!(supported, ["chatgpt", "openai", "xai"]);
+        for provider in ["", "unknown", "cmd"] {
+            let mut context = context(provider, Some(json!({"prompt_cache_key": "explicit"})));
+            context.resolve_prompt_cache_key("conversation-key");
+            assert!(context.prompt_cache_key.is_none());
+        }
+    }
+
+    #[test]
+    fn saved_context_rebuilds_cache_key_and_request_options() {
+        for provider in ["chatgpt", "openai", "xai"] {
+            for extra in [
+                None,
+                Some(json!({"prompt_cache_key": "explicit-key", "parallel_tool_calls": false})),
+            ] {
+                let mut original = context(provider, extra);
+                original.resolve_prompt_cache_key("conversation-key");
+                let saved = serde_json::to_vec(&original).unwrap();
+                let restored: ResolvedRequestContext = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&restored).unwrap(),
+                    serde_json::to_value(&original).unwrap()
+                );
+                let messages = vec![
+                    Message::user("retained history"),
+                    Message::user("next prompt"),
+                ];
+                let request = restored.request(messages.clone());
+                assert_eq!(request.options.cache_key, original.prompt_cache_key);
+                assert_eq!(request.additional_params, original.extra);
+                assert_eq!(
+                    serde_json::to_value(&request.tools).unwrap(),
+                    serde_json::to_value(&original.tools).unwrap()
+                );
+                assert_eq!(request.temperature, original.temperature);
+                assert_eq!(request.max_tokens, original.max_tokens);
+                assert_eq!(
+                    request
+                        .chat_history
+                        .iter()
+                        .map(|m| m.as_ref().clone())
+                        .collect::<Vec<_>>(),
+                    std::iter::once(Message::system("saved system"))
+                        .chain(messages)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn production_openai_and_xai_routes_encode_context_cache_key() {
+        for (provider, dialect, base, path) in [
+            (
+                "openai",
+                &rig_core::providers::openai::wire::OPENAI,
+                "https://api.openai.com/v1",
+                "/v1/responses",
+            ),
+            (
+                "xai",
+                &rig_core::providers::xai::DIALECT,
+                "https://api.x.ai",
+                "/v1/responses",
+            ),
+        ] {
+            assert!(backends::registry()
+                .iter()
+                .any(|entry| entry.name == provider));
+            let client =
+                openai_protocol::build_openai_client("offline-test-key", base, dialect).unwrap();
+            let driver = client.completion("test-model");
+            for explicit in [false, true] {
+                let raw = indexmap::IndexMap::from_iter(
+                    [
+                        ("reasoning".into(), "low".into()),
+                        ("parallel_tool_calls".into(), "false".into()),
+                    ]
+                    .into_iter()
+                    .chain(explicit.then(|| ("prompt_cache_key".into(), "explicit-key".into()))),
+                );
+                let resolved = openai_protocol::resolve_openai_protocol(provider, &raw).unwrap();
+                let mut context = context(provider, resolved.additional_value());
+                context.resolve_prompt_cache_key("conversation-key");
+                let expected = if explicit {
+                    "explicit-key"
+                } else {
+                    "conversation-key"
+                };
+                let restored: ResolvedRequestContext =
+                    serde_json::from_value(serde_json::to_value(&context).unwrap()).unwrap();
+                let request = restored.request(vec![Message::user("next prompt")]);
+                assert_eq!(request.options.cache_key.as_deref(), Some(expected));
+                let prepared =
+                    <Completion as Operation>::prepare(request, &driver.wire.describe()).unwrap();
+                let encoded = driver.wire.encode(prepared, Mode::Streaming).unwrap();
+                assert_eq!(encoded.request.uri().path(), path, "{provider}");
+                let Body::Bytes(bytes) = encoded.request.body() else {
+                    panic!("expected JSON body")
+                };
+                let body: Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(body["prompt_cache_key"], expected, "{provider}");
+                assert_eq!(body["parallel_tool_calls"], false, "{provider}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +421,7 @@ mod tests {
     fn context() -> ResolvedRequestContext {
         ResolvedRequestContext {
             usage_attribution: None,
+            prompt_cache_key: None,
             provider: "anthropic".into(),
             model: MODEL.into(),
             system: Some("system".into()),

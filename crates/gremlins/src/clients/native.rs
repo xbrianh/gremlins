@@ -52,6 +52,7 @@ pub(crate) struct NativeRunState<C> {
     pub(crate) cancels: CancelsMap,
     next_id: AtomicU64,
     log_label: &'static str,
+    provider: &'static str,
 }
 
 impl<C> NativeRunState<C> {
@@ -61,6 +62,7 @@ impl<C> NativeRunState<C> {
         tool_filter: Option<Vec<String>>,
         resolved: ResolvedParams,
         log_label: &'static str,
+        provider: &'static str,
     ) -> Self {
         Self {
             client_state,
@@ -70,6 +72,7 @@ impl<C> NativeRunState<C> {
             cancels: CancelsMap::default(),
             next_id: AtomicU64::new(1),
             log_label,
+            provider,
         }
     }
 
@@ -121,6 +124,7 @@ impl<C> NativeRunState<C> {
                 ctx,
                 cancel,
                 LoopOpts {
+                    provider: self.provider,
                     extra: self.extra_params(),
                     tool_filter: self.tool_filter.as_deref(),
                     tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
@@ -140,5 +144,58 @@ impl<C> NativeRunState<C> {
 
         self.cancels.remove(&gremlin_id, id);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clients::agent::agent_loop::loop_opts;
+    use crate::clients::agent::scripted::{ContextProbe, LoopFixture};
+    use crate::clients::backend::Backend;
+    use crate::conversation::standard::StandardConversation;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn configured_provider_is_only_a_fallback_and_never_inferred_from_model() {
+        for (configured, selected, has_key) in [
+            ("chatgpt", None, true),
+            ("openai", None, true),
+            ("xai", None, true),
+            ("azure-openai", None, false),
+            ("anthropic", None, false),
+            ("chatgpt", Some("azure-openai"), false),
+            ("azure-openai", Some("openai"), true),
+        ] {
+            let backend = selected.map(|provider| {
+                Arc::new(ContextProbe {
+                    provider,
+                    seen: Arc::new(Mutex::new(Vec::new())),
+                }) as Arc<dyn Backend>
+            });
+            let mut fixture = LoopFixture::new();
+            fixture.conversation(Box::new(StandardConversation::new(
+                "work", false, None, backend,
+            )));
+            fixture.script([crate::clients::agent::scripted::reply_turn(
+                "finished", "done",
+            )]);
+            fixture
+                .run_with_opts(
+                    "work",
+                    LoopOpts {
+                        provider: configured,
+                        ..loop_opts(None)
+                    },
+                )
+                .await;
+            let requests = fixture.model.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].options.cache_key.is_some(),
+                has_key,
+                "configured={configured}, selected={selected:?}"
+            );
+        }
     }
 }

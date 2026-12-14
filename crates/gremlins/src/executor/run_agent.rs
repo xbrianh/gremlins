@@ -408,6 +408,15 @@ pub(crate) async fn run_agent(
         verbatim_history,
         Some(backend),
     );
+    if is_chat {
+        if let Some(chat) = gremlin
+            .definition
+            .as_any_mut()
+            .and_then(|definition| definition.downcast_mut::<crate::definition::ChatDefinition>())
+        {
+            conv = conv.with_prompt_cache_key(chat.prompt_cache_key());
+        }
+    }
     // Let the request environment override the compaction threshold
     // so the TUI chat gremlin can pin it to u64::MAX without changing
     // the daemon's process-wide environment (which would affect

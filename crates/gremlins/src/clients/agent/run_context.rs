@@ -31,6 +31,8 @@ impl RunContext {
 }
 
 pub(crate) struct LoopOpts<'a> {
+    /// Configured backend provider, used when the conversation has no selection.
+    pub(crate) provider: &'a str,
     pub(crate) extra: Option<serde_json::Value>,
     pub(crate) tool_filter: Option<&'a [String]>,
     pub(crate) tool_mode: ToolMode,

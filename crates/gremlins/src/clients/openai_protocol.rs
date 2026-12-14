@@ -72,14 +72,13 @@ impl OpenAiRunState {
 /// This is the single retry-loop + cancel-token implementation shared by
 /// [`OpenAiBackend`] and [`OpenRouterBackend`].  The two differ only in
 /// `classify_error` (the per-attempt error classifier passed through to
-/// [`run_with_agent_loop`]) and `provider_name` (used to match
-/// `task-models` specs).
+/// [`run_with_agent_loop`]) and `provider_name` (the fallback request provider).
 pub(crate) async fn run_openai_compat(
     state: &OpenAiRunState,
     params: RunParams,
     interactive: InteractiveSession,
     classify_error: Option<ErrorClassifier>,
-    _provider_name: &str, // kept for logging; unused after task-models moved to Backend trait
+    provider_name: &str,
 ) -> Result<CompletedRun, ClientError> {
     let ctx = RunContext::from_params(params.clone());
 
@@ -93,6 +92,7 @@ pub(crate) async fn run_openai_compat(
     let model_name = state.effective_model(params.model.as_deref());
     let result = run_with_agent_loop(
         &state.client,
+        provider_name,
         &model_name,
         &params.prompt,
         &ctx,
@@ -259,6 +259,7 @@ fn validate_reasoning(provider: &str, value: &str) -> Result<String, String> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with_agent_loop(
     client: &OpenAI,
+    provider_name: &str,
     model_name: &str,
     prompt: &str,
     ctx: &RunContext,
@@ -280,6 +281,7 @@ pub(crate) async fn run_with_agent_loop(
         ctx,
         cancel,
         LoopOpts {
+            provider: provider_name,
             extra,
             tool_filter,
             tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
