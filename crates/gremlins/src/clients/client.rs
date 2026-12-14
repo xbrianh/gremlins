@@ -117,9 +117,10 @@ impl Client {
     /// Use [`InteractiveSession::unattached`] when no operator controls the run.
     pub async fn run(
         &self,
-        params: RunParams,
+        mut params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
+        params.event_model = Some(self.to_string());
         let backend = self
             .get_or_build_backend()
             .map_err(|message| ClientError::Runtime { message })?;
@@ -330,6 +331,7 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
     } = model;
     Ok(super::agent::task::TaskModel {
         model,
+        event_model: Some(client.to_string()),
         backend: Some(backend),
         temperature: resolved.temperature,
         max_tokens: resolved.max_tokens,

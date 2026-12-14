@@ -860,6 +860,7 @@ mod tests {
             crate::clients::agent::task_models::sync_factory(move |_spec: &str| {
                 Ok(crate::clients::agent::task::TaskModel {
                     model: child_handle.clone().erase(),
+                    event_model: None,
                     backend: None,
                     temperature: None,
                     max_tokens: None,

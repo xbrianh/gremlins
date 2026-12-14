@@ -1,6 +1,10 @@
 //! Pure, identity-keyed stage outline for one exact run.
 
+#[cfg(test)]
+mod model_tests;
+
 mod executions;
+mod models;
 mod tasks;
 mod usage;
 pub(crate) use tasks::TreeStatuses;
@@ -177,6 +181,7 @@ pub(crate) struct StageTree {
     pending: Vec<PendingStatus>,
     executions: Executions,
     tasks: Tasks,
+    models: models::StageModels,
     defer_execution_rows: bool,
     execution_rows_changed: bool,
     pending_task_closures: HashSet<(String, String)>,
@@ -210,6 +215,7 @@ impl StageTree {
             pending: Vec::new(),
             executions: Executions::default(),
             tasks: Tasks::default(),
+            models: models::StageModels::default(),
             defer_execution_rows: false,
             execution_rows_changed: false,
             pending_task_closures: HashSet::new(),
@@ -356,6 +362,7 @@ impl StageTree {
         TreeStatuses {
             statuses,
             tasks: self.tasks.entries().to_vec(),
+            models: self.models.clone(),
         }
     }
 
@@ -366,6 +373,7 @@ impl StageTree {
     }
 
     fn seed_inner(&mut self, statuses: TreeStatuses) {
+        self.models.seed(statuses.models);
         let tasks: Vec<_> = statuses
             .tasks
             .into_iter()
@@ -437,6 +445,7 @@ impl StageTree {
             return;
         };
         if run == self.run_id {
+            self.models.observe(record);
             self.observe_boundary(&record.event);
             self.observe_task(record);
         } else if is_descendant(run, &self.run_id) {
@@ -489,6 +498,7 @@ impl StageTree {
             stage_run_id: execution.into(),
             task: id.into(),
             kind: record.task_kind.clone(),
+            model: record.model.clone(),
             outcome,
             inferred_stopped: self.executions.is_closed(path, execution),
         };

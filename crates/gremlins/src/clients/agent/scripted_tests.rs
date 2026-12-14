@@ -420,6 +420,7 @@ pub(crate) fn task_model(
 ) -> TaskModel {
     TaskModel {
         model: child.clone().erase(),
+        event_model: Some("model://test/model".into()),
         backend,
         temperature: None,
         max_tokens,

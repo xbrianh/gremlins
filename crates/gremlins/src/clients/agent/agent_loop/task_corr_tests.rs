@@ -187,16 +187,17 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let grandchild_model = grandchild.clone().erase();
     let selector = TaskModelSelector::new(
         HashMap::from([
-            (TaskKind::Scout, "child".into()),
-            (TaskKind::Implement, "grandchild".into()),
+            (TaskKind::Scout, "test/child".into()),
+            (TaskKind::Implement, "test/grandchild".into()),
         ]),
         sync_factory(move |spec| {
             Ok(TaskModel {
-                model: if spec == "child" {
+                model: if spec == "test/child" {
                     child_model.clone()
                 } else {
                     grandchild_model.clone()
                 },
+                event_model: Some(format!("model://{spec}")),
                 backend: None,
                 temperature: None,
                 max_tokens: None,
@@ -273,8 +274,8 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         assert_eq!(ids.len(), 1, "one task identity for {model}");
         ids.into_iter().next().unwrap()
     };
-    let child_id = task_id_for_model("child-model");
-    let grandchild_id = task_id_for_model("grandchild-model");
+    let child_id = task_id_for_model("model://test/child");
+    let grandchild_id = task_id_for_model("model://test/grandchild");
     let tasks = HashSet::from([child_id.clone(), grandchild_id.clone()]);
     assert_eq!(tasks.len(), 2);
     assert!(child_id.starts_with("2."), "{child_id}");
@@ -309,8 +310,10 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                 stage_count += 1;
                 stage.clone()
             }
-            Some("child-model") => stage.clone().with_task(&child_id).with_launch("t1"),
-            Some("grandchild-model") => stage.clone().with_task(&grandchild_id).with_launch("t2"),
+            Some("model://test/child") => stage.clone().with_task(&child_id).with_launch("t1"),
+            Some("model://test/grandchild") => {
+                stage.clone().with_task(&grandchild_id).with_launch("t2")
+            }
             model => panic!("unexpected originating model {model:?}: {event:?}"),
         };
         assert_eq!(corr, &expected_corr, "{event:?}");
@@ -401,8 +404,8 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     );
 
     for (receiver, model, launch) in [
-        (&mut launch_events, "child-model", "t1"),
-        (&mut nested_events, "grandchild-model", "t2"),
+        (&mut launch_events, "model://test/child", "t1"),
+        (&mut nested_events, "model://test/grandchild", "t2"),
     ] {
         let isolated = crate::test_support::drain_events(receiver);
         let expected: Vec<_> = events
@@ -426,7 +429,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         .filter(|event| {
             matches!(
                 event.context().model.as_deref(),
-                Some("child-model" | "grandchild-model")
+                Some("model://test/child" | "model://test/grandchild")
             )
         })
         .map(|event| event.seq())

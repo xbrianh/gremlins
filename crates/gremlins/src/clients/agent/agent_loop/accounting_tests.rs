@@ -61,6 +61,7 @@ fn child_selector(spec: &str, child: DynModel<Completion>) -> Option<TaskModelSe
 fn selected(model: DynModel<Completion>) -> TaskModel {
     TaskModel {
         model,
+        event_model: None,
         backend: None,
         temperature: None,
         max_tokens: None,

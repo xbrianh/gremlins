@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
+#[cfg(test)]
 use crate::clients::client::ModelURI;
 #[cfg(test)]
 use crate::clients::compaction::ResolvedRequestContext;
@@ -80,11 +81,23 @@ pub(crate) fn resolve_task_models(
     config::parse_task_models_map(effective.as_ref())
 }
 
+#[cfg(test)]
 pub(crate) async fn run_agent(
     node: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: &crate::executor::stage_boundary::StageInvocation,
     enclosing_model: Option<&ModelURI>,
+    enclosing_task_models: Option<&IndexMap<String, String>>,
+) -> Result<(), RunError> {
+    let client = gremlin.resolve_client(node, enclosing_model);
+    run_agent_with_client(node, gremlin, invocation, client, enclosing_task_models).await
+}
+
+pub(crate) async fn run_agent_with_client(
+    node: &ExecutorStage,
+    gremlin: &mut Gremlin,
+    invocation: &crate::executor::stage_boundary::StageInvocation,
+    client: Result<crate::clients::client::Client, RunError>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
     let ExecutorStage::Agent {
@@ -122,7 +135,7 @@ pub(crate) async fn run_agent(
         }
     };
 
-    let client = match gremlin.resolve_client(node, enclosing_model) {
+    let client = match client {
         Ok(client) => client,
         Err(error) => {
             if is_chat {
@@ -372,6 +385,7 @@ pub(crate) async fn run_agent(
     .map_err(|error| stage_failed(&agent.name, error))?;
     let params = RunParams {
         defer_done: is_chat || is_native,
+        event_model: None,
         output_corr_id: corr_id.clone(),
         usage_baseline: usage_baseline.clone(),
         prompt: prepared.user_prompt(),
@@ -799,6 +813,7 @@ mod tests {
     fn task_model(model: rig_core::driver::DynModel<rig_core::operation::Completion>) -> TaskModel {
         TaskModel {
             model,
+            event_model: None,
             backend: None,
             temperature: None,
             max_tokens: None,
@@ -1135,6 +1150,134 @@ mod tests {
                 ("agent: completed (turns=2)", Some(expected_model.as_str())),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn agent_lifecycle_context_uses_resolved_stage_uri_with_params() {
+        for selection in ["default", "stage", "profile", "replacement"] {
+            let spec = format!("cmd/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
+            let stage = AgentBuilder::new("review-exact")
+                .prompt("hi")
+                .build()
+                .unwrap();
+            let default_spec = if selection == "default" {
+                spec.as_str()
+            } else {
+                "cmd/unselected-default"
+            };
+            let mut fixture =
+                RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
+            clear_model_selection(&mut fixture.gremlin);
+            let backend = usage_backend(UsageMode::Command(true), CmdOutcome::Success);
+            install_backend(&spec, backend);
+            let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
+            match selection {
+                "stage" => {
+                    let ExecutorStage::Agent { model, .. } = &mut node else {
+                        unreachable!()
+                    };
+                    *model = Some(ModelURI::parse(&spec).unwrap());
+                }
+                "profile" => {
+                    fixture.gremlin.runtime_config.profile_stage_models_exact =
+                        [(node.name().into(), spec.clone())].into();
+                }
+                "replacement" => {
+                    let ExecutorStage::Agent { model, .. } = &mut node else {
+                        unreachable!()
+                    };
+                    *model = Some(ModelURI::parse("cmd/unselected-declared-pin").unwrap());
+                    fixture.gremlin.runtime_config.resolved_model_selection =
+                        Some(ResolvedModelSelection {
+                            requested: "profile/lifecycle".into(),
+                            default_model: "cmd/unselected-replacement".into(),
+                            stage_models_exact: [(node.name().into(), spec.clone())].into(),
+                            stage_models_prefix: Default::default(),
+                            task_models: None,
+                        });
+                }
+                _ => {}
+            }
+            let run_id = fixture.gremlin.id.to_string();
+            crate::events::set_run_log_level(&run_id, crate::events::RunLogLevel::Off);
+            let result = crate::executor::run::run_stage(&node, &mut fixture.gremlin).await;
+            crate::events::remove_run_log_level(&run_id);
+            result.unwrap();
+            let expected = ModelURI::parse(&spec).unwrap().to_string();
+            let events = fixture.rx.drain();
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event.kind(), EventKind::LogLine { .. })));
+            let boundaries: Vec<_> = events
+                .iter()
+                .filter(|event| matches!(event.kind(), EventKind::StageBoundary { .. }))
+                .collect();
+            assert_eq!(boundaries.len(), 2, "{selection}");
+            assert_eq!(boundaries[0].corr_id(), boundaries[1].corr_id());
+            for (event, expected_active) in boundaries.into_iter().zip([true, false]) {
+                assert_eq!(
+                    event.context().model.as_deref(),
+                    Some(expected.as_str()),
+                    "{selection}"
+                );
+                let EventKind::StageBoundary {
+                    active,
+                    stage,
+                    stage_run_id,
+                    ..
+                } = event.kind()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(*active, expected_active);
+                assert_eq!(stage, node.name());
+                assert_eq!(event.corr_id().stage_run_id(), Some(stage_run_id.as_str()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn announced_client_survives_selection_changes_before_dispatch() {
+        let spec = "cmd/announced-client?temperature=0.2";
+        let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
+        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
+        clear_model_selection(&mut fixture.gremlin);
+        install_backend(
+            spec,
+            usage_backend(UsageMode::Command(true), CmdOutcome::Success),
+        );
+        let node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let client = fixture.gremlin.resolve_client(&node, None);
+        let expected = client.as_ref().unwrap().to_string();
+        let invocation = crate::executor::stage_boundary::StageInvocation::new_with_model(
+            fixture.gremlin.id.as_str(),
+            node.name(),
+            &node,
+            None,
+            fixture.gremlin.state.store_handle(),
+            Some(expected.clone()),
+        );
+        // No backend exists for this new selection. Re-resolving at dispatch
+        // would fail instead of running the client announced by the boundary.
+        fixture.gremlin.runtime_config.profile_stage_models_exact =
+            [(node.name().into(), "cmd/not-the-announced-client".into())].into();
+        crate::executor::run::run_chat_stage_with_client(
+            &node,
+            &mut fixture.gremlin,
+            invocation,
+            Some(client),
+        )
+        .await
+        .unwrap();
+        let events = fixture.rx.drain();
+        let boundaries: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::StageBoundary { .. }))
+            .collect();
+        assert_eq!(boundaries.len(), 2);
+        for event in boundaries {
+            assert_eq!(event.context().model.as_deref(), Some(expected.as_str()));
+        }
     }
 
     fn done_events(

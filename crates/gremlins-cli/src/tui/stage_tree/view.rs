@@ -77,6 +77,7 @@ fn kind_label(kind: &RowKind) -> Option<String> {
 
 fn row_line(
     row: &StageRow,
+    display_name: &str,
     status: &str,
     is_current: bool,
     is_cursor: bool,
@@ -104,7 +105,7 @@ fn row_line(
     if available >= marker.width() {
         let rest = available - marker.width();
         let label = kind_label(&row.kind).unwrap_or_default();
-        let name = truncate_str(&row.name, rest.saturating_sub(label.width()));
+        let name = truncate_str(display_name, rest.saturating_sub(label.width()));
         let label = truncate_str(&label, rest - name.width());
         spans.push(Span::styled(
             marker,
@@ -200,7 +201,7 @@ impl UsageColumns {
 
     fn row_line(
         &self,
-        row: &StageRow,
+        (row, display_name): (&StageRow, &str),
         status: &str,
         is_current: bool,
         is_cursor: bool,
@@ -209,7 +210,7 @@ impl UsageColumns {
     ) -> Line<'static> {
         let widths = &self.widths[..self.count];
         let name_width = width.saturating_sub(Self::reserved(widths));
-        let mut line = row_line(row, status, is_current, is_cursor, name_width);
+        let mut line = row_line(row, display_name, status, is_current, is_cursor, name_width);
         if self.count > 0 {
             line.spans.push(Span::raw(
                 " ".repeat(name_width.saturating_sub(line.width())),
@@ -251,6 +252,7 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
     let window = scroll_window(tree.cursor_index(), area.height as usize, tree.rows.len());
     for (y, index) in window.enumerate() {
         let row = &tree.rows[index];
+        let display_name = tree.display_name(row);
         let status = if row.depth == 0 {
             ctx.active_runs
                 .get(&tree.run_id)
@@ -261,7 +263,7 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         };
         let is_current = matches!(&row.key, RowKey::Stage(path) if current == Some(path.as_str()));
         Paragraph::new(columns.row_line(
-            row,
+            (row, &display_name),
             status,
             is_current,
             row.key == tree.cursor,
@@ -349,7 +351,7 @@ mod tests {
     fn row_line_keeps_kind_glyph_when_only_glyph_fits() {
         let row = stage("name", vec![true], Status::Pending);
         // Connector "├─" (2) + marker column (2) leaves exactly one cell.
-        let line = row_line(&row, "pending", false, false, 5);
+        let line = row_line(&row, &row.name, "pending", false, false, 5);
         let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(rendered.ends_with(kind_glyph(&row.kind)));
     }
@@ -482,13 +484,13 @@ mod tests {
         ];
         for (status, color) in cases {
             let row = stage("name", vec![false], status);
-            let line = row_line(&row, status.as_str(), false, false, 30);
+            let line = row_line(&row, &row.name, status.as_str(), false, false, 30);
             assert_eq!(name_fg(&line), Some(color));
             assert!(!line.to_string().contains(status.as_str()));
         }
         let row = stage("name", vec![false], Status::Done);
         assert_eq!(
-            name_fg(&row_line(&row, "unknown", false, false, 30)),
+            name_fg(&row_line(&row, &row.name, "unknown", false, false, 30)),
             Some(DEFAULT_THEME.text)
         );
     }
@@ -507,19 +509,19 @@ mod tests {
         for (kind, glyph) in kinds {
             let mut row = stage("plan", vec![false], Status::Running);
             row.kind = kind;
-            let line = row_line(&row, "running", false, false, 20);
+            let line = row_line(&row, &row.name, "running", false, false, 20);
             assert_eq!(line.to_string(), format!("└─  {glyph} plan"));
             assert_eq!(line.spans[2].style.fg, Some(DEFAULT_THEME.subtle));
         }
         let mut row = stage("plan", vec![false], Status::Running);
         row.kind = RowKind::Stage(StageKind::Agent);
         assert_eq!(
-            row_line(&row, "running", true, false, 20).to_string(),
+            row_line(&row, &row.name, "running", true, false, 20).to_string(),
             "└─▶ ◇ plan"
         );
         row.kind = RowKind::Stage(StageKind::Parallel("fanout".into()));
         assert_eq!(
-            row_line(&row, "running", false, false, 30).to_string(),
+            row_line(&row, &row.name, "running", false, false, 30).to_string(),
             "└─  ‖ plan fanout"
         );
     }
@@ -527,12 +529,12 @@ mod tests {
     #[test]
     fn row_line_truncates_unicode_names_and_keeps_styles() {
         let row = stage("界界界界", vec![false], Status::Running);
-        let line = row_line(&row, "running", true, true, 8);
+        let line = row_line(&row, &row.name, "running", true, true, 8);
         assert_eq!(line.to_string(), "└─▶ › …");
         assert!(line.width() <= 8);
         assert_eq!(line.spans[1].style.fg, Some(DEFAULT_THEME.heading_primary));
         assert!(line.style.add_modifier.contains(Modifier::REVERSED));
-        let line = row_line(&row, "done", false, false, 20);
+        let line = row_line(&row, &row.name, "done", false, false, 20);
         assert_eq!(line.spans[1].content, "  ");
         assert_eq!(line.style, Style::default());
     }

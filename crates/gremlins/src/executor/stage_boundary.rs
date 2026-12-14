@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::events::{emit_corr_event_with_context, CorrId, EventContext, EventKind};
 
 use super::state::{StateStore, ACTIVE_INVOCATIONS};
+use crate::definition::ExecutorStage;
 
 /// Artifact/accounting key: `{scope}/{name}` or just `name` at top level.
 pub(crate) fn stage_key(scope: &str, name: &str) -> String {
@@ -40,14 +41,16 @@ pub(crate) struct StageInvocation {
     name: String,
     stage_type: String,
     state: Option<Arc<dyn StateStore>>,
+    context: EventContext,
 }
 
 impl StageInvocation {
     #[cfg(test)]
     pub(crate) fn enter(run_id: &str, name: &str, stage_type: &str) -> Self {
-        Self::new_inner(run_id, name, stage_type, None, None)
+        Self::new_inner(run_id, name, stage_type, None, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         run_id: &str,
         name: &str,
@@ -55,7 +58,21 @@ impl StageInvocation {
         turn: Option<&str>,
         store: Arc<dyn StateStore>,
     ) -> Self {
-        Self::new_inner(run_id, name, stage_type, turn, Some(store))
+        Self::new_inner(run_id, name, stage_type, turn, Some(store), None)
+    }
+
+    pub(crate) fn new_with_model(
+        run_id: &str,
+        name: &str,
+        stage: &ExecutorStage,
+        turn: Option<&str>,
+        state: Arc<dyn StateStore>,
+        model: Option<String>,
+    ) -> Self {
+        let model = matches!(stage, ExecutorStage::Agent { .. })
+            .then_some(model)
+            .flatten();
+        Self::new_inner(run_id, name, stage.stage_type(), turn, Some(state), model)
     }
 
     fn new_inner(
@@ -64,6 +81,7 @@ impl StageInvocation {
         stage_type: &str,
         turn: Option<&str>,
         state: Option<Arc<dyn StateStore>>,
+        model: Option<String>,
     ) -> Self {
         let stage_run_id = super::state::token_hex(16);
         let mut corr_id = CorrId::new()
@@ -83,6 +101,10 @@ impl StageInvocation {
             name: name.to_owned(),
             stage_type: stage_type.to_owned(),
             state,
+            context: EventContext {
+                model,
+                task_kind: None,
+            },
         };
         if let Some(state) = &invocation.state {
             state.patch_map_entry(
@@ -108,8 +130,9 @@ impl StageInvocation {
     }
 
     fn publish(&self, active: bool) {
-        emit_corr_event(
+        emit_corr_event_with_context(
             &self.corr_id,
+            self.context.clone(),
             EventKind::StageBoundary {
                 stage: self.name.clone(),
                 stage_run_id: self.stage_run_id.clone(),
@@ -136,6 +159,87 @@ impl Drop for StageInvocation {
 mod tests {
     use super::*;
     use crate::events::Recv;
+
+    fn agent_stage() -> ExecutorStage {
+        ExecutorStage::Agent {
+            stage: crate::definition::Agent {
+                name: "worker".into(),
+                prompts: vec![],
+                options: Default::default(),
+                interpolation_map: Default::default(),
+                outputs_map: Default::default(),
+                landscape: true,
+                done_check: None,
+            },
+            model: None,
+            task_models: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn original_boundaries_retain_model_context_when_logs_are_off() {
+        use crate::events::{remove_run_log_level, set_run_log_level, RunLogLevel};
+
+        let run = format!("boundary-context-{}", super::super::state::token_hex(16));
+        let (_subscription, mut events) = crate::events::subscribe_run(&run);
+        set_run_log_level(&run, RunLogLevel::Off);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(super::super::state::FileSystemStateStore::from_path(
+            dir.path().to_path_buf(),
+        ));
+        let context = EventContext {
+            model: Some("model://openai/selected?temperature=0.2,reasoning_effort=high".into()),
+            task_kind: None,
+        };
+        let invocation = StageInvocation::new_with_model(
+            &run,
+            "pipeline.worker",
+            &agent_stage(),
+            Some("turn-1"),
+            store,
+            context.model.clone(),
+        );
+        let corr = invocation.corr_id();
+        drop(invocation);
+        remove_run_log_level(&run);
+        for active in [true, false] {
+            let Recv::Event(event) = events.recv().await else {
+                panic!("missing lifecycle boundary");
+            };
+            assert_eq!(event.corr_id(), &corr);
+            assert_eq!(event.context(), &context);
+            assert!(
+                matches!(event.kind(), EventKind::StageBoundary { active: value, .. } if *value == active)
+            );
+        }
+        assert!(
+            events.try_recv().is_err(),
+            "no duplicate synthetic boundaries"
+        );
+    }
+
+    #[test]
+    fn only_agent_boundaries_get_model_context() {
+        for stage in [agent_stage(), ExecutorStage::Done] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(super::super::state::FileSystemStateStore::from_path(
+                dir.path().to_path_buf(),
+            ));
+            let invocation = StageInvocation::new_with_model(
+                "boundary-model-types",
+                "worker",
+                &stage,
+                None,
+                store,
+                Some("cmd/selected".into()),
+            );
+            assert_eq!(
+                invocation.context.model.as_deref(),
+                matches!(stage, ExecutorStage::Agent { .. }).then_some("cmd/selected")
+            );
+            assert_eq!(invocation.context.task_kind, None);
+        }
+    }
 
     #[test]
     fn structural_paths_do_not_change_artifact_keys_or_chat_names() {

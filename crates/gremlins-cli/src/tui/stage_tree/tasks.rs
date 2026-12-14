@@ -10,6 +10,7 @@ pub(super) struct Task {
     pub stage_run_id: String,
     pub task: String,
     pub kind: Option<String>,
+    pub model: Option<String>,
     pub outcome: Option<TaskOutcome>,
     pub inferred_stopped: bool,
 }
@@ -76,6 +77,11 @@ impl Tasks {
         &self.entries
     }
 
+    pub fn model(&self, path: &str, execution: &str, task: &str) -> Option<&str> {
+        let index = self.identities.get(path)?.get(execution)?.get(task)?;
+        self.entries[*index].model.as_deref()
+    }
+
     pub fn pending_len(&self) -> usize {
         self.entries.len()
     }
@@ -95,9 +101,13 @@ impl Tasks {
             let existing = &mut self.entries[index];
             let changed = (task.outcome.is_some() && existing.outcome != task.outcome)
                 || (!existing.inferred_stopped && task.inferred_stopped)
-                || (existing.kind.is_none() && task.kind.is_some());
+                || (existing.kind.is_none() && task.kind.is_some())
+                || (task.model.is_some() && existing.model != task.model);
             if task.outcome.is_some() {
                 existing.outcome = task.outcome;
+            }
+            if task.model.is_some() {
+                existing.model = task.model;
             }
             existing.inferred_stopped |= task.inferred_stopped;
             if existing.kind.is_none() {
@@ -157,6 +167,7 @@ impl Tasks {
             if let Some(index) = live.position(&task) {
                 let existing = &live.entries[index];
                 task.outcome = existing.outcome.or(task.outcome);
+                task.model = existing.model.clone().or(task.model);
                 task.inferred_stopped |= existing.inferred_stopped;
                 if task.kind.is_none() {
                     task.kind.clone_from(&existing.kind);
@@ -259,12 +270,14 @@ fn parent_id(task: &str) -> Option<&str> {
 pub(crate) struct TreeStatuses {
     pub statuses: Vec<(RowKey, Status)>,
     pub(super) tasks: Vec<Task>,
+    pub(super) models: super::models::StageModels,
 }
 impl From<Vec<(RowKey, Status)>> for TreeStatuses {
     fn from(statuses: Vec<(RowKey, Status)>) -> Self {
         Self {
             statuses,
             tasks: Vec::new(),
+            models: Default::default(),
         }
     }
 }
@@ -279,9 +292,61 @@ mod tests {
             stage_run_id: "run".into(),
             task: id.into(),
             kind: None,
+            model: None,
             outcome: None,
             inferred_stopped: false,
         }
+    }
+
+    #[test]
+    fn live_model_updates_replace_known_values_but_missing_never_erases() {
+        let mut tasks = Tasks::default();
+        tasks.record(task("a"));
+        let mut known = task("a");
+        known.model = Some("first".into());
+        assert!(tasks.record(known.clone()));
+        assert!(!tasks.record(known.clone()));
+        assert!(!tasks.record(task("a")));
+        assert_eq!(tasks.entries(), &[known]);
+
+        let mut updated = task("a");
+        updated.model = Some("second".into());
+        assert!(tasks.record(updated.clone()));
+        assert!(!tasks.record(task("a")));
+        assert_eq!(tasks.entries(), &[updated]);
+    }
+
+    #[test]
+    fn seed_models_fill_missing_metadata_but_known_live_values_win() {
+        for buffered in [false, true] {
+            let mut tasks = Tasks::default();
+            let mut live = task("known");
+            live.model = Some("live".into());
+            tasks.record(live.clone());
+            tasks.record(task("missing"));
+            let mut history = task("known");
+            history.model = Some("history".into());
+            let mut missing = task("missing");
+            missing.model = Some("history".into());
+            let history = vec![history, missing.clone(), task("known"), task("missing")];
+            if buffered {
+                tasks.buffer_seed(history, usize::MAX);
+            } else {
+                tasks.seed(history);
+            }
+            assert_eq!(tasks.entries(), &[live, missing]);
+        }
+    }
+
+    #[test]
+    fn buffered_model_updates_merge_even_at_capacity() {
+        let mut tasks = Tasks::default();
+        tasks.record(task("a"));
+        let mut known = task("a");
+        known.model = Some("model".into());
+        assert!(tasks.buffer(known.clone(), usize::MAX));
+        assert!(!tasks.buffer(task("a"), usize::MAX));
+        assert_eq!(tasks.entries(), &[known]);
     }
 
     #[test]

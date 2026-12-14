@@ -866,7 +866,11 @@ pub(crate) async fn run_agent_loop(
         opts.tool_mode,
     );
 
-    // Wire up the Task runner before entering the turn loop.
+    // Keep ordinary tool events on their existing backend context. Only the Task
+    // launch context needs the launcher's full URI for recursive inheritance;
+    // backend event metadata may contain just a bare request-model ID.
+    let mut task_ctx = tool_ctx.clone();
+    task_ctx.route.context.model = ctx.params.event_model.clone();
     let runner = super::task::make_task_runner(
         model.clone(),
         ctx.prepopulated_conversation
@@ -876,7 +880,7 @@ pub(crate) async fn run_agent_loop(
         ctx.params.task_models.clone(),
         opts.tool_filter.map(|f| f.to_vec()),
         cancel.clone(),
-        tool_ctx.clone(),
+        task_ctx,
         idle_timeout,
         max_turns,
         ctx.completion_nudge_budget,
@@ -2116,6 +2120,55 @@ mod tests {
         }
         assert!(saw_text, "assistant prose must reach the stream");
         assert!(!lines.is_empty(), "tool and lifecycle logs must remain");
+    }
+
+    #[tokio::test]
+    async fn launcher_unknown_model_uri_stays_absent_for_task_children() {
+        let run = format!("unknown-model-uri-{}", uuid::Uuid::new_v4());
+        let (_subscription, mut rx) = subscribe_run(&run);
+        let mut fixture = LoopFixture::new().identified(&run);
+        fixture.configure(|ctx| {
+            ctx.params.event_model = None;
+            ctx.params.output_corr_id = CorrId::new().with_run(&run);
+        });
+        fixture.model = ScriptedModel::from_turns(
+            "bare-backend-id-must-not-leak",
+            [
+                scripted_turn([task_call("child", "Scout", "inspect")]),
+                scripted_turn([task_call("grandchild", "Implement", "inspect deeper")]),
+                finished_turn("grandchild-done", "grandchild finished"),
+                finished_turn("child-done", "child finished"),
+                finished_turn("parent-done", "parent finished"),
+            ],
+        );
+        fixture.finish("go").await;
+        assert_eq!(fixture.model.requests().len(), 5);
+        let events = drain_events(&mut rx);
+        assert!(!events.is_empty());
+        let mut task_ids = std::collections::HashSet::new();
+        let mut saw_parent = false;
+        let mut terminal_count = 0;
+        for event in events {
+            if let Some(task) = event.corr_id().task() {
+                assert_eq!(event.context().model, None, "{event:?}");
+                task_ids.insert(task.to_owned());
+            } else {
+                assert_eq!(
+                    event.context().model.as_deref(),
+                    Some("bare-backend-id-must-not-leak"),
+                    "{event:?}"
+                );
+                saw_parent = true;
+            }
+            terminal_count += usize::from(matches!(event.kind(), EventKind::TaskFinished { .. }));
+        }
+        assert!(saw_parent);
+        assert_eq!(
+            task_ids.len(),
+            2,
+            "child and grandchild must both emit events"
+        );
+        assert_eq!(terminal_count, 2);
     }
 
     #[tokio::test(start_paused = true)]

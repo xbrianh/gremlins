@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::clients::client::ModelURI;
+use crate::clients::client::{Client, ModelURI};
 use crate::config;
 use crate::core::text::truncate;
 #[cfg(test)]
@@ -18,6 +18,7 @@ use crate::executor::bootstrap::run_definition_bootstrap;
 use crate::executor::gremlin::Gremlin;
 #[cfg(test)]
 use crate::executor::gremlin::GremlinConfig;
+#[cfg(test)]
 use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::parallel::run_parallel;
 
@@ -46,12 +47,34 @@ pub(crate) async fn run_stage(
     run_stage_scoped(stage, gremlin, "", &[], None, None, None).await
 }
 
+/// Run an already-announced chat invocation with its exact resolved selection.
+pub(crate) async fn run_chat_stage_with_client(
+    stage: &ExecutorStage,
+    gremlin: &mut Gremlin,
+    invocation: StageInvocation,
+    client: Option<Result<Client, RunError>>,
+) -> Result<(), RunError> {
+    run_stage_scoped(
+        stage,
+        gremlin,
+        "",
+        &[],
+        None,
+        None,
+        Some((invocation, client)),
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn run_chat_stage(
     stage: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: StageInvocation,
 ) -> Result<(), RunError> {
-    run_stage_scoped(stage, gremlin, "", &[], None, None, Some(invocation)).await
+    let client = matches!(stage, ExecutorStage::Agent { .. })
+        .then(|| gremlin.resolve_client(stage, gremlin.enclosing_model.as_ref()));
+    run_chat_stage_with_client(stage, gremlin, invocation, client).await
 }
 
 /// Run one stage under `scope`.
@@ -66,28 +89,15 @@ async fn run_stage_scoped(
     sequences: &[&str],
     enclosing_model: Option<&ModelURI>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
-    invocation: Option<StageInvocation>,
+    invocation: Option<(StageInvocation, Option<Result<Client, RunError>>)>,
 ) -> Result<(), RunError> {
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
-    // Every dispatched stage gets boundaries, including stages omitted from display state.
-    let invocation = invocation.unwrap_or_else(|| {
-        StageInvocation::new(
-            gremlin.id.as_str(),
-            &invocation_path,
-            stage.stage_type(),
-            None,
-            gremlin.state.store_handle(),
-        )
-    });
     let _ = gremlin.state.read_str("attempt");
     let tm = gremlin.enclosing_task_models.clone();
     let enc_tm = enclosing_task_models.or(tm.as_ref());
     let m = gremlin.enclosing_model.clone();
     let enc_model = enclosing_model.or(m.as_ref());
-    emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
-
-    emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
@@ -102,6 +112,29 @@ async fn run_stage_scoped(
             .into_iter()
             .collect(),
     );
+
+    // Every dispatched stage gets boundaries, including stages omitted from display state.
+    let (invocation, client) = match invocation {
+        Some((invocation, client)) => (invocation, client),
+        None => {
+            // Retain errors as well as successful selections: execution must not
+            // retry resolution after the lifecycle identity has been announced.
+            let client = matches!(stage, ExecutorStage::Agent { .. })
+                .then(|| gremlin.resolve_client(stage, enc_model));
+            let model = super::model_resolution::stage_event_model(client.as_ref());
+            let invocation = StageInvocation::new_with_model(
+                gremlin.id.as_str(),
+                &invocation_path,
+                stage,
+                None,
+                gremlin.state.store_handle(),
+                model,
+            );
+            (invocation, client)
+        }
+    };
+    emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
+    emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
     // Keep `state.stage` pointed at the enclosing composite so `ls`,
     // `info`, and `/watch` show the human-readable stage name (not an
@@ -126,20 +159,21 @@ async fn run_stage_scoped(
 
     let result = match stage {
         ExecutorStage::Agent { .. } => {
-            if resolve_model_spec(
-                stage,
-                &gremlin.runtime_config,
-                gremlin.state.store_ref(),
-                gremlin.definition.default_model(),
-                enc_model,
-            )?
-            .provider()
-                != "cmd"
+            let client = client.expect("agent selection was resolved");
+            if client
+                .as_ref()
+                .is_ok_and(|client| client.provider() != "cmd")
             {
                 gremlin.ensure_accounting()?;
             }
-            crate::executor::run_agent::run_agent(stage, gremlin, &invocation, enc_model, enc_tm)
-                .await
+            crate::executor::run_agent::run_agent_with_client(
+                stage,
+                gremlin,
+                &invocation,
+                client,
+                enc_tm,
+            )
+            .await
         }
         ExecutorStage::Exec { .. } => {
             crate::executor::run_exec::run_exec(stage, gremlin, &invocation, enc_model, enc_tm)

@@ -81,6 +81,7 @@ impl Backend for TaskBackend {
         let factory = sync_factory(move |_| {
             Ok(TaskModel {
                 model: child.clone(),
+                event_model: None,
                 backend: None,
                 temperature: None,
                 max_tokens: None,

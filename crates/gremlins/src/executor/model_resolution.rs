@@ -6,6 +6,13 @@ use crate::executor::gremlin::RuntimeConfig;
 use crate::executor::state::StateStore;
 use crate::executor::RunError;
 
+/// Display the already-resolved client without resolving again before dispatch.
+pub(crate) fn stage_event_model(client: Option<&Result<Client, RunError>>) -> Option<String> {
+    client
+        .and_then(|result| result.as_ref().ok())
+        .map(ToString::to_string)
+}
+
 /// Resolve a model using a resolved selection first, then the stage model,
 /// enclosing model, profile mappings, runtime mappings, and definition default.
 pub(crate) fn resolve_model_spec(

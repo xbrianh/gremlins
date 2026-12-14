@@ -419,6 +419,175 @@ mod tests {
     use gremlins::executor::gremlin::RunUsage;
     use std::{collections::HashMap, ffi::OsString, sync::MutexGuard, time::Duration};
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn watch_history_scans_persisted_stage_boundaries_and_nested_tasks() {
+        use super::super::stage_tree::{StageTree, Status};
+        use gremlins::{
+            definition::StaticDefinition,
+            events::{EventKind, LogLevel, TaskOutcome},
+            executor::gremlin::GremlinConfig,
+            log_record::LogRecord,
+        };
+        use gremlins_magic_bus::CorrId;
+        use serde_json::json;
+
+        let sandbox = Sandbox::new();
+        gremlins::config::init_global().unwrap();
+        let path = sandbox._dir.path().join("history.json5");
+        std::fs::write(
+            &path,
+            r#"{default_model: "cmd/true", stages: [
+                {name: "work", type: "agent", options: {prompt: "Work"}}]}"#,
+        )
+        .unwrap();
+        let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
+        let fixture = Gremlin::init(
+            "watch-history",
+            &path,
+            &definition,
+            &HashMap::new(),
+            None,
+            &GremlinConfig {
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = fixture.id.to_string();
+        let record = |event, task: Option<&str>, kind: Option<&str>, model: Option<&str>| {
+            let mut corr_id = CorrId::new()
+                .with_run(id.as_str())
+                .with_stage("work")
+                .with_stage_run_id("invocation");
+            if let Some(task) = task {
+                corr_id = corr_id.with_task(task);
+            }
+            LogRecord {
+                ts: 0,
+                seq: 1,
+                corr_id,
+                model: model.map(str::to_owned),
+                task_kind: kind.map(str::to_owned),
+                event,
+            }
+        };
+        let boundary = |active| EventKind::StageBoundary {
+            stage: "work".into(),
+            stage_run_id: "invocation".into(),
+            stage_type: "agent".into(),
+            active,
+        };
+        let begin = || EventKind::LogLine {
+            level: LogLevel::Info,
+            line: "task: begin".into(),
+        };
+        let records = [
+            record(boundary(true), None, None, Some("model://openai/stage")),
+            record(
+                begin(),
+                Some("1.aaaa"),
+                Some("Scout"),
+                Some("model://openrouter/vendor/scout?temperature=0"),
+            ),
+            record(begin(), Some("1.aaaa.2.bbbb"), Some("Fork"), None),
+            record(
+                EventKind::TaskFinished {
+                    outcome: TaskOutcome::Failed,
+                },
+                Some("1.aaaa.2.bbbb"),
+                None,
+                None,
+            ),
+            record(
+                EventKind::TaskFinished {
+                    outcome: TaskOutcome::Succeeded,
+                },
+                Some("1.aaaa"),
+                None,
+                None,
+            ),
+            record(boundary(false), None, None, None),
+        ];
+        let lines: Vec<_> = records
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect();
+        // These records must pass the real scanner's two distinct filters.
+        assert!(lines[0].contains("stage_boundary"));
+        assert!(lines[1].contains("k:") && !lines[1].contains("stage_boundary"));
+        assert!(lines[2].contains("k:") && !lines[2].contains("stage_boundary"));
+        let persisted = gremlins::config::state_root().join(format!("{id}-0001"));
+        std::fs::create_dir_all(&persisted).unwrap();
+        std::fs::write(persisted.join("state.json"), json!({"id": id}).to_string()).unwrap();
+        std::fs::copy(
+            fixture.status_view().state_dir.join("definition.json"),
+            persisted.join("definition.json"),
+        )
+        .unwrap();
+        std::fs::write(persisted.join("log"), format!("{}\n", lines.join("\n"))).unwrap();
+
+        let gremlin = Gremlin::from(&id).unwrap();
+        let history = watch_history(&gremlin, &definition);
+        assert!(history.statuses.statuses.contains(&(
+            RowKey::Execution {
+                path: "work".into(),
+                stage_run_id: "invocation".into(),
+            },
+            Status::Done,
+        )));
+        let mut seeded = StageTree::new(id);
+        seeded.load(&definition);
+        seeded.seed(history.statuses);
+        let task_row = |task: &str| {
+            seeded
+                .rows
+                .iter()
+                .find(|row| {
+                    row.key
+                        == RowKey::Task {
+                            path: "work".into(),
+                            stage_run_id: "invocation".into(),
+                            task: task.into(),
+                        }
+                })
+                .unwrap()
+        };
+        let scout = task_row("1.aaaa");
+        let fork = task_row("1.aaaa.2.bbbb");
+        assert_eq!(scout.status, Status::Done);
+        assert_eq!(fork.status, Status::Failed);
+        assert_eq!(scout.name, "Scout aaaa");
+        assert_eq!(fork.name, "Fork bbbb");
+        assert_eq!(fork.depth, scout.depth + 1);
+
+        // Assert the actual name cells, not merely the retained kinds/statuses.
+        let app = super::super::app::App::new();
+        let mut ctx = super::super::screen_app::render_context(&app, "0");
+        ctx.watch_tree = Some(&seeded);
+        let area = ratatui::layout::Rect::new(0, 0, 160, seeded.rows.len() as u16);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        super::super::stage_tree::view::render(area, &mut buffer, &ctx);
+        for (key, expected) in [
+            (RowKey::Stage("work".into()), "work (openai/stage)"),
+            (
+                scout.key.clone(),
+                "Scout aaaa (openrouter/vendor/scout?temperature=0)",
+            ),
+            (fork.key.clone(), "Fork bbbb"),
+        ] {
+            let y = seeded.rows.iter().position(|row| row.key == key).unwrap() as u16;
+            let line: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+            // Drop only tree connectors, cursor spacing and the agent glyph.
+            let name = line
+                .trim_start_matches([' ', '│', '├', '└', '─', '▶'])
+                .trim_start_matches(super::super::motif::glyph::KIND_AGENT)
+                .trim_start();
+            let words = name.split_whitespace().collect::<Vec<_>>();
+            let rendered_name = words[..words.len() - 4].join(" ");
+            assert_eq!(rendered_name, expected, "{line}");
+        }
+    }
+
     fn listing_fixture(resp: &serde_json::Value) -> Vec<super::RunListing> {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig, RunUsage};
