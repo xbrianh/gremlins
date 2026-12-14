@@ -197,11 +197,15 @@ async fn always_retry_accepts_after_budget(budget: usize, id: &str) {
                 level: LogLevel::Warn,
                 line,
                 ..
-            } => Some(line),
+            } if !line.starts_with("stream anomaly [") => Some(line),
             _ => None,
         })
         .collect();
-    assert_eq!(warnings.len(), 1, "only acceptance at exhaustion warns");
+    assert_eq!(
+        warnings.len(),
+        1,
+        "only acceptance at exhaustion emits a non-stream warning"
+    );
     assert!(warnings[0].contains("still unsatisfied"));
     assert!(warnings[0].contains("Done was accepted"));
     assert_eq!(

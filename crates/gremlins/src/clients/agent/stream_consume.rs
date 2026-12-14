@@ -13,6 +13,7 @@ use crate::events::EventKind;
 
 use super::agent_loop::{retry_backoff, LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
 use super::event_emit::emit_cancellable;
+use super::stream_diagnostics::stream_diagnostics;
 
 fn chunk_event(chunk: &Item<StreamEvent>) -> Option<EventKind> {
     match chunk {
@@ -110,8 +111,17 @@ pub(super) async fn consume_stream_events(
                 return Ok(StreamTurnOutcome::Break);
             }
             Ok(None) => {
-                origin = Some(response.partial().origin);
-                break response.partial().usage;
+                let partial = response.partial();
+                let diagnostics =
+                    stream_diagnostics(state.turn_num, &text, &reasoning, &tool_calls, &partial);
+                diagnostics.report(
+                    &partial.raw,
+                    || state.hook_debug_enabled(),
+                    |msg| state.hook_debug(msg),
+                    |msg| state.hook_warn(msg),
+                );
+                origin = Some(partial.origin);
+                break partial.usage;
             }
             Ok(Some(Err(e))) => {
                 if state.turn_retries < turn_retry_backoff.len()

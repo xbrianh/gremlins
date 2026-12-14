@@ -5,6 +5,7 @@ mod event_emit;
 pub(crate) mod interactive;
 pub(crate) mod run_context;
 pub(crate) mod stream_consume;
+mod stream_diagnostics;
 pub(crate) mod system_prompts;
 pub(crate) mod task;
 mod task_id;

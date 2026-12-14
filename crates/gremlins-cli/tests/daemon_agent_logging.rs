@@ -277,7 +277,12 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     );
     for record in &records {
         if let EventKind::LogLine { level, line } = &record.event {
-            assert_eq!(*level, gremlins::events::LogLevel::Info);
+            let expected = if line.starts_with("stream anomaly [") {
+                gremlins::events::LogLevel::Warn
+            } else {
+                gremlins::events::LogLevel::Info
+            };
+            assert_eq!(*level, expected);
             assert_eq!(
                 daemon
                     .lines()
