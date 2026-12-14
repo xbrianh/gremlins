@@ -48,6 +48,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
         let model = named_mock("child-model", [finished_turn("done", "child result")]);
         let result = run_agent_loop_nested(
             model.erase(),
+            "",
             "work",
             None,
             &runtime,

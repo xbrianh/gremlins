@@ -583,7 +583,7 @@ mod tests {
                 .trim_start_matches(super::super::motif::glyph::KIND_AGENT)
                 .trim_start();
             let words = name.split_whitespace().collect::<Vec<_>>();
-            let rendered_name = words[..words.len() - 4].join(" ");
+            let rendered_name = words[..words.len() - 5].join(" ");
             assert_eq!(rendered_name, expected, "{line}");
         }
     }
@@ -635,6 +635,46 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn recreated_chat_rejects_stale_listings_before_home_and_watch_can_regress() {
+        for initial in [true, false] {
+            let mut app = App::new();
+            app.set_chat_run_id("chat".into());
+            let current = listing_fixture(&serde_json::json!({"gremlins":[{
+                "id":"chat", "status":"running", "revision":7,
+                "prompt_tokens":12000, "completion_tokens":600, "reasoning_tokens":200
+            }]}));
+            app.upsert_run_from_listing(&current[0]);
+            let title = app.active_runs["chat"].home_usage_title(None, false);
+            reconcile_store_snapshot(&mut app, 1, 1, &[]);
+            assert!(!app.active_runs.contains_key("chat"));
+            for revision in [0, 6] {
+                let stale = listing_fixture(&serde_json::json!({"gremlins":[{
+                    "id":"chat", "status":"done", "revision":revision,
+                    "prompt_tokens":1, "completion_tokens":1, "reasoning_tokens":1
+                }]}));
+                if initial {
+                    let mut pending = true;
+                    prepare_initial_snapshot(&mut app, &mut pending, 2, 2, &stale);
+                } else {
+                    reconcile_store_snapshot(&mut app, 2, 2, &stale);
+                }
+                let run = &app.active_runs["chat"];
+                assert_eq!(run.status, "done");
+                assert_eq!(run.usage_revision, Some(7));
+                assert_eq!(run.prompt_tokens, Some(12000));
+                assert_eq!(run.completion_tokens, Some(600));
+                assert_eq!(run.home_usage_title(None, false), title);
+                app.on_run_removed("chat");
+            }
+            let mut newer = current.clone();
+            newer[0].view.usage.revision = 8;
+            newer[0].view.usage.prompt_tokens = Some(15000);
+            reconcile_store_snapshot(&mut app, 3, 3, &newer);
+            assert_eq!(app.active_runs["chat"].prompt_tokens, Some(15000));
+        }
     }
 
     #[test]

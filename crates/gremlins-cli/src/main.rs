@@ -587,7 +587,7 @@ const LIST_HEADERS: [&str; 13] = [
     "TOKENS IN",
     "TOKENS OUT",
     "REASONING",
-    "CACHE",
+    "Cached input %",
     "NEW",
     "TURNS",
     "COST",
@@ -619,27 +619,35 @@ async fn ls(here: bool) -> Result<(), String> {
             }
         }
 
-        let project_display = Path::new(project)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(project);
-
-        let usage = presentation::Usage::from_json(view.token_usage.as_ref(), view.total_cost_usd);
-        let mut row = vec![
-            view.id,
-            view.status,
-            view.stage,
-            view.started_at,
-            project_display.to_string(),
-            listing.launch_cmd,
-        ];
-        row.extend(usage.cells(usage.prompt_tokens));
-        rows.push(row);
+        rows.push(ls_row(gremlins::executor::gremlin::RunListing {
+            view,
+            launch_cmd: listing.launch_cmd,
+        }));
     }
 
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
     print_table(&headers, &mut rows);
     Ok(())
+}
+
+fn ls_row(listing: gremlins::executor::gremlin::RunListing) -> Vec<String> {
+    let view = listing.view;
+    let project = view.project_root.to_string_lossy();
+    let project_display = Path::new(project.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(project.as_ref());
+    let usage = presentation::Usage::from_json(view.token_usage.as_ref(), view.total_cost_usd);
+    let mut row = vec![
+        view.id,
+        view.status,
+        view.stage,
+        view.started_at,
+        project_display.to_string(),
+        listing.launch_cmd,
+    ];
+    row.extend(usage.cells(usage.prompt_tokens));
+    row
 }
 
 /// The fallback arm for `gremlins <id>`: an unknown subcommand is exactly the
@@ -2333,6 +2341,50 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ls_usage_columns_preserve_reasoning_new_and_turns() {
+        let _sandbox = LandSandbox::new();
+        use gremlins::executor::state::FileSystemStateStore;
+
+        let store = FileSystemStateStore::create(
+            "gr-ls-usage",
+            json!({
+                "id": "gr-ls-usage", "status": "done",
+                "token_usage": {
+                    "prompt_tokens": 1000, "completion_tokens": 36,
+                    "reasoning_tokens": 5, "cached_input_tokens": 260,
+                    "cache_creation_input_tokens": 17, "turns": 4
+                },
+                "total_cost_usd": 0.25
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+        let gremlin = Gremlin::from("gr-ls-usage").unwrap();
+        let mut rows = vec![ls_row(gremlins::executor::gremlin::RunListing {
+            view: gremlin.status_view(),
+            launch_cmd: "gremlins launch pipeline".into(),
+        })];
+        assert_eq!(
+            &rows[0][6..],
+            ["1,000", "36", "5", "26%", "17", "4", "$0.2500"]
+        );
+        let lines = display::render_table(
+            &LIST_HEADERS,
+            &mut rows,
+            None,
+            display::FinalColumn::Verbatim,
+        )
+        .collect::<Vec<_>>();
+        for (header, value) in [("REASONING", "5"), ("NEW", "17"), ("TURNS", "4")] {
+            let column = lines[0].find(header).unwrap();
+            assert_eq!(&lines[1][column..column + value.len()], value);
+        }
+        drop(store);
+    }
+
     #[test]
     fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
         use gremlins::executor::state::{FileSystemStateStore, StateStore};

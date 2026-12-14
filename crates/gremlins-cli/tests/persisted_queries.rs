@@ -266,7 +266,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
         "TOKENS IN",
         "TOKENS OUT",
         "REASONING",
-        "CACHE",
+        "Cached input %",
         "NEW",
         "TURNS",
         "COST",

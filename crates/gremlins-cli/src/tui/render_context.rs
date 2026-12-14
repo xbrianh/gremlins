@@ -146,6 +146,30 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
+    /// Project run totals onto a turn title. Stats titles separate their prefix
+    /// from input usage with ` · ↑`; plain titles are preserved as the prefix.
+    pub fn home_usage_title(&self, title: Option<&str>, finished: bool) -> String {
+        use crate::presentation::{
+            compact_tokens, format_cache_pct, REASONING_COMPLETED_TITLE,
+            REASONING_PLACEHOLDER_TITLE,
+        };
+        let prefix = title
+            .filter(|title| !title.trim().is_empty())
+            .map(|title| title.split_once(" · ↑").map_or(title, |(prefix, _)| prefix))
+            .unwrap_or(if finished {
+                REASONING_COMPLETED_TITLE
+            } else {
+                REASONING_PLACEHOLDER_TITLE
+            });
+        format!(
+            "{prefix} · ↑{} · ↓{} · ∴{} · Cached input % {}",
+            compact_tokens(self.prompt_tokens),
+            compact_tokens(self.completion_tokens),
+            compact_tokens(self.reasoning_tokens),
+            format_cache_pct(self.prompt_tokens, self.cached_input_tokens),
+        )
+    }
+
     pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
         if !self.accepts_revision(usage.revision, false) {
             return;
@@ -324,6 +348,7 @@ pub struct RenderContext<'a> {
     pub watch_screen: bool,
     pub target_is_session_chat: bool,
     pub chat_run_id: Option<&'a str>,
+    pub retained_chat_usage: Option<&'a gremlins::executor::gremlin::RunUsage>,
     pub conversation_status: ConversationStatus,
     pub active_runs: &'a HashMap<String, ActiveRun>,
     pub watch_ids: Vec<String>,

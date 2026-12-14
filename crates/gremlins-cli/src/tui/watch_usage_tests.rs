@@ -12,7 +12,7 @@ use gremlins::{
     events::{EventKind, TaskOutcome, UsageRecordKind},
     executor::{
         accounting::UsageRecord,
-        gremlin::{Gremlin, GremlinConfig},
+        gremlin::{Gremlin, GremlinConfig, RunListing},
         state::{FileSystemStateStore, StateStore},
     },
     log_record::LogRecord,
@@ -143,14 +143,23 @@ impl Fixture {
             }))
             .unwrap(),
         };
+        self.persist_usage(record)
+    }
+
+    fn persist_usage(&self, record: UsageRecord) -> RunUsage {
         let log = LogRecord {
             ts: 0,
             seq: 1,
             corr_id: record.corr_id.clone(),
             model: None,
             task_kind: None,
-            event: EventKind::ModelCallUsage {
-                usage: record.usage.clone(),
+            event: match record.kind {
+                UsageRecordKind::Request => EventKind::ModelCallUsage {
+                    usage: record.usage.clone(),
+                },
+                UsageRecordKind::ReportedAggregate => EventKind::ReportedAggregate {
+                    usage: record.usage.clone(),
+                },
             },
         };
         let line = format!("{}\n", serde_json::to_string(&log).unwrap());
@@ -568,6 +577,141 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
     std::fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
 }
 
+fn rendered_usage(app: &App, width: u16) -> Vec<String> {
+    let mut live = LiveArea::with_backend(TestBackend::new(width, 40), width, 40);
+    live.show_runs();
+    screen_app::compose(&mut live, app, None).unwrap();
+    live.backend()
+        .buffer()
+        .content
+        .chunks(width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
+    let mut f = execution_fixture();
+    let id = f.gremlin.id.to_string();
+    f.tree()
+        .observe_record(&boundary(&id, "loop.work", "a", "agent", true));
+    let task = task_log(&id, "1.aaaa", None);
+    f.tree().observe_record(&task);
+    let outer = CorrId::new()
+        .with_run(&id)
+        .with_stage("loop.work")
+        .with_stage_run_id("a")
+        .with_turn(1);
+    let mut committed = RunUsage::default();
+    for (request, corr_id, prompt, cached, output, reasoning, turns) in [
+        ("outer", outer, 100, 80, 12, 2, 1),
+        ("task", task.corr_id, 900, 180, 24, 3, 3),
+    ] {
+        committed = f.persist_usage(UsageRecord {
+            kind: UsageRecordKind::ReportedAggregate,
+            corr_id,
+            usage: serde_json::from_value(json!({
+                "request_id": request, "provider": "test", "model": "test",
+                "agent_id": "agent", "request_kind": "", "reported": true,
+                "completed": true, "raw": {}, "cost_usd": 0.125,
+                "usage": {"prompt_tokens": prompt, "cached_input_tokens": cached,
+                    "completion_tokens": output, "reasoning_tokens": reasoning, "turns": turns}
+            }))
+            .unwrap(),
+        });
+        f.pushed(&id, committed);
+    }
+    assert_eq!(committed.prompt_tokens, Some(1000));
+    assert_eq!(committed.cached_input_tokens, Some(260));
+    assert_eq!(committed.completion_tokens, Some(36));
+    assert_eq!(committed.reasoning_tokens, Some(5));
+    assert_eq!(committed.turns, Some(4));
+    assert!(f.tree().take_usage_request().is_some());
+    let snapshot = f.read();
+    let listing = RunListing {
+        view: f.gremlin.status_view(),
+        launch_cmd: String::new(),
+    };
+    assert_eq!(snapshot.revision, committed.revision);
+    assert_eq!(snapshot.totals[&RowKey::Root], listing.view.usage);
+    assert_eq!(listing.view.usage, committed);
+    f.apply(snapshot);
+
+    let rows = rendered_usage(&f.app, 160);
+    let root = rows.iter().find(|row| row.contains(&id)).unwrap();
+    let root_cells = ["1,000", "36", "26%", "4", "$0.2500"];
+    assert!(
+        root.split('◆')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(5)
+            .any(|cells| cells == root_cells),
+        "{rows:?}"
+    );
+    let task = rows.iter().find(|row| row.contains("Scout")).unwrap();
+    assert!(
+        task.split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(5)
+            .any(|cells| cells == ["900", "24", "20%", "3", "$0.1250"]),
+        "{rows:?}"
+    );
+
+    // Widths lose usage columns from the right, never the inclusive input total.
+    for width in [120, 80, 60, 50, 40, 36] {
+        let rows = rendered_usage(&f.app, width);
+        assert!(
+            rows[0]
+                .split('◆')
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .any(|cell| cell == "1,000"),
+            "width {width}: {rows:?}"
+        );
+    }
+
+    f.app.watch_following = None;
+    let rows = rendered_usage(&f.app, 200);
+    let collapsed = rows.iter().find(|row| row.contains(&id)).unwrap();
+    assert!(
+        collapsed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(7)
+            .any(|cells| cells == ["1,000", "36", "5", "26%", "-", "4", "$0.2500"]),
+        "{rows:?}"
+    );
+    let mut ls_rows = vec![crate::ls_row(listing)];
+    assert_eq!(
+        &ls_rows[0][6..],
+        ["1,000", "36", "5", "26%", "-", "4", "$0.2500"]
+    );
+    let ls = crate::display::render_table(
+        &crate::LIST_HEADERS,
+        &mut ls_rows,
+        None,
+        crate::display::FinalColumn::Verbatim,
+    )
+    .collect::<Vec<_>>();
+    assert!(ls[0].contains("NEW"), "{ls:?}");
+    assert!(ls[0].contains("TURNS"), "{ls:?}");
+    for (header, value) in [
+        ("TOKENS IN", "1,000"),
+        ("TOKENS OUT", "36"),
+        ("REASONING", "5"),
+        ("Cached input %", "26%"),
+        ("NEW", "-"),
+        ("TURNS", "4"),
+        ("COST", "$0.2500"),
+    ] {
+        let column = ls[0].find(header).unwrap();
+        assert_eq!(&ls[1][column..column + value.len()], value, "{ls:?}");
+    }
+}
+
 #[test]
 fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
     let mut f = Fixture::new();
@@ -612,7 +756,7 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
         shell
             .split_whitespace()
             .rev()
-            .take(4)
+            .take(5)
             .all(|cell| cell == "-"),
         "{shell}"
     );
@@ -625,8 +769,8 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
     let cells = tree_cells.split_whitespace().collect::<Vec<_>>();
     assert!(
         cells
-            .windows(4)
-            .any(|cells| cells == ["12,900", "30", "3", "$0.3750"]),
+            .windows(5)
+            .any(|cells| cells == ["12,900", "30", "-", "3", "$0.3750"]),
         "{root}"
     );
 }

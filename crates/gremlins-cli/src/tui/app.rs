@@ -90,6 +90,7 @@ pub struct App {
     /// replacement session socket is installed.
     pub session_recreating: bool,
     pub chat_run_id: Option<String>,
+    pub retained_chat_usage: Option<gremlins::executor::gremlin::RunUsage>,
     /// Active screen. Chat is the default; the other variants are full-screen
     /// views entered from slash commands and dismissed with `Esc`.
     pub screen: Screen,
@@ -193,6 +194,7 @@ impl App {
             active_request: false,
             session_recreating: false,
             chat_run_id: Some(PENDING_SESSION_ID.to_owned()),
+            retained_chat_usage: None,
             screen: Screen::Chat,
             selected_target: Target::from_run(PENDING_SESSION_ID),
             conversation_statuses: HashMap::new(),
@@ -221,6 +223,9 @@ impl App {
 
     /// Install a new session identity, retiring the previous session's ownership.
     pub fn set_chat_run_id(&mut self, run_id: String) {
+        if self.chat_run_id.as_deref() != Some(&run_id) {
+            self.retained_chat_usage = None;
+        }
         self.conversations
             .set_session_chat_target(Target::from_run(run_id.clone()));
         self.chat_run_id = Some(run_id);
@@ -233,6 +238,7 @@ impl App {
         if old == new {
             return;
         }
+        self.retained_chat_usage = None;
         let status = self.conversation_status(&old);
         self.conversation_statuses.remove(&old);
         self.conversation_statuses.insert(new.clone(), status);
@@ -336,10 +342,24 @@ impl App {
         &self.project_name
     }
 
+    pub(crate) fn run_with_retained_usage(&mut self, id: &str) -> &mut ActiveRun {
+        let retained = (self.chat_run_id.as_deref() == Some(id))
+            .then_some(self.retained_chat_usage.as_ref())
+            .flatten();
+        self.active_runs.entry(id.to_owned()).or_insert_with(|| {
+            let mut run = ActiveRun::default();
+            if let Some(usage) = retained {
+                run.merge_usage(usage);
+            }
+            run
+        })
+    }
+
     /// Insert or merge a typed persisted run listing.
     pub fn upsert_run_from_listing(&mut self, listing: &RunListing) {
         let view = &listing.view;
-        let run = self.active_runs.entry(view.id.clone()).or_default();
+        let project_name = self.project_name.clone();
+        let run = self.run_with_retained_usage(&view.id);
         for (target, value) in [
             (&mut run.status, &view.status),
             (&mut run.stage, &view.stage),
@@ -352,7 +372,7 @@ impl App {
         if !view.project_root.as_os_str().is_empty() {
             run.project = view.project_root.to_string_lossy().into_owned();
         } else if run.project.is_empty() {
-            run.project.clone_from(&self.project_name);
+            run.project.clone_from(&project_name);
         }
         run.merge_usage(&view.usage);
     }
@@ -360,6 +380,9 @@ impl App {
     /// Update state when a run starts. If a placeholder was already inserted
     /// by an early `TokenUsage` event, merge into it instead of overwriting.
     pub fn on_run_started(&mut self, id: String, definition: String, stage: String) {
+        if self.chat_run_id.as_deref() == Some(&id) && self.retained_chat_usage.is_some() {
+            self.run_with_retained_usage(&id);
+        }
         use std::collections::hash_map::Entry;
         match self.active_runs.entry(id) {
             Entry::Occupied(mut e) => {
@@ -411,7 +434,20 @@ impl App {
 
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
     pub fn on_run_removed(&mut self, id: &str) {
-        self.active_runs.remove(id);
+        if let Some(run) = self.active_runs.remove(id) {
+            if self.chat_run_id.as_deref() == Some(id) {
+                self.retained_chat_usage = Some(gremlins::executor::gremlin::RunUsage {
+                    revision: run.usage_revision.unwrap_or(0),
+                    prompt_tokens: run.prompt_tokens,
+                    completion_tokens: run.completion_tokens,
+                    reasoning_tokens: run.reasoning_tokens,
+                    cached_input_tokens: run.cached_input_tokens,
+                    cache_creation_input_tokens: run.cache_creation_input_tokens,
+                    turns: run.turns.map(|turns| turns as u64),
+                    cost_usd: run.cost_usd,
+                });
+            }
+        }
         self.live_executions
             .retain(|_, execution| execution.run_id != id);
         if self.watch_selection.as_deref() == Some(id) {
@@ -440,6 +476,9 @@ impl App {
         last_prompt_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
     ) {
+        if self.chat_run_id.as_deref() == Some(&id) && self.retained_chat_usage.is_some() {
+            self.run_with_retained_usage(&id);
+        }
         use std::collections::hash_map::Entry;
         match self.active_runs.entry(id) {
             Entry::Occupied(mut e) => {
@@ -475,13 +514,7 @@ impl App {
     }
 
     pub(crate) fn update_run_status(&mut self, id: &str, status: &str) {
-        match self.active_runs.get_mut(id) {
-            Some(run) => run.status = status.to_string(),
-            None => {
-                self.active_runs
-                    .insert(id.to_string(), ActiveRun::new(status));
-            }
-        }
+        self.run_with_retained_usage(id).status = status.to_string();
         self.ensure_watch_selection();
     }
 
@@ -1019,6 +1052,49 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removal_retains_unrevisioned_measured_usage_and_unrelated_updates_preserve_it() {
+        let mut app = super::App::new();
+        app.set_chat_run_id("chat".into());
+        app.active_runs.insert(
+            "chat".into(),
+            super::ActiveRun {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(20),
+                reasoning_tokens: Some(5),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(2),
+                turns: Some(3),
+                cost_usd: Some(0.25),
+                ..Default::default()
+            },
+        );
+        app.on_run_removed("chat");
+        app.on_run_removed("chat");
+        let retained = app.retained_chat_usage.unwrap();
+        assert_eq!(retained.revision, 0);
+        assert_eq!(retained.prompt_tokens, Some(0));
+        assert_eq!(retained.completion_tokens, Some(20));
+        assert_eq!(retained.reasoning_tokens, Some(5));
+        assert_eq!(retained.cached_input_tokens, Some(0));
+        assert_eq!(retained.cache_creation_input_tokens, Some(2));
+        assert_eq!(retained.turns, Some(3));
+        assert_eq!(retained.cost_usd, Some(0.25));
+        let mut unrelated = listing();
+        unrelated.view.definition = "renamed".into();
+        app.upsert_run_from_listing(&unrelated);
+        app.on_run_removed(&unrelated.view.id);
+        assert_eq!(
+            app.retained_chat_usage.as_ref().unwrap().completion_tokens,
+            Some(20)
+        );
+        app.on_run_started("chat".into(), "chat".into(), "work".into());
+        assert_eq!(app.active_runs["chat"].completion_tokens, Some(20));
+        assert_eq!(app.active_runs["chat"].usage_revision, Some(0));
+        app.set_chat_run_id("replacement".into());
+        assert!(app.retained_chat_usage.is_none());
+    }
+
     fn listing() -> super::RunListing {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig};

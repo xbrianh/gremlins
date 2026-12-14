@@ -451,6 +451,25 @@ impl<B: Backend> LiveArea<B> {
     fn compose_chat(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
         let target = self.active_target.clone().expect("bound during compose");
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
+        // Run accounting is a live projection, never transcript history.
+        let reasoning_title = scene.reasoning.title().map(str::to_owned);
+        if ctx.target_is_session_chat {
+            let mut retained_run = ActiveRun::default();
+            if let Some(usage) = ctx.retained_chat_usage {
+                retained_run.merge_usage(usage);
+            }
+            let run = ctx
+                .chat_run_id
+                .and_then(|id| ctx.active_runs.get(id))
+                .unwrap_or(&retained_run);
+            let title = run.home_usage_title(
+                reasoning_title.as_deref().or(Some("Usage")),
+                reasoning_title.is_some()
+                    && ctx.conversation_status
+                        != super::render_context::ConversationStatus::Running,
+            );
+            scene.reasoning.set_title(&title);
+        }
         let mut widgets: Vec<&mut dyn LiveAreaWidget> =
             vec![&mut scene.transcript, &mut scene.reasoning];
         for (_, state) in &mut invocations {
@@ -473,6 +492,11 @@ impl<B: Backend> LiveArea<B> {
             ctx,
             true,
         );
+        // An empty title clears StreamingText's Option, restoring an idle scene
+        // to None rather than retaining the temporary accounting projection.
+        scene
+            .reasoning
+            .set_title(reasoning_title.as_deref().unwrap_or_default());
         self.invocation_states.insert(target, invocations);
         result
     }
@@ -1016,17 +1040,16 @@ use super::text::truncate_str;
 use crate::presentation::Usage;
 
 fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
-    // Cache is per-turn; the other token counters are cumulative.
     Usage {
         prompt_tokens: run.prompt_tokens,
         completion_tokens: run.completion_tokens,
         reasoning_tokens: run.reasoning_tokens,
-        cached_input_tokens: run.last_cached_input_tokens,
+        cached_input_tokens: run.cached_input_tokens,
         cache_creation_input_tokens: run.cache_creation_input_tokens,
         turns: run.turns.map(|n| n as u64),
         cost_usd: run.cost_usd,
     }
-    .cells(run.last_prompt_tokens)
+    .cells(run.prompt_tokens)
 }
 
 fn run_status(run: &ActiveRun) -> String {
@@ -1082,7 +1105,7 @@ impl ColumnWidths {
             tokens_in: 9,   // "TOKENS IN" header
             tokens_out: 10, // "TOKENS OUT" header
             reasoning: 9,   // "REASONING" header
-            cache: 5,       // "CACHE" header
+            cache: 14,      // "Cached input %" header
             tokens_new: 3,  // "NEW" header
             turns: 5,       // "TURNS" header
             cost: 4,        // "COST" header
@@ -1309,7 +1332,7 @@ impl RunsView {
                 "  ".to_string(),
                 pad_to_display_width("REASONING", widths.reasoning),
                 "  ".to_string(),
-                pad_to_display_width("CACHE", widths.cache),
+                pad_to_display_width("Cached input %", widths.cache),
                 "  ".to_string(),
                 pad_to_display_width("NEW", widths.tokens_new),
                 "  ".to_string(),
@@ -2528,6 +2551,7 @@ mod tests {
         let cols: u16 = 10;
         let rows: u16 = 6;
         let (mut live_area, mut app) = chat_test_area(cols, rows);
+        app.set_chat_run_id("other-chat".into());
         // A non-empty input keeps the empty-state hint out of the input bar
         // so this test exercises transcript tail anchoring in isolation.
         app.input.replace_all("x");
@@ -2754,15 +2778,16 @@ mod tests {
             "active clanking label must be replaced on the finished header.\nBuffer:\n{visible}"
         );
         assert_eq!(
-            visible.matches('◈').count(),
+            visible.matches("◈ clawnked").count(),
             1,
-            "the clawnked header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+            "the committed clawnked header should render exactly once.\nBuffer:\n{visible}"
         );
     }
 
     #[test]
     fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
-        let (mut live_area, app) = prompted_chat_test_area();
+        let (mut live_area, mut app) = prompted_chat_test_area();
+        app.set_chat_run_id("another-chat".into());
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
 
@@ -2798,7 +2823,8 @@ mod tests {
 
     #[test]
     fn fresh_reasoning_after_stats_keeps_stats_title() {
-        let (mut live_area, app) = prompted_chat_test_area();
+        let (mut live_area, mut app) = prompted_chat_test_area();
+        app.set_chat_run_id("another-chat".into());
         live_area.push_reasoning_text("first turn thinking\n");
         live_area.flush_reasoning();
         live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
@@ -3576,7 +3602,7 @@ mod tests {
     }
 
     #[test]
-    fn run_usage_cells_preserves_cumulative_counts_and_per_turn_cache() {
+    fn run_usage_cells_preserves_cumulative_counts_and_cache() {
         let mut run = ActiveRun {
             status: "running".to_string(),
             stage: String::new(),
@@ -3596,12 +3622,19 @@ mod tests {
         };
         assert_eq!(
             run_usage_cells(&run),
-            ["10,000", "5,000", "500", "75%", "100", "1000", "$0.4200"]
+            ["10,000", "5,000", "500", "20%", "100", "1000", "$0.4200"]
         );
         run.last_prompt_tokens = None;
-        assert_eq!(run_usage_cells(&run)[3], "-");
-        run.last_prompt_tokens = Some(1_000);
         run.last_cached_input_tokens = None;
+        assert_eq!(run_usage_cells(&run)[3], "20%");
+        run.cached_input_tokens = Some(0);
+        assert_eq!(run_usage_cells(&run)[3], "0%");
+        run.cached_input_tokens = Some(10_000);
+        assert_eq!(run_usage_cells(&run)[3], "100%");
+        run.prompt_tokens = Some(0);
+        assert_eq!(run_usage_cells(&run)[3], "-");
+        run.prompt_tokens = Some(10_000);
+        run.cached_input_tokens = None;
         assert_eq!(run_usage_cells(&run)[3], "-");
         run.prompt_tokens = None;
         run.completion_tokens = None;
@@ -3613,11 +3646,8 @@ mod tests {
     }
 
     #[test]
-    fn watch_table_cache_column_uses_last_turn_values_not_cumulative() {
-        // Give the run cumulative totals that would compute a different
-        // cache percentage than the per-turn values.  If the CACHE column
-        // renders the per-turn percentage (75%), the fix is working.
-        let mut live = new_live(120, 8);
+    fn watch_table_cache_column_uses_cumulative_values_not_last_turn() {
+        let mut live = new_live(140, 8);
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
 
@@ -3630,7 +3660,7 @@ mod tests {
                 definition: "def".to_string(),
                 project: "gremlins".to_string(),
                 usage_revision: None,
-                // Cumulative: 10k prompt, 2k cached → would give 20%
+                // Cumulative: 10k prompt, 2k cached → 20%
                 prompt_tokens: Some(10_000),
                 completion_tokens: Some(5_000),
                 reasoning_tokens: Some(500),
@@ -3649,12 +3679,9 @@ mod tests {
         compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("75%"),
-            "CACHE column must show last-turn 75%, not cumulative 20%.
-Buffer:
-{visible}"
-        );
+        assert!(visible.contains("Cached input %"), "{visible}");
+        assert!(visible.contains("20%"), "{visible}");
+        assert!(!visible.contains("75%"), "{visible}");
     }
 
     #[test]

@@ -78,9 +78,7 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
                     tree.request_usage();
                 }
             }
-            app.active_runs
-                .entry(run)
-                .or_default()
+            app.run_with_retained_usage(&run)
                 .apply_pushed_usage(revision, usage);
         }
         EventKind::Bail { reason } => log::info!("[{run}] bail: {reason}"),
@@ -256,6 +254,29 @@ mod bus_record_tests {
         assert_eq!(run.turns, Some(0));
         assert_eq!(run.cost_usd, Some(0.25));
         assert_live_context_preserved(&app);
+    }
+
+    #[test]
+    fn recreated_chat_seeds_retained_usage_before_live_revision_checks() {
+        let mut app = App::new();
+        app.set_chat_run_id("A".into());
+        app.active_runs.insert("A".into(), populated_run());
+        let title = app.active_runs["A"].home_usage_title(None, false);
+        for revision in [0, 6, 7] {
+            app.on_run_removed("A");
+            apply_bus_record(&mut app, record("A", usage_event(revision)));
+            let run = &app.active_runs["A"];
+            assert_eq!(run.usage_revision, Some(7));
+            assert_eq!(run.prompt_tokens, Some(1));
+            assert_eq!(run.completion_tokens, Some(2));
+            assert_eq!(run.home_usage_title(None, false), title);
+        }
+        app.on_run_removed("A");
+        apply_bus_record(&mut app, record("B", usage_event(0)));
+        assert_eq!(app.active_runs["B"].prompt_tokens, Some(100));
+        apply_bus_record(&mut app, record("A", usage_event(8)));
+        assert_eq!(app.active_runs["A"].usage_revision, Some(8));
+        assert_eq!(app.active_runs["A"].prompt_tokens, Some(100));
     }
 
     #[test]
