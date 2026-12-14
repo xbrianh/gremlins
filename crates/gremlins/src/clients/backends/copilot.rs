@@ -41,20 +41,27 @@ struct CopilotRunState {
 
 impl CopilotRunState {
     async fn selected_route(&self, model: &str) -> Result<Route, ClientError> {
-        routing::resolve_route(&self.client, model, self.route)
-            .await
-            .map_err(|message| ClientError::Runtime { message })
+        Ok(self.make_model(model).await?.1)
     }
 
     async fn make_model(&self, model: &str) -> Result<(DynModel<Completion>, Route), ClientError> {
-        let route = self.selected_route(model).await?;
-        let wire_route = match route {
-            Route::Chat => rig_core::providers::openai::wire::Route::Chat,
-            Route::Responses => rig_core::providers::openai::wire::Route::Responses,
+        let route = routing::resolve_route(&self.client, model, self.route)
+            .await
+            .map_err(|message| ClientError::Runtime { message })?;
+        let mut mdl = if let Some(route) = route {
+            let wire_route = match route {
+                Route::Chat => rig_core::providers::openai::wire::Route::Chat,
+                Route::Responses => rig_core::providers::openai::wire::Route::Responses,
+            };
+            let transport = self.client.chat("").transport;
+            self.client.config().clone().with_route(wire_route).connect(transport).completion(model)
+        } else {
+            self.client.completion(model)
         };
-        let transport = self.client.chat("").transport;
-        let client = self.client.config().clone().with_route(wire_route).connect(transport);
-        let mut mdl = client.completion(model);
+        let route = match &mdl.wire {
+            rig_core::providers::openai::wire::OpenAiWire::Chat(_) => Route::Chat,
+            rig_core::providers::openai::wire::OpenAiWire::Responses(_) => Route::Responses,
+        };
         if self.strict_tools {
             mdl.wire = mdl.wire.with_strict_tools();
         }
@@ -127,9 +134,10 @@ impl CopilotBackend {
         extra_params: &indexmap::IndexMap<String, String>,
         make_exchanger: impl FnOnce() -> Result<Arc<dyn CopilotTokenExchanger>, String>,
     ) -> Result<Arc<dyn Backend>, String> {
+        let route = parse_route(extra_params)?;
+        let client = resolve_auth(make_exchanger)?;
         let resolved = Self::resolve_params(extra_params)?;
         let (strict_tools, tool_result_array_content) = parse_extra_params(extra_params)?;
-        let client = resolve_auth(make_exchanger)?;
 
         let model = if model.is_empty() {
             DEFAULT_MODEL.to_string()
@@ -144,7 +152,7 @@ impl CopilotBackend {
                 client,
                 strict_tools,
                 tool_result_array_content,
-                route: parse_route(extra_params)?,
+                route,
                 native: NativeRunState::new(
                     (),
                     model,
@@ -299,6 +307,25 @@ mod tests {
         );
         let err = result.expect_err("should be an error");
         assert!(err.contains("no credentials for provider"), "got: {err}");
+    }
+
+    #[test]
+    fn authentication_precedes_unrelated_parameter_validation() {
+        let _guard = isolated_env();
+        for (key, value) in [
+            ("temperature", "invalid"),
+            ("max_tokens", "invalid"),
+            ("strict_tools", "invalid"),
+            ("tool_result_array_content", "invalid"),
+            ("intent", "edits"),
+        ] {
+            let params = indexmap::IndexMap::from([(key.into(), value.into())]);
+            let error = CopilotBackend::build_with_exchanger(
+                "gpt-4o", &HashMap::new(), &params,
+                || panic!("missing credentials must not construct an exchanger"),
+            ).unwrap_err();
+            assert!(error.contains("no credentials for provider"), "{key}: {error}");
+        }
     }
 
     // ── parse_extra_params tests ─────────────────────────────────────

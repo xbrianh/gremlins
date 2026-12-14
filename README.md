@@ -1066,6 +1066,7 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 | `reasoning` | `low` / `medium` / `high`, expanded to `{"effort": .., "summary": "auto"}` | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic` |
+| `intent` | `edits` / `panel` | `copilot` |
 | `route` | `responses` / `chat` (default: automatic discovery) | `copilot` |
 | `strict_tools` | `bool` | `copilot` |
 | `tool_result_array_content` | `bool` | `copilot` |
@@ -1081,9 +1082,13 @@ the key. A per-model `reasoning=` param overrides `GREMLINS_REASONING_EFFORT`
 for that model.
 
 **Malformed typed values are a model-build error**, replacing the old lenient
-behavior — for example, an invalid Copilot `route` is rejected before inference.
-The removed Copilot `intent` option is also rejected. Unknown keys (e.g. `foo=bar`) pass through to
+behavior — for example, an invalid Copilot `intent` no longer silently falls
+back to `Panel`. Unknown keys (e.g. `foo=bar`) pass through to
 `additional_params` with JSON-coerced typing and never displace a default.
+
+Copilot's `route` option accepts only `responses` or `chat`; invalid values are
+rejected before inference. It overrides endpoint discovery and is never sent in
+the inference payload.
 
 - The `cmd` provider does not parse params — the full string after `cmd/` is
   treated as the shell command.

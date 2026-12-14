@@ -182,7 +182,7 @@ async fn automatic_astra_stage_routes_responses_and_replays_reasoning_after_tool
 }
 
 #[tokio::test]
-async fn automatic_chat_and_legacy_codex_stage_routes() {
+async fn automatic_chat_and_rig_selected_stage_routes() {
     let _env = super::test_support::isolated_env();
     let root = tempfile::tempdir().unwrap();
     for (model, discovery, endpoint) in [
@@ -195,6 +195,16 @@ async fn automatic_chat_and_legacy_codex_stage_routes() {
             "legacy-codex",
             MockHttpResponse::success(r#"{"data":[]}"#),
             "/responses",
+        ),
+        (
+            "dual-codex",
+            MockHttpResponse::success(r#"{"data":[{"id":"dual-codex","supported_endpoints":["/responses","/chat/completions"]}]}"#),
+            "/responses",
+        ),
+        (
+            "dual-chat",
+            MockHttpResponse::success(r#"{"data":[{"id":"dual-chat","supported_endpoints":["/responses","/chat/completions"]}]}"#),
+            "/chat/completions",
         ),
     ] {
         let continuation = if endpoint == "/responses" {

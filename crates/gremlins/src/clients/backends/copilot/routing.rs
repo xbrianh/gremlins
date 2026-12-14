@@ -33,14 +33,6 @@ impl FromStr for Route {
     }
 }
 
-fn legacy_route(model: &str) -> Route {
-    if model.to_ascii_lowercase().contains("codex") {
-        Route::Responses
-    } else {
-        Route::Chat
-    }
-}
-
 const TTL: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ENTRIES: usize = 64;
@@ -107,7 +99,7 @@ impl Cache {
 }
 
 /// Explicit overrides bypass discovery. Unavailable catalogs, absent models,
-/// and missing endpoint metadata use the concrete legacy route. An explicit
+/// and missing endpoint metadata defer route selection to Rig. An explicit
 /// endpoint list with neither supported route is an error, not a fallback.
 /// Unsupported-route errors identify the model and advertised endpoints. Fallback
 /// diagnostics contain only fixed reasons, never credentials, URLs or bodies.
@@ -115,10 +107,10 @@ pub(super) async fn resolve_route(
     client: &OpenAI,
     model: &str,
     override_route: Option<Route>,
-) -> Result<Route, String> {
+) -> Result<Option<Route>, String> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     if let Some(route) = override_route {
-        return Ok(route);
+        return Ok(Some(route));
     }
     // Serialize fills so concurrent callers share both successes and failures.
     let catalog = CACHE
@@ -159,25 +151,21 @@ async fn fetch_catalog(client: &OpenAI) -> Catalog {
     Ok(catalog)
 }
 
-fn select_route(catalog: Option<&Value>, model: &str) -> Result<Route, String> {
+fn select_route(catalog: Option<&Value>, model: &str) -> Result<Option<Route>, String> {
     let Some(entries) = catalog
         .and_then(|v| v.get("data"))
         .and_then(Value::as_array)
     else {
-        return Ok(fallback_route(model, "catalog unavailable"));
+        return Ok(fallback_route("catalog unavailable"));
     };
-    let matches: Vec<_> = entries
+    let Some(entry) = entries
         .iter()
-        .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
-        .collect();
-    if matches.is_empty() {
-        return Ok(fallback_route(model, "unknown model"));
-    }
-    if matches.len() != 1 {
-        return Err("copilot: catalog contains duplicate model entries".into());
-    }
-    let Some(endpoints) = matches[0].get("supported_endpoints") else {
-        return Ok(fallback_route(model, "missing endpoint metadata"));
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+    else {
+        return Ok(fallback_route("unknown model"));
+    };
+    let Some(endpoints) = entry.get("supported_endpoints") else {
+        return Ok(fallback_route("missing endpoint metadata"));
     };
     let endpoints = endpoints
         .as_array()
@@ -188,9 +176,9 @@ fn select_route(catalog: Option<&Value>, model: &str) -> Result<Route, String> {
         .iter()
         .any(|v| v.as_str() == Some("/chat/completions"));
     match (responses, chat) {
-        (true, true) => Ok(legacy_route(model)),
-        (true, false) => Ok(Route::Responses),
-        (false, true) => Ok(Route::Chat),
+        (true, true) => Ok(None),
+        (true, false) => Ok(Some(Route::Responses)),
+        (false, true) => Ok(Some(Route::Chat)),
         (false, false) => Err(format!(
             "copilot: model {model:?} advertises no supported completion endpoint; advertised endpoints: {}",
             Value::Array(endpoints.clone())
@@ -198,9 +186,9 @@ fn select_route(catalog: Option<&Value>, model: &str) -> Result<Route, String> {
     }
 }
 
-fn fallback_route(model: &str, reason: &'static str) -> Route {
-    log::debug!("copilot: using legacy route: {reason}");
-    legacy_route(model)
+fn fallback_route(reason: &'static str) -> Option<Route> {
+    log::debug!("copilot: deferring route selection to Rig: {reason}");
+    None
 }
 
 #[cfg(test)]
@@ -232,11 +220,11 @@ mod tests {
     #[test]
     fn exact_catalog_endpoints_and_missing_metadata() {
         for (endpoints, expected) in [
-            (json!(["/responses"]), Ok(Route::Responses)),
-            (json!(["/chat/completions"]), Ok(Route::Chat)),
+            (json!(["/responses"]), Ok(Some(Route::Responses))),
+            (json!(["/chat/completions"]), Ok(Some(Route::Chat))),
             (
                 json!(["/chat/completions", "/responses"]),
-                Ok(Route::Responses),
+                Ok(None),
             ),
             (
                 json!([]),
@@ -258,33 +246,42 @@ mod tests {
                 select_route(Some(&catalog), "CODEX"),
                 expected.map_err(str::to_owned)
             );
-            assert_eq!(select_route(Some(&catalog), "codex"), Ok(Route::Responses));
+            assert_eq!(select_route(Some(&catalog), "codex"), Ok(None));
         }
         let catalog = json!({"data":[{"id":"codex"},{"id":"chat"}]});
-        assert_eq!(select_route(Some(&catalog), "codex"), Ok(Route::Responses));
-        assert_eq!(select_route(Some(&catalog), "chat"), Ok(Route::Chat));
-        assert_eq!(select_route(None, "Some-CoDeX-model"), Ok(Route::Responses));
-        assert_eq!(select_route(None, "unknown"), Ok(Route::Chat));
-        let duplicates = json!({"data":[{"id":"x"},{"id":"x"}]});
-        assert!(select_route(Some(&duplicates), "x").is_err());
+        assert_eq!(select_route(Some(&catalog), "codex"), Ok(None));
+        assert_eq!(select_route(Some(&catalog), "chat"), Ok(None));
+        assert_eq!(select_route(None, "Some-CoDeX-model"), Ok(None));
+        assert_eq!(select_route(None, "unknown"), Ok(None));
     }
 
     #[test]
-    fn dual_endpoints_and_fallback_match_rig_selector() {
+    fn dual_endpoints_and_fallback_defer_to_rig_independent_of_model() {
         for model in ["codex", "CoDeX-new", "CODEX", "ordinary", "Codéx"] {
-            let client = client("key", "https://route.test", SequencedHttpClient::new([]));
-            let expected = match client.completion(model).wire {
-                rig_core::providers::openai::wire::OpenAiWire::Responses(_) => Route::Responses,
-                rig_core::providers::openai::wire::OpenAiWire::Chat(_) => Route::Chat,
-            };
-            assert_eq!(legacy_route(model), expected);
+            assert_eq!(select_route(None, model), Ok(None));
+            assert_eq!(select_route(Some(&json!({"data":[]})), model), Ok(None));
+            let catalog = json!({"data":[{"id":model}]});
+            assert_eq!(select_route(Some(&catalog), model), Ok(None));
             for endpoints in [
                 json!(["/responses", "/chat/completions"]),
                 json!(["/chat/completions", "/responses"]),
             ] {
                 let catalog = json!({"data":[{"id":model, "supported_endpoints":endpoints}]});
-                assert_eq!(select_route(Some(&catalog), model), Ok(expected));
+                assert_eq!(select_route(Some(&catalog), model), Ok(None));
             }
+        }
+    }
+
+    #[test]
+    fn duplicate_identical_endpoint_entries_are_accepted() {
+        for (endpoints, expected) in [
+            (json!(["/responses"]), Some(Route::Responses)),
+            (json!(["/chat/completions"]), Some(Route::Chat)),
+            (json!(["/responses", "/chat/completions"]), None),
+        ] {
+            let entry = json!({"id":"x", "supported_endpoints":endpoints});
+            let catalog = json!({"data":[entry.clone(), entry]});
+            assert_eq!(select_route(Some(&catalog), "x"), Ok(expected));
         }
     }
 
@@ -298,11 +295,11 @@ mod tests {
         let mut cache = Cache::default();
         assert_eq!(
             select_route(cache.catalog(&a).await.as_ref().ok(), "a"),
-            Ok(Route::Responses)
+            Ok(Some(Route::Responses))
         );
         assert_eq!(
             select_route(cache.catalog(&b).await.as_ref().ok(), "codex"),
-            Ok(Route::Chat)
+            Ok(Some(Route::Chat))
         );
         assert_eq!(mock.requests().len(), 1);
         let request = &mock.requests()[0];
@@ -345,7 +342,7 @@ mod tests {
             assert!(!error.contains("secret"));
             assert_eq!(cache.catalog(&client).await.unwrap_err(), error);
             assert_eq!(mock.requests().len(), 1);
-            assert_eq!(select_route(None, "codex"), Ok(Route::Responses));
+            assert_eq!(select_route(None, "codex"), Ok(None));
             cache
                 .entries
                 .values_mut()
@@ -363,19 +360,19 @@ mod tests {
         let client = client("override-account", "https://override.test", mock.clone());
         assert_eq!(
             resolve_route(&client, "codex", Some(Route::Chat)).await,
-            Ok(Route::Chat)
+            Ok(Some(Route::Chat))
         );
         assert!(mock.requests().is_empty());
         assert!(resolve_route(&client, "codex", None).await.is_err());
         assert_eq!(
             resolve_route(&client, "codex", Some(Route::Responses)).await,
-            Ok(Route::Responses)
+            Ok(Some(Route::Responses))
         );
         assert_eq!(mock.requests().len(), 1);
     }
 
     #[tokio::test]
-    async fn concurrent_resolvers_share_failure_and_return_concrete_legacy_routes() {
+    async fn concurrent_resolvers_share_failure_and_defer_to_rig() {
         let mock = SequencedHttpClient::new([MockHttpResponse::error(
             http::StatusCode::SERVICE_UNAVAILABLE,
             "secret-provider-diagnostic",
@@ -390,8 +387,8 @@ mod tests {
             resolve_route(&a, "CoDeX-new", None),
             resolve_route(&b, "ordinary", None),
         );
-        assert_eq!(responses, Ok(Route::Responses));
-        assert_eq!(chat, Ok(Route::Chat));
+        assert_eq!(responses, Ok(None));
+        assert_eq!(chat, Ok(None));
         assert_eq!(mock.requests().len(), 1);
     }
 
@@ -403,11 +400,11 @@ mod tests {
         let client = client("fallback-account", "https://fallback.test", mock.clone());
         assert_eq!(
             resolve_route(&client, "codex-missing", None).await,
-            Ok(Route::Responses)
+            Ok(None)
         );
         assert_eq!(
             resolve_route(&client, "absent", None).await,
-            Ok(Route::Chat)
+            Ok(None)
         );
         assert!(resolve_route(&client, "ordinary-empty", None)
             .await
