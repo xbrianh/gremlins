@@ -187,6 +187,11 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// History policy for a selected Task model, including route-dependent backends.
+    async fn preserve_reasoning(&self, _spec: &str) -> Result<bool, ClientError> {
+        Ok(matches!(self.name(), "azure-openai" | "anthropic"))
+    }
+
     /// Build a model from a provider-raw spec string, possibly awaiting
     /// credentials. `Ok(None)` means the spec is unsupported; failure to build
     /// a supported model is an error.
