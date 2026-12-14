@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::clients::path_context::PathContext;
 use crate::clients::tools::{self, AgentLoopRuntime};
 use crate::events::EventContext;
+use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
@@ -163,14 +164,17 @@ fn make_task_runner_at_depth(
                         return tools::ToolOutcome::text(format!("Task error: {reason}"));
                     }
                 };
-                let selected_provider = match selected_spec.as_deref() {
-                    Some(_) => selected
-                        .backend
-                        .as_ref()
-                        .map(|backend| backend.name().to_owned())
-                        .unwrap_or_default(),
-                    None => provider,
-                };
+                let selected_provider = selected
+                    .backend
+                    .as_ref()
+                    .map(|backend| backend.name().to_owned())
+                    .or_else(|| {
+                        selected_spec
+                            .as_deref()
+                            .and_then(|spec| ModelURI::parse(spec).ok())
+                            .map(|uri| uri.provider().to_owned())
+                    })
+                    .unwrap_or(provider);
                 let selected_model = selected.model.clone();
                 let selected_temperature = selected.temperature;
                 let selected_max_tokens = selected.max_tokens;

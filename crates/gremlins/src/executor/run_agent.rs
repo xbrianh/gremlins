@@ -777,6 +777,8 @@ mod bail_tests;
 
 #[cfg(test)]
 mod tests {
+    #[path = "cache_lifetime_tests.rs"]
+    mod cache_lifetime;
     #[path = "fixtures_tests.rs"]
     mod fixtures;
     use super::*;

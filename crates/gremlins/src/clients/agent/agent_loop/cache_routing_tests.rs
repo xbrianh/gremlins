@@ -206,6 +206,80 @@ async fn selected_backend_provider_replaces_fallback_for_child_and_its_fork() {
     assert!(requests.iter().all(|r| r.options.cache_key.is_none()));
 }
 
+async fn assert_backendless_spec_override(
+    parent_provider: &'static str,
+    spec: &str,
+    child_supports_cache: bool,
+) {
+    let mut fixture = LoopFixture::new();
+    let conversation = Box::new(StandardConversation::new("work", false, None, None));
+    let expected_parent = conversation.prompt_cache_key().to_owned();
+    fixture.conversation(conversation);
+    let child = named_mock(
+        "child-model",
+        [
+            scripted_turn([task_call("fork", "Fork", "nested fork")]),
+            reply_turn("fork finished", "done"),
+            reply_turn("child finished", "done"),
+        ],
+    );
+    fixture.task_models(TaskModelSelector::new(
+        HashMap::from([(TaskKind::Scout, spec.to_owned())]),
+        sync_factory({
+            let child = child.clone();
+            move |_| Ok(task_model(&child, None, None))
+        }),
+    ));
+    fixture.script([
+        scripted_turn([task_call("child", "Scout", "inspect")]),
+        reply_turn("parent finished", "done"),
+    ]);
+    let mut opts = loop_opts(None);
+    opts.provider = parent_provider;
+    fixture.run_with_opts("delegate", opts).await;
+    let parent_requests = fixture.model.requests();
+    assert_eq!(parent_requests.len(), 2);
+    if parent_provider == "openai" {
+        assert_eq!(stable_key(&parent_requests, 2), expected_parent);
+    } else {
+        assert!(parent_requests
+            .iter()
+            .all(|r| r.options.cache_key.is_none()));
+    }
+    let requests = child.requests();
+    assert_eq!(requests.len(), 3);
+    if child_supports_cache {
+        let child_key = stable_key(&[requests[0].clone(), requests[2].clone()], 2);
+        let fork_key = stable_key(&requests[1..2], 1);
+        assert_eq!(
+            HashSet::from([expected_parent, child_key, fork_key]).len(),
+            3
+        );
+    } else {
+        assert!(requests.iter().all(|r| r.options.cache_key.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn backendless_supported_spec_override_keys_child_and_nested_fork() {
+    for spec in ["xai/child", "model://openai/org/child?temperature=0.2"] {
+        assert_backendless_spec_override("anthropic", spec, true).await;
+    }
+}
+
+#[tokio::test]
+async fn backendless_unsupported_spec_override_does_not_key_child_or_nested_fork() {
+    for spec in ["anthropic/child", "model://anthropic/child?temperature=0.2"] {
+        assert_backendless_spec_override("openai", spec, false).await;
+    }
+}
+
+#[tokio::test]
+async fn backendless_opaque_spec_inherits_parent_provider_through_nested_fork() {
+    assert_backendless_spec_override("openai", "mock-child", true).await;
+    assert_backendless_spec_override("anthropic", "mock-child", false).await;
+}
+
 async fn assert_provider_override(parent_provider: &'static str, child_provider: &'static str) {
     let mut fixture = LoopFixture::new();
     let conversation = conversation(parent_provider);

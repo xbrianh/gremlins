@@ -176,6 +176,29 @@ pub(crate) fn build_openai_client(
         .connect(http_client))
 }
 
+#[cfg(test)]
+pub(crate) fn with_test_http_client<T>(
+    api_key: &str,
+    base_url: &str,
+    http: DynHttpClient,
+    build: impl FnOnce() -> T,
+) -> T {
+    struct Remove((String, String));
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            http_client_pool().lock().unwrap().remove(&self.0);
+        }
+    }
+    let key = (base_url.to_owned(), api_key.to_owned());
+    assert!(http_client_pool()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), http)
+        .is_none());
+    let _remove = Remove(key);
+    build()
+}
+
 // ── shared helpers ───────────────────────────────────────────────────────
 
 /// Resolve raw client params for an OpenAI-protocol backend.
@@ -315,6 +338,12 @@ pub(crate) fn make_model(
         None
     }
 }
+
+#[cfg(test)]
+#[path = "openai_protocol_route_tests.rs"]
+mod route_tests;
+#[cfg(test)]
+pub(crate) use route_tests::assert_registered_cache_key_routes;
 
 // ── tests ────────────────────────────────────────────────────────────────
 

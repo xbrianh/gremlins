@@ -56,6 +56,14 @@ impl ResolvedRequestContext {
 
     pub(crate) fn resolve_prompt_cache_key(&mut self, conversation_key: &str) {
         self.prompt_cache_key = if matches!(self.provider.as_str(), "chatgpt" | "openai" | "xai") {
+            if let Some(extra) = self.extra.as_mut().and_then(Value::as_object_mut) {
+                if extra
+                    .get("prompt_cache_key")
+                    .is_some_and(|key| !key.is_string())
+                {
+                    extra.remove("prompt_cache_key");
+                }
+            }
             self.extra
                 .as_ref()
                 .and_then(|extra| extra.get("prompt_cache_key"))
@@ -208,7 +216,18 @@ mod prompt_cache_tests {
                     "provider={}, extra={extra:?}",
                     entry.name,
                 );
-                assert_eq!(context.extra, extra, "raw parameters must not be consumed");
+                let mut expected_extra = extra;
+                if supports_cache {
+                    if let Some(extra) = expected_extra.as_mut().and_then(Value::as_object_mut) {
+                        if extra
+                            .get("prompt_cache_key")
+                            .is_some_and(|key| !key.is_string())
+                        {
+                            extra.remove("prompt_cache_key");
+                        }
+                    }
+                }
+                assert_eq!(context.extra, expected_extra);
                 assert_eq!(
                     context.request(vec![]).options.cache_key,
                     context.prompt_cache_key
@@ -221,6 +240,33 @@ mod prompt_cache_tests {
             let mut context = context(provider, Some(json!({"prompt_cache_key": "explicit"})));
             context.resolve_prompt_cache_key("conversation-key");
             assert!(context.prompt_cache_key.is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_raw_keys_are_removed_without_changing_unrelated_options() {
+        for provider in ["chatgpt", "openai", "xai"] {
+            for malformed in [json!(42), Value::Null, json!(false), json!([]), json!({})] {
+                let mut context = context(
+                    provider,
+                    Some(json!({"prompt_cache_key": malformed, "parallel_tool_calls": false})),
+                );
+                context.resolve_prompt_cache_key("conversation-key");
+                let request = context.request(vec![Message::user("next turn")]);
+                assert_eq!(
+                    request.options.cache_key.as_deref(),
+                    Some("conversation-key")
+                );
+                assert_eq!(
+                    request.additional_params,
+                    Some(json!({"parallel_tool_calls": false}))
+                );
+                context.resolve_prompt_cache_key("conversation-key");
+                assert_eq!(
+                    context.request(vec![]).additional_params,
+                    request.additional_params
+                );
+            }
         }
     }
 
@@ -266,8 +312,13 @@ mod prompt_cache_tests {
         }
     }
 
+    #[tokio::test]
+    async fn production_openai_and_xai_routes_encode_context_cache_key() {
+        crate::clients::openai_protocol::assert_registered_cache_key_routes().await;
+    }
+
     #[test]
-    fn production_openai_and_xai_routes_encode_context_cache_key() {
+    fn restored_openai_and_xai_context_encodes_cache_key() {
         for (provider, dialect, base, path) in [
             (
                 "openai",
