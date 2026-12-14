@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod model_tests;
 
+mod activity;
 mod executions;
 mod models;
 mod tasks;
@@ -195,6 +196,7 @@ pub(crate) struct StageTree {
     pub(crate) usage: UsageRefresh,
     usage_cache: view::UsageCache,
     cached_row_scopes: RowScopes,
+    activity_cache: activity::ActivityCache,
 }
 
 impl StageTree {
@@ -225,6 +227,7 @@ impl StageTree {
             wants_tries: false,
             usage: UsageRefresh::default(),
             usage_cache: view::UsageCache::default(),
+            activity_cache: activity::ActivityCache::default(),
             cached_row_scopes: vec![(RowKey::Root, vec![CorrId::new().with_run(run_id.as_str())])],
         }
     }
@@ -603,7 +606,12 @@ impl StageTree {
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.key == key) {
             if overwrite || row.status == Status::Pending {
+                let activity_changed = matches!(row.key, RowKey::Stage(_) | RowKey::Child(_))
+                    && (row.status == Status::Running) != (status == Status::Running);
                 row.status = status;
+                if activity_changed {
+                    self.refresh_activity();
+                }
             }
         } else if let RowKey::Child(run) = &key {
             let Some(parent) = self.child_parent(run) else {
@@ -682,6 +690,7 @@ impl StageTree {
     fn structure_changed(&mut self) {
         self.rebuild_execution_rows();
         self.rebuild_connectors();
+        self.refresh_activity();
         self.request_usage();
     }
 

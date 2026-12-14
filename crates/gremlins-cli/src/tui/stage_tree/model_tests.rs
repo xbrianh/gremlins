@@ -58,7 +58,7 @@ fn rendered(tree: &StageTree, width: u16) -> Vec<String> {
     let app = App::new();
     let mut ctx = render_context(&app, "0");
     ctx.watch_tree = Some(tree);
-    let area = Rect::new(0, 0, width, tree.rows.len() as u16);
+    let area = Rect::new(0, 0, width, tree.rows.len() as u16 + 1);
     let mut buf = Buffer::empty(area);
     view::render(area, &mut buf, &ctx);
     (0..area.height)
@@ -72,7 +72,7 @@ fn stage_line(tree: &StageTree) -> String {
         .iter()
         .position(|row| row.key == RowKey::Stage("work".into()))
         .unwrap();
-    rendered(tree, 120)[index].clone()
+    rendered(tree, 240)[index + 1].clone()
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn persisted_records_seed_the_same_labels_as_live_records() {
         assert_eq!(fresh.rows, live.rows);
         assert_eq!(rendered(&fresh, 120), rendered(&live, 120));
         assert!(stage_line(&fresh).contains("work (provider/latest)"));
-        let lines = rendered(&fresh, 160);
+        let lines = rendered(&fresh, 240);
         assert!(lines
             .iter()
             .any(|line| line.contains("Scout scout (openrouter/vendor/model?temperature=0)")));
@@ -237,7 +237,7 @@ fn task_models_before_definition_survive_completion_and_older_seed() {
             .rows
             .iter()
             .any(|row| row.name == "Scout unknown" && row.status == Status::Done));
-        assert!(rendered(&tree, 160)
+        assert!(rendered(&tree, 240)
             .iter()
             .any(|line| line.contains("Scout scout (openrouter/vendor/model?temperature=0)")));
         let narrow = rendered(&tree, 38);
@@ -297,10 +297,11 @@ fn task_models_stay_local_and_rendered_usage_columns_remain_aligned() {
         })
         .collect::<Vec<_>>();
     tree.apply_usage(1, totals);
-    for width in [120, 38] {
-        let lines = rendered(&tree, width);
+    for width in [240, 38] {
+        let rendered = rendered(&tree, width);
+        let lines = &rendered[1..];
         let usage_column = lines[0][..lines[0].find("123").unwrap()].width();
-        for (row, line) in tree.rows.iter().zip(&lines) {
+        for (row, line) in tree.rows.iter().zip(lines) {
             let column = line[..line.find("123").unwrap()].width();
             assert_eq!(column, usage_column, "{line}");
             match &row.key {
@@ -309,7 +310,7 @@ fn task_models_stay_local_and_rendered_usage_columns_remain_aligned() {
                 _ => {}
             }
         }
-        if width == 120 {
+        if width == 240 {
             assert!(lines
                 .iter()
                 .any(|line| line.contains("Scout child (delegate)")));

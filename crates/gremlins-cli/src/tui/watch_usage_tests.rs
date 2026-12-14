@@ -637,16 +637,17 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     assert_eq!(listing.view.usage, committed);
     f.apply(snapshot);
 
-    let rows = rendered_usage(&f.app, 160);
-    let root = rows.iter().find(|row| row.contains(&id)).unwrap();
-    let root_cells = ["1,000", "36", "26%", "4", "$0.2500"];
+    let rows = rendered_usage(&f.app, 320);
+    // The pinned header precedes the root; narrow names may omit the full run ID.
+    let root = &rows[1];
+    let root_cells = ["1,000", "36", "26%", "4", "$0.2500", "260", "-", "5"];
     assert!(
         root.split('◆')
             .next()
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>()
-            .windows(5)
+            .windows(8)
             .any(|cells| cells == root_cells),
         "{rows:?}"
     );
@@ -654,21 +655,19 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     assert!(
         task.split_whitespace()
             .collect::<Vec<_>>()
-            .windows(5)
-            .any(|cells| cells == ["900", "24", "20%", "3", "$0.1250"]),
+            .windows(8)
+            .any(|cells| cells == ["900", "24", "20%", "3", "$0.1250", "180", "-", "3"]),
         "{rows:?}"
     );
 
     // Widths lose usage columns from the right, never the inclusive input total.
     for width in [120, 80, 60, 50, 40, 36] {
         let rows = rendered_usage(&f.app, width);
+        // The side-pane marker is on the header, not on each data row.
+        let tree_width = rows[0].chars().position(|ch| ch == '◆').unwrap();
+        let root: String = rows[1].chars().take(tree_width).collect();
         assert!(
-            rows[0]
-                .split('◆')
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .any(|cell| cell == "1,000"),
+            root.split_whitespace().any(|cell| cell == "1,000"),
             "width {width}: {rows:?}"
         );
     }
@@ -741,14 +740,15 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
     assert_eq!(f.tokens(stage("inspect")), Some(12900));
     assert_eq!(f.tokens(stage("inspect.fork")), Some(900));
 
-    let mut live = LiveArea::with_backend(TestBackend::new(120, 40), 120, 40);
+    // Render wide enough to retain all eight usage columns in the tree pane.
+    let mut live = LiveArea::with_backend(TestBackend::new(320, 40), 320, 40);
     live.show_runs();
     screen_app::compose(&mut live, &f.app, None).unwrap();
     let rows: Vec<String> = live
         .backend()
         .buffer()
         .content
-        .chunks(120)
+        .chunks(320)
         .map(|row| row.iter().map(|cell| cell.symbol()).collect())
         .collect();
     let shell = rows.iter().find(|row| row.contains("shell")).unwrap();
@@ -756,21 +756,19 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
         shell
             .split_whitespace()
             .rev()
-            .take(5)
+            .take(8)
             .all(|cell| cell == "-"),
         "{shell}"
     );
     assert!(rows.iter().any(|row| row.contains("12,900")), "{rows:?}");
-    let root = rows
-        .iter()
-        .find(|row| row.contains(&id) && row.contains("$0.3750"))
-        .unwrap();
+    // Row zero is the pinned header, row one is the inclusive root total.
+    let root = &rows[1];
     let tree_cells = root.split('◆').next().unwrap();
     let cells = tree_cells.split_whitespace().collect::<Vec<_>>();
     assert!(
         cells
-            .windows(5)
-            .any(|cells| cells == ["12,900", "30", "-", "3", "$0.3750"]),
+            .windows(8)
+            .any(|cells| cells == ["12,900", "30", "-", "3", "$0.3750", "-", "-", "-"]),
         "{root}"
     );
 }

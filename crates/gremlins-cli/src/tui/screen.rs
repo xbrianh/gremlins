@@ -1785,12 +1785,117 @@ mod tests {
         let area = Rect::new(0, 0, 40, 8);
         let mut buf = Buffer::empty(area);
         RunsView::new().render(area, &mut buf, &ctx);
-        let left = (0..20).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+        let header = (0..20).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+        assert!(header.contains("Run / stage"), "{header}");
+        let left = (0..20).map(|x| buf[(x, 1)].symbol()).collect::<String>();
         assert!(left.contains('◈'), "{left}");
         let text = dump_buffer(&buf);
         assert!(!text.contains("TOKENS IN"));
         assert!(!text.contains("g r e m l i n s"));
         assert!(!text.contains("STATUS"));
+    }
+
+    fn scrolling_tree() -> crate::tui::stage_tree::StageTree {
+        use crate::tui::stage_tree::{RowKey, RowKind, StageKind, StageRow, StageTree, Status};
+        let mut tree = StageTree::new("root".into());
+        for index in 0..10 {
+            let name = format!("stage{index}");
+            tree.rows.push(StageRow {
+                key: RowKey::Stage(name.clone()),
+                connectors: vec![],
+                path: name.clone(),
+                name,
+                kind: RowKind::Stage(StageKind::Exec),
+                depth: 1,
+                status: Status::Pending,
+            });
+        }
+        tree.cursor = RowKey::Stage("stage9".into());
+        tree
+    }
+
+    fn paint_tree_layout(split: bool, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+        let mut view = RunsView::new();
+        if split {
+            view.render(area, buf, ctx);
+        } else {
+            view.render_stage_tree(area, buf, ctx);
+        }
+    }
+
+    #[test]
+    fn tree_layouts_pin_headers_and_keep_last_selection_visible_at_small_heights() {
+        let app = App::new();
+        let tree = scrolling_tree();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        ctx.watch_following = Some("root");
+        for split in [false, true] {
+            for height in [4, 2, 1, 0] {
+                let pane_width = 240;
+                let area = Rect::new(3, 2, pane_width * if split { 2 } else { 1 }, height);
+                let mut buf = Buffer::empty(Rect::new(0, 0, 490, 8));
+                put_line(&mut buf, 7, "untouched");
+                let before = buf.clone();
+                paint_tree_layout(split, area, &mut buf, &ctx);
+                if height == 0 {
+                    assert_eq!(buf, before);
+                    continue;
+                }
+                let row = |y| {
+                    (area.x..area.x + pane_width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                };
+                if height > 1 {
+                    let header = row(area.y);
+                    for label in [
+                        "Run / stage",
+                        "Input",
+                        "Output",
+                        "Cached input %",
+                        "Turns",
+                        "Cost",
+                        "Cached input",
+                        "Cache creation",
+                        "Reasoning",
+                        "Activity",
+                    ] {
+                        assert!(header.contains(label), "{header}");
+                    }
+                    assert!(!row(area.y + 1).contains("root"));
+                } else {
+                    assert!(!row(area.y).contains("Run / stage"));
+                }
+                let last = area.y + height - 1;
+                assert!(row(last).contains("stage9"), "{}", row(last));
+                assert!(buf[(area.x, last)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED));
+                assert_eq!(buf[(0, 7)], before[(0, 7)]);
+            }
+        }
+    }
+
+    #[test]
+    fn tree_usage_labels_follow_pane_width_not_terminal_width() {
+        let app = App::new();
+        let tree = scrolling_tree();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        ctx.watch_following = Some("root");
+        for split in [false, true] {
+            let area = Rect::new(5, 2, if split { 76 } else { 38 }, 4);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 240, 8));
+            paint_tree_layout(split, area, &mut buf, &ctx);
+            let header = (5..43).map(|x| buf[(x, 2)].symbol()).collect::<String>();
+            assert_eq!(
+                header.split_whitespace().collect::<Vec<_>>(),
+                ["Run", "/", "stage", "Input", "Output"]
+            );
+            let selected = (5..43).map(|x| buf[(x, 5)].symbol()).collect::<String>();
+            assert!(selected.contains("stage9"), "{selected}");
+        }
     }
 
     #[test]
