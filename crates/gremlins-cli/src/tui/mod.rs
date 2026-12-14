@@ -1004,12 +1004,9 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
         view.watch_pending = false;
     } else if matches!(kind, "transport_error" | "error") {
         view.watch_pending = false;
-        let reason = frame["message"]
-            .as_str()
-            .or_else(|| frame["reason"].as_str())
-            .unwrap_or("watch disconnected");
+        let reason = stream_pane::connection_error(frame);
         app.watch_follow_error = Some(reason.to_owned());
-        live_area.push_watch_line(format!("error: {reason}"));
+        live_area.push_watch_notice(reason);
         return;
     } else if view.watch_pending {
         return;
@@ -2766,6 +2763,77 @@ mod attachment_tests {
         for index in 0..N {
             let line = format!("batch line {index:02}");
             assert!(!rendered.contains(&line), "{rendered}");
+        }
+    }
+
+    fn active_watch_fixture() -> (App, TestArea) {
+        let (mut app, mut live, _, _) = passive_fixture();
+        app.show_runs();
+        live.show_runs();
+        app.watch_following = Some("run".to_owned());
+        app.watch_tree = Some(stage_tree::StageTree::new("run".to_owned()));
+        live.runs_view_mut().unwrap().watch_pending = true;
+        (app, live)
+    }
+
+    #[test]
+    fn active_watch_subscription_errors_render_readable_notices() {
+        for kind in ["error", "transport_error"] {
+            for (fields, expected) in [
+                (
+                    serde_json::json!({"message":"message wins", "reason":"unused reason", "text":"unused text"}),
+                    "message wins",
+                ),
+                (
+                    serde_json::json!({"message":" \t", "reason":"reason wins", "text":"unused text"}),
+                    "reason wins",
+                ),
+                (serde_json::json!({"reason":"reason only"}), "reason only"),
+                (
+                    serde_json::json!({"message":"", "reason":" \n", "text":"text wins"}),
+                    "text wins",
+                ),
+                (serde_json::json!({"text":"text only"}), "text only"),
+                (
+                    serde_json::json!({"message":" ", "reason":"\t", "text":"\n"}),
+                    "Watch connection error.",
+                ),
+                (serde_json::json!({}), "Watch connection error."),
+                (
+                    serde_json::json!({"message":null, "reason":42, "text":false}),
+                    "Watch connection error.",
+                ),
+            ] {
+                let (mut app, mut live) = active_watch_fixture();
+                let mut frame = fields;
+                frame["type"] = serde_json::json!(kind);
+                frame["raw_marker"] = serde_json::json!("unrendered payload");
+                apply_watch_frame(&mut app, &mut live, &frame, 7, &Some(7));
+                assert!(!live.runs_view_mut().unwrap().watch_pending, "{frame}");
+                assert_eq!(app.watch_follow_error.as_deref(), Some(expected), "{frame}");
+                assert_eq!(app.watch_following.as_deref(), Some("run"));
+                let rendered = rendered_attachment(&mut live, &app);
+                assert!(rendered.contains(expected), "{frame}: {rendered}");
+                assert!(rendered.contains("stream error"), "{rendered}");
+                for raw in [
+                    "raw_marker",
+                    "unrendered payload",
+                    "\"type\"",
+                    "unused reason",
+                    "unused text",
+                ] {
+                    assert!(!rendered.contains(raw), "{frame}: {rendered}");
+                }
+                assert!(!rendered.contains(&frame.to_string()), "{rendered}");
+
+                // Remove the status diagnostic so this checks the retained pane
+                // notice independently, rather than finding the status text.
+                app.watch_follow_error = None;
+                let pane = rendered_attachment(&mut live, &app);
+                assert!(pane.contains(expected), "{frame}: {pane}");
+                assert!(!pane.contains("raw_marker"), "{pane}");
+                assert!(!pane.contains(&frame.to_string()), "{pane}");
+            }
         }
     }
 

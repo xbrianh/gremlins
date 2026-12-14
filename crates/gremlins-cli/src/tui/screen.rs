@@ -894,6 +894,13 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
+    /// Append a local notice without interpreting its text as a wire frame.
+    pub fn push_watch_notice(&mut self, text: &str) {
+        if let Some(view) = self.runs_view_mut() {
+            view.stream_pane.push_notice(text);
+        }
+    }
+
     /// Clear the watch stream pane's log buffer.
     pub fn clear_watch_stream(&mut self) {
         if let Some(w) = self.runs_view_mut() {
@@ -3385,7 +3392,7 @@ mod tests {
     }
 
     #[test]
-    fn error_notices_keep_invocation_state_and_raw_rendering() {
+    fn error_notices_keep_invocation_state_and_readable_rendering() {
         for kind in ["error", "transport_error"] {
             for text in [None, Some("diagnostic text")] {
                 let (mut live, mut app) = setup_watch_test(120, 20, "running");
@@ -3411,7 +3418,7 @@ mod tests {
                 assert_eq!(view.stream_pane.stream_tail_kind, None);
                 assert_eq!(
                     view.stream_pane.stream_lines.back(),
-                    Some(&StreamEntry::new(StreamKind::Raw, text.unwrap_or(&line)))
+                    Some(&StreamEntry::new(StreamKind::Notice, "connection changed"))
                 );
                 push_invocation_stream(view, "a", "stream_chunk", "after");
                 push_invocation_stream(view, "a", "done", "beforeafter");
@@ -4606,13 +4613,9 @@ Buffer:
             push_invocation_stream(&mut view, "a", "stream_chunk", "after");
             assert_eq!(stream_texts(&view), vec!["before", "after"]);
             let retained = &view.stream_pane.stream_lines[1];
-            let display_kind = match kind {
-                "error" | "transport_error" => StreamKind::Raw,
-                _ => StreamKind::Notice,
-            };
-            assert_eq!(retained.kind, display_kind);
-            if display_kind == StreamKind::Raw {
-                assert_eq!(retained.text, notice.to_string());
+            assert_eq!(retained.kind, StreamKind::Notice);
+            if matches!(kind, "error" | "transport_error") {
+                assert_eq!(retained.text, "connection changed");
             } else if kind == "lagged" {
                 assert_eq!(retained.text, "[stream discontinuity: skipped 0 events]");
             } else {

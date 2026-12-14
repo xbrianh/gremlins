@@ -121,6 +121,11 @@ impl LogRecord {
         text::render_text_lines(self, owner)
     }
 
+    /// The readable event body, without timestamp or correlation labels.
+    pub fn text_body(&self) -> Option<std::borrow::Cow<'_, str>> {
+        text::text_body(self)
+    }
+
     /// Encode an event as compact JSON, without a trailing newline.
     pub fn encode(event: &DispatchEvent<EventKind>) -> serde_json::Result<String> {
         serde_json::to_string(&LogRecordRef::from(event))

@@ -3,7 +3,12 @@ use crate::daemon_client::{Format, LogFollow};
 use gremlins::events::CorrId;
 use tokio::sync::mpsc;
 
-use super::{app::App, screen::LiveArea, stage_tree::RowKey, stream_pane::WATCH_STREAM_MAX_LINES};
+use super::{
+    app::App,
+    screen::LiveArea,
+    stage_tree::RowKey,
+    stream_pane::{watch_record_visible, WATCH_STREAM_MAX_LINES},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection {
@@ -14,14 +19,11 @@ struct Selection {
 impl Selection {
     fn start(&self) -> Result<(LogFollow, Vec<String>), String> {
         let tail = Some(WATCH_STREAM_MAX_LINES);
-        match &self.row {
+        let (filter, exact_run) = match &self.row {
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
             // bounded tail, so child records cannot crowd out the stage's own.
-            RowKey::Stage(path) => LogFollow::start_scoped(
-                &self.run,
-                tail,
-                Format::Json,
+            RowKey::Stage(path) => (
                 CorrId::new()
                     .with_run(self.run.as_str())
                     .with_stage(path.as_str()),
@@ -31,10 +33,7 @@ impl Selection {
                 path,
                 stage_run_id,
                 task,
-            } => LogFollow::start_scoped(
-                &self.run,
-                tail,
-                Format::Json,
+            } => (
                 CorrId::new()
                     .with_run(self.run.as_str())
                     .with_stage(path.as_str())
@@ -42,25 +41,32 @@ impl Selection {
                     .with_task(task.as_str()),
                 true,
             ),
-            RowKey::Child(id) => LogFollow::start_scoped(
-                &self.run,
-                tail,
-                Format::Json,
-                CorrId::new().with_run(id.as_str()),
-                false,
-            ),
-            RowKey::Execution { path, stage_run_id } => LogFollow::start_scoped(
-                &self.run,
-                tail,
-                Format::Json,
+            RowKey::Child(id) => (CorrId::new().with_run(id.as_str()), false),
+            RowKey::Execution { path, stage_run_id } => (
                 CorrId::new()
                     .with_run(self.run.as_str())
                     .with_stage(path.as_str())
                     .with_stage_run_id(stage_run_id.as_str()),
                 true,
             ),
-            RowKey::Root => LogFollow::start(&self.run, tail, Format::Json, None),
-        }
+            RowKey::Root => {
+                return LogFollow::start_admitted(
+                    &self.run,
+                    tail,
+                    Format::Json,
+                    None,
+                    watch_record_visible,
+                );
+            }
+        };
+        LogFollow::start_scoped_admitted(
+            &self.run,
+            tail,
+            Format::Json,
+            filter,
+            exact_run,
+            watch_record_visible,
+        )
     }
 }
 
@@ -443,6 +449,112 @@ mod tests {
             );
             assert!(child_follow.tick().lines.is_empty());
         });
+    }
+
+    fn hidden_records(corr: &CorrId) -> Vec<String> {
+        let usage = json!({
+            "request_id":"request", "request_kind":"", "provider":"test",
+            "model":"test", "agent_id":"agent", "reported":true,
+            "completed":true, "raw":null, "usage":gremlins::events::UsageStats::default()
+        });
+        [
+            json!({"type":"token_usage", "last_prompt_tokens":42}),
+            json!({"type":"model_call_usage", "usage":usage}),
+            json!({"type":"reported_aggregate", "usage":usage}),
+            json!({"type":"usage_committed", "revision":1,
+                "usage":gremlins::usage::RunUsage::default()}),
+        ]
+        .into_iter()
+        .map(|event| {
+            let value = json!({"ts":1,"seq":1,"corr_id":corr.to_string(),"event":event});
+            serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn sandbox_accounting_admission_precedes_watch_retention_and_follow() {
+        sandbox(
+            "sandbox_accounting_admission_precedes_watch_retention_and_follow",
+            || {
+                for row in [
+                    RowKey::Root,
+                    RowKey::Child(CHILD_RUN.into()),
+                    RowKey::Stage("inspect".into()),
+                    RowKey::Execution {
+                        path: "inspect".into(),
+                        stage_run_id: "exec".into(),
+                    },
+                    RowKey::Task {
+                        path: "inspect".into(),
+                        stage_run_id: "exec".into(),
+                        task: "review".into(),
+                    },
+                ] {
+                    let run = if matches!(row, RowKey::Child(_)) {
+                        CHILD_RUN
+                    } else {
+                        "R"
+                    };
+                    let corr = CorrId::new()
+                        .with_run(run)
+                        .with_stage("inspect")
+                        .with_stage_run_id("exec")
+                        .with_task("review");
+                    let visible = |text: &str| {
+                        let mut decoded = LogRecord::decode(&record(run, "inspect", text)).unwrap();
+                        decoded.corr_id = corr.clone();
+                        serde_json::to_string(&decoded).unwrap()
+                    };
+                    let initial = visible("retained-before-accounting");
+                    let hidden = hidden_records(&corr);
+                    let mut records = vec![initial.clone()];
+                    records.extend((0..WATCH_STREAM_MAX_LINES + 5).map(|i| hidden[i % 4].clone()));
+                    // Non-root selections must also continue rejecting visible out-of-scope records.
+                    let excluded = record("R", "other", "excluded-marker");
+                    if row != RowKey::Root {
+                        records.push(excluded.clone());
+                    }
+                    let path = log_fixture(&records);
+                    let selected = selection(row);
+                    let (mut follow, lines) = selected.start().unwrap();
+                    assert_eq!(lines, vec![initial], "{:?}", selected.row);
+                    let (app, mut live) = fixture();
+                    for line in lines {
+                        live.push_watch_line(line);
+                    }
+                    assert!(rendered(&app, &mut live).contains("retained-before-accounting"));
+                    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    for line in &hidden {
+                        writeln!(writer, "{line}").unwrap();
+                    }
+                    let tick = follow.tick();
+                    assert!(tick.lines.is_empty());
+                    assert!(tick.end.is_none());
+                    let appended = visible("visible-after-hidden-tick");
+                    writeln!(writer, "{appended}").unwrap();
+                    if selected.row != RowKey::Root {
+                        writeln!(writer, "{excluded}").unwrap();
+                    }
+                    let lines = follow.tick().lines;
+                    assert_eq!(lines, vec![appended]);
+                    for line in lines {
+                        live.push_watch_line(line);
+                    }
+                    let output = rendered(&app, &mut live);
+                    assert_eq!(output.matches("visible-after-hidden-tick").count(), 1);
+                    for kind in [
+                        "token_usage",
+                        "model_call_usage",
+                        "reported_aggregate",
+                        "usage_committed",
+                    ] {
+                        assert!(!output.contains(kind), "{output}");
+                    }
+                    assert!(follow.tick().lines.is_empty());
+                }
+            },
+        );
     }
 
     #[test]
