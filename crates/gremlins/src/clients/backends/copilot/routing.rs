@@ -4,7 +4,7 @@
 use std::collections::{hash_map::RandomState, HashMap};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,7 +13,7 @@ use rig_core::providers::copilot::model_listing::Models;
 use rig_core::providers::openai::OpenAI;
 use rig_core::wire::{Mode, Wire};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Route {
@@ -40,7 +40,7 @@ const DECODE_ERROR: &str = "copilot: catalog could not be decoded";
 const TRANSPORT_ERROR: &str = "copilot: catalog request failed";
 
 // Store the raw document: absent endpoints are not equivalent to an empty list.
-type Catalog = Result<Value, String>;
+type Catalog = Result<Arc<Value>, String>;
 
 struct Entry {
     fetched: Instant,
@@ -49,7 +49,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<u64, Entry>,
+    entries: Mutex<HashMap<u64, Arc<OnceCell<Entry>>>>,
     hash: RandomState,
 }
 
@@ -65,36 +65,57 @@ impl Cache {
         hash.finish()
     }
 
-    async fn catalog(&mut self, client: &OpenAI) -> Catalog {
+    async fn catalog(&self, client: &OpenAI) -> Catalog {
+        self.catalog_with(client, || fetch_catalog(client)).await
+    }
+
+    async fn catalog_with<F, Fut>(&self, client: &OpenAI, fetch: F) -> Catalog
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Catalog>,
+    {
         let key = self.key(client);
-        let now = Instant::now();
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.fetched) < TTL);
-        if let Some(entry) = self.entries.get(&key) {
-            return entry.catalog.clone();
-        }
-        let catalog = match tokio::time::timeout(REQUEST_TIMEOUT, fetch_catalog(client)).await {
-            Ok(result) => result,
-            Err(_) => Err(TRANSPORT_ERROR.into()),
-        };
-        if self.entries.len() >= MAX_ENTRIES {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.fetched)
-                .map(|(k, _)| *k)
-            {
-                self.entries.remove(&oldest);
+        let fill = {
+            let mut entries = self.entries.lock().await;
+            let now = Instant::now();
+            entries.retain(|_, fill| {
+                fill.get()
+                    .is_none_or(|entry| now.duration_since(entry.fetched) < TTL)
+            });
+            if let Some(fill) = entries.get(&key) {
+                Arc::clone(fill)
+            } else {
+                if entries.len() >= MAX_ENTRIES {
+                    // Prefer evicting a completed fill over an active request.
+                    let oldest = entries
+                        .iter()
+                        .filter_map(|(key, fill)| fill.get().map(|entry| (key, entry.fetched)))
+                        .min_by_key(|(_, fetched)| *fetched)
+                        .map(|(key, _)| *key)
+                        .or_else(|| entries.keys().next().copied());
+                    if let Some(oldest) = oldest {
+                        entries.remove(&oldest);
+                    }
+                }
+                let fill = Arc::new(OnceCell::new());
+                entries.insert(key, Arc::clone(&fill));
+                fill
             }
-        }
-        self.entries.insert(
-            key,
+        };
+        // The map lock is released before waiting on this key's shared fill.
+        fill.get_or_init(|| async {
+            let catalog = match tokio::time::timeout(REQUEST_TIMEOUT, fetch()).await {
+                Ok(result) => result,
+                Err(_) => Err(TRANSPORT_ERROR.into()),
+            };
             Entry {
                 fetched: Instant::now(),
-                catalog: catalog.clone(),
-            },
-        );
-        catalog
+                catalog,
+            }
+        })
+        .await
+        .catalog
+        .clone()
     }
 }
 
@@ -108,18 +129,12 @@ pub(super) async fn resolve_route(
     model: &str,
     override_route: Option<Route>,
 ) -> Result<Option<Route>, String> {
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    static CACHE: OnceLock<Cache> = OnceLock::new();
     if let Some(route) = override_route {
         return Ok(Some(route));
     }
-    // Serialize fills so concurrent callers share both successes and failures.
-    let catalog = CACHE
-        .get_or_init(|| Mutex::new(Cache::default()))
-        .lock()
-        .await
-        .catalog(client)
-        .await;
-    select_route(catalog.as_ref().ok(), model)
+    let catalog = CACHE.get_or_init(Cache::default).catalog(client).await;
+    select_route(catalog.as_deref().ok(), model)
 }
 
 async fn fetch_catalog(client: &OpenAI) -> Catalog {
@@ -148,7 +163,7 @@ async fn fetch_catalog(client: &OpenAI) -> Catalog {
     if !catalog.get("data").is_some_and(Value::is_array) {
         return Err(DECODE_ERROR.into());
     }
-    Ok(catalog)
+    Ok(Arc::new(catalog))
 }
 
 fn select_route(catalog: Option<&Value>, model: &str) -> Result<Option<Route>, String> {
@@ -279,13 +294,13 @@ mod tests {
         )]);
         let a = client("account", "https://cache.test", mock.clone());
         let b = client("account", "https://cache.test/", mock.clone());
-        let mut cache = Cache::default();
+        let cache = Cache::default();
         assert_eq!(
-            select_route(cache.catalog(&a).await.as_ref().ok(), "a"),
+            select_route(cache.catalog(&a).await.as_deref().ok(), "a"),
             Ok(Some(Route::Responses))
         );
         assert_eq!(
-            select_route(cache.catalog(&b).await.as_ref().ok(), "codex"),
+            select_route(cache.catalog(&b).await.as_deref().ok(), "codex"),
             Ok(Some(Route::Chat))
         );
         assert_eq!(mock.requests().len(), 1);
@@ -307,7 +322,7 @@ mod tests {
         let mut config = a.config().clone();
         config.account_id = Some("another".into());
         let d = config.connect(mock.clone());
-        let mut cache = Cache::default();
+        let cache = Cache::default();
         for client in [&a, &b, &c, &d, &a] {
             cache.catalog(client).await.unwrap();
         }
@@ -324,16 +339,15 @@ mod tests {
             let mock =
                 SequencedHttpClient::new([response, MockHttpResponse::success(r#"{"data":[]}"#)]);
             let client = client("secret-key", "https://secret.test", mock.clone());
-            let mut cache = Cache::default();
+            let cache = Cache::default();
             let error = cache.catalog(&client).await.unwrap_err();
             assert!(!error.contains("secret"));
             assert_eq!(cache.catalog(&client).await.unwrap_err(), error);
             assert_eq!(mock.requests().len(), 1);
             assert_eq!(select_route(None, "codex"), Ok(None));
-            cache
-                .entries
-                .values_mut()
-                .for_each(|e| e.fetched = Instant::now() - TTL);
+            for fill in cache.entries.lock().await.values_mut() {
+                Arc::get_mut(fill).unwrap().get_mut().unwrap().fetched = Instant::now() - TTL;
+            }
             cache.catalog(&client).await.unwrap();
             assert_eq!(mock.requests().len(), 2);
         }
@@ -389,10 +403,7 @@ mod tests {
             resolve_route(&client, "codex-missing", None).await,
             Ok(None)
         );
-        assert_eq!(
-            resolve_route(&client, "absent", None).await,
-            Ok(None)
-        );
+        assert_eq!(resolve_route(&client, "absent", None).await, Ok(None));
         assert!(resolve_route(&client, "ordinary-empty", None)
             .await
             .is_err());
@@ -400,11 +411,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_callers_share_inflight_fill() {
+        let cache = Cache::default();
+        let client = client(
+            "shared",
+            "https://shared.test",
+            SequencedHttpClient::new([]),
+        );
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let first = cache.catalog_with(&client, || async {
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Err(TRANSPORT_ERROR.into())
+        });
+        let second = async {
+            started_rx.await.unwrap();
+            let waiter = cache.catalog_with(&client, || async {
+                panic!("same-key caller must share the active fill")
+            });
+            let release = async {
+                tokio::task::yield_now().await;
+                release_tx.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(waiter, release);
+            result
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap_err(), TRANSPORT_ERROR);
+        assert_eq!(second.unwrap_err(), TRANSPORT_ERROR);
+    }
+
+    #[tokio::test]
+    async fn slow_fill_does_not_block_other_keys_or_warm_hits() {
+        let cache = Cache::default();
+        let mock =
+            SequencedHttpClient::new((0..2).map(|_| MockHttpResponse::success(r#"{"data":[]}"#)));
+        let warm = client("warm", "https://parallel.test", mock.clone());
+        let cold = client("cold", "https://parallel.test", mock.clone());
+        let slow = client("slow", "https://parallel.test", mock.clone());
+        let cached = cache.catalog(&warm).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let slow_fill = cache.catalog_with(&slow, || async {
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Ok(Arc::new(json!({"data":[]})))
+        });
+        let probes = async {
+            started_rx.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let hit = cache.catalog(&warm).await.unwrap();
+                assert!(Arc::ptr_eq(&cached, &hit));
+                cache.catalog(&cold).await.unwrap();
+                assert_eq!(mock.requests().len(), 2);
+            })
+            .await
+            .expect("unrelated keys must not wait for a slow fill");
+            release_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(slow_fill, probes);
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_is_bounded() {
         let mock = SequencedHttpClient::new(
             (0..=MAX_ENTRIES).map(|_| MockHttpResponse::success(r#"{"data":[]}"#)),
         );
-        let mut cache = Cache::default();
+        let cache = Cache::default();
         for i in 0..=MAX_ENTRIES {
             cache
                 .catalog(&client(
@@ -415,6 +490,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        assert_eq!(cache.entries.lock().await.len(), MAX_ENTRIES);
     }
 }

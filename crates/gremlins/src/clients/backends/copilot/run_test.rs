@@ -300,7 +300,7 @@ async fn luna_task_override_resolves_cross_provider_and_replays_reasoning_after_
     assert_eq!(
         requests.len(),
         3,
-        "make_model and preserve_reasoning must share discovery"
+        "Task selection must pair its model and history policy in one discovery"
     );
     assert!(requests[0].uri.ends_with("/models"));
     for request in &requests[1..] {

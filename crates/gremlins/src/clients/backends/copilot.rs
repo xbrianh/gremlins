@@ -40,10 +40,6 @@ struct CopilotRunState {
 }
 
 impl CopilotRunState {
-    async fn selected_route(&self, model: &str) -> Result<Route, ClientError> {
-        Ok(self.make_model(model).await?.1)
-    }
-
     async fn make_model(&self, model: &str) -> Result<(DynModel<Completion>, Route), ClientError> {
         let route = routing::resolve_route(&self.client, model, self.route)
             .await
@@ -88,7 +84,6 @@ fn parse_extra_params(
              Copilot is now configured as an OpenAI provider with the copilot dialect"
         ));
     }
-    parse_route(extra_params)?;
     let strict_tools = match extra_params.get("strict_tools") {
         Some(v) => params::parse_bool("copilot", "strict_tools", v)?,
         None => false,
@@ -178,9 +173,21 @@ impl Backend for CopilotBackend {
         Ok(Some(self.state.make_model(&model).await?.0))
     }
 
-    async fn preserve_reasoning(&self, spec: &str) -> Result<bool, ClientError> {
-        let (_, model) = crate::model_uri::provider_and_model(spec).ok_or_else(|| ClientError::Runtime { message: "invalid Copilot model specification".into() })?;
-        Ok(self.state.selected_route(&model).await? == Route::Responses)
+    async fn select_task_model(
+        &self,
+        spec: &str,
+    ) -> Result<Option<crate::clients::backend::TaskModelSelection>, ClientError> {
+        let Some((provider, model)) = crate::model_uri::provider_and_model(spec) else {
+            return Ok(None);
+        };
+        if provider != PROVIDER_NAME {
+            return Ok(None);
+        }
+        let (model, route) = self.state.make_model(&model).await?;
+        Ok(Some(crate::clients::backend::TaskModelSelection {
+            model,
+            preserve_reasoning: route == Route::Responses,
+        }))
     }
 
     async fn run(
