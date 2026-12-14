@@ -34,7 +34,7 @@ use crate::clients::agent::done_helpers::done_user_message;
 use crate::clients::backend::Backend;
 use crate::clients::compaction::{compaction_block_as_message, ResolvedRequestContext};
 use crate::clients::conversation::{
-    Conversation, PendingPrompt, RunArtifact, TurnScript, TurnScriptError,
+    Conversation, PendingPrompt, PromptCacheKey, RunArtifact, TurnScript, TurnScriptError,
 };
 use crate::clients::format::assistant_tool_message;
 use crate::conversation::compaction::{
@@ -73,6 +73,7 @@ fn default_local_summarizer<'a>(
 
 /// The standard [`Conversation`] implementation.
 pub(crate) struct StandardConversation {
+    prompt_cache_key: PromptCacheKey,
     /// Verbatim durable message history. User prompts are committed before each
     /// assistant message, so `history` alone is the complete transcript of all
     /// completed turns.
@@ -116,6 +117,7 @@ impl StandardConversation {
         let history = prepopulated_messages.unwrap_or_default();
         let threshold = crate::config::compaction_threshold_tokens();
         Self {
+            prompt_cache_key: PromptCacheKey::new(),
             history,
             next_prompt: PendingPrompt::new(Message::user(prompt)),
             preserve_reasoning_in_history: preserve_reasoning,
@@ -128,6 +130,12 @@ impl StandardConversation {
             compacted_prefix: false,
             compaction_threshold_tokens: threshold,
         }
+    }
+
+    /// Rejoin an existing logical chat after reloading its durable transcript.
+    pub(crate) fn with_prompt_cache_key(mut self, key: PromptCacheKey) -> Self {
+        self.prompt_cache_key = key;
+        self
     }
 
     /// The committed durable transcript only — excludes the unsubmitted
@@ -303,8 +311,13 @@ fn is_thinking_item(item: &serde_json::Value) -> bool {
 
 #[async_trait]
 impl Conversation for StandardConversation {
+    fn prompt_cache_key(&self) -> &str {
+        self.prompt_cache_key.as_str()
+    }
+
     fn clone_box(&self) -> Box<dyn Conversation> {
         Box::new(Self {
+            prompt_cache_key: self.prompt_cache_key.clone(),
             history: self.history.clone(),
             next_prompt: self.next_prompt.clone(),
             preserve_reasoning_in_history: self.preserve_reasoning_in_history,
@@ -493,6 +506,7 @@ impl Conversation for StandardConversation {
             history.pop();
         }
         Box::new(Self {
+            prompt_cache_key: PromptCacheKey::new(),
             history,
             next_prompt: PendingPrompt::default(),
             // Fork children start with empty last_text — matching the old
@@ -577,6 +591,41 @@ mod tests {
     use crate::clients::cancel::CancelToken;
     use crate::clients::interactive::InteractiveSession;
     use crate::conversation::new_blank_conversation;
+
+    #[tokio::test]
+    async fn prompt_cache_key_lifetime() {
+        use super::StandardConversation;
+        use crate::clients::conversation::Conversation;
+
+        let mut conversation = StandardConversation::new("private prompt\r\n", false, None, None);
+        let key = conversation.prompt_cache_key().to_owned();
+        assert_eq!(uuid::Uuid::parse_str(&key).unwrap().get_version_num(), 4);
+        assert!(http::HeaderValue::from_str(&key).is_ok());
+        assert_ne!(
+            key,
+            StandardConversation::new("private prompt\r\n", false, None, None).prompt_cache_key()
+        );
+        assert_eq!(key, conversation.clone_box().prompt_cache_key());
+        let fork = conversation.fork();
+        let child = conversation.spawn_child("child");
+        assert_ne!(key, fork.prompt_cache_key());
+        assert_ne!(key, child.prompt_cache_key());
+        assert_ne!(fork.prompt_cache_key(), child.prompt_cache_key());
+
+        conversation.render_turn(false, None).await.unwrap();
+        conversation.record_turn("answer", &[], &[], None, None);
+        conversation.finish_turn(vec![]);
+        conversation.set_next_prompt("continuation");
+        conversation.inject_operator("operator");
+        conversation.set_preserve_reasoning(true);
+        conversation.set_request_backend(None);
+        assert_eq!(key, conversation.prompt_cache_key());
+        conversation.commit_compaction(Message::user("summary"), &[]);
+        assert_eq!(key, conversation.prompt_cache_key());
+        conversation.finalize(2, "finished", &[], None);
+        assert_eq!(key, conversation.prompt_cache_key());
+        assert_eq!(key, conversation.clone_box().prompt_cache_key());
+    }
 
     fn user_message_text(message: &Message) -> String {
         match message {

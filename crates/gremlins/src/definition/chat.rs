@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 
 use crate::clients::client::ModelURI;
+use crate::clients::conversation::PromptCacheKey;
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
@@ -48,6 +49,8 @@ pub struct ChatDefinition {
     path: PathBuf,
     /// The model used unless the stage declares its own.
     default_model: ModelURI,
+    /// Shared by reconstructed conversations for this live session.
+    prompt_cache_key: PromptCacheKey,
     /// The base system prompt, carrying the repository-context block.
     /// Kept for potential fallback use; currently the supervisor always
     /// provides a per-turn system prompt via [`set_pending`].
@@ -74,11 +77,16 @@ impl ChatDefinition {
             name,
             path,
             default_model,
+            prompt_cache_key: PromptCacheKey::new(),
             _system_prompt: system_prompt,
             turn: 0,
             pending: None,
             interrupted: false,
         }
+    }
+
+    pub(crate) fn prompt_cache_key(&self) -> PromptCacheKey {
+        self.prompt_cache_key.clone()
     }
 
     /// Store an operator prompt for consumption by the next [`next_stage`] call.
@@ -273,6 +281,61 @@ mod tests {
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_key_survives_turns_model_changes_and_cloning() {
+        let mut def = ChatDefinition::new(
+            "chat".into(),
+            ".".into(),
+            model("openai/gpt-4"),
+            "sys".into(),
+        );
+        let key = def.prompt_cache_key();
+        for spec in ["openai/gpt-4", "anthropic/claude"] {
+            let selected = model(spec);
+            def.with_model(&selected);
+            def.set_pending("hello", &selected, "sys", None);
+            def.next_stage().await.unwrap();
+            assert_eq!(def.prompt_cache_key().as_str(), key.as_str());
+            // Each stage reloads history into a new conversation in run_agent.
+            let conversation = crate::conversation::standard::StandardConversation::new(
+                "hello",
+                false,
+                Some(vec![rig_core::completion::Message::user("previous turn")]),
+                None,
+            )
+            .with_prompt_cache_key(def.prompt_cache_key());
+            assert_eq!(
+                crate::clients::conversation::Conversation::prompt_cache_key(&conversation),
+                key.as_str()
+            );
+        }
+        def.mark_interrupted();
+        def.goto("chat-0001");
+        let mut cloned = def.clone_box();
+        let chat = cloned
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut::<ChatDefinition>()
+            .unwrap();
+        assert_eq!(chat.prompt_cache_key().as_str(), key.as_str());
+    }
+
+    #[test]
+    fn new_sessions_have_fresh_prompt_cache_keys() {
+        let new_session = || {
+            ChatDefinition::new(
+                "chat".into(),
+                ".".into(),
+                model("openai/gpt-4"),
+                "sys".into(),
+            )
+        };
+        assert_ne!(
+            new_session().prompt_cache_key().as_str(),
+            new_session().prompt_cache_key().as_str()
+        );
     }
 
     #[test]

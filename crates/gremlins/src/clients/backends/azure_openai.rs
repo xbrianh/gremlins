@@ -179,6 +179,7 @@ impl AzureOpenAiBackend {
                 tool_filter,
                 resolved,
                 "AzureOpenAiBackend",
+                "azure-openai",
             ),
         }))
     }
@@ -481,6 +482,7 @@ mod tests {
             None,
             resolved,
             "test",
+            "azure-openai",
         );
 
         assert_eq!(state.resolved.max_tokens, Some(1024));
@@ -511,6 +513,7 @@ mod tests {
                 None,
                 ResolvedParams::default(),
                 "test",
+                "azure-openai",
             ),
         };
         let a = CancelToken::new();

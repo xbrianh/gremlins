@@ -191,6 +191,7 @@ impl AnthropicBackend {
                 tool_filter,
                 resolved,
                 "AnthropicBackend",
+                "anthropic",
             ),
         })
     }
@@ -755,6 +756,7 @@ mod tests {
                 agent_id: "parent/child".into(),
             }),
             provider: "anthropic".into(),
+            prompt_cache_key: None,
             model: "claude-sonnet-4-6".into(),
             system: Some("nondefault system framing".into()),
             tools: vec![ToolDefinition {
@@ -814,6 +816,7 @@ mod tests {
                     None,
                     AnthropicBackend::resolve_params(&Default::default()).unwrap(),
                     "AnthropicBackend",
+                    "anthropic",
                 ),
             })
         } else {
@@ -1063,6 +1066,7 @@ mod tests {
                 None,
                 ResolvedParams::default(),
                 "test",
+                "anthropic",
             ),
         };
         let a = CancelToken::new();

@@ -85,6 +85,7 @@ impl ChatGptBackend {
                     tool_filter(native_block),
                     Self::resolve_params(extra_params)?,
                     "ChatGptBackend",
+                    "chatgpt",
                 ),
             },
         }))

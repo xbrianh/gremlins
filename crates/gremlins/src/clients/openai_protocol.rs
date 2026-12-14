@@ -72,14 +72,13 @@ impl OpenAiRunState {
 /// This is the single retry-loop + cancel-token implementation shared by
 /// [`OpenAiBackend`] and [`OpenRouterBackend`].  The two differ only in
 /// `classify_error` (the per-attempt error classifier passed through to
-/// [`run_with_agent_loop`]) and `provider_name` (used to match
-/// `task-models` specs).
+/// [`run_with_agent_loop`]) and `provider_name` (the fallback request provider).
 pub(crate) async fn run_openai_compat(
     state: &OpenAiRunState,
     params: RunParams,
     interactive: InteractiveSession,
     classify_error: Option<ErrorClassifier>,
-    _provider_name: &str, // kept for logging; unused after task-models moved to Backend trait
+    provider_name: &str,
 ) -> Result<CompletedRun, ClientError> {
     let ctx = RunContext::from_params(params.clone());
 
@@ -93,6 +92,7 @@ pub(crate) async fn run_openai_compat(
     let model_name = state.effective_model(params.model.as_deref());
     let result = run_with_agent_loop(
         &state.client,
+        provider_name,
         &model_name,
         &params.prompt,
         &ctx,
@@ -174,6 +174,29 @@ pub(crate) fn build_openai_client(
     Ok(OpenAIConfig::with_key(dialect, api_key)
         .with_base_url(base_url)
         .connect(http_client))
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_http_client<T>(
+    api_key: &str,
+    base_url: &str,
+    http: DynHttpClient,
+    build: impl FnOnce() -> T,
+) -> T {
+    struct Remove((String, String));
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            http_client_pool().lock().unwrap().remove(&self.0);
+        }
+    }
+    let key = (base_url.to_owned(), api_key.to_owned());
+    assert!(http_client_pool()
+        .lock()
+        .unwrap()
+        .insert(key.clone(), http)
+        .is_none());
+    let _remove = Remove(key);
+    build()
 }
 
 // ── shared helpers ───────────────────────────────────────────────────────
@@ -259,6 +282,7 @@ fn validate_reasoning(provider: &str, value: &str) -> Result<String, String> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with_agent_loop(
     client: &OpenAI,
+    provider_name: &str,
     model_name: &str,
     prompt: &str,
     ctx: &RunContext,
@@ -280,6 +304,7 @@ pub(crate) async fn run_with_agent_loop(
         ctx,
         cancel,
         LoopOpts {
+            provider: provider_name,
             extra,
             tool_filter,
             tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
@@ -313,6 +338,12 @@ pub(crate) fn make_model(
         None
     }
 }
+
+#[cfg(test)]
+#[path = "openai_protocol_route_tests.rs"]
+mod route_tests;
+#[cfg(test)]
+pub(crate) use route_tests::assert_registered_cache_key_routes;
 
 // ── tests ────────────────────────────────────────────────────────────────
 
