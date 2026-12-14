@@ -2,6 +2,9 @@
 
 mod concrete;
 mod event_kind;
+#[cfg(test)]
+mod filter_tests;
+mod run_log_level;
 mod stats;
 mod subsystem;
 
@@ -17,5 +20,7 @@ pub(crate) use gremlins_magic_bus::DispatchEvent;
 pub(crate) use gremlins_magic_bus::{Bus, TryRecvError};
 pub use gremlins_magic_bus::{CorrId, EventContext, ReceiverHalf, Subscriber};
 pub(crate) use gremlins_magic_bus::{Recv, SubscriberRegistration};
+pub(crate) use run_log_level::{remove_run_log_level, run_log_level, set_run_log_level};
+pub use run_log_level::{ParseRunLogLevelError, RunLogLevel};
 pub use stats::{add_opt, ModelCallUsage, TurnStats, UsageStats};
 pub use subsystem::Subsystem;

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::config;
 use crate::definition::{StageSpec, StaticDefinition};
-use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventKind, RunLogLevel};
 use crate::executor::gremlin::{Gremlin, GremlinConfig};
 use crate::executor::state;
 
@@ -68,6 +68,10 @@ pub(crate) async fn stop_session_chat_gremlin(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) -> Value {
+    let log_level = match parse_launch_log_level(request) {
+        Ok(level) => level,
+        Err(e) => return error_response(&e),
+    };
     let definition = request
         .get("definition")
         .and_then(|v| v.as_str())
@@ -156,16 +160,30 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         Err(e) => return error_response(&format!("failed to create gremlin: {e}")),
     };
 
-    {
-        let launch_cmd = std::iter::once(definition.to_string())
-            .chain(raw_args.iter().cloned())
-            .map(|arg| shell_escape(&arg))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let patch = serde_json::json!({
-            "metadata": { "cli": { "launch_cmd": launch_cmd } }
-        });
-        gremlin.state.patch(&[], patch.as_object().unwrap());
+    let launch_cmd = std::iter::once(definition.to_string())
+        .chain(raw_args.iter().cloned())
+        .map(|arg| shell_escape(&arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    launch_initialized(registry, gremlin, definition_name, launch_cmd, log_level).await
+}
+
+async fn launch_initialized(
+    registry: &Arc<RunRegistry>,
+    gremlin: Gremlin,
+    definition_name: &str,
+    launch_cmd: String,
+    log_level: Option<RunLogLevel>,
+) -> Value {
+    let mut patch = serde_json::json!({
+        "metadata": { "cli": { "launch_cmd": launch_cmd } }
+    });
+    if let Some(level) = log_level {
+        patch["log_level"] = Value::String(level.to_string());
+    }
+    if let Err(error) = gremlin.state.try_patch(&[], patch.as_object().unwrap()) {
+        gremlin.clean(true).await;
+        return error_response(&format!("failed to persist launch options: {error}"));
     }
 
     let id = gremlin.id.to_string();
@@ -176,6 +194,21 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
 
     ok_response(serde_json::json!({"id": id}))
 }
+
+fn parse_launch_log_level(request: &Value) -> Result<Option<RunLogLevel>, String> {
+    let value = request.get("log_level");
+    RunLogLevel::from_json(value).map_err(|error| {
+        if value.is_some_and(|value| !value.is_string()) {
+            "'log_level' must be a string".to_string()
+        } else {
+            format!("invalid 'log_level': {error}")
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/launch_log_level.rs"]
+mod launch_log_level_tests;
 
 // ---------------------------------------------------------------------------
 // stop
@@ -523,6 +556,12 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         Ok(g) => g,
         Err(e) => return error_response(&format!("gremlin {id}: {e}")),
     };
+
+    if gremlin.state.read_str("kind") == "chat" {
+        return error_response(&format!(
+            "gremlin {id} is a chat gremlin and cannot be resumed"
+        ));
+    }
 
     match gremlin.state.store_ref().recover_resume() {
         Ok(true) => {

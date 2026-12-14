@@ -2,6 +2,7 @@
 //! Re-exports from focused submodules.
 
 pub(crate) mod control;
+pub(crate) mod log_level;
 pub(crate) mod model;
 pub(crate) mod query;
 
@@ -64,7 +65,13 @@ pub(crate) async fn handle_create_session(
         }
     };
 
-    let chat_run_id = registry.reserve_chat_id().await;
+    let chat_run_id = match registry.reserve_chat_id().await {
+        Ok(id) => id,
+        Err(error) => {
+            session_handle.teardown(false).await;
+            return error_response(&error);
+        }
+    };
     if !session_handle.reserve_chat_run_id(&chat_run_id).await {
         session_handle.teardown(false).await;
         return error_response("session closed");
@@ -95,6 +102,8 @@ pub(crate) async fn handle_create_session(
 
 // Query ops
 pub(crate) use query::{handle_artifact, handle_snapshot, handle_status};
+
+pub(crate) use log_level::handle_log_level;
 
 // Model ops
 pub(crate) use model::{handle_chat_model, handle_compact, handle_model};

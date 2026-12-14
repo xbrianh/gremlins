@@ -58,6 +58,14 @@ fn model_help() -> String {
 
 #[derive(Subcommand)]
 enum Cmds {
+    /// Query or change the daemon or a gremlin's run log level.
+    LogLevel {
+        /// Gremlin id to inspect or update; omit for the daemon.
+        #[arg(long)]
+        id: Option<String>,
+        /// New log level; omit to query the current level.
+        level: Option<String>,
+    },
     /// Start a definition as a detached background gremlin.
     Launch {
         /// Gremlin definition: a bare name (resolved under .gremlins/) or a path.
@@ -68,6 +76,9 @@ enum Cmds {
         /// Run with temp-backed storage — no footprint on disk after completion.
         #[arg(long)]
         ephemeral: bool,
+        /// Run log threshold (default: info).
+        #[arg(long, value_parser = ["off", "error", "warn", "info", "debug"])]
+        log_level: Option<String>,
         #[arg(long, help = model_help())]
         model: Option<String>,
     },
@@ -310,6 +321,8 @@ async fn start_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 
 #[cfg(test)]
 mod copilot_cli_tests;
+#[cfg(test)]
+mod log_level_cli_tests;
 
 async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
     if matches!(&cli.command, Some(Cmds::Serve { .. })) {
@@ -334,7 +347,8 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             args,
             ephemeral,
             model,
-        }) => launch(&definition, args, ephemeral, model).await,
+            log_level,
+        }) => launch(&definition, args, ephemeral, model, log_level).await,
         Some(Cmds::Validate {
             definition,
             args,
@@ -388,6 +402,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
         Some(Cmds::Bundle { definition }) => bundle(&definition).await,
         Some(Cmds::Serve { lock_fd }) => serve_daemon(lock_fd).await,
         Some(Cmds::Version) => version_cmd().await,
+        Some(Cmds::LogLevel { id, level }) => log_level_cmd(id, level).await,
         Some(Cmds::ListModels { backend }) => list_models_cmd(&backend).await,
         Some(Cmds::Auth { command }) => match command {
             AuthCmds::ChatGpt {
@@ -424,9 +439,40 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 // Socket helpers
 // ---------------------------------------------------------------------------
 
-/// Send a request to the executor and return the response.
-///
-/// Checks CLI/daemon version match before dispatching the caller's request.
+async fn log_level_cmd(id: Option<String>, level: Option<String>) -> Result<(), String> {
+    config::init_global().map_err(|e| e.to_string())?;
+    let is_set = level.is_some();
+    let response = executor_request(SessionRequest::LogLevel {
+        id: id.clone(),
+        level,
+    })
+    .await?;
+    println!("{}", log_level_output(id.as_deref(), &response, is_set)?);
+    Ok(())
+}
+
+fn log_level_output(
+    id: Option<&str>,
+    response: &serde_json::Value,
+    is_set: bool,
+) -> Result<String, String> {
+    check_error(response)?;
+    let id = id.unwrap_or("daemon");
+    let level = response["level"]
+        .as_str()
+        .ok_or_else(|| format!("missing {id} log level in response"))?;
+    if is_set {
+        let previous = response["previous"]
+            .as_str()
+            .ok_or_else(|| format!("missing previous {id} log level in response"))?;
+        Ok(format!("{id} log level: {previous} -> {level}"))
+    } else {
+        Ok(format!("{id} log level: {level}"))
+    }
+}
+
+/// Send a request after checking the CLI/daemon version match.
+/// Returns the daemon response; callers must check it for errors.
 async fn executor_request(request: SessionRequest) -> Result<serde_json::Value, String> {
     let session = spawn::ensure_executor().await?;
     let result = session.execute(request).await;
@@ -619,8 +665,19 @@ async fn status_external(args: &[OsString]) -> Result<(), String> {
 
 /// Known subcommand names (including hidden `serve`).
 const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "launch", "ls", "info", "stop", "resume", "log", "debug", "clean", "rm", "land", "auth",
+    "launch",
+    "ls",
+    "info",
+    "stop",
+    "resume",
+    "log",
+    "debug",
+    "clean",
+    "rm",
+    "land",
+    "auth",
     "serve",
+    "log-level",
 ];
 
 /// If `arg` looks like a mistyped subcommand, return the closest match by
@@ -1712,7 +1769,10 @@ async fn launch(
     raw_args: Vec<String>,
     ephemeral: bool,
     cli_model: Option<String>,
+    cli_log_level: Option<String>,
 ) -> Result<(), String> {
+    let mut raw_args = raw_args;
+    let log_level = extract_log_level(&mut raw_args, cli_log_level)?;
     let prepared = prepare_launch(definition, raw_args, cli_model).await?;
 
     // Send launch request to executor.
@@ -1722,6 +1782,7 @@ async fn launch(
         project_root: prepared.project_root.to_string_lossy().into_owned(),
         ephemeral,
         model: prepared.model_override,
+        log_level,
     })
     .await?;
 
@@ -1817,6 +1878,57 @@ fn absolute_from(path: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
+/// Remove and validate the reserved `--log-level` option from bootstrap args.
+fn extract_log_level(
+    args: &mut Vec<String>,
+    cli_level: Option<String>,
+) -> Result<Option<String>, String> {
+    extract_flag(args, "--log-level", cli_level, |value| {
+        gremlins::events::RunLogLevel::parse(value)
+            .map(|_| ())
+            .map_err(|e| format!("invalid --log-level {value:?}: {e}"))
+    })
+}
+
+fn extract_flag(
+    args: &mut Vec<String>,
+    name: &str,
+    cli_value: Option<String>,
+    validate: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let mut flag_value = cli_value;
+    let prefix = format!("{name}=");
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut tokens = args.iter();
+    while let Some(token) = tokens.next() {
+        let inline_value = token.strip_prefix(&prefix);
+        if token != name && inline_value.is_none() {
+            remaining.push(token.clone());
+            continue;
+        }
+        if flag_value.is_some() {
+            return Err(format!("{name} may only be supplied once"));
+        }
+        let value = match inline_value {
+            Some(value) => value,
+            None => tokens
+                .next()
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{name} requires a value"))?
+                .as_str(),
+        };
+        if value.is_empty() {
+            return Err(format!("{name} requires a value"));
+        }
+        flag_value = Some(value.to_owned());
+    }
+    if let Some(value) = &flag_value {
+        validate(value)?;
+    }
+    *args = remaining;
+    Ok(flag_value)
+}
+
 /// Remove the reserved `--model` option from the free-form bootstrap args.
 ///
 /// Supports both `--model value` and `--model=value` spellings. The
@@ -1827,40 +1939,7 @@ fn extract_model_override(
     args: &mut Vec<String>,
     cli_model: Option<String>,
 ) -> Result<Option<String>, String> {
-    let mut model = cli_model;
-    let mut bootstrap_args = Vec::with_capacity(args.len());
-    let mut i = 0;
-
-    while i < args.len() {
-        let token = &args[i];
-
-        if let Some(value) = token.strip_prefix("--model=") {
-            if model.is_some() {
-                return Err("--model may only be supplied once".to_string());
-            }
-            if value.is_empty() {
-                return Err("--model requires a value".to_string());
-            }
-            model = Some(value.to_string());
-        } else if token == "--model" {
-            if model.is_some() {
-                return Err("--model may only be supplied once".to_string());
-            }
-            i += 1;
-            let value = args
-                .get(i)
-                .filter(|value| !value.starts_with("--"))
-                .ok_or_else(|| "--model requires a value".to_string())?;
-            model = Some(value.clone());
-        } else {
-            bootstrap_args.push(token.clone());
-        }
-
-        i += 1;
-    }
-
-    *args = bootstrap_args;
-    Ok(model)
+    extract_flag(args, "--model", cli_model, |_| Ok(()))
 }
 
 fn parse_stage_inputs(raw: &[String]) -> Result<HashMap<String, String>, String> {

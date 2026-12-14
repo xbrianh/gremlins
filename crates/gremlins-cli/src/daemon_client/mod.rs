@@ -59,6 +59,10 @@ pub(crate) enum SessionEvent {
 }
 pub(crate) enum SessionRequest {
     Version,
+    LogLevel {
+        id: Option<String>,
+        level: Option<String>,
+    },
     CliStatus {
         id: String,
     },
@@ -90,6 +94,7 @@ pub(crate) enum SessionRequest {
         project_root: String,
         ephemeral: bool,
         model: Option<String>,
+        log_level: Option<String>,
     },
     Model,
     SetModel {
@@ -448,6 +453,16 @@ impl DaemonSession {
             SessionRequest::Version => {
                 return self.transport.request(true, json!({"op":"version"})).await
             }
+            SessionRequest::LogLevel { id, level } => {
+                let mut request = json!({"op":"log_level"});
+                if let Some(id) = id {
+                    request["id"] = json!(id);
+                }
+                if let Some(level) = level {
+                    request["level"] = json!(level);
+                }
+                (true, request)
+            }
             SessionRequest::Snapshot { id } => (true, json!({"op":"snapshot","id":id})),
             SessionRequest::ResumeWithOptions { id, stage, model } => {
                 let mut request = json!({"op":"resume","id":id});
@@ -476,10 +491,14 @@ impl DaemonSession {
                 project_root,
                 ephemeral,
                 model,
-            } => (
-                true,
-                json!({"op":"launch","definition":definition,"args":args,"project_root":project_root,"ephemeral":ephemeral,"model":model}),
-            ),
+                log_level,
+            } => {
+                let mut request = json!({"op":"launch","definition":definition,"args":args,"project_root":project_root,"ephemeral":ephemeral,"model":model});
+                if let Some(log_level) = log_level {
+                    request["log_level"] = json!(log_level);
+                }
+                (true, request)
+            }
             SessionRequest::ClearModel => (true, json!({"op":"model","clear":true})),
             SessionRequest::Remove { id, purge } => {
                 (true, json!({"op":"rm","id":id,"purge":purge}))

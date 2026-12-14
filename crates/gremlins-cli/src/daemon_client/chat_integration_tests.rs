@@ -375,6 +375,111 @@ async fn release_input_follows_enqueue_without_waiting_for_final_receipt() {
 }
 
 #[tokio::test]
+async fn log_level_control_requests_preserve_json_and_report_errors() {
+    let mut f = Fixture::new();
+    for (level, response, expected) in [
+        (
+            None,
+            Ok(json!({"type":"ok", "level":"info"})),
+            json!({"op":"log_level"}),
+        ),
+        (
+            Some("debug"),
+            Ok(json!({"type":"ok", "level":"debug"})),
+            json!({"op":"log_level", "level":"debug"}),
+        ),
+        (
+            Some("invalid"),
+            Ok(json!({"type":"error", "message":"invalid log level"})),
+            json!({"op":"log_level", "level":"invalid"}),
+        ),
+    ] {
+        let session = f.session.clone();
+        let task = tokio::spawn(async move {
+            session
+                .execute(SessionRequest::LogLevel {
+                    id: None,
+                    level: level.map(str::to_owned),
+                })
+                .await
+        });
+        let Operation::Request {
+            control,
+            request,
+            reply,
+        } = bounded(f.operations.recv()).await.unwrap()
+        else {
+            panic!("expected control request")
+        };
+        assert!(control);
+        assert_eq!(request, expected);
+        let result = match &response {
+            Ok(value) if value["type"] == "error" => {
+                Err(value["message"].as_str().unwrap().to_owned())
+            }
+            _ => response.clone(),
+        };
+        reply.send(response).unwrap();
+        assert_eq!(bounded(task).await.unwrap(), result);
+    }
+    f.session.close().await;
+}
+
+#[tokio::test]
+async fn per_run_log_level_control_requests_preserve_json_and_report_errors() {
+    let mut f = Fixture::new();
+    for (id, level, response, expected) in [
+        (
+            Some("run-123"),
+            None,
+            Ok(json!({"type":"ok", "id":"run-123", "level":"info"})),
+            json!({"op":"log_level", "id":"run-123"}),
+        ),
+        (
+            Some("run-123"),
+            Some("debug"),
+            Ok(json!({"type":"ok", "id":"run-123", "level":"debug", "previous":"info"})),
+            json!({"op":"log_level", "id":"run-123", "level":"debug"}),
+        ),
+        (
+            Some("run-123"),
+            Some("invalid"),
+            Ok(json!({"type":"error", "message":"invalid log level"})),
+            json!({"op":"log_level", "id":"run-123", "level":"invalid"}),
+        ),
+    ] {
+        let session = f.session.clone();
+        let task = tokio::spawn(async move {
+            session
+                .execute(SessionRequest::LogLevel {
+                    id: id.map(str::to_owned),
+                    level: level.map(str::to_owned),
+                })
+                .await
+        });
+        let Operation::Request {
+            control,
+            request,
+            reply,
+        } = bounded(f.operations.recv()).await.unwrap()
+        else {
+            panic!("expected control request")
+        };
+        assert!(control);
+        assert_eq!(request, expected);
+        let result = match &response {
+            Ok(value) if value["type"] == "error" => {
+                Err(value["message"].as_str().unwrap().to_owned())
+            }
+            _ => response.clone(),
+        };
+        reply.send(response).unwrap();
+        assert_eq!(bounded(task).await.unwrap(), result);
+    }
+    f.session.close().await;
+}
+
+#[tokio::test]
 async fn bounded_events_preserve_request_results_across_a_full_queue() {
     let mut f = Fixture::new();
     let capacity = f.events.max_capacity();

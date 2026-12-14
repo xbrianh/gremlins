@@ -212,23 +212,38 @@ impl LoopState {
         }
     }
 
+    fn hook_emit(&self, level: crate::events::LogLevel, msg: &str) {
+        if !self.event_payload_id.is_empty() {
+            self.route.emit(EventKind::log_line(level, msg));
+        } else {
+            log::log!(log::Level::from(level), "{msg}");
+        }
+    }
+
     /// Emit an Info line to the event bus, or the logger when no payload id is set.
     pub(super) fn hook_log(&self, msg: &str) {
-        if !self.event_payload_id.is_empty() {
-            self.route.emit(EventKind::info(msg));
+        self.hook_emit(crate::events::LogLevel::Info, msg);
+    }
+
+    /// Match the destination's effective level before building expensive diagnostics.
+    pub(super) fn hook_debug_enabled(&self) -> bool {
+        if self.event_payload_id.is_empty() {
+            log::log_enabled!(log::Level::Debug)
         } else {
-            log::info!("{msg}");
+            self.route.corr_id.run().is_none_or(|run| {
+                crate::events::run_log_level(run).allows(crate::events::LogLevel::Debug)
+            })
         }
+    }
+
+    /// Emit a Debug line to the event bus, or the logger when no payload id is set.
+    pub(super) fn hook_debug(&self, msg: &str) {
+        self.hook_emit(crate::events::LogLevel::Debug, msg);
     }
 
     /// Emit a visible warning, including for checks whose retry budget is exhausted.
     pub(super) fn hook_warn(&self, msg: &str) {
-        if !self.event_payload_id.is_empty() {
-            self.route
-                .emit(EventKind::log_line(crate::events::LogLevel::Warn, msg));
-        } else {
-            log::warn!("{msg}");
-        }
+        self.hook_emit(crate::events::LogLevel::Warn, msg);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1351,6 +1366,9 @@ mod accounting_tests;
 
 #[cfg(test)]
 mod interrupted_tests;
+
+#[cfg(test)]
+mod stream_log_tests;
 
 #[cfg(test)]
 mod tests {

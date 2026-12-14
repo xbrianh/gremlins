@@ -5,7 +5,6 @@ use std::thread::{self, JoinHandle};
 
 use gremlins::events::EventKind;
 use gremlins_magic_bus::Subscriber;
-use log::LevelFilter;
 
 use super::formatting::write_event;
 use super::state::LogReceiver;
@@ -20,11 +19,10 @@ pub(super) fn spawn(
     subscriber: Subscriber<EventKind>,
     mut receiver: LogReceiver,
     mut file: File,
-    threshold: LevelFilter,
 ) -> LogWriter {
     let worker = thread::spawn(move || {
         while let Some(event) = receiver.blocking_recv() {
-            write_event(&mut file, threshold, &event);
+            write_event(&mut file, &event);
         }
     });
     LogWriter {

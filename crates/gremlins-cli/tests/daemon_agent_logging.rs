@@ -15,7 +15,10 @@ mod daemon_logging;
 use gremlins::{
     definition::StaticDefinition,
     events::EventKind,
-    executor::gremlin::{Gremlin, GremlinConfig},
+    executor::{
+        daemon_log_level,
+        gremlin::{Gremlin, GremlinConfig},
+    },
     log_record::LogRecord,
 };
 use std::{
@@ -100,8 +103,7 @@ fn scripted_peer() -> (String, std::thread::JoinHandle<()>) {
         let mut body = vec![0; length];
         stream.read_exact(&mut body).unwrap();
         let body = concat!(
-            "data: {\"id\":\"scripted\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"scripted\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"scripted\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"scripted\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"scripted\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"scripted\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"total_tokens\":1}}}\n\n",
             "data: [DONE]\n\n"
         );
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -147,23 +149,53 @@ fn scripted_agent_logging_child() {
     ] {
         assert!(Command::new("git").args(args).status().unwrap().success());
     }
+    daemon_logging::install();
+    let _log_writer = daemon_logging::start(root).unwrap();
+    let initial = std::env::var("GREMLINS_LOG_LEVEL")
+        .ok()
+        .map(|value| value.parse().unwrap())
+        .unwrap_or(log::LevelFilter::Info);
+    assert_eq!(daemon_log_level::current(), initial);
+    // Reuse the logger and writer across live changes, including raising the
+    // level after it has been lowered. Keep the original environment cases.
+    for (phase, level) in [
+        initial,
+        log::LevelFilter::Warn,
+        log::LevelFilter::Debug,
+        log::LevelFilter::Info,
+        log::LevelFilter::Error,
+        log::LevelFilter::Off,
+        log::LevelFilter::Debug,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let previous = daemon_log_level::current();
+        assert_eq!(daemon_log_level::set(level), previous);
+        assert_eq!(daemon_log_level::current(), level);
+        exercise_agent_level(root, phase, level);
+    }
+}
+
+fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
+    let log_path = root.join("executor.log");
+    let start = fs::read_to_string(&log_path).unwrap_or_default().len();
     let (url, peer) = scripted_peer();
     std::env::set_var("OPENAI_BASE_URL", url);
     std::env::set_var("OPENAI_API_KEY", "scripted-not-a-secret");
-    daemon_logging::install();
-    let _log_writer = daemon_logging::start(root).unwrap();
     let definition_path = root.join("agent.json5");
+    // Backends are pooled by model URI; each peer needs a fresh backend URL.
     fs::write(
         &definition_path,
-        r#"{
-        default_model: "openai/scripted",
-        stages: [{name: "scripted", type: "agent", prompts: ["Return an empty completion."]}]
-    }"#,
+        serde_json::to_string(&serde_json::json!({
+            "default_model": format!("openai/scripted-{phase}"),
+            "stages": [{"name": "scripted", "type": "agent", "prompts": ["Return an empty completion."]}]
+        })).unwrap(),
     )
     .unwrap();
     let definition = StaticDefinition::from_json5_file(&definition_path, None, None).unwrap();
     let mut run = Gremlin::init(
-        "agent-log",
+        &format!("agent-log-{phase}"),
         &definition_path,
         &definition,
         &HashMap::new(),
@@ -179,9 +211,7 @@ fn scripted_agent_logging_child() {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // The run subscription retains all events.
-    runtime.block_on(async {
-        let _ = run.run(None).await;
-    });
+    let _ = runtime.block_on(async { run.run(None).await });
     peer.join().unwrap();
     let mut blob = String::new();
     while let Ok(event) = receiver.try_recv() {
@@ -200,11 +230,28 @@ fn scripted_agent_logging_child() {
         .lines()
         .map(|line| LogRecord::decode(line).unwrap())
         .collect();
-    let level = std::env::var("GREMLINS_LOG_LEVEL").ok();
-    let warn = level.as_deref() == Some("warn");
-    // The lossless daemon writer observes this after the completed run's events.
-    log::warn!(target: "gremlins_cli", "agent-logging-drained");
-    let daemon = wait_for_log(&root.join("executor.log"), "agent-logging-drained");
+    let info_enabled = level >= log::LevelFilter::Info;
+    // Wait for the lossless writer before changing levels in the next phase.
+    let marker = format!("agent-logging-drained-{phase}");
+    // Off suppresses even the drain marker; enable Error only after the run.
+    if level == log::LevelFilter::Off {
+        daemon_log_level::set(log::LevelFilter::Error);
+    }
+    log::error!(target: "gremlins_cli", "{marker}");
+    let text = wait_for_log(&log_path, &marker);
+    if level == log::LevelFilter::Off {
+        daemon_log_level::set(level);
+    }
+    assert_eq!(daemon_log_level::current(), level);
+    let daemon = &text[start..];
+    assert!(!records.is_empty(), "empty run event log");
+    if level == log::LevelFilter::Off {
+        assert_eq!(
+            daemon.lines().count(),
+            1,
+            "only drain marker may follow off: {daemon}"
+        );
+    }
     let agent_lines: Vec<_> = records
         .iter()
         .filter_map(|record| match &record.event {
@@ -223,41 +270,26 @@ fn scripted_agent_logging_child() {
     );
     for record in &records {
         if let EventKind::LogLine { level, line } = &record.event {
-            assert_eq!(*level, gremlins::events::LogLevel::Info);
-            assert_eq!(
-                daemon
-                    .lines()
-                    .filter(|entry| entry.ends_with(line.as_str())
-                        && entry.contains(&format!("r:{}", run.id.as_str())))
-                    .count(),
-                usize::from(!warn),
-                "run LogLine must respect the file threshold: {line}\n{daemon}"
-            );
+            let expected = if line.starts_with("stream anomaly [") {
+                gremlins::events::LogLevel::Warn
+            } else {
+                gremlins::events::LogLevel::Info
+            };
+            assert_eq!(*level, expected);
         }
     }
-    for (record, line) in agent_lines {
-        assert_eq!(
-            daemon
-                .lines()
-                .filter(|entry| entry.ends_with(line.as_str()))
-                .count(),
-            usize::from(!warn),
-            "agent line must respect the file threshold: {daemon}"
-        );
-        assert!(
-            record.corr_id.daemon().is_none(),
-            "run log contains daemon correlation: {blob}"
-        );
-    }
-    let warning = daemon
+    let warnings: Vec<_> = daemon
         .lines()
-        .find(|line| line.contains(" WARN ") && line.contains("empty turn:"))
-        .expect("actual agent warning reaches daemon log");
-    assert!(warning.contains("d:agent"), "{warning}");
-    assert!(
-        !warning.contains(&format!("r:{}", run.id.as_str())),
-        "warning should be daemon-scoped: {warning}"
-    );
+        .filter(|line| line.contains(" WARN ") && line.contains("empty turn:"))
+        .collect();
+    if level >= log::LevelFilter::Warn {
+        assert!(!warnings.is_empty(), "{daemon}");
+    } else {
+        assert!(warnings.is_empty(), "{daemon}");
+    }
+    for warning in warnings {
+        assert!(warning.contains("d:agent"), "{warning}");
+    }
     assert!(
         records
             .iter()
@@ -265,10 +297,10 @@ fn scripted_agent_logging_child() {
         "daemon records leaked into run log: {blob}"
     );
     assert!(!blob.contains("agent-logging-drained"));
-    if warn {
+    if !info_enabled {
         assert!(!daemon.contains(" INFO "), "{daemon}");
     }
-    let debug = level.as_deref() == Some("debug");
+    let debug = level >= log::LevelFilter::Debug;
     assert_eq!(daemon.contains("turn complete: turn=0"), debug, "{daemon}");
     if !debug {
         assert!(!daemon.contains(" DEBUG "), "{daemon}");

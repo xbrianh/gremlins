@@ -5,6 +5,7 @@ mod resume_dispatch;
 mod resume_history;
 mod resume_model;
 mod resume_runtime_default;
+mod run_log_level;
 
 use super::chat::{add_usage_stats, usage_stats_from_state};
 use super::{
@@ -874,6 +875,7 @@ async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
 /// though the gremlin has no worktree.
 #[test]
 fn create_chat_gremlin_seeds_project_root() {
+    let _sandbox = Sandbox::new();
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -909,6 +911,7 @@ fn create_chat_gremlin_seeds_project_root() {
 /// map (the TUI's environment, or the daemon's base env when absent).
 #[test]
 fn create_chat_gremlin_seeds_environment() {
+    let _sandbox = Sandbox::new();
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -935,6 +938,74 @@ fn create_chat_gremlin_seeds_environment() {
     );
 }
 
+#[test]
+fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
+    use crate::executor::gremlin::Gremlin;
+    use crate::executor::state::BlobMode;
+    use std::io::Write;
+
+    let sandbox = Sandbox::new();
+    let gremlin = create_chat_gremlin(
+        "chat-persist",
+        &model("cmd/echo"),
+        "helpful",
+        sandbox.path(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let dir = gremlin.state.state_dir();
+    assert_eq!(
+        dir,
+        crate::executor::state::attempt_dir_path("chat-persist", 1)
+    );
+    {
+        let mut log = gremlin.state.open_blob("log", BlobMode::Append).unwrap();
+        log.write_all(b"persisted log\n").unwrap();
+    }
+    std::fs::write(dir.join("artifacts/turn.json"), b"conversation").unwrap();
+    drop(gremlin);
+
+    let reopened = Gremlin::from("chat-persist").unwrap();
+    assert_eq!(reopened.state.read_str("kind"), "chat");
+    assert_eq!(std::fs::read(dir.join("log")).unwrap(), b"persisted log\n");
+    assert_eq!(
+        std::fs::read(dir.join("artifacts/turn.json")).unwrap(),
+        b"conversation"
+    );
+}
+
+#[tokio::test]
+async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
+    let _sandbox = Sandbox::new();
+    let (registry, _) = spawn_test_actor().await;
+    let first = registry.reserve_chat_id().await.unwrap();
+    assert_eq!(first, "chat-0001");
+    let initial = serde_json::json!({"id": first, "kind": "chat"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let state = crate::executor::state::StateData::new(&first, &initial, false).unwrap();
+    let bytes = std::fs::read(state.state_dir().join("state.json")).unwrap();
+    drop(registry);
+    let (registry, _) = spawn_test_actor().await;
+    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
+    assert_eq!(
+        std::fs::read(state.state_dir().join("state.json")).unwrap(),
+        bytes
+    );
+    // An incomplete first attempt must not be overwritten either.
+    std::fs::create_dir_all(crate::executor::state::attempt_dir_path("chat-0003", 1)).unwrap();
+    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
+    let later = crate::executor::state::attempt_dir_path("chat-0005", 2);
+    std::fs::create_dir_all(&later).unwrap();
+    std::fs::write(later.join("state.json"), br#"{"id":"chat-0005"}"#).unwrap();
+    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0006");
+    let empty = crate::executor::state::attempt_dir_path("chat-0007", 7);
+    std::fs::create_dir_all(&empty).unwrap();
+    assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0008");
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}
+
 // ── handle_compact ──────────────────────────────────────────
 
 #[tokio::test]
@@ -951,6 +1022,7 @@ async fn handle_compact_empty_session_errors() {
 
 #[tokio::test]
 async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
+    let _sandbox = Sandbox::new();
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -979,6 +1051,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     assert_eq!(resp["type"], "ok");
     assert_eq!(resp["compacted"], false);
     assert_eq!(resp["reason"], "nothing to compact");
+    teardown_session(&session_task).await;
 }
 
 #[tokio::test]
@@ -1132,6 +1205,56 @@ async fn artifact_exists_handler_validates_the_entire_request() {
         assert_eq!(result["type"], "error", "{invalid}: {result}");
         assert!(result.get("missing").is_none());
     }
+}
+
+#[test]
+fn log_level_dispatch_wraps_query_and_rejection() {
+    use crate::executor::{daemon_log_level, socket};
+    use serde_json::json;
+    use tokio::io::BufReader;
+
+    // Keep the query expectation stable while the parser test changes the level.
+    let _lock = daemon_log_level::TEST_LEVEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let level = daemon_log_level::current().to_string().to_lowercase();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (registry, _shutdown) = spawn_test_actor().await;
+            let sessions = Arc::new(Mutex::new(HashMap::new()));
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let (_read, write) = server.into_split();
+            let writer = super::SharedWriter::new(write);
+            let mut reader = BufReader::new(client);
+
+            for (request, expected) in [
+                (
+                    json!({"op": "log_level"}),
+                    json!({"type": "ok", "level": level}),
+                ),
+                (
+                    json!({"op": "log_level", "level": "trace"}),
+                    json!({
+                        "type": "error",
+                        "message": "accepted log levels: off, error, warn, info, debug"
+                    }),
+                ),
+            ] {
+                super::dispatch_op("log_level", &request, &registry, &writer, &sessions).await;
+                let response = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    socket::read_json_line(&mut reader),
+                )
+                .await
+                .expect("log-level dispatch must send a response")
+                .unwrap()
+                .unwrap();
+                assert_eq!(response, expected);
+            }
+        });
 }
 
 #[tokio::test]

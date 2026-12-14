@@ -479,6 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_clears_stale_active_invocations_without_a_turn() {
+        let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
         let gremlin = super::super::create_chat_gremlin(

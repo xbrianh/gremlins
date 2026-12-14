@@ -234,6 +234,43 @@ attachment. See the
 [protocol reference](docs/attachment-protocol.md) and
 [code-size/ownership audit](docs/plan11-code-audit.md).
 
+### Live log levels and launch-time capture
+
+`RUN` is a gremlin ID; `DEFINITION` is a pipeline name. Use Bash:
+
+```sh
+gremlins log-level                              # Query the daemon level
+gremlins log-level debug                        # Change it without restarting
+gremlins log-level --id RUN                     # Query a live run's effective level
+gremlins log-level --id RUN debug               # Change that run without restarting
+gremlins launch --log-level debug DEFINITION    # Capture debug lines from the start
+```
+
+Daemon control, live run control, and the launch flag accept exactly the lowercase
+values `off`, `error`, `warn`, `info`, `debug`. Omitting the positional level from
+`log-level` queries the selected target; it does not reset it. Run queries and
+updates require a running gremlin.
+
+The scopes are independent:
+
+- **Daemon:** governs daemon diagnostics, including `executor.log`. A live change
+  lasts for that daemon process. Startup reads `GREMLINS_LOG_LEVEL`, defaulting to
+  `info`; `RUST_LOG` does not take precedence. This does not initialize run levels.
+- **Run:** uses its explicit level, otherwise the nearest explicit ancestor run
+  level, otherwise `info`. Thus a new root run without an override is at `info`
+  even when the daemon is at `debug`. An explicit launch or live setting is saved
+  with the run and reapplied on resume.
+
+The run threshold filters future `LogLine` events by severity. Even `off` does
+not suppress lifecycle or streaming events. Turning on debug partway through a
+run only captures future debug lines; use the launch flag to capture them from
+the start. Raising verbosity cannot recover filtered history.
+`gremlins log RUN --corr PREFIX` selects already recorded history, not what gets
+recorded. For a temporary diagnostic change, query first, then restore the
+previous level on the same target afterward. For a run that inherited its level,
+restoring that effective value saves an explicit override; it does not restore
+inheritance. Avoid overriding the run level if inheritance must be preserved.
+
 ## CLI subcommands
 
 Invoked as `gremlins <subcommand>`. The authoritative list and per-subcommand
@@ -247,7 +284,9 @@ description lives in the CLI dispatch table.
 | `land` | Land a finished gremlin onto the current branch, then clean up |
 | `rm` | Delete a gremlin's state directory and worktree |
 | `close` | Mark a gremlin as closed (hidden from default view) |
-| `log RUN [--corr PREFIX]` | Read log history with optional correlation filtering |
+| `log RUN [--corr PREFIX]` | Read recorded log history with optional correlation filtering; does not change capture verbosity |
+| `log-level [LEVEL]` | Query the daemon level, or set it to `off`, `error`, `warn`, `info`, `debug` without restarting |
+| `log-level --id RUN [LEVEL]` | Query a live run's effective level, or save and apply `off`, `error`, `warn`, `info`, `debug` for that gremlin ID |
 | `info <run>` | Show run details |
 | `watch <run> [--stage PATH] [--stage-run-id ID] [--snapshot]` | Read-only JSONL observation; stage filter includes the path's subtree; snapshot exits at replay checkpoint |
 | `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
@@ -299,6 +338,7 @@ These flags are accepted by every gremlin definition:
 | `--base-ref <ref>` | Git ref to branch the worktree from; defaults to `"HEAD"` (current branch). When the definition declares a `base_ref` bootstrap source, this flag overrides it. |
 | `--model <spec>` | `provider/model` string supplying the definition default only when the YAML has no `default_model` |
 | `--telemetry` / `-v` | Enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log |
+| `--log-level LEVEL` | Reserved launch option, not a pipeline argument: save the run threshold from launch (`off`, `error`, `warn`, `info`, `debug`, exact lowercase). Example: `gremlins launch --log-level debug DEFINITION`, where `DEFINITION` is a pipeline name. |
 
 #### Per-definition flags
 
@@ -851,7 +891,7 @@ The boss resumes from its child-spawn stage and proceeds with the next iteration
 | `GREMLINS_REASONING_EFFORT` | *(unset)* | Reasoning effort for OpenAI-compatible backends (`openai`, `xai`, `openrouter`, `azure-openai`). One of `low`, `medium`, `high`. Unset disables reasoning entirely (no token cost) for `openai` and `azure-openai`; `xai` and `openrouter` reason by default with effort `high`. Only takes effect for models that support reasoning. Per-model `reasoning=` params override this default — see [Model specifier syntax](#model-specifier-syntax) below. |
 | `GREMLINS_STREAM_IDLE_TIMEOUT` | `600` | Stream idle timeout in seconds for OpenAI-compatible backends. If the model produces no output for this duration the stream is cancelled and the call is retried. |
 | `GREMLINS_AGENT_MAX_TURNS` | `1000` | Maximum agent loop turns. Guards against runaway tool-call loops. Falls back to `GREMLINS_OPENAI_AGENTS_MAX_TURNS` for backward compatibility. |
-| `GREMLINS_LOG_LEVEL` | `INFO` | Log level for gremlins output. One of `DEBUG`, `INFO`, `WARNING`, `ERROR`. Also respects `RUST_LOG` (takes precedence when both are set). |
+| `GREMLINS_LOG_LEVEL` | `info` | Daemon startup threshold for daemon diagnostics (including `executor.log`); `RUST_LOG` does not take precedence. Does not initialize run levels. Use `gremlins log-level` for live daemon control or `gremlins log-level --id RUN` for live run control; see [log levels](#live-log-levels-and-launch-time-capture). |
 | `GREMLINS_TELEMETRY` | *(unset)* | Set to `1` or `true` to enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log. Equivalent to the `--telemetry` / `-v` CLI flag. |
 | `GREMLINS_ARTIFACT_REMINDER_BUDGET` | `3` | How many times the agent loop will nudge the model when expected output artifacts have not been bound yet. |
 | `GREMLINS_COMPLETION_NUDGE_BUDGET` | `11` | How many empty-turn nudges to inject before giving up on a stuck agent loop. |

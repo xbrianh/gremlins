@@ -7,7 +7,7 @@
 //! Operations that spawn tasks (launch) take `&Arc<Self>` so they can clone the
 //! Arc into spawned tasks. Read-only ops take `&self`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,6 +29,34 @@ use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
 use crate::events::{emit_corr_event, CorrId, EventKind, Subscriber};
+
+fn persisted_chat_ids(root: &std::path::Path) -> std::io::Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((id, suffix)) = name.to_str().and_then(|name| name.rsplit_once('-')) else {
+            continue;
+        };
+        if !id.starts_with("chat-")
+            || suffix.len() != 4
+            || !suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        // Follow links as the previous directory check did, but preserve errors.
+        let metadata = std::fs::metadata(entry.path())?;
+        if metadata.is_dir() {
+            ids.insert(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
 
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
@@ -315,19 +343,25 @@ impl RunRegistry {
 
     // ── Chat ids ────────────────────────────────────────────────────────
 
-    /// Allocate a unique `chat-{seq:04x}` id not present in the live run map.
+    /// Allocate a unique `chat-{seq:04x}` id absent from live runs and disk.
     /// The monotonic sequence reserves identity only; no run or disk state is
     /// created. Callers track session ownership through `chat_ids`.
-    pub(crate) async fn reserve_chat_id(&self) -> String {
+    pub(crate) async fn reserve_chat_id(&self) -> Result<String, String> {
+        let persisted =
+            tokio::task::spawn_blocking(|| persisted_chat_ids(&crate::config::state_root()))
+                .await
+                .map_err(|error| format!("chat ID scan task failed: {error}"))?
+                .map_err(|error| format!("chat ID scan failed: {error}"))?;
         loop {
             let candidate = {
                 let mut seq = self.chat_seq.write().await;
-                *seq += 1;
+                *seq = seq.checked_add(1).ok_or("chat ID sequence exhausted")?;
                 format!("chat-{:04x}", *seq)
             };
             let exists = self.runs.read().await.contains_key(&candidate);
-            if !exists && validate_gremlin_id(&candidate).is_ok() {
-                return candidate;
+            if !exists && !persisted.contains(&candidate) && validate_gremlin_id(&candidate).is_ok()
+            {
+                return Ok(candidate);
             }
         }
     }
@@ -348,6 +382,41 @@ impl RunRegistry {
         });
         handle.producer_done.push(done);
         true
+    }
+
+    /// Check membership before parsing, holding `runs` through the change.
+    /// Lock order: `runs` -> events `LEVELS`; never acquire them in reverse.
+    pub(crate) async fn apply_run_log_level(
+        &self,
+        id: &str,
+        parse_level: impl FnOnce() -> Result<Option<crate::events::RunLogLevel>, String>,
+    ) -> Result<
+        (
+            crate::events::RunLogLevel,
+            Option<crate::events::RunLogLevel>,
+        ),
+        String,
+    > {
+        let runs = self.runs.write().await;
+        let handle = runs
+            .get(id)
+            .ok_or_else(|| format!("gremlin {id} is not running"))?;
+        let requested = parse_level()?;
+        let previous = crate::events::run_log_level(id);
+        if let Some(level) = requested {
+            handle
+                .store
+                .try_patch(
+                    &[],
+                    &serde_json::Map::from_iter([(
+                        "log_level".to_string(),
+                        serde_json::json!(level.to_string()),
+                    )]),
+                )
+                .map_err(|error| format!("failed to persist log level for {id}: {error}"))?;
+            crate::events::set_run_log_level(id, level);
+        }
+        Ok((previous, requested))
     }
 
     // ── Stop ────────────────────────────────────────────────────────────
@@ -380,10 +449,7 @@ impl RunRegistry {
                 );
             }
         }
-        handle.log_sub = None;
-        if let Some(writer) = handle.log_writer.take() {
-            writer.close().await;
-        }
+        close_run_log(&mut handle, id).await;
         handle.store.write_terminal_state(1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
 
@@ -586,10 +652,7 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        handle.log_sub = None;
-        if let Some(writer) = handle.log_writer.take() {
-            writer.close().await;
-        }
+        close_run_log(handle, &id).await;
         handle.store.write_terminal_state(result);
         let handle = runs.remove(&id).expect("completed run remains registered");
         drop(runs);
@@ -679,7 +742,28 @@ struct LaunchCommon {
     log_sub: Option<Subscriber<EventKind>>,
 }
 
+async fn close_run_log(handle: &mut RunHandle, id: &str) {
+    handle.log_sub = None;
+    if let Some(writer) = handle.log_writer.take() {
+        writer.close().await;
+    }
+    crate::events::remove_run_log_level(id);
+}
+
+fn apply_persisted_log_level(gremlin: &Gremlin) {
+    let value = gremlin.state.store_handle().read_field("log_level");
+    let level = crate::events::RunLogLevel::from_json(value.as_ref())
+        .ok()
+        .flatten();
+    if let Some(level) = level {
+        crate::events::set_run_log_level(&gremlin.id, level);
+    } else {
+        crate::events::remove_run_log_level(&gremlin.id);
+    }
+}
+
 fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCommon {
+    apply_persisted_log_level(gremlin);
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
     let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin);
     let store = gremlin.state.store_handle();
@@ -780,6 +864,51 @@ fn insert_run_entry_inner(
 }
 
 #[cfg(test)]
+mod chat_id_scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_collects_only_chat_attempt_directories() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["chat-0001-0001", "chat-0001-0002", "chat-000a-9999"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        for name in ["other-0001", "chat-0002-001", "chat-0003-abcd"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        std::fs::write(root.path().join("chat-0004-0001"), b"").unwrap();
+        assert_eq!(
+            persisted_chat_ids(root.path()).unwrap(),
+            HashSet::from(["chat-0001".to_string(), "chat-000a".to_string()])
+        );
+    }
+
+    #[test]
+    fn missing_root_is_empty_but_other_root_errors_propagate() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(persisted_chat_ids(&root.path().join("missing"))
+            .unwrap()
+            .is_empty());
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(persisted_chat_ids(&file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_metadata_errors_propagate() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let link = root.path().join("chat-0001-0001");
+        symlink("missing", &link).unwrap();
+        assert!(persisted_chat_ids(root.path()).is_err());
+        std::fs::remove_file(&link).unwrap();
+        symlink("chat-0001-0001", &link).unwrap();
+        assert!(persisted_chat_ids(root.path()).is_err());
+    }
+}
+
+#[cfg(test)]
 mod controller_claim_tests {
     use super::*;
     use std::sync::Barrier;
@@ -854,6 +983,7 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn chat_launch_and_finish_preserve_run_identity_and_terminal_payload() {
+        let _sandbox = crate::test_support::Sandbox::new();
         for result in [0, 7, -1] {
             let root = tempfile::tempdir().unwrap();
             let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
@@ -922,6 +1052,7 @@ mod accounting_barrier_tests {
 
     #[tokio::test]
     async fn stop_waits_for_external_chat_producer_without_holding_registry_lock() {
+        let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
         let gremlin = super::super::chat::create_chat_gremlin(
@@ -972,6 +1103,7 @@ mod accounting_barrier_tests {
 
     #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {
+        let _sandbox = crate::test_support::Sandbox::new();
         struct OnDrop(Arc<AtomicBool>);
         impl Drop for OnDrop {
             fn drop(&mut self) {

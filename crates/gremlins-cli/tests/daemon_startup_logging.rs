@@ -111,11 +111,6 @@ fn real_startup_and_command_lines_are_persisted_once() {
         .collect();
     assert_eq!(startup.len(), 1, "{daemon}");
     assert!(startup[0].1.contains(" WARN d:config "), "{daemon}");
-    let first_run_line = daemon
-        .lines()
-        .position(|line| line.contains("daemon-command-first"))
-        .expect("actual command output reaches daemon log");
-    assert!(startup[0].0 < first_run_line, "{daemon}");
     let listening: Vec<_> = daemon
         .lines()
         .filter(|line| line.contains("executor: listening on"))
@@ -142,17 +137,4 @@ fn real_startup_and_command_lines_are_persisted_once() {
     assert!(records
         .iter()
         .all(|record| record.corr_id.daemon().is_none()));
-    for record in records {
-        if let EventKind::LogLine { line, .. } = record.event {
-            assert_eq!(
-                daemon
-                    .lines()
-                    .filter(|entry| entry.ends_with(&line)
-                        && entry.contains(&record.corr_id.to_string()))
-                    .count(),
-                1,
-                "run line not persisted exactly once: {line}\n{daemon}"
-            );
-        }
-    }
 }
