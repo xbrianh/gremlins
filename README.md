@@ -509,6 +509,36 @@ Other review stages match `review*`, and unmatched stages use the profile's `mod
 New Scout tasks use the profile's task mapping; unmapped task kinds use the
 effective model of their stage, not an old task-model pin.
 
+#### Copilot endpoint routing
+
+Copilot stages and Task overrides automatically use the HTTP endpoint advertised
+by the authenticated account's `/models` catalog for the exact model ID. For example:
+
+```yaml
+model-profiles:
+  copilot:
+    model: model://copilot/gpt-6.2-astra
+    task-models:
+      Scout: model://copilot/gpt-6-luna
+```
+
+Discovery is lazy at runtime, not during definition validation. Catalogs (including
+unavailable results) are cached for five minutes, shared across models for the same
+credential/account and API base, with at most 64 entries. Responses-only models use
+`/responses`; chat-only models use `/chat/completions`. Models advertising both keep
+Rig's preference: Responses for IDs containing `codex` (case-insensitive), chat otherwise.
+An explicit endpoint list supporting neither HTTP route is an error; `ws:/responses`
+is not HTTP `/responses`.
+
+If discovery is unavailable, the ID is unknown, or legacy metadata omits
+`supported_endpoints`, Gremlins keeps Rig's preference and emits a debug fallback
+diagnostic. To bypass discovery, explicitly select
+`model://copilot/gpt-6.2-astra?route=responses` or
+`model://copilot/gpt-6-luna?route=chat`. Only these two override values are accepted;
+`route` is a Copilot client option and never enters the inference payload.
+Responses tool continuations preserve structured reasoning; chat history behavior
+is unchanged.
+
 ### `prompt:` field
 
 ```yaml
@@ -1037,6 +1067,7 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 | `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic` |
 | `intent` | `edits` / `panel` | `copilot` |
+| `route` | `responses` / `chat` (default: automatic discovery) | `copilot` |
 | `strict_tools` | `bool` | `copilot` |
 | `tool_result_array_content` | `bool` | `copilot` |
 
@@ -1054,6 +1085,10 @@ for that model.
 behavior — for example, an invalid Copilot `intent` no longer silently falls
 back to `Panel`. Unknown keys (e.g. `foo=bar`) pass through to
 `additional_params` with JSON-coerced typing and never displace a default.
+
+Copilot's `route` option accepts only `responses` or `chat`; invalid values are
+rejected before inference. It overrides endpoint discovery and is never sent in
+the inference payload.
 
 - The `cmd` provider does not parse params — the full string after `cmd/` is
   treated as the shell command.

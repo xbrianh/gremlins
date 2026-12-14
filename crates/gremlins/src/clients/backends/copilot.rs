@@ -17,8 +17,12 @@ const DEFAULT_MODEL: &str = "gpt-4o";
 
 mod auth;
 mod catalog;
+mod routing;
+use routing::Route;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod run_test;
 pub use auth::{
     check_copilot_github_token, check_copilot_oauth_credential, CopilotCredentialStatus,
 };
@@ -31,7 +35,37 @@ struct CopilotRunState {
     client: OpenAI,
     strict_tools: bool,
     tool_result_array_content: bool,
+    route: Option<Route>,
     native: NativeRunState<()>,
+}
+
+impl CopilotRunState {
+    async fn make_model(&self, model: &str) -> Result<(DynModel<Completion>, Route), ClientError> {
+        let route = routing::resolve_route(&self.client, model, self.route)
+            .await
+            .map_err(|message| ClientError::Runtime { message })?;
+        let mut mdl = if let Some(route) = route {
+            let wire_route = match route {
+                Route::Chat => rig_core::providers::openai::wire::Route::Chat,
+                Route::Responses => rig_core::providers::openai::wire::Route::Responses,
+            };
+            let transport = self.client.chat("").transport;
+            self.client.config().clone().with_route(wire_route).connect(transport).completion(model)
+        } else {
+            self.client.completion(model)
+        };
+        let route = match &mdl.wire {
+            rig_core::providers::openai::wire::OpenAiWire::Chat(_) => Route::Chat,
+            rig_core::providers::openai::wire::OpenAiWire::Responses(_) => Route::Responses,
+        };
+        if self.strict_tools {
+            mdl.wire = mdl.wire.with_strict_tools();
+        }
+        if self.tool_result_array_content {
+            mdl.wire = mdl.wire.with_tool_result_array_content();
+        }
+        Ok((mdl.erase(), route))
+    }
 }
 
 /// Parse Copilot-specific typed flags from the model-spec parameter map.
@@ -59,6 +93,10 @@ fn parse_extra_params(
         None => false,
     };
     Ok((strict_tools, tool_result_array_content))
+}
+
+fn parse_route(params: &indexmap::IndexMap<String, String>) -> Result<Option<Route>, String> {
+    params.get("route").map(|value| value.parse()).transpose()
 }
 
 // ── CopilotBackend ───────────────────────────────────────────────────────
@@ -91,7 +129,10 @@ impl CopilotBackend {
         extra_params: &indexmap::IndexMap<String, String>,
         make_exchanger: impl FnOnce() -> Result<Arc<dyn CopilotTokenExchanger>, String>,
     ) -> Result<Arc<dyn Backend>, String> {
+        let route = parse_route(extra_params)?;
         let client = resolve_auth(make_exchanger)?;
+        let resolved = Self::resolve_params(extra_params)?;
+        let (strict_tools, tool_result_array_content) = parse_extra_params(extra_params)?;
 
         let model = if model.is_empty() {
             DEFAULT_MODEL.to_string()
@@ -101,14 +142,12 @@ impl CopilotBackend {
 
         let tool_filter = crate::clients::config::tool_filter(native_block);
 
-        let resolved = Self::resolve_params(extra_params)?;
-        let (strict_tools, tool_result_array_content) = parse_extra_params(extra_params)?;
-
         Ok(Arc::new(Self {
             state: CopilotRunState {
                 client,
                 strict_tools,
                 tool_result_array_content,
+                route,
                 native: NativeRunState::new(
                     (),
                     model,
@@ -124,20 +163,31 @@ impl CopilotBackend {
 
 #[async_trait]
 impl Backend for CopilotBackend {
-    fn build_model(&self, spec: &str) -> Option<DynModel<Completion>> {
-        let (provider, model) = crate::model_uri::provider_and_model(spec)?;
-        if provider == PROVIDER_NAME {
-            let mut mdl = self.state.client.completion(&model);
-            if self.state.strict_tools {
-                mdl.wire = mdl.wire.with_strict_tools();
-            }
-            if self.state.tool_result_array_content {
-                mdl.wire = mdl.wire.with_tool_result_array_content();
-            }
-            Some(mdl.erase())
-        } else {
-            None
+    async fn make_model(&self, spec: &str) -> Result<Option<DynModel<Completion>>, ClientError> {
+        let Some((provider, model)) = crate::model_uri::provider_and_model(spec) else {
+            return Ok(None);
+        };
+        if provider != PROVIDER_NAME {
+            return Ok(None);
         }
+        Ok(Some(self.state.make_model(&model).await?.0))
+    }
+
+    async fn select_task_model(
+        &self,
+        spec: &str,
+    ) -> Result<Option<crate::clients::backend::TaskModelSelection>, ClientError> {
+        let Some((provider, model)) = crate::model_uri::provider_and_model(spec) else {
+            return Ok(None);
+        };
+        if provider != PROVIDER_NAME {
+            return Ok(None);
+        }
+        let (model, route) = self.state.make_model(&model).await?;
+        Ok(Some(crate::clients::backend::TaskModelSelection {
+            model,
+            preserve_reasoning: route == Route::Responses,
+        }))
     }
 
     async fn run(
@@ -152,30 +202,22 @@ impl Backend for CopilotBackend {
             .native
             .effective_model(ctx.params.model.as_deref());
 
-        let client = &self.state.client;
-        let strict_tools = self.state.strict_tools;
-        let tool_result_array_content = self.state.tool_result_array_content;
-
-        let make_model = async move {
-            let mut mdl = client.completion(&model_name);
-            if strict_tools {
-                mdl.wire = mdl.wire.with_strict_tools();
-            }
-            if tool_result_array_content {
-                mdl.wire = mdl.wire.with_tool_result_array_content();
-            }
-            Ok(mdl.erase())
-        };
-
         self.state
             .native
-            .single_attempt(
+            .single_attempt_with_history(
                 &params.prompt,
                 ctx,
                 cancel,
                 interactive,
-                crate::clients::native::PreserveReasoning::No,
-                make_model,
+                async {
+                    let (model, route) = self.state.make_model(&model_name).await?;
+                    let preserve_reasoning = if route == Route::Responses {
+                        crate::clients::native::PreserveReasoning::Yes
+                    } else {
+                        crate::clients::native::PreserveReasoning::No
+                    };
+                    Ok((model, preserve_reasoning))
+                },
             )
             .await
     }
@@ -203,7 +245,7 @@ impl Backend for CopilotBackend {
             match k.as_str() {
                 "temperature" => temperature = Some(params::parse_f64("copilot", k, v)?),
                 "max_tokens" => max_tokens = Some(params::parse_u64("copilot", k, v)?),
-                "intent" | "strict_tools" | "tool_result_array_content" => {}
+                "intent" | "strict_tools" | "tool_result_array_content" | "route" => {}
                 _ => {
                     additional.insert(k.clone(), params::coerce(v));
                 }
@@ -236,6 +278,7 @@ mod tests {
                 client,
                 strict_tools: false,
                 tool_result_array_content: false,
+                route: None,
                 native: NativeRunState::new(
                     (),
                     "gpt-4o".into(),
@@ -274,6 +317,21 @@ mod tests {
     }
 
     // ── parse_extra_params tests ─────────────────────────────────────
+
+    #[test]
+    fn route_is_validated_and_consumed_before_authentication() {
+        for route in ["responses", "chat"] {
+            let params = indexmap::IndexMap::from([("route".into(), route.into())]);
+            let resolved = CopilotBackend::resolve_params(&params).unwrap();
+            assert!(!resolved.additional.contains_key("route"));
+        }
+        let params = indexmap::IndexMap::from([("route".into(), "invalid".into())]);
+        let error = CopilotBackend::build_with_exchanger(
+            "gpt-6.2-astra", &HashMap::new(), &params,
+            || panic!("invalid route must be rejected before authentication"),
+        ).unwrap_err();
+        assert!(error.contains("route must be responses or chat"), "{error}");
+    }
 
     #[test]
     fn extra_params_strict_tools_true() {

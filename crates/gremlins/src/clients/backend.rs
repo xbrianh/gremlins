@@ -151,6 +151,12 @@ impl std::fmt::Debug for RunParams {
 
 pub use crate::clients::error::ClientError;
 
+/// A Task model and the history policy selected with its wire.
+pub struct TaskModelSelection {
+    pub model: DynModel<Completion>,
+    pub preserve_reasoning: bool,
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     async fn run(
@@ -185,6 +191,21 @@ pub trait Backend: Send + Sync {
     /// Backends that must await credentials override `make_model` instead.
     fn build_model(&self, _spec: &str) -> Option<DynModel<Completion>> {
         None
+    }
+
+    /// Select a Task model and its history policy atomically. Route-dependent
+    /// backends override this to derive the policy from the actual selected wire.
+    async fn select_task_model(
+        &self,
+        spec: &str,
+    ) -> Result<Option<TaskModelSelection>, ClientError> {
+        Ok(self
+            .make_model(spec)
+            .await?
+            .map(|model| TaskModelSelection {
+                model,
+                preserve_reasoning: matches!(self.name(), "azure-openai" | "anthropic"),
+            }))
     }
 
     /// Build a model from a provider-raw spec string, possibly awaiting

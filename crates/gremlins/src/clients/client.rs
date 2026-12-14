@@ -308,7 +308,7 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
     let client = Client::from_uri(uri)?;
     let backend = client.get_or_build_backend()?;
     let model = backend
-        .make_model(spec)
+        .select_task_model(spec)
         .await
         .map_err(|e| {
             format!(
@@ -332,7 +332,10 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
     // reasoning items in history; Chat Completions backends do not. Carry that
     // preference on the selected TaskModel so a cross-provider task override
     // does not inherit the parent's opposite setting.
-    let preserve_reasoning = matches!(client.provider(), "azure-openai" | "anthropic");
+    let super::backend::TaskModelSelection {
+        model,
+        preserve_reasoning,
+    } = model;
     Ok(super::agent::task::TaskModel {
         model,
         backend: Some(backend),
