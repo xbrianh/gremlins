@@ -160,6 +160,13 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         })
         .unwrap();
     events.push(EventKind::ReportedAggregate { usage: aggregate });
+    for outcome in [
+        crate::events::TaskOutcome::Succeeded,
+        crate::events::TaskOutcome::Failed,
+        crate::events::TaskOutcome::Cancelled,
+    ] {
+        events.push(EventKind::TaskFinished { outcome });
+    }
     events
         .into_iter()
         .map(|event| {
@@ -169,6 +176,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | RunFailed { .. }
                 | RunStopped {}
                 | RunRemoved {}
+                | TaskFinished { .. }
                 | UsageCommitted { .. }
                 | TokenUsage { .. }
                 | StageTransition { .. }

@@ -323,9 +323,14 @@ mod tests {
                 scope.clone(),
                 scope.clone().with_task("review:code\\x.child"),
                 scope.clone().with_task("review:code\\xy"),
+                scope.clone().with_task("review:code\\x.child.grandchild"),
+                scope.clone().with_task("review:code\\x.sibling"),
             ];
             let nonmatching = [
-                scope.clone().with_stage_run_id("invocation:2\\x"),
+                scope
+                    .clone()
+                    .with_task("review:code\\x.child")
+                    .with_stage_run_id("invocation:2\\x"),
                 scope.clone().with_stage("other"),
                 scope.clone().with_run(CHILD_RUN),
                 CorrId::new().with_run("R").with_stage("inspect:debug\\x"),
@@ -358,10 +363,69 @@ mod tests {
                 task: "review:code\\x".into(),
             });
             let (mut follow, lines) = selected.start().unwrap();
-            assert_eq!(lines, history[1..3]);
+            let parent_history = [history[1..3].to_vec(), history[4..].to_vec()].concat();
+            assert_eq!(lines, parent_history);
+
+            let mut tree = StageTree::new("R".into());
+            tree.load(
+                &gremlins::definition::r#static::StaticDefinition::deserialize_owned(
+                    &serde_json::to_vec(&json!({
+                        "__gremlins_expanded__": true, "name": "tasks",
+                        "default_model": "cmd/true",
+                        "stages": [{"name": "inspect:debug\\x", "type": "agent",
+                            "prompt": ["inspect"]}]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+            );
+            for line in &history {
+                tree.observe_record(&LogRecord::decode(line).unwrap());
+            }
+            let child = RowKey::Task {
+                path: "inspect:debug\\x".into(),
+                stage_run_id: "invocation:1\\x".into(),
+                task: "review:code\\x.child".into(),
+            };
+            assert!(tree.rows.iter().any(|row| row.key == child));
+            tree.cursor = child.clone();
+            let mut completed =
+                LogRecord::decode(&record(scope.clone(), "parent-completed")).unwrap();
+            completed.event = gremlins::events::EventKind::TaskFinished {
+                outcome: gremlins::events::TaskOutcome::Succeeded,
+            };
+            tree.observe_record(&completed);
+            assert_eq!(
+                tree.rows
+                    .iter()
+                    .find(|row| row.key == selected.row)
+                    .unwrap()
+                    .status,
+                crate::tui::stage_tree::Status::Done,
+            );
+            assert_eq!(tree.cursor, child);
+            completed.corr_id = scope.clone().with_task("review:code\\x.child");
+            tree.observe_record(&completed);
+            assert_eq!(tree.cursor, child);
+            tree.observe(&json!({
+                "ts": 1, "seq": 1, "corr_id": execution.to_string(),
+                "event": {"type": "stage_boundary", "stage": "inspect:debug\\x",
+                    "stage_run_id": "invocation:1\\x", "stage_type": "agent",
+                    "active": false}
+            }));
+            assert_eq!(tree.cursor, child);
+            assert_eq!(tree.rows[tree.cursor_index()].key, child);
+            assert_eq!(
+                tree.rows[tree.cursor_index()].status,
+                crate::tui::stage_tree::Status::Done,
+            );
+            let (mut child_follow, child_lines) = selection(tree.cursor.clone()).start().unwrap();
+            assert_eq!(child_lines, vec![history[2].clone(), history[4].clone()]);
             let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
             let mut appended = Vec::new();
-            for (i, (matching, nonmatching)) in matching.iter().zip(&nonmatching).enumerate() {
+            for (i, (matching, nonmatching)) in
+                matching.iter().zip(nonmatching.iter().cycle()).enumerate()
+            {
                 let line = record(matching.clone(), &format!("follow-{i}"));
                 writeln!(writer, "{line}").unwrap();
                 appended.push(line);
@@ -370,8 +434,14 @@ mod tests {
             }
             assert_eq!(execution_follow.tick().lines, appended);
             assert!(execution_follow.tick().lines.is_empty());
-            assert_eq!(follow.tick().lines, appended[1..3]);
+            let parent_appended = [appended[1..3].to_vec(), appended[4..].to_vec()].concat();
+            assert_eq!(follow.tick().lines, parent_appended);
             assert!(follow.tick().lines.is_empty());
+            assert_eq!(
+                child_follow.tick().lines,
+                vec![appended[2].clone(), appended[4].clone()],
+            );
+            assert!(child_follow.tick().lines.is_empty());
         });
     }
 

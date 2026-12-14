@@ -942,6 +942,24 @@ pub(crate) async fn run_agent_loop_nested(
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
 ) -> Result<CompletedRun, ClientError> {
+    struct TaskTerminal {
+        route: Option<crate::events::EventRoute>,
+    }
+    impl TaskTerminal {
+        fn finish(&mut self, outcome: crate::events::TaskOutcome) {
+            if let Some(route) = self.route.take() {
+                route.emit(EventKind::TaskFinished { outcome });
+            }
+        }
+    }
+    impl Drop for TaskTerminal {
+        fn drop(&mut self) {
+            self.finish(crate::events::TaskOutcome::Failed);
+        }
+    }
+    let mut terminal = TaskTerminal {
+        route: Some(tool_ctx.route.clone()),
+    };
     let opts = LoopOpts {
         provider,
         extra,
@@ -1003,6 +1021,11 @@ pub(crate) async fn run_agent_loop_nested(
     } else {
         log::info!("task: end");
     }
+    terminal.finish(match &result {
+        Ok(completed) if completed.exit_code == 0 => crate::events::TaskOutcome::Succeeded,
+        Err(ClientError::Cancelled) => crate::events::TaskOutcome::Cancelled,
+        _ => crate::events::TaskOutcome::Failed,
+    });
     result
 }
 

@@ -49,6 +49,15 @@ pub enum UsageRecordKind {
     ReportedAggregate,
 }
 
+/// Terminal outcome of a nested Task execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
 /// Every event kind that flows through the bus.
 ///
 /// Tagged with `"type"` so the wire envelope for the socket forwarder matches
@@ -101,6 +110,9 @@ pub enum EventKind {
         revision: u64,
         usage: crate::usage::RunUsage,
     },
+
+    /// A terminal lifecycle fact on the nested Task's result route.
+    TaskFinished { outcome: TaskOutcome },
 
     // ── From InteractiveEvent ─────────────────────────────────────────
     #[serde(rename = "turn_started")]

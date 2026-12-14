@@ -126,7 +126,7 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
             if *active { "started" } else { "ended" }
         )),
         EventKind::Bail { reason } => Owned(format!("bail: {reason}")),
-        EventKind::Ended { .. } => return None,
+        EventKind::TaskFinished { .. } | EventKind::Ended { .. } => return None,
         EventKind::SkillLoaded { name } => Owned(format!("skill loaded: {name}")),
         EventKind::OperatorMessage { text } => Owned(format!("operator: {text}")),
         EventKind::Error { message, .. } => Owned(format!("error: {message}")),

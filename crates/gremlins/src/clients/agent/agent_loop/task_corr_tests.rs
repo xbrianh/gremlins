@@ -9,6 +9,115 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[tokio::test]
+async fn task_terminal_facts_survive_info_suppression_once_with_result_correlation() {
+    use crate::events::{RunLogLevel, TaskOutcome};
+    for expected in [
+        TaskOutcome::Succeeded,
+        TaskOutcome::Failed,
+        TaskOutcome::Cancelled,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = format!("gr-test-{}", uuid::Uuid::new_v4());
+        let mut gremlin = crate::executor::test_harness::GremlinBuilder::new([])
+            .id(&run)
+            .at(dir.path().to_owned(), None, dir.path().to_owned());
+        let (_interactive, writer, log_subscription) =
+            crate::executor::supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
+        let (_sub, mut events) = crate::events::subscribe_run(&run);
+        crate::events::set_run_log_level(&run, RunLogLevel::Off);
+        let mut runtime = test_tool_ctx();
+        runtime.event_payload_id = run.clone();
+        runtime.route.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage("plan.agent")
+            .with_stage_run_id("execution")
+            .with_attempt(3)
+            .with_turn_token("operator")
+            .with_turn(7)
+            .with_tool("stage-tool")
+            .with_task("2.abcd.1.ef01")
+            .with_launch("raw-launch");
+        runtime.route.context = crate::events::EventContext {
+            model: Some("child-model".into()),
+            task_kind: Some("Implement".into()),
+        };
+        let cancel = CancelToken::new();
+        if expected == TaskOutcome::Cancelled {
+            cancel.cancel();
+        }
+        let model = named_mock("child-model", [finished_turn("done", "child result")]);
+        let result = run_agent_loop_nested(
+            model.erase(),
+            "work",
+            None,
+            &runtime,
+            &cancel,
+            None,
+            "2.abcd.1.ef01",
+            5.0,
+            if expected == TaskOutcome::Failed {
+                0
+            } else {
+                2
+            },
+            0,
+            None,
+            None,
+            None,
+            false,
+            crate::conversation::new_blank_conversation("hi", false, None),
+        )
+        .await;
+        match expected {
+            TaskOutcome::Succeeded => {
+                assert_eq!(result.unwrap().text_result.as_deref(), Some("child result"))
+            }
+            TaskOutcome::Failed => assert!(matches!(result, Err(ClientError::Runtime { .. }))),
+            TaskOutcome::Cancelled => assert!(matches!(result, Err(ClientError::Cancelled))),
+        }
+        let events = crate::test_support::drain_events(&mut events);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::LogLine { .. })));
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::TaskFinished { .. }))
+            .collect();
+        assert_eq!(terminal.len(), 1);
+        let event = terminal[0];
+        assert_eq!(event.corr_id(), &runtime.route.corr_id);
+        assert_eq!(event.context(), &runtime.route.context);
+        assert!(
+            matches!(event.kind(), EventKind::TaskFinished { outcome } if *outcome == expected)
+        );
+        drop(log_subscription);
+        tokio::time::timeout(Duration::from_secs(5), writer.close())
+            .await
+            .expect("run log writer must drain and terminate");
+        let records: Vec<_> = std::fs::read_to_string(dir.path().join("log"))
+            .unwrap()
+            .lines()
+            .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
+            .collect();
+        assert!(!records
+            .iter()
+            .any(|record| matches!(record.event, EventKind::LogLine { .. })));
+        let terminal: Vec<_> = records
+            .iter()
+            .filter(|record| matches!(record.event, EventKind::TaskFinished { .. }))
+            .collect();
+        assert_eq!(terminal.len(), 1, "one persisted terminal for {expected:?}");
+        let record = terminal[0];
+        assert_eq!(record.seq, event.seq());
+        assert_eq!(record.corr_id, runtime.route.corr_id);
+        assert_eq!(record.model, runtime.route.context.model);
+        assert_eq!(record.task_kind, runtime.route.context.task_kind);
+        assert!(matches!(record.event, EventKind::TaskFinished { outcome } if outcome == expected));
+        crate::events::remove_run_log_level(&run);
+    }
+}
+
+#[tokio::test]
 async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("evidence.txt");
@@ -192,6 +301,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let mut reasoning_tasks = HashSet::new();
     let mut complete_tasks = HashSet::new();
     let mut log_tasks = HashSet::new();
+    let mut terminal_tasks = HashSet::new();
     for event in &events {
         let corr = event.corr_id();
         let expected_corr = match event.context().model.as_deref() {
@@ -205,6 +315,13 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         };
         assert_eq!(corr, &expected_corr, "{event:?}");
         match event.kind() {
+            EventKind::TaskFinished { outcome } => {
+                assert_eq!(*outcome, crate::events::TaskOutcome::Succeeded);
+                assert!(
+                    terminal_tasks.insert(corr.task().unwrap().to_owned()),
+                    "duplicate terminal fact"
+                );
+            }
             EventKind::ToolResult { id, .. } | EventKind::ToolOutputChunk { id, .. } => {
                 if let Some(task) = corr.task() {
                     assert!(id.starts_with(&format!("{task}.")), "{id}");
@@ -234,6 +351,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         }
     }
     assert!(stage_count > 0);
+    assert_eq!(terminal_tasks, tasks);
     assert_eq!(tool_tasks, tasks);
     assert_eq!(stream_tasks, tasks);
     assert_eq!(reasoning_tasks, tasks);

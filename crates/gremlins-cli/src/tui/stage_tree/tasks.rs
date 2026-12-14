@@ -1,4 +1,5 @@
-//! First-seen Task identities and permanent completion tombstones.
+//! First-seen task identities with retained explicit and inferred terminal state.
+use gremlins::events::TaskOutcome;
 use std::collections::HashMap;
 
 use super::{RowKey, RowKind, StageRow, Status, MAX_PENDING_KEY_BYTES, MAX_PENDING_STATUSES};
@@ -9,10 +10,21 @@ pub(super) struct Task {
     pub stage_run_id: String,
     pub task: String,
     pub kind: Option<String>,
-    pub finished: bool,
+    pub outcome: Option<TaskOutcome>,
+    pub inferred_stopped: bool,
 }
 
 impl Task {
+    pub fn status(&self) -> Status {
+        match self.outcome {
+            Some(TaskOutcome::Succeeded) => Status::Done,
+            Some(TaskOutcome::Failed) => Status::Failed,
+            Some(TaskOutcome::Cancelled) => Status::Stopped,
+            None if self.inferred_stopped => Status::Stopped,
+            None => Status::Running,
+        }
+    }
+
     fn row_name(&self) -> String {
         format!(
             "{} {}",
@@ -81,9 +93,13 @@ impl Tasks {
     pub fn record(&mut self, task: Task) -> bool {
         if let Some(index) = self.position(&task) {
             let existing = &mut self.entries[index];
-            let changed = (!existing.finished && task.finished)
+            let changed = (task.outcome.is_some() && existing.outcome != task.outcome)
+                || (!existing.inferred_stopped && task.inferred_stopped)
                 || (existing.kind.is_none() && task.kind.is_some());
-            existing.finished |= task.finished;
+            if task.outcome.is_some() {
+                existing.outcome = task.outcome;
+            }
+            existing.inferred_stopped |= task.inferred_stopped;
             if existing.kind.is_none() {
                 existing.kind = task.kind;
             }
@@ -140,7 +156,8 @@ impl Tasks {
         for mut task in history {
             if let Some(index) = live.position(&task) {
                 let existing = &live.entries[index];
-                task.finished |= existing.finished;
+                task.outcome = existing.outcome.or(task.outcome);
+                task.inferred_stopped |= existing.inferred_stopped;
                 if task.kind.is_none() {
                     task.kind.clone_from(&existing.kind);
                 }
@@ -148,15 +165,17 @@ impl Tasks {
             self.record(task);
         }
         for task in live.entries {
-            self.record(task);
+            if !self.contains(&task) {
+                self.record(task);
+            }
         }
     }
 
     pub fn close(&mut self, path: &str, execution: &str) -> bool {
         let mut changed = false;
         for task in &mut self.entries {
-            if task.path == path && task.stage_run_id == execution && !task.finished {
-                task.finished = true;
+            if task.path == path && task.stage_run_id == execution && !task.inferred_stopped {
+                task.inferred_stopped = true;
                 changed = true;
             }
         }
@@ -172,13 +191,11 @@ impl Tasks {
         let tasks: Vec<_> = self
             .entries
             .iter()
-            .filter(|task| {
-                !task.finished && task.path == parent.path && execution(&task.stage_run_id)
-            })
+            .filter(|task| task.path == parent.path && execution(&task.stage_run_id))
             .collect();
         // The path is already fixed by the filter; execution remains part of
         // every identity so equal task IDs in different runs never attach.
-        let running: HashMap<(&str, &str), usize> = tasks
+        let identities: HashMap<(&str, &str), usize> = tasks
             .iter()
             .enumerate()
             .map(|(index, task)| ((task.stage_run_id.as_str(), task.task.as_str()), index))
@@ -186,7 +203,7 @@ impl Tasks {
         let mut children = vec![Vec::new(); tasks.len()];
         let mut roots = Vec::new();
         for (index, task) in tasks.iter().enumerate() {
-            if let Some(ancestor) = nearest_running_parent(task, &running) {
+            if let Some(ancestor) = nearest_parent(task, &identities) {
                 children[ancestor].push(index);
             } else {
                 roots.push(index);
@@ -208,7 +225,7 @@ impl Tasks {
                 name: task.row_name(),
                 kind: RowKind::Task,
                 depth,
-                status: Status::Running,
+                status: task.status(),
             });
             pending.extend(
                 children[index]
@@ -220,10 +237,10 @@ impl Tasks {
     }
 }
 
-fn nearest_running_parent(task: &Task, running: &HashMap<(&str, &str), usize>) -> Option<usize> {
+fn nearest_parent(task: &Task, identities: &HashMap<(&str, &str), usize>) -> Option<usize> {
     let mut id = parent_id(&task.task);
     while let Some(candidate) = id {
-        if let Some(&ancestor) = running.get(&(task.stage_run_id.as_str(), candidate)) {
+        if let Some(&ancestor) = identities.get(&(task.stage_run_id.as_str(), candidate)) {
             return Some(ancestor);
         }
         id = parent_id(candidate);
@@ -254,7 +271,7 @@ impl From<Vec<(RowKey, Status)>> for TreeStatuses {
 
 #[cfg(test)]
 mod tests {
-    use super::{Task, Tasks, MAX_PENDING_KEY_BYTES, MAX_PENDING_STATUSES};
+    use super::{Task, TaskOutcome, Tasks, MAX_PENDING_KEY_BYTES, MAX_PENDING_STATUSES};
 
     fn task(id: &str) -> Task {
         Task {
@@ -262,7 +279,29 @@ mod tests {
             stage_run_id: "run".into(),
             task: id.into(),
             kind: None,
-            finished: false,
+            outcome: None,
+            inferred_stopped: false,
+        }
+    }
+
+    #[test]
+    fn explicit_outcomes_override_inference_and_stale_running() {
+        for (outcome, status) in [
+            (TaskOutcome::Succeeded, super::Status::Done),
+            (TaskOutcome::Failed, super::Status::Failed),
+            (TaskOutcome::Cancelled, super::Status::Stopped),
+        ] {
+            let mut tasks = Tasks::default();
+            tasks.record(task("a"));
+            tasks.close("stage", "run");
+            assert_eq!(tasks.entries()[0].status(), super::Status::Stopped);
+            let mut explicit = task("a");
+            explicit.outcome = Some(outcome);
+            tasks.record(explicit);
+            tasks.record(task("a"));
+            assert_eq!(tasks.entries()[0].status(), status);
+            tasks.seed(vec![task("a")]);
+            assert_eq!(tasks.entries()[0].status(), status);
         }
     }
 
@@ -275,7 +314,7 @@ mod tests {
         assert!(tasks.buffer(task("b"), other_pending));
         assert!(!tasks.buffer(task("c"), other_pending));
         let mut completed = task("a");
-        completed.finished = true;
+        completed.outcome = Some(TaskOutcome::Succeeded);
         completed.kind = Some("Build".into());
         assert!(tasks.buffer(completed.clone(), usize::MAX));
         assert!(!tasks.buffer(task("c"), usize::MAX));
@@ -302,22 +341,22 @@ mod tests {
             oversized.task.push('x');
             assert!(!tasks.buffer(oversized.clone(), 0));
             tasks.record(oversized.clone());
-            oversized.finished = true;
+            oversized.outcome = Some(TaskOutcome::Succeeded);
             assert!(tasks.buffer(oversized.clone(), MAX_PENDING_STATUSES));
             assert_eq!(tasks.entries(), &[boundary, oversized]);
         }
     }
 
     #[test]
-    fn buffered_seed_counts_only_new_identities_and_preserves_tombstones() {
+    fn buffered_seed_counts_only_new_identities_and_preserves_outcomes() {
         let mut tasks = Tasks::default();
         let mut live = task("live");
-        live.finished = true;
+        live.outcome = Some(TaskOutcome::Succeeded);
         live.kind = Some("Build".into());
         tasks.record(live.clone());
         tasks.record(task("live-only"));
         let mut completed = task("new");
-        completed.finished = true;
+        completed.outcome = Some(TaskOutcome::Succeeded);
         completed.kind = Some("Exec".into());
         tasks.buffer_seed(
             vec![
@@ -349,7 +388,7 @@ mod tests {
         tasks.buffer_seed(vec![oversized.clone(), task("accepted")], 0);
         assert_eq!(tasks.entries(), &[task("accepted")]);
         tasks.record(oversized.clone());
-        oversized.finished = true;
+        oversized.outcome = Some(TaskOutcome::Succeeded);
         tasks.buffer_seed(vec![oversized.clone(), oversized.clone()], usize::MAX);
         assert_eq!(tasks.entries(), &[oversized.clone(), task("accepted")]);
         assert_eq!(tasks.drain_pending().len(), 2);
@@ -369,7 +408,7 @@ mod tests {
         assert!(tasks.record(task("b")));
         assert!(!tasks.record(task("a")));
         let mut completed = task("a");
-        completed.finished = true;
+        completed.outcome = Some(TaskOutcome::Succeeded);
         completed.kind = Some("Build".into());
         assert!(tasks.record(completed.clone()));
         assert!(!tasks.record(task("a")));
@@ -388,10 +427,10 @@ mod tests {
     }
 
     #[test]
-    fn seed_preserves_history_order_and_live_tombstones() {
+    fn seed_preserves_history_order_and_live_outcomes() {
         let mut tasks = Tasks::default();
         let mut live = task("a");
-        live.finished = true;
+        live.outcome = Some(TaskOutcome::Succeeded);
         live.kind = Some("Build".into());
         tasks.record(live.clone());
         tasks.record(task("live-only"));

@@ -10,7 +10,7 @@ pub(crate) mod view;
 use executions::{Execution, Executions};
 
 use gremlins::definition::r#static::StaticDefinition;
-use gremlins::events::{CorrId, EventKind};
+use gremlins::events::{CorrId, EventKind, TaskOutcome};
 use gremlins::executor::gremlin::RunUsage;
 use gremlins::log_record::LogRecord;
 use gremlins::stage_spec::node::StageSpec;
@@ -480,14 +480,17 @@ impl StageTree {
         ) else {
             return;
         };
-        let finished = matches!(&record.event, EventKind::LogLine { line, .. } if line.starts_with("task: end"))
-            || self.executions.is_closed(path, execution);
+        let outcome: Option<TaskOutcome> = match &record.event {
+            EventKind::TaskFinished { outcome } => Some(*outcome),
+            _ => None,
+        };
         let task = Task {
             path: path.into(),
             stage_run_id: execution.into(),
             task: id.into(),
             kind: record.task_kind.clone(),
-            finished,
+            outcome,
+            inferred_stopped: self.executions.is_closed(path, execution),
         };
         if self.loaded {
             if self.accepts_task(path) && self.tasks.record(task) {
@@ -884,9 +887,15 @@ mod tests {
                 .with_task(id),
             model: None,
             task_kind: kind.map(str::to_owned),
-            event: EventKind::LogLine {
-                level: gremlins::events::LogLevel::Info,
-                line: if end { "task: end" } else { "task: begin" }.into(),
+            event: if end {
+                EventKind::TaskFinished {
+                    outcome: TaskOutcome::Succeeded,
+                }
+            } else {
+                EventKind::LogLine {
+                    level: gremlins::events::LogLevel::Info,
+                    line: "task: begin".into(),
+                }
             },
         }
     }
@@ -900,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn tasks_are_nested_buffered_reparented_and_tombstoned() {
+    fn tasks_are_nested_buffered_and_retained_after_completion() {
         for buffered in [false, true] {
             let mut tree = StageTree::new("run".into());
             if !buffered {
@@ -953,27 +962,41 @@ mod tests {
                 RowKey::Task {
                     path: "loop.work".into(),
                     stage_run_id: "a".into(),
-                    task: "1.aaaa".into()
+                    task: "1.aaaa.3.bbbb".into()
                 }
             );
             tree.observe_record(&task_record("1.aaaa.3.bbbb", "a", None, false));
             tree.observe_record(&task_record("1.aaaa.4.dddd", "a", None, false));
             tree.observe_record(&task_record("1.aaaa", "a", None, true));
-            assert_eq!(tree.cursor, RowKey::Stage("loop.work".into()));
-            assert_eq!(task_rows(&tree), vec![("Task cccc", 3), ("Task dddd", 3)]);
+            assert!(matches!(&tree.cursor, RowKey::Task { task, .. } if task == "1.aaaa.3.bbbb"));
+            assert_eq!(
+                task_rows(&tree),
+                vec![
+                    ("Scout aaaa", 3),
+                    ("Task bbbb", 4),
+                    ("Task dddd", 4),
+                    ("Task cccc", 3)
+                ]
+            );
             tree.observe(&execution_boundary("loop.work", "b", true));
             tree.observe_record(&task_record("1.eeee", "b", None, false));
             assert_eq!(
                 task_rows(&tree),
-                vec![("Task cccc", 4), ("Task dddd", 4), ("Task eeee", 4)]
+                vec![
+                    ("Scout aaaa", 4),
+                    ("Task bbbb", 5),
+                    ("Task dddd", 5),
+                    ("Task cccc", 4),
+                    ("Task eeee", 4)
+                ]
             );
             tree.observe(&execution_boundary("loop.work", "a", false));
-            assert_eq!(task_rows(&tree), vec![("Task eeee", 4)]);
+            assert_eq!(task_rows(&tree).len(), 5);
             let mut seeded = StageTree::new("run".into());
             seeded.load(&repeated_definition());
             seeded.observe_record(&task_record("1.eeee", "b", None, true));
             seeded.seed(tree.statuses());
-            assert!(task_rows(&seeded).is_empty());
+            assert_eq!(task_rows(&seeded).len(), 5);
         }
     }
 
@@ -996,12 +1019,12 @@ mod tests {
                 );
             }
             tree.load(&repeated_definition());
-            assert!(task_rows(&tree).is_empty());
-            assert!(tree.tasks.entries()[0].finished);
-            // Even a repeated execution start cannot undo a task tombstone.
+            assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+            assert!(tree.tasks.entries()[0].inferred_stopped);
+            // Even a repeated execution start cannot undo inferred completion.
             tree.observe(&execution_boundary("loop.work", "a", true));
             tree.observe_record(&task_record("1.aaaa", "a", None, false));
-            assert!(task_rows(&tree).is_empty());
+            assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
         }
     }
 
@@ -1016,20 +1039,20 @@ mod tests {
                 tree.observe(&execution_boundary("loop.work", "a", false));
             });
             assert_eq!(tree.pending_task_closures.len(), 1);
-            assert!(!tree.tasks.entries()[0].finished);
+            assert!(!tree.tasks.entries()[0].inferred_stopped);
             tree.batch_executions(|_| {});
             assert_eq!(tree.pending_task_closures.len(), 1);
-            assert!(!tree.tasks.entries()[0].finished);
+            assert!(!tree.tasks.entries()[0].inferred_stopped);
         });
         assert!(tree.pending_task_closures.is_empty());
-        assert!(tree.tasks.entries()[0].finished);
-        assert!(task_rows(&tree).is_empty());
+        assert!(tree.tasks.entries()[0].inferred_stopped);
+        assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
         tree.batch_executions(|_| {});
         assert!(tree.pending_task_closures.is_empty());
     }
 
     #[test]
-    fn task_history_completion_and_order_win_without_reviving_live_tombstones() {
+    fn task_history_completion_and_order_retain_terminal_rows_and_usage() {
         let mut history = StageTree::new("run".into());
         history.load(&repeated_definition());
         history.observe_record(&task_record("1.aaaa", "a", Some("Scout"), false));
@@ -1039,7 +1062,10 @@ mod tests {
         live.observe_record(&task_record("3.cccc", "a", None, false));
         live.observe_record(&task_record("2.bbbb", "a", None, false));
         live.seed(history.statuses());
-        assert_eq!(task_rows(&live), vec![("Scout aaaa", 3), ("Task cccc", 3)]);
+        assert_eq!(
+            task_rows(&live),
+            vec![("Scout aaaa", 3), ("Task bbbb", 3), ("Task cccc", 3)]
+        );
         live.observe_record(&task_record("1.aaaa", "a", None, true));
         let removed = task_record("1.aaaa", "a", None, false);
         let key = RowKey::Task {
@@ -1048,9 +1074,129 @@ mod tests {
             task: removed.corr_id.task().unwrap().into(),
         };
         live.apply_usage(1, [(key.clone(), RunUsage::default())]);
-        assert!(!live.usage.totals.contains_key(&key));
+        assert!(live.usage.totals.contains_key(&key));
         live.seed(history.statuses());
-        assert_eq!(task_rows(&live), vec![("Task cccc", 3)]);
+        assert_eq!(
+            task_rows(&live),
+            vec![("Scout aaaa", 3), ("Task bbbb", 3), ("Task cccc", 3)]
+        );
+    }
+
+    fn task_key(id: &str, execution: &str) -> RowKey {
+        RowKey::Task {
+            path: "loop.work".into(),
+            stage_run_id: execution.into(),
+            task: id.into(),
+        }
+    }
+
+    fn task_status(tree: &StageTree, id: &str, execution: &str) -> Status {
+        tree.rows
+            .iter()
+            .find(|row| row.key == task_key(id, execution))
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn selected_nested_tasks_survive_parent_child_and_execution_completion() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.observe(&execution_boundary("loop.work", "a", true));
+        for id in ["1.root", "1.root.2.parent", "1.root.2.parent.3.child"] {
+            tree.observe_record(&task_record(id, "a", None, false));
+        }
+        let parent = "1.root.2.parent";
+        let child = "1.root.2.parent.3.child";
+        tree.cursor = task_key(parent, "a");
+        tree.observe_record(&task_record(parent, "a", None, true));
+        assert_eq!(tree.cursor, task_key(parent, "a"));
+        assert_eq!(task_status(&tree, parent, "a"), Status::Done);
+        assert_eq!(task_status(&tree, child, "a"), Status::Running);
+        assert_eq!(
+            task_rows(&tree),
+            vec![("Task root", 3), ("Task parent", 4), ("Task child", 5)]
+        );
+        tree.cursor = task_key(child, "a");
+        tree.observe_record(&task_record(child, "a", None, true));
+        assert_eq!(tree.cursor, task_key(child, "a"));
+        assert_eq!(task_status(&tree, child, "a"), Status::Done);
+        tree.observe(&execution_boundary("loop.work", "a", false));
+        assert_eq!(tree.cursor, task_key(child, "a"));
+        assert_eq!(task_status(&tree, "1.root", "a"), Status::Stopped);
+        assert_eq!(task_status(&tree, parent, "a"), Status::Done);
+        assert_eq!(task_status(&tree, child, "a"), Status::Done);
+        assert_eq!(task_rows(&tree).len(), 3);
+    }
+
+    #[test]
+    fn repeated_task_ids_have_independent_execution_outcomes() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        for execution in ["a", "b"] {
+            tree.observe(&execution_boundary("loop.work", execution, true));
+            tree.observe_record(&task_record("1.same", execution, None, false));
+        }
+        tree.cursor = task_key("1.same", "b");
+        tree.observe_record(&task_record("1.same", "a", None, true));
+        tree.observe(&execution_boundary("loop.work", "a", false));
+        assert_eq!(task_status(&tree, "1.same", "a"), Status::Done);
+        assert_eq!(task_status(&tree, "1.same", "b"), Status::Running);
+        assert_eq!(tree.cursor, task_key("1.same", "b"));
+        tree.observe(&execution_boundary("loop.work", "b", false));
+        assert_eq!(task_status(&tree, "1.same", "b"), Status::Stopped);
+        assert_eq!(task_rows(&tree), vec![("Task same", 4), ("Task same", 4)]);
+    }
+
+    #[test]
+    fn closure_before_definition_retains_tasks_and_explicit_failure_wins() {
+        for finish_before_load in [false, true] {
+            let mut tree = StageTree::new("run".into());
+            tree.observe(&execution_boundary("loop.work", "a", false));
+            tree.observe_record(&task_record("1.failed", "a", None, false));
+            tree.observe_record(&task_record("2.stopped", "a", None, false));
+            let mut failed = task_record("1.failed", "a", None, true);
+            failed.event = EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            };
+            if finish_before_load {
+                tree.observe_record(&failed);
+            }
+            tree.load(&repeated_definition());
+            if !finish_before_load {
+                assert_eq!(task_status(&tree, "1.failed", "a"), Status::Stopped);
+                tree.observe_record(&failed);
+            }
+            tree.observe_record(&task_record("1.failed", "a", None, false));
+            assert_eq!(task_status(&tree, "1.failed", "a"), Status::Failed);
+            assert_eq!(task_status(&tree, "2.stopped", "a"), Status::Stopped);
+            assert_eq!(task_rows(&tree).len(), 2);
+        }
+    }
+
+    #[test]
+    fn live_explicit_task_outcome_beats_history() {
+        for buffered in [false, true] {
+            let mut history = StageTree::new("run".into());
+            history.load(&repeated_definition());
+            history.observe_record(&task_record("1.same", "a", None, true));
+            history.observe(&execution_boundary("loop.work", "a", false));
+            let mut live = StageTree::new("run".into());
+            if !buffered {
+                live.load(&repeated_definition());
+            }
+            let mut failed = task_record("1.same", "a", None, true);
+            failed.event = EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            };
+            live.observe_record(&failed);
+            live.seed(history.statuses());
+            live.load(&repeated_definition());
+            assert_eq!(task_status(&live, "1.same", "a"), Status::Failed);
+            live.observe_record(&task_record("1.same", "a", None, false));
+            live.seed(history.statuses());
+            assert_eq!(task_status(&live, "1.same", "a"), Status::Failed);
+        }
     }
 
     #[test]

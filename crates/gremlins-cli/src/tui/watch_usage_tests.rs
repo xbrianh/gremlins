@@ -9,7 +9,7 @@ use super::{
 };
 use gremlins::{
     definition::StaticDefinition,
-    events::{EventKind, UsageRecordKind},
+    events::{EventKind, TaskOutcome, UsageRecordKind},
     executor::{
         accounting::UsageRecord,
         gremlin::{Gremlin, GremlinConfig},
@@ -199,12 +199,15 @@ fn task_key(id: &str) -> RowKey {
     }
 }
 
-fn task_log(run: &str, id: &str, end: bool) -> LogRecord {
+fn task_log(run: &str, id: &str, outcome: Option<TaskOutcome>) -> LogRecord {
     let mut record = bus_record(
         run,
-        EventKind::LogLine {
-            level: gremlins::events::LogLevel::Info,
-            line: if end { "task: end" } else { "task: begin" }.into(),
+        match outcome {
+            Some(outcome) => EventKind::TaskFinished { outcome },
+            None => EventKind::LogLine {
+                level: gremlins::events::LogLevel::Info,
+                line: "task: begin".into(),
+            },
         },
     );
     record.corr_id = CorrId::new()
@@ -217,37 +220,39 @@ fn task_log(run: &str, id: &str, end: bool) -> LogRecord {
 }
 
 #[test]
-fn task_usage_is_inclusive_and_survives_row_removal() {
+fn task_usage_is_inclusive_and_survives_completion() {
     let mut f = execution_fixture();
     let id = f.gremlin.id.to_string();
     f.tree()
         .observe_record(&boundary(&id, "loop.work", "a", "agent", true));
     for (task, tokens) in [("1.aaaa", 100), ("1.aaaa.3.bbbb", 10)] {
-        let record = task_log(&id, task, false);
+        let record = task_log(&id, task, None);
         f.tree().observe_record(&record);
         f.commit_scoped(record.corr_id, task, tokens);
     }
-    f.commit_execution(&id, "loop.work", "a", "outer", 1000);
     f.apply(f.read());
     assert_eq!(f.tokens(task_key("1.aaaa")), Some(110));
     assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
-    assert_eq!(f.tokens(stage("loop.work")), Some(1110));
+    assert_eq!(f.tokens(stage("loop.work")), Some(110));
+    f.tree().observe_record(&task_log(
+        &id,
+        "1.aaaa.3.bbbb",
+        Some(TaskOutcome::Succeeded),
+    ));
+    assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
     f.tree()
-        .observe_record(&task_log(&id, "1.aaaa.3.bbbb", true));
-    assert!(!f
-        .tree()
-        .usage
-        .totals
-        .contains_key(&task_key("1.aaaa.3.bbbb")));
+        .observe_record(&boundary(&id, "loop.work", "a", "agent", false));
     f.apply(f.read());
     assert_eq!(f.tokens(task_key("1.aaaa")), Some(110));
-    assert_eq!(f.tokens(stage("loop.work")), Some(1110));
+    assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
+    assert_eq!(f.tokens(stage("loop.work")), Some(110));
+    assert_eq!(f.tokens(RowKey::Root), Some(110));
     assert_eq!(
         f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
         f.gremlin.status_view().usage
     );
     f.tree().finish_usage();
-    let record = task_log(&id, "2.cccc", false);
+    let record = task_log(&id, "2.cccc", None);
     f.tree().observe_record(&record);
     let usage = f.commit_scoped(record.corr_id, "new-task", 5);
     f.pushed(&id, usage);
@@ -371,13 +376,16 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
             f.tree().observe_record(&record);
             records.push(serde_json::to_string(&record).unwrap());
         }
-        for (task, end) in [
-            ("1.aaaa", false),
-            ("1.aaaa.3.bbbb", false),
-            ("2.cccc", false),
-            ("1.aaaa.3.bbbb", true),
+        for (task, outcome) in [
+            ("1.aaaa", None),
+            ("1.aaaa.3.bbbb", None),
+            ("2.cccc", None),
+            ("1.aaaa.3.bbbb", Some(TaskOutcome::Succeeded)),
+            ("2.cccc", Some(TaskOutcome::Cancelled)),
+            ("3.dddd", None),
+            ("1.aaaa", Some(TaskOutcome::Succeeded)),
         ] {
-            let mut record = task_log(&id, task, end);
+            let mut record = task_log(&id, task, outcome);
             record.corr_id = CorrId::new()
                 .with_run(id.as_str())
                 .with_stage("loop.work")
@@ -386,10 +394,23 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
             f.tree().observe_record(&record);
             records.push(serde_json::to_string(&record).unwrap());
         }
+        let close = boundary(&id, "loop.work", "b", "agent", false);
+        f.tree().observe_record(&close);
+        records.push(serde_json::to_string(&close).unwrap());
+        let history_task = |task: &str| RowKey::Task {
+            path: "loop.work".into(),
+            stage_run_id: "b".into(),
+            task: task.into(),
+        };
+        assert!(f
+            .tree()
+            .rows
+            .iter()
+            .any(|row| row.key == history_task("3.dddd") && row.status == Status::Stopped));
         let expected = f.tree().statuses();
         for (key, status) in [
             (execution("loop.work", "a"), Status::Done),
-            (execution("loop.work", "b"), Status::Running),
+            (execution("loop.work", "b"), Status::Done),
             (execution("loop.check", "check"), Status::Done),
         ] {
             assert!(expected.statuses.contains(&(key, status)), "{expected:?}");
@@ -436,20 +457,39 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
         }
         let history_copy = history.statuses.clone();
         seeded.seed(history.statuses);
+        seeded.seed(history_copy.clone());
+        for (task, status) in [
+            ("1.aaaa", Status::Done),
+            ("1.aaaa.3.bbbb", Status::Done),
+            ("2.cccc", Status::Stopped),
+            ("3.dddd", Status::Stopped),
+        ] {
+            assert!(seeded
+                .rows
+                .iter()
+                .any(|row| row.key == history_task(task) && row.status == status));
+        }
+        let keys = seeded
+            .rows
+            .iter()
+            .map(|row| &row.key)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(keys.len(), seeded.rows.len());
         let mut live_finished = StageTree::new(id.clone());
         live_finished.load(&definition);
-        let mut end = task_log(&id, "1.aaaa", true);
+        let mut end = task_log(&id, "1.aaaa", Some(TaskOutcome::Failed));
         end.corr_id = CorrId::new()
             .with_run(id.as_str())
             .with_stage("loop.work")
             .with_stage_run_id("b")
             .with_task("1.aaaa");
         live_finished.observe_record(&end);
-        live_finished.seed(history_copy);
-        assert!(!live_finished
+        live_finished.seed(history_copy.clone());
+        live_finished.seed(history_copy.clone());
+        assert!(live_finished
             .rows
             .iter()
-            .any(|row| row.name == "Scout aaaa"));
+            .any(|row| row.name == "Scout aaaa" && row.status == Status::Failed));
         assert_eq!(seeded.rows, f.tree().rows);
         assert_eq!(seeded.statuses().statuses.len(), expected.statuses.len());
         for entry in &expected.statuses {
@@ -459,8 +499,66 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
             );
         }
         let before = seeded.rows.clone();
-        seeded.observe_record(&boundary(&id, "loop.work", "b", "agent", true));
+        let mut stale = task_log(&id, "3.dddd", None);
+        stale.corr_id = stale.corr_id.with_stage_run_id("b");
+        seeded.observe_record(&stale);
         assert_eq!(seeded.rows, before);
+        for before_definition in [false, true] {
+            let mut reopened = StageTree::new(id.clone());
+            if !before_definition {
+                reopened.load(&definition);
+            }
+            reopened.seed(history_copy.clone());
+            reopened.seed(history_copy.clone());
+            if before_definition {
+                reopened.load(&definition);
+            }
+            assert!(reopened
+                .rows
+                .iter()
+                .any(|row| row.key == history_task("3.dddd") && row.status == Status::Stopped));
+            let mut failed = stale.clone();
+            failed.event = EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            };
+            reopened.observe_record(&failed);
+            reopened.observe_record(&stale);
+            reopened.seed(history_copy.clone());
+            assert!(reopened
+                .rows
+                .iter()
+                .any(|row| row.key == history_task("3.dddd") && row.status == Status::Failed));
+            let keys = reopened
+                .rows
+                .iter()
+                .map(|row| &row.key)
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(keys.len(), reopened.rows.len());
+
+            let mut live_overlap = StageTree::new(id.clone());
+            if !before_definition {
+                live_overlap.load(&definition);
+            }
+            live_overlap.observe_record(&close);
+            live_overlap.observe_record(&failed);
+            live_overlap.observe_record(&stale);
+            live_overlap.seed(history_copy.clone());
+            live_overlap.seed(history_copy.clone());
+            if before_definition {
+                live_overlap.load(&definition);
+            }
+            live_overlap.observe_record(&stale);
+            assert!(live_overlap
+                .rows
+                .iter()
+                .any(|row| row.key == history_task("3.dddd") && row.status == Status::Failed));
+            let keys = live_overlap
+                .rows
+                .iter()
+                .map(|row| &row.key)
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(keys.len(), live_overlap.rows.len());
+        }
         assert_eq!(seeded.statuses().statuses.len(), expected.statuses.len());
         let mut reloaded = StageTree::new(id);
         reloaded.load(&definition);
