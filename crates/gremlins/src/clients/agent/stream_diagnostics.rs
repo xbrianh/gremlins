@@ -30,17 +30,39 @@ impl StreamDiagnostics {
     }
 }
 
-/// Keep provider-controlled values on a single physical log line.
+// Budget each field independently so a long list cannot crowd out later fields.
+const VALUE_BYTES: usize = 192;
+const LIST_ITEMS: usize = 6;
+
+/// Keep a bounded, single-line prefix, never splitting UTF-8 or an escape.
 fn diagnostic_value(value: &str) -> String {
     let mut escaped = String::new();
     for ch in value.chars() {
+        let start = escaped.len();
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             escaped.extend(ch.escape_default());
         } else {
             escaped.push(ch);
         }
+        if escaped.len() > VALUE_BYTES {
+            escaped.truncate(start);
+            escaped.push_str("...");
+            break;
+        }
     }
     escaped
+}
+
+fn diagnostic_list(mut items: impl Iterator<Item = impl AsRef<str>>) -> String {
+    let mut values: Vec<_> = items
+        .by_ref()
+        .take(LIST_ITEMS)
+        .map(|item| diagnostic_value(item.as_ref()))
+        .collect();
+    if items.next().is_some() {
+        values.push("...".into());
+    }
+    values.join(",")
 }
 
 /// A borrowed view: never clone the provider document or traverse redacted content.
@@ -157,10 +179,7 @@ pub(super) fn stream_diagnostics(
             .and_then(serde_json::Value::as_array)
             .map(Vec::len),
         finish: response.finish_reason(),
-        unfinished_ids: response
-            .unfinished_calls()
-            .map(|call| diagnostic_value(&call.id.to_string()))
-            .collect(),
+        unfinished_ids: diagnostic_list(response.unfinished_calls().map(|call| call.id.wire())),
     };
     StreamDiagnostics {
         fields: format_fields(turn, text, reasoning, tool_calls, response, &metadata),
@@ -171,7 +190,7 @@ pub(super) fn stream_diagnostics(
 struct EndMetadata {
     choices: Option<usize>,
     finish: Option<FinishReason>,
-    unfinished_ids: Vec<String>,
+    unfinished_ids: String,
 }
 
 fn collect_reasons(
@@ -225,20 +244,18 @@ fn format_fields(
     let finish = metadata
         .finish
         .as_ref()
-        .map(|reason| diagnostic_value(&format!("{reason:?}")))
+        .map(|reason| match reason {
+            FinishReason::Other(value) => format!("Other({})", diagnostic_value(value)),
+            reason => format!("{reason:?}"),
+        })
         .unwrap_or_else(|| "-".into());
     let choices = metadata
         .choices
         .map(|n| n.to_string())
         .unwrap_or_else(|| "-".into());
-    let names = tool_calls
-        .iter()
-        .map(|call| diagnostic_value(call.function.name.as_str()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let ids = metadata.unfinished_ids.join(",");
-    let identity = response.identity();
-    let request_id = diagnostic_value(identity.provider_request_id.as_deref().unwrap_or("-"));
+    let names = diagnostic_list(tool_calls.iter().map(|call| call.function.name.as_str()));
+    let ids = &metadata.unfinished_ids;
+    let request_id = diagnostic_value(response.provider_request_id.as_deref().unwrap_or("-"));
     let output_tokens = response
         .usage
         .output_tokens
@@ -373,6 +390,43 @@ mod tests {
             .fields
             .contains(r"aborted=abort\u{2028}forged\u{2029}"));
         assert_eq!(diagnostic_value("id\nname"), r"id\nname");
+    }
+
+    #[test]
+    fn oversized_provider_fields_and_lists_leave_both_summaries_bounded() {
+        let huge = format!("{}hidden-tail", "界\n".repeat(10_000));
+        let name = "Tool".repeat(100);
+        let tools: Vec<_> = (0..50)
+            .map(|i| ToolCall::from_wire(format!("{i}{huge}"), call(&name).function))
+            .collect();
+        let mut response = CompletionResponse::new(
+            tools
+                .iter()
+                .cloned()
+                .map(AssistantContent::ToolCall)
+                .collect(),
+            Default::default(),
+            Origin::new("test", "provider", "model"),
+            serde_json::json!({}),
+        )
+        .with_unfinished_calls(tools.iter().map(|call| call.id.clone()))
+        .with_finish_reason(FinishReason::Other(huge.clone()));
+        response.error = Some(huge.clone());
+        response.aborted = Some(huge.clone());
+        response.provider_request_id = Some(huge);
+        let check = |msg: &str| {
+            assert!(msg.len() <= 4000);
+            assert!(!msg.contains("hidden-tail"));
+            assert!(!msg.contains('\n'));
+            assert_eq!(msg.matches(",...]").count(), 2);
+            assert!(msg.ends_with("... output_tokens=-"));
+        };
+        stream_diagnostics(1, "answer", "", &tools, &response).report(
+            &response.raw,
+            || false,
+            check,
+            check,
+        );
     }
 
     #[test]

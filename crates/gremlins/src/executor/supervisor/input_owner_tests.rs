@@ -13,17 +13,17 @@ struct Fixture {
     registry: Arc<RunRegistry>,
     inputs: InputRegistry,
     _gremlin: crate::executor::gremlin::Gremlin,
-    _dir: tempfile::TempDir,
+    sandbox: crate::test_support::Sandbox,
 }
 impl Fixture {
     async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let sandbox = crate::test_support::Sandbox::new();
         let run_id = format!("owner-{}", uuid::Uuid::new_v4());
         let gremlin = chat::create_chat_gremlin(
             &run_id,
             &ModelURI::parse("cmd/echo").unwrap(),
             "helpful",
-            dir.path(),
+            sandbox.path(),
             &Default::default(),
         )
         .unwrap();
@@ -47,8 +47,11 @@ impl Fixture {
             registry,
             inputs,
             _gremlin: gremlin,
-            _dir: dir,
+            sandbox,
         }
+    }
+    async fn stop(&self) {
+        self.registry.stop_run(&self.run_id).await;
     }
     fn inbox(&self) -> (InputReceiver, Arc<InputRevoker>) {
         self.inputs.register_with_nonce(
@@ -98,12 +101,13 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let _claim = fixture.claim();
+        fixture.stop().await;
     }
 
     let fixture = Fixture::new().await;
     let (mut inbox, _revoker) = fixture.inbox();
     let session = spawn_session_task(
-        fixture._dir.path().to_path_buf(),
+        fixture.sandbox.path().to_path_buf(),
         "sess-owner".into(),
         fixture.registry.clone(),
         None,
@@ -131,6 +135,7 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
         inbox.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+    fixture.stop().await;
 }
 
 struct RaceReader {
@@ -200,6 +205,7 @@ async fn revoke_preserves_original_delivered_before_ended() {
         }
     }
     assert_eq!(kinds, ["delivered", "ended"]);
+    fixture.stop().await;
 }
 
 #[tokio::test]
@@ -216,6 +222,7 @@ async fn correction_releases_before_shared_settlement() {
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
     let _claim = fixture.claim();
+    fixture.stop().await;
 }
 
 // The capability, not the select-loop's prior closure poll, owns authorization.
@@ -241,6 +248,7 @@ async fn released_binding_rejects_dispatch() {
         inbox.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+    fixture.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -297,6 +305,7 @@ async fn failed_enqueue_releases_without_queued() {
     .await;
     assert_eq!(frames.recv().await.unwrap()["type"], "error");
     assert!(frames.recv().await.is_none());
+    fixture.stop().await;
 }
 
 #[tokio::test]
@@ -342,4 +351,5 @@ async fn detach_releases_controller_before_original_receipt_settles() {
         json!({"type":"delivered","req_id":"fix"})
     );
     task.await.unwrap();
+    fixture.stop().await;
 }

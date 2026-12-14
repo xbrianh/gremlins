@@ -6,6 +6,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
+    let _sandbox = crate::test_support::Sandbox::new();
     for abort_listener in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (shutdown, _) = watch::channel(false);
@@ -306,6 +307,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
 
 #[tokio::test]
 async fn replacement_cancels_waits_and_retires_without_closing_session() {
+    let _sandbox = crate::test_support::Sandbox::new();
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));

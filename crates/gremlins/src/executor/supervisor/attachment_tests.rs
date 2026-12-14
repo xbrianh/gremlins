@@ -115,21 +115,23 @@ fn watch_registry() -> Arc<RunRegistry> {
     let (shutdown, _) = tokio::sync::watch::channel(false);
     Arc::new(RunRegistry::new(shutdown))
 }
-async fn registered_watch(id: &str) -> (tempfile::TempDir, Arc<RunRegistry>, Gremlin) {
-    let dir = tempfile::tempdir().unwrap();
+async fn registered_watch(
+    id: &str,
+    sandbox: &crate::test_support::Sandbox,
+) -> (Arc<RunRegistry>, Gremlin) {
     let registry = watch_registry();
     let gremlin = super::super::chat::create_chat_gremlin(
         id,
         &crate::model_uri::ModelURI::parse("cmd/echo").unwrap(),
         "helpful",
-        dir.path(),
+        sandbox.path(),
         &Default::default(),
     )
     .unwrap();
     let gremlin = registry
         .register_chat_gremlin(id.into(), gremlin, super::super::CancelToken::new())
         .await;
-    (dir, registry, gremlin)
+    (registry, gremlin)
 }
 async fn acknowledged_watch(
     registry: &Arc<RunRegistry>,
@@ -185,7 +187,8 @@ async fn watch_rejections_return_error_frames() {
 async fn open_watch_rejects_commands_with_execution_id_as_read_only() {
     use tokio::io::AsyncWriteExt;
 
-    let (_dir, registry, _gremlin) = registered_watch("watch-test").await;
+    let sandbox = crate::test_support::Sandbox::new();
+    let (registry, _gremlin) = registered_watch("watch-test", &sandbox).await;
     for command in [
         json!({"cmd": "pause", "execution_id": "old"}),
         json!({"cmd": "message", "text": "hello"}),
@@ -390,7 +393,8 @@ async fn queue_route(
     fixture.bus.emit(dispatch);
 }
 async fn check_watch_request_routing() {
-    let (_dir, registry, _gremlin) = registered_watch("P").await;
+    let sandbox = crate::test_support::Sandbox::new();
+    let (registry, _gremlin) = registered_watch("P", &sandbox).await;
     let bus = crate::events::init_bus();
     for (selection, event_corr, kind) in [
         ("r:P:x:inv", "r:P:s:impl:x:inv", chunk("selected")),

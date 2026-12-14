@@ -1022,6 +1022,7 @@ async fn handle_compact_empty_session_errors() {
 
 #[tokio::test]
 async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
+    let _sandbox = Sandbox::new();
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -1050,6 +1051,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     assert_eq!(resp["type"], "ok");
     assert_eq!(resp["compacted"], false);
     assert_eq!(resp["reason"], "nothing to compact");
+    teardown_session(&session_task).await;
 }
 
 #[tokio::test]

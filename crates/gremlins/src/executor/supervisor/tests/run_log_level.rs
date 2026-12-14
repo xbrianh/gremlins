@@ -367,3 +367,30 @@ async fn dispatch_changes_live_policy_and_persists_it() {
     persisted(&id, &expected);
     assert_eq!(events::run_log_level(&id), RunLogLevel::Info);
 }
+
+#[tokio::test]
+async fn failed_level_write_preserves_live_and_saved_policy() {
+    let sandbox = Sandbox::new();
+    let gate = Gate::new(&sandbox);
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let id = gate.launch(&registry, Some("warn")).await;
+    let lock = Gremlin::from(id.as_str())
+        .unwrap()
+        .state
+        .state_dir()
+        .join("state.json.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let response =
+        supervisor::ops::handle_log_level(&json!({"id": id, "level": "debug"}), &registry).await;
+    fs::remove_dir(lock).unwrap();
+    assert_eq!(response["type"], "error", "{response}");
+    assert!(response["message"]
+        .as_str()
+        .unwrap()
+        .contains("persist log level"));
+    assert_eq!(events::run_log_level(&id), RunLogLevel::Warn);
+    assert_eq!(state_json(&id)["log_level"], "warn");
+    let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
+    assert_eq!(response["type"], "ok", "{response}");
+}

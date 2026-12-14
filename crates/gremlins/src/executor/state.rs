@@ -622,6 +622,17 @@ pub trait StateStore: Send + Sync + Debug {
 
     fn patch(&self, delete: &[String], fields: &Map<String, Value>);
 
+    /// Merge fields under the state lock, reporting read and write failures.
+    fn try_patch(
+        &self,
+        _delete: &[String],
+        _fields: &Map<String, Value>,
+    ) -> Result<(), StateError> {
+        Err(StateError::Other(
+            "fallible patch unsupported by this store".into(),
+        ))
+    }
+
     /// Atomically update one map entry, preserving sibling entries and empty objects.
     /// Inserts replace missing or malformed maps; removals leave them untouched.
     /// Backends must serialize the entire update with other state mutations.
@@ -1788,16 +1799,16 @@ impl StateStore for FileSystemStateStore {
         if !sf.exists() {
             return;
         }
-        let fields = fields.clone();
-        let delete = delete.to_vec();
-        let _ = locked_update(&sf, move |data| {
-            for k in &delete {
-                data.remove(k);
+        let _ = self.try_patch(delete, fields);
+    }
+
+    fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError> {
+        locked_update(&self.state_file(), |data| {
+            for key in delete {
+                data.remove(key);
             }
-            for (k, v) in fields {
-                data.insert(k, v);
-            }
-        });
+            data.extend(fields.clone());
+        })
     }
 
     fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
@@ -2478,6 +2489,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn stage_error(&self) -> Option<Map<String, Value>>);
     delegate!(inner, fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String>);
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
+    delegate!(inner, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
@@ -2709,6 +2721,7 @@ impl StateData {
     // --- delegating writes ---
 
     delegate!(pub store, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
+    delegate!(pub store, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(pub store, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(pub store, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);

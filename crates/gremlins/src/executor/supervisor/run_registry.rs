@@ -404,13 +404,16 @@ impl RunRegistry {
         let requested = parse_level()?;
         let previous = crate::events::run_log_level(id);
         if let Some(level) = requested {
-            handle.store.patch(
-                &[],
-                &serde_json::Map::from_iter([(
-                    "log_level".to_string(),
-                    serde_json::json!(level.to_string()),
-                )]),
-            );
+            handle
+                .store
+                .try_patch(
+                    &[],
+                    &serde_json::Map::from_iter([(
+                        "log_level".to_string(),
+                        serde_json::json!(level.to_string()),
+                    )]),
+                )
+                .map_err(|error| format!("failed to persist log level for {id}: {error}"))?;
             crate::events::set_run_log_level(id, level);
         }
         Ok((previous, requested))
@@ -980,6 +983,7 @@ mod lifecycle_event_tests {
 
     #[tokio::test]
     async fn chat_launch_and_finish_preserve_run_identity_and_terminal_payload() {
+        let _sandbox = crate::test_support::Sandbox::new();
         for result in [0, 7, -1] {
             let root = tempfile::tempdir().unwrap();
             let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
@@ -1048,6 +1052,7 @@ mod accounting_barrier_tests {
 
     #[tokio::test]
     async fn stop_waits_for_external_chat_producer_without_holding_registry_lock() {
+        let _sandbox = crate::test_support::Sandbox::new();
         let root = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
         let gremlin = super::super::chat::create_chat_gremlin(
@@ -1098,6 +1103,7 @@ mod accounting_barrier_tests {
 
     #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {
+        let _sandbox = crate::test_support::Sandbox::new();
         struct OnDrop(Arc<AtomicBool>);
         impl Drop for OnDrop {
             fn drop(&mut self) {
