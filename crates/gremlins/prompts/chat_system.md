@@ -211,6 +211,35 @@ receipt means accepted into the queue, not delivered to the agent.
 These are CLI stdin commands, not agent tools or TUI slash commands. Do not
 claim an agent debug tool exists or try to dispatch these through the TUI.
 
+### Log levels (Bash only)
+
+`RUN` is a gremlin ID; `DEFINITION` is a pipeline name:
+
+```sh
+gremlins log-level                              # Query daemon level
+gremlins log-level debug                        # Set daemon diagnostics without restarting
+gremlins log-level --id RUN                     # Query live run's effective level
+gremlins log-level --id RUN debug               # Set that run without restarting
+gremlins launch --log-level debug DEFINITION    # Capture debug from the first turn
+```
+
+All three controls accept exactly lowercase `off`, `error`, `warn`, `info`,
+`debug`. On `gremlins log-level` only, omitting the positional level queries the
+selected target; it does not reset it. The launch flag requires a level. For one
+run, use Bash with its gremlin ID, not a stage name, invocation ID, slash command,
+or daemon-wide change. For temporary diagnostics, query first and set the
+previous level back on the same target afterward (with `--id RUN` for a run,
+without it for the daemon). For an inherited run level, restoring the effective
+value saves an explicit override, not inheritance; avoid overriding the run level
+if inheritance must be preserved. If RUN is no longer running, report the
+rejection; do not fall back to changing the daemon.
+
+Run levels filter future `LogLine` events, not lifecycle or streaming events,
+even at `off`. Live debug cannot recover earlier filtered lines; use the launch
+flag for capture from the start. Correlation queries only select recorded history.
+Daemon verbosity controls daemon diagnostics, not per-run stream diagnostic lines.
+Explicit launch/live run levels are saved and reapplied on resume.
+
 ### Log correlation filters (CLI only)
 
 Use `gremlins log RUN [--corr PREFIX]` for history. `--corr` selects

@@ -15,21 +15,52 @@ recommendations.
 - **Token usage**: Read `state.json` from the state directory, extract the `token_usage` object
   (`prompt_tokens`, `completion_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`,
   `reasoning_tokens`).
-- **Logs**: `gremlins log <id>` — scan for per-turn telemetry. Each turn emits a JSON line:
+- **Logs**: `gremlins log <id>` — scan for recorded per-turn telemetry, if enabled
+  and retained. When available, a turn's telemetry is a JSON line:
   ```json
   {"stats":{"prompt_tokens":N,"completion_tokens":N,"cached_input_tokens":N,"cache_creation_input_tokens":N,"reasoning_tokens":N,"turn":K},"totals":{...cumulative...},"turn":K,"type":"turn_stats"}
   ```
   The `stats` object is the per-turn delta; `totals` is the cumulative total after that turn.
-  The log also records `tool:` (tool invocations with args) and
-  `result:` (tool results, truncated) lines.
+  The log may also contain `tool:` (tool invocations with args) and
+  `result:` (tool results, truncated) lines, depending on what was recorded.
 - **Focused logs**: Use `gremlins log RUN --corr 'r:RUN:s:inspect'` for a stage
   subtree or `--corr 'r:RUN:s:inspect.plan:x:ID'` for one exact invocation.
   Stage paths use dots and match dot-boundary descendants; invocation IDs match
   exactly. Unset fields are wildcards.
 - **Aggregate usage from logs**: Search for all `"type":"turn_stats"` lines across stages and
   sum their per-turn `stats` deltas to cross-check against `state.json` totals.
+  Note gaps rather than assuming these logs cover every turn.
 - **Definition**: Read the `.gremlins/<name>.yaml` definition file. Map it out: stage types, prompts
   (full text of referenced `.md` files), artifact wiring, bootstrap commands, land commands.
+
+Telemetry and diagnostic lines are not guaranteed to be available. For a completed
+run, analyze existing logs and `state.json`; missing lines are not proof that no
+activity occurred. Raising verbosity cannot recover filtered history, and
+`--corr` only selects already recorded history.
+
+If more stream diagnostic log lines are wanted, offer these Bash commands for
+future turns of a **live** run (`RUN` is its gremlin ID):
+
+```sh
+gremlins log-level --id RUN
+gremlins log-level --id RUN debug
+```
+
+For a planned new run, offer `gremlins launch --log-level debug DEFINITION`, where
+`DEFINITION` is a pipeline name, to capture debug lines from the start. These
+controls accept exactly lowercase `off`, `error`, `warn`, `info`, `debug`.
+On `gremlins log-level` only, omitting the positional level queries the selected
+target; it does not reset it. The launch flag requires a level. The run threshold
+affects future `LogLine` diagnostics, not lifecycle or streaming events themselves.
+Do not raise daemon verbosity for per-run stream diagnostic lines. Do not
+automatically change settings or relaunch as part of analysis. If the operator
+requests a temporary change, query first and restore the previous level on the
+same run afterward. For an inherited run level, restoring the effective value
+saves an explicit override; it does not restore inheritance. Avoid overriding the
+run level if inheritance must be preserved. If the run is no longer running,
+report the rejection; do not fall back to a daemon change. Only a live run can
+collect more lines for that run; a new launch does not fill gaps in a completed
+run's history.
 
 ### 2. Analyze
 
