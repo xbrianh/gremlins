@@ -129,6 +129,8 @@ pub struct LogFollow {
 struct WatchHistory {
     records: VecDeque<HistoryRecord>,
     rows: usize,
+    visible_rows: usize,
+    formatter_states: usize,
 }
 
 struct HistoryRecord {
@@ -180,6 +182,8 @@ impl WatchHistory {
         Self {
             records: VecDeque::new(),
             rows: height.saturating_add(1),
+            visible_rows: 0,
+            formatter_states: 0,
         }
     }
 
@@ -195,15 +199,33 @@ impl WatchHistory {
                     _ => None,
                 };
                 if let Some(older) = older {
-                    newer.text.as_mut().expect("text run").prepend(older);
+                    let text = newer.text.as_mut().expect("text run");
+                    let before = text.completed_rows + usize::from(text.row_visible);
+                    text.prepend(older);
+                    self.visible_rows +=
+                        text.completed_rows + usize::from(text.row_visible) - before;
                     return;
                 }
             }
+        }
+        // Record count is not display progress: blank exec output may span
+        // arbitrarily many blocks without adding a row or changing state.
+        let invocation_changed = self
+            .records
+            .front()
+            .is_none_or(|newer| stream_identity(&record) != stream_identity(&newer.record));
+        match &record.event {
+            EventKind::ExecOutput { text, .. } => {
+                self.visible_rows += text.lines().filter(|line| !line.trim().is_empty()).count();
+                self.formatter_states += usize::from(invocation_changed);
+            }
+            _ => self.formatter_states += 1,
         }
         let text = match &mut record.event {
             EventKind::StreamChunk { text } | EventKind::ReasoningChunk { text } => {
                 let mut retained = HistoryText::new(self.rows);
                 retained.prepend(text);
+                self.visible_rows += retained.completed_rows + usize::from(retained.row_visible);
                 // Drop the original allocation, including a potentially huge
                 // discarded prefix; clear() would retain its capacity.
                 *text = String::new();
@@ -412,16 +434,7 @@ impl LogFollow {
                                 }
                             }
                         }
-                        let shape = (
-                            history.records.len(),
-                            history
-                                .records
-                                .front()
-                                .and_then(|entry| entry.text.as_ref())
-                                .map_or(0, |text| {
-                                    text.completed_rows + usize::from(text.row_visible)
-                                }),
-                        );
+                        let shape = (history.visible_rows, history.formatter_states);
                         // Probe row/boundary progress immediately, but don't replay
                         // a growing newline-free line after every source block.
                         if !changed || (shape == previous_shape && admitted_bytes < next_probe) {
@@ -475,13 +488,14 @@ impl LogFollow {
 
     /// Called only on Watch's blocking worker when its log was initially absent.
     pub fn retry_watch(mut self) -> Result<(Self, Vec<String>), String> {
+        let done = self.gremlin.is_finished();
+        let lines = self.open()?;
         #[cfg(test)]
         if let Some((entered, release)) = self.retry_gate.take() {
             entered.send(()).unwrap();
             release.recv().unwrap();
         }
-        let lines = self.open()?;
-        if !self.has_reader() && self.gremlin.is_finished() {
+        if !self.has_reader() && done {
             self.ended = true;
         }
         Ok((self, lines))
@@ -1422,6 +1436,59 @@ mod tests {
             assert!(REPLAYED.load(Ordering::SeqCst) <= records.len() * probes);
             assert_eq!(follow.tick(), Tick::default());
             assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
+        });
+    }
+
+    #[test]
+    fn watch_blank_exec_history_probes_geometrically() {
+        use std::sync::atomic::AtomicUsize;
+        static REPLAYED: AtomicUsize = AtomicUsize::new(0);
+        fn enough(records: &[String], _: usize) -> bool {
+            REPLAYED.fetch_add(records.len(), Ordering::SeqCst);
+            false
+        }
+        in_sandbox("watch_blank_exec_history_probes_geometrically", || {
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let record = serde_json::json!({
+                "ts": 1, "seq": 1, "corr_id": "r:P:s:a:x:one",
+                "event": {"type": "exec_output", "text": " \t\n".repeat(100), "is_stderr": false, "ts": "now"}
+            })
+            .to_string();
+            let count = 20_000;
+            fs::write(dir.join("log"), format!("{}\n", record).repeat(count)).unwrap();
+            let (_, initial) =
+                LogFollow::start_watch("P", 1, None, false, admit_all, enough).unwrap();
+            assert_eq!(initial.len(), count);
+            assert!(REPLAYED.load(Ordering::SeqCst) < count * 4);
+        });
+    }
+
+    #[test]
+    fn watch_retry_completion_race_reads_final_output() {
+        in_sandbox("watch_retry_completion_race_reads_final_output", || {
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let (mut follow, _) =
+                LogFollow::start_watch("P", 1, None, false, admit_all, |_, _| false).unwrap();
+            let (entered, opening) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            follow.gate_retry_for_test(entered, wait);
+            let worker = std::thread::spawn(move || follow.retry_watch().unwrap());
+            opening.recv().unwrap();
+            let record = correlated_log("P", "a", "final output");
+            fs::write(dir.join("log"), format!("{record}\n")).unwrap();
+            fs::write(dir.join("finished"), "").unwrap();
+            release.send(()).unwrap();
+            let (follow, lines) = worker.join().unwrap();
+            assert!(lines.is_empty());
+            assert!(!follow.is_ended() && !follow.has_reader());
+            let (mut follow, lines) = follow.retry_watch().unwrap();
+            assert_eq!(lines, vec![record]);
+            assert!(follow.has_reader());
+            assert!(matches!(follow.tick().end, Some(End::Finished(_))));
         });
     }
 
