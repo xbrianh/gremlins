@@ -59,9 +59,96 @@ impl<R: Read + Seek> LineFollower<R> {
         Ok((follower, lines))
     }
 
+    /// Scan Watch history backwards without a total byte limit. Each callback
+    /// receives one block's completed records, newest first, without accumulation.
+    /// An initial empty callback may decline history; the trailing fragment is
+    /// still resolved (or discarded at the record limit) for subsequent reads.
+    pub(super) fn watch_tail(
+        mut blob: R,
+        record_budget: usize,
+        mut cancelled: impl FnMut() -> bool,
+        mut enough: impl FnMut(&[String]) -> bool,
+    ) -> io::Result<Self> {
+        let end = blob.seek(SeekFrom::End(0))?;
+        let mut follower = Self::new(blob);
+        follower.pos = end;
+        follower.record_budget = Some(record_budget);
+        let mut start = end;
+        let mut pending = Vec::new();
+        let mut trailing = true;
+        let mut oversized = false;
+        let mut block = [0; 8192];
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut stop = enough(&[]);
+        loop {
+            if start == 0 {
+                break;
+            }
+            let len = start.min(block.len() as u64) as usize;
+            start -= len as u64;
+            // Do not prefetch beyond the captured EOF.
+            let source = follower.reader.get_mut();
+            source.seek(SeekFrom::Start(start))?;
+            source.read_exact(&mut block[..len])?;
+            let mut lines = Vec::new();
+            for byte in block[..len]
+                .iter()
+                .rev()
+                .copied()
+                .chain((start == 0).then_some(b'\n'))
+            {
+                if byte == b'\n' {
+                    pending.reverse();
+                    if trailing {
+                        follower.partial = std::mem::take(&mut pending);
+                        follower.discarding = oversized;
+                        trailing = false;
+                    } else if !oversized {
+                        lines.push(String::from_utf8_lossy(&pending).into_owned());
+                    }
+                    pending.clear();
+                    oversized = false;
+                } else if !oversized {
+                    if pending.len() < record_budget {
+                        pending.push(byte);
+                    } else {
+                        pending.clear();
+                        oversized = true;
+                        if trailing {
+                            follower.discarding = true;
+                        }
+                    }
+                }
+                if stop && (!trailing || oversized) {
+                    return Ok(follower);
+                }
+            }
+            stop |= enough(&lines);
+            if stop && (!trailing || oversized) {
+                break;
+            }
+            if start > 0 && cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        Ok(follower)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_tail_for_test(
+        blob: R,
+        cancelled: impl FnMut() -> bool,
+        enough: impl FnMut(&[String]) -> bool,
+    ) -> io::Result<Self> {
+        Self::watch_tail(blob, 1024 * 1024, cancelled, enough)
+    }
+
     /// Read a bounded suffix for Watch. Each callback receives only newly
     /// completed records, newest first. The returned records are chronological.
     /// Stop requests apply only after the trailing fragment's beginning is known.
+    #[cfg(test)]
     pub(super) fn bounded_tail(
         mut blob: R,
         budget: usize,
@@ -290,6 +377,186 @@ mod tests {
             counts: Default::default(),
             append: None,
         }
+    }
+
+    #[test]
+    fn watch_tail_stops_after_one_block() {
+        let source = counting(b"row\n".repeat(20_000));
+        let counts = source.counts.clone();
+        let mut calls = 0;
+        let follower = LineFollower::watch_tail(
+            source,
+            16,
+            || false,
+            |lines| {
+                calls += 1;
+                assert!(lines.iter().all(|line| line == "row"));
+                !lines.is_empty()
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(follower.position(), 80_000);
+        assert_eq!(counts.borrow().ends, 1);
+        assert_eq!(counts.borrow().reads, [(80_000 - 8192, 8192)]);
+    }
+
+    #[test]
+    fn watch_tail_skips_oversized_records_and_visits_once_newest_first() {
+        let expected: Vec<_> = (0..6000)
+            .map(|n| format!("{n}:{}", "x".repeat(19)))
+            .collect();
+        let bytes = format!("{}\n{}\nnew\n", expected.join("\n"), "z".repeat(30_000));
+        let source = counting(bytes.into_bytes());
+        let counts = source.counts.clone();
+        let mut visited = Vec::new();
+        let follower = LineFollower::watch_tail(
+            source,
+            32,
+            || false,
+            |lines| {
+                visited.extend_from_slice(lines);
+                false
+            },
+        )
+        .unwrap();
+        let mut wanted = vec!["new".to_owned()];
+        wanted.extend(expected.into_iter().rev());
+        assert_eq!(visited, wanted);
+        assert!(follower.partial.is_empty());
+        let counts = counts.borrow();
+        assert_eq!(counts.ends, 1);
+        assert!(counts.reads.len() > 4);
+        assert_eq!(counts.reads.last().unwrap().0, 0);
+        assert!(counts.reads.iter().all(|(_, len)| *len <= 8192));
+    }
+
+    #[test]
+    fn watch_tail_cancels_between_blocks_without_matching_records() {
+        let source = counting(format!("old\n{}\n", "x".repeat(40_000)).into_bytes());
+        let counts = source.counts.clone();
+        let mut checks = 0;
+        let mut calls = 0;
+        let result = LineFollower::watch_tail(
+            source,
+            16,
+            || {
+                checks += 1;
+                checks == 3
+            },
+            |lines| {
+                calls += 1;
+                assert!(lines.is_empty());
+                false
+            },
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(counts.borrow().reads.len(), 2);
+        assert_eq!(calls, 3);
+
+        let source = counting(vec![]);
+        let counts = source.counts.clone();
+        let result = LineFollower::watch_tail(source, 16, || true, |_| panic!("cancelled"));
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(counts.borrow().reads.is_empty());
+    }
+
+    #[test]
+    fn watch_tail_zero_history_resolves_partial_and_defers_append_once() {
+        for (length, budget) in [(4, 16), (20_000, 25_000), (30_000, 10_000), (1, 0), (0, 0)] {
+            let initial = format!("old\n{}", "x".repeat(length)).into_bytes();
+            let mut source = counting(initial.clone());
+            source.append = Some(b"done\nnext\n".to_vec());
+            let counts = source.counts.clone();
+            let mut follower = LineFollower::watch_tail(
+                source,
+                budget,
+                || false,
+                |lines| {
+                    assert!(lines.is_empty());
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(follower.position(), initial.len() as u64);
+            assert_eq!(
+                follower.partial.len(),
+                if length <= budget { length } else { 0 }
+            );
+            assert_eq!(follower.discarding, length > budget);
+            {
+                let counts = counts.borrow();
+                assert_eq!(counts.ends, 1);
+                assert!(counts
+                    .reads
+                    .iter()
+                    .all(|(pos, len)| pos + *len as u64 <= initial.len() as u64));
+            }
+            let mut expected = Vec::new();
+            if length + 4 <= budget {
+                expected.push(format!("{}done", "x".repeat(length)));
+            }
+            if budget >= 4 {
+                expected.push("next".into());
+            }
+            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(expected));
+            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+        }
+    }
+
+    #[test]
+    fn watch_tail_handles_empty_source_and_partial_without_delimiter() {
+        for bytes in [vec![], b"abcd".to_vec(), b"abcde".to_vec()] {
+            let source = counting(bytes.clone());
+            let counts = source.counts.clone();
+            let mut checks = 0;
+            let follower = LineFollower::watch_tail(
+                source,
+                4,
+                || {
+                    checks += 1;
+                    false
+                },
+                |lines| {
+                    assert!(lines.is_empty());
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(checks, 1);
+            assert_eq!(counts.borrow().ends, 1);
+            assert_eq!(follower.discarding, bytes.len() > 4);
+            assert_eq!(
+                follower.partial,
+                if bytes.len() <= 4 { bytes } else { vec![] }
+            );
+        }
+    }
+
+    #[test]
+    fn watch_tail_defers_concurrent_append_with_history() {
+        let mut source = counting(b"one\nfrag".to_vec());
+        source.append = Some(b"ment\nnext\n".to_vec());
+        let counts = source.counts.clone();
+        let mut visited = Vec::new();
+        let mut follower = LineFollower::watch_tail(
+            source,
+            16,
+            || false,
+            |lines| {
+                visited.extend_from_slice(lines);
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(visited, ["one"]);
+        assert_eq!(counts.borrow().ends, 1);
+        assert_eq!(counts.borrow().reads, [(0, 8)]);
+        assert_eq!(
+            follower.read_new().unwrap(),
+            ReadNew::Lines(vec!["fragment".into(), "next".into()])
+        );
+        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
     }
 
     #[test]

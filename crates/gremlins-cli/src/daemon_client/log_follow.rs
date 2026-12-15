@@ -2,7 +2,15 @@ use super::{LineFollower, ReadNew};
 use gremlins::events::CorrId;
 use gremlins::executor::{gremlin::Gremlin, state::StateError};
 use gremlins::{log_record::LogRecord, GremlinBlobReader};
-use std::{collections::VecDeque, io, str::FromStr};
+use std::{
+    collections::VecDeque,
+    io,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -107,6 +115,7 @@ pub struct LogFollow {
     filter: LogFilter,
     record_admission: fn(&LogRecord) -> bool,
     watch: Option<fn(&[String], usize) -> bool>,
+    cancelled: Arc<AtomicBool>,
 }
 
 fn admit_all(_: &LogRecord) -> bool {
@@ -180,14 +189,16 @@ impl LogFollow {
             filter,
             record_admission,
             watch: None,
+            cancelled: Arc::default(),
         };
         let lines = follow.open()?;
         Ok((follow, lines))
     }
 
-    /// Watch alone uses a source-bounded suffix and counts formatted output rows.
+    /// Watch searches backward until it has enough formatted output rows.
     /// `enough` receives cached admitted JSON records in chronological order,
     /// at geometrically growing record counts, not after every source block.
+    #[cfg(test)]
     pub fn start_watch(
         id: &str,
         height: usize,
@@ -195,6 +206,26 @@ impl LogFollow {
         exact_run: bool,
         predicate: fn(&LogRecord) -> bool,
         enough: fn(&[String], usize) -> bool,
+    ) -> Result<(Self, Vec<String>), String> {
+        Self::start_watch_cancellable(
+            id,
+            height,
+            filter,
+            exact_run,
+            predicate,
+            enough,
+            Arc::default(),
+        )
+    }
+
+    pub fn start_watch_cancellable(
+        id: &str,
+        height: usize,
+        filter: Option<CorrId>,
+        exact_run: bool,
+        predicate: fn(&LogRecord) -> bool,
+        enough: fn(&[String], usize) -> bool,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::typed(id, filter, exact_run)?;
         let gremlin = Gremlin::from(id)
@@ -208,6 +239,7 @@ impl LogFollow {
             filter,
             record_admission: predicate,
             watch: Some(enough),
+            cancelled,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -234,23 +266,28 @@ impl LogFollow {
                 let mut cached = Vec::new();
                 let mut cached_bytes = 0usize;
                 let mut next_probe = 1;
-                let (follower, _) = LineFollower::bounded_tail(blob, 1024 * 1024, |records| {
-                    if height == 0 {
-                        return true;
-                    }
-                    for record in records {
-                        self.emit(record, |line| {
-                            cached_bytes += line.len();
-                            cached.push(line);
-                        });
-                    }
-                    if cached_bytes < next_probe {
-                        return false;
-                    }
-                    next_probe = cached_bytes.saturating_mul(2);
-                    let chronological: Vec<_> = cached.iter().rev().cloned().collect();
-                    enough(&chronological, height)
-                })
+                let follower = LineFollower::watch_tail(
+                    blob,
+                    1024 * 1024,
+                    || self.cancelled.load(Ordering::Relaxed),
+                    |records| {
+                        if height == 0 {
+                            return true;
+                        }
+                        for record in records {
+                            self.emit(record, |line| {
+                                cached_bytes += line.len();
+                                cached.push(line);
+                            });
+                        }
+                        if cached_bytes < next_probe {
+                            return false;
+                        }
+                        next_probe = cached_bytes.saturating_mul(2);
+                        let chronological: Vec<_> = cached.iter().rev().cloned().collect();
+                        enough(&chronological, height)
+                    },
+                )
                 .map_err(|error| error.to_string())?;
                 cached.reverse();
                 let lines = cached;
@@ -291,6 +328,19 @@ impl LogFollow {
             Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    /// Called only on Watch's blocking worker when its log was initially absent.
+    pub fn retry_watch(mut self) -> Result<(Self, Vec<String>), String> {
+        let lines = self.open()?;
+        if !self.has_reader() && self.gremlin.is_finished() {
+            self.ended = true;
+        }
+        Ok((self, lines))
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended
     }
 
     pub fn has_reader(&self) -> bool {

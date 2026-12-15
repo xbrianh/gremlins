@@ -1,6 +1,10 @@
 //! The selected tree row owns a persisted log reader, independently of live status.
 use crate::daemon_client::LogFollow;
 use gremlins::events::CorrId;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::mpsc;
 
 use super::{
@@ -17,7 +21,16 @@ struct Selection {
 }
 
 impl Selection {
+    #[cfg(test)]
     fn start(&self, body_height: usize) -> Result<(LogFollow, Vec<String>), String> {
+        self.start_cancellable(body_height, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn start_cancellable(
+        &self,
+        body_height: usize,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(LogFollow, Vec<String>), String> {
         let (filter, exact_run) = match &self.row {
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
@@ -49,23 +62,25 @@ impl Selection {
                 true,
             ),
             RowKey::Root => {
-                return LogFollow::start_watch(
+                return LogFollow::start_watch_cancellable(
                     &self.run,
                     body_height,
                     None,
                     false,
                     watch_record_visible,
                     enough_watch_rows,
+                    cancelled,
                 );
             }
         };
-        LogFollow::start_watch(
+        LogFollow::start_watch_cancellable(
             &self.run,
             body_height,
             Some(filter),
             exact_run,
             watch_record_visible,
             enough_watch_rows,
+            cancelled,
         )
     }
 }
@@ -111,6 +126,9 @@ pub(super) struct WatchLog {
     generation: u64,
     follow: Option<LogFollow>,
     body_height: usize,
+    cancelled: Arc<AtomicBool>,
+    pending: bool,
+    sender: Option<mpsc::UnboundedSender<ResultEvent>>,
 }
 
 impl WatchLog {
@@ -156,6 +174,10 @@ impl WatchLog {
         live: &mut LiveArea<impl ratatui::backend::Backend>,
         app: &App,
     ) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.pending = false;
+        self.sender = Some(sender.clone());
         self.generation += 1;
         self.follow = None;
         self.selection = selection.clone();
@@ -167,18 +189,34 @@ impl WatchLog {
             live.push_watch_line("loading…".into());
         }
         if let Some(selection) = selection {
-            let generation = self.generation;
-            let sender = sender.clone();
             let body_height = self.body_height;
-            tokio::task::spawn_blocking(move || {
-                let result = selection.start(body_height);
-                let _ = sender.send(ResultEvent { generation, result });
-            });
+            let cancelled = self.cancelled.clone();
+            self.launch(move || selection.start_cancellable(body_height, cancelled));
         }
     }
 
+    // Both initial scans and retries own the reader off-thread. Keep the timer
+    // alive while they run, but never queue a second job for this generation.
+    fn launch(
+        &mut self,
+        work: impl FnOnce() -> Result<(LogFollow, Vec<String>), String> + Send + 'static,
+    ) {
+        if self.pending {
+            return;
+        }
+        let Some(sender) = self.sender.clone() else {
+            return;
+        };
+        self.pending = true;
+        let generation = self.generation;
+        tokio::task::spawn_blocking(move || {
+            let result = work();
+            let _ = sender.send(ResultEvent { generation, result });
+        });
+    }
+
     pub(super) fn is_active(&self) -> bool {
-        self.follow.is_some()
+        self.pending || self.follow.is_some()
     }
 
     pub(super) fn apply<B: ratatui::backend::Backend>(
@@ -189,10 +227,11 @@ impl WatchLog {
         if event.generation != self.generation || self.selection.is_none() {
             return;
         }
+        self.pending = false;
         live.clear_watch_stream();
         match event.result {
             Ok((follow, lines)) => {
-                self.follow = Some(follow);
+                self.follow = (!follow.is_ended()).then_some(follow);
                 live.seed_watch_lines(lines, self.body_height);
             }
             Err(error) => live.push_watch_line(format!("error: {error}")),
@@ -208,14 +247,23 @@ impl WatchLog {
     }
 
     pub(super) fn tick<B: ratatui::backend::Backend>(&mut self, live: &mut LiveArea<B>) {
-        if let Some(follow) = &mut self.follow {
-            let opening = !follow.has_reader();
-            let tick = follow.tick();
-            if opening && follow.has_reader() {
-                live.seed_watch_lines(tick.lines, self.body_height);
-            } else {
-                self.push(tick.lines, live);
+        if self.pending {
+            return;
+        }
+        if self
+            .follow
+            .as_ref()
+            .is_some_and(|follow| !follow.has_reader())
+        {
+            let follow = self.follow.take().unwrap();
+            if !follow.is_ended() {
+                self.launch(move || follow.retry_watch());
             }
+            return;
+        }
+        if let Some(follow) = &mut self.follow {
+            let tick = follow.tick();
+            self.push(tick.lines, live);
             match tick.end {
                 Some(crate::daemon_client::End::Error(error)) => {
                     live.push_watch_line(format!("error: {error}"));
@@ -226,6 +274,12 @@ impl WatchLog {
                 None => {}
             }
         }
+    }
+}
+
+impl Drop for WatchLog {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -635,12 +689,16 @@ mod tests {
 
     fn start_watch(live: &mut TestArea, height: usize) -> WatchLog {
         let selected = selection(RowKey::Stage("inspect".into()));
-        let result = selected.start(height);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let result = selected.start_cancellable(height, cancelled.clone());
         let mut watch = WatchLog {
             selection: Some(selected),
             generation: 1,
             follow: None,
             body_height: height,
+            cancelled,
+            pending: false,
+            sender: None,
         };
         watch.apply(
             ResultEvent {
@@ -683,27 +741,51 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_bounded_window_does_not_search_for_older_match() {
+    fn sandbox_sparse_history_crosses_large_unrelated_gaps() {
         sandbox(
-            "sandbox_bounded_window_does_not_search_for_older_match",
+            "sandbox_sparse_history_crosses_large_unrelated_gaps",
             || {
+                let task_record = |task: &str, text: &str| {
+                    json!({"ts":1,"seq":1,
+                        "corr_id": CorrId::new().with_run("R").with_stage("inspect")
+                            .with_stage_run_id("execution").with_task(task).to_string(),
+                        "event":{"type":"stream_chunk","text":text}})
+                    .to_string()
+                };
                 let hidden = hidden_records(&CorrId::new().with_run("R").with_stage("inspect"));
-                let wrong = record("R", "publish", &"wrong-scope".repeat(100));
+                let wrong = task_record("B", &"wrong-scope\n".repeat(100));
                 for filler in [hidden[0].clone(), wrong] {
-                    let mut records = vec![record("R", "inspect", "older-match")];
+                    let mut records = vec![task_record("A", "older-match\n")];
                     let count = (1024 * 1024 + 8192) / (filler.len() + 1) + 1;
+                    records.extend(std::iter::repeat_n(filler.clone(), count));
+                    records.push(task_record("A", "middle-match\n"));
                     records.extend(std::iter::repeat_n(filler, count));
+                    records.push(task_record("B", &"x".repeat(2 * 1024 * 1024)));
                     let path = log_fixture(&records);
                     assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
                     let (_, mut live) = fixture();
-                    let mut watch = start_watch(&mut live, 3);
-                    assert_rows(&mut live, &[]);
+                    let selected = selection(RowKey::Task {
+                        path: "inspect".into(),
+                        stage_run_id: "execution".into(),
+                        task: "A".into(),
+                    });
+                    let mut watch = WatchLog::default();
+                    watch.selection = Some(selected.clone());
+                    watch.body_height = 3;
+                    watch.apply(
+                        ResultEvent {
+                            generation: 0,
+                            result: selected.start(3),
+                        },
+                        &mut live,
+                    );
+                    assert_rows(&mut live, &["older-match", "middle-match"]);
                     let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
-                    writeln!(writer, "{}", chunk("new-match")).unwrap();
+                    writeln!(writer, "{}", task_record("A", "new-match")).unwrap();
                     watch.tick(&mut live);
-                    assert_rows(&mut live, &["new-match"]);
+                    assert_rows(&mut live, &["older-match", "middle-match", "new-match"]);
                     watch.tick(&mut live);
-                    assert_rows(&mut live, &["new-match"]);
+                    assert_rows(&mut live, &["older-match", "middle-match", "new-match"]);
                 }
             },
         );
@@ -780,21 +862,21 @@ mod tests {
         sandbox(
             "sandbox_oversized_unfinished_end_resumes_after_newline_once",
             || {
-                let path = log_fixture(&[chunk("older")]);
+                let path = log_fixture(&[chunk("older\n")]);
                 let oversized = chunk(&"x".repeat(1024 * 1024 + 8192));
                 let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
                 write!(writer, "{oversized}").unwrap();
                 let (_, mut live) = fixture();
                 let mut watch = start_watch(&mut live, 3);
-                assert_rows(&mut live, &[]);
+                assert_rows(&mut live, &["older"]);
                 watch.tick(&mut live);
-                assert_rows(&mut live, &[]);
+                assert_rows(&mut live, &["older"]);
                 writeln!(writer).unwrap();
                 writeln!(writer, "{}", chunk("valid-after-newline")).unwrap();
                 watch.tick(&mut live);
-                assert_rows(&mut live, &["valid-after-newline"]);
+                assert_rows(&mut live, &["older", "valid-after-newline"]);
                 watch.tick(&mut live);
-                assert_rows(&mut live, &["valid-after-newline"]);
+                assert_rows(&mut live, &["older", "valid-after-newline"]);
             },
         );
     }
@@ -835,13 +917,79 @@ mod tests {
                 records.extend(std::iter::repeat_n(wrong, 256));
                 records.extend([chunk("discarded\none\ntw"), chunk("o\nthree")]);
                 log_fixture(&records);
-                assert!(fs::metadata(path).unwrap().len() > 1024 * 1024);
-                watch.tick(&mut live);
-                assert_rows(&mut live, &["two", "three"]);
-                watch.tick(&mut live);
-                assert_rows(&mut live, &["two", "three"]);
+                assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    watch.sender = Some(tx);
+                    let follow = watch.follow.take().unwrap();
+                    assert!(!follow.has_reader() && !follow.is_ended());
+                    let (release, wait) = std::sync::mpsc::channel();
+                    watch.launch(move || {
+                        wait.recv().unwrap();
+                        follow.retry_watch()
+                    });
+                    assert!(watch.pending && watch.follow.is_none() && watch.is_active());
+                    for _ in 0..10 {
+                        watch.tick(&mut live);
+                        watch.launch(|| panic!("duplicate retry"));
+                    }
+                    assert!(watch.pending && watch.is_active());
+                    assert!(rx.try_recv().is_err());
+                    assert_rows(&mut live, &[]);
+                    release.send(()).unwrap();
+                    let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(rx.try_recv().is_err());
+                    watch.apply(result, &mut live);
+                    assert!(!watch.pending);
+                    assert!(watch.follow.as_ref().unwrap().has_reader());
+                    assert_rows(&mut live, &["two", "three"]);
+                    let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    writeln!(writer, "{}", chunk("\nappend-marker")).unwrap();
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["two", "three", "append-marker"]);
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["two", "three", "append-marker"]);
+                    assert!(rx.try_recv().is_err());
+                });
             },
         );
+    }
+
+    #[test]
+    fn sandbox_ended_missing_file_does_not_retry() {
+        sandbox("sandbox_ended_missing_file_does_not_retry", || {
+            let path = log_fixture(&[]);
+            fs::remove_file(&path).unwrap();
+            // Completion is represented by a marker, not a state.json status.
+            fs::write(path.parent().unwrap().join("finished"), "").unwrap();
+            let (_, mut live) = fixture();
+            let mut watch = start_watch(&mut live, 2);
+            assert!(!watch.follow.as_ref().unwrap().has_reader());
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                watch.sender = Some(tx);
+                watch.tick(&mut live);
+                let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (follow, lines) = result.result.as_ref().unwrap();
+                assert!(follow.is_ended() && !follow.has_reader());
+                assert!(lines.is_empty());
+                watch.apply(result, &mut live);
+                assert!(!watch.pending && watch.follow.is_none() && !watch.is_active());
+                for _ in 0..10 {
+                    watch.tick(&mut live);
+                    assert!(!watch.pending && !watch.is_active());
+                }
+                assert!(rx.try_recv().is_err());
+                assert_rows(&mut live, &[]);
+                assert!(!path.exists());
+            });
+        });
     }
 
     #[test]
@@ -855,6 +1003,9 @@ mod tests {
                 generation: 1,
                 follow: None,
                 body_height: 45,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                pending: false,
+                sender: None,
             };
             let (app, mut live) = fixture();
             watch.apply(
@@ -885,6 +1036,182 @@ mod tests {
         });
     }
 
+    struct PausedScan {
+        source: std::io::Cursor<Vec<u8>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        started: std::sync::mpsc::Sender<u64>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl std::io::Read for PausedScan {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.started.send(self.source.position()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::io::Read::read(&mut self.source, bytes)
+        }
+    }
+
+    impl std::io::Seek for PausedScan {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.source, pos)
+        }
+    }
+
+    #[test]
+    fn sandbox_controlled_scan_cancelled_on_supersede_and_close() {
+        sandbox(
+            "sandbox_controlled_scan_cancelled_on_supersede_and_close",
+            || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    log_fixture(&[record("R", "publish", "new-selection-marker")]);
+                    for close in [false, true] {
+                        let (mut app, mut live) = fixture();
+                        let (tx, mut rx) = mpsc::unbounded_channel();
+                        let mut watch = WatchLog::default();
+                        watch.selection = Some(selection(RowKey::Root));
+                        watch.sender = Some(tx.clone());
+                        let token = watch.cancelled.clone();
+                        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let (started, reading) = std::sync::mpsc::channel();
+                        let (release, wait) = std::sync::mpsc::channel();
+                        let history = format!(
+                            "{}\n{}\n",
+                            record("R", "inspect", "older-prefix"),
+                            record("R", "publish", &"x".repeat(64 * 1024))
+                        );
+                        let end = history.len() as u64;
+                        let source = PausedScan {
+                            source: std::io::Cursor::new(history.into_bytes()),
+                            reads: reads.clone(),
+                            started,
+                            release: wait,
+                        };
+                        watch.launch(move || {
+                            let result = crate::daemon_client::LineFollower::watch_tail_for_test(
+                                source,
+                                || token.load(Ordering::Relaxed),
+                                |records| {
+                                    assert!(records
+                                        .iter()
+                                        .all(|line| !line.contains("older-prefix")));
+                                    false
+                                },
+                            );
+                            match result {
+                                Err(error) => {
+                                    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                                    Err(error.to_string())
+                                }
+                                Ok(_) => panic!("cancelled scan reached the older prefix"),
+                            }
+                        });
+                        assert_eq!(
+                            reading.recv_timeout(Duration::from_secs(10)).unwrap(),
+                            end - 8192
+                        );
+                        assert!(watch.pending && watch.is_active());
+                        for _ in 0..10 {
+                            watch.tick(&mut live);
+                        }
+                        watch.launch(|| panic!("duplicate scan"));
+                        let cancelled = watch.cancelled.clone();
+                        if close {
+                            app.watch_following = None;
+                            watch.reconcile(&app, None, &tx, &mut live);
+                            // Keep the pane visible when checking late cancellation errors.
+                            app.watch_following = Some("R".into());
+                        } else {
+                            app.watch_tree.as_mut().unwrap().cursor =
+                                RowKey::Stage("publish".into());
+                            watch.reconcile(&app, Some(7), &tx, &mut live);
+                            let fresh = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            watch.apply(fresh, &mut live);
+                            assert!(rendered(&app, &mut live).contains("new-selection-marker"));
+                        }
+                        assert!(cancelled.load(Ordering::Relaxed));
+                        let before = rendered(&app, &mut live);
+                        release.send(()).unwrap();
+                        let stale = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(stale.result.is_err());
+                        assert_eq!(reads.load(Ordering::SeqCst), 1);
+                        assert!(reading.try_recv().is_err());
+                        watch.apply(stale, &mut live);
+                        let after = rendered(&app, &mut live);
+                        assert_eq!(after, before);
+                        assert!(!after.contains("older-prefix") && !after.contains("error:"));
+                        assert_eq!(watch.is_active(), !close);
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_pending_worker_cancellation_lifecycle() {
+        sandbox("sandbox_pending_worker_cancellation_lifecycle", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (app, mut live) = fixture();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let mut watch = WatchLog::default();
+                watch.sender = Some(tx.clone());
+                watch.selection = Some(selection(RowKey::Root));
+                let token = watch.cancelled.clone();
+                let (release, wait) = std::sync::mpsc::channel();
+                watch.launch(move || {
+                    wait.recv().unwrap();
+                    Err("cancelled worker result".into())
+                });
+                assert!(watch.pending && watch.is_active());
+                // No tick may launch a duplicate while the worker owns the job.
+                for _ in 0..10 {
+                    watch.tick(&mut live);
+                }
+                watch.launch(|| panic!("duplicate job"));
+                watch.apply(
+                    ResultEvent {
+                        generation: u64::MAX,
+                        result: Err("stale".into()),
+                    },
+                    &mut live,
+                );
+                assert!(watch.pending);
+                watch.restart(None, &tx, &mut live, &app);
+                assert!(token.load(Ordering::Relaxed));
+                assert!(!watch.pending && !watch.is_active());
+                release.send(()).unwrap();
+                let stale = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let before = rendered(&app, &mut live);
+                watch.apply(stale, &mut live);
+                assert_eq!(rendered(&app, &mut live), before);
+                assert!(rx.try_recv().is_err());
+
+                let token = watch.cancelled.clone();
+                let (release, wait) = std::sync::mpsc::channel();
+                watch.launch(move || {
+                    wait.recv().unwrap();
+                    Err("dropped worker result".into())
+                });
+                drop(watch);
+                assert!(token.load(Ordering::Relaxed));
+                release.send(()).unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+        });
+    }
+
     #[test]
     fn sandbox_stale_results_and_close_are_invalidated() {
         sandbox("sandbox_stale_results_and_close_are_invalidated", || {
@@ -904,8 +1231,12 @@ mod tests {
                     .unwrap();
                 watch.reconcile(&app, Some(7), &tx, &mut live);
                 assert!(rx.try_recv().is_err());
+                let superseded = watch.cancelled.clone();
                 app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("publish".into());
                 watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert!(superseded.load(Ordering::Relaxed));
+                assert!(!watch.cancelled.load(Ordering::Relaxed));
+                assert!(watch.pending && watch.is_active());
                 let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .unwrap()
@@ -955,8 +1286,10 @@ mod tests {
                 assert!(!refreshed.contains("second-marker"));
                 watch.apply(stale, &mut live);
                 assert_eq!(rendered(&app, &mut live), refreshed);
+                let closed = watch.cancelled.clone();
                 app.watch_following = None;
                 watch.reconcile(&app, None, &tx, &mut live);
+                assert!(closed.load(Ordering::Relaxed));
                 assert!(watch.selection.is_none() && watch.follow.is_none());
                 assert!(watch.generation > second_generation);
                 // Keep the pane visible to detect any late result mutating its buffer.
