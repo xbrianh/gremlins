@@ -55,6 +55,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
             "id": ID, "kind": "demo", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "run", "attempt": "original", "model_override": "cmd/true",
+            "cursor": super::resume_context::initial_cursor(&dir, "run"),
             "stage_inputs": {}, "metadata": { "acceptance": "keep" }
         })
         .as_object()
@@ -290,7 +291,11 @@ async fn retry_unchanged(sandbox: &Sandbox, dir: &Path, registry: &TestRegistry,
     let snapshot = fs::read(&alias).unwrap();
     let original_inode = inode(&alias).unwrap();
     let recovery_pending = dir.join(".resume-model-recovery.json").exists();
-    patch(dir, |data| data["status"] = json!("stopped"));
+    let cursor = super::resume_context::initial_cursor(dir, "run");
+    patch(dir, |data| {
+        data["status"] = json!("stopped");
+        data["cursor"] = cursor;
+    });
     resume_with(registry, json!({"id": ID})).await;
     assert_eq!(bytes(dir, "definition.json"), snapshot);
     let resumed_inode = inode(&alias).unwrap();
@@ -480,6 +485,7 @@ async fn resume_ineligible_states_do_not_change_model_or_publish_attempt() {
     patch(&dir, |data| {
         data["status"] = json!("stopped");
         data["stage"] = json!("starting");
+        data.as_object_mut().unwrap().remove("cursor");
     });
     let invalid = request("cmd/echo new", None);
     reject_attempt(&sandbox, &dir, invalid, None).await;

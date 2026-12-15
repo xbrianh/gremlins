@@ -56,6 +56,22 @@ async fn resume(registry: &TestRegistry, id: &str, model: Option<&str>) {
     drained(registry, id).await;
 }
 
+pub(super) fn initial_cursor(dir: &Path, name: &str) -> Value {
+    let definition = crate::definition::StaticDefinition::from_expanded_bytes(
+        &fs::read(dir.join("definition.json")).unwrap(),
+        None,
+        Some("cmd/true"),
+    )
+    .unwrap();
+    let stage = definition
+        .stages()
+        .iter()
+        .find(|stage| stage.name() == name)
+        .unwrap()
+        .clone();
+    state::progress::cursor_frame(&definition.convert_stage(stage))
+}
+
 pub(super) fn stopped(dir: &Path) {
     let mut data = read_json(dir.join("state.json"));
     data["status"] = json!("stopped");

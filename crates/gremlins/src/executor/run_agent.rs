@@ -41,6 +41,36 @@ use rig_core::completion::Message;
 // Agent
 // ---------------------------------------------------------------------------
 
+fn pipeline_conversation_uri(loop_iter: &str, stage_path: &str) -> String {
+    let key = serde_json::to_vec(&(loop_iter, stage_path)).expect("string tuple serializes");
+    let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("artifact://agent-conversation/{key}.json")
+}
+
+async fn pipeline_history(
+    store: &dyn crate::executor::state::StateStore,
+    uri: &str,
+) -> Result<Option<Vec<Message>>, RunError> {
+    match store.content(uri, None).await {
+        Ok(json) => {
+            let messages = messages_from_conversation(&json).map_err(|error| {
+                RunError::Message(format!("conversation artifact {uri} unparseable: {error}"))
+            })?;
+            Ok((!messages.is_empty()).then_some(messages))
+        }
+        Err(error)
+            if error
+                .downcast_ref::<crate::executor::state::MissingArtifact>()
+                .is_some() =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(RunError::Message(format!(
+            "failed to read conversation artifact {uri}: {error}"
+        ))),
+    }
+}
+
 struct CommandUsageBackend<'a> {
     provider: &'a str,
     model: &'a str,
@@ -113,6 +143,22 @@ pub(crate) async fn run_agent_with_client(
     // fails before we take that prepared session, revoke it rather than leaving
     // the announced execution live. Pipeline sessions are not published yet.
     let is_chat = gremlin.state.read_str("kind") == "chat";
+    let stage_path = gremlin.state.read_str("model_stage_path");
+    let pipeline_uri = (!is_chat && !stage_path.is_empty())
+        .then(|| pipeline_conversation_uri(&gremlin.loop_iter, &stage_path));
+    if gremlin.resume_cursor.is_none() {
+        if let Some(uri) = &pipeline_uri {
+            // A fresh execution owns this structural slot even if setup or the
+            // backend stops before it can save a replacement checkpoint.
+            let uri = crate::artifacts::uri::Uri::parse(uri)
+                .map_err(|error| stage_failed(&agent.name, error))?;
+            gremlin
+                .state
+                .write_into_registry(&uri, "[]")
+                .await
+                .map_err(|error| stage_failed(&agent.name, error))?;
+        }
+    }
 
     let task_models_by_kind =
         if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
@@ -176,7 +222,6 @@ pub(crate) async fn run_agent_with_client(
     );
     let corr_id = invocation.corr_id();
     let framework_subs = gremlin.framework_subs(&agent.name);
-    let _attempt = gremlin.state.read_str("attempt");
     let loop_iter = gremlin.loop_iter.clone();
 
     let (
@@ -301,6 +346,13 @@ pub(crate) async fn run_agent_with_client(
         }
 
         (!all_msgs.is_empty()).then_some(all_msgs)
+    } else if gremlin.resume_cursor.is_some() {
+        // The dispatcher consumes pending frames; the structural key, not the
+        // remaining cursor or a retry attempt, identifies this leaf's history.
+        match &pipeline_uri {
+            Some(uri) => pipeline_history(gremlin.state.store_ref(), uri).await?,
+            None => None,
+        }
     } else {
         None
     };
@@ -557,6 +609,20 @@ pub(crate) async fn run_agent_with_client(
             }
         }
 
+        if let Some(pipeline_uri) = &pipeline_uri {
+            if let Some(conversation) = &completed.conversation {
+                let json = serde_json::to_string(&conversation.messages())
+                    .map_err(|error| stage_failed(&prepared.name, error))?;
+                let uri = crate::artifacts::uri::Uri::parse(pipeline_uri)
+                    .map_err(|error| stage_failed(&prepared.name, error))?;
+                gremlin
+                    .state
+                    .write_into_registry(&uri, &json)
+                    .await
+                    .map_err(|error| stage_failed(&prepared.name, error))?;
+            }
+        }
+
         if gremlin
             .cancel_token
             .as_ref()
@@ -635,6 +701,10 @@ mod bail_tests;
 #[cfg(test)]
 #[path = "run_agent/pipeline_accounting_tests.rs"]
 mod pipeline_accounting_tests;
+
+#[cfg(test)]
+#[path = "agent_resume_tests.rs"]
+mod agent_resume_tests;
 
 #[cfg(test)]
 mod tests {

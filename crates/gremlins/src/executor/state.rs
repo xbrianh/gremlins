@@ -1337,7 +1337,10 @@ impl FileSystemStateStore {
         if parent_registry.is_empty() {
             return Ok(());
         }
-        let parent_ad = self.artifact_dir();
+        // Registry file paths are canonicalized by path_for_uri. Resolve the
+        // parent directory the same way so symlink aliases (e.g. /var on macOS)
+        // cannot leave a child bound to artifacts in its parent attempt.
+        let parent_ad = tokio::fs::canonicalize(self.artifact_dir()).await?;
         let parent_ad_str = parent_ad.to_string_lossy().to_string();
 
         // Copy preserved files before writing registry bindings.
@@ -1693,7 +1696,11 @@ impl StateStore for FileSystemStateStore {
         );
         fields.insert("ended_at".into(), Value::String(now_stamp()));
         fields.insert("exit_code".into(), Value::from(exit_code));
-        self.patch(&[ACTIVE_INVOCATIONS.into()], &fields);
+        let mut delete = vec![ACTIVE_INVOCATIONS.into()];
+        if exit_code == 0 {
+            delete.push("cursor".into());
+        }
+        self.patch(&delete, &fields);
         let _ = File::create(self.root.path().join(FINISHED_MARKER));
     }
 
@@ -2011,7 +2018,14 @@ impl StateStore for FileSystemStateStore {
 
         // Rewrite registry paths before publication. No fallible preparation
         // may remain after the rename exposes the new attempt.
-        let child_ad_final = child_dir.join("artifacts");
+        // The destination does not exist yet. Canonicalize the staging
+        // directory's parent to build the final canonical registry paths.
+        let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
+        })?)
+        .await?
+        .join(child_dir.file_name().expect("attempt has a file name"))
+        .join("artifacts");
         let tmp_ad_str = child_ad.to_string_lossy().to_string();
         let child_ad_final_str = child_ad_final.to_string_lossy().to_string();
         if tmp_ad_str != child_ad_final_str {

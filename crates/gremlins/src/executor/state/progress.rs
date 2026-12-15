@@ -2,7 +2,7 @@
 use super::*;
 use crate::definition::ExecutorStage;
 
-/// Descriptive execution progress; resume continues to use the existing dispatch.
+/// Durable structural frame used to reconstruct ordinary resume dispatch.
 pub(crate) fn cursor_frame(stage: &ExecutorStage) -> Value {
     let kind = match stage {
         ExecutorStage::Agent { .. } => "agent",
@@ -76,7 +76,10 @@ fn frame_mut<'a>(state: &'a mut Map<String, Value>, path: &[String]) -> Option<&
 
 fn complete_frame(state: &mut Map<String, Value>, path: &[String]) {
     let Some((last, parent_path)) = path.split_last() else {
-        state.remove("cursor");
+        if let Some(frame) = frame_mut(state, &[]).and_then(Value::as_object_mut) {
+            frame.insert("done".into(), Value::Bool(true));
+            frame.remove("child");
+        }
         return;
     };
     let sequence_child = last == "child"
@@ -362,7 +365,7 @@ mod tests {
             .unwrap();
         assert_eq!(main.content(&keys[0], None).await.unwrap(), "output");
         assert!(!main.is_registered(&keys[1]).await);
-        assert!(!main.state_tree().contains_key("cursor"));
+        assert_eq!(main.state_tree()["cursor"]["done"], true);
     }
 
     #[tokio::test]
@@ -397,7 +400,7 @@ mod tests {
         assert_eq!(reopened.keys().await.len(), 2);
         let empty = store(&temp.path().join("empty"));
         main.publish_stage_outputs(&empty, &[]).await.unwrap();
-        assert!(!main.state_tree().contains_key("cursor"));
+        assert_eq!(main.state_tree()["cursor"]["done"], true);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

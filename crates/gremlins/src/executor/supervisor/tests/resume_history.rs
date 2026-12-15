@@ -45,6 +45,7 @@ fn rewind(dir: &Path) {
     stopped(dir);
     let mut data = read_json(dir.join("state.json"));
     data["stage"] = json!("gate");
+    data["cursor"] = super::resume_context::initial_cursor(dir, "gate");
     state::write_state(dir, data.as_object().unwrap()).unwrap();
 }
 
@@ -61,6 +62,14 @@ async fn run(id: &str, selection: Option<&str>, stage: Option<&str>) {
     let response = handle_resume(&request, &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
+    let dir = Gremlin::from(id).unwrap().state.state_dir();
+    let data = read_json(dir.join("state.json"));
+    assert_eq!(
+        data["status"],
+        "done",
+        "{}",
+        fs::read_to_string(dir.join("log")).unwrap()
+    );
 }
 
 fn assert_history(dir: &Path, snapshots: &[&[u8]]) {

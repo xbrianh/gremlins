@@ -4,6 +4,25 @@ use super::*;
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
 use serde_json::json;
 
+fn initialize_resume_definition(store: &dyn StateStore) {
+    let bytes = serde_json::to_vec(&json!({
+        "__gremlins_expanded__": true,
+        "default_model": "cmd/true",
+        "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
+    }))
+    .unwrap();
+    store.initialize_definition(&bytes).unwrap();
+    let definition =
+        crate::definition::r#static::StaticDefinition::deserialize_owned(&bytes).unwrap();
+    let stage = definition.convert_stage(definition.stages()[0].clone());
+    let mut initial = store.state_tree();
+    initial.insert(
+        "cursor".into(),
+        crate::executor::state::progress::cursor_frame(&stage),
+    );
+    store.write_state(&initial).unwrap();
+}
+
 fn registered_memory() -> (String, MemoryStore, Registration) {
     let id = format!("gr-boundary-{}", secure_token_hex(8).unwrap());
     let memory = MemoryStore::default();
@@ -28,16 +47,7 @@ fn registered_memory() -> (String, MemoryStore, Registration) {
     });
     let registration = Registration(id.clone());
     let state = StateData::open(&id).unwrap();
-    state
-        .initialize_definition(
-            &serde_json::to_vec(&json!({
-                "__gremlins_expanded__": true,
-                "default_model": "cmd/true",
-                "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    initialize_resume_definition(state.store_ref());
     memory
         .0
         .lock()
@@ -120,6 +130,60 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
 }
 
 #[test]
+fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
+    crate::test_support::with_sandbox(None, |_| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for cursor in [
+                    None,
+                    Some(json!({"name": "unknown", "type": "agent", "done": false})),
+                    Some(json!({"name": "work", "type": "exec", "done": false})),
+                ] {
+                    let (id, memory, _registration) = registered_memory();
+                    {
+                        let mut data = memory.0.lock().unwrap();
+                        match cursor {
+                            Some(cursor) => {
+                                data.state.insert("cursor".into(), cursor);
+                            }
+                            None => {
+                                data.state.remove("cursor");
+                            }
+                        }
+                    }
+                    let state = StateData::open(&id).unwrap();
+                    let original = state.state_tree();
+                    let definition = read_definition(&state);
+                    let revision = original["definition_revision"].as_str().unwrap();
+                    let (shutdown, _receiver) = tokio::sync::watch::channel(false);
+                    let registry = Arc::new(RunRegistry::new(shutdown));
+                    let response =
+                        handle_resume(&json!({"id": id, "model": "cmd/true"}), &registry).await;
+                    assert_eq!(response["type"], "error", "{response}");
+                    assert!(response.to_string().contains("cursor"), "{response}");
+                    assert!(
+                        !registry.contains_run(&id).await,
+                        "rejection dispatched a worker"
+                    );
+                    tokio::task::yield_now().await;
+                    assert!(!registry.contains_run(&id).await);
+                    let reopened = StateData::open(&id).unwrap();
+                    assert_eq!(reopened.state_tree(), original);
+                    assert_eq!(read_definition(&reopened), definition);
+                    assert_eq!(
+                        reopened.read_definition_revision(revision).unwrap(),
+                        definition
+                    );
+                    assert_eq!(memory.0.lock().unwrap().blobs["finished"], b"original");
+                }
+            });
+    });
+}
+
+#[test]
 fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Builder::new_current_thread()
@@ -139,11 +203,7 @@ fn handle_resume_filesystem_postcommit_failures_do_not_dispatch() {
                     let store =
                         FileSystemStateStore::create(&id, initial.as_object().unwrap(), false)
                             .unwrap();
-                    store.initialize_definition(&serde_json::to_vec(&json!({
-                    "__gremlins_expanded__": true,
-                    "default_model": "cmd/true",
-                    "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
-                })).unwrap()).unwrap();
+                    initialize_resume_definition(&store);
                     std::fs::write(store.root_dir().join("finished"), b"original").unwrap();
                     let original = store.state_tree();
                     let (shutdown, _receiver) = tokio::sync::watch::channel(false);

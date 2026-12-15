@@ -47,6 +47,7 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
             "id": ID, "kind": "demo", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "run", "attempt": "original", "stage_inputs": {},
+            "cursor": super::resume_context::initial_cursor(&dir, "run"),
             "metadata": { "acceptance": "keep" }
         })
         .as_object()

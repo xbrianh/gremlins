@@ -74,6 +74,7 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
             "id": ID, "kind": "dispatch", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "enclosing", "attempt": "original", "stage_inputs": {},
+            "cursor": super::resume_context::initial_cursor(&dir, "enclosing"),
             "enclosing_model": "openai/old-inherited",
             "enclosing_task_models": {"Scout": "openai/old-inherited-scout", "Implement": "openai/old-inherited-implement"}
         })

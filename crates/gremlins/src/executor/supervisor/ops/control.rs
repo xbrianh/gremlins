@@ -600,15 +600,6 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         ));
     }
 
-    if !resume_with_stage {
-        let stage = snapshot_str(&expected_state, "stage");
-        if stage.is_empty() || stage == "starting" {
-            return error_response(&format!(
-                "gremlin {id} has no recorded stage to resume from"
-            ));
-        }
-    }
-
     let replacement = if let Some(spec) = request.get("model") {
         let Some(spec) = spec.as_str() else {
             return error_response("model must be a string");
@@ -620,6 +611,26 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
     } else {
         None
     };
+
+    if !resume_with_stage {
+        let definition = match &replacement {
+            Some((_, bytes)) => match StaticDefinition::from_expanded_bytes(bytes, None, None) {
+                Ok(definition) => definition,
+                Err(error) => return error_response(&format!("gremlin {id}: {error}")),
+            },
+            None => match load_definition_snapshot(&gremlin, &expected_state) {
+                Ok(definition) => definition,
+                Err(response) => return response,
+            },
+        };
+        let Some(cursor) = expected_state.get("cursor") else {
+            return error_response(&format!("gremlin {id}: no execution cursor to resume"));
+        };
+        if let Err(error) = crate::executor::run::validate_resume_cursor(&definition.stages, cursor)
+        {
+            return error_response(&format!("gremlin {id}: {error}"));
+        }
+    }
 
     let mut running = serde_json::Map::new();
     let current_attempt = snapshot_str(&expected_state, "attempt");
@@ -676,6 +687,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         rewind_state.insert("exit_code".into(), Value::Null);
         rewind_state.insert("ended_at".into(), Value::Null);
         rewind_state.remove("parallel_attempts");
+        rewind_state.remove("cursor");
 
         let fork_result = gremlin
             .state
@@ -695,7 +707,10 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
 
         target
     } else {
-        let stage = snapshot_str(&expected_state, "stage");
+        let stage = expected_state["cursor"]["name"]
+            .as_str()
+            .expect("validated resume cursor")
+            .to_owned();
         let metadata = replacement
             .as_ref()
             .map(|(_, bytes)| {
@@ -732,7 +747,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         .launch_run_detached(
             gremlin,
             &resume_stage,
-            Some(&resume_stage),
+            resume_with_stage.then_some(resume_stage.as_str()),
             &definition_name,
             true,
         )

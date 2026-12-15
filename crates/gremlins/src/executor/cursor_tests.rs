@@ -107,7 +107,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         // Release any command still being reaped after the future was dropped.
         std::fs::write(&release, "").unwrap();
     } else {
-        assert!(snapshot(&dir).get("cursor").is_none());
+        assert_eq!(snapshot(&dir)["cursor"]["done"], true);
         assert!(store.is_registered("artifact://one.txt").await);
         assert!(store.is_registered("artifact://two.txt").await);
     }
@@ -260,7 +260,7 @@ async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
             .unwrap()
             .unwrap();
     }
-    assert!(snapshot(&dir).get("cursor").is_none());
+    assert_eq!(snapshot(&dir)["cursor"]["done"], true);
 }
 
 async fn duplicate_publication(agent: bool) {
@@ -417,7 +417,7 @@ async fn completed_nonzero_agent_keeps_outputs_private_and_allows_retry() {
     run_stage(&stage, &mut gremlin).await.unwrap();
     assert!(gremlin.state.is_registered("artifact://one.txt").await);
     assert!(gremlin.state.is_registered("artifact://two.txt").await);
-    assert!(snapshot(&gremlin.state.state_dir()).get("cursor").is_none());
+    assert_eq!(snapshot(&gremlin.state.state_dir())["cursor"]["done"], true);
 }
 
 #[tokio::test]
