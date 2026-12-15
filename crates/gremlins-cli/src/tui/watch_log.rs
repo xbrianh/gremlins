@@ -128,6 +128,7 @@ pub(super) struct WatchLog {
     body_height: usize,
     cancelled: Arc<AtomicBool>,
     pending: bool,
+    retry_open: bool,
     sender: Option<mpsc::UnboundedSender<ResultEvent>>,
 }
 
@@ -177,6 +178,7 @@ impl WatchLog {
         self.cancelled.store(true, Ordering::Relaxed);
         self.cancelled = Arc::new(AtomicBool::new(false));
         self.pending = false;
+        self.retry_open = false;
         self.sender = Some(sender.clone());
         self.generation += 1;
         self.follow = None;
@@ -216,7 +218,7 @@ impl WatchLog {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.pending || self.follow.is_some()
+        self.pending || self.retry_open || self.follow.is_some()
     }
 
     pub(super) fn apply<B: ratatui::backend::Backend>(
@@ -227,14 +229,19 @@ impl WatchLog {
         if event.generation != self.generation || self.selection.is_none() {
             return;
         }
-        self.pending = false;
         live.clear_watch_stream();
         match event.result {
             Ok((follow, lines)) => {
+                self.pending = false;
+                self.retry_open = false;
                 self.follow = (!follow.is_ended()).then_some(follow);
                 live.seed_watch_lines(lines, self.body_height);
             }
-            Err(error) => live.push_watch_line(format!("error: {error}")),
+            Err(error) => {
+                self.pending = false;
+                self.retry_open = true;
+                live.push_watch_line(format!("error: {error}"));
+            }
         }
     }
 
@@ -248,6 +255,14 @@ impl WatchLog {
 
     pub(super) fn tick<B: ratatui::backend::Backend>(&mut self, live: &mut LiveArea<B>) {
         if self.pending {
+            return;
+        }
+        if self.retry_open {
+            if let Some(selection) = self.selection.clone() {
+                let height = self.body_height;
+                let cancelled = self.cancelled.clone();
+                self.launch(move || selection.start_cancellable(height, cancelled));
+            }
             return;
         }
         if self
@@ -698,6 +713,7 @@ mod tests {
             body_height: height,
             cancelled,
             pending: false,
+            retry_open: false,
             sender: None,
         };
         watch.apply(
@@ -903,9 +919,9 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_initially_missing_file_uses_bounded_seed_on_tick() {
+    fn sandbox_initially_missing_file_retries_on_worker_from_tick() {
         sandbox(
-            "sandbox_initially_missing_file_uses_bounded_seed_on_tick",
+            "sandbox_initially_missing_file_retries_on_worker_from_tick",
             || {
                 let path = log_fixture(&[]);
                 fs::remove_file(&path).unwrap();
@@ -921,13 +937,14 @@ mod tests {
                 tokio::runtime::Runtime::new().unwrap().block_on(async {
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     watch.sender = Some(tx);
-                    let follow = watch.follow.take().unwrap();
+                    let follow = watch.follow.as_mut().unwrap();
                     assert!(!follow.has_reader() && !follow.is_ended());
+                    let (entered, opening) = std::sync::mpsc::channel();
                     let (release, wait) = std::sync::mpsc::channel();
-                    watch.launch(move || {
-                        wait.recv().unwrap();
-                        follow.retry_watch()
-                    });
+                    follow.gate_retry_for_test(entered, wait);
+                    // Exercise the initiating production tick, not launch directly.
+                    watch.tick(&mut live);
+                    opening.recv_timeout(Duration::from_secs(10)).unwrap();
                     assert!(watch.pending && watch.follow.is_none() && watch.is_active());
                     for _ in 0..10 {
                         watch.tick(&mut live);
@@ -952,6 +969,50 @@ mod tests {
                     assert_rows(&mut live, &["two", "three", "append-marker"]);
                     watch.tick(&mut live);
                     assert_rows(&mut live, &["two", "three", "append-marker"]);
+                    assert!(rx.try_recv().is_err());
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_open_error_retries_from_selection_on_next_tick() {
+        sandbox(
+            "sandbox_open_error_retries_from_selection_on_next_tick",
+            || {
+                log_fixture(&[chunk("recovered-marker\n")]);
+                let (_, mut live) = fixture();
+                let mut watch = WatchLog::default();
+                watch.selection = Some(selection(RowKey::Stage("inspect".into())));
+                watch.body_height = 3;
+                watch.pending = true;
+                watch.apply(
+                    ResultEvent {
+                        generation: watch.generation,
+                        result: Err("transient open failure".into()),
+                    },
+                    &mut live,
+                );
+                assert!(!watch.pending && watch.retry_open && watch.is_active());
+                assert!(watch.follow.is_none());
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    watch.sender = Some(tx);
+                    watch.tick(&mut live);
+                    assert!(watch.pending);
+                    for _ in 0..10 {
+                        watch.tick(&mut live);
+                    }
+                    let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(result, &mut live);
+                    assert!(!watch.pending && !watch.retry_open);
+                    assert!(watch.follow.as_ref().unwrap().has_reader());
+                    assert_rows(&mut live, &["recovered-marker"]);
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["recovered-marker"]);
                     assert!(rx.try_recv().is_err());
                 });
             },
@@ -1005,6 +1066,7 @@ mod tests {
                 body_height: 45,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 pending: false,
+                retry_open: false,
                 sender: None,
             };
             let (app, mut live) = fixture();
