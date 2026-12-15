@@ -102,6 +102,36 @@ impl Home {
         }
     }
 
+    fn event(&mut self, event: Value) {
+        let turn = self
+            .app
+            .conversations
+            .session_chat_turn()
+            .unwrap()
+            .to_owned();
+        apply_session_chat_event(
+            &mut self.app,
+            &mut self.live,
+            &mut SessionChatInterrupt::default(),
+            serde_json::from_value(event).unwrap(),
+            Some(turn),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    fn begin(&mut self, turn: &str, prompt: &str) {
+        self.app.conversations.begin_session_chat_turn(turn.into());
+        let target = self.app.session_chat_target();
+        self.app
+            .set_conversation_status(target, ConversationStatus::Running);
+        self.app.active_request = true;
+        self.live.submit_prompt(prompt.into());
+        self.live
+            .set_reasoning_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
+    }
+
     fn id(&self) -> String {
         self.app.chat_run_id.clone().unwrap()
     }
@@ -160,6 +190,10 @@ impl Home {
             text.contains("↑1.0k · ↓36 · ∴5 · Cached input % 26%"),
             "{text}"
         );
+        self.assert_cumulative_accounting();
+    }
+
+    fn assert_cumulative_accounting(&self) {
         let run = &self.app.active_runs[&self.id()];
         assert_eq!(run.usage_revision, Some(2));
         assert_eq!(run.prompt_tokens, Some(1000));
@@ -170,12 +204,32 @@ impl Home {
 }
 
 #[test]
-fn idle_home_renders_unknowns_without_starting_or_finishing_a_turn() {
+fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
     let mut home = Home::idle();
+    // Fill the viewport so the final known transcript row must abut the composer.
+    for row in 0..24 {
+        home.live
+            .push_transcript_line(format!("idle transcript row {row}"));
+    }
+    home.app.replace_input("idle composer draft");
+    // Keep the listing/status metadata identical across the accounting update.
+    home.snapshot(RunUsage::default(), 0);
+    let idle_frame = home.rendered();
+    home.snapshot(cumulative_usage(), 1);
     for _ in 0..2 {
-        let text = home.rendered();
-        assert!(text.contains("↑- · ↓- · ∴- · Cached input % -"), "{text}");
-        assert!(!text.contains("clawnked"), "{text}");
+        let rendered = home.rendered();
+        assert_eq!(rendered, idle_frame);
+        let rows: Vec<_> = rendered.lines().collect();
+        let transcript_row = rows
+            .iter()
+            .position(|row| row.contains("idle transcript row 23"))
+            .expect("known transcript tail is visible");
+        let composer_row = rows
+            .iter()
+            .position(|row| row.contains("idle composer draft"))
+            .expect("composer draft is visible");
+        assert_eq!(composer_row, transcript_row + 1, "{rendered}");
+        home.assert_cumulative_accounting();
         assert_eq!(home.title(), None);
         assert!(!home
             .live
@@ -191,14 +245,18 @@ fn plain_and_stats_titles_preserve_only_the_turn_prefix() {
         "Working · turn 1",
         "Working · turn 1 · ↑100 · ↓12",
     ] {
-        let projected = run.home_usage_title(Some(title), false);
+        let projected = run.home_usage_title(Some(title));
         let prefix = title.split_once(" · ↑").map_or(title, |(prefix, _)| prefix);
-        assert_eq!(
-            projected,
-            format!("{prefix} · ↑- · ↓- · ∴- · Cached input % -")
-        );
+        if title.contains(" · ↑") {
+            assert_eq!(projected, title);
+        } else {
+            assert_eq!(
+                projected,
+                format!("{prefix} · ↑- · ↓- · ∴- · Cached input % -")
+            );
+        }
     }
-    assert!(!run.home_usage_title(Some(""), false).starts_with(" ·"));
+    assert!(!run.home_usage_title(Some("")).starts_with(" ·"));
 }
 
 #[test]
@@ -229,17 +287,19 @@ fn persisted_listing_recovers_home_without_frames_and_older_reads_and_duplicates
     assert_eq!(home.seq, 0);
     assert!(!home.app.active_request);
     assert_eq!(home.title(), None);
-    home.assert_cumulative();
-    home.assert_cumulative();
+    home.assert_cumulative_accounting();
+    let idle_frame = home.rendered();
     assert_eq!(home.title(), None);
     home.snapshot(first_usage(), 1);
-    home.assert_cumulative();
+    home.assert_cumulative_accounting();
+    assert_eq!(home.rendered(), idle_frame);
     let id = home.id();
     home.commit(&id, first_usage());
-    home.assert_cumulative();
+    home.assert_cumulative_accounting();
     // A conflicting duplicate revision must not overwrite the committed snapshot.
     home.commit(&id, usage(2, 1, 1, 1, 1));
-    home.assert_cumulative();
+    home.assert_cumulative_accounting();
+    assert_eq!(home.rendered(), idle_frame);
 }
 
 #[test]
@@ -351,4 +411,160 @@ fn conversation_switch_and_replacement_identity_isolate_late_old_usage() {
     assert!(!text.contains("↑9.0k"), "{text}");
     assert_eq!(home.app.active_runs[&old_id].prompt_tokens, Some(9000));
     assert_eq!(home.app.active_runs["replacement"].prompt_tokens, Some(100));
+}
+
+#[test]
+fn lifecycle_header_enriches_in_place_and_only_done_commits_success() {
+    let mut home = Home::idle();
+    home.begin("first", "first question");
+    let initial = home.rendered();
+    assert!(initial.contains("first question"), "{initial}");
+    assert_eq!(initial.matches("clanking").count(), 1, "{initial}");
+    assert!(!initial.contains("clanking ·"), "{initial}");
+
+    home.event(json!({
+        "type":"turn_complete", "turn":3, "text":"checking",
+        "tool_calls":["Bash(echo checked)"],
+        "stats":{"turn":3,"prompt_tokens":100},
+        "totals":{"turns":3,"prompt_tokens":100}
+    }));
+    let intermediate = home.rendered();
+    assert_eq!(
+        intermediate.matches("clanking").count(),
+        1,
+        "{intermediate}"
+    );
+    assert!(
+        intermediate.contains("clanking · turn 3 · ↑100"),
+        "{intermediate}"
+    );
+    assert!(!intermediate.contains("clawnked"), "{intermediate}");
+    assert!(home.app.active_request);
+
+    let id = home.id();
+    home.commit(&id, cumulative_usage());
+    home.assert_cumulative();
+    home.event(json!({"type":"done","text":"first answer","summary":"finished"}));
+    for _ in 0..2 {
+        let finished = home.rendered();
+        assert_eq!(finished.matches("clawnked").count(), 1, "{finished}");
+        assert!(!finished.contains("clanking"), "{finished}");
+        assert!(finished.contains("clawnked · turn 3"), "{finished}");
+        assert!(finished.contains("first answer"), "{finished}");
+        home.assert_cumulative();
+        assert_eq!(home.title(), None);
+    }
+
+    home.begin("second", "second question");
+    let second = home.rendered();
+    assert_eq!(second.matches("clanking").count(), 1, "{second}");
+    assert_eq!(second.matches("clawnked").count(), 1, "{second}");
+    assert!(!second.contains("clanking ·"), "{second}");
+    home.event(json!({"type":"done","text":"second answer","summary":"finished"}));
+    for _ in 0..2 {
+        let finished = home.rendered();
+        assert_eq!(finished.matches("clawnked").count(), 2, "{finished}");
+        assert!(!finished.contains("clanking"), "{finished}");
+        assert!(finished.contains("second answer"), "{finished}");
+        assert_eq!(home.title(), None);
+    }
+}
+
+#[test]
+fn partial_run_usage_preserves_turn_suffix_in_live_and_done_headers() {
+    for (partial, suffix) in [
+        (
+            RunUsage {
+                revision: 1,
+                prompt_tokens: Some(1000),
+                ..Default::default()
+            },
+            "↑1.0k · ↓12 · ∴2 · Cached input % 80%",
+        ),
+        (
+            RunUsage {
+                revision: 1,
+                cached_input_tokens: Some(260),
+                ..Default::default()
+            },
+            "↑100 · ↓12 · ∴2 · Cached input % 80%",
+        ),
+        (
+            RunUsage {
+                revision: 1,
+                prompt_tokens: Some(1000),
+                cached_input_tokens: Some(260),
+                ..Default::default()
+            },
+            "↑1.0k · ↓12 · ∴2 · Cached input % 26%",
+        ),
+        (
+            RunUsage {
+                revision: 1,
+                completion_tokens: Some(0),
+                reasoning_tokens: Some(0),
+                ..Default::default()
+            },
+            "↑100 · ↓0 · ∴0 · Cached input % 80%",
+        ),
+    ] {
+        let mut home = Home::idle();
+        home.begin("partial", "partial accounting question");
+        home.event(json!({
+            "type":"turn_complete", "turn":3, "text":"checking",
+            "tool_calls":["Bash(echo checked)"],
+            "stats":{"turn":3,"prompt_tokens":100,"cached_input_tokens":80,"completion_tokens":12,"reasoning_tokens":2},
+            "totals":{"turns":3,"prompt_tokens":100,"cached_input_tokens":80,"completion_tokens":12,"reasoning_tokens":2}
+        }));
+        let id = home.id();
+        home.commit(&id, partial);
+        let original_title = home.title();
+        for _ in 0..2 {
+            let live = home.rendered();
+            assert!(
+                live.contains(&format!("clanking · turn 3 · {suffix}")),
+                "{live}"
+            );
+            assert_eq!(home.title(), original_title);
+            assert!(home.app.active_request);
+        }
+        home.event(json!({"type":"done","text":"partial accounting answer","summary":"finished"}));
+        for _ in 0..2 {
+            let done = home.rendered();
+            assert!(
+                done.contains(&format!("clawnked · turn 3 · {suffix}")),
+                "{done}"
+            );
+            assert_eq!(done.matches("clawnked").count(), 1, "{done}");
+            assert!(!done.contains("clanking"), "{done}");
+            assert!(done.contains("partial accounting answer"), "{done}");
+            assert_eq!(home.title(), None);
+            assert!(!home
+                .live
+                .target_has_current_turn(&home.app.session_chat_target()));
+        }
+    }
+}
+
+#[test]
+fn interrupted_and_failed_submissions_clear_live_header_without_success() {
+    for event in [
+        json!({"type":"ended","reason":"interrupted"}),
+        json!({"type":"error","message":"submission failed"}),
+    ] {
+        let mut home = Home::idle();
+        home.begin("interrupted", "unfinished question");
+        assert!(home.rendered().contains("clanking"));
+        let expected = if event["type"] == "ended" {
+            "chat ended: interrupted"
+        } else {
+            "chat error: submission failed"
+        };
+        home.event(event);
+        let finished = home.rendered();
+        assert!(finished.contains(expected), "{finished}");
+        assert!(!finished.contains("clawnked"), "{finished}");
+        assert_eq!(home.title(), None);
+        assert!(!home.app.active_request);
+    }
 }

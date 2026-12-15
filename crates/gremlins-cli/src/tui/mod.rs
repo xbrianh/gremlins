@@ -1321,6 +1321,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     // Start a new turn with the prompt.
     live_area.clear_tool_output();
     live_area.submit_prompt(input.clone());
+    live_area.set_reasoning_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
 
     // Force an immediate frame so the pinned prompt appears without waiting
     // for the first daemon event.
@@ -3491,6 +3492,44 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn home_submission_paints_clanking_before_daemon_events() {
+        use super::{screen::LiveArea, send_chat_input};
+        use crate::daemon_client::DaemonSession;
+        use ratatui::backend::TestBackend;
+        use std::sync::Arc;
+
+        let (session, _withheld_write) = DaemonSession::with_withheld_chat_events();
+        let session = Arc::new(session);
+        let mut app = App::new();
+        app.set_chat_run_id(session.chat_run_id().await);
+        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target);
+
+        send_chat_input(&mut live, &mut app, &session, "first Home prompt".into()).unwrap();
+
+        // Read the frame painted by submission itself: composing again would
+        // hide a regression where only the later Running state adds the title.
+        let buffer = live.backend().buffer();
+        let frame = (0..24)
+            .map(|y| {
+                (0..120)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame.contains("first Home prompt"), "{frame}");
+        assert_eq!(frame.matches("clanking").count(), 1, "{frame}");
+        let header = frame
+            .lines()
+            .find(|line| line.contains("clanking"))
+            .unwrap();
+        assert_eq!(header.trim(), "◈ clanking", "{frame}");
+        assert!(!frame.contains("clawnked"), "{frame}");
+    }
 
     #[test]
     fn watch_seed_owners_tracks_live_owners_and_clears_stale_selector() {

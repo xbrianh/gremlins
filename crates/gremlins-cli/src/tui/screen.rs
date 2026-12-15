@@ -453,7 +453,11 @@ impl<B: Backend> LiveArea<B> {
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
         // Run accounting is a live projection, never transcript history.
         let reasoning_title = scene.reasoning.title().map(str::to_owned);
-        if ctx.target_is_session_chat {
+        if ctx.target_is_session_chat
+            && reasoning_title
+                .as_deref()
+                .is_some_and(|title| title != REASONING_PLACEHOLDER_TITLE && !title.is_empty())
+        {
             let mut retained_run = ActiveRun::default();
             if let Some(usage) = ctx.retained_chat_usage {
                 retained_run.merge_usage(usage);
@@ -462,12 +466,7 @@ impl<B: Backend> LiveArea<B> {
                 .chat_run_id
                 .and_then(|id| ctx.active_runs.get(id))
                 .unwrap_or(&retained_run);
-            let title = run.home_usage_title(
-                reasoning_title.as_deref().or(Some("Usage")),
-                reasoning_title.is_some()
-                    && ctx.conversation_status
-                        != super::render_context::ConversationStatus::Running,
-            );
+            let title = run.home_usage_title(reasoning_title.as_deref());
             scene.reasoning.set_title(&title);
         }
         let mut widgets: Vec<&mut dyn LiveAreaWidget> =
