@@ -326,7 +326,6 @@ mod tests {
         parent.route.corr_id = CorrId::new()
             .with_run("child-runtime-run")
             .with_stage("agent")
-            .with_attempt(7)
             .with_stage_run_id("parent-execution")
             .with_task("parent-task")
             .with_launch("parent-launch");
@@ -632,7 +631,6 @@ mod tests {
         ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage("agent")
-            .with_attempt(7)
             .with_stage_run_id("execution-original");
         ctx.route.context = EventContext {
             model: Some("model://anthropic/launcher?temperature=0.7".into()),
@@ -1244,8 +1242,7 @@ mod tests {
         ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage_run_id("recursive-execution")
-            .with_stage("nested-agent")
-            .with_attempt(3);
+            .with_stage("nested-agent");
         let corr_id = ctx.route.corr_id.clone();
         let (_sub, mut rx) = crate::events::init_bus()
             .subscribe(SubscriberRegistration::lossless(corr_id.clone()))

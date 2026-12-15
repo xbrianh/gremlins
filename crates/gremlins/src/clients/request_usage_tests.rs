@@ -15,7 +15,6 @@ fn corr() -> CorrId {
         .with_stage_run_id("stage-instance")
         .with_turn(7)
         .with_turn_token("caller-turn")
-        .with_attempt(2)
 }
 
 fn response(usage: Usage, raw: Value) -> CompletionResponse {

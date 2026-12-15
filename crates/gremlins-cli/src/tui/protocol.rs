@@ -202,7 +202,7 @@ mod tests {
             ("r:P:x:inv", Some("r:P:x:inv")),
             ("r:P:s:review:x:inv", Some("r:P:s:review:x:inv")),
             (
-                "r:P:s:review:k:task.child:t:2:c:tool:a:1:x:inv:q:turn:y:agent",
+                "r:P:s:review:k:task.child:t:2:c:tool:x:inv:q:turn:y:agent",
                 Some("r:P:s:review:x:inv"),
             ),
             ("r:P:k:task.child", Some("r:P")),

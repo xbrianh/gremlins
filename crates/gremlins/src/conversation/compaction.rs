@@ -423,7 +423,6 @@ mod tests {
             .with_run(uuid::Uuid::new_v4().to_string())
             .with_stage("implement")
             .with_stage_run_id("local-compaction-owner")
-            .with_attempt(2)
             .with_turn(7)
             .with_turn_token("caller-turn");
         let spec = format!("model://anthropic/{}", corr_id.run().unwrap());

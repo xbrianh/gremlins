@@ -530,7 +530,6 @@ fn watch_request_preserves_selectors() {
         .with_task("task.child")
         .with_turn(3)
         .with_tool("tool")
-        .with_attempt(2)
         .with_stage_run_id("invocation")
         .with_turn_token("token")
         .with_stage_type("agent");

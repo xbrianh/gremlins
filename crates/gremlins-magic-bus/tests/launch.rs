@@ -16,13 +16,12 @@ fn launch_round_trips_in_canonical_order() {
         .with_launch(r"launch:child\leaf")
         .with_turn(3)
         .with_tool("C")
-        .with_attempt(1)
         .with_stage_run_id("X")
         .with_turn_token("Q")
         .with_stage_type("Y");
     assert_eq!(
         id.to_string(),
-        r"r:R:s:S:k:K:l:launch\:child\\leaf:t:3:c:C:a:1:x:X:q:Q:y:Y"
+        r"r:R:s:S:k:K:l:launch\:child\\leaf:t:3:c:C:x:X:q:Q:y:Y"
     );
     assert_eq!(id.to_string().parse::<CorrId>().unwrap(), id);
 }

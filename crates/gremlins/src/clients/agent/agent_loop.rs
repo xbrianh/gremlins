@@ -2161,7 +2161,6 @@ mod tests {
         let route = CorrId::new()
             .with_run(&run)
             .with_stage("implement")
-            .with_attempt(2)
             .with_stage_run_id("invocation-execution");
         let (_subscription, mut rx) = subscribe_run(&run);
         let (mut sessions, _) = InteractiveSessionFactory::for_chat();

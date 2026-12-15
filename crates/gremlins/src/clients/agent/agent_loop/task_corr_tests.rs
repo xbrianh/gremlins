@@ -31,7 +31,6 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
             .with_run(&run)
             .with_stage("plan.agent")
             .with_stage_run_id("execution")
-            .with_attempt(3)
             .with_turn_token("operator")
             .with_turn(7)
             .with_tool("stage-tool")
@@ -131,8 +130,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         .with_stage_type("agent")
         .with_turn_token("operator-turn")
         .with_turn(7)
-        .with_tool("stage-tool")
-        .with_attempt(3);
+        .with_tool("stage-tool");
     let (_guard, mut events) = crate::events::subscribe_run(&run);
     let (_prefix_guard, mut prefix_events) = crate::events::init_bus()
         .subscribe(crate::events::SubscriberRegistration::lossless(

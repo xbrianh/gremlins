@@ -98,7 +98,6 @@ fn detailed_corr(run: &str) -> CorrId {
         .with_task("parent.child")
         .with_launch("filter-launch")
         .with_stage_run_id("filter-stage-run")
-        .with_attempt(2)
         .with_turn(3)
         .with_tool("filter-tool")
 }

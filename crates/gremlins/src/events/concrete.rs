@@ -177,8 +177,7 @@ mod tests {
         let corr_id = CorrId::new()
             .with_run("context-emit-helpers")
             .with_stage("implement")
-            .with_stage_run_id("context-invocation")
-            .with_attempt(2);
+            .with_stage_run_id("context-invocation");
         let (_subscription, mut events) = subscribe_run(corr_id.run().unwrap());
         let context = EventContext {
             model: Some("provider/model".into()),

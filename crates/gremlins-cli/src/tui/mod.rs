@@ -2952,9 +2952,8 @@ mod attachment_tests {
     #[test]
     fn watch_identity_reduces_frame_to_run_stage_and_invocation() {
         let mut frame = record("execution", serde_json::json!({"type":"stream_reset"}));
-        frame["corr_id"] = serde_json::json!(
-            "r:run:s:review:k:task.child:t:2:c:tool:a:1:x:execution:q:turn:y:agent"
-        );
+        frame["corr_id"] =
+            serde_json::json!("r:run:s:review:k:task.child:t:2:c:tool:x:execution:q:turn:y:agent");
         assert_eq!(
             watch_frame_target(&frame),
             Some(Target::invocation("run", "review", "execution"))

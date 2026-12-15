@@ -3,13 +3,13 @@
 //! A [`CorrId`] names a point in the gremlin lifecycle:
 //!
 //! ```text
-//! run -> stage -> task -> launch -> turn -> tool -> attempt
+//! run -> stage -> task -> launch -> turn -> tool
 //! ```
 //!
 //! Prefix matching is deliberately segment-aware rather than string-based:
 //! `r:ab` must not match `r:abc` the way a raw `str::starts_with` would.
 //! Missing fields in a prefix are wildcards — `r:X:s:foo` matches a full
-//! identifier that additionally carries turn/tool/attempt segments.
+//! identifier that additionally carries turn/tool segments.
 //!
 //! # Daemon root
 //!
@@ -31,7 +31,7 @@
 //!
 //! # String form
 //!
-//! A daemon root renders as `d:<daemon>`. Otherwise the tagged form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
+//! A daemon root renders as `d:<daemon>`. Otherwise the tagged form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`, with
 //! missing segments omitted entirely. String segment values may contain `:`
 //! and `\`; both are escaped on render (`\:` and `\\`) and unescaped on parse,
 //! so `to_string().parse::<CorrId>()` always round-trips for a valid
@@ -56,7 +56,6 @@ pub struct CorrId {
     launch: Option<String>,
     turn: Option<u64>,
     tool: Option<String>,
-    attempt: Option<u32>,
     stage_run_id: Option<String>,
     turn_token: Option<String>,
     stage_type: Option<String>,
@@ -142,12 +141,6 @@ impl CorrId {
         self
     }
 
-    pub fn with_attempt(mut self, value: u32) -> Self {
-        self.assert_not_daemon();
-        self.attempt = Some(value);
-        self
-    }
-
     /// Set an opaque stage-run identity, independent of the run hierarchy.
     ///
     /// Panics if the value is empty, like the other string segment builders.
@@ -211,10 +204,6 @@ impl CorrId {
         self.tool.as_deref()
     }
 
-    pub fn attempt(&self) -> Option<u32> {
-        self.attempt
-    }
-
     /// Whether `value` equals `ancestor` or extends it at a dot boundary.
     ///
     /// Colons and backslashes are opaque characters in these raw values,
@@ -254,7 +243,7 @@ impl CorrId {
     /// `q:<turn_token>`, and `y:<stage_type>`.
     ///
     /// Segments must appear in the fixed run -> stage -> task -> launch -> turn -> tool ->
-    /// attempt -> stage-run id -> turn token -> stage type order;
+    /// stage-run id -> turn token -> stage type order;
     /// each tag may appear at most once. String values may
     /// use `\:` and `\\` escapes for literal `:` and `\` characters.
     pub fn try_parse(s: &str) -> Result<Self, ParseCorrIdError> {
@@ -307,10 +296,6 @@ const FIELD_SEGMENTS: &[FieldSegment] = &[
     FieldSegment {
         tag: b'c',
         value: |id| id.tool().map(SegmentValue::Text),
-    },
-    FieldSegment {
-        tag: b'a',
-        value: |id| id.attempt().map(|value| SegmentValue::Number(value.into())),
     },
     FieldSegment {
         tag: b'x',
@@ -454,13 +439,6 @@ fn interpret_segments(
                 )
             }
             b'c' => corr_id.tool = Some(value),
-            b'a' => {
-                corr_id.attempt = Some(
-                    value
-                        .parse()
-                        .map_err(|_| ParseCorrIdError::InvalidInteger)?,
-                )
-            }
             b'x' => corr_id.stage_run_id = Some(value),
             b'q' => corr_id.turn_token = Some(value),
             b'y' => corr_id.stage_type = Some(value),
@@ -574,13 +552,13 @@ pub enum ParseCorrIdError {
     EmptyValue,
     /// The same segment tag appears more than once.
     DuplicateTag,
-    /// Segments violate run -> stage -> task -> launch -> turn -> tool -> attempt -> stage-run id -> turn token -> stage type order.
+    /// Segments violate run -> stage -> task -> launch -> turn -> tool -> stage-run id -> turn token -> stage type order.
     OutOfOrder,
     /// A `\` escape is not followed by `\` or `:`.
     InvalidEscape,
     /// The string ends with a `:` that is not followed by a segment tag.
     TrailingDelimiter,
-    /// A `turn` or `attempt` value is not a valid integer.
+    /// A `turn` value is not a valid integer.
     InvalidInteger,
 }
 
@@ -633,7 +611,6 @@ mod tests {
             .with_stage("reviews/checks")
             .with_turn(3)
             .with_tool("call_0")
-            .with_attempt(1)
     }
 
     #[test]
@@ -654,7 +631,7 @@ mod tests {
             .with_stage_type("agent");
         assert_eq!(
             id.to_string(),
-            r"r:abc123:s:reviews/checks:k:task\:child\\leaf:t:3:c:call_0:a:1:x:invocation:q:token:y:agent"
+            r"r:abc123:s:reviews/checks:k:task\:child\\leaf:t:3:c:call_0:x:invocation:q:token:y:agent"
         );
         assert_eq!(id.to_string().parse::<CorrId>().unwrap(), id);
     }
@@ -730,8 +707,7 @@ mod tests {
             .with_turn_token("token")
             .with_stage_type("agent")
             .with_tool("tool")
-            .with_turn(2)
-            .with_attempt(1);
+            .with_turn(2);
         let event = prefix
             .clone()
             .with_run("run.child")
@@ -745,7 +721,6 @@ mod tests {
             event.clone().with_stage_type("agent.child"),
             event.clone().with_tool("tool.child"),
             event.clone().with_turn(3),
-            event.clone().with_attempt(2),
         ] {
             assert!(!mismatch.matches_prefix(&prefix));
         }
@@ -785,7 +760,7 @@ mod tests {
         assert!(!event.matches_prefix(&prefix.clone().with_turn(99)));
         assert!(!event.matches_prefix(&prefix.with_stage_run_id("missing")));
         assert_ne!(full(), full().with_task("parent"));
-        for input in ["", "r:X", "s:S:t:1", "r:X:s:S:t:1:c:C:a:1:x:X:q:Q:y:Y"] {
+        for input in ["", "r:X", "s:S:t:1", "r:X:s:S:t:1:c:C:x:X:q:Q:y:Y"] {
             let legacy: CorrId = input.parse().unwrap();
             assert_eq!(legacy.task(), None);
             assert_eq!(legacy.to_string(), input);
@@ -816,7 +791,7 @@ mod tests {
     #[test]
     fn full_round_trip() {
         let corr_id = full();
-        let rendered = "r:abc123:s:reviews/checks:t:3:c:call_0:a:1";
+        let rendered = "r:abc123:s:reviews/checks:t:3:c:call_0";
         assert_eq!(corr_id.to_string(), rendered);
         assert_eq!(rendered.parse::<CorrId>().unwrap(), corr_id);
     }
@@ -837,7 +812,7 @@ mod tests {
         assert_eq!(corr_id.turn(), Some(3));
         assert_eq!(
             corr_id.to_string(),
-            r"r:abc123:s:reviews/checks:t:3:c:call_0:a:1:x:stage-run:q:e\:q\\y"
+            r"r:abc123:s:reviews/checks:t:3:c:call_0:x:stage-run:q:e\:q\\y"
         );
     }
 
@@ -888,7 +863,7 @@ mod tests {
         }
         assert_eq!(
             full().with_stage_run_id(r"e:x\y").to_string(),
-            r"r:abc123:s:reviews/checks:t:3:c:call_0:a:1:x:e\:x\\y"
+            r"r:abc123:s:reviews/checks:t:3:c:call_0:x:e\:x\\y"
         );
     }
 
@@ -951,7 +926,7 @@ mod tests {
             .with_turn_token("token");
         assert_eq!(
             corr_id.to_string(),
-            r"r:abc123:s:reviews/checks:t:3:c:call_0:a:1:x:stage-run:q:token:y:e\:y\\z"
+            r"r:abc123:s:reviews/checks:t:3:c:call_0:x:stage-run:q:token:y:e\:y\\z"
         );
         assert_eq!(corr_id.stage(), Some("reviews/checks"));
         assert_eq!(corr_id.stage_run_id(), Some("stage-run"));
@@ -969,7 +944,7 @@ mod tests {
             "s:review",
             "x:stage-run",
             "q:token",
-            "r:X:s:review:t:3:c:call:a:1:x:stage-run:q:token",
+            "r:X:s:review:t:3:c:call:x:stage-run:q:token",
             r"r:parent\:child:s:review\\checks:x:opaque\:id:q:token",
         ] {
             let legacy: CorrId = input.parse().unwrap();
@@ -1016,7 +991,7 @@ mod tests {
         ] {
             assert_eq!(CorrId::try_parse(input).unwrap_err(), expected, "{input}");
         }
-        for suffix in ["r:R", "s:S", "t:1", "c:C", "a:1", "x:X", "q:Q"] {
+        for suffix in ["r:R", "s:S", "t:1", "c:C", "x:X", "q:Q"] {
             assert_eq!(
                 CorrId::try_parse(&format!("y:type:{suffix}")).unwrap_err(),
                 ParseCorrIdError::OutOfOrder
@@ -1052,7 +1027,6 @@ mod tests {
                 .with_stage("reviews/checks")
         ));
         assert!(corr_id.matches_prefix(&CorrId::new()));
-        assert!(corr_id.matches_prefix(&CorrId::new().with_attempt(1)));
 
         assert!(!corr_id.matches_prefix(&CorrId::new().with_run("ab")));
         assert!(!corr_id.matches_prefix(&CorrId::new().with_run("abc123").with_turn(9)));
@@ -1153,7 +1127,6 @@ mod tests {
             CorrId::try_parse("r").unwrap_err(),
             ParseCorrIdError::MissingColon
         );
-        assert!(CorrId::try_parse("a:1").is_ok());
     }
 
     #[test]
