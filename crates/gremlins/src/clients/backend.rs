@@ -17,8 +17,8 @@ use rig_core::operation::Completion;
 pub struct RunParams {
     /// The executor publishes session chat Done only after committing outputs.
     pub(crate) defer_done: bool,
-    /// Persisted chat usage added only to terminal/progress event totals.
-    pub(crate) usage_baseline: Option<super::protocol::UsageStats>,
+    /// Prior conversational request records for this exact native chat run.
+    pub(crate) usage_history: Vec<crate::events::ModelCallUsage>,
     pub prompt: String,
     pub label: String,
     pub model: Option<String>,
@@ -84,7 +84,7 @@ impl RunParams {
     pub(crate) fn empty(output_corr_id: CorrId) -> Self {
         Self {
             defer_done: false,
-            usage_baseline: None,
+            usage_history: Vec::new(),
             prompt: String::new(),
             label: String::new(),
             model: None,
@@ -116,7 +116,7 @@ impl Clone for RunParams {
     fn clone(&self) -> Self {
         Self {
             defer_done: self.defer_done,
-            usage_baseline: self.usage_baseline.clone(),
+            usage_history: self.usage_history.clone(),
             prompt: self.prompt.clone(),
             label: self.label.clone(),
             model: self.model.clone(),

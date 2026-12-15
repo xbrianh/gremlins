@@ -82,7 +82,7 @@ impl Backend for UsageBackend {
             use rig_core::completion::Usage;
             use rig_core::test_utils::MockStreamEvent as E;
             assert!(params.defer_done, "executor owns native completion");
-            record_tokens(&self.baselines, params.usage_baseline.as_ref());
+            record_tokens(&self.baselines, &params.usage_history);
             let first_turn = self.locals.lock().unwrap().is_empty();
             let correction = inputs.filter(|_| first_turn).map(|inputs| {
                 let corr = &params.output_corr_id;
@@ -151,14 +151,14 @@ impl Backend for UsageBackend {
                 );
             }
             UsageMode::Command(true) => {
-                record_tokens(&self.baselines, params.usage_baseline.as_ref());
+                record_tokens(&self.baselines, &params.usage_history);
                 let snapshots = [cmd_usage(1, 5, 2, 1), cmd_usage(2, 11, 7, 3)];
                 for usage in snapshots.into_iter().skip(usize::from(succeeds)) {
                     emit_usage(&params, usage);
                 }
             }
             UsageMode::Reported => {
-                record_tokens(&self.baselines, params.usage_baseline.as_ref());
+                record_tokens(&self.baselines, &params.usage_history);
                 let corr = &params.output_corr_id;
                 // Live snapshots may be corrected or include Task usage. Only the
                 // final request record is durable, as with the native stream guard.
@@ -222,8 +222,11 @@ impl Backend for UsageBackend {
 
 pub(super) const SESSION_CHAT_CORRECTION: &str = "Use the corrected cobalt lighthouse coordinates.";
 
-fn record_tokens(target: &Mutex<Vec<u64>>, usage: Option<&UsageStats>) {
-    let tokens = usage.and_then(|u| u.prompt_tokens).unwrap_or(0);
+fn record_tokens(target: &Mutex<Vec<u64>>, history: &[crate::events::ModelCallUsage]) {
+    let tokens = history
+        .iter()
+        .filter_map(|record| record.usage.prompt_tokens)
+        .sum();
     target.lock().unwrap().push(tokens);
 }
 

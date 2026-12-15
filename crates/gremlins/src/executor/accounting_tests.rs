@@ -1376,7 +1376,7 @@ fn corruption_invalidates_warm_cache() {
 
 #[test]
 fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
-    let (_dir, store) = seed(json!({}));
+    let (dir, store) = seed(json!({}));
     let mut failed = record("session_chat", "outer", "failed", 3);
     failed.usage.agent_id.clear();
     failed.usage.completed = false;
@@ -1387,12 +1387,34 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
     task.corr_id = task.corr_id.with_task("child");
     let mut foreign = record("other", "outer", "foreign", 100);
     foreign.usage.agent_id.clear();
-    for record in [failed, completed, task, foreign] {
+    let mut compaction = record("session_chat", "outer", "compact", 200);
+    compaction.usage.request_kind = "compaction".into();
+    let child = record("session_chat.child", "outer", "child", 300);
+    let expected = vec![failed.usage.clone(), completed.usage.clone()];
+    for record in [failed, completed, task, foreign, compaction, child] {
         store.account_event(&record).unwrap();
     }
-    let usage = store.outer_conversational_usage("session_chat").unwrap();
-    assert_eq!(usage.prompt_tokens, Some(10));
-    assert_eq!(usage.turns, 1);
+    let ledger = ledger_gremlin(dir.path()).usage_ledger().unwrap();
+    let history = ledger.conversational_records("session_chat");
+    assert_eq!(
+        serde_json::to_value(&history).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter_map(|record| record.usage.prompt_tokens)
+            .sum::<u64>(),
+        10
+    );
+    assert_eq!(
+        history
+            .iter()
+            .map(|record| record.usage.turns)
+            .sum::<usize>(),
+        1
+    );
+    assert!(ledger.conversational_records("missing").is_empty());
 }
 
 #[test]

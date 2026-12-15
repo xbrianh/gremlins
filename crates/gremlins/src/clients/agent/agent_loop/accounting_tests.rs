@@ -404,7 +404,7 @@ async fn delegated_run(
         Duration::from_secs(10),
         run_agent_loop_core(
             false,
-            None,
+            Vec::new(),
             &model,
             "delegate",
             None,

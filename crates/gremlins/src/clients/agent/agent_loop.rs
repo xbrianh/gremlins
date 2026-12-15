@@ -14,6 +14,7 @@ use crate::clients::interactive::InteractiveSession;
 use super::done_assess::DoneAssessment;
 use super::interactive::inbox_boundary;
 use super::turn_flow::{self, CompletedTurn, RunResolution};
+use super::usage_fold::RequestFold;
 use crate::clients::cancel::{default_classify, is_retryable, CancelToken};
 use crate::clients::conversation::{Conversation, TurnScriptError};
 use crate::clients::error::ClientError;
@@ -25,7 +26,7 @@ use crate::clients::tools::tool_specs::ToolMode;
 use crate::clients::tools::{self, AgentLoopRuntime, ToolOutcome};
 #[cfg(test)]
 use crate::events::CorrId;
-use crate::events::{EventContext, EventKind, EventRoute};
+use crate::events::{EventContext, EventKind, EventRoute, ModelCallUsage};
 
 pub(crate) use super::run_context::{LoopOpts, RunContext};
 
@@ -83,12 +84,7 @@ pub(super) struct LoopState {
     pub(super) exhausted_timeout_retries: bool,
     pub(super) stream_error: Option<ProviderError>,
     pub(super) defer_done: bool,
-    pub(super) usage_baseline: Option<UsageStats>,
-    pub(super) total_prompt_tokens: Option<u64>,
-    pub(super) total_completion_tokens: Option<u64>,
-    pub(super) total_cached_tokens: Option<u64>,
-    pub(super) total_cache_creation_tokens: Option<u64>,
-    pub(super) total_reasoning_tokens: Option<u64>,
+    pub(super) usage: RequestFold,
     pending_inbox_step: bool,
     pub(super) interactive: InteractiveSession,
     pub(super) remaining_turns: usize,
@@ -195,12 +191,7 @@ impl LoopState {
             exhausted_timeout_retries: false,
             stream_error: None,
             defer_done: false,
-            usage_baseline: None,
-            total_prompt_tokens: None,
-            total_completion_tokens: None,
-            total_cached_tokens: None,
-            total_cache_creation_tokens: None,
-            total_reasoning_tokens: None,
+            usage: RequestFold::default(),
             pending_inbox_step: false,
             interactive,
             remaining_turns: max_turns,
@@ -286,6 +277,9 @@ impl LoopState {
         let response = match model.stream(builder) {
             Ok(s) => s,
             Err(e) => {
+                if let Some(record) = usage.record_opt() {
+                    self.usage.insert_if_absent(record);
+                }
                 drop(usage);
                 // Retryable (429/5xx) error before streaming began — back off
                 // and re-execute this same turn with history intact.
@@ -330,13 +324,8 @@ impl LoopState {
             turn_retry_backoff,
         )
         .await;
-        if matches!(
-            outcome,
-            Ok(StreamTurnOutcome::RetryModelError | StreamTurnOutcome::RetryTimeout)
-        ) {
-            if let Some(usage) = final_usage.take() {
-                self.fold_turn_usage(Some(&usage));
-            }
+        if let Some(record) = final_usage.take() {
+            self.usage.insert_if_absent(record);
         }
         outcome
     }
@@ -626,13 +615,6 @@ impl LoopState {
         Ok(())
     }
 
-    /// Fold this turn's provider usage into the running totals and return the
-    /// cumulative [`UsageStats`]. Absent fields stay `None`; a reported zero
-    /// is preserved as `Some(0)`.
-    fn fold_turn_usage(&mut self, turn_usage: Option<&Usage>) -> UsageStats {
-        super::turn_flow::fold_turn_usage(self, turn_usage)
-    }
-
     /// Append the current assistant turn to the conversation history.
     fn commit_turn_to_history(
         &mut self,
@@ -792,7 +774,7 @@ impl LoopState {
 pub(crate) async fn run_agent_loop(
     model: DynModel<Completion>,
     prompt: &str,
-    ctx: RunContext,
+    mut ctx: RunContext,
     cancel: Arc<CancelToken>,
     opts: LoopOpts<'_>,
     interactive: InteractiveSession,
@@ -900,7 +882,7 @@ pub(crate) async fn run_agent_loop(
         .or_else(|| DoneAssessment::from_paths(&ctx.expected_artifact_paths));
     let result = run_agent_loop_core(
         ctx.params.defer_done,
-        ctx.params.usage_baseline.clone(),
+        std::mem::take(&mut ctx.params.usage_history),
         &model,
         prompt,
         ctx.params.system_prompt.clone(),
@@ -999,7 +981,7 @@ pub(crate) async fn run_agent_loop_nested(
     }
     let result = run_agent_loop_core(
         false,
-        None,
+        Vec::new(),
         &model,
         prompt,
         system_prompt,
@@ -1065,7 +1047,7 @@ fn turn_stats(turn: usize, usage: Option<&Usage>) -> Option<TurnStats> {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) async fn run_agent_loop_core(
     defer_done: bool,
-    usage_baseline: Option<UsageStats>,
+    usage_history: Vec<ModelCallUsage>,
     model: &DynModel<Completion>,
     prompt: &str,
     system_prompt: Option<String>,
@@ -1100,7 +1082,7 @@ pub(crate) async fn run_agent_loop_core(
     );
     // Model selection owns attribution; the loop and its tools share it unchanged.
     state.defer_done = defer_done;
-    state.usage_baseline = usage_baseline;
+    state.usage = RequestFold::new(usage_history);
     let loop_start = Instant::now();
     // Nested runs also change prompt rendering and stream resets, skip stage
     // completion checks, and leave aggregate usage and final emission to the parent.
@@ -1194,7 +1176,7 @@ pub(crate) async fn run_agent_loop_core(
             turn_start,
             turn_usage,
         };
-        let totals = state.fold_turn_usage(turn.turn_usage.as_ref());
+        let totals = state.usage.local();
 
         // Only outer turns publish the current context-window observation.
         if !nested {
@@ -1211,8 +1193,7 @@ pub(crate) async fn run_agent_loop_core(
 
         emit_turn_stats(prefix, state.turn_num, turn.turn_stats.as_ref(), &totals);
 
-        turn_flow::emit_turn_artifacts(&mut state, &turn, cancel, &totals, prefix, wants_events)
-            .await?;
+        turn_flow::emit_turn_artifacts(&mut state, &turn, cancel, prefix, wants_events).await?;
 
         state.turn_num += 1;
         state.turn_retries = 0;
@@ -1257,15 +1238,16 @@ pub(crate) async fn run_agent_loop_core(
             ""
         };
         state.emit_final(prefix, state.turns, suffix);
+        let totals = state.usage.local();
         state.emit_summary(
             prefix,
             state.turn_num,
             loop_start,
-            state.total_prompt_tokens,
-            state.total_completion_tokens,
-            state.total_cached_tokens,
-            state.total_cache_creation_tokens,
-            state.total_reasoning_tokens,
+            totals.prompt_tokens,
+            totals.completion_tokens,
+            totals.cached_input_tokens,
+            totals.cache_creation_input_tokens,
+            totals.reasoning_tokens,
         );
     }
 
@@ -3581,3 +3563,6 @@ mod done_check_tests;
 
 #[cfg(test)]
 mod cache_routing_tests;
+
+#[cfg(test)]
+mod record_totals_tests;

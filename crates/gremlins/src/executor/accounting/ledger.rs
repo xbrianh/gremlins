@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::events::CorrId;
+use crate::events::{CorrId, ModelCallUsage};
 use crate::usage::RunUsage;
 
 use super::{add, counters, UsageRecord};
@@ -36,6 +36,20 @@ impl UsageLedger {
             (corr.run() == Some(run) && corr.matches_prefix(&stage_prefix))
                 || descendants.iter().any(|prefix| corr.matches_prefix(prefix))
         })
+    }
+
+    /// Outer conversational requests for an exact run, including failed attempts.
+    /// Task requests and compaction requests are excluded.
+    pub(crate) fn conversational_records(&self, run: &str) -> Vec<ModelCallUsage> {
+        self.records
+            .iter()
+            .filter(|record| {
+                record.corr_id.run() == Some(run)
+                    && record.corr_id.task().is_none()
+                    && record.usage.request_kind != "compaction"
+            })
+            .map(|record| record.usage.clone())
+            .collect()
     }
 
     fn sum_matching(&self, matches: impl Fn(&CorrId) -> bool) -> RunUsage {

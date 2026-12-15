@@ -233,7 +233,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         Duration::from_secs(10),
         run_agent_loop_core(
             false,
-            None,
+            Vec::new(),
             &model,
             "delegate",
             None,

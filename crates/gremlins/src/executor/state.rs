@@ -27,10 +27,10 @@ mod publication_tests;
 mod resume;
 mod revision;
 mod usage_journal;
+use usage_journal::persist_native_accounting;
+pub(crate) use usage_journal::read_usage_ledger;
 #[cfg(test)]
-use usage_journal::cleanup_accounting_temps;
-use usage_journal::{persist_native_accounting, NativeJournal};
-pub(crate) use usage_journal::{read_usage_ledger, USAGE_CHECKPOINT};
+use usage_journal::{cleanup_accounting_temps, NativeJournal};
 
 /// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
 pub(crate) const FINISHED_MARKER: &str = "finished";
@@ -376,35 +376,6 @@ pub trait StateStore: Send + Sync + Debug {
         use std::io::Write;
         writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
         Ok(())
-    }
-
-    /// Durable outer-agent conversational totals for this exact run.
-    fn outer_conversational_usage(
-        &self,
-        run_id: &str,
-    ) -> Result<crate::events::UsageStats, StateError> {
-        use super::accounting::{add, counters};
-        self.recover_native_accounting()?;
-        let mut total = std::collections::BTreeMap::new();
-        if self.exists(USAGE_CHECKPOINT) {
-            let journal: NativeJournal =
-                serde_json::from_reader(self.open(USAGE_CHECKPOINT, BlobMode::Read)?)?;
-            for record in journal.records {
-                if record.corr_id.run() == Some(run_id)
-                    && record.corr_id.task().is_none()
-                    && record.usage.request_kind != "compaction"
-                {
-                    add(&mut total, counters(&record)?)?;
-                }
-            }
-        }
-        let mut value = serde_json::to_value(total)?;
-        value
-            .as_object_mut()
-            .unwrap()
-            .entry("turns")
-            .or_insert(Value::from(0));
-        Ok(serde_json::from_value(value)?)
     }
 
     /// Create the `finished` marker and patch terminal fields.
@@ -2180,7 +2151,6 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
-    delegate!(inner, fn outer_conversational_usage(&self, run_id: &str) -> Result<crate::events::UsageStats, StateError>);
     delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn native_accounting_event(&self, record: &super::accounting::UsageRecord, line: &[u8]) -> Result<crate::usage::RunUsage, StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));

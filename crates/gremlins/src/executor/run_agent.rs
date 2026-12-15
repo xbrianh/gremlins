@@ -365,18 +365,13 @@ pub(crate) async fn run_agent_with_client(
         });
 
     let is_native = client.provider() != "cmd";
-    let usage_baseline = if is_chat {
-        Some(
-            gremlin
-                .state
-                .store_ref()
-                .outer_conversational_usage(gremlin.id.as_str())
-                .map_err(|error| {
-                    RunError::Message(format!("session_chat usage journal: {error}"))
-                })?,
-        )
+    let usage_history = if is_chat && is_native {
+        gremlin
+            .usage_ledger()
+            .map_err(|error| RunError::Message(format!("session_chat usage journal: {error}")))?
+            .conversational_records(gremlin.id.as_str())
     } else {
-        None
+        Vec::new()
     };
     let accounting = crate::executor::accounting::AccountingCollector::start(
         gremlin.id.as_str(),
@@ -387,7 +382,7 @@ pub(crate) async fn run_agent_with_client(
         defer_done: is_chat || is_native,
         event_model: None,
         output_corr_id: corr_id.clone(),
-        usage_baseline: usage_baseline.clone(),
+        usage_history,
         prompt: prepared.user_prompt(),
         label: prepared.name.clone(),
         model: if gremlin.runtime_config.resolved_model_selection.is_some() {
@@ -940,12 +935,14 @@ mod tests {
     }
 
     fn native_prompt_tokens(gremlin: &Gremlin) -> Option<u64> {
-        gremlin
-            .state
-            .store_ref()
-            .outer_conversational_usage(gremlin.id.as_str())
+        let records = gremlin
+            .usage_ledger()
             .unwrap()
-            .prompt_tokens
+            .conversational_records(gremlin.id.as_str());
+        records
+            .iter()
+            .filter_map(|record| record.usage.prompt_tokens)
+            .reduce(|a, b| a + b)
     }
 
     fn prompt_usage(tokens: u64) -> crate::clients::protocol::UsageStats {
@@ -1413,6 +1410,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_corrupt_usage_history_fails_before_backend_request() {
+        let mut fixture = RunFixture::with_state(true, json!({}));
+        let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
+        fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
+        std::fs::write(
+            fixture
+                .gremlin
+                .state
+                .state_dir()
+                .join("usage_checkpoint.json"),
+            b"not json",
+        )
+        .unwrap();
+        let error = fixture.run(1).await.unwrap_err();
+        assert_contains(error, "session_chat usage journal");
+        assert!(backend.captured.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         within(30, "native failure accounting", async {
             let mut fixture = RunFixture::with_state(true, json!({}));
@@ -1497,7 +1513,9 @@ mod tests {
                     assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(totals[index]));
                 }
                 let gremlin = &fixture.gremlin;
-                assert_eq!(*command.baselines.lock().unwrap(), [6]);
+                // Command backends intentionally receive no native chat history;
+                // a zero baseline does not mean persisted records are missing.
+                assert_eq!(*command.baselines.lock().unwrap(), [0]);
                 assert_eq!(
                     usage_events(&fixture.rx.drain()).terminal,
                     totals.len(),

@@ -11,6 +11,7 @@ pub(crate) mod task;
 mod task_id;
 pub(crate) mod task_models;
 pub(crate) mod turn_flow;
+mod usage_fold;
 
 #[cfg(test)]
 #[path = "scripted_tests.rs"]
