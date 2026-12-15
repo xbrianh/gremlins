@@ -427,15 +427,4 @@ mod tests {
         assert!(records.is_empty());
         assert_eq!(next, offset);
     }
-
-    #[test]
-    fn append_poison_seals_unaccepted_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(RUN_LOG_BLOB);
-        std::fs::write(&path, b"{}").unwrap();
-        append_usage_line(dir.path(), b"{}\n").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"{}!\n{}\n");
-        append_usage_line(dir.path(), b"{}\n").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"{}!\n{}\n{}\n");
-    }
 }

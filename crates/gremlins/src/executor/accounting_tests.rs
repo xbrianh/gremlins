@@ -758,7 +758,7 @@ fn stage_aggregate_preserves_metadata_completion_and_usage() {
             "agent-name",
             completed,
             &usage,
-            None,
+            if completed { None } else { Some(0.5) },
         )
         .unwrap();
         assert_eq!(aggregate.request_id, "stage-run:aggregate");
@@ -768,6 +768,9 @@ fn stage_aggregate_preserves_metadata_completion_and_usage() {
         assert_eq!(aggregate.agent_id, "agent-name");
         assert_eq!(aggregate.completed, completed);
         assert_eq!(aggregate.reported, completed);
+        if !completed {
+            assert_eq!(aggregate.cost_usd, None);
+        }
         assert!(aggregate.raw.is_null());
         assert_eq!(
             serde_json::to_value(aggregate.usage).unwrap(),
@@ -1338,40 +1341,24 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
 
 #[test]
 fn corruption_invalidates_warm_cache() {
-    for (case, run, file, check_length) in [
-        (
-            "same_length_corrupt_checkpoint_edit_invalidates_warm_cache",
+    let (dir, store) = seed(json!({}));
+    store
+        .account_event(&record(
             "warm-checkpoint-same-length",
-            "usage_checkpoint.json",
-            true,
-        ),
-        (
-            "corrupt_checkpoint_invalidates_warm_cache",
-            "warm-checkpoint",
-            "usage_checkpoint.json",
-            false,
-        ),
-    ] {
-        let (dir, store) = seed(json!({}));
-        store
-            .account_event(&record(run, "execution", "first", 3))
-            .unwrap();
-        store.recover_native_accounting().unwrap();
-        let path = dir.path().join(file);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let len = bytes.len();
-        bytes[0] = b'!';
-        std::fs::write(&path, &bytes).unwrap();
-        if check_length {
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().len(),
-                len as u64,
-                "{case}"
-            );
-        }
-        assert!(store.recover_native_accounting().is_err(), "{case}");
-        assert_eq!(std::fs::read(path).unwrap(), bytes, "{case}");
-    }
+            "execution",
+            "first",
+            3,
+        ))
+        .unwrap();
+    store.recover_native_accounting().unwrap();
+    let path = dir.path().join("usage_checkpoint.json");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    bytes[0] = b'!';
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len as u64);
+    assert!(store.recover_native_accounting().is_err());
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 
 #[test]

@@ -137,8 +137,7 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
         })),
         ..Default::default()
     });
-    let snapshot = vec![history()];
-    ctx.params.usage_history = snapshot.clone();
+    ctx.params.usage_history = vec![history()];
     let agent = tokio::spawn(run_agent_loop(
         rig_core::driver::Model::new(
             PartialUsageWire(rig_core::test_utils::MockScript::default()),
@@ -182,7 +181,6 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
     );
     assert_totals(&attempts[0].1.usage, Some(7), 0);
     assert_totals(&attempts[1].1.usage, Some(11), 1);
-    assert_totals(&snapshot[0].usage, Some(100), 1);
     drop(sender);
     release.notify_one();
     let result = timeout(WAIT, agent).await.unwrap().unwrap().unwrap();

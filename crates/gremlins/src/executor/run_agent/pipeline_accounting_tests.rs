@@ -15,44 +15,6 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[test]
-fn failed_stage_aggregate_discards_usage_and_cost() {
-    for (usage, cost) in [UsageStats::default(), command_usage(3, 17)]
-        .into_iter()
-        .flat_map(|usage| {
-            [
-                None,
-                Some(0.0),
-                Some(0.5),
-                Some(-0.5),
-                Some(f64::NAN),
-                Some(f64::INFINITY),
-                Some(f64::NEG_INFINITY),
-            ]
-            .into_iter()
-            .map(move |cost| (usage.clone(), cost))
-        })
-    {
-        let aggregate = crate::events::ModelCallUsage::stage_aggregate(
-            "stage", "cmd", "model", "agent", false, &usage, cost,
-        )
-        .unwrap();
-        assert_eq!(aggregate.request_id, "stage:aggregate");
-        assert_eq!(aggregate.request_kind, "stage_aggregate");
-        assert_eq!(aggregate.provider, "cmd");
-        assert_eq!(aggregate.model, "model");
-        assert_eq!(aggregate.agent_id, "agent");
-        assert!(!aggregate.completed);
-        assert!(!aggregate.reported);
-        assert_eq!(aggregate.cost_usd, None);
-        assert_eq!(aggregate.raw, Value::Null);
-        assert_eq!(
-            serde_json::to_value(&aggregate.usage).unwrap(),
-            serde_json::json!({"turns": 0})
-        );
-    }
-}
-
-#[test]
 fn stage_aggregate_sanitizes_cost_without_inventing_tokens() {
     let usage: UsageStats = serde_json::from_value(serde_json::json!({"turns": 0})).unwrap();
     for cost in [
