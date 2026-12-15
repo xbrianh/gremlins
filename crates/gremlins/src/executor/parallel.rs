@@ -28,6 +28,7 @@ use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
+use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::state::{BlobMode, StateStore};
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
@@ -93,6 +94,7 @@ pub(crate) async fn run_parallel(
     gremlin: &mut Gremlin,
     scope: &str,
     stage_usage_path: &str,
+    cursor_path: &[String],
     enclosing_model: Option<&ModelURI>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
@@ -167,6 +169,17 @@ pub(crate) async fn run_parallel(
     // executions accumulate into the same entry.
     let usage_scope = stage_key(stage_usage_path, group_name);
     let mut done: HashSet<String> = HashSet::new();
+    let previous_cursor = gremlin.state.read_field("cursor");
+    for child in children {
+        let name = child.first_stage_name();
+        let path = branch_cursor_path(cursor_path, name);
+        let previous = path.iter().fold(previous_cursor.as_ref(), |frame, key| {
+            frame.and_then(|frame| frame.get(key))
+        });
+        let frame =
+            branch_cursor_frame(name, previous.and_then(|frame| frame.get("cursor_run_id")));
+        gremlin.state.store_ref().cursor_enter(&path, frame)?;
+    }
     for child in children {
         let child_name = child.first_stage_name().to_string();
         if gremlin
@@ -174,6 +187,8 @@ pub(crate) async fn run_parallel(
             .is_registered(&done_uri(&scope, &child_name))
             .await
         {
+            let path = branch_cursor_path(cursor_path, &child_name);
+            gremlin.state.store_ref().cursor_complete(&path)?;
             done.insert(child_name);
         }
     }
@@ -285,6 +300,16 @@ pub(crate) async fn run_parallel(
             child_gremlin.state.artifact_uri_display()
         );
 
+        // Persist the reference before launch; the fork owns its live cursor.
+        let branch_path = branch_cursor_path(cursor_path, &child_name);
+        gremlin.state.store_ref().cursor_enter(
+            &branch_path,
+            branch_cursor_frame(
+                &child_name,
+                Some(&serde_json::Value::String(child_id.clone())),
+            ),
+        )?;
+
         // Launch the child via the supervisor — it becomes a first-class
         // gremlin visible in `gremlins ls`.
         let LaunchResult {
@@ -324,6 +349,8 @@ pub(crate) async fn run_parallel(
     // the real outcome (exit code, error message).
     type ChildResult = (usize, String, String, Result<(), RunError>, Option<Gremlin>);
     let mut futs: FuturesUnordered<tokio::task::JoinHandle<ChildResult>> = FuturesUnordered::new();
+
+    let parent_store = gremlin.state.store_handle();
 
     for (idx, lc) in launched.into_iter().enumerate() {
         let child_name = lc.child_name.clone();
@@ -401,6 +428,10 @@ pub(crate) async fn run_parallel(
         match result {
             Ok((idx, child_name, _child_id, outcome, gremlin)) => {
                 running.remove(&idx);
+                if outcome.is_ok() {
+                    let path = branch_cursor_path(cursor_path, &child_name);
+                    parent_store.cursor_complete(&path)?;
+                }
                 log::debug!(
                     "parallel group {group_name}: child {child_name} completed (outcome={})",
                     match &outcome {
@@ -619,11 +650,8 @@ pub(crate) async fn run_parallel(
     );
     for outcome in child_results {
         let child_name = &outcome.child_name;
-        if group_error.is_none() {
-            cleanup_child_fully(child_name, outcome.gremlin).await;
-        } else {
-            cleanup_child_workspace(child_name, outcome.gremlin).await;
-        }
+        // Cursor references remain inspectable after fan-in, including success.
+        cleanup_child_workspace(child_name, outcome.gremlin).await;
     }
 
     match group_error {
@@ -665,16 +693,6 @@ async fn merge_child_artifacts(
     Ok(())
 }
 
-/// Remove everything a child owns (state and workspace).
-async fn cleanup_child_fully(child_name: &str, gremlin: Option<Gremlin>) {
-    match gremlin {
-        Some(child) => child.clean(true).await,
-        None => {
-            log::debug!("parallel group: child {child_name} left nothing to clean (no gremlin)")
-        }
-    }
-}
-
 /// Remove only the child's workspace, preserving state for forensics.
 async fn cleanup_child_workspace(child_name: &str, gremlin: Option<Gremlin>) {
     match gremlin {
@@ -709,11 +727,16 @@ mod tests {
     ) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
         let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build();
         let stage = gremlin.definition.next_stage().await.unwrap();
+        gremlin
+            .state
+            .store_ref()
+            .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+            .unwrap();
         (sandbox, gremlin, stage)
     }
 
     async fn run_group(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
-        run_parallel(stage, gremlin, "", "", None, None).await
+        run_parallel(stage, gremlin, "", "", &[], None, None).await
     }
 
     fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
@@ -739,11 +762,19 @@ mod tests {
         };
         set_attempt(&mut gremlin, "group-abcd");
         for (path, ordinal) in [("left", 1), ("right", 2)] {
-            assert!(run_parallel(&stage, &mut gremlin, path, path, None, None)
-                .await
-                .is_err());
+            assert!(
+                run_parallel(&stage, &mut gremlin, path, path, &[], None, None)
+                    .await
+                    .is_err()
+            );
             let id = child_id(gremlin.id.as_str(), "group", ordinal, "bad");
             assert!(StateData::open(&id).is_ok(), "missing {id}");
+            let cursor = gremlin.state.read_field("cursor").unwrap();
+            let branch = &cursor["branches"]["bad"];
+            assert_eq!(branch["name"], "bad");
+            assert_eq!(branch["type"], "branch");
+            assert_eq!(branch["done"], false);
+            assert_eq!(branch["cursor_run_id"], id);
         }
         let first_dir = StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad"))
             .unwrap()
@@ -751,7 +782,7 @@ mod tests {
         // Revisiting the earlier path resumes its own ordinal, not the latest one.
         set_attempt(&mut gremlin, "group-abcd-resume-1234-resume-5678");
         assert!(
-            run_parallel(&stage, &mut gremlin, "left", "left", None, None)
+            run_parallel(&stage, &mut gremlin, "left", "left", &[], None, None)
                 .await
                 .is_err()
         );
@@ -769,7 +800,7 @@ mod tests {
         let old = gremlin.state.read_field("parallel_tries").unwrap()["left/group"].clone();
         set_attempt(&mut gremlin, "group-ef01");
         assert!(
-            run_parallel(&stage, &mut gremlin, "left", "left", None, None)
+            run_parallel(&stage, &mut gremlin, "left", "left", &[], None, None)
                 .await
                 .is_err()
         );
@@ -777,6 +808,83 @@ mod tests {
         assert_eq!(old["scope"], new["scope"]);
         assert_eq!(new["ordinal"], 3);
         assert!(StateData::open(&child_id(gremlin.id.as_str(), "group", 3, "bad")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn parallel_cursor_preserves_completed_and_active_branches() {
+        use crate::builders::composite::SequenceBuilder;
+        use std::io::{Read, Write};
+
+        let gates = tempfile::tempdir().unwrap();
+        let ready = gates.path().join("ready");
+        let release = gates.path().join("release");
+        assert!(std::process::Command::new("mkfifo")
+            .args([&ready, &release])
+            .status()
+            .unwrap()
+            .success());
+        let leaf = exec(
+            "actual-leaf",
+            &format!(
+                "printf ready > '{}'; read release < '{}'",
+                ready.display(),
+                release.display()
+            ),
+        );
+        let nested = SequenceBuilder::new("nested").stage(leaf).build().unwrap();
+        let slow = SequenceBuilder::new("slow").stage(nested).build().unwrap();
+        let (_sandbox, mut gremlin, stage) =
+            fixture(vec![group([exec("fast", "exit 99"), slow])]).await;
+        // A resumed completed sibling is stable while the nested leaf is blocked.
+        mark_child_done(gremlin.state.store_ref(), "1/group", "fast").await;
+        let store = gremlin.state.store_handle();
+        let inspect = async {
+            tokio::task::spawn_blocking(move || {
+                let mut signal = String::new();
+                std::fs::File::open(ready)
+                    .unwrap()
+                    .read_to_string(&mut signal)
+                    .unwrap();
+                assert_eq!(signal, "ready");
+                let snapshot = store.state_tree();
+                let branches = &snapshot["cursor"]["branches"];
+                assert_eq!(branches["fast"]["done"], true);
+                let branch = &branches["slow"];
+                assert_eq!(branch["name"], "slow");
+                assert_eq!(branch["type"], "branch");
+                assert_eq!(branch["done"], false);
+                let fork = StateData::open(branch["cursor_run_id"].as_str().unwrap()).unwrap();
+                let cursor = fork.read_field("cursor").unwrap();
+                assert_eq!(cursor["name"], "slow");
+                assert_eq!(cursor["child"]["name"], "nested");
+                let leaf = &cursor["child"]["child"];
+                assert_eq!(leaf["name"], "actual-leaf");
+                assert_eq!(leaf["type"], "exec");
+                assert_eq!(leaf["done"], false);
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(release)
+                    .unwrap()
+                    .write_all(b"release\n")
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(run_group(&stage, &mut gremlin), inspect);
+        result.unwrap();
+        let snapshot = gremlin.state.state_tree();
+        let branches = &snapshot["cursor"]["branches"];
+        assert_eq!(branches["fast"]["done"], true);
+        assert_eq!(branches["slow"]["done"], true);
+        assert_eq!(branches["slow"]["type"], "branch");
+        let fork = StateData::open(branches["slow"]["cursor_run_id"].as_str().unwrap()).unwrap();
+        assert_eq!(fork.read_field("exit_code").unwrap(), 0);
+        let reference = branches["slow"]["cursor_run_id"].clone();
+        run_group(&stage, &mut gremlin).await.unwrap();
+        let resumed = gremlin.state.read_field("cursor").unwrap();
+        assert_eq!(resumed["branches"]["slow"]["cursor_run_id"], reference);
+        assert_eq!(resumed["branches"]["slow"]["done"], true);
     }
 
     // --- Empty group ---

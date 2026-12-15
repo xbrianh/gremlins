@@ -133,6 +133,8 @@ pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
 #[cfg(test)]
 #[path = "accounting_error_tests.rs"]
 mod accounting_error_tests;
+#[cfg(test)]
+mod cursor_tests;
 
 pub mod accounting;
 pub mod agent_runner;

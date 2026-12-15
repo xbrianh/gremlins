@@ -14,7 +14,7 @@ use crate::executor::exec_runner::{
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
-use crate::executor::state::{Checkout, Collision};
+use crate::executor::state::Checkout;
 use crate::executor::RunError;
 
 // ---------------------------------------------------------------------------
@@ -87,24 +87,40 @@ pub(crate) async fn run_exec(
             &invocation.corr_id(),
             EventKind::info(format!("exec: running {} command(s)", prepared.cmds.len())),
         );
-        // `run_shell` runs the commands and hands the result to
-        // `process_shell_result`, which is what classifies the exit status: a
-        // non-zero status is an error *unless* one of the stage's binds is a
-        // bail URI, in which case the stage's failure is its signal — the bail
-        // artifact it wrote is what the enclosing loop or the run loop reads.
+        // Shell failures stay errors; even produced outputs must remain private.
         run_shell(&prepared, &gremlin.state)
             .await
             .map_err(|error| RunError::stage_failed(&prepared.name, error))?;
+    }
+
+    if gremlin
+        .cancel_token
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        return Err(RunError::Cancelled);
     }
 
     commit_exec(&prepared, local_registry.as_ref())
         .await
         .map_err(|error| exec_commit_err(error, &prepared.name))?;
 
-    // Merge the localized registry back into the main registry.
+    if gremlin
+        .cancel_token
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        return Err(RunError::Cancelled);
+    }
+    // Publish outputs and progress in one durable snapshot.
     gremlin
         .state
-        .join(local_registry.as_ref(), Collision::Ignore, None)
+        .store_ref()
+        .publish_stage_outputs_cancellable(
+            local_registry.as_ref(),
+            &crate::executor::state::progress::primitive_cursor_path(gremlin.state.store_ref()),
+            gremlin.cancel_token.clone(),
+        )
         .await
         .map_err(|error| RunError::stage_failed(&prepared.name, error))?;
 

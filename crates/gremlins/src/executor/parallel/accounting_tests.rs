@@ -112,9 +112,13 @@ async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, Ex
 }
 
 async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
+    gremlin
+        .state
+        .store_ref()
+        .cursor_enter(&[], crate::executor::state::progress::cursor_frame(stage))?;
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        run_parallel(stage, gremlin, "", "", None, None),
+        run_parallel(stage, gremlin, "", "", &[], None, None),
     )
     .await
     .expect("parallel accounting stalled")

@@ -22,6 +22,10 @@ use serde_json::{Map, Value};
 use crate::artifacts::uri::Uri;
 use crate::config;
 
+/// Shared execution cancellation used by transactional publication.
+pub type CancellationToken = Arc<crate::clients::CancelToken>;
+
+pub(crate) mod progress;
 #[cfg(test)]
 mod publication_tests;
 mod resume;
@@ -217,6 +221,35 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
+
+    /// Replace one cursor frame without overwriting independent branches.
+    fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>;
+
+    /// Complete a frame and advance its enclosing sequence position.
+    fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>;
+
+    /// Publish a primitive's private registry and progress in one durable snapshot.
+    async fn publish_stage_outputs(
+        &self,
+        local: &dyn StateStore,
+        cursor_path: &[String],
+    ) -> Result<(), StateError>;
+
+    /// Cancellable publication, compatible with existing backend implementations.
+    async fn publish_stage_outputs_cancellable(
+        &self,
+        local: &dyn StateStore,
+        cursor_path: &[String],
+        cancellation: Option<CancellationToken>,
+    ) -> Result<(), StateError> {
+        if cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(StateError::Other("stage publication cancelled".into()));
+        }
+        self.publish_stage_outputs(local, cursor_path).await
+    }
 
     /// Merge resume fields under the state lock, optionally replacing the definition.
     /// Backends must explicitly opt in to transactional resume publication.
@@ -800,7 +833,7 @@ impl FileSystemStateStore {
     /// absent or unparseable (logging the reason).
     async fn read_registry_json(&self) -> HashMap<String, String> {
         let rp = self.registry_path();
-        match tokio::fs::read_to_string(&rp).await {
+        let mut registry = match tokio::fs::read_to_string(&rp).await {
             Ok(content) => match serde_json::from_str::<HashMap<String, String>>(&content) {
                 Ok(data) => data,
                 Err(e) => {
@@ -820,33 +853,74 @@ impl FileSystemStateStore {
                 }
                 HashMap::new()
             }
-        }
+        };
+        progress::merge_outputs(&self.state_tree(), &mut registry);
+        registry
     }
 
     /// Acquire the flock on `registry_path`, read the current map, apply
     /// `f`, and atomically write the result back.
     async fn locked_write<R>(
         &self,
-        apply: impl FnOnce(&mut HashMap<String, String>) -> Result<R, Box<dyn std::error::Error>>,
-    ) -> Result<R, Box<dyn std::error::Error>> {
+        apply: impl FnOnce(&mut HashMap<String, String>) -> Result<R, Box<dyn std::error::Error>>
+            + Send
+            + 'static,
+    ) -> Result<R, Box<dyn std::error::Error>>
+    where
+        R: Send + 'static,
+    {
         let rp = self.registry_path();
-        if let Some(parent) = rp.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let _lock = acquire_lock_async(&rp).await?;
-        let mut data = self.read_registry_json().await;
-        let result = apply(&mut data)?;
-        let data_map: serde_json::Map<String, serde_json::Value> = data
-            .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-            .collect();
-        atomic_write_json_async(&rp, &data_map).await?;
-        log::debug!(
-            "locked_write: wrote {} entries to {}",
-            data.len(),
-            rp.display(),
-        );
-        Ok(result)
+        let state_file = self.state_file();
+        Ok(
+            tokio::task::spawn_blocking(move || -> Result<R, StateError> {
+                if let Some(parent) = rp.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                // Match publication's lock order; no awaits while holding locks.
+                let _lock = acquire_lock(&rp)?;
+                let _state_lock = acquire_lock(&state_file)?;
+                let mut data = match std::fs::read_to_string(&rp) {
+                    Ok(content) => serde_json::from_str::<HashMap<String, String>>(&content)
+                        .unwrap_or_else(|error| {
+                            log::error!("failed to parse {}: {error}", rp.display());
+                            HashMap::new()
+                        }),
+                    Err(error) => {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            log::error!("failed to read {}: {error}", rp.display());
+                        }
+                        HashMap::new()
+                    }
+                };
+                let mut state = read_state_json(Some(&state_file));
+                progress::merge_outputs(&state, &mut data);
+                // Non-Send errors must not escape the blocking worker.
+                let result =
+                    apply(&mut data).map_err(|error| StateError::Other(error.to_string()))?;
+                let data_map: Map<String, Value> = data
+                    .iter()
+                    .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                    .collect();
+                durable_replace(&rp, &serde_json::to_vec(&data_map)?)?;
+                if let Some(outputs) = state
+                    .get_mut("published_outputs")
+                    .and_then(Value::as_object_mut)
+                {
+                    for (key, value) in outputs.iter_mut() {
+                        // Tombstones prevent readers of an older registry snapshot
+                        // from resurrecting a deleted published key.
+                        *value = data
+                            .get(key)
+                            .cloned()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null);
+                    }
+                    durable_replace(&state_file, &serde_json::to_vec(&state)?)?;
+                }
+                Ok(result)
+            })
+            .await??,
+        )
     }
 
     // --- artifact methods (inherent, also exposed via trait) ---
@@ -902,9 +976,11 @@ impl FileSystemStateStore {
     /// idempotent for an identical binding; a conflicting binding is a
     /// `DuplicateArtifact` error.
     pub async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.locked_write(|data| {
-            if let Some(existing) = data.get(key) {
-                if existing == path {
+        let key = key.to_owned();
+        let path = path.to_owned();
+        self.locked_write(move |data| {
+            if let Some(existing) = data.get(&key) {
+                if existing == &path {
                     log::debug!("commit: {:?} already bound to same path — idempotent", key);
                     return Ok(());
                 }
@@ -992,7 +1068,7 @@ impl FileSystemStateStore {
     /// Strict registry read for existence queries: an absent registry is
     /// empty, anything else unreadable is an error.
     async fn read_registry_strict(&self) -> std::io::Result<HashMap<String, String>> {
-        match tokio::fs::read_to_string(self.registry_path()).await {
+        let mut registry = match tokio::fs::read_to_string(self.registry_path()).await {
             Ok(content) => serde_json::from_str(&content).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1012,7 +1088,9 @@ impl FileSystemStateStore {
                 }
             }
             Err(e) => Err(e),
-        }
+        }?;
+        progress::merge_outputs(&self.state_tree(), &mut registry);
+        Ok(registry)
     }
 
     pub async fn missing_artifacts(
@@ -1223,8 +1301,9 @@ impl FileSystemStateStore {
             return Ok(());
         }
         let parent_ad_str = parent_ad.to_string_lossy().to_string();
+        let child_ad = child_ad.to_path_buf();
         child
-            .locked_write(|data| {
+            .locked_write(move |data| {
                 if clear_first {
                     data.clear();
                 }
@@ -1266,7 +1345,7 @@ impl FileSystemStateStore {
         // registry-write loop below only inserts child paths for actual
         // copies — keys whose source files were missing are omitted so
         // that `skip_if_exists` will re-run the producing stage.
-        let mut copied: HashSet<&str> = HashSet::new();
+        let mut copied: HashSet<String> = HashSet::new();
         for key in keys {
             let Some(path) = parent_registry.get(key) else {
                 continue;
@@ -1281,14 +1360,16 @@ impl FileSystemStateStore {
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     tokio::fs::copy(src, &dest).await?;
-                    copied.insert(key.as_str());
+                    copied.insert(key.clone());
                 }
             }
         }
 
+        let keys = keys.to_vec();
+        let child_ad = child_ad.to_path_buf();
         child
-            .locked_write(|data| {
-                for key in keys {
+            .locked_write(move |data| {
+                for key in &keys {
                     let Some(path) = parent_registry.get(key) else {
                         continue;
                     };
@@ -1321,6 +1402,32 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
+    fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError> {
+        progress::enter(self, path, frame)
+    }
+
+    fn cursor_complete(&self, path: &[String]) -> Result<(), StateError> {
+        progress::complete(self, path)
+    }
+
+    async fn publish_stage_outputs(
+        &self,
+        local: &dyn StateStore,
+        cursor_path: &[String],
+    ) -> Result<(), StateError> {
+        self.publish_stage_outputs_cancellable(local, cursor_path, None)
+            .await
+    }
+
+    async fn publish_stage_outputs_cancellable(
+        &self,
+        local: &dyn StateStore,
+        cursor_path: &[String],
+        cancellation: Option<CancellationToken>,
+    ) -> Result<(), StateError> {
+        progress::publish(self, local, cursor_path, cancellation).await
+    }
+
     fn state_tree(&self) -> Map<String, Value> {
         read_state_json(Some(&self.state_file()))
     }
@@ -1909,7 +2016,7 @@ impl StateStore for FileSystemStateStore {
         let child_ad_final_str = child_ad_final.to_string_lossy().to_string();
         if tmp_ad_str != child_ad_final_str {
             child_store
-                .locked_write(|data| {
+                .locked_write(move |data| {
                     for path in data.values_mut() {
                         if path.starts_with(&tmp_ad_str) {
                             let rel = path.strip_prefix(&tmp_ad_str).unwrap_or(path);
@@ -2128,6 +2235,25 @@ impl Debug for ScopedFileSystemStateStore {
 impl StateStore for ScopedFileSystemStateStore {
     // --- state methods: delegate to inner ---
 
+    delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
+    delegate!(inner, fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>);
+    async fn publish_stage_outputs(
+        &self,
+        local: &dyn StateStore,
+        cursor_path: &[String],
+    ) -> Result<(), StateError> {
+        self.inner.publish_stage_outputs(local, cursor_path).await
+    }
+    async fn publish_stage_outputs_cancellable(
+        &self,
+        local: &dyn StateStore,
+        cursor_path: &[String],
+        cancellation: Option<CancellationToken>,
+    ) -> Result<(), StateError> {
+        self.inner
+            .publish_stage_outputs_cancellable(local, cursor_path, cancellation)
+            .await
+    }
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn publish_resume(&self, fields: &Map<String, Value>, definition: Option<&[u8]>) -> Result<(), String>);
@@ -3776,6 +3902,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn locked_write_replaces_published_key() {
+        let store = FileSystemStateStore::create("overlay.replace", &Map::new(), true).unwrap();
+        store
+            .write_state(
+                &serde_json::json!({
+                    "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        store
+            .locked_write(|data| {
+                assert_eq!(data.get("artifact://a").map(String::as_str), Some("old"));
+                data.insert("artifact://a".into(), "new".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reopened = FileSystemStateStore::from_path(store.root_dir().to_path_buf());
+        assert_eq!(reopened.data_uri("artifact://a").await.unwrap(), "new");
+        assert_eq!(reopened.data_uri("artifact://b").await.unwrap(), "keep");
+        assert_eq!(
+            reopened.state_tree()["published_outputs"]["artifact://a"],
+            "new"
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_write_deletes_published_key() {
+        let store = FileSystemStateStore::create("overlay.delete", &Map::new(), true).unwrap();
+        store
+            .write_state(
+                &serde_json::json!({
+                    "published_outputs": {"artifact://a": "old", "artifact://b": "keep"}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        store
+            .locked_write(|data| {
+                assert_eq!(data.remove("artifact://a").as_deref(), Some("old"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let reopened = FileSystemStateStore::from_path(store.root_dir().to_path_buf());
+        assert!(reopened.data_uri("artifact://a").await.is_err());
+        assert_eq!(reopened.data_uri("artifact://b").await.unwrap(), "keep");
+        assert!(reopened.state_tree()["published_outputs"]["artifact://a"].is_null());
+        // A reader that obtained the registry before deletion must also see
+        // the deletion when it subsequently merges the new state snapshot.
+        let mut stale = HashMap::from([("artifact://a".into(), "old".into())]);
+        progress::merge_outputs(&reopened.state_tree(), &mut stale);
+        assert!(!stale.contains_key("artifact://a"));
+        reopened
+            .locked_write(|data| {
+                assert!(!data.contains_key("artifact://a"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(reopened.data_uri("artifact://a").await.is_err());
+    }
+
+    #[tokio::test]
     async fn test_commit_conflicting_path_raises() {
         let (tmp, artifact_dir) = setup_registry();
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
@@ -4383,6 +4578,19 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl StateStore for StubStore {
+            fn cursor_enter(&self, _path: &[String], _frame: Value) -> Result<(), StateError> {
+                unreachable!("checkout stub does not execute stages")
+            }
+            fn cursor_complete(&self, _path: &[String]) -> Result<(), StateError> {
+                unreachable!("checkout stub does not execute stages")
+            }
+            async fn publish_stage_outputs(
+                &self,
+                _local: &dyn StateStore,
+                _cursor_path: &[String],
+            ) -> Result<(), StateError> {
+                unreachable!("checkout stub does not execute stages")
+            }
             fn state_tree(&self) -> Map<String, Value> {
                 serde_json::json!({"attempt": "current"})
                     .as_object()

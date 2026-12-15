@@ -31,7 +31,7 @@ use crate::executor::chat_conversation::{
     persist_compacted_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::{Checkout, Collision};
+use crate::executor::state::Checkout;
 use crate::executor::{stage_failed, RunError};
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
@@ -557,14 +557,43 @@ pub(crate) async fn run_agent_with_client(
             }
         }
 
+        if gremlin
+            .cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(RunError::Cancelled);
+        }
+
+        // Backends normally report failure as ClientError (including Bail).
+        // A completed nonzero result is still failure, not permission to publish;
+        // return a stage error so the enclosing sequence retains its retry policy.
+        if completed.exit_code != 0 {
+            return Err(RunError::stage_failed(
+                &prepared.name,
+                format!("agent exited with status {}", completed.exit_code),
+            ));
+        }
         commit_agent(&prepared, local_registry.as_ref())
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
 
-        // Merge the localized registry back into the main registry.
+        if gremlin
+            .cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(RunError::Cancelled);
+        }
+        // Publish outputs and progress in one durable snapshot.
         gremlin
             .state
-            .join(local_registry.as_ref(), Collision::Ignore, None)
+            .store_ref()
+            .publish_stage_outputs_cancellable(
+                local_registry.as_ref(),
+                &crate::executor::state::progress::primitive_cursor_path(gremlin.state.store_ref()),
+                gremlin.cancel_token.clone(),
+            )
             .await
             .map_err(|error| stage_failed(&prepared.name, error))?;
 

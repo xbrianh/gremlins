@@ -26,6 +26,7 @@ use crate::executor::parallel::run_parallel;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state;
+use crate::executor::state::progress::{cursor_frame, sequence_cursor_path};
 use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
 use indexmap::IndexMap;
@@ -38,6 +39,23 @@ use indexmap::IndexMap;
 /// guards and stop conditions are spelled either way in the wild.
 async fn is_registered_uri(state: &dyn StateStore, key: &str) -> bool {
     state.is_registered(key).await || state.is_registered(&format!("artifact://{key}")).await
+}
+
+fn set_sequence_position(
+    gremlin: &Gremlin,
+    stage: &ExecutorStage,
+    depth: usize,
+    index: usize,
+    iteration: u32,
+) -> Result<(), RunError> {
+    let mut frame = cursor_frame(stage);
+    frame["child_index"] = index.into();
+    frame["iteration"] = iteration.into();
+    gremlin
+        .state
+        .store_ref()
+        .cursor_enter(&sequence_cursor_path(depth), frame)?;
+    Ok(())
 }
 
 /// Run one top-level stage.
@@ -99,6 +117,11 @@ async fn run_stage_scoped(
     enclosing_task_models: Option<&IndexMap<String, String>>,
     invocation: Option<(StageInvocation, Option<Result<AgentClient, RunError>>)>,
 ) -> Result<(), RunError> {
+    let cursor_path = sequence_cursor_path(sequences.len());
+    gremlin
+        .state
+        .store_ref()
+        .cursor_enter(&cursor_path, cursor_frame(stage))?;
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
     let _ = gremlin.state.read_str("attempt");
@@ -203,11 +226,23 @@ async fn run_stage_scoped(
             .await
         }
         ExecutorStage::Parallel { .. } => {
-            run_parallel(stage, gremlin, scope, &stage_usage_path, enc_model, enc_tm).await
+            run_parallel(
+                stage,
+                gremlin,
+                scope,
+                &stage_usage_path,
+                &cursor_path,
+                enc_model,
+                enc_tm,
+            )
+            .await
         }
         ExecutorStage::Done => Ok(()),
     };
 
+    if result.is_ok() && !is_leaf {
+        gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+    }
     if display_stage.is_some() && is_leaf {
         gremlin.state.finish_scoped_leaf();
     }
@@ -285,7 +320,8 @@ async fn run_sequence(
             );
             return Ok(());
         }
-        for child in &seq.stages {
+        for (index, child) in seq.stages.iter().enumerate() {
+            set_sequence_position(gremlin, node, sequences.len(), index, 1)?;
             Box::pin(run_stage_scoped(
                 child,
                 gremlin,
@@ -346,7 +382,8 @@ async fn run_sequence(
             EventKind::info(format!("iteration {iteration}/{max_iterations} starting")),
         );
 
-        for child in &seq.stages {
+        for (index, child) in seq.stages.iter().enumerate() {
+            set_sequence_position(gremlin, node, sequences.len(), index, iteration)?;
             if let Err(error) = Box::pin(run_stage_scoped(
                 child,
                 gremlin,
@@ -504,6 +541,7 @@ impl Gremlin {
             };
 
             if matches!(stage, ExecutorStage::Done) {
+                self.state.store_ref().cursor_complete(&[])?;
                 break;
             }
 
