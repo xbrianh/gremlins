@@ -640,14 +640,14 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     let rows = rendered_usage(&f.app, 320);
     // The pinned header precedes the root; narrow names may omit the full run ID.
     let root = &rows[1];
-    let root_cells = ["1,000", "36", "26%", "4", "$0.2500", "260", "-", "5"];
+    let root_cells = ["1,000", "36", "26%", "5", "4"];
     assert!(
         root.split('◆')
             .next()
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>()
-            .windows(8)
+            .windows(5)
             .any(|cells| cells == root_cells),
         "{rows:?}"
     );
@@ -655,8 +655,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     assert!(
         task.split_whitespace()
             .collect::<Vec<_>>()
-            .windows(8)
-            .any(|cells| cells == ["900", "24", "20%", "3", "$0.1250", "180", "-", "3"]),
+            .windows(5)
+            .any(|cells| cells == ["900", "24", "20%", "3", "3"]),
         "{rows:?}"
     );
 
@@ -740,7 +740,7 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
     assert_eq!(f.tokens(stage("inspect")), Some(12900));
     assert_eq!(f.tokens(stage("inspect.fork")), Some(900));
 
-    // Render wide enough to retain all eight usage columns in the tree pane.
+    // Render wide enough to retain all five usage columns in the tree pane.
     let mut live = LiveArea::with_backend(TestBackend::new(320, 40), 320, 40);
     live.show_runs();
     screen_app::compose(&mut live, &f.app, None).unwrap();
@@ -756,7 +756,7 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
         shell
             .split_whitespace()
             .rev()
-            .take(8)
+            .take(5)
             .all(|cell| cell == "-"),
         "{shell}"
     );
@@ -767,8 +767,8 @@ fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
     let cells = tree_cells.split_whitespace().collect::<Vec<_>>();
     assert!(
         cells
-            .windows(8)
-            .any(|cells| cells == ["12,900", "30", "-", "3", "$0.3750", "-", "-", "-"]),
+            .windows(5)
+            .any(|cells| cells == ["12,900", "30", "-", "-", "3"]),
         "{root}"
     );
 }

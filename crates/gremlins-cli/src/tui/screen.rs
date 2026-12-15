@@ -2327,20 +2327,10 @@ mod tests {
                 };
                 if height > 1 {
                     let header = row(area.y);
-                    for label in [
-                        "Run / stage",
-                        "Input",
-                        "Output",
-                        "Cached input %",
-                        "Turns",
-                        "Cost",
-                        "Cached input",
-                        "Cache creation",
-                        "Reasoning",
-                        "Activity",
-                    ] {
-                        assert!(header.contains(label), "{header}");
-                    }
+                    assert_eq!(
+                        header.split_whitespace().collect::<Vec<_>>().join(" "),
+                        "Run / stage Input Output Cached input % Reasoning Turns"
+                    );
                     assert!(!row(area.y + 1).contains("root"));
                 } else {
                     assert!(!row(area.y).contains("Run / stage"));
@@ -2356,6 +2346,112 @@ mod tests {
     }
 
     #[test]
+    fn tree_usage_metrics_align_under_headers_in_full_and_split_layouts() {
+        use crate::tui::stage_tree::{RowKey, Status};
+        use gremlins::executor::gremlin::RunUsage;
+
+        let mut app = App::new();
+        let mut run = ActiveRun::new("running");
+        run.stage = "stage9".into();
+        app.active_runs.insert("root".into(), run);
+        let mut tree = scrolling_tree();
+        tree.rows.last_mut().unwrap().status = Status::Running;
+        // Keep the running root visible: its former Activity text was "stage9".
+        tree.rows
+            .retain(|row| row.key == RowKey::Root || row.key == RowKey::Stage("stage9".into()));
+        tree.apply_usage(
+            1,
+            [
+                (
+                    RowKey::Root,
+                    RunUsage {
+                        prompt_tokens: Some(2468),
+                        completion_tokens: Some(135),
+                        cached_input_tokens: Some(617),
+                        reasoning_tokens: Some(92),
+                        turns: Some(8),
+                        ..RunUsage::default()
+                    },
+                ),
+                (
+                    RowKey::Stage("stage9".into()),
+                    RunUsage {
+                        prompt_tokens: Some(1234),
+                        completion_tokens: Some(56),
+                        cached_input_tokens: Some(617),
+                        reasoning_tokens: Some(89),
+                        turns: Some(7),
+                        ..RunUsage::default()
+                    },
+                ),
+            ],
+        );
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        ctx.watch_following = Some("root");
+        for split in [false, true] {
+            let area = Rect::new(3, 2, if split { 480 } else { 240 }, 3);
+            let pane = if split {
+                watch_panes(area).unwrap().0
+            } else {
+                area
+            };
+            let mut buf = Buffer::empty(Rect::new(0, 0, 490, 8));
+            paint_tree_layout(split, area, &mut buf, &ctx);
+            let row = |y| {
+                (pane.x..pane.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            let header = row(pane.y);
+            assert_eq!(
+                header.split_whitespace().collect::<Vec<_>>().join(" "),
+                "Run / stage Input Output Cached input % Reasoning Turns"
+            );
+            let selected = row(pane.bottom() - 1);
+            for (label, value) in [
+                ("Input", "1,234"),
+                ("Output", "56"),
+                ("Cached input %", "50%"),
+                ("Reasoning", "89"),
+                ("Turns", "7"),
+            ] {
+                let end = header.find(label).unwrap() + label.len();
+                let cells = selected.chars().collect::<Vec<_>>();
+                assert_eq!(
+                    cells[end - value.len()..end].iter().collect::<String>(),
+                    value,
+                    "split={split}, label={label}: {selected}"
+                );
+                assert_eq!(cells[end - value.len() - 1], ' ');
+            }
+            assert!(header.ends_with("Turns"), "{header}");
+            assert!(selected.ends_with('7'), "{selected}");
+            assert!(selected.contains('▶'), "{selected}");
+            assert!(!header.contains("Activity"), "{header}");
+            let root = row(pane.y + 1);
+            assert!(root.contains("root"), "{root}");
+            assert!(!root.contains("stage9"), "split={split}: {root}");
+            assert!(root.ends_with('8'), "split={split}: {root}");
+            for (label, value) in [
+                ("Input", "2,468"),
+                ("Output", "135"),
+                ("Cached input %", "25%"),
+                ("Reasoning", "92"),
+                ("Turns", "8"),
+            ] {
+                let end = header.find(label).unwrap() + label.len();
+                let cells = root.chars().collect::<Vec<_>>();
+                assert_eq!(
+                    cells[end - value.len()..end].iter().collect::<String>(),
+                    value,
+                    "split={split}, label={label}: {root}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tree_usage_labels_follow_pane_width_not_terminal_width() {
         let app = App::new();
         let tree = scrolling_tree();
@@ -2363,16 +2459,36 @@ mod tests {
         ctx.watch_tree = Some(&tree);
         ctx.watch_following = Some("root");
         for split in [false, true] {
-            let area = Rect::new(5, 2, if split { 76 } else { 38 }, 4);
-            let mut buf = Buffer::empty(Rect::new(0, 0, 240, 8));
-            paint_tree_layout(split, area, &mut buf, &ctx);
-            let header = (5..43).map(|x| buf[(x, 2)].symbol()).collect::<String>();
-            assert_eq!(
-                header.split_whitespace().collect::<Vec<_>>(),
-                ["Run", "/", "stage", "Input", "Output"]
-            );
-            let selected = (5..43).map(|x| buf[(x, 5)].symbol()).collect::<String>();
-            assert!(selected.contains("stage9"), "{selected}");
+            for (pane_width, expected) in [
+                (
+                    56,
+                    "Run / stage Input Output Cached input % Reasoning Turns",
+                ),
+                (55, "Run / stage Input Output Cached input % Reasoning"),
+                (49, "Run / stage Input Output Cached input %"),
+            ] {
+                let area = Rect::new(5, 2, pane_width * 2, 4);
+                let pane = if split {
+                    watch_panes(area).unwrap().0
+                } else {
+                    Rect::new(area.x, area.y, pane_width, area.height)
+                };
+                let mut buf = Buffer::empty(Rect::new(0, 0, 240, 8));
+                paint_tree_layout(split, if split { area } else { pane }, &mut buf, &ctx);
+                let row = |y| {
+                    (pane.x..pane.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                };
+                let header = row(pane.y);
+                assert_eq!(
+                    header.split_whitespace().collect::<Vec<_>>().join(" "),
+                    expected,
+                    "split={split}, pane width={pane_width}"
+                );
+                let selected = row(pane.bottom() - 1);
+                assert!(selected.contains("stage9"), "{selected}");
+            }
         }
     }
 

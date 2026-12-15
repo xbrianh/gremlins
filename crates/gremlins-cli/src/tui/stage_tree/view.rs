@@ -1,7 +1,7 @@
 //! Presentation of the precomputed stage outline.
 
 use super::{RowKey, RowKind, StageKind, StageRow};
-use crate::presentation::{format_cache_pct, format_cost_usd, format_token_count};
+use crate::presentation::{format_cache_pct, format_token_count};
 use crate::tui::{
     motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
 };
@@ -126,37 +126,25 @@ fn row_line(
     })
 }
 
-const USAGE_LABELS: [&str; 8] = [
-    "Input",
-    "Output",
-    "Cached input %",
-    "Turns",
-    "Cost",
-    "Cached input",
-    "Cache creation",
-    "Reasoning",
-];
+const USAGE_LABELS: [&str; 5] = ["Input", "Output", "Cached input %", "Reasoning", "Turns"];
 
-fn usage_cells(usage: Option<&RunUsage>) -> [String; 8] {
+fn usage_cells(usage: Option<&RunUsage>) -> [String; 5] {
     let usage = usage.copied().unwrap_or_default();
     [
         format_token_count(usage.prompt_tokens),
         format_token_count(usage.completion_tokens),
         format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
-        format_token_count(usage.turns),
-        format_cost_usd(usage.cost_usd),
-        format_token_count(usage.cached_input_tokens),
-        format_token_count(usage.cache_creation_input_tokens),
         format_token_count(usage.reasoning_tokens),
+        format_token_count(usage.turns),
     ]
 }
 
 /// Snapshot-formatted cells; redraws only look up visible rows.
 #[derive(Debug)]
 pub(super) struct UsageCache {
-    cells: HashMap<RowKey, [String; 8]>,
-    unknown: [String; 8],
-    widths: [usize; 8],
+    cells: HashMap<RowKey, [String; 5]>,
+    unknown: [String; 5],
+    widths: [usize; 5],
 }
 
 impl Default for UsageCache {
@@ -191,42 +179,27 @@ impl UsageCache {
         self.widths = widths;
     }
 
-    fn cells(&self, key: &RowKey) -> &[String; 8] {
+    fn cells(&self, key: &RowKey) -> &[String; 5] {
         self.cells.get(key).unwrap_or(&self.unknown)
     }
 }
 
 const MIN_NAME_WIDTH: usize = 12;
-const MIN_ACTIVITY_WIDTH: usize = 20;
 const COLUMN_SEPARATOR_WIDTH: usize = 1;
 
 struct UsageColumns {
-    widths: [usize; 8],
+    widths: [usize; 5],
     count: usize,
-    activity_width: usize,
 }
 
 impl UsageColumns {
-    fn new(widths: [usize; 8], width: usize, activity_text_width: usize) -> Self {
+    fn new(widths: [usize; 5], width: usize) -> Self {
         let widths = std::array::from_fn(|i| widths[i].max(USAGE_LABELS[i].width()));
         let mut count = widths.len();
         while count > 0 && width.saturating_sub(Self::reserved(&widths[..count])) < MIN_NAME_WIDTH {
             count -= 1;
         }
-        let remaining = width.saturating_sub(Self::reserved(&widths[..count]));
-        // Numeric columns take priority. Activity uses the remaining space only
-        // after reserving the name and its separator, and is hidden if too narrow.
-        let available = remaining.saturating_sub(MIN_NAME_WIDTH + COLUMN_SEPARATOR_WIDTH);
-        let activity_width = if available >= MIN_ACTIVITY_WIDTH {
-            activity_text_width.max(MIN_ACTIVITY_WIDTH).min(available)
-        } else {
-            0
-        };
-        Self {
-            widths,
-            count,
-            activity_width,
-        }
+        Self { widths, count }
     }
 
     fn reserved(widths: &[usize]) -> usize {
@@ -243,25 +216,16 @@ impl UsageColumns {
         is_current: bool,
         is_cursor: bool,
         width: usize,
-        cells: &[String; 8],
+        cells: &[String; 5],
     ) -> Line<'static> {
         let widths = &self.widths[..self.count];
-        let name_width = width.saturating_sub(Self::reserved(widths) + self.activity_reserved());
+        let name_width = width.saturating_sub(Self::reserved(widths));
         let line = row_line(row, display_name, status, is_current, is_cursor, name_width);
         self.finish_line(line, name_width, cells)
     }
 
-    fn activity_reserved(&self) -> usize {
-        if self.activity_width > 0 {
-            self.activity_width + COLUMN_SEPARATOR_WIDTH
-        } else {
-            0
-        }
-    }
-
     fn header(&self, width: usize) -> Line<'static> {
-        let name_width = width
-            .saturating_sub(Self::reserved(&self.widths[..self.count]) + self.activity_reserved());
+        let name_width = width.saturating_sub(Self::reserved(&self.widths[..self.count]));
         self.finish_line(
             Line::from(truncate_str("Run / stage", name_width)),
             name_width,
@@ -278,10 +242,10 @@ impl UsageColumns {
         &self,
         mut line: Line<'static>,
         name_width: usize,
-        cells: &[impl AsRef<str>; 8],
+        cells: &[impl AsRef<str>; 5],
     ) -> Line<'static> {
         let widths = &self.widths[..self.count];
-        if self.count > 0 || self.activity_width > 0 {
+        if self.count > 0 {
             line.spans.push(Span::raw(
                 " ".repeat(name_width.saturating_sub(line.width())),
             ));
@@ -292,27 +256,6 @@ impl UsageColumns {
                     Style::default().fg(DEFAULT_THEME.subtle),
                 ));
             }
-        }
-        line
-    }
-
-    fn with_activity(
-        &self,
-        mut line: Line<'static>,
-        activity: &str,
-        width: usize,
-    ) -> Line<'static> {
-        if self.activity_width > 0 {
-            let start = width - self.activity_reserved();
-            line.spans.push(Span::raw(
-                " ".repeat(start.saturating_sub(line.width()) + 1),
-            ));
-            let activity = truncate_str(activity, self.activity_width);
-            let padding = " ".repeat(self.activity_width.saturating_sub(activity.width()));
-            line.spans.push(Span::styled(
-                format!("{activity}{padding}"),
-                Style::default().fg(DEFAULT_THEME.subtle),
-            ));
         }
         line
     }
@@ -349,20 +292,12 @@ pub(crate) fn render_window(
         return Vec::new();
     }
     // Cached maxima include off-screen rows, keeping columns stable when scrolling.
-    let columns = UsageColumns::new(
-        tree.usage_cache.widths,
-        area.width as usize,
-        tree.activity_width(),
-    );
+    let columns = UsageColumns::new(tree.usage_cache.widths, area.width as usize);
     let current = tree.current_stage();
     let header_height = u16::from(area.height > 1);
     if header_height > 0 {
-        Paragraph::new(columns.with_activity(
-            columns.header(area.width as usize),
-            "Activity",
-            area.width as usize,
-        ))
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        Paragraph::new(columns.header(area.width as usize))
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
     }
     let height = (area.height - header_height) as usize;
     let window = preferred
@@ -394,17 +329,13 @@ pub(crate) fn render_window(
             row.status.as_str()
         };
         let is_current = matches!(&row.key, RowKey::Stage(path) if current == Some(path.as_str()));
-        Paragraph::new(columns.with_activity(
-            columns.row_line(
-                (row, &display_name),
-                status,
-                is_current,
-                row.key == tree.cursor,
-                area.width as usize,
-                tree.usage_cache.cells(&row.key),
-            ),
-            tree.activity(row, status),
+        Paragraph::new(columns.row_line(
+            (row, &display_name),
+            status,
+            is_current,
+            row.key == tree.cursor,
             area.width as usize,
+            tree.usage_cache.cells(&row.key),
         ))
         .render(
             Rect::new(area.x, area.y + header_height + y as u16, area.width, 1),
@@ -808,7 +739,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; 8]) {
+    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; 5]) {
         let header = buffer_row(buf, 0);
         let row = buffer_row(buf, y);
         for (label, value) in USAGE_LABELS.iter().zip(values) {
@@ -832,23 +763,20 @@ mod tests {
     fn usage_cache_refreshes_on_snapshots_and_structural_changes() {
         let mut tree = StageTree::new("root".into());
         let row = stage("later", vec![false], Status::Done);
-        assert_eq!(
-            tree.usage_cache.cells(&row.key),
-            &["-", "-", "-", "-", "-", "-", "-", "-"]
-        );
+        assert_eq!(tree.usage_cache.cells(&row.key), &["-", "-", "-", "-", "-"]);
         tree.apply_usage(2, [(row.key.clone(), sample_usage())]);
         // Values for rows not yet attached do not widen the outline.
-        assert_eq!(tree.usage_cache.widths, [1; 8]);
+        assert_eq!(tree.usage_cache.widths, [1; 5]);
         tree.rows.push(row);
         tree.rebuild_connectors();
-        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 7, 3, 1, 1]);
+        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 1]);
         assert!(!tree.apply_usage(1, []));
-        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 7, 3, 1, 1]);
+        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 1]);
         tree.apply_usage(2, []);
-        assert_eq!(tree.usage_cache.widths, [1; 8]);
+        assert_eq!(tree.usage_cache.widths, [1; 5]);
         assert_eq!(
             tree.usage_cache.cells(&tree.rows[1].key),
-            &["-", "-", "-", "-", "-", "-", "-", "-"]
+            &["-", "-", "-", "-", "-"]
         );
     }
 
@@ -874,7 +802,7 @@ mod tests {
             ],
         );
         let first = render_tree(&tree, 120, 3);
-        assert_usage_row(&first, 2, ["1", "2", "0%", "7", "$0.2500", "0", "-", "-"]);
+        assert_usage_row(&first, 2, ["1", "2", "0%", "-", "7"]);
         tree.cursor = tree.rows[2].key.clone();
         let scrolled = render_tree(&tree, 120, 3);
         assert_eq!(buffer_row(&first, 0), buffer_row(&scrolled, 0));
@@ -890,10 +818,10 @@ mod tests {
         tree.apply_usage(1, [(tree.rows[0].key.clone(), sample_usage())]);
         // Header labels also determine column widths.
         for (width, suffix) in [
-            (54, "1,234     56            50%     7 $0.2500"),
-            (53, "1,234     56            50%     7"),
-            (46, "1,234     56            50%     7"),
-            (45, "1,234     56            50%"),
+            (56, "1,234     56            50%         -     7"),
+            (55, "1,234     56            50%         -"),
+            (50, "1,234     56            50%         -"),
+            (49, "1,234     56            50%"),
             (40, "1,234     56            50%"),
             (37, "1,234     56"),
             (25, "1,234     56"),
@@ -934,8 +862,8 @@ mod tests {
             )],
         );
         let buf = render_tree(&tree, 110, 3);
-        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-", "-", "-", "-"]);
-        assert_usage_row(&buf, 2, ["0", "0", "-", "0", "$0.0000", "0", "-", "-"]);
+        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 2, ["0", "0", "-", "-", "0"]);
     }
 
     #[test]
@@ -983,13 +911,13 @@ mod tests {
         let cells = usage_cells(Some(&sample_usage()));
         let widths = std::array::from_fn(|index| cells[index].width());
         for width in 2..=160 {
-            let columns = UsageColumns::new(widths, width, MIN_ACTIVITY_WIDTH);
+            let columns = UsageColumns::new(widths, width);
             let line = columns.row_line((&row, &row.name), "running", true, true, width, &cells);
             assert!(line.width() <= width, "width={width}: {line}");
             if columns.count > 0 {
-                assert!(width - UsageColumns::reserved(&widths[..columns.count]) >= 12);
+                assert!(width - UsageColumns::reserved(&columns.widths[..columns.count]) >= 12);
                 assert!(line.to_string().ends_with(&cells[columns.count - 1]));
-                assert_eq!(line.width() + columns.activity_reserved(), width);
+                assert_eq!(line.width(), width);
             }
         }
     }
@@ -1010,7 +938,7 @@ mod tests {
         for x in [2, 6, 53] {
             assert!(buf[(x, 1)].modifier.contains(Modifier::REVERSED));
         }
-        assert_eq!(buf[(53, 1)].symbol(), "0");
+        assert_eq!(buf[(53, 1)].symbol(), "-");
         assert_eq!(buf[(53, 1)].fg, DEFAULT_THEME.subtle);
     }
 
@@ -1072,18 +1000,10 @@ mod tests {
             ],
         );
         let buf = render_tree(&tree, 120, 5);
-        assert_usage_row(
-            &buf,
-            1,
-            ["1,000", "80", "26%", "3", "$0.2500", "260", "37", "19"],
-        );
-        assert_usage_row(
-            &buf,
-            2,
-            ["200", "11", "25%", "1", "$0.0100", "50", "7", "5"],
-        );
-        assert_usage_row(&buf, 3, ["0", "0", "-", "0", "$0.0000", "0", "0", "0"]);
-        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 1, ["1,000", "80", "26%", "19", "3"]);
+        assert_usage_row(&buf, 2, ["200", "11", "25%", "5", "1"]);
+        assert_usage_row(&buf, 3, ["0", "0", "-", "0", "0"]);
+        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-"]);
         let narrow = render_tree(&tree, 25, 5);
         assert_eq!(
             buffer_row(&narrow, 0)
@@ -1095,85 +1015,46 @@ mod tests {
     }
 
     #[test]
-    fn rendered_activity_uses_cached_path_width_and_only_truncates_when_needed() {
-        let path = "outer.branch.with.a.long.current.stage.path";
+    fn wide_header_is_complete_and_metrics_are_right_aligned() {
         let mut tree = StageTree::new("root".into());
-        tree.rows.push(stage(path, vec![false], Status::Running));
-        tree.refresh_activity();
-        let mut app = App::new();
-        app.active_runs
-            .insert("root".into(), ActiveRun::new("running"));
-        let mut ctx = render_context(&app, "0");
-        ctx.watch_tree = Some(&tree);
+        let mut usage = sample_usage();
+        usage.reasoning_tokens = Some(4321);
+        tree.apply_usage(1, [(RowKey::Root, usage)]);
         for width in [120, 240] {
-            let area = Rect::new(0, 0, width, 3);
-            let mut buf = Buffer::empty(area);
-            render(area, &mut buf, &ctx);
-            let columns = UsageColumns::new(
-                tree.usage_cache.widths,
-                width as usize,
-                tree.activity_width(),
+            let buf = render_tree(&tree, width, 2);
+            assert_eq!(
+                buffer_row(&buf, 0),
+                format!(
+                    "{:<name_width$} Input Output Cached input % Reasoning Turns",
+                    "Run / stage",
+                    name_width = width as usize - 44,
+                )
             );
-            let numeric_width = UsageColumns::reserved(&columns.widths[..columns.count]);
-            assert_eq!(columns.count, USAGE_LABELS.len());
-            assert!(width as usize - numeric_width - columns.activity_reserved() >= MIN_NAME_WIDTH);
-            let root = buffer_row(&buf, 1);
-            if width == 240 {
-                assert!(root.ends_with(path), "{root}");
-                assert_eq!(columns.activity_width, path.width());
-            } else {
-                assert!(columns.activity_width < path.width());
-                assert!(text(&buf).contains('…'));
-            }
+            assert_usage_row(&buf, 1, ["1,234", "56", "50%", "4,321", "7"]);
+            assert!(buffer_row(&buf, 1).ends_with("1,234     56            50%     4,321     7"));
         }
     }
 
     #[test]
-    fn rendered_activity_tracks_running_frontier_and_agent_tasks_only_when_room() {
-        let mut tree = StageTree::new("root".into());
-        let mut agent = stage("outer.agent", vec![false], Status::Running);
-        agent.kind = RowKind::Stage(StageKind::Agent);
-        tree.rows.push(agent);
-        let mut task = stage("task", vec![false, false], Status::Running);
-        task.kind = RowKind::Task;
-        task.key = RowKey::Task {
-            path: "outer.agent".into(),
-            stage_run_id: "inv".into(),
-            task: "task".into(),
-        };
-        tree.rows.push(task);
-        tree.refresh_activity();
-        let mut app = App::new();
-        app.active_runs
-            .insert("root".into(), ActiveRun::new("running"));
-        let draw = |tree: &StageTree, app: &App, width| {
-            let mut ctx = render_context(app, "0");
-            ctx.watch_tree = Some(tree);
-            let area = Rect::new(0, 0, width, 5);
-            let mut buf = Buffer::empty(area);
-            render(area, &mut buf, &ctx);
-            buf
-        };
-        let one = draw(&tree, &app, 140);
-        assert!(buffer_row(&one, 0).ends_with("Activity            "));
-        assert!(buffer_row(&one, 1).ends_with("outer.agent         "));
-        assert!(buffer_row(&one, 2).ends_with("includes Tasks      "));
-        assert!(buffer_row(&one, 3).ends_with(&" ".repeat(20)));
-        let mut other = stage("other", vec![false], Status::Running);
-        other.kind = RowKind::Stage(StageKind::Agent);
-        tree.rows.push(other);
-        tree.refresh_activity();
-        let two = draw(&tree, &app, 140);
-        assert!(buffer_row(&two, 1).ends_with("2 branches active   "));
-        assert!(buffer_row(&two, 4).ends_with(&" ".repeat(20)));
-        app.active_runs
-            .insert("root".into(), ActiveRun::new("done"));
-        let done = draw(&tree, &app, 140);
-        assert!(buffer_row(&done, 1).ends_with(&" ".repeat(20)));
-        assert!(buffer_row(&done, 2).ends_with("includes Tasks      "));
-        let narrow = draw(&tree, &app, 100);
-        assert!(!text(&narrow).contains("Activity"));
-        assert!(!text(&narrow).contains("includes Tasks"));
+    fn usage_columns_change_only_at_exact_name_reservation_boundaries() {
+        for (boundary, count) in [(18, 1), (25, 2), (40, 3), (50, 4), (56, 5)] {
+            for width in [boundary - 1, boundary, boundary + 1] {
+                let columns = UsageColumns::new([1; 5], width);
+                let expected = if width < boundary { count - 1 } else { count };
+                assert_eq!(columns.count, expected, "width={width}");
+                let header = columns.header(width);
+                assert!(header.width() <= width);
+                let name_width = width - UsageColumns::reserved(&columns.widths[..columns.count]);
+                assert!(name_width >= MIN_NAME_WIDTH);
+                if width >= boundary {
+                    assert_eq!(name_width, MIN_NAME_WIDTH + width - boundary);
+                } else {
+                    assert!(
+                        UsageColumns::reserved(&columns.widths[..count]) + MIN_NAME_WIDTH > width
+                    );
+                }
+            }
+        }
     }
 
     #[test]
