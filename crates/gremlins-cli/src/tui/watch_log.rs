@@ -1,5 +1,5 @@
 //! The selected tree row owns a persisted log reader, independently of live status.
-use crate::daemon_client::{Format, LogFollow};
+use crate::daemon_client::LogFollow;
 use gremlins::events::CorrId;
 use tokio::sync::mpsc;
 
@@ -7,7 +7,7 @@ use super::{
     app::App,
     screen::LiveArea,
     stage_tree::RowKey,
-    stream_pane::{watch_record_visible, WATCH_STREAM_MAX_LINES},
+    stream_pane::{watch_record_visible, StreamPane},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,8 +17,7 @@ struct Selection {
 }
 
 impl Selection {
-    fn start(&self) -> Result<(LogFollow, Vec<String>), String> {
-        let tail = Some(WATCH_STREAM_MAX_LINES);
+    fn start(&self, body_height: usize) -> Result<(LogFollow, Vec<String>), String> {
         let (filter, exact_run) = match &self.row {
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
@@ -50,24 +49,55 @@ impl Selection {
                 true,
             ),
             RowKey::Root => {
-                return LogFollow::start_admitted(
+                return LogFollow::start_watch(
                     &self.run,
-                    tail,
-                    Format::Json,
+                    body_height,
                     None,
+                    false,
                     watch_record_visible,
+                    enough_watch_rows,
                 );
             }
         };
-        LogFollow::start_scoped_admitted(
+        LogFollow::start_watch(
             &self.run,
-            tail,
-            Format::Json,
-            filter,
+            body_height,
+            Some(filter),
             exact_run,
             watch_record_visible,
+            enough_watch_rows,
         )
     }
+}
+
+// The oldest fragment needs a safety row. Done fallback also depends on
+// earlier invocation state, so provisional fallback rows cannot stop the scan.
+fn enough_watch_rows(lines: &[String], height: usize) -> bool {
+    use gremlins::{events::EventKind, log_record::LogRecord};
+    let mut known = std::collections::HashSet::new();
+    let mut pane = StreamPane::default();
+    for line in lines {
+        if let Ok(record) = LogRecord::decode(line) {
+            let invocation = super::protocol::stream_identity_from_record(&record);
+            match &record.event {
+                EventKind::StreamChunk { text } if !text.is_empty() => {
+                    known.insert(invocation);
+                }
+                EventKind::StreamReset => {
+                    known.insert(invocation);
+                }
+                EventKind::Done { text, summary, .. }
+                    if (!text.is_empty() || !summary.is_empty())
+                        && !known.contains(&invocation) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        pane.push_stream_line(line.clone());
+    }
+    pane.log_lines().len() > height
 }
 
 pub(super) struct ResultEvent {
@@ -80,6 +110,7 @@ pub(super) struct WatchLog {
     selection: Option<Selection>,
     generation: u64,
     follow: Option<LogFollow>,
+    body_height: usize,
 }
 
 impl WatchLog {
@@ -103,9 +134,32 @@ impl WatchLog {
         if self.selection == selection {
             return;
         }
+        self.restart(selection, sender, live, app);
+    }
+
+    pub(super) fn reconnected(
+        &mut self,
+        app: &App,
+        sender: &mpsc::UnboundedSender<ResultEvent>,
+        live: &mut LiveArea<impl ratatui::backend::Backend>,
+    ) {
+        if self.selection.is_some() {
+            self.restart(self.selection.clone(), sender, live, app);
+        }
+    }
+
+    fn restart(
+        &mut self,
+        selection: Option<Selection>,
+        sender: &mpsc::UnboundedSender<ResultEvent>,
+        live: &mut LiveArea<impl ratatui::backend::Backend>,
+        app: &App,
+    ) {
         self.generation += 1;
         self.follow = None;
         self.selection = selection.clone();
+        live.clear_watch_stream();
+        self.body_height = super::screen_app::watch_body_height(live, app);
         if selection.is_some() {
             // Never show the previous row's output under the new row's header.
             live.clear_watch_stream();
@@ -114,8 +168,9 @@ impl WatchLog {
         if let Some(selection) = selection {
             let generation = self.generation;
             let sender = sender.clone();
+            let body_height = self.body_height;
             tokio::task::spawn_blocking(move || {
-                let result = selection.start();
+                let result = selection.start(body_height);
                 let _ = sender.send(ResultEvent { generation, result });
             });
         }
@@ -137,7 +192,7 @@ impl WatchLog {
         match event.result {
             Ok((follow, lines)) => {
                 self.follow = Some(follow);
-                self.push(lines, live);
+                live.seed_watch_lines(lines, self.body_height);
             }
             Err(error) => live.push_watch_line(format!("error: {error}")),
         }
@@ -153,8 +208,13 @@ impl WatchLog {
 
     pub(super) fn tick<B: ratatui::backend::Backend>(&mut self, live: &mut LiveArea<B>) {
         if let Some(follow) = &mut self.follow {
+            let opening = !follow.has_reader();
             let tick = follow.tick();
-            self.push(tick.lines, live);
+            if opening && follow.has_reader() {
+                live.seed_watch_lines(tick.lines, self.body_height);
+            } else {
+                self.push(tick.lines, live);
+            }
             match tick.end {
                 Some(crate::daemon_client::End::Error(error)) => {
                     live.push_watch_line(format!("error: {error}"));
@@ -171,6 +231,7 @@ impl WatchLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::stream_pane::WATCH_STREAM_MAX_LINES;
     use crate::tui::{screen_app, stage_tree::StageTree};
     use gremlins::log_record::LogRecord;
     use ratatui::backend::TestBackend;
@@ -253,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn enough_counts_formatted_rows_with_oldest_fragment_safety() {
+        let chunk = |text: &str| {
+            json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+                "event":{"type":"stream_chunk","text":text}})
+            .to_string()
+        };
+        let mut lines = vec![chunk("oldest"), chunk(" fragment"), chunk("\nnewest")];
+        assert!(!enough_watch_rows(&lines, 2));
+        assert!(enough_watch_rows(&lines, 1));
+        lines.push(chunk("\nthird\nfourth"));
+        assert!(enough_watch_rows(&lines, 3));
+        assert!(!enough_watch_rows(&lines, 4));
+        assert!(!enough_watch_rows(&[chunk("\n  \n")], 0));
+    }
+
+    #[test]
     fn sandbox_selection_scopes_history_before_tail() {
         sandbox("sandbox_selection_scopes_history_before_tail", || {
             let early = [
@@ -276,13 +353,10 @@ mod tests {
                 ),
                 (RowKey::Stage("inspect.plan".into()), vec![early[1].clone()]),
                 (RowKey::Child(CHILD_RUN.into()), early[3..5].to_vec()),
-                (
-                    RowKey::Root,
-                    records[records.len() - WATCH_STREAM_MAX_LINES..].to_vec(),
-                ),
+                (RowKey::Root, records.clone()),
             ] {
                 let selection = selection(row);
-                let (_, admitted) = selection.start().unwrap();
+                let (_, admitted) = selection.start(2010).unwrap();
                 assert_eq!(admitted, expected, "{:?}", selection.row);
             }
             // Exact-run admission precedes the tail cap: child records cannot crowd out R's.
@@ -290,7 +364,7 @@ mod tests {
             crowded.extend((0..WATCH_STREAM_MAX_LINES).map(|_| early[3].clone()));
             log_fixture(&crowded);
             let selected = selection(RowKey::Stage("inspect.plan".into()));
-            let (_, lines) = selected.start().unwrap();
+            let (_, lines) = selected.start(2010).unwrap();
             assert_eq!(lines, vec![early[1].clone()]);
             // Stage names with correlation metacharacters are escaped, not parsed.
             let odd = serde_json::to_string(
@@ -305,7 +379,7 @@ mod tests {
             .unwrap();
             log_fixture(&[odd.clone(), early[0].clone()]);
             let (_, lines) = selection(RowKey::Stage("build:debug\\x".into()))
-                .start()
+                .start(2010)
                 .unwrap();
             assert_eq!(lines, vec![odd]);
         });
@@ -360,7 +434,7 @@ mod tests {
                 path: "inspect:debug\\x".into(),
                 stage_run_id: "invocation:1\\x".into(),
             })
-            .start()
+            .start(2010)
             .unwrap();
             assert_eq!(execution_lines, history);
             let selected = selection(RowKey::Task {
@@ -368,7 +442,7 @@ mod tests {
                 stage_run_id: "invocation:1\\x".into(),
                 task: "review:code\\x".into(),
             });
-            let (mut follow, lines) = selected.start().unwrap();
+            let (mut follow, lines) = selected.start(2010).unwrap();
             let parent_history = [history[1..3].to_vec(), history[4..].to_vec()].concat();
             assert_eq!(lines, parent_history);
 
@@ -425,7 +499,8 @@ mod tests {
                 tree.rows[tree.cursor_index()].status,
                 crate::tui::stage_tree::Status::Done,
             );
-            let (mut child_follow, child_lines) = selection(tree.cursor.clone()).start().unwrap();
+            let (mut child_follow, child_lines) =
+                selection(tree.cursor.clone()).start(2010).unwrap();
             assert_eq!(child_lines, vec![history[2].clone(), history[4].clone()]);
             let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
             let mut appended = Vec::new();
@@ -517,7 +592,7 @@ mod tests {
                     }
                     let path = log_fixture(&records);
                     let selected = selection(row);
-                    let (mut follow, lines) = selected.start().unwrap();
+                    let (mut follow, lines) = selected.start(2010).unwrap();
                     assert_eq!(lines, vec![initial], "{:?}", selected.row);
                     let (app, mut live) = fixture();
                     for line in lines {
@@ -557,16 +632,182 @@ mod tests {
         );
     }
 
+    fn start_watch(live: &mut TestArea, height: usize) -> WatchLog {
+        let selected = selection(RowKey::Stage("inspect".into()));
+        let result = selected.start(height);
+        let mut watch = WatchLog {
+            selection: Some(selected),
+            generation: 1,
+            follow: None,
+            body_height: height,
+        };
+        watch.apply(
+            ResultEvent {
+                generation: 1,
+                result,
+            },
+            live,
+        );
+        assert!(watch.is_active());
+        watch
+    }
+
+    fn assert_rows(live: &mut TestArea, rows: &[&str]) {
+        let (app, mut expected) = fixture();
+        if !rows.is_empty() {
+            expected.push_watch_line(chunk(&rows.join("\n")));
+        }
+        assert_eq!(rendered(&app, live), rendered(&app, &mut expected));
+    }
+
+    fn chunk(text: &str) -> String {
+        json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+            "event":{"type":"stream_chunk","text":text}})
+        .to_string()
+    }
+
+    #[test]
+    fn sandbox_done_fallback_waits_for_older_stream_state() {
+        sandbox("sandbox_done_fallback_waits_for_older_stream_state", || {
+            let done = json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+                "event":{"type":"done","text":"duplicate\ntext\nrows","summary":""}})
+            .to_string();
+            assert!(!enough_watch_rows(std::slice::from_ref(&done), 2));
+            let wrong = record("R", "publish", &"padding".repeat(3000));
+            log_fixture(&[chunk("actual\nstreamed\noutput\n"), wrong, done]);
+            let (_, mut live) = fixture();
+            let _watch = start_watch(&mut live, 3);
+            assert_rows(&mut live, &["streamed", "output", "── done"]);
+        });
+    }
+
+    #[test]
+    fn sandbox_bounded_window_does_not_search_for_older_match() {
+        sandbox(
+            "sandbox_bounded_window_does_not_search_for_older_match",
+            || {
+                let hidden = hidden_records(&CorrId::new().with_run("R").with_stage("inspect"));
+                let wrong = record("R", "publish", &"wrong-scope".repeat(100));
+                for filler in [hidden[0].clone(), wrong] {
+                    let mut records = vec![record("R", "inspect", "older-match")];
+                    let count = (1024 * 1024 + 8192) / (filler.len() + 1) + 1;
+                    records.extend(std::iter::repeat_n(filler, count));
+                    let path = log_fixture(&records);
+                    assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
+                    let (_, mut live) = fixture();
+                    let mut watch = start_watch(&mut live, 3);
+                    assert_rows(&mut live, &[]);
+                    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    writeln!(writer, "{}", chunk("new-match")).unwrap();
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["new-match"]);
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["new-match"]);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_small_body_seeds_exact_formatted_rows_chronologically() {
+        sandbox(
+            "sandbox_small_body_seeds_exact_formatted_rows_chronologically",
+            || {
+                log_fixture(&[
+                    chunk("discarded\nfirst\nsec"),
+                    chunk("ond"),
+                    chunk("\nthird\nfourth\npar"),
+                    chunk("tial"),
+                ]);
+                let (_, mut live) = fixture();
+                let mut watch = start_watch(&mut live, 3);
+                assert_rows(&mut live, &["third", "fourth", "partial"]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["third", "fourth", "partial"]);
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_oversized_unfinished_end_resumes_after_newline_once() {
+        sandbox(
+            "sandbox_oversized_unfinished_end_resumes_after_newline_once",
+            || {
+                let path = log_fixture(&[chunk("older")]);
+                let oversized = chunk(&"x".repeat(1024 * 1024 + 8192));
+                let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                write!(writer, "{oversized}").unwrap();
+                let (_, mut live) = fixture();
+                let mut watch = start_watch(&mut live, 3);
+                assert_rows(&mut live, &[]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &[]);
+                writeln!(writer).unwrap();
+                writeln!(writer, "{}", chunk("valid-after-newline")).unwrap();
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["valid-after-newline"]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["valid-after-newline"]);
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_small_retained_partial_completes_once() {
+        sandbox("sandbox_small_retained_partial_completes_once", || {
+            let path = log_fixture(&[chunk("seed\n")]);
+            let partial = chunk("completed-partial");
+            let split = partial.len() / 2;
+            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            write!(writer, "{}", &partial[..split]).unwrap();
+            let (_, mut live) = fixture();
+            let mut watch = start_watch(&mut live, 3);
+            assert_rows(&mut live, &["seed"]);
+            watch.tick(&mut live);
+            assert_rows(&mut live, &["seed"]);
+            writeln!(writer, "{}", &partial[split..]).unwrap();
+            watch.tick(&mut live);
+            assert_rows(&mut live, &["seed", "completed-partial"]);
+            watch.tick(&mut live);
+            assert_rows(&mut live, &["seed", "completed-partial"]);
+        });
+    }
+
+    #[test]
+    fn sandbox_initially_missing_file_uses_bounded_seed_on_tick() {
+        sandbox(
+            "sandbox_initially_missing_file_uses_bounded_seed_on_tick",
+            || {
+                let path = log_fixture(&[]);
+                fs::remove_file(&path).unwrap();
+                let (_, mut live) = fixture();
+                let mut watch = start_watch(&mut live, 2);
+                assert_rows(&mut live, &[]);
+                let wrong = record("R", "publish", &"wrong".repeat(1024));
+                let mut records = vec![chunk("older-match\n")];
+                records.extend(std::iter::repeat_n(wrong, 256));
+                records.extend([chunk("discarded\none\ntw"), chunk("o\nthree")]);
+                log_fixture(&records);
+                assert!(fs::metadata(path).unwrap().len() > 1024 * 1024);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["two", "three"]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["two", "three"]);
+            },
+        );
+    }
+
     #[test]
     fn sandbox_tick_appends_once() {
         sandbox("sandbox_tick_appends_once", || {
             let path = log_fixture(&[record("R", "inspect.plan", "initial-marker")]);
             let selected = selection(RowKey::Stage("inspect".into()));
-            let result = selected.start();
+            let result = selected.start(45);
             let mut watch = WatchLog {
                 selection: Some(selected),
                 generation: 1,
                 follow: None,
+                body_height: 45,
             };
             let (app, mut live) = fixture();
             watch.apply(
@@ -632,6 +873,41 @@ mod tests {
                 watch.apply(first, &mut live);
                 assert_eq!(rendered(&app, &mut live), painted);
                 assert!(watch.follow.is_some());
+                let height = watch.body_height;
+                // Unchanged selection (including a layout change) does not reload.
+                app.watch_follow_error = Some("layout change".into());
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert_eq!(watch.body_height, height);
+                assert_eq!(watch.generation, second_generation);
+                // Replace an outstanding read, then deliver its successful stale result last.
+                watch.reconnected(&app, &tx, &mut live);
+                let stale = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                log_fixture(&[record("R", "publish", "fresh-marker")]);
+                // A reconnect of that same selection forces a fresh read.
+                watch.reconnected(&app, &tx, &mut live);
+                assert!(watch.generation > second_generation);
+                assert!(watch.follow.is_none());
+                let fresh = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(
+                    ResultEvent {
+                        generation: second_generation,
+                        result: Err("stale-reconnect-error".into()),
+                    },
+                    &mut live,
+                );
+                assert!(!rendered(&app, &mut live).contains("stale-reconnect-error"));
+                watch.apply(fresh, &mut live);
+                let refreshed = rendered(&app, &mut live);
+                assert!(refreshed.contains("fresh-marker"));
+                assert!(!refreshed.contains("second-marker"));
+                watch.apply(stale, &mut live);
+                assert_eq!(rendered(&app, &mut live), refreshed);
                 app.watch_following = None;
                 watch.reconcile(&app, None, &tx, &mut live);
                 assert!(watch.selection.is_none() && watch.follow.is_none());
@@ -639,11 +915,11 @@ mod tests {
                 // Keep the pane visible to detect any late result mutating its buffer.
                 app.watch_following = Some("R".into());
                 let closed = rendered(&app, &mut live);
-                assert_eq!(closed, painted);
+                assert!(!closed.contains("fresh-marker"));
                 watch.apply(
                     ResultEvent {
                         generation: second_generation,
-                        result: selection(RowKey::Root).start(),
+                        result: selection(RowKey::Root).start(45),
                     },
                     &mut live,
                 );
@@ -657,6 +933,7 @@ mod tests {
                 watch.tick(&mut live);
                 assert!(watch.follow.is_none());
                 assert_eq!(rendered(&app, &mut live), closed);
+                assert!(!rendered(&app, &mut live).contains("fresh-marker"));
             });
         });
     }

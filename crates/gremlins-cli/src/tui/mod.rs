@@ -2532,6 +2532,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
                             if raw["type"] == "reconnected" {
                                 watch_seeds.reconnected(id, &store_tx);
+                                if watch_follow_handle == Some(id) {
+                                    watch_log.reconnected(&app, &watch_log_tx, live_area);
+                                }
                             }
                             watch_seeds.on_frame(Some(id), &raw);
                         }

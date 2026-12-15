@@ -106,6 +106,7 @@ pub struct LogFollow {
     format: Format,
     filter: LogFilter,
     record_admission: fn(&LogRecord) -> bool,
+    watch: Option<fn(&[String], usize) -> bool>,
 }
 
 fn admit_all(_: &LogRecord) -> bool {
@@ -148,6 +149,7 @@ impl LogFollow {
     }
 
     /// Combine typed correlation scope with admission before rendering or tail retention.
+    #[cfg(test)]
     pub fn start_scoped_admitted(
         id: &str,
         tail: Option<usize>,
@@ -177,6 +179,35 @@ impl LogFollow {
             format,
             filter,
             record_admission,
+            watch: None,
+        };
+        let lines = follow.open()?;
+        Ok((follow, lines))
+    }
+
+    /// Watch alone uses a source-bounded suffix and counts formatted output rows.
+    /// `enough` receives cached admitted JSON records in chronological order,
+    /// at geometrically growing record counts, not after every source block.
+    pub fn start_watch(
+        id: &str,
+        height: usize,
+        filter: Option<CorrId>,
+        exact_run: bool,
+        predicate: fn(&LogRecord) -> bool,
+        enough: fn(&[String], usize) -> bool,
+    ) -> Result<(Self, Vec<String>), String> {
+        let filter = LogFilter::typed(id, filter, exact_run)?;
+        let gremlin = Gremlin::from(id)
+            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+        let mut follow = Self {
+            gremlin,
+            follower: None,
+            ended: false,
+            tail: Some(height),
+            format: Format::Json,
+            filter,
+            record_admission: predicate,
+            watch: Some(enough),
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -195,6 +226,37 @@ impl LogFollow {
 
     fn open(&mut self) -> Result<Vec<String>, String> {
         match self.gremlin.open_log() {
+            Ok(blob) if self.watch.is_some() => {
+                let height = self.tail.unwrap_or_default();
+                let enough = self.watch.expect("Watch callback");
+                // Cache admitted output newest first. Admission and rendering
+                // happen once; formatter replay grows geometrically.
+                let mut cached = Vec::new();
+                let mut cached_bytes = 0usize;
+                let mut next_probe = 1;
+                let (follower, _) = LineFollower::bounded_tail(blob, 1024 * 1024, |records| {
+                    if height == 0 {
+                        return true;
+                    }
+                    for record in records {
+                        self.emit(record, |line| {
+                            cached_bytes += line.len();
+                            cached.push(line);
+                        });
+                    }
+                    if cached_bytes < next_probe {
+                        return false;
+                    }
+                    next_probe = cached_bytes.saturating_mul(2);
+                    let chronological: Vec<_> = cached.iter().rev().cloned().collect();
+                    enough(&chronological, height)
+                })
+                .map_err(|error| error.to_string())?;
+                cached.reverse();
+                let lines = cached;
+                self.follower = Some(follower);
+                Ok(lines)
+            }
             Ok(blob) if self.tail.is_none() => {
                 let (follower, lines) =
                     LineFollower::tail(blob, usize::MAX).map_err(|error| error.to_string())?;
@@ -229,6 +291,10 @@ impl LogFollow {
             Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    pub fn has_reader(&self) -> bool {
+        self.follower.is_some()
     }
 
     pub fn id(&self) -> &str {
@@ -994,6 +1060,65 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn watch_admits_once_and_probes_geometrically() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ADMISSIONS: AtomicUsize = AtomicUsize::new(0);
+        static REPLAYED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_PROBE: AtomicUsize = AtomicUsize::new(0);
+        fn admit(_: &LogRecord) -> bool {
+            ADMISSIONS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn enough(records: &[String], _: usize) -> bool {
+            let previous = LAST_PROBE.swap(records.len(), Ordering::SeqCst);
+            assert!(records.len() >= previous * 2);
+            REPLAYED.fetch_add(records.len(), Ordering::SeqCst);
+            false
+        }
+        in_sandbox("watch_admits_once_and_probes_geometrically", || {
+            ADMISSIONS.store(0, Ordering::SeqCst);
+            REPLAYED.store(0, Ordering::SeqCst);
+            LAST_PROBE.store(0, Ordering::SeqCst);
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let records: Vec<_> = (0..1500)
+                .map(|n| correlated_log("P", "a", &format!("row {n}")))
+                .collect();
+            fs::write(dir.join("log"), format!("{}\n", records.join("\n"))).unwrap();
+            let (mut follow, initial) =
+                LogFollow::start_watch("P", 1, None, false, admit, enough).unwrap();
+            assert_eq!(initial, rendered_records(&records, Format::Json, "P"));
+            assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
+            assert!(REPLAYED.load(Ordering::SeqCst) <= records.len() * 2);
+            assert_eq!(follow.tick(), Tick::default());
+            assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
+        });
+    }
+
+    #[test]
+    fn watch_zero_height_retains_long_partial() {
+        in_sandbox("watch_zero_height_retains_long_partial", || {
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let record = correlated_log("P", "a", &"x".repeat(20_000));
+            let path = dir.join("log");
+            fs::write(&path, &record).unwrap();
+            let (mut follow, initial) =
+                LogFollow::start_watch("P", 0, None, false, admit_all, |_, _| true).unwrap();
+            assert!(initial.is_empty());
+            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(writer).unwrap();
+            assert_eq!(
+                follow.tick().lines,
+                rendered_records(&[record], Format::Json, "P")
+            );
+            assert_eq!(follow.tick(), Tick::default());
+        });
     }
 
     #[test]

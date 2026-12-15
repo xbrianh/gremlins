@@ -123,6 +123,12 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
     }
 }
 
+/// Measure watch log capacity without mutating the live scene.
+pub(super) fn watch_body_height<B: Backend>(live_area: &LiveArea<B>, app: &App) -> usize {
+    let gremlin_count = app.gremlin_count_str();
+    live_area.watch_body_height(&render_context(app, &gremlin_count))
+}
+
 pub(super) fn compose<B: Backend>(
     live_area: &mut LiveArea<B>,
     app: &App,

@@ -925,6 +925,50 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
+    /// Measure the same Runs allocation and stream chrome used during painting.
+    pub(super) fn watch_body_height(&self, ctx: &RenderContext) -> usize {
+        let Some(id) = ctx.watch_following else {
+            return 0;
+        };
+        if !ctx.watch_screen {
+            return 0;
+        }
+        // Measuring scratch widgets avoids changing the live viewport or transcript.
+        let mut view = RunsView::new();
+        if let Some(ScreenView::Runs(current)) = &self.scene.screen_view {
+            view.watch_pending = current.watch_pending;
+        }
+        let mut info = InfoBarWidget;
+        let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
+        let area = Rect::new(0, 0, self.cols, layout.heights[0]);
+        let Some((_, stream_area)) = watch_panes(area) else {
+            return 0;
+        };
+        view.stream_layout(stream_area, ctx, id).body.height as usize
+    }
+
+    /// Format a seed normally, retaining only its newest visible logical rows.
+    /// Keep formatter state so later fragments and Done dedup continue normally.
+    pub(super) fn seed_watch_lines(&mut self, lines: Vec<String>, height: usize) {
+        let Some(view) = self.runs_view_mut() else {
+            return;
+        };
+        let mut pane = StreamPane::default();
+        for line in lines {
+            pane.push_stream_line(line);
+        }
+        let mut excess = pane.log_lines().len().saturating_sub(height);
+        while excess > 0 {
+            let Some(entry) = pane.stream_lines.pop_front() else {
+                break;
+            };
+            if !entry.text.trim().is_empty() {
+                excess -= 1;
+            }
+        }
+        view.stream_pane = pane;
+    }
+
     /// Clear the watch stream pane's log buffer.
     pub fn clear_watch_stream(&mut self) {
         if let Some(w) = self.runs_view_mut() {
@@ -1603,16 +1647,7 @@ impl RunsView {
         }
     }
 
-    fn render_stream(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext, id: &str) {
-        for y in 0..area.height {
-            for x in 0..area.width {
-                buf[(area.x + x, area.y + y)].reset();
-            }
-        }
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-
+    fn stream_layout(&self, area: Rect, ctx: &RenderContext, id: &str) -> StreamLayout {
         let status = ctx
             .active_runs
             .get(id)
@@ -1716,36 +1751,78 @@ impl RunsView {
             .saturating_sub(header_rows)
             .saturating_sub(footer_rows);
 
-        if header_rows > 0 {
-            Paragraph::new(header_lines)
-                .wrap(Wrap { trim: false })
-                .render(Rect::new(area.x, area.y, area.width, header_rows), buf);
-        }
-
-        let body_area = Rect::new(
-            area.x,
-            area.y.saturating_add(header_rows),
-            area.width,
-            body_rows,
-        );
-        let log_lines = self.stream_pane.log_lines();
-
-        // Tail-anchored by wrapped terminal rows, so a long wrapping entry
-        // never pushes the newest output below the visible body.
-        render_wrapped_tail(&log_lines, body_area, buf, body_rows as usize);
-
-        if footer_rows > 0 {
-            let footer_area = Rect::new(
+        StreamLayout {
+            header_lines,
+            footer_lines,
+            header: Rect::new(area.x, area.y, area.width, header_rows),
+            body: Rect::new(
+                area.x,
+                area.y.saturating_add(header_rows),
+                area.width,
+                body_rows,
+            ),
+            footer: Rect::new(
                 area.x,
                 area.y.saturating_add(header_rows).saturating_add(body_rows),
                 area.width,
                 footer_rows,
-            );
-            Paragraph::new(footer_lines)
-                .wrap(Wrap { trim: false })
-                .render(footer_area, buf);
+            ),
         }
     }
+
+    fn render_stream(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext, id: &str) {
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buf[(area.x + x, area.y + y)].reset();
+            }
+        }
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let layout = self.stream_layout(area, ctx, id);
+
+        if layout.header.height > 0 {
+            Paragraph::new(layout.header_lines)
+                .wrap(Wrap { trim: false })
+                .render(layout.header, buf);
+        }
+        let log_lines = self.stream_pane.log_lines();
+
+        // Tail-anchored by wrapped terminal rows, so a long wrapping entry
+        // never pushes the newest output below the visible body.
+        render_wrapped_tail(&log_lines, layout.body, buf, layout.body.height as usize);
+
+        if layout.footer.height > 0 {
+            Paragraph::new(layout.footer_lines)
+                .wrap(Wrap { trim: false })
+                .render(layout.footer, buf);
+        }
+    }
+}
+
+fn watch_panes(area: Rect) -> Option<(Rect, Rect)> {
+    if area.width < 2 || area.height == 0 {
+        return None;
+    }
+    let tree_width = area.width / 2;
+    Some((
+        Rect::new(area.x, area.y, tree_width, area.height),
+        Rect::new(
+            area.x + tree_width,
+            area.y,
+            area.width - tree_width,
+            area.height,
+        ),
+    ))
+}
+
+struct StreamLayout {
+    header_lines: Vec<Line<'static>>,
+    footer_lines: Vec<Line<'static>>,
+    header: Rect,
+    body: Rect,
+    footer: Rect,
 }
 
 impl Default for RunsView {
@@ -1783,17 +1860,13 @@ impl LiveAreaWidget for RunsView {
             return;
         }
 
-        match ctx.watch_following {
-            Some(following) if area.width >= 2 => {
-                let left_width = area.width / 2;
-                let right_width = area.width - left_width;
-                let left_area = Rect::new(area.x, area.y, left_width, area.height);
-                let right_area = Rect::new(area.x + left_width, area.y, right_width, area.height);
-                self.render_stage_tree(left_area, buf, ctx);
-                self.render_stream(right_area, buf, ctx, following);
+        match (ctx.watch_following, watch_panes(area)) {
+            (Some(following), Some((tree_area, stream_area))) => {
+                self.render_stage_tree(tree_area, buf, ctx);
+                self.render_stream(stream_area, buf, ctx, following);
             }
-            Some(_) => self.render_stage_tree(area, buf, ctx),
-            None => self.render_table(area, buf, ctx),
+            (Some(_), None) => self.render_stage_tree(area, buf, ctx),
+            (None, _) => self.render_table(area, buf, ctx),
         }
     }
 }
@@ -1807,6 +1880,100 @@ mod tests {
     };
     use crate::tui::theme::DEFAULT_THEME;
     use ratatui::{backend::TestBackend, buffer::Buffer, style::Style, text::Line as TuiLine};
+
+    #[test]
+    fn watch_body_measurement_matches_painted_layout_without_mutation() {
+        for (width, height) in [
+            (160, 45),
+            (41, 18),
+            (13, 8),
+            (3, 3),
+            (2, 3),
+            (1, 3),
+            (80, 0),
+        ] {
+            for status in ["running", "done", "error"] {
+                let mut app = App::new();
+                app.on_run_started("long-run-identity".into(), "saved".into(), String::new());
+                app.show_runs();
+                app.watch_following = Some("long-run-identity".into());
+                app.active_runs.get_mut("long-run-identity").unwrap().status = status.into();
+                if status == "error" {
+                    app.watch_follow_error = Some("a long disconnected message that wraps".into());
+                }
+                let mut live =
+                    LiveArea::with_backend(TestBackend::new(width, height), width, height);
+                live.show_runs();
+                for _ in 0..100 {
+                    live.push_watch_line("z".into());
+                }
+                let before = live.curr.clone();
+                let measured = crate::tui::screen_app::watch_body_height(&live, &app);
+                assert_eq!(live.curr, before);
+                assert!(live.scrollback().is_empty());
+                compose(&mut live, &app, None).unwrap();
+                let buffer = live.backend().buffer();
+                let painted = (0..height)
+                    .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
+                    .count();
+                assert_eq!(measured, painted, "{width}x{height} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn watch_body_measurement_is_zero_without_a_visible_stream() {
+        let mut app = App::new();
+        let live = LiveArea::with_backend(TestBackend::new(81, 24), 81, 24);
+        app.watch_following = Some("run".into());
+        assert_eq!(crate::tui::screen_app::watch_body_height(&live, &app), 0);
+        app.show_runs();
+        app.watch_following = None;
+        assert_eq!(crate::tui::screen_app::watch_body_height(&live, &app), 0);
+    }
+
+    #[test]
+    fn watch_seed_trims_formatted_rows_and_preserves_fragment_and_done_state() {
+        let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
+        live.show_runs();
+        let frame = |event: serde_json::Value| {
+            serde_json::json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect", "event":event}).to_string()
+        };
+        let chunk = |text: &str| frame(serde_json::json!({"type":"stream_chunk", "text":text}));
+        live.seed_watch_lines(
+            vec![
+                "old".into(),
+                "   ".into(),
+                chunk("first\nsecond\npar"),
+                chunk("tial"),
+            ],
+            2,
+        );
+        let pane = &live.runs_view_mut().unwrap().stream_pane;
+        assert_eq!(pane.log_lines().len(), 2);
+        assert_eq!(pane.stream_lines[0].text, "second");
+        assert_eq!(pane.stream_lines[1].text, "partial");
+        assert!(pane.stream_tail_open);
+        live.push_watch_line(chunk("-continued"));
+        assert_eq!(
+            live.runs_view_mut()
+                .unwrap()
+                .stream_pane
+                .stream_lines
+                .back()
+                .unwrap()
+                .text,
+            "partial-continued"
+        );
+        live.push_watch_line(frame(serde_json::json!({"type":"done", "text":"first\nsecond\npartial-continued", "summary":""})));
+        let pane = &live.runs_view_mut().unwrap().stream_pane;
+        assert_eq!(pane.log_lines().len(), 3);
+        assert_eq!(pane.stream_lines.back().unwrap().text, "── done");
+        live.seed_watch_lines(vec![chunk("discarded")], 0);
+        let pane = &live.runs_view_mut().unwrap().stream_pane;
+        assert!(pane.log_lines().is_empty());
+        assert_eq!(pane.streamed_agent_text, "discarded");
+    }
 
     /// Helper: write a single text line at a given row.
     use crate::tui::app::Target;
