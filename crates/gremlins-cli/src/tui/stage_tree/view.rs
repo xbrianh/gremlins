@@ -326,17 +326,27 @@ fn scroll_window(selected: usize, height: usize, len: usize) -> Range<usize> {
     start..start.saturating_add(height).min(len)
 }
 
+#[cfg(test)]
 pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+    render_window(area, buf, ctx, None);
+}
+
+pub(crate) fn render_window(
+    area: Rect,
+    buf: &mut Buffer,
+    ctx: &RenderContext,
+    preferred: Option<&[RowKey]>,
+) -> Vec<RowKey> {
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
             buf[(x, y)].reset();
         }
     }
     let Some(tree) = ctx.watch_tree else {
-        return;
+        return Vec::new();
     };
     if area.width == 0 || area.height == 0 {
-        return;
+        return Vec::new();
     }
     // Cached maxima include off-screen rows, keeping columns stable when scrolling.
     let columns = UsageColumns::new(
@@ -354,11 +364,24 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         ))
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
     }
-    let window = scroll_window(
-        tree.cursor_index(),
-        (area.height - header_height) as usize,
-        tree.rows.len(),
-    );
+    let height = (area.height - header_height) as usize;
+    let window = preferred
+        .and_then(|keys| {
+            let first = keys.first()?;
+            let start = tree.rows.iter().position(|row| &row.key == first)?;
+            let end = (start + height).min(tree.rows.len());
+            (keys.len() == end - start
+                && tree.rows[start..end]
+                    .iter()
+                    .map(|row| &row.key)
+                    .eq(keys.iter()))
+            .then_some(start..end)
+        })
+        .unwrap_or_else(|| scroll_window(tree.cursor_index(), height, tree.rows.len()));
+    let visible = tree.rows[window.clone()]
+        .iter()
+        .map(|row| row.key.clone())
+        .collect();
     for (y, index) in window.enumerate() {
         let row = &tree.rows[index];
         let display_name = tree.display_name(row);
@@ -388,6 +411,7 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
             buf,
         );
     }
+    visible
 }
 
 #[cfg(test)]
@@ -421,6 +445,112 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn window_tree() -> StageTree {
+        let mut tree = StageTree::new("root".into());
+        for i in 0..9 {
+            tree.rows
+                .push(stage(&i.to_string(), vec![i < 8], Status::Pending));
+        }
+        tree.cursor = tree.rows[7].key.clone();
+        tree
+    }
+
+    fn visible_keys(tree: &StageTree, area: Rect, preferred: Option<&[RowKey]>) -> Vec<RowKey> {
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(tree);
+        render_window(area, &mut Buffer::empty(area), &ctx, preferred)
+    }
+
+    #[test]
+    fn render_window_returns_five_painted_keys_and_matches_wrapper() {
+        let tree = window_tree();
+        let area = Rect::new(0, 0, 40, 6);
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        let mut buf = Buffer::empty(area);
+        let keys = render_window(area, &mut buf, &ctx, None);
+        assert_eq!(
+            keys,
+            tree.rows[3..8]
+                .iter()
+                .map(|row| row.key.clone())
+                .collect::<Vec<_>>()
+        );
+        let mut expected = Buffer::empty(area);
+        render(area, &mut expected, &ctx);
+        assert_eq!(buf, expected);
+        for (y, key) in keys.iter().enumerate() {
+            let RowKey::Stage(name) = key else {
+                panic!("expected stage key");
+            };
+            assert!(buffer_row(&buf, y as u16 + 1).contains(name));
+        }
+    }
+
+    #[test]
+    fn preferred_window_survives_cursor_h_then_l() {
+        let mut tree = window_tree();
+        let area = Rect::new(0, 0, 40, 6);
+        let keys = visible_keys(&tree, area, None);
+        // H and L select the first and last visible identities.
+        tree.cursor = keys.first().unwrap().clone();
+        assert_ne!(visible_keys(&tree, area, None), keys);
+        let after_h = visible_keys(&tree, area, Some(&keys));
+        assert_eq!(after_h, keys);
+        tree.cursor = after_h.last().unwrap().clone();
+        assert_eq!(visible_keys(&tree, area, Some(&after_h)), keys);
+    }
+
+    #[test]
+    fn render_window_handles_one_line_zero_area_and_no_tree() {
+        let tree = window_tree();
+        let area = Rect::new(0, 0, 40, 1);
+        assert_eq!(visible_keys(&tree, area, None), vec![tree.cursor.clone()]);
+        let preferred = vec![tree.rows[2].key.clone()];
+        assert_eq!(visible_keys(&tree, area, Some(&preferred)), preferred);
+        for area in [Rect::new(0, 0, 0, 6), Rect::new(0, 0, 40, 0)] {
+            assert!(visible_keys(&tree, area, Some(&preferred)).is_empty());
+        }
+        let app = App::new();
+        let ctx = render_context(&app, "0");
+        // Keep the dirty/clear assertion explicitly separate from zero-area cases.
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        buf.set_string(0, 0, "dirty", Style::default());
+        assert!(render_window(area, &mut buf, &ctx, Some(&preferred)).is_empty());
+        assert_eq!(buf, Buffer::empty(area));
+    }
+
+    #[test]
+    fn stale_preferred_windows_fall_back_to_normal_scroll() {
+        let mut tree = window_tree();
+        let area = Rect::new(0, 0, 40, 6);
+        let keys = visible_keys(&tree, area, None);
+        tree.cursor = tree.rows[1].key.clone();
+        let normal = visible_keys(&tree, area, None);
+        let mut missing = keys.clone();
+        missing[2] = RowKey::Stage("missing".into());
+        let mut reordered = keys.clone();
+        reordered.swap(1, 2);
+        for stale in [missing, reordered, keys[..4].to_vec(), Vec::new()] {
+            assert_eq!(visible_keys(&tree, area, Some(&stale)), normal);
+        }
+        let smaller = Rect::new(0, 0, 40, 5);
+        assert_eq!(
+            visible_keys(&tree, smaller, Some(&keys)),
+            visible_keys(&tree, smaller, None)
+        );
+        let tail: Vec<_> = tree.rows[8..].iter().map(|row| row.key.clone()).collect();
+        assert_eq!(visible_keys(&tree, area, Some(&tail)), tail);
+        tree.rows.push(stage("new", vec![false], Status::Pending));
+        assert_eq!(
+            visible_keys(&tree, area, Some(&tail)),
+            visible_keys(&tree, area, None)
+        );
     }
 
     #[test]

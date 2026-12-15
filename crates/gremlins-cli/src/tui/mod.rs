@@ -41,6 +41,8 @@ mod identity_tests;
 #[cfg(test)]
 mod task_tests;
 #[cfg(test)]
+mod watch_motion_tests;
+#[cfg(test)]
 mod watch_tree_tests;
 #[cfg(test)]
 mod watch_usage_tests;
@@ -810,6 +812,53 @@ fn abort_watch_follow(session: &Arc<DaemonSession>, handle: &mut Option<u64>) {
 }
 
 /// Route Watch navigation without changing run-selection semantics.
+fn watch_visible_motion(app: &App, key: &crossterm::event::KeyEvent) -> Option<char> {
+    use crossterm::event::KeyModifiers;
+    if app.screen != Screen::Runs
+        || app.history_search.is_some()
+        || !(key.modifiers - KeyModifiers::SHIFT).is_empty()
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(ch @ ('H' | 'M' | 'L')) => Some(ch),
+        _ => None,
+    }
+}
+
+/// Synchronous character dispatch shared by the event loop and routing tests.
+#[derive(Debug, PartialEq, Eq)]
+enum CharacterKeyAction {
+    Redraw,
+    WatchJump(char),
+    InputChanged,
+    Ignored,
+}
+
+fn dispatch_character_key(app: &mut App, key: &crossterm::event::KeyEvent) -> CharacterKeyAction {
+    use crossterm::event::KeyModifiers;
+    if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return CharacterKeyAction::Redraw;
+    }
+    if let Some(motion) = watch_visible_motion(app, key) {
+        return CharacterKeyAction::WatchJump(motion);
+    }
+    let KeyCode::Char(ch) = key.code else {
+        return CharacterKeyAction::Ignored;
+    };
+    if app.history_search.is_some() {
+        app.search_push_char(ch);
+    } else if app.screen.is_chat() {
+        app.insert_char(ch);
+        app.dismiss_completion();
+        // Typing a fresh character resets history navigation.
+        app.history_cursor = None;
+    } else {
+        return CharacterKeyAction::Ignored;
+    }
+    CharacterKeyAction::InputChanged
+}
+
 fn move_watch_cursor(app: &mut App, delta: i32) {
     app.watch_cursor_move(delta);
 }
@@ -1762,11 +1811,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 break;
                             }
                         }
-                        KeyCode::Char('l')
-                            if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
-                        {
-                            live_area.invalidate();
-                        }
                         KeyCode::Char('o')
                             if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
@@ -2303,12 +2347,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
+                            if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                             move_watch_cursor(&mut app, 1);
                         }
                         KeyCode::Char('k')
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
+                            if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                             move_watch_cursor(&mut app, -1);
                         }
                         KeyCode::Char('s')
@@ -2351,24 +2397,22 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":app.selected_target.to_string()}),
                                 SessionRequest::Resume { id: selected });
                         }
-                        KeyCode::Char(ch) => {
-                            if app.history_search.is_some() {
-                                app.search_push_char(ch);
-                                live_area.ensure_input_cursor_visible(
-                                    app.input_cursor,
-                                    app.input.text(),
-                                    app.width,
-                                );
-                            } else if app.screen.is_chat() {
-                                app.insert_char(ch);
-                                app.dismiss_completion();
-                                // Typing a fresh character resets history navigation.
-                                app.history_cursor = None;
-                                live_area.ensure_input_cursor_visible(
-                                    app.input_cursor,
-                                    app.input.text(),
-                                    app.width,
-                                );
+                        KeyCode::Char(_) => {
+                            match dispatch_character_key(&mut app, &key) {
+                                CharacterKeyAction::Redraw => live_area.invalidate(),
+                                CharacterKeyAction::WatchJump(motion) => {
+                                    if let Some(row) = live_area.runs_view_mut().and_then(|view| view.jump_target(motion)) {
+                                        app.watch_cursor_jump(row);
+                                    }
+                                }
+                                CharacterKeyAction::InputChanged => {
+                                    live_area.ensure_input_cursor_visible(
+                                        app.input_cursor,
+                                        app.input.text(),
+                                        app.width,
+                                    );
+                                }
+                                CharacterKeyAction::Ignored => {}
                             }
                         }
                         KeyCode::Up => {
@@ -2376,6 +2420,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             if app.screen == Screen::Runs {
+                                if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                                 move_watch_cursor(&mut app, -1);
                             } else if app.screen.is_chat() {
                                 if let Some(entry) = app.history_up().map(|s| s.to_string()) {
@@ -2395,6 +2440,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             if app.screen == Screen::Runs {
+                                if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                                 move_watch_cursor(&mut app, 1);
                             } else if app.screen.is_chat() && app.history_cursor.is_some() {
                                 let entry = app.history_down().unwrap_or("").to_string();

@@ -1028,11 +1028,31 @@ fn stream_invocation(value: &serde_json::Value) -> Option<StreamInvocation> {
     super::protocol::stream_identity_from_record(&record)
 }
 
+use super::app::WatchRow;
+
+#[derive(Default)]
+struct WatchViewport {
+    area: Option<Rect>,
+    visible: Vec<WatchRow>,
+    heights: Vec<usize>,
+    range: std::ops::Range<usize>,
+    pinned: bool,
+}
+
+impl WatchViewport {
+    fn reusable(&self, area: Rect, selected: Option<&WatchRow>) -> bool {
+        self.pinned
+            && self.area == Some(area)
+            && selected.is_some_and(|row| self.visible.contains(row))
+    }
+}
+
 /// Watch table in app-owned navigation order, with an optional inline stream.
 pub struct RunsView {
     pub(crate) watch_pending: bool,
     pub(crate) watch_execution: Option<LiveExecution>,
     stream_pane: StreamPane,
+    viewport: std::cell::RefCell<WatchViewport>,
 }
 
 use super::text::truncate_str;
@@ -1195,7 +1215,28 @@ impl RunsView {
             watch_pending: false,
             watch_execution: None,
             stream_pane: StreamPane::default(),
+            viewport: std::cell::RefCell::default(),
         }
+    }
+
+    pub fn jump_target(&mut self, key: char) -> Option<WatchRow> {
+        let viewport = self.viewport.get_mut();
+        let n = viewport.visible.len();
+        if n == 0 {
+            return None;
+        }
+        let index = match key {
+            'H' => 0,
+            'M' => (n - 1) / 2,
+            'L' => n - 1,
+            _ => return None,
+        };
+        viewport.pinned = true;
+        Some(viewport.visible[index].clone())
+    }
+
+    pub fn release_jump_window(&mut self) {
+        self.viewport.get_mut().pinned = false;
     }
 
     /// Append a line to the inline stream pane.
@@ -1279,7 +1320,49 @@ impl RunsView {
     }
 
     fn render_stage_tree(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
-        crate::tui::stage_tree::view::render(area, buf, ctx);
+        let mut viewport = self.viewport.borrow_mut();
+        let Some(tree) = ctx.watch_tree.filter(|_| area.width > 0 && area.height > 0) else {
+            *viewport = WatchViewport::default();
+            crate::tui::stage_tree::view::render_window(area, buf, ctx, None);
+            return;
+        };
+        let identity = |key| WatchRow::Tree {
+            run_id: tree.run_id.clone(),
+            key,
+        };
+        let reuse = viewport.reusable(area, Some(&identity(tree.cursor.clone())))
+            && viewport.visible.iter().all(|row| {
+                matches!(row,
+                WatchRow::Tree { run_id, .. } if run_id == &tree.run_id)
+            });
+        let preferred: Vec<_> = if reuse {
+            viewport
+                .visible
+                .iter()
+                .filter_map(|row| match row {
+                    WatchRow::Tree { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let visible = crate::tui::stage_tree::view::render_window(
+            area,
+            buf,
+            ctx,
+            reuse.then_some(preferred.as_slice()),
+        )
+        .into_iter()
+        .map(identity)
+        .collect();
+        let pinned = reuse && visible == viewport.visible;
+        *viewport = WatchViewport {
+            area: Some(area),
+            visible,
+            pinned,
+            ..Default::default()
+        };
     }
 
     fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
@@ -1289,6 +1372,7 @@ impl RunsView {
             }
         }
         if area.width == 0 || area.height == 0 {
+            *self.viewport.borrow_mut() = WatchViewport::default();
             return;
         }
 
@@ -1379,6 +1463,14 @@ impl RunsView {
             body_rows,
         );
         let rows = &ctx.watch_ids;
+        let selected = ctx.watch_selection.map(|id| WatchRow::List(id.to_owned()));
+        let mut viewport = self.viewport.borrow_mut();
+        let reuse = viewport.reusable(body_area, selected.as_ref())
+            && rows.get(viewport.range.clone()).is_some();
+        let mut next = WatchViewport {
+            area: Some(body_area),
+            ..Default::default()
+        };
         if rows.is_empty() {
             Paragraph::new(vec![Line::from(Span::styled(
                 "  no gremlins",
@@ -1386,7 +1478,7 @@ impl RunsView {
             ))])
             .wrap(Wrap { trim: false })
             .render(body_area, buf);
-        } else {
+        } else if body_rows > 0 {
             // Scroll a contiguous window of running rows so the highlighted
             // id stays visible even when the sorted list is taller than the
             // table body.
@@ -1397,47 +1489,107 @@ impl RunsView {
             let row_line = |id: &String| {
                 let selected = ctx.watch_selection == Some(id.as_str());
                 if let Some(invocation) = ctx.live_executions.get(id) {
-                    Self::invocation_row(invocation, selected)
-                } else if let Some(run) = ctx
-                    .active_runs
-                    .get(id)
-                    .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                {
-                    Self::run_row(id, run, selected, &widths)
+                    Some(Self::invocation_row(invocation, selected))
                 } else {
-                    Line::default()
+                    ctx.active_runs
+                        .get(id)
+                        .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
+                        .map(|run| Self::run_row(id, run, selected, &widths))
                 }
             };
-            let selected_line = row_line(&rows[selected_idx]);
-            let mut height = line_wrapped_height(&selected_line, area.width);
-            let visible_rows = body_rows as usize;
-            let mut lines = VecDeque::from([selected_line]);
-            // Find the earliest window containing the selection without
-            // formatting rows that cannot appear in this viewport.
-            for id in rows[..selected_idx].iter().rev() {
-                let line = row_line(id);
-                let rows = line_wrapped_height(&line, area.width);
-                if height + rows > visible_rows {
-                    break;
+            // Validate wrapping as well as identity before retaining a window.
+            let pinned_lines: Vec<_> = if reuse {
+                rows[viewport.range.clone()]
+                    .iter()
+                    .filter_map(row_line)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let pinned_heights: Vec<_> = pinned_lines
+                .iter()
+                .map(|line| line_wrapped_height(line, area.width))
+                .collect();
+            let pinned_ids: Vec<_> = if reuse {
+                rows[viewport.range.clone()]
+                    .iter()
+                    .filter(|id| {
+                        ctx.live_executions.contains_key(*id)
+                            || ctx.active_runs.contains_key(*id)
+                            || ctx.chat_run_id == Some(id.as_str())
+                    })
+                    .cloned()
+                    .map(WatchRow::List)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let reuse =
+                reuse && pinned_heights == viewport.heights && pinned_ids == viewport.visible;
+            let mut lines = VecDeque::new();
+            let mut start = selected_idx;
+            let mut end = selected_idx + 1;
+            if reuse {
+                start = viewport.range.start;
+                end = viewport.range.end;
+                lines.extend(pinned_lines);
+            } else {
+                let mut height = 0;
+                if let Some(line) = row_line(&rows[selected_idx]) {
+                    height = line_wrapped_height(&line, area.width);
+                    lines.push_back(line);
                 }
-                height += rows;
-                lines.push_front(line);
-            }
-            for id in &rows[selected_idx + 1..] {
-                let line = row_line(id);
-                let rows = line_wrapped_height(&line, area.width);
-                if height + rows > visible_rows {
-                    break;
+                // Count a partially clipped selection once, but never unknown IDs.
+                for index in (0..selected_idx).rev() {
+                    let Some(line) = row_line(&rows[index]) else {
+                        start = index;
+                        continue;
+                    };
+                    let h = line_wrapped_height(&line, area.width);
+                    if height + h > body_rows as usize {
+                        break;
+                    }
+                    start = index;
+                    height += h;
+                    lines.push_front(line);
                 }
-                height += rows;
-                lines.push_back(line);
+                for (index, id) in rows.iter().enumerate().skip(selected_idx + 1) {
+                    let Some(line) = row_line(id) else {
+                        end = index + 1;
+                        continue;
+                    };
+                    let h = line_wrapped_height(&line, area.width);
+                    if height + h > body_rows as usize {
+                        break;
+                    }
+                    end = index + 1;
+                    height += h;
+                    lines.push_back(line);
+                }
             }
+            next.range = start..end;
+            next.heights = lines
+                .iter()
+                .map(|line| line_wrapped_height(line, area.width))
+                .collect();
+            next.visible = rows[start..end]
+                .iter()
+                .filter(|id| {
+                    ctx.live_executions.contains_key(*id)
+                        || ctx.active_runs.contains_key(*id)
+                        || ctx.chat_run_id == Some(id.as_str())
+                })
+                .cloned()
+                .map(WatchRow::List)
+                .collect();
+            next.pinned = reuse;
 
             Paragraph::new(Vec::from(lines))
                 .wrap(Wrap { trim: false })
                 .render(body_area, buf);
         }
 
+        *viewport = next;
         if footer_rows > 0 {
             let footer_area = Rect::new(
                 area.x,
@@ -1627,6 +1779,7 @@ impl LiveAreaWidget for RunsView {
             }
         }
         if area.width == 0 || area.height == 0 {
+            *self.viewport.get_mut() = WatchViewport::default();
             return;
         }
 
@@ -1772,6 +1925,164 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("unrelated-run"), "{text}");
+        }
+    }
+
+    #[test]
+    fn watch_snapshot_table_jumps_retain_wrapped_invocation_window() {
+        let mut app = App::new();
+        for id in ["0", "a", "b", "c", "d", "e", "f"] {
+            app.active_runs.insert(id.into(), ActiveRun::new("running"));
+        }
+        app.live_executions.insert(
+            "c".into(),
+            LiveExecution {
+                run_id: "b".into(),
+                stage: "wrapped".into(),
+                stage_type: "exec".into(),
+                stage_run_id: "x".repeat(260),
+            },
+        );
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = ["0", "a", "b", "c", "d", "e", "f"]
+            .map(String::from)
+            .to_vec();
+        ctx.watch_selection = Some("d");
+        // Leave six body rows for three runs and the wrapped invocation.
+        let area = Rect::new(0, 0, 240, 10);
+        let mut buf = Buffer::empty(area);
+        let mut view = RunsView::new();
+        view.render_table(area, &mut buf, &ctx);
+        let expected: Vec<_> = ["a", "b", "c", "d"]
+            .map(|id| WatchRow::List(id.into()))
+            .to_vec();
+        assert_eq!(view.viewport.borrow().visible, expected);
+        for (key, id) in [('H', "a"), ('M', "b"), ('L', "d")] {
+            assert_eq!(view.jump_target(key), Some(WatchRow::List(id.into())));
+            ctx.watch_selection = Some(id);
+            view.render_table(area, &mut buf, &ctx);
+            assert_eq!(view.viewport.borrow().visible, expected);
+            assert!(view.viewport.borrow().pinned);
+        }
+        view.release_jump_window();
+        assert!(!view.viewport.borrow().pinned);
+        view.jump_target('H');
+        view.render_table(Rect::new(0, 0, 240, 8), &mut buf, &ctx);
+        assert!(!view.viewport.borrow().pinned);
+        assert_eq!(
+            view.viewport.borrow().visible,
+            vec![WatchRow::List("c".into()), WatchRow::List("d".into())]
+        );
+        assert_eq!(view.jump_target('H'), Some(WatchRow::List("c".into())));
+        assert_eq!(view.jump_target('M'), Some(WatchRow::List("c".into())));
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("d".into())));
+        view.render_table(Rect::new(0, 0, 240, 0), &mut buf, &ctx);
+        assert_eq!(view.jump_target('H'), None);
+        ctx.watch_ids.clear();
+        view.render_table(area, &mut buf, &ctx);
+        assert_eq!(view.jump_target('L'), None);
+    }
+
+    #[test]
+    fn watch_snapshot_clipping_unknown_rows_and_height_changes() {
+        let mut app = App::new();
+        app.live_executions.insert(
+            "inv".into(),
+            LiveExecution {
+                run_id: "root".into(),
+                stage: "stage".into(),
+                stage_type: "exec".into(),
+                stage_run_id: "x".repeat(700),
+            },
+        );
+        let mut view = RunsView::new();
+        let area = Rect::new(0, 0, 240, 5);
+        let mut buf = Buffer::empty(area);
+        {
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_ids = vec!["unknown".into(), "inv".into()];
+            ctx.watch_selection = Some("inv");
+            view.render_table(area, &mut buf, &ctx);
+            assert_eq!(
+                view.viewport.borrow().visible,
+                vec![WatchRow::List("inv".into())]
+            );
+            assert_eq!(view.jump_target('M'), Some(WatchRow::List("inv".into())));
+        }
+        app.live_executions.get_mut("inv").unwrap().stage_run_id = "short".into();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = vec!["unknown".into(), "inv".into()];
+        ctx.watch_selection = Some("inv");
+        view.render_table(area, &mut buf, &ctx);
+        assert!(!view.viewport.borrow().pinned);
+        view.render_table(Rect::new(0, 0, 240, 1), &mut buf, &ctx);
+        assert_eq!(view.jump_target('H'), None);
+        ctx.watch_ids = vec!["unknown".into()];
+        ctx.watch_selection = Some("unknown");
+        view.render_table(area, &mut buf, &ctx);
+        assert_eq!(view.jump_target('L'), None);
+    }
+
+    #[test]
+    fn watch_snapshot_tree_jumps_pin_both_pane_widths() {
+        use crate::tui::stage_tree::RowKey;
+        let app = App::new();
+        // Width one exercises the tree-only fallback; wide Watch splits tree/log.
+        for width in [1, 480] {
+            let mut tree = scrolling_tree();
+            let area = Rect::new(0, 0, width, 6);
+            tree.cursor = RowKey::Stage("stage7".into());
+            let mut buf = Buffer::empty(area);
+            let mut view = RunsView::new();
+            let paint = |view: &mut RunsView,
+                         tree: &crate::tui::stage_tree::StageTree,
+                         area,
+                         buf: &mut Buffer| {
+                let mut ctx = render_context(&app, "0");
+                ctx.watch_tree = Some(tree);
+                ctx.watch_following = Some("root");
+                view.render(area, buf, &ctx);
+            };
+            paint(&mut view, &tree, area, &mut buf);
+            let expected = view.viewport.borrow().visible.clone();
+            assert_eq!(expected.len(), 5);
+            assert_eq!(
+                expected,
+                (3..=7)
+                    .map(|index| WatchRow::Tree {
+                        run_id: "root".into(),
+                        key: RowKey::Stage(format!("stage{index}"))
+                    })
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                view.viewport.borrow().area,
+                Some(Rect::new(
+                    0,
+                    0,
+                    if width >= 2 { width / 2 } else { width },
+                    6
+                ))
+            );
+            for (key, index) in [('H', 0), ('M', 2), ('L', 4)] {
+                let target = view.jump_target(key).unwrap();
+                assert_eq!(target, expected[index]);
+                let WatchRow::Tree { run_id, key } = target else {
+                    panic!("not tree")
+                };
+                assert_eq!(run_id, "root");
+                tree.cursor = key;
+                paint(&mut view, &tree, area, &mut buf);
+                assert_eq!(view.viewport.borrow().visible, expected);
+            }
+            tree.cursor = RowKey::Stage("stage0".into());
+            paint(&mut view, &tree, area, &mut buf);
+            assert!(!view.viewport.borrow().pinned);
+            view.jump_target('H');
+            paint(&mut view, &tree, Rect::new(0, 0, area.width, 4), &mut buf);
+            assert!(!view.viewport.borrow().pinned);
+            paint(&mut view, &tree, Rect::new(0, 0, 0, 0), &mut buf);
+            assert_eq!(view.jump_target('M'), None);
         }
     }
 

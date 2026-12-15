@@ -61,6 +61,16 @@ fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
     ordered
 }
 
+/// Stable navigation identity shared by Watch state and its viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WatchRow {
+    List(String),
+    Tree {
+        run_id: String,
+        key: super::stage_tree::RowKey,
+    },
+}
+
 /// Application state for the TUI.
 ///
 /// Pure display state, no I/O and no widget ownership. Owned by the event
@@ -686,6 +696,24 @@ impl App {
         }
         if let Some(tree) = &mut self.watch_tree {
             tree.set_tries(tries.as_ref());
+        }
+    }
+
+    pub(super) fn watch_cursor_jump(&mut self, row: WatchRow) {
+        match row {
+            WatchRow::List(id) if self.watch_following.is_none() => {
+                if self.watch_ids().contains(&id) {
+                    self.watch_selection = Some(id);
+                }
+            }
+            WatchRow::Tree { run_id, key } if self.watch_following.as_ref() == Some(&run_id) => {
+                if let Some(tree) = &mut self.watch_tree {
+                    if tree.run_id == run_id && tree.rows.iter().any(|row| row.key == key) {
+                        tree.cursor = key;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
