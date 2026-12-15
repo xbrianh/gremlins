@@ -75,6 +75,14 @@ impl StateStore for MemoryStore {
     ) -> Result<(), StateError> {
         unreachable!("resume publication tests do not execute stages")
     }
+    async fn publish_branch_outputs(
+        &self,
+        _local: &dyn StateStore,
+        _branch_path: &[String],
+        _namespace: &str,
+    ) -> Result<(), StateError> {
+        unreachable!("resume publication tests do not execute stages")
+    }
     fn state_tree(&self) -> Map<String, Value> {
         self.0.lock().unwrap().state.clone()
     }

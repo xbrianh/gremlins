@@ -1,4 +1,4 @@
-//! Durable execution progress and primitive publication share one state snapshot.
+//! Durable execution progress and output publication share one state snapshot.
 use super::*;
 use crate::definition::ExecutorStage;
 
@@ -134,6 +134,35 @@ pub(super) async fn publish(
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
 ) -> Result<(), StateError> {
+    publish_outputs(store, local, cursor_path, cancellation, None).await
+}
+
+pub(super) async fn publish_branch(
+    store: &FileSystemStateStore,
+    local: &dyn StateStore,
+    branch_path: &[String],
+    namespace: &str,
+) -> Result<(), StateError> {
+    // Deliberate unlocked precheck: completed retries must not touch a local
+    // store that may already have been removed. A stale false may cause redundant
+    // staging (and source errors); publish_sync rechecks done under both locks.
+    if frame_mut(&mut store.state_tree(), branch_path)
+        .and_then(|frame| frame.get("done"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(());
+    }
+    publish_outputs(store, local, branch_path, None, Some(namespace.to_owned())).await
+}
+
+async fn publish_outputs(
+    store: &FileSystemStateStore,
+    local: &dyn StateStore,
+    cursor_path: &[String],
+    cancellation: Option<CancellationToken>,
+    namespace: Option<String>,
+) -> Result<(), StateError> {
     // Resolve sources before taking locks. The checkout remains alive until this
     // operation returns; its files are private and cannot change concurrently.
     let mut outputs = Vec::new();
@@ -158,6 +187,7 @@ pub(super) async fn publish(
             outputs,
             &cursor_path,
             cancellation,
+            namespace,
         )
     })
     .await
@@ -179,6 +209,7 @@ fn publish_sync(
     outputs: Vec<(String, String)>,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
+    namespace: Option<String>,
 ) -> Result<(), StateError> {
     check_cancel(&cancellation)?;
     std::fs::create_dir_all(store.artifact_dir())?;
@@ -203,6 +234,11 @@ fn publish_sync(
     }
     File::open(staging.path())?.sync_all()?;
     File::open(store.artifact_dir())?.sync_all()?;
+    check_cancel(&cancellation)?;
+
+    // Copy and sync even potentially colliding outputs before locking. This may
+    // waste staging I/O (or report a source error before discovering a collision),
+    // but large artifacts must not block unrelated registry/state writers.
     // All registry writers take locks in this order, entirely off the runtime.
     let rp = store.registry_path();
     if let Some(parent) = rp.parent() {
@@ -212,15 +248,46 @@ fn publish_sync(
     let sf = store.state_file();
     let _state_lock = acquire_lock(&sf)?;
     let mut state = read_json_map(&sf)?;
+    if namespace.is_some()
+        && frame_mut(&mut state, cursor_path)
+            .and_then(|frame| frame.get("done"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Ok(());
+    }
+    check_cancel(&cancellation)?;
     let mut registry: HashMap<String, String> = match std::fs::read(&rp) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
         Err(error) => return Err(error.into()),
     };
     merge_outputs(&state, &mut registry);
-    check_cancel(&cancellation)?;
-    for (key, source, _) in &staged {
-        if let Some(existing) = registry.get(key) {
+    let mut bindings = Vec::new();
+    for (key, source, destination) in staged {
+        let destination_key = match &namespace {
+            Some(prefix) => {
+                let bare = key.strip_prefix("artifact://").unwrap_or(&key);
+                format!("artifact://{prefix}/{bare}")
+            }
+            None => key.clone(),
+        };
+        if namespace.is_some() && registry.contains_key(&destination_key) {
+            continue;
+        }
+        if namespace.is_some() {
+            registry.insert(destination_key.clone(), destination.clone());
+            bindings.push((destination_key.clone(), source.clone(), destination.clone()));
+            if key != destination_key && !registry.contains_key(&key) {
+                registry.insert(key.clone(), destination.clone());
+                bindings.push((key, source, destination));
+            }
+        } else {
+            bindings.push((key, source, destination));
+        }
+    }
+    for (key, source, _) in &bindings {
+        if let Some(existing) = registry.get(key).filter(|_| namespace.is_none()) {
             return Err(StateError::Other(
                 DuplicateArtifact {
                     key: key.clone(),
@@ -236,7 +303,7 @@ fn publish_sync(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| StateError::Other("invalid published output map".into()))?;
-    for (key, _, destination) in staged {
+    for (key, _, destination) in bindings {
         published.insert(key, Value::String(destination));
     }
     complete_frame(&mut state, cursor_path);
@@ -274,6 +341,177 @@ mod tests {
         complete_frame(&mut state, &["branches".into(), "child".into()]);
         assert_eq!(state["cursor"]["branches"]["child"]["done"], true);
         assert!(state["cursor"]["branches"].get("child_index").is_none());
+    }
+
+    #[tokio::test]
+    async fn branch_publication_matches_join_collisions_and_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(&temp.path().join("main"));
+        let local = store(&temp.path().join("local"));
+        let path = vec!["branches".into(), "child".into()];
+        main.cursor_enter(
+            &[],
+            json!({"type":"parallel","branches":{
+                "child":{"type":"branch","done":false}
+            }}),
+        )
+        .unwrap();
+        main.commit("artifact://existing", "https://old-alias")
+            .await
+            .unwrap();
+        main.commit("artifact://child/skipped", "https://old-primary")
+            .await
+            .unwrap();
+        for key in ["fresh", "existing", "skipped"] {
+            local
+                .write_into_registry(&Uri::parse(&format!("artifact://{key}")).unwrap(), key)
+                .await
+                .unwrap();
+        }
+        main.publish_branch_outputs(&local, &path, "child")
+            .await
+            .unwrap();
+        let snapshot = main.state_tree();
+        assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
+        assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 3);
+        assert_eq!(
+            main.content("artifact://fresh", None).await.unwrap(),
+            "fresh"
+        );
+        assert_eq!(
+            main.content("artifact://child/fresh", None).await.unwrap(),
+            "fresh"
+        );
+        assert_eq!(
+            main.data_uri("artifact://existing").await.unwrap(),
+            "https://old-alias"
+        );
+        assert_eq!(
+            main.content("artifact://child/existing", None)
+                .await
+                .unwrap(),
+            "existing"
+        );
+        assert!(!main.is_registered("artifact://skipped").await);
+        assert_eq!(
+            main.data_uri("artifact://child/skipped").await.unwrap(),
+            "https://old-primary"
+        );
+        std::fs::remove_dir_all(local.root_dir()).unwrap();
+        main.publish_branch_outputs(&local, &path, "child")
+            .await
+            .unwrap();
+        assert_eq!(main.state_tree(), snapshot);
+        let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
+        assert_eq!(
+            reopened
+                .content("artifact://child/fresh", None)
+                .await
+                .unwrap(),
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn staging_precedes_locks_and_commit_rechecks_collisions_and_done() {
+        for (namespace, done) in [
+            (None, false),
+            (Some("branch"), false),
+            (Some("branch"), true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let main = store(&temp.path().join("main"));
+            main.cursor_enter(&[], json!({"type":"branch","done":false}))
+                .unwrap();
+            let source = temp.path().join("source");
+            std::fs::write(&source, "staged output").unwrap();
+            let lock = acquire_lock(&main.registry_path()).unwrap();
+            let root = main.root_dir().to_owned();
+            let worker = std::thread::spawn(move || {
+                publish_sync(
+                    &FileSystemStateStore::from_path(root),
+                    vec![(
+                        "artifact://key".into(),
+                        source.to_string_lossy().into_owned(),
+                    )],
+                    &[],
+                    None,
+                    namespace.map(str::to_owned),
+                )
+            });
+            // Holding the registry lock must not prevent artifact staging.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let staged = std::fs::read_dir(main.artifact_dir())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .any(|entry| {
+                        std::fs::read(entry.path().join("0"))
+                            .is_ok_and(|bytes| bytes == b"staged output")
+                    });
+                if staged {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "staging waited for registry lock"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if done {
+                complete(&main, &[]).unwrap();
+            } else {
+                let key = if namespace.is_some() {
+                    "artifact://branch/key"
+                } else {
+                    "artifact://key"
+                };
+                // Simulate a registry writer committing while staging was in flight.
+                std::fs::write(
+                    main.registry_path(),
+                    serde_json::to_vec(&json!({key: "https://winner"})).unwrap(),
+                )
+                .unwrap();
+            }
+            let before = main.state_tree();
+            drop(lock);
+            let result = worker.join().unwrap();
+            if namespace.is_none() {
+                assert!(result.is_err());
+                assert_eq!(main.state_tree(), before);
+            } else {
+                result.unwrap();
+                let snapshot = main.state_tree();
+                assert_eq!(snapshot["cursor"]["done"], true);
+                assert!(snapshot
+                    .get(OUTPUTS)
+                    .is_none_or(|outputs| outputs.as_object().unwrap().is_empty()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_copy_failure_preserves_outputs_and_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(&temp.path().join("main"));
+        let local = store(&temp.path().join("local"));
+        main.cursor_enter(&[], json!({"type":"branch","done":false}))
+            .unwrap();
+        local
+            .commit(
+                "artifact://missing",
+                temp.path().join("absent").to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let before = main.state_tree();
+        assert!(main
+            .publish_branch_outputs(&local, &[], "branch")
+            .await
+            .is_err());
+        assert_eq!(main.state_tree(), before);
+        assert!(main.keys().await.is_empty());
     }
 
     #[tokio::test]

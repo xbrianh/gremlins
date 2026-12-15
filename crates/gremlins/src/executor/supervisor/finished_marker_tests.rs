@@ -51,6 +51,16 @@ impl StateStore for CountingStore {
     ) -> Result<(), StateError> {
         self.inner.publish_stage_outputs(local, path).await
     }
+    async fn publish_branch_outputs(
+        &self,
+        local: &dyn StateStore,
+        branch_path: &[String],
+        namespace: &str,
+    ) -> Result<(), StateError> {
+        self.inner
+            .publish_branch_outputs(local, branch_path, namespace)
+            .await
+    }
     delegate!(inner, fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
     delegate!(inner, fn clear_stage_error(&self, attempt: &str));

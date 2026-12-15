@@ -323,7 +323,6 @@ async fn run_stage_scoped(
             run_parallel(
                 stage,
                 gremlin,
-                scope,
                 &stage_usage_path,
                 &cursor_path,
                 enc_model,
@@ -1744,25 +1743,18 @@ mod tests {
                 .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id))
                 .collect::<Vec<_>>()
         );
-        for iteration in 1..=2 {
-            let loop_scope = format!("1~poll~{iteration}");
-            let scope = stage_key(&loop_scope, &stage_key(&loop_scope, "fanout"));
-            assert!(
-                gremlin
-                    .state
-                    .is_registered(&format!("artifact://{scope}/done/tick"))
-                    .await
-            );
-            if iteration == 2 {
-                assert_eq!(
-                    gremlin.state.read_field("parallel_tries").unwrap(),
-                    serde_json::json!({"poll/fanout": {
-                        "scope": scope, "ordinal": 2, "group": "fanout",
-                        "attempt": gremlin.state.read_str("attempt").split("-resume-").next().unwrap()
-                    }})
-                );
-            }
-        }
+        let cursor = gremlin.state.read_field("cursor").unwrap();
+        assert_eq!(cursor["name"], "poll");
+        assert_eq!(cursor["type"], "sequence");
+        assert_eq!(cursor["iteration"], 2);
+        assert_eq!(cursor["done"], true);
+        assert!(cursor.get("child").is_none());
+        assert_eq!(
+            gremlin.state.read_field("parallel_tries").unwrap(),
+            serde_json::json!({"poll/fanout": {
+                "scope": "child", "ordinal": 2, "group": "fanout"
+            }})
+        );
     }
 
     fn parallel_child_starts(
@@ -1948,11 +1940,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_resume_reuses_attempt_so_parallel_done_markers_are_stable() {
-        // A parallel group with one successful child and one failing child.
-        // On the first run the group fails (ErrorPolicy::Any). On resume, the
-        // successful child must be skipped because its done marker persisted
-        // under the original (now-reused) attempt scope.
+    async fn run_resume_preserves_parallel_cursor_progress_and_child_identity() {
+        // Completed branches are skipped and unfinished branches retain their
+        // child identity on resume, independently of the stage attempt.
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         let state_dir = gremlin.state.state_dir().to_path_buf();
@@ -1981,19 +1971,25 @@ mod tests {
         );
         assert_eq!(state_after["status"], "stopped");
 
-        // Verify the successful child "good" is marked done.
-        let scope = stage_key("1", "group");
+        let cursor = &state_after["cursor"];
+        assert_eq!(cursor["name"], "group");
+        assert_eq!(cursor["type"], "parallel");
+        assert_eq!(cursor["done"], false);
+        assert_eq!(cursor["ordinal"], 1);
+        let branches = &cursor["branches"];
+        assert_eq!(branches.as_object().unwrap().len(), 2);
+        assert_eq!(branches["good"]["done"], true);
+        assert_eq!(
+            branches["good"]["cursor_run_id"],
+            format!("{}.group.1.good", gremlin.id)
+        );
+        assert_eq!(branches["bad"]["done"], false);
+        assert_eq!(branches["bad"]["cursor_run_id"], bad_id);
         assert_eq!(
             state_after["parallel_tries"],
             serde_json::json!({"group": {
-                "scope": scope, "ordinal": 1, "group": "group",
-                "attempt": first_attempt.split("-resume-").next().unwrap()
+                "scope": "", "ordinal": 1, "group": "group"
             }})
-        );
-        let good_done_uri = format!("artifact://{scope}/done/good");
-        assert!(
-            gremlin.state.is_registered(&good_done_uri).await,
-            "good child should be marked done at {good_done_uri}"
         );
 
         // Reset terminal state for resume.
@@ -2010,8 +2006,8 @@ mod tests {
             &Map::from_iter([("status".into(), Value::from("running"))]),
         );
 
-        // Resume: attempt is reused so "good" is skipped.
-        assert_stage_failed(gremlin.run(Some("group")).await, "bad");
+        // Resume the same structural occurrence: only "bad" runs again.
+        assert_stage_failed(gremlin.run(None).await, "bad");
         let events = drain_events(&mut event_rx);
         assert_eq!(
             parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
@@ -2030,37 +2026,35 @@ mod tests {
             "attempt was regenerated on resume: {first_attempt} vs {second_attempt}"
         );
 
-        // Good child's done marker must survive resume.
-        assert!(
-            gremlin.state.is_registered(&good_done_uri).await,
-            "good child done marker should survive resume at {good_done_uri}"
-        );
+        assert_eq!(state_final["cursor"], state_after["cursor"]);
 
-        // Start a fresh stage attempt without changing the top-level marker scope.
+        // A fresh attempt still resumes the same structural occurrence.
         gremlin.state.patch(
             &[],
             &[("attempt".into(), serde_json::json!(""))]
                 .into_iter()
                 .collect(),
         );
-        assert_stage_failed(gremlin.run(Some("group")).await, "bad");
+        assert_stage_failed(gremlin.run(None).await, "bad");
         let events = drain_events(&mut event_rx);
-        let fresh_bad_id = format!("{}.group.2.bad", gremlin.id);
+        let fresh_bad_id = bad_id;
         assert_eq!(
             parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
             vec![fresh_bad_id.clone()]
         );
         assert!(parallel_child_starts(&events, gremlin.id.as_str(), "good").is_empty());
-        assert_ne!(
+        assert_eq!(
             StateData::open(&fresh_bad_id).unwrap().state_dir(),
             bad_state_dir
         );
-        let fresh = gremlin.state.read_field("parallel_tries").unwrap();
         assert_eq!(
-            fresh["group"]["scope"],
-            state_after["parallel_tries"]["group"]["scope"]
+            gremlin.state.read_field("cursor").unwrap(),
+            state_after["cursor"]
         );
-        assert_eq!(fresh["group"]["ordinal"], 2);
+        assert_eq!(
+            gremlin.state.read_field("parallel_tries").unwrap(),
+            state_after["parallel_tries"]
+        );
     }
 
     #[tokio::test]

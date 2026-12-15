@@ -235,6 +235,15 @@ pub trait StateStore: Send + Sync + Debug {
         cursor_path: &[String],
     ) -> Result<(), StateError>;
 
+    /// Publish a branch's namespaced outputs and completion in one durable snapshot.
+    /// Existing bindings are preserved, including unprefixed join aliases.
+    async fn publish_branch_outputs(
+        &self,
+        local: &dyn StateStore,
+        branch_path: &[String],
+        namespace: &str,
+    ) -> Result<(), StateError>;
+
     /// Cancellable publication, compatible with existing backend implementations.
     async fn publish_stage_outputs_cancellable(
         &self,
@@ -1405,6 +1414,15 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
+    async fn publish_branch_outputs(
+        &self,
+        local: &dyn StateStore,
+        branch_path: &[String],
+        namespace: &str,
+    ) -> Result<(), StateError> {
+        progress::publish_branch(self, local, branch_path, namespace).await
+    }
+
     fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError> {
         progress::enter(self, path, frame)
     }
@@ -2257,6 +2275,16 @@ impl StateStore for ScopedFileSystemStateStore {
         cursor_path: &[String],
     ) -> Result<(), StateError> {
         self.inner.publish_stage_outputs(local, cursor_path).await
+    }
+    async fn publish_branch_outputs(
+        &self,
+        local: &dyn StateStore,
+        branch_path: &[String],
+        namespace: &str,
+    ) -> Result<(), StateError> {
+        self.inner
+            .publish_branch_outputs(local, branch_path, namespace)
+            .await
     }
     async fn publish_stage_outputs_cancellable(
         &self,
@@ -4602,6 +4630,14 @@ mod tests {
                 &self,
                 _local: &dyn StateStore,
                 _cursor_path: &[String],
+            ) -> Result<(), StateError> {
+                unreachable!("checkout stub does not execute stages")
+            }
+            async fn publish_branch_outputs(
+                &self,
+                _local: &dyn StateStore,
+                _branch_path: &[String],
+                _namespace: &str,
             ) -> Result<(), StateError> {
                 unreachable!("checkout stub does not execute stages")
             }

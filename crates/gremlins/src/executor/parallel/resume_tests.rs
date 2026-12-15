@@ -1,0 +1,282 @@
+//! Resume real supervised programs, including descendant and queued branches.
+use super::*;
+use crate::builders::artifacts::output;
+use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
+use crate::builders::exec::ExecBuilder;
+use crate::definition::StageSpec;
+use crate::executor::test_harness::{exec, GremlinBuilder};
+use serde_json::Value;
+use std::path::Path;
+use std::time::Duration;
+
+fn count(root: &Path, name: &str) -> usize {
+    std::fs::read_to_string(root.join(name))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn counted(root: &Path, name: &str) -> StageSpec {
+    exec(
+        name,
+        &format!("echo run >> '{}'", root.join(name).display()),
+    )
+}
+
+fn cursor(id: &str) -> Value {
+    Gremlin::from(id)
+        .unwrap()
+        .state
+        .read_field("cursor")
+        .unwrap()
+}
+
+async fn until(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("resume fixture did not reach durable barrier");
+}
+
+async fn regression(nested: bool) {
+    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build();
+    let root = sandbox.path();
+    let review = ExecBuilder::new("review")
+        .cmd(format!(
+            "echo run >> '{}'; printf approved > {{approval}}",
+            root.join("review").display()
+        ))
+        .output("approval", output("artifact://{loop_iter}/approved.txt"))
+        .build()
+        .unwrap();
+    let implementation = SequenceBuilder::new("implementation")
+        .skip_if_exists("artifact://{loop_iter}/approved.txt")
+        .stage(counted(root, "must_not_implement"))
+        .build()
+        .unwrap();
+    let done = ExecBuilder::new("done")
+        .cmd(format!(
+            "echo run >> '{}'; printf stable-done > {{result}}",
+            root.join("done").display()
+        ))
+        .output("result", output("artifact://{cwd}/{loop_iter}/done.txt"))
+        .build()
+        .unwrap();
+    let leaf = ExecBuilder::new("leaf")
+        .interpolate("approval", "content(\"artifact://1~rounds~1/approved.txt\")?")
+        .cmd(format!(
+            "test {{approval}} = approved || exit 23; echo run >> '{0}/leaf'; if test $(wc -l < '{0}/leaf') -ge 2; then while test ! -f '{0}/release'; do sleep 0.02; done; fi; printf stable-leaf > {{result}}", root.display()))
+        .output("result", output("artifact://{cwd}/{loop_iter}/leaf.txt"))
+        .build().unwrap();
+    let pending = if nested {
+        ParallelBuilder::new("inner")
+            .stage(counted(root, "inner_done"))
+            .stage(leaf)
+            .build()
+            .unwrap()
+    } else {
+        leaf
+    };
+    let slow = SequenceBuilder::new("slow")
+        .stage(counted(root, "prefix"))
+        .stage(pending)
+        .stage(counted(root, "branch_tail"))
+        .build()
+        .unwrap();
+    let mut fanout = ParallelBuilder::new("fanout").stage(done).stage(slow);
+    if !nested {
+        fanout = fanout.max_concurrent(1).stage(counted(root, "queued"));
+    }
+    let rounds = SequenceBuilder::new("rounds")
+        .max_iterations(2)
+        .stage(counted(root, "round_start"))
+        .stage(review)
+        .stage(implementation)
+        .stage(fanout.build().unwrap())
+        .stage(counted(root, "round_tail"))
+        .build()
+        .unwrap();
+    let program = SequenceBuilder::new("outer")
+        .stage(counted(root, "before"))
+        .stage(rounds)
+        .stage(counted(root, "parent_tail"))
+        .build()
+        .unwrap();
+    let definition = GremlinBuilder::new([program, counted(root, "top_tail")])
+        .at(seed.state.state_dir(), None, root.to_owned())
+        .definition;
+    // Fork gives the parent the same durable definition/context snapshot as its children.
+    let id = format!("{}.program", seed.id);
+    let mut parent = seed
+        .fork(
+            &id,
+            seed.id.as_str(),
+            "fixture",
+            "program",
+            None,
+            definition,
+            None,
+        )
+        .await
+        .unwrap();
+    parent.cancel_token = Some(crate::clients::CancelToken::new());
+    let registry = seed.runtime_config.registry.clone().unwrap();
+    let launched = registry.launch_child(parent).await;
+    until(|| {
+        assert_eq!(
+            launched.state_rx.borrow().status,
+            "running",
+            "parent stopped: {:?}",
+            Gremlin::from(&id).unwrap().state.store_ref().state_tree()
+        );
+        count(root, "leaf") == 2 && {
+            let frame = cursor(&id);
+            frame["child"]["child"]["branches"]["done"]["done"] == true
+                && (!nested
+                    || cursor(&format!("{id}.fanout.2.slow"))["child"]["branches"]["inner_done"]
+                        ["done"]
+                        == true)
+        }
+    })
+    .await;
+    registry.stop_and_reap(&id).await;
+    if nested {
+        registry
+            .stop_and_reap(&format!("{id}.fanout.2.slow.inner.1.leaf"))
+            .await;
+    }
+    registry.stop_and_reap(&format!("{id}.fanout.2.slow")).await;
+    drop(launched);
+
+    let before = cursor(&id);
+    assert_eq!(before["child"]["iteration"], 2);
+    let branches = &before["child"]["child"]["branches"];
+    let slow_id = branches["slow"]["cursor_run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(slow_id, format!("{id}.fanout.2.slow"));
+    assert_eq!(
+        branches["done"]["cursor_run_id"],
+        format!("{id}.fanout.2.done")
+    );
+    assert_eq!(cursor(&slow_id)["child_index"], 1);
+    if !nested {
+        assert_eq!(branches["queued"]["done"], false);
+        assert!(branches["queued"].get("cursor_run_id").is_none());
+        assert!(Gremlin::from(&format!("{id}.fanout.2.queued")).is_err());
+    }
+    for (name, expected) in [
+        ("before", 1),
+        ("round_start", 2),
+        ("review", 2),
+        ("done", 2),
+        ("prefix", 2),
+        ("leaf", 2),
+        ("branch_tail", 1),
+        ("round_tail", 1),
+        ("parent_tail", 0),
+        ("top_tail", 0),
+        ("must_not_implement", 0),
+    ] {
+        assert_eq!(count(root, name), expected, "before resume: {name}");
+    }
+    let mut resumed = Gremlin::from(&id).unwrap();
+    assert_eq!(resumed.state.read_field("cursor"), Some(before));
+    let artifact_key = |ordinal: usize, name: &str| {
+        let branch = if name == "done" { "done" } else { "slow" };
+        let mut child_id = format!("{id}.fanout.{ordinal}.{branch}");
+        if nested && name == "leaf" {
+            child_id.push_str(".inner.1.leaf");
+        }
+        let child = Gremlin::from(&child_id).unwrap();
+        format!("artifact://{}/1/{name}.txt", child.cwd().display())
+    };
+    for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
+        assert_eq!(
+            resumed
+                .state
+                .store_ref()
+                .content(&artifact_key(1, name), None)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    std::fs::write(root.join("release"), "go").unwrap();
+    resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
+    resumed.init_runtime(None).await.unwrap();
+    resumed.state.clear_finished().unwrap();
+    resumed.cancel_token = Some(crate::clients::CancelToken::new());
+    resumed.runtime_config.registry = Some(registry.clone());
+    let _finished = tokio::time::timeout(
+        Duration::from_secs(20),
+        registry.launch_child(resumed).await.gremlin_rx,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    until(|| Gremlin::from(&id).unwrap().exit_code() == Some(0)).await;
+    let finished = Gremlin::from(&id).unwrap();
+    assert_eq!(finished.exit_code(), Some(0));
+    for (name, expected) in [
+        ("before", 1),
+        ("round_start", 2),
+        ("review", 2),
+        ("done", 2),
+        ("prefix", 2),
+        ("leaf", 3),
+        ("branch_tail", 2),
+        ("round_tail", 2),
+        ("parent_tail", 1),
+        ("top_tail", 1),
+        ("must_not_implement", 0),
+    ] {
+        assert_eq!(count(root, name), expected, "after resume: {name}");
+    }
+    if nested {
+        assert_eq!(count(root, "inner_done"), 2);
+    } else {
+        assert_eq!(count(root, "queued"), 2);
+    }
+    for ordinal in [1, 2] {
+        let child = Gremlin::from(&format!("{id}.fanout.{ordinal}.slow")).unwrap();
+        assert_eq!(child.state.read_str("parallel_loop_iter"), "1");
+    }
+    for (key, expected) in [
+        ("artifact://1~rounds~1/approved.txt", "approved"),
+        ("artifact://1~rounds~2/approved.txt", "approved"),
+    ] {
+        assert_eq!(
+            finished.state.store_ref().content(key, None).await.unwrap(),
+            expected
+        );
+    }
+    for ordinal in [1, 2] {
+        for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
+            assert_eq!(
+                finished
+                    .state
+                    .store_ref()
+                    .content(&artifact_key(ordinal, name), None)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+    assert!(finished.state.read_field("cursor").is_none());
+}
+
+#[tokio::test]
+async fn round_two_nested_fanout_resumes_only_pending_leaf() {
+    regression(true).await;
+}
+
+#[tokio::test]
+async fn round_two_bounded_fanout_resumes_pending_and_unstarted_branches() {
+    regression(false).await;
+}

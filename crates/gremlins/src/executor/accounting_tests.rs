@@ -950,6 +950,15 @@ impl StateStore for LegacyStore {
         unreachable!("legacy recovery must not publish stage outputs")
     }
 
+    async fn publish_branch_outputs(
+        &self,
+        _local: &dyn StateStore,
+        _branch_path: &[String],
+        _namespace: &str,
+    ) -> Result<(), super::super::state::StateError> {
+        unreachable!("legacy recovery must not publish branch outputs")
+    }
+
     unused_store_methods! {
         fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), super::super::state::StateError>;
         fn cursor_complete(&self, path: &[String]) -> Result<(), super::super::state::StateError>;
