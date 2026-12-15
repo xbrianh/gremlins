@@ -113,6 +113,18 @@ impl Client {
         Self::from_uri(ModelURI::parse(spec)?)
     }
 
+    /// Replace only the request model, retaining the selected provider and options.
+    pub(crate) fn with_request_model(&self, model: Option<&str>) -> Result<Self, String> {
+        match model.filter(|model| !model.is_empty()) {
+            Some(model) => Self::new(
+                self.provider().to_string(),
+                model.to_string(),
+                self.extra_params().clone(),
+            ),
+            None => Ok(self.clone()),
+        }
+    }
+
     /// Run one task through this client's backend, building it if needed.
     /// Use [`InteractiveSession::unattached`] when no operator controls the run.
     pub async fn run(
@@ -120,8 +132,12 @@ impl Client {
         mut params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
-        params.event_model = Some(self.to_string());
-        let backend = self
+        let client = self
+            .with_request_model(params.model.as_deref())
+            .map_err(|message| ClientError::Runtime { message })?;
+        params.model = Some(client.model().to_string());
+        params.event_model = Some(client.to_string());
+        let backend = client
             .get_or_build_backend()
             .map_err(|message| ClientError::Runtime { message })?;
         backend.run(params, interactive).await

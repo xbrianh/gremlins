@@ -600,6 +600,158 @@ mod tests {
         }
     }
 
+    struct EffectiveIdentityBackend {
+        model: super::super::scripted::ScriptedModel,
+        effective_uri: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::clients::backend::Backend for EffectiveIdentityBackend {
+        async fn run(
+            &self,
+            params: crate::clients::backend::RunParams,
+            interactive: crate::clients::InteractiveSession,
+        ) -> Result<crate::clients::protocol::CompletedRun, crate::clients::backend::ClientError>
+        {
+            assert_eq!(params.model.as_deref(), Some(self.model()));
+            assert_eq!(
+                params.event_model.as_deref(),
+                Some(self.effective_uri.as_str())
+            );
+            let prompt = params.prompt.clone();
+            super::super::agent_loop::run_agent_loop(
+                self.model.clone().erase(),
+                &prompt,
+                super::super::run_context::RunContext::from_params(params),
+                crate::clients::cancel::CancelToken::new(),
+                super::super::agent_loop::loop_opts(None),
+                interactive,
+            )
+            .await
+        }
+
+        fn model(&self) -> &str {
+            "effective-request-model"
+        }
+    }
+
+    #[tokio::test]
+    async fn public_run_inherited_task_and_fork_emit_effective_override_identity() {
+        for kind in [TaskKind::Scout, TaskKind::Fork] {
+            assert_public_run_inherited_effective_identity(kind).await;
+        }
+    }
+
+    async fn assert_public_run_inherited_effective_identity(kind: TaskKind) {
+        use super::super::scripted::{named_mock, read_call, reply_turn, scripted_turn, task_call};
+        use crate::clients::backend::RunParams;
+        use crate::clients::client::{install_test_backend, Client};
+        use crate::clients::InteractiveSession;
+        use crate::events::EventKind;
+
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+        let run = format!(
+            "test.inherited-effective-identity.{kind}.{}",
+            NEXT_RUN.fetch_add(1, Ordering::Relaxed)
+        );
+        let launcher = Client::parse(&format!(
+            "openai/launcher-{run}?temperature=0.7,max_tokens=123"
+        ))
+        .unwrap();
+        let effective = Client::new(
+            launcher.provider().into(),
+            "effective-request-model".into(),
+            launcher.extra_params().clone(),
+        )
+        .unwrap();
+        let effective_uri = effective.to_string();
+        assert_ne!(launcher.to_string(), effective_uri);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input.txt"), "evidence").unwrap();
+        let model = named_mock(
+            "effective-request-model",
+            [
+                scripted_turn([task_call(
+                    "launch-child",
+                    &kind.to_string(),
+                    "read evidence",
+                )]),
+                scripted_turn([read_call("child-read", "input.txt")]),
+                reply_turn("child reply", "child finished"),
+                reply_turn("parent reply", "parent finished"),
+            ],
+        );
+        install_test_backend(
+            &effective_uri,
+            Arc::new(EffectiveIdentityBackend {
+                model: model.clone(),
+                effective_uri: effective_uri.clone(),
+            }),
+        );
+        let corr = CorrId::new()
+            .with_run(&run)
+            .with_stage("agent")
+            .with_stage_run_id("effective-execution");
+        let (_subscription, mut rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(corr.clone()))
+            .unwrap();
+        let mut params = RunParams::empty(corr.clone());
+        params.prompt = "delegate, then finish".into();
+        params.model = Some("effective-request-model".into());
+        // A stale supplied identity must not survive the public run boundary.
+        params.event_model = Some(launcher.to_string());
+        params.cwd = Some(dir.path().to_path_buf());
+        params.gremlin_id = Some(run);
+        params.idle_timeout = Some(5.0);
+        assert!(params.task_models.is_none());
+        let result = launcher
+            .run(params, InteractiveSession::unattached())
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(model.requests().len(), 4, "parent and child must both run");
+
+        let mut child_id = None;
+        let mut saw_stream = false;
+        let mut saw_complete = false;
+        let mut saw_read = false;
+        while let Ok(event) = rx.try_recv() {
+            let Some(task_id) = event.corr_id().task() else {
+                continue;
+            };
+            let expected_id = child_id.get_or_insert_with(|| task_id.to_owned());
+            assert_eq!(task_id, expected_id);
+            assert_eq!(
+                event.corr_id(),
+                &corr.clone().with_task(task_id).with_launch("launch-child")
+            );
+            assert_eq!(
+                event.context().model.as_deref(),
+                Some(effective_uri.as_str()),
+                "{event:?}"
+            );
+            assert_eq!(event.context().task_kind, Some(kind.to_string()));
+            match event.into_kind() {
+                EventKind::StreamChunk { text } => saw_stream |= text.contains("child reply"),
+                EventKind::TurnComplete { text, .. } => {
+                    saw_complete |= text.contains("child reply")
+                }
+                EventKind::ToolResult { id, .. } if id.ends_with(".child-read") => {
+                    assert!(!saw_read, "duplicate child Read result");
+                    saw_read = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(child_id.is_some(), "child events must be observable");
+        assert!(saw_stream, "child stream must carry effective identity");
+        assert!(
+            saw_complete,
+            "child completion must carry effective identity"
+        );
+        assert!(saw_read, "child tool result must carry effective identity");
+    }
+
     #[tokio::test]
     async fn unmapped_task_emits_inherited_launcher_uri() {
         for kind in [TaskKind::Scout, TaskKind::Implement, TaskKind::Fork] {

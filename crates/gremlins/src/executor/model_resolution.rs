@@ -1,16 +1,86 @@
 //! Stage model selection and client resolution.
 
+use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::client::{Client, ModelURI};
 use crate::definition::ExecutorStage;
-use crate::executor::gremlin::RuntimeConfig;
+use crate::executor::agent_runner::{agent_prepare_err, prepare_agent, AgentPrepared};
+use crate::executor::gremlin::{Gremlin, RuntimeConfig};
+use crate::executor::state::Checkout;
 use crate::executor::state::StateStore;
 use crate::executor::RunError;
 
+pub(crate) struct AgentClient {
+    pub(crate) client: Client,
+    pub(crate) preparation: Option<(AgentPrepared, Checkout)>,
+}
+
+impl From<Client> for AgentClient {
+    fn from(client: Client) -> Self {
+        Self {
+            client,
+            preparation: None,
+        }
+    }
+}
+
+impl Gremlin {
+    pub(crate) async fn resolve_agent_client(
+        &self,
+        stage: &ExecutorStage,
+        enclosing_model: Option<&ModelURI>,
+    ) -> Result<AgentClient, RunError> {
+        let client = self.resolve_client(stage, enclosing_model)?;
+        let ExecutorStage::Agent { stage: agent, .. } = stage else {
+            return Ok(client.into());
+        };
+        if self.runtime_config.resolved_model_selection.is_some()
+            || !agent
+                .options
+                .get("model")
+                .is_some_and(|model| model.is_string())
+        {
+            return Ok(client.into());
+        }
+        let framework_subs = self.framework_subs(&agent.name);
+        let checkout_keys = collect_checkout_keys(
+            self.state.store_ref(),
+            &agent.interpolation_map,
+            &agent.outputs_map,
+            &agent.options,
+            &self.loop_iter,
+            &framework_subs,
+        )
+        .await
+        .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
+        let checkout = self
+            .state
+            .checkout_registry(&checkout_keys)
+            .await
+            .map_err(|error| RunError::stage_failed(&agent.name, error))?;
+        let prepared = prepare_agent(
+            agent,
+            self.state.store_ref(),
+            checkout.store.as_ref(),
+            &self.loop_iter,
+            &framework_subs,
+        )
+        .await
+        .map_err(|error| agent_prepare_err(error, &agent.name))?;
+        let client = client
+            .with_request_model(prepared.model.as_deref())
+            .map_err(|error| RunError::stage_failed(&agent.name, error))?;
+        Ok(AgentClient {
+            client,
+            preparation: Some((prepared, checkout)),
+        })
+    }
+}
+
 /// Display the already-resolved client without resolving again before dispatch.
-pub(crate) fn stage_event_model(client: Option<&Result<Client, RunError>>) -> Option<String> {
+pub(crate) fn stage_event_model(client: Option<&Result<AgentClient, RunError>>) -> Option<String> {
     client
         .and_then(|result| result.as_ref().ok())
-        .map(ToString::to_string)
+        .map(|resolved| resolved.client.to_string())
 }
 
 /// Resolve a model using a resolved selection first, then the stage model,

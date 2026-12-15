@@ -928,23 +928,29 @@ pub(crate) async fn run_agent_loop_nested(
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
 ) -> Result<CompletedRun, ClientError> {
-    struct TaskTerminal {
+    struct TaskTerminal<'a> {
         route: Option<crate::events::EventRoute>,
+        cancel: &'a CancelToken,
     }
-    impl TaskTerminal {
+    impl TaskTerminal<'_> {
         fn finish(&mut self, outcome: crate::events::TaskOutcome) {
             if let Some(route) = self.route.take() {
                 route.emit(EventKind::TaskFinished { outcome });
             }
         }
     }
-    impl Drop for TaskTerminal {
+    impl Drop for TaskTerminal<'_> {
         fn drop(&mut self) {
-            self.finish(crate::events::TaskOutcome::Failed);
+            self.finish(if self.cancel.is_cancelled() {
+                crate::events::TaskOutcome::Cancelled
+            } else {
+                crate::events::TaskOutcome::Failed
+            });
         }
     }
     let mut terminal = TaskTerminal {
         route: Some(tool_ctx.route.clone()),
+        cancel,
     };
     let opts = LoopOpts {
         provider,

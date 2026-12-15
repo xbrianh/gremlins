@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::clients::client::{Client, ModelURI};
+use crate::clients::client::ModelURI;
 use crate::config;
 use crate::core::text::truncate;
 #[cfg(test)]
@@ -20,6 +20,7 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::gremlin::GremlinConfig;
 #[cfg(test)]
 use crate::executor::model_resolution::resolve_model_spec;
+use crate::executor::model_resolution::AgentClient;
 use crate::executor::parallel::run_parallel;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
@@ -52,7 +53,7 @@ pub(crate) async fn run_chat_stage_with_client(
     stage: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: StageInvocation,
-    client: Option<Result<Client, RunError>>,
+    client: Option<Result<AgentClient, RunError>>,
 ) -> Result<(), RunError> {
     run_stage_scoped(
         stage,
@@ -72,8 +73,15 @@ pub(crate) async fn run_chat_stage(
     gremlin: &mut Gremlin,
     invocation: StageInvocation,
 ) -> Result<(), RunError> {
-    let client = matches!(stage, ExecutorStage::Agent { .. })
-        .then(|| gremlin.resolve_client(stage, gremlin.enclosing_model.as_ref()));
+    let client = if matches!(stage, ExecutorStage::Agent { .. }) {
+        Some(
+            gremlin
+                .resolve_agent_client(stage, gremlin.enclosing_model.as_ref())
+                .await,
+        )
+    } else {
+        None
+    };
     run_chat_stage_with_client(stage, gremlin, invocation, client).await
 }
 
@@ -89,7 +97,7 @@ async fn run_stage_scoped(
     sequences: &[&str],
     enclosing_model: Option<&ModelURI>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
-    invocation: Option<(StageInvocation, Option<Result<Client, RunError>>)>,
+    invocation: Option<(StageInvocation, Option<Result<AgentClient, RunError>>)>,
 ) -> Result<(), RunError> {
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
@@ -119,8 +127,11 @@ async fn run_stage_scoped(
         None => {
             // Retain errors as well as successful selections: execution must not
             // retry resolution after the lifecycle identity has been announced.
-            let client = matches!(stage, ExecutorStage::Agent { .. })
-                .then(|| gremlin.resolve_client(stage, enc_model));
+            let client = if matches!(stage, ExecutorStage::Agent { .. }) {
+                Some(gremlin.resolve_agent_client(stage, enc_model).await)
+            } else {
+                None
+            };
             let model = super::model_resolution::stage_event_model(client.as_ref());
             let invocation = StageInvocation::new_with_model(
                 gremlin.id.as_str(),
@@ -162,7 +173,7 @@ async fn run_stage_scoped(
             let client = client.expect("agent selection was resolved");
             if client
                 .as_ref()
-                .is_ok_and(|client| client.provider() != "cmd")
+                .is_ok_and(|resolved| resolved.client.provider() != "cmd")
             {
                 gremlin.ensure_accounting()?;
             }

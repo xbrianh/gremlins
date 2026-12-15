@@ -343,8 +343,15 @@ async fn run_turn(
             .await;
         return;
     }
-    let client = matches!(stage, crate::definition::ExecutorStage::Agent { .. })
-        .then(|| gremlin.resolve_client(&stage, gremlin.enclosing_model.as_ref()));
+    let client = if matches!(stage, crate::definition::ExecutorStage::Agent { .. }) {
+        Some(
+            gremlin
+                .resolve_agent_client(&stage, gremlin.enclosing_model.as_ref())
+                .await,
+        )
+    } else {
+        None
+    };
     let model = crate::executor::model_resolution::stage_event_model(client.as_ref());
     let invocation = StageInvocation::new_with_model(
         id,

@@ -106,7 +106,7 @@ impl TurnRunner {
         stage: ExecutorStage,
         mut gremlin: Gremlin,
         invocation: StageInvocation,
-        client: Option<Result<crate::clients::client::Client, crate::executor::RunError>>,
+        client: Option<Result<crate::executor::model_resolution::AgentClient, RunError>>,
     ) {
         // Lossless/unbounded bookkeeping, independent of lossy display readers.
         // Subscribe before spawning so neither skills nor Done can be lost.

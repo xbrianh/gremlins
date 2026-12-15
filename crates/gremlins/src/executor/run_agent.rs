@@ -89,7 +89,7 @@ pub(crate) async fn run_agent(
     enclosing_model: Option<&ModelURI>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
-    let client = gremlin.resolve_client(node, enclosing_model);
+    let client = gremlin.resolve_agent_client(node, enclosing_model).await;
     run_agent_with_client(node, gremlin, invocation, client, enclosing_task_models).await
 }
 
@@ -97,7 +97,7 @@ pub(crate) async fn run_agent_with_client(
     node: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: &crate::executor::stage_boundary::StageInvocation,
-    client: Result<crate::clients::client::Client, RunError>,
+    client: Result<super::model_resolution::AgentClient, RunError>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
     let ExecutorStage::Agent {
@@ -144,6 +144,10 @@ pub(crate) async fn run_agent_with_client(
             return Err(error);
         }
     };
+    let super::model_resolution::AgentClient {
+        client,
+        preparation,
+    } = client;
     // Resolve the actual backend before preparing a session. Lookup failures
     // are real stage failures; don't silently publish a command-disabled
     // session and then retry backend selection inside Client::run.
@@ -175,35 +179,53 @@ pub(crate) async fn run_agent_with_client(
     let _attempt = gremlin.state.read_str("attempt");
     let loop_iter = gremlin.loop_iter.clone();
 
-    let checkout_keys = collect_checkout_keys(
-        gremlin.state.store_ref(),
-        &agent.interpolation_map,
-        &agent.outputs_map,
-        &agent.options,
-        &loop_iter,
-        &framework_subs,
-    )
-    .await
-    .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
+    let (
+        mut prepared,
+        Checkout {
+            store: local_registry,
+            artifact_dir,
+        },
+    ) = match preparation {
+        Some(preparation) => preparation,
+        None => {
+            let checkout_keys = collect_checkout_keys(
+                gremlin.state.store_ref(),
+                &agent.interpolation_map,
+                &agent.outputs_map,
+                &agent.options,
+                &loop_iter,
+                &framework_subs,
+            )
+            .await
+            .map_err(|error| RunError::artifact_resolution(error, &agent.name))?;
 
-    let Checkout {
-        store: local_registry,
-        artifact_dir,
-    } = gremlin
-        .state
-        .checkout_registry(&checkout_keys)
-        .await
-        .map_err(|error| stage_failed(&agent.name, error))?;
+            let Checkout {
+                store: local_registry,
+                artifact_dir,
+            } = gremlin
+                .state
+                .checkout_registry(&checkout_keys)
+                .await
+                .map_err(|error| stage_failed(&agent.name, error))?;
 
-    let mut prepared = prepare_agent(
-        agent,
-        gremlin.state.store_ref(),
-        local_registry.as_ref(),
-        &loop_iter,
-        &framework_subs,
-    )
-    .await
-    .map_err(|e| agent_prepare_err(e, &agent.name))?;
+            let prepared = prepare_agent(
+                agent,
+                gremlin.state.store_ref(),
+                local_registry.as_ref(),
+                &loop_iter,
+                &framework_subs,
+            )
+            .await
+            .map_err(|e| agent_prepare_err(e, &agent.name))?;
+            (
+                prepared,
+                Checkout {
+                    store: local_registry,
+                    artifact_dir,
+                },
+            )
+        }
+    };
 
     prepared.cwd = gremlin.cwd().to_string_lossy().into_owned();
     prepared.artifact_dir = artifact_dir.to_string_lossy().into_owned();
@@ -385,14 +407,7 @@ pub(crate) async fn run_agent_with_client(
         usage_history,
         prompt: prepared.user_prompt(),
         label: prepared.name.clone(),
-        model: if gremlin.runtime_config.resolved_model_selection.is_some() {
-            Some(client.model().to_string())
-        } else {
-            prepared
-                .model
-                .clone()
-                .or_else(|| Some(client.model().to_string()))
-        },
+        model: Some(client.model().to_string()),
         on_timeout_prompt: None,
         max_retries: 3,
         cwd: Some(gremlin.cwd()),
@@ -429,7 +444,7 @@ pub(crate) async fn run_agent_with_client(
     let route = EventRoute::new(
         corr_id.clone(),
         EventContext {
-            model: Some(effective_model.clone()),
+            model: Some(client.to_string()),
             task_kind: None,
         },
     );
@@ -1120,7 +1135,7 @@ mod tests {
             "cmd/lifecycle-log-context",
             usage_backend(UsageMode::Command(true), CmdOutcome::Success),
         );
-        let expected_model = fixture.gremlin.client.model().to_string();
+        let expected_model = fixture.gremlin.client.to_string();
         let (node, invocation) = fixture.stage(1, CHAT_A).await;
         within(
             15,
@@ -1234,6 +1249,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_interpolated_model_preserves_provider_params_and_event_identity() {
+        for case in ["interpolated", "empty", "replacement"] {
+            let base =
+                format!("anthropic/review-{case}-base?temperature=0.2,reasoning_effort=high");
+            let expected_spec = if case == "interpolated" {
+                "anthropic/review-effective?temperature=0.2,reasoning_effort=high".to_string()
+            } else {
+                base.clone()
+            };
+            let stage = AgentBuilder::new("review")
+                .prompt("review {variant}")
+                .option("variant", json!("review-effective"))
+                .option(
+                    "model",
+                    json!(if case == "empty" { "" } else { "{variant}" }),
+                )
+                .build()
+                .unwrap();
+            let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(&base).build());
+            clear_model_selection(&mut fixture.gremlin);
+            if case == "replacement" {
+                fixture.gremlin.runtime_config.resolved_model_selection =
+                    Some(ResolvedModelSelection {
+                        requested: "profile/review".into(),
+                        default_model: base.clone(),
+                        stage_models_exact: Default::default(),
+                        stage_models_prefix: Default::default(),
+                        task_models: None,
+                    });
+            }
+            install_backend(
+                &expected_spec,
+                usage_backend(UsageMode::Reported, CmdOutcome::Success),
+            );
+            let node = fixture.gremlin.definition.next_stage().await.unwrap();
+            crate::executor::run::run_stage(&node, &mut fixture.gremlin)
+                .await
+                .unwrap();
+            let expected = ModelURI::parse(&expected_spec).unwrap().to_string();
+            let events = fixture.rx.drain();
+            let boundaries: Vec<_> = events
+                .iter()
+                .filter(|event| matches!(event.kind(), EventKind::StageBoundary { .. }))
+                .collect();
+            assert_eq!(boundaries.len(), 2, "{case}");
+            assert_eq!(boundaries[0].corr_id(), boundaries[1].corr_id(), "{case}");
+            let logs: Vec<_> = events.iter().filter(|event| matches!(event.kind(), EventKind::LogLine { line, .. } if line.starts_with("agent:"))).collect();
+            assert_eq!(logs.len(), 2, "{case}");
+            for event in boundaries.iter().chain(logs.iter()) {
+                assert_eq!(
+                    event.context().model.as_deref(),
+                    Some(expected.as_str()),
+                    "{case}"
+                );
+                assert_eq!(
+                    event.corr_id().stage_run_id(),
+                    boundaries[0].corr_id().stage_run_id(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_preparation_is_captured_once_before_dispatch() {
+        let base = "anthropic/review-capture-base?temperature=0.3,reasoning_effort=high";
+        let effective = "anthropic/review-captured?temperature=0.3,reasoning_effort=high";
+        let stage = AgentBuilder::new("review-capture")
+            .prompt("review {variant}")
+            .option("variant", json!("review-captured"))
+            .option("model", json!("{variant}"))
+            .build()
+            .unwrap();
+        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build());
+        clear_model_selection(&mut fixture.gremlin);
+        let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
+        install_backend(effective, backend.clone());
+        let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let resolved = fixture
+            .gremlin
+            .resolve_agent_client(&node, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.client.to_string(),
+            ModelURI::parse(effective).unwrap().to_string()
+        );
+        let prepared = &resolved
+            .preparation
+            .as_ref()
+            .expect("override prepared before boundary")
+            .0;
+        assert_eq!(prepared.model.as_deref(), Some("review-captured"));
+        let invocation = StageInvocation::new_with_model(
+            fixture.gremlin.id.as_str(),
+            node.name(),
+            &node,
+            None,
+            fixture.gremlin.state.store_handle(),
+            Some(resolved.client.to_string()),
+        );
+        let ExecutorStage::Agent { stage, .. } = &mut node else {
+            unreachable!()
+        };
+        stage
+            .options
+            .insert("variant".into(), json!("changed-after-boundary"));
+        stage.prompts = vec!["changed prompt".into()];
+        fixture.gremlin.runtime_config.profile_stage_models_exact =
+            [(node.name().into(), "anthropic/not-announced".into())].into();
+        assert!(run_agent_with_client(
+            &node,
+            &mut fixture.gremlin,
+            &invocation,
+            Ok(resolved),
+            None
+        )
+        .await
+        .is_err());
+        let captured = backend.captured.lock().unwrap();
+        let params = captured.as_ref().expect("installed backend dispatched");
+        assert_eq!(params.model.as_deref(), Some("review-captured"));
+        assert_eq!(
+            params.event_model.as_deref(),
+            Some(ModelURI::parse(effective).unwrap().to_string().as_str())
+        );
+        assert!(params.prompt.contains("review review-captured"));
+        assert!(!params.prompt.contains("changed"));
+    }
+
+    #[tokio::test]
     async fn announced_client_survives_selection_changes_before_dispatch() {
         let spec = "cmd/announced-client?temperature=0.2";
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
@@ -1244,8 +1390,8 @@ mod tests {
             usage_backend(UsageMode::Command(true), CmdOutcome::Success),
         );
         let node = fixture.gremlin.definition.next_stage().await.unwrap();
-        let client = fixture.gremlin.resolve_client(&node, None);
-        let expected = client.as_ref().unwrap().to_string();
+        let client = fixture.gremlin.resolve_agent_client(&node, None).await;
+        let expected = client.as_ref().unwrap().client.to_string();
         let invocation = crate::executor::stage_boundary::StageInvocation::new_with_model(
             fixture.gremlin.id.as_str(),
             node.name(),
@@ -1717,7 +1863,7 @@ mod tests {
                 task_models: None,
             });
         let backend = usage_backend(UsageMode::Capture, CmdOutcome::Success);
-        let spec = format!("cmd/{}", replacement.unwrap_or("run-agent-old-default"));
+        let spec = format!("cmd/{}", replacement.unwrap_or("old-prepared-model"));
         install_test_backend(&spec, backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();
         let invocation = StageInvocation::enter(

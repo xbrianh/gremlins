@@ -118,6 +118,74 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
 }
 
 #[tokio::test]
+async fn dropped_nested_loop_reports_cancellation_only_when_parent_cancelled() {
+    use crate::clients::agent::scripted::{Scripted, Step};
+    use crate::events::TaskOutcome;
+    use tokio::sync::Notify;
+
+    for expected in [TaskOutcome::Cancelled, TaskOutcome::Failed] {
+        let run = uuid::Uuid::new_v4().to_string();
+        let (_subscription, mut events) = crate::events::subscribe_run(&run);
+        let mut runtime = test_tool_ctx();
+        runtime.route.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage("plan.agent")
+            .with_task("child")
+            .with_launch("launch");
+        runtime.route.context.model = Some("child-model".into());
+        let cancel = CancelToken::new();
+        let started = Arc::new(Notify::new());
+        let model = Scripted::steps([vec![Step::WaitBeforeOpen {
+            started: started.clone(),
+            release: Arc::new(Notify::new()),
+        }]])
+        .erase("child-model");
+        let mut future = Box::pin(run_agent_loop_nested(
+            model,
+            "",
+            "work",
+            None,
+            &runtime,
+            &cancel,
+            None,
+            "child",
+            5.0,
+            2,
+            0,
+            None,
+            None,
+            None,
+            false,
+            crate::conversation::new_blank_conversation("hi", false, None),
+        ));
+        assert!(futures::poll!(future.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("nested loop must reach the pending model request");
+        assert!(!crate::test_support::drain_events(&mut events)
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::TaskFinished { .. })));
+        if expected == TaskOutcome::Cancelled {
+            cancel.cancel();
+        }
+        // Drop without another poll, as when the parent's cancellation arm wins.
+        drop(future);
+        let events = crate::test_support::drain_events(&mut events);
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::TaskFinished { .. }))
+            .collect();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].corr_id(), &runtime.route.corr_id);
+        assert_eq!(terminal[0].context(), &runtime.route.context);
+        assert!(matches!(
+            terminal[0].kind(),
+            EventKind::TaskFinished { outcome } if *outcome == expected
+        ));
+    }
+}
+
+#[tokio::test]
 async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("evidence.txt");

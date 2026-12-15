@@ -131,7 +131,8 @@ impl WatchLog {
                 row: tree.cursor.clone(),
             })
         });
-        if self.selection == selection {
+        let body_height = super::screen_app::watch_body_height(live, app);
+        if self.selection == selection && (selection.is_none() || body_height <= self.body_height) {
             return;
         }
         self.restart(selection, sender, live, app);
@@ -709,6 +710,52 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_body_growth_reloads_unchanged_selection() {
+        sandbox("sandbox_body_growth_reloads_unchanged_selection", || {
+            let rows: Vec<_> = (0..100).map(|i| format!("row-{i:03}")).collect();
+            log_fixture(&[chunk(&rows.join("\n"))]);
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (app, _) = fixture();
+                let mut live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
+                live.show_runs();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let mut watch = WatchLog::default();
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(first, &mut live);
+                let small_height = watch.body_height;
+                let generation = watch.generation;
+                assert!(small_height > 0);
+                live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                live.show_runs();
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert!(watch.body_height > small_height);
+                assert!(watch.generation > generation);
+                let expanded_height = watch.body_height;
+                let expanded = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(expanded, &mut live);
+                let painted = rendered(&app, &mut live);
+                for row in &rows[rows.len() - expanded_height..] {
+                    assert!(painted.contains(row), "missing {row}: {painted}");
+                }
+                let generation = watch.generation;
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
+                live.show_runs();
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert_eq!(watch.generation, generation);
+                assert!(rx.try_recv().is_err());
+            });
+        });
+    }
+
+    #[test]
     fn sandbox_small_body_seeds_exact_formatted_rows_chronologically() {
         sandbox(
             "sandbox_small_body_seeds_exact_formatted_rows_chronologically",
@@ -874,7 +921,7 @@ mod tests {
                 assert_eq!(rendered(&app, &mut live), painted);
                 assert!(watch.follow.is_some());
                 let height = watch.body_height;
-                // Unchanged selection (including a layout change) does not reload.
+                // A layout change that does not grow the body does not reload.
                 app.watch_follow_error = Some("layout change".into());
                 watch.reconcile(&app, Some(7), &tx, &mut live);
                 assert_eq!(watch.body_height, height);
