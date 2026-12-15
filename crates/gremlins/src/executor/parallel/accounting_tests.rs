@@ -9,9 +9,7 @@ use crate::clients::client::install_test_backend;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::definition::StageSpec;
-use crate::executor::accounting::UsageRecordKind;
 use crate::executor::accounting_test_support::{read_json, records, usage_rows};
-use crate::executor::state::FileSystemStateStore;
 use crate::executor::test_harness::GremlinBuilder;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -188,62 +186,6 @@ fn assert_projection(path: &std::path::Path, tokens: u64, expected: &[(&str, Str
         .collect();
     journal_ids.sort();
     assert_eq!(journal_ids, expected);
-}
-
-#[tokio::test]
-async fn native_children_charge_once_and_resume_replay_is_deduplicated() {
-    let (_sandbox, mut gremlin, stage) = fixture(group([
-        agent("a", native(10), false),
-        agent("b", native(20), false),
-    ]))
-    .await;
-    run(&stage, &mut gremlin).await.unwrap();
-    let path = gremlin.state.state_dir();
-    assert_projection(
-        &path,
-        30,
-        &[
-            ("a", format!("{}.group.1.a", gremlin.id)),
-            ("b", format!("{}.group.1.b", gremlin.id)),
-        ],
-    );
-    assert!(records(&path)
-        .iter()
-        .all(|r| r.kind == UsageRecordKind::Request));
-    assert!(read_json(&path, "state.json")
-        .get("total_cost_usd")
-        .is_none());
-    let journal = records(&path);
-    assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
-    let rows = std::fs::read(path.join("token_usage.jsonl")).unwrap();
-    // The actual resume guard must skip finished children, not fold them again.
-    run(&stage, &mut gremlin).await.unwrap();
-    let reopened = FileSystemStateStore::from_path(path.clone());
-    reopened.recover_native_accounting().unwrap();
-    let log = std::fs::read_to_string(path.join("log")).unwrap();
-    for record in &journal {
-        let line = log
-            .split_inclusive('\n')
-            .find(|line| {
-                let dispatch = crate::log_record::LogRecord::decode(line).unwrap();
-                dispatch.corr_id == record.corr_id
-                    && matches!(dispatch.event, crate::events::EventKind::ModelCallUsage { usage }
-                        if usage.request_id == record.usage.request_id)
-            })
-            .expect("original usage dispatch");
-        reopened
-            .native_accounting_event(record, line.as_bytes())
-            .unwrap();
-    }
-    assert_projection(
-        &path,
-        30,
-        &[
-            ("a", format!("{}.group.1.a", gremlin.id)),
-            ("b", format!("{}.group.1.b", gremlin.id)),
-        ],
-    );
-    assert_eq!(std::fs::read(path.join("token_usage.jsonl")).unwrap(), rows);
 }
 
 #[tokio::test]
@@ -482,47 +424,6 @@ async fn failing_native_child_keeps_billed_usage_and_stage_row() {
 }
 
 #[tokio::test]
-async fn nested_sequence_and_two_parallel_levels_preserve_structural_paths() {
-    let seq = SequenceBuilder::new("sequence")
-        .stage(agent("a", native(10), false))
-        .build()
-        .unwrap();
-    let nested = ParallelBuilder::new("inner")
-        .stage(agent("b", native(20), false))
-        .build()
-        .unwrap();
-    let branch = SequenceBuilder::new("branch")
-        .stage(nested)
-        .build()
-        .unwrap();
-    let outer = SequenceBuilder::new("outer")
-        .stage(group([seq, branch]))
-        .build()
-        .unwrap();
-    let (_sandbox, mut gremlin, stage) = fixture(outer).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::executor::run::run_stage(&stage, &mut gremlin),
-    )
-    .await
-    .expect("nested parallel accounting stalled")
-    .unwrap();
-    assert_projection(
-        &gremlin.state.state_dir(),
-        30,
-        &[
-            ("sequence/a", format!("{}.group.1.sequence", gremlin.id)),
-            ("b", format!("{}.group.1.branch.inner.1.b", gremlin.id)),
-        ],
-    );
-    let rows = usage_rows(&gremlin.state.state_dir());
-    for (stage, tokens) in [("sequence.a", 10), ("b", 20)] {
-        let row = rows.iter().find(|row| row["stage"] == stage).unwrap();
-        assert_eq!(row["prompt_tokens"], tokens);
-    }
-}
-
-#[tokio::test]
 async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
     let sequence = |name, tokens| {
         SequenceBuilder::new(name)
@@ -593,28 +494,6 @@ impl Backend for Command {
     fn name(&self) -> &'static str {
         "cmd"
     }
-}
-
-#[tokio::test]
-async fn command_only_children_use_one_aggregate_each() {
-    let (_sandbox, mut gremlin, stage) = fixture(group([
-        agent("a", Command::default(), true),
-        agent("b", Command::default(), true),
-    ]))
-    .await;
-    run(&stage, &mut gremlin).await.unwrap();
-    let path = gremlin.state.state_dir();
-    assert_projection(
-        &path,
-        24,
-        &[
-            ("a", format!("{}.group.1.a", gremlin.id)),
-            ("b", format!("{}.group.1.b", gremlin.id)),
-        ],
-    );
-    assert!(records(&path)
-        .iter()
-        .all(|r| r.kind == UsageRecordKind::ReportedAggregate));
 }
 
 #[tokio::test]

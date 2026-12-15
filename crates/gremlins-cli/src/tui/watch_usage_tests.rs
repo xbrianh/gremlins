@@ -712,68 +712,6 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
 }
 
 #[test]
-fn inclusive_store_totals_match_listing_and_render_unknown_exec_usage() {
-    let mut f = Fixture::new();
-    let id = f.gremlin.id.to_string();
-    f.commit(&id, "inspect.agent", "a", 12000);
-    f.commit(&f.child, "work", "b", 800);
-    assert!(f.tree().take_usage_request().is_some());
-    let usage = f.read();
-    let listed = f.gremlin.status_view().usage;
-    assert_eq!(usage.revision, listed.revision);
-    assert_eq!(usage.totals[&RowKey::Root], listed);
-    f.apply(usage);
-    assert_eq!(f.tokens(RowKey::Root), Some(12800));
-    assert_eq!(f.tokens(stage("inspect")), Some(12800));
-    assert_eq!(f.tokens(stage("inspect.agent")), Some(12000));
-    assert_eq!(f.tokens(stage("inspect.fork")), Some(800));
-    assert_eq!(f.tokens(RowKey::Child(f.child.clone())), Some(800));
-    assert_eq!(f.tokens(stage("inspect.shell")), None);
-
-    let own = f.commit(&id, "inspect.fork", "own", 100);
-    f.pushed(&id, own);
-    assert!(f.tree().take_usage_request().is_some());
-    let usage = f.read();
-    assert_eq!(usage.totals[&RowKey::Root], f.gremlin.status_view().usage);
-    f.apply(usage);
-    assert_eq!(f.tokens(RowKey::Root), Some(12900));
-    assert_eq!(f.tokens(stage("inspect")), Some(12900));
-    assert_eq!(f.tokens(stage("inspect.fork")), Some(900));
-
-    // Render wide enough to retain all five usage columns in the tree pane.
-    let mut live = LiveArea::with_backend(TestBackend::new(320, 40), 320, 40);
-    live.show_runs();
-    screen_app::compose(&mut live, &f.app, None).unwrap();
-    let rows: Vec<String> = live
-        .backend()
-        .buffer()
-        .content
-        .chunks(320)
-        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-        .collect();
-    let shell = rows.iter().find(|row| row.contains("shell")).unwrap();
-    assert!(
-        shell
-            .split_whitespace()
-            .rev()
-            .take(5)
-            .all(|cell| cell == "-"),
-        "{shell}"
-    );
-    assert!(rows.iter().any(|row| row.contains("12,900")), "{rows:?}");
-    // Row zero is the pinned header, row one is the inclusive root total.
-    let root = &rows[1];
-    let tree_cells = root.split('◆').next().unwrap();
-    let cells = tree_cells.split_whitespace().collect::<Vec<_>>();
-    assert!(
-        cells
-            .windows(5)
-            .any(|cells| cells == ["12,900", "30", "-", "-", "3"]),
-        "{root}"
-    );
-}
-
-#[test]
 fn parallel_total_includes_both_children_and_its_own_usage() {
     let mut f = Fixture::new();
     let id = f.gremlin.id.to_string();

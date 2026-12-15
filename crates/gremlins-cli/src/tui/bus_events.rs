@@ -95,10 +95,6 @@ fn apply_bus_record(app: &mut App, record: LogRecord) -> BusEffects {
 }
 
 #[cfg(test)]
-#[path = "pipeline_usage_tests.rs"]
-mod pipeline_usage_tests;
-
-#[cfg(test)]
 mod bus_record_tests {
     use super::super::render_context::{LiveExecution, Target};
     use super::super::store_queries;

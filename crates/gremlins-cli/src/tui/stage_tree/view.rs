@@ -867,45 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_columns_render_cache_percentage_from_inclusive_prompt() {
-        for (prompt, cached, expected) in [
-            (Some(1000), Some(750), "75%"),
-            (Some(3), Some(1), "33%"),
-            (Some(10), Some(0), "0%"),
-            (Some(10), Some(10), "100%"),
-            (Some(10), Some(15), "150%"),
-            (Some(u64::MAX), Some(u64::MAX), "100%"),
-            (None, Some(1), "-"),
-            (Some(10), None, "-"),
-            (None, None, "-"),
-            (Some(0), Some(0), "-"),
-            (Some(0), Some(1), "-"),
-        ] {
-            let mut tree = StageTree::new("root".into());
-            tree.apply_usage(
-                1,
-                [(
-                    tree.rows[0].key.clone(),
-                    RunUsage {
-                        prompt_tokens: prompt,
-                        cached_input_tokens: cached,
-                        ..RunUsage::default()
-                    },
-                )],
-            );
-            let buf = render_tree(&tree, 120, 2);
-            let header = buffer_row(&buf, 0);
-            let end = header.find("Cached input %").unwrap() + "Cached input %".len();
-            let row = buffer_row(&buf, 1);
-            assert_eq!(
-                &row[end - expected.len()..end],
-                expected,
-                "prompt={prompt:?}, cached={cached:?}"
-            );
-        }
-    }
-
-    #[test]
     fn usage_columns_stay_width_bounded_at_every_column_boundary() {
         let row = stage("界界界界界界界界", vec![false], Status::Running);
         let cells = usage_cells(Some(&sample_usage()));

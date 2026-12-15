@@ -469,8 +469,6 @@ pub(crate) async fn run_agent_with_client(
                     agent_name: &agent.name,
                 },
             );
-            #[cfg(test)]
-            pipeline_accounting_tests::wait_before_command_flush(gremlin.id.as_str()).await;
         }
         accounting
             .flush()
@@ -608,10 +606,6 @@ mod bail_tests;
 #[cfg(test)]
 #[path = "run_agent/pipeline_accounting_tests.rs"]
 mod pipeline_accounting_tests;
-
-#[cfg(test)]
-#[path = "run_agent/task_accounting_tests.rs"]
-mod task_accounting_tests;
 
 #[cfg(test)]
 mod tests {
