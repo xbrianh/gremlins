@@ -126,13 +126,15 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
             if *active { "started" } else { "ended" }
         )),
         EventKind::Bail { reason } => Owned(format!("bail: {reason}")),
-        EventKind::Ended { .. } => return None,
+        EventKind::TaskFinished { .. } | EventKind::Ended { .. } => return None,
         EventKind::SkillLoaded { name } => Owned(format!("skill loaded: {name}")),
         EventKind::OperatorMessage { text } => Owned(format!("operator: {text}")),
         EventKind::Error { message, .. } => Owned(format!("error: {message}")),
         EventKind::SystemWarning { message, .. } => Owned(format!("warning: {message}")),
         EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }
+        | EventKind::ReportedAggregate { .. }
+        | EventKind::UsageCommitted { .. }
         | EventKind::TurnStarted { .. }
         | EventKind::StreamChunk { .. }
         | EventKind::ReasoningChunk { .. }
@@ -366,11 +368,11 @@ mod tests {
                 Some("→ build/test"),
             ),
             (
-                serde_json::json!({"type":"stage_boundary","stage":"build","stage_type":"exec","active":true}),
+                serde_json::json!({"type":"stage_boundary","stage_run_id":"1","stage":"build","stage_type":"exec","active":true}),
                 Some("stage build (exec) started"),
             ),
             (
-                serde_json::json!({"type":"stage_boundary","stage":"build","stage_type":"exec","active":false}),
+                serde_json::json!({"type":"stage_boundary","stage_run_id":"1","stage":"build","stage_type":"exec","active":false}),
                 Some("stage build (exec) ended"),
             ),
             (
@@ -411,6 +413,10 @@ mod tests {
                 None,
             ),
             (serde_json::json!({"type":"stream_reset"}), None),
+            (
+                serde_json::json!({"type":"usage_committed","revision":1,"usage":{"revision":1}}),
+                None,
+            ),
         ];
         for (value, expected) in cases {
             let record = display_record(serde_json::from_value(value.clone()).unwrap());
@@ -435,12 +441,12 @@ mod tests {
                 "{value}"
             );
         }
-        let record = display_record(EventKind::TokenUsage {
-            usage: serde_json::from_value(serde_json::json!({"turns": 0})).unwrap(),
-            cost_usd: None,
-            last_prompt_tokens: None,
-            last_cached_input_tokens: None,
-        });
+        let record = display_record(
+            serde_json::from_str(
+                r#"{"type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":7}"#,
+            )
+            .unwrap(),
+        );
         assert!(record.render_text("owner").is_empty());
         let record = display_record(
             serde_json::from_value(serde_json::json!({

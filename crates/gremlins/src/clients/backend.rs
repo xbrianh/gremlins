@@ -17,11 +17,13 @@ use rig_core::operation::Completion;
 pub struct RunParams {
     /// The executor publishes session chat Done only after committing outputs.
     pub(crate) defer_done: bool,
-    /// Persisted chat usage added only to terminal/progress event totals.
-    pub(crate) usage_baseline: Option<super::protocol::UsageStats>,
+    /// Prior conversational request records for this exact native chat run.
+    pub(crate) usage_history: Vec<crate::events::ModelCallUsage>,
     pub prompt: String,
     pub label: String,
     pub model: Option<String>,
+    /// Display identity for events, independent of the request model.
+    pub(crate) event_model: Option<String>,
     pub on_timeout_prompt: Option<String>,
     pub max_retries: usize,
     pub cwd: Option<PathBuf>,
@@ -82,10 +84,11 @@ impl RunParams {
     pub(crate) fn empty(output_corr_id: CorrId) -> Self {
         Self {
             defer_done: false,
-            usage_baseline: None,
+            usage_history: Vec::new(),
             prompt: String::new(),
             label: String::new(),
             model: None,
+            event_model: None,
             on_timeout_prompt: None,
             max_retries: 0,
             cwd: None,
@@ -113,10 +116,11 @@ impl Clone for RunParams {
     fn clone(&self) -> Self {
         Self {
             defer_done: self.defer_done,
-            usage_baseline: self.usage_baseline.clone(),
+            usage_history: self.usage_history.clone(),
             prompt: self.prompt.clone(),
             label: self.label.clone(),
             model: self.model.clone(),
+            event_model: self.event_model.clone(),
             on_timeout_prompt: self.on_timeout_prompt.clone(),
             max_retries: self.max_retries,
             cwd: self.cwd.clone(),
@@ -213,11 +217,6 @@ pub trait Backend: Send + Sync {
     /// a supported model is an error.
     async fn make_model(&self, spec: &str) -> Result<Option<DynModel<Completion>>, ClientError> {
         Ok(self.build_model(spec))
-    }
-
-    /// Total cost in USD for this session, if tracked.
-    fn total_cost_usd(&self) -> Option<f64> {
-        None
     }
 
     fn resolve_params(_raw: &IndexMap<String, String>) -> Result<ResolvedParams, String>

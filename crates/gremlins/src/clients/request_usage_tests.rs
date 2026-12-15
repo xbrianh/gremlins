@@ -15,7 +15,6 @@ fn corr() -> CorrId {
         .with_stage_run_id("stage-instance")
         .with_turn(7)
         .with_turn_token("caller-turn")
-        .with_attempt(2)
 }
 
 fn response(usage: Usage, raw: Value) -> CompletionResponse {
@@ -59,6 +58,34 @@ fn published_for_case(
         EventKind::ModelCallUsage { usage } => usage,
         other => panic!("{case}: unexpected event: {other:?}"),
     }
+}
+
+#[test]
+fn record_opt_before_capture_preserves_unreported_attempt_and_emits_once() {
+    let corr = corr();
+    let (_sub, mut rx) = subscribe_run(corr.run().unwrap());
+    let owner = RequestUsage::new(
+        &EventRoute::new(corr.clone(), EventContext::default()),
+        "provider",
+        "model",
+        "child",
+    );
+    let mut record = owner.record_opt().expect("new request has a record");
+    assert!(!record.request_id.is_empty());
+    assert!(!record.reported);
+    assert!(!record.completed);
+    assert_eq!(record.raw, Value::Null);
+    let request_id = record.request_id.clone();
+    record.model = "changed clone".into();
+    assert_eq!(owner.record_opt().unwrap().model, "model");
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    drop(owner);
+    let emitted = published(&mut rx, &corr);
+    assert_eq!(emitted.request_id, request_id);
+    assert!(!emitted.reported);
+    assert!(!emitted.completed);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 }
 
 #[test]
@@ -218,7 +245,7 @@ async fn final_observation_is_request_local_and_only_available_after_drop() {
     unrelated.capture_usage(&Usage::new().input_tokens(999), &json!({}), false, false);
     drop(unrelated);
     drop(stream);
-    assert_eq!(observation.take().unwrap().input_tokens, Some(17));
+    assert_eq!(observation.take().unwrap().usage.prompt_tokens, Some(17));
     assert!(observation.take().is_none());
     assert_eq!(published(&mut rx, &corr).usage.prompt_tokens, Some(999));
     assert_eq!(published(&mut rx, &corr).usage.prompt_tokens, Some(17));

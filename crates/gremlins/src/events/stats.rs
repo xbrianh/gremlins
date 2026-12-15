@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Aggregated token usage summary from an agent run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
@@ -28,6 +28,8 @@ pub struct ModelCallUsage {
     pub agent_id: String,
     pub reported: bool,
     pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
     /// Provider usage metadata only; never request or response content.
     pub raw: serde_json::Value,
     pub usage: UsageStats,

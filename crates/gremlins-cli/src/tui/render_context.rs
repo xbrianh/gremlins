@@ -133,6 +133,7 @@ pub struct ActiveRun {
     pub sub_stage: String,
     pub definition: String,
     pub project: String,
+    pub usage_revision: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
@@ -144,8 +145,86 @@ pub struct ActiveRun {
     pub last_cached_input_tokens: Option<u64>,
 }
 
+const HOME_USAGE_SEPARATOR: &str = " · ↑";
+
 impl ActiveRun {
+    /// Project run totals onto a turn title. Stats titles separate their prefix
+    /// from input usage with ` · ↑`; plain titles are preserved as the prefix.
+    pub fn home_usage_title(&self, title: Option<&str>) -> String {
+        use crate::presentation::{compact_tokens, format_cache_pct, REASONING_PLACEHOLDER_TITLE};
+        // A lifecycle placeholder is not an accounting row. Without run totals,
+        // retain the real per-turn statistics already supplied by TurnComplete.
+        if let Some(title) = title {
+            if title == REASONING_PLACEHOLDER_TITLE
+                || (title.contains(HOME_USAGE_SEPARATOR)
+                    && self.prompt_tokens.is_none()
+                    && self.completion_tokens.is_none()
+                    && self.reasoning_tokens.is_none()
+                    && self.cached_input_tokens.is_none())
+            {
+                return title.to_owned();
+            }
+        }
+        let title = title
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(REASONING_PLACEHOLDER_TITLE);
+        let (prefix, stats) = title
+            .split_once(HOME_USAGE_SEPARATOR)
+            .unwrap_or((title, ""));
+        let mut fields = stats.split(" · ");
+        let prompt = fields
+            .next()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("-");
+        let remaining: Vec<_> = fields.collect();
+        let retained = |marker: &str| {
+            remaining
+                .iter()
+                .find_map(|field| field.strip_prefix(marker))
+                .unwrap_or("-")
+        };
+        let project = |value: Option<u64>, fallback: &str| {
+            value.map_or_else(|| fallback.to_owned(), |value| compact_tokens(Some(value)))
+        };
+        // A cache percentage needs both run counters. A partial run snapshot
+        // must not erase the percentage already supplied by the turn.
+        let cache = match (self.prompt_tokens, self.cached_input_tokens) {
+            (Some(prompt), Some(cached)) => format_cache_pct(Some(prompt), Some(cached)),
+            _ => remaining
+                .iter()
+                .find_map(|field| {
+                    field
+                        .strip_prefix("Cached input % ")
+                        .or_else(|| field.strip_prefix("cache "))
+                })
+                .unwrap_or("-")
+                .to_owned(),
+        };
+        format!(
+            "{prefix}{HOME_USAGE_SEPARATOR}{} · ↓{} · ∴{} · Cached input % {cache}",
+            project(self.prompt_tokens, prompt),
+            project(self.completion_tokens, retained("↓")),
+            project(self.reasoning_tokens, retained("∴")),
+        )
+    }
+
     pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
+        if !self.accepts_revision(usage.revision, false) {
+            return;
+        }
+        self.apply_totals(usage, false);
+    }
+
+    fn apply_totals(&mut self, usage: &gremlins::executor::gremlin::RunUsage, replace: bool) {
+        if replace {
+            self.prompt_tokens = None;
+            self.completion_tokens = None;
+            self.reasoning_tokens = None;
+            self.cached_input_tokens = None;
+            self.cache_creation_input_tokens = None;
+            self.turns = Some(0);
+        }
+        self.usage_revision = Some(usage.revision);
         self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
         self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
         self.reasoning_tokens = usage.reasoning_tokens.or(self.reasoning_tokens);
@@ -160,15 +239,32 @@ impl ActiveRun {
         self.cost_usd = usage.cost_usd.or(self.cost_usd);
     }
 
+    /// Replace cumulative totals without changing live last-turn context.
+    /// Preserve known cost when the listing omits it, as `merge_usage` does.
     pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
-        self.prompt_tokens = None;
-        self.completion_tokens = None;
-        self.reasoning_tokens = None;
-        self.cached_input_tokens = None;
-        self.cache_creation_input_tokens = None;
-        self.turns = Some(0);
-        // Intentionally retain cost when the snapshot omits it, as on_token_usage does.
-        self.merge_usage(usage);
+        if !self.accepts_revision(usage.revision, false) {
+            return;
+        }
+        self.apply_totals(usage, true);
+    }
+
+    fn accepts_revision(&self, revision: u64, strict: bool) -> bool {
+        match self.usage_revision {
+            Some(current) => revision > current || (!strict && revision == current),
+            None => true,
+        }
+    }
+
+    pub fn apply_pushed_usage(
+        &mut self,
+        revision: u64,
+        mut usage: gremlins::executor::gremlin::RunUsage,
+    ) {
+        if !self.accepts_revision(revision, true) {
+            return;
+        }
+        usage.revision = revision;
+        self.apply_totals(&usage, true);
     }
 
     pub fn new(status: impl Into<String>) -> Self {
@@ -290,6 +386,7 @@ pub struct RenderContext<'a> {
     pub watch_screen: bool,
     pub target_is_session_chat: bool,
     pub chat_run_id: Option<&'a str>,
+    pub retained_chat_usage: Option<&'a gremlins::executor::gremlin::RunUsage>,
     pub conversation_status: ConversationStatus,
     pub active_runs: &'a HashMap<String, ActiveRun>,
     pub watch_ids: Vec<String>,

@@ -9,6 +9,183 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[tokio::test]
+async fn task_terminal_facts_survive_info_suppression_once_with_result_correlation() {
+    use crate::events::{RunLogLevel, TaskOutcome};
+    for expected in [
+        TaskOutcome::Succeeded,
+        TaskOutcome::Failed,
+        TaskOutcome::Cancelled,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = format!("gr-test-{}", uuid::Uuid::new_v4());
+        let mut gremlin = crate::executor::test_harness::GremlinBuilder::new([])
+            .id(&run)
+            .at(dir.path().to_owned(), None, dir.path().to_owned());
+        let (_interactive, writer, log_subscription) =
+            crate::executor::supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
+        let (_sub, mut events) = crate::events::subscribe_run(&run);
+        crate::events::set_run_log_level(&run, RunLogLevel::Off);
+        let mut runtime = test_tool_ctx();
+        runtime.event_payload_id = run.clone();
+        runtime.route.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage("plan.agent")
+            .with_stage_run_id("execution")
+            .with_turn_token("operator")
+            .with_turn(7)
+            .with_tool("stage-tool")
+            .with_task("2.abcd.1.ef01")
+            .with_launch("raw-launch");
+        runtime.route.context = crate::events::EventContext {
+            model: Some("child-model".into()),
+            task_kind: Some("Implement".into()),
+        };
+        let cancel = CancelToken::new();
+        if expected == TaskOutcome::Cancelled {
+            cancel.cancel();
+        }
+        let model = named_mock("child-model", [finished_turn("done", "child result")]);
+        let result = run_agent_loop_nested(
+            model.erase(),
+            "",
+            "work",
+            None,
+            &runtime,
+            &cancel,
+            None,
+            "2.abcd.1.ef01",
+            5.0,
+            if expected == TaskOutcome::Failed {
+                0
+            } else {
+                2
+            },
+            0,
+            None,
+            None,
+            None,
+            false,
+            crate::conversation::new_blank_conversation("hi", false, None),
+        )
+        .await;
+        match expected {
+            TaskOutcome::Succeeded => {
+                assert_eq!(result.unwrap().text_result.as_deref(), Some("child result"))
+            }
+            TaskOutcome::Failed => assert!(matches!(result, Err(ClientError::Runtime { .. }))),
+            TaskOutcome::Cancelled => assert!(matches!(result, Err(ClientError::Cancelled))),
+        }
+        let events = crate::test_support::drain_events(&mut events);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::LogLine { .. })));
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::TaskFinished { .. }))
+            .collect();
+        assert_eq!(terminal.len(), 1);
+        let event = terminal[0];
+        assert_eq!(event.corr_id(), &runtime.route.corr_id);
+        assert_eq!(event.context(), &runtime.route.context);
+        assert!(
+            matches!(event.kind(), EventKind::TaskFinished { outcome } if *outcome == expected)
+        );
+        drop(log_subscription);
+        tokio::time::timeout(Duration::from_secs(5), writer.close())
+            .await
+            .expect("run log writer must drain and terminate");
+        let records: Vec<_> = std::fs::read_to_string(dir.path().join("log"))
+            .unwrap()
+            .lines()
+            .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
+            .collect();
+        assert!(!records
+            .iter()
+            .any(|record| matches!(record.event, EventKind::LogLine { .. })));
+        let terminal: Vec<_> = records
+            .iter()
+            .filter(|record| matches!(record.event, EventKind::TaskFinished { .. }))
+            .collect();
+        assert_eq!(terminal.len(), 1, "one persisted terminal for {expected:?}");
+        let record = terminal[0];
+        assert_eq!(record.seq, event.seq());
+        assert_eq!(record.corr_id, runtime.route.corr_id);
+        assert_eq!(record.model, runtime.route.context.model);
+        assert_eq!(record.task_kind, runtime.route.context.task_kind);
+        assert!(matches!(record.event, EventKind::TaskFinished { outcome } if outcome == expected));
+        crate::events::remove_run_log_level(&run);
+    }
+}
+
+#[tokio::test]
+async fn dropped_nested_loop_reports_cancellation_only_when_parent_cancelled() {
+    use crate::clients::agent::scripted::{Scripted, Step};
+    use crate::events::TaskOutcome;
+    use tokio::sync::Notify;
+
+    for expected in [TaskOutcome::Cancelled, TaskOutcome::Failed] {
+        let run = uuid::Uuid::new_v4().to_string();
+        let (_subscription, mut events) = crate::events::subscribe_run(&run);
+        let mut runtime = test_tool_ctx();
+        runtime.route.corr_id = CorrId::new()
+            .with_run(&run)
+            .with_stage("plan.agent")
+            .with_task("child")
+            .with_launch("launch");
+        runtime.route.context.model = Some("child-model".into());
+        let cancel = CancelToken::new();
+        let started = Arc::new(Notify::new());
+        let model = Scripted::steps([vec![Step::WaitBeforeOpen {
+            started: started.clone(),
+            release: Arc::new(Notify::new()),
+        }]])
+        .erase("child-model");
+        let mut future = Box::pin(run_agent_loop_nested(
+            model,
+            "",
+            "work",
+            None,
+            &runtime,
+            &cancel,
+            None,
+            "child",
+            5.0,
+            2,
+            0,
+            None,
+            None,
+            None,
+            false,
+            crate::conversation::new_blank_conversation("hi", false, None),
+        ));
+        assert!(futures::poll!(future.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("nested loop must reach the pending model request");
+        assert!(!crate::test_support::drain_events(&mut events)
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::TaskFinished { .. })));
+        if expected == TaskOutcome::Cancelled {
+            cancel.cancel();
+        }
+        // Drop without another poll, as when the parent's cancellation arm wins.
+        drop(future);
+        let events = crate::test_support::drain_events(&mut events);
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::TaskFinished { .. }))
+            .collect();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].corr_id(), &runtime.route.corr_id);
+        assert_eq!(terminal[0].context(), &runtime.route.context);
+        assert!(matches!(
+            terminal[0].kind(),
+            EventKind::TaskFinished { outcome } if *outcome == expected
+        ));
+    }
+}
+
+#[tokio::test]
 async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("evidence.txt");
@@ -21,8 +198,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         .with_stage_type("agent")
         .with_turn_token("operator-turn")
         .with_turn(7)
-        .with_tool("stage-tool")
-        .with_attempt(3);
+        .with_tool("stage-tool");
     let (_guard, mut events) = crate::events::subscribe_run(&run);
     let (_prefix_guard, mut prefix_events) = crate::events::init_bus()
         .subscribe(crate::events::SubscriberRegistration::lossless(
@@ -78,16 +254,17 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let grandchild_model = grandchild.clone().erase();
     let selector = TaskModelSelector::new(
         HashMap::from([
-            (TaskKind::Scout, "child".into()),
-            (TaskKind::Implement, "grandchild".into()),
+            (TaskKind::Scout, "test/child".into()),
+            (TaskKind::Implement, "test/grandchild".into()),
         ]),
         sync_factory(move |spec| {
             Ok(TaskModel {
-                model: if spec == "child" {
+                model: if spec == "test/child" {
                     child_model.clone()
                 } else {
                     grandchild_model.clone()
                 },
+                event_model: Some(format!("model://{spec}")),
                 backend: None,
                 temperature: None,
                 max_tokens: None,
@@ -122,7 +299,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         Duration::from_secs(10),
         run_agent_loop_core(
             false,
-            None,
+            Vec::new(),
             &model,
             "delegate",
             None,
@@ -164,8 +341,8 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         assert_eq!(ids.len(), 1, "one task identity for {model}");
         ids.into_iter().next().unwrap()
     };
-    let child_id = task_id_for_model("child-model");
-    let grandchild_id = task_id_for_model("grandchild-model");
+    let child_id = task_id_for_model("model://test/child");
+    let grandchild_id = task_id_for_model("model://test/grandchild");
     let tasks = HashSet::from([child_id.clone(), grandchild_id.clone()]);
     assert_eq!(tasks.len(), 2);
     assert!(child_id.starts_with("2."), "{child_id}");
@@ -192,6 +369,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let mut reasoning_tasks = HashSet::new();
     let mut complete_tasks = HashSet::new();
     let mut log_tasks = HashSet::new();
+    let mut terminal_tasks = HashSet::new();
     for event in &events {
         let corr = event.corr_id();
         let expected_corr = match event.context().model.as_deref() {
@@ -199,12 +377,21 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                 stage_count += 1;
                 stage.clone()
             }
-            Some("child-model") => stage.clone().with_task(&child_id).with_launch("t1"),
-            Some("grandchild-model") => stage.clone().with_task(&grandchild_id).with_launch("t2"),
+            Some("model://test/child") => stage.clone().with_task(&child_id).with_launch("t1"),
+            Some("model://test/grandchild") => {
+                stage.clone().with_task(&grandchild_id).with_launch("t2")
+            }
             model => panic!("unexpected originating model {model:?}: {event:?}"),
         };
         assert_eq!(corr, &expected_corr, "{event:?}");
         match event.kind() {
+            EventKind::TaskFinished { outcome } => {
+                assert_eq!(*outcome, crate::events::TaskOutcome::Succeeded);
+                assert!(
+                    terminal_tasks.insert(corr.task().unwrap().to_owned()),
+                    "duplicate terminal fact"
+                );
+            }
             EventKind::ToolResult { id, .. } | EventKind::ToolOutputChunk { id, .. } => {
                 if let Some(task) = corr.task() {
                     assert!(id.starts_with(&format!("{task}.")), "{id}");
@@ -234,6 +421,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         }
     }
     assert!(stage_count > 0);
+    assert_eq!(terminal_tasks, tasks);
     assert_eq!(tool_tasks, tasks);
     assert_eq!(stream_tasks, tasks);
     assert_eq!(reasoning_tasks, tasks);
@@ -283,8 +471,8 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     );
 
     for (receiver, model, launch) in [
-        (&mut launch_events, "child-model", "t1"),
-        (&mut nested_events, "grandchild-model", "t2"),
+        (&mut launch_events, "model://test/child", "t1"),
+        (&mut nested_events, "model://test/grandchild", "t2"),
     ] {
         let isolated = crate::test_support::drain_events(receiver);
         let expected: Vec<_> = events
@@ -308,7 +496,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         .filter(|event| {
             matches!(
                 event.context().model.as_deref(),
-                Some("child-model" | "grandchild-model")
+                Some("model://test/child" | "model://test/grandchild")
             )
         })
         .map(|event| event.seq())

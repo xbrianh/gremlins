@@ -1,9 +1,14 @@
 //! The selected tree row owns a persisted log reader, independently of live status.
-use crate::daemon_client::{Format, LogFollow};
+use crate::daemon_client::LogFollow;
 use gremlins::events::CorrId;
 use tokio::sync::mpsc;
 
-use super::{app::App, screen::LiveArea, stage_tree::RowKey, stream_pane::WATCH_STREAM_MAX_LINES};
+use super::{
+    app::App,
+    screen::LiveArea,
+    stage_tree::RowKey,
+    stream_pane::{watch_record_visible, StreamPane},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection {
@@ -12,31 +17,87 @@ struct Selection {
 }
 
 impl Selection {
-    fn start(&self) -> Result<(LogFollow, Vec<String>), String> {
-        let tail = Some(WATCH_STREAM_MAX_LINES);
-        match &self.row {
-            RowKey::Root => LogFollow::start(&self.run, tail, Format::Json, None),
+    fn start(&self, body_height: usize) -> Result<(LogFollow, Vec<String>), String> {
+        let (filter, exact_run) = match &self.row {
             // Typed filters keep stage names with `:` or `\\` correctly escaped.
             // Exact-run admission happens during the streaming scan, before the
             // bounded tail, so child records cannot crowd out the stage's own.
-            RowKey::Stage(path) => LogFollow::start_scoped(
-                &self.run,
-                tail,
-                Format::Json,
+            RowKey::Stage(path) => (
                 CorrId::new()
                     .with_run(self.run.as_str())
                     .with_stage(path.as_str()),
                 true,
             ),
-            RowKey::Child(id) => LogFollow::start_scoped(
-                &self.run,
-                tail,
-                Format::Json,
-                CorrId::new().with_run(id.as_str()),
-                false,
+            RowKey::Task {
+                path,
+                stage_run_id,
+                task,
+            } => (
+                CorrId::new()
+                    .with_run(self.run.as_str())
+                    .with_stage(path.as_str())
+                    .with_stage_run_id(stage_run_id.as_str())
+                    .with_task(task.as_str()),
+                true,
             ),
-        }
+            RowKey::Child(id) => (CorrId::new().with_run(id.as_str()), false),
+            RowKey::Execution { path, stage_run_id } => (
+                CorrId::new()
+                    .with_run(self.run.as_str())
+                    .with_stage(path.as_str())
+                    .with_stage_run_id(stage_run_id.as_str()),
+                true,
+            ),
+            RowKey::Root => {
+                return LogFollow::start_watch(
+                    &self.run,
+                    body_height,
+                    None,
+                    false,
+                    watch_record_visible,
+                    enough_watch_rows,
+                );
+            }
+        };
+        LogFollow::start_watch(
+            &self.run,
+            body_height,
+            Some(filter),
+            exact_run,
+            watch_record_visible,
+            enough_watch_rows,
+        )
     }
+}
+
+// The oldest fragment needs a safety row. Done fallback also depends on
+// earlier invocation state, so provisional fallback rows cannot stop the scan.
+fn enough_watch_rows(lines: &[String], height: usize) -> bool {
+    use gremlins::{events::EventKind, log_record::LogRecord};
+    let mut known = std::collections::HashSet::new();
+    let mut pane = StreamPane::default();
+    for line in lines {
+        if let Ok(record) = LogRecord::decode(line) {
+            let invocation = super::protocol::stream_identity_from_record(&record);
+            match &record.event {
+                EventKind::StreamChunk { text } if !text.is_empty() => {
+                    known.insert(invocation);
+                }
+                EventKind::StreamReset => {
+                    known.insert(invocation);
+                }
+                EventKind::Done { text, summary, .. }
+                    if (!text.is_empty() || !summary.is_empty())
+                        && !known.contains(&invocation) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        pane.push_stream_line(line.clone());
+    }
+    pane.log_lines().len() > height
 }
 
 pub(super) struct ResultEvent {
@@ -49,6 +110,7 @@ pub(super) struct WatchLog {
     selection: Option<Selection>,
     generation: u64,
     follow: Option<LogFollow>,
+    body_height: usize,
 }
 
 impl WatchLog {
@@ -69,12 +131,36 @@ impl WatchLog {
                 row: tree.cursor.clone(),
             })
         });
-        if self.selection == selection {
+        let body_height = super::screen_app::watch_body_height(live, app);
+        if self.selection == selection && (selection.is_none() || body_height <= self.body_height) {
             return;
         }
+        self.restart(selection, sender, live, app);
+    }
+
+    pub(super) fn reconnected(
+        &mut self,
+        app: &App,
+        sender: &mpsc::UnboundedSender<ResultEvent>,
+        live: &mut LiveArea<impl ratatui::backend::Backend>,
+    ) {
+        if self.selection.is_some() {
+            self.restart(self.selection.clone(), sender, live, app);
+        }
+    }
+
+    fn restart(
+        &mut self,
+        selection: Option<Selection>,
+        sender: &mpsc::UnboundedSender<ResultEvent>,
+        live: &mut LiveArea<impl ratatui::backend::Backend>,
+        app: &App,
+    ) {
         self.generation += 1;
         self.follow = None;
         self.selection = selection.clone();
+        live.clear_watch_stream();
+        self.body_height = super::screen_app::watch_body_height(live, app);
         if selection.is_some() {
             // Never show the previous row's output under the new row's header.
             live.clear_watch_stream();
@@ -83,8 +169,9 @@ impl WatchLog {
         if let Some(selection) = selection {
             let generation = self.generation;
             let sender = sender.clone();
+            let body_height = self.body_height;
             tokio::task::spawn_blocking(move || {
-                let result = selection.start();
+                let result = selection.start(body_height);
                 let _ = sender.send(ResultEvent { generation, result });
             });
         }
@@ -106,7 +193,7 @@ impl WatchLog {
         match event.result {
             Ok((follow, lines)) => {
                 self.follow = Some(follow);
-                self.push(lines, live);
+                live.seed_watch_lines(lines, self.body_height);
             }
             Err(error) => live.push_watch_line(format!("error: {error}")),
         }
@@ -122,8 +209,13 @@ impl WatchLog {
 
     pub(super) fn tick<B: ratatui::backend::Backend>(&mut self, live: &mut LiveArea<B>) {
         if let Some(follow) = &mut self.follow {
+            let opening = !follow.has_reader();
             let tick = follow.tick();
-            self.push(tick.lines, live);
+            if opening && follow.has_reader() {
+                live.seed_watch_lines(tick.lines, self.body_height);
+            } else {
+                self.push(tick.lines, live);
+            }
             match tick.end {
                 Some(crate::daemon_client::End::Error(error)) => {
                     live.push_watch_line(format!("error: {error}"));
@@ -140,6 +232,7 @@ impl WatchLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::stream_pane::WATCH_STREAM_MAX_LINES;
     use crate::tui::{screen_app, stage_tree::StageTree};
     use gremlins::log_record::LogRecord;
     use ratatui::backend::TestBackend;
@@ -222,6 +315,22 @@ mod tests {
     }
 
     #[test]
+    fn enough_counts_formatted_rows_with_oldest_fragment_safety() {
+        let chunk = |text: &str| {
+            json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+                "event":{"type":"stream_chunk","text":text}})
+            .to_string()
+        };
+        let mut lines = vec![chunk("oldest"), chunk(" fragment"), chunk("\nnewest")];
+        assert!(!enough_watch_rows(&lines, 2));
+        assert!(enough_watch_rows(&lines, 1));
+        lines.push(chunk("\nthird\nfourth"));
+        assert!(enough_watch_rows(&lines, 3));
+        assert!(!enough_watch_rows(&lines, 4));
+        assert!(!enough_watch_rows(&[chunk("\n  \n")], 0));
+    }
+
+    #[test]
     fn sandbox_selection_scopes_history_before_tail() {
         sandbox("sandbox_selection_scopes_history_before_tail", || {
             let early = [
@@ -245,13 +354,10 @@ mod tests {
                 ),
                 (RowKey::Stage("inspect.plan".into()), vec![early[1].clone()]),
                 (RowKey::Child(CHILD_RUN.into()), early[3..5].to_vec()),
-                (
-                    RowKey::Root,
-                    records[records.len() - WATCH_STREAM_MAX_LINES..].to_vec(),
-                ),
+                (RowKey::Root, records.clone()),
             ] {
                 let selection = selection(row);
-                let (_, admitted) = selection.start().unwrap();
+                let (_, admitted) = selection.start(2010).unwrap();
                 assert_eq!(admitted, expected, "{:?}", selection.row);
             }
             // Exact-run admission precedes the tail cap: child records cannot crowd out R's.
@@ -259,7 +365,7 @@ mod tests {
             crowded.extend((0..WATCH_STREAM_MAX_LINES).map(|_| early[3].clone()));
             log_fixture(&crowded);
             let selected = selection(RowKey::Stage("inspect.plan".into()));
-            let (_, lines) = selected.start().unwrap();
+            let (_, lines) = selected.start(2010).unwrap();
             assert_eq!(lines, vec![early[1].clone()]);
             // Stage names with correlation metacharacters are escaped, not parsed.
             let odd = serde_json::to_string(
@@ -274,10 +380,468 @@ mod tests {
             .unwrap();
             log_fixture(&[odd.clone(), early[0].clone()]);
             let (_, lines) = selection(RowKey::Stage("build:debug\\x".into()))
-                .start()
+                .start(2010)
                 .unwrap();
             assert_eq!(lines, vec![odd]);
         });
+    }
+
+    #[test]
+    fn sandbox_task_selection_scopes_history_and_follow() {
+        sandbox("sandbox_task_selection_scopes_history_and_follow", || {
+            let execution = CorrId::new()
+                .with_run("R")
+                .with_stage("inspect:debug\\x")
+                .with_stage_run_id("invocation:1\\x");
+            let scope = execution.clone().with_task("review:code\\x");
+            let record = |corr: CorrId, text: &str| {
+                let value = json!({"ts":1,"seq":1,"corr_id":corr.to_string(),
+                    "event":{"type":"log_line","level":"info","line":text}});
+                serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
+            };
+            let matching = [
+                execution.clone(),
+                scope.clone(),
+                scope.clone().with_task("review:code\\x.child"),
+                scope.clone().with_task("review:code\\xy"),
+                scope.clone().with_task("review:code\\x.child.grandchild"),
+                scope.clone().with_task("review:code\\x.sibling"),
+            ];
+            let nonmatching = [
+                scope
+                    .clone()
+                    .with_task("review:code\\x.child")
+                    .with_stage_run_id("invocation:2\\x"),
+                scope.clone().with_stage("other"),
+                scope.clone().with_run(CHILD_RUN),
+                CorrId::new().with_run("R").with_stage("inspect:debug\\x"),
+            ];
+            let history: Vec<_> = matching
+                .iter()
+                .enumerate()
+                .map(|(i, corr)| record(corr.clone(), &format!("history-{i}")))
+                .collect();
+            let excluded: Vec<_> = nonmatching
+                .iter()
+                .enumerate()
+                .map(|(i, corr)| record(corr.clone(), &format!("excluded-history-{i}")))
+                .collect();
+            let mut records = history.clone();
+            records.extend(
+                (0..WATCH_STREAM_MAX_LINES + 5).map(|i| excluded[i % excluded.len()].clone()),
+            );
+            let path = log_fixture(&records);
+            let (mut execution_follow, execution_lines) = selection(RowKey::Execution {
+                path: "inspect:debug\\x".into(),
+                stage_run_id: "invocation:1\\x".into(),
+            })
+            .start(2010)
+            .unwrap();
+            assert_eq!(execution_lines, history);
+            let selected = selection(RowKey::Task {
+                path: "inspect:debug\\x".into(),
+                stage_run_id: "invocation:1\\x".into(),
+                task: "review:code\\x".into(),
+            });
+            let (mut follow, lines) = selected.start(2010).unwrap();
+            let parent_history = [history[1..3].to_vec(), history[4..].to_vec()].concat();
+            assert_eq!(lines, parent_history);
+
+            let mut tree = StageTree::new("R".into());
+            tree.load(
+                &gremlins::definition::r#static::StaticDefinition::deserialize_owned(
+                    &serde_json::to_vec(&json!({
+                        "__gremlins_expanded__": true, "name": "tasks",
+                        "default_model": "cmd/true",
+                        "stages": [{"name": "inspect:debug\\x", "type": "agent",
+                            "prompt": ["inspect"]}]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+            );
+            for line in &history {
+                tree.observe_record(&LogRecord::decode(line).unwrap());
+            }
+            let child = RowKey::Task {
+                path: "inspect:debug\\x".into(),
+                stage_run_id: "invocation:1\\x".into(),
+                task: "review:code\\x.child".into(),
+            };
+            assert!(tree.rows.iter().any(|row| row.key == child));
+            tree.cursor = child.clone();
+            let mut completed =
+                LogRecord::decode(&record(scope.clone(), "parent-completed")).unwrap();
+            completed.event = gremlins::events::EventKind::TaskFinished {
+                outcome: gremlins::events::TaskOutcome::Succeeded,
+            };
+            tree.observe_record(&completed);
+            assert_eq!(
+                tree.rows
+                    .iter()
+                    .find(|row| row.key == selected.row)
+                    .unwrap()
+                    .status,
+                crate::tui::stage_tree::Status::Done,
+            );
+            assert_eq!(tree.cursor, child);
+            completed.corr_id = scope.clone().with_task("review:code\\x.child");
+            tree.observe_record(&completed);
+            assert_eq!(tree.cursor, child);
+            tree.observe(&json!({
+                "ts": 1, "seq": 1, "corr_id": execution.to_string(),
+                "event": {"type": "stage_boundary", "stage": "inspect:debug\\x",
+                    "stage_run_id": "invocation:1\\x", "stage_type": "agent",
+                    "active": false}
+            }));
+            assert_eq!(tree.cursor, child);
+            assert_eq!(tree.rows[tree.cursor_index()].key, child);
+            assert_eq!(
+                tree.rows[tree.cursor_index()].status,
+                crate::tui::stage_tree::Status::Done,
+            );
+            let (mut child_follow, child_lines) =
+                selection(tree.cursor.clone()).start(2010).unwrap();
+            assert_eq!(child_lines, vec![history[2].clone(), history[4].clone()]);
+            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let mut appended = Vec::new();
+            for (i, (matching, nonmatching)) in
+                matching.iter().zip(nonmatching.iter().cycle()).enumerate()
+            {
+                let line = record(matching.clone(), &format!("follow-{i}"));
+                writeln!(writer, "{line}").unwrap();
+                appended.push(line);
+                let excluded = record(nonmatching.clone(), &format!("excluded-follow-{i}"));
+                writeln!(writer, "{excluded}").unwrap();
+            }
+            assert_eq!(execution_follow.tick().lines, appended);
+            assert!(execution_follow.tick().lines.is_empty());
+            let parent_appended = [appended[1..3].to_vec(), appended[4..].to_vec()].concat();
+            assert_eq!(follow.tick().lines, parent_appended);
+            assert!(follow.tick().lines.is_empty());
+            assert_eq!(
+                child_follow.tick().lines,
+                vec![appended[2].clone(), appended[4].clone()],
+            );
+            assert!(child_follow.tick().lines.is_empty());
+        });
+    }
+
+    fn hidden_records(corr: &CorrId) -> Vec<String> {
+        let usage = json!({
+            "request_id":"request", "request_kind":"", "provider":"test",
+            "model":"test", "agent_id":"agent", "reported":true,
+            "completed":true, "raw":null, "usage":gremlins::events::UsageStats::default()
+        });
+        [
+            json!({"type":"token_usage", "last_prompt_tokens":42}),
+            json!({"type":"model_call_usage", "usage":usage}),
+            json!({"type":"reported_aggregate", "usage":usage}),
+            json!({"type":"usage_committed", "revision":1,
+                "usage":gremlins::usage::RunUsage::default()}),
+        ]
+        .into_iter()
+        .map(|event| {
+            let value = json!({"ts":1,"seq":1,"corr_id":corr.to_string(),"event":event});
+            serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn sandbox_accounting_admission_precedes_watch_retention_and_follow() {
+        sandbox(
+            "sandbox_accounting_admission_precedes_watch_retention_and_follow",
+            || {
+                for row in [
+                    RowKey::Root,
+                    RowKey::Child(CHILD_RUN.into()),
+                    RowKey::Stage("inspect".into()),
+                    RowKey::Execution {
+                        path: "inspect".into(),
+                        stage_run_id: "exec".into(),
+                    },
+                    RowKey::Task {
+                        path: "inspect".into(),
+                        stage_run_id: "exec".into(),
+                        task: "review".into(),
+                    },
+                ] {
+                    let run = if matches!(row, RowKey::Child(_)) {
+                        CHILD_RUN
+                    } else {
+                        "R"
+                    };
+                    let corr = CorrId::new()
+                        .with_run(run)
+                        .with_stage("inspect")
+                        .with_stage_run_id("exec")
+                        .with_task("review");
+                    let visible = |text: &str| {
+                        let mut decoded = LogRecord::decode(&record(run, "inspect", text)).unwrap();
+                        decoded.corr_id = corr.clone();
+                        serde_json::to_string(&decoded).unwrap()
+                    };
+                    let initial = visible("retained-before-accounting");
+                    let hidden = hidden_records(&corr);
+                    let mut records = vec![initial.clone()];
+                    records.extend((0..WATCH_STREAM_MAX_LINES + 5).map(|i| hidden[i % 4].clone()));
+                    // Non-root selections must also continue rejecting visible out-of-scope records.
+                    let excluded = record("R", "other", "excluded-marker");
+                    if row != RowKey::Root {
+                        records.push(excluded.clone());
+                    }
+                    let path = log_fixture(&records);
+                    let selected = selection(row);
+                    let (mut follow, lines) = selected.start(2010).unwrap();
+                    assert_eq!(lines, vec![initial], "{:?}", selected.row);
+                    let (app, mut live) = fixture();
+                    for line in lines {
+                        live.push_watch_line(line);
+                    }
+                    assert!(rendered(&app, &mut live).contains("retained-before-accounting"));
+                    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    for line in &hidden {
+                        writeln!(writer, "{line}").unwrap();
+                    }
+                    let tick = follow.tick();
+                    assert!(tick.lines.is_empty());
+                    assert!(tick.end.is_none());
+                    let appended = visible("visible-after-hidden-tick");
+                    writeln!(writer, "{appended}").unwrap();
+                    if selected.row != RowKey::Root {
+                        writeln!(writer, "{excluded}").unwrap();
+                    }
+                    let lines = follow.tick().lines;
+                    assert_eq!(lines, vec![appended]);
+                    for line in lines {
+                        live.push_watch_line(line);
+                    }
+                    let output = rendered(&app, &mut live);
+                    assert_eq!(output.matches("visible-after-hidden-tick").count(), 1);
+                    for kind in [
+                        "token_usage",
+                        "model_call_usage",
+                        "reported_aggregate",
+                        "usage_committed",
+                    ] {
+                        assert!(!output.contains(kind), "{output}");
+                    }
+                    assert!(follow.tick().lines.is_empty());
+                }
+            },
+        );
+    }
+
+    fn start_watch(live: &mut TestArea, height: usize) -> WatchLog {
+        let selected = selection(RowKey::Stage("inspect".into()));
+        let result = selected.start(height);
+        let mut watch = WatchLog {
+            selection: Some(selected),
+            generation: 1,
+            follow: None,
+            body_height: height,
+        };
+        watch.apply(
+            ResultEvent {
+                generation: 1,
+                result,
+            },
+            live,
+        );
+        assert!(watch.is_active());
+        watch
+    }
+
+    fn assert_rows(live: &mut TestArea, rows: &[&str]) {
+        let (app, mut expected) = fixture();
+        if !rows.is_empty() {
+            expected.push_watch_line(chunk(&rows.join("\n")));
+        }
+        assert_eq!(rendered(&app, live), rendered(&app, &mut expected));
+    }
+
+    fn chunk(text: &str) -> String {
+        json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+            "event":{"type":"stream_chunk","text":text}})
+        .to_string()
+    }
+
+    #[test]
+    fn sandbox_done_fallback_waits_for_older_stream_state() {
+        sandbox("sandbox_done_fallback_waits_for_older_stream_state", || {
+            let done = json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+                "event":{"type":"done","text":"duplicate\ntext\nrows","summary":""}})
+            .to_string();
+            assert!(!enough_watch_rows(std::slice::from_ref(&done), 2));
+            let wrong = record("R", "publish", &"padding".repeat(3000));
+            log_fixture(&[chunk("actual\nstreamed\noutput\n"), wrong, done]);
+            let (_, mut live) = fixture();
+            let _watch = start_watch(&mut live, 3);
+            assert_rows(&mut live, &["streamed", "output", "── done"]);
+        });
+    }
+
+    #[test]
+    fn sandbox_bounded_window_does_not_search_for_older_match() {
+        sandbox(
+            "sandbox_bounded_window_does_not_search_for_older_match",
+            || {
+                let hidden = hidden_records(&CorrId::new().with_run("R").with_stage("inspect"));
+                let wrong = record("R", "publish", &"wrong-scope".repeat(100));
+                for filler in [hidden[0].clone(), wrong] {
+                    let mut records = vec![record("R", "inspect", "older-match")];
+                    let count = (1024 * 1024 + 8192) / (filler.len() + 1) + 1;
+                    records.extend(std::iter::repeat_n(filler, count));
+                    let path = log_fixture(&records);
+                    assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
+                    let (_, mut live) = fixture();
+                    let mut watch = start_watch(&mut live, 3);
+                    assert_rows(&mut live, &[]);
+                    let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+                    writeln!(writer, "{}", chunk("new-match")).unwrap();
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["new-match"]);
+                    watch.tick(&mut live);
+                    assert_rows(&mut live, &["new-match"]);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_body_growth_reloads_unchanged_selection() {
+        sandbox("sandbox_body_growth_reloads_unchanged_selection", || {
+            let rows: Vec<_> = (0..100).map(|i| format!("row-{i:03}")).collect();
+            log_fixture(&[chunk(&rows.join("\n"))]);
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (app, _) = fixture();
+                let mut live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
+                live.show_runs();
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let mut watch = WatchLog::default();
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(first, &mut live);
+                let small_height = watch.body_height;
+                let generation = watch.generation;
+                assert!(small_height > 0);
+                live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                live.show_runs();
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert!(watch.body_height > small_height);
+                assert!(watch.generation > generation);
+                let expanded_height = watch.body_height;
+                let expanded = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(expanded, &mut live);
+                let painted = rendered(&app, &mut live);
+                for row in &rows[rows.len() - expanded_height..] {
+                    assert!(painted.contains(row), "missing {row}: {painted}");
+                }
+                let generation = watch.generation;
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
+                live.show_runs();
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert_eq!(watch.generation, generation);
+                assert!(rx.try_recv().is_err());
+            });
+        });
+    }
+
+    #[test]
+    fn sandbox_small_body_seeds_exact_formatted_rows_chronologically() {
+        sandbox(
+            "sandbox_small_body_seeds_exact_formatted_rows_chronologically",
+            || {
+                log_fixture(&[
+                    chunk("discarded\nfirst\nsec"),
+                    chunk("ond"),
+                    chunk("\nthird\nfourth\npar"),
+                    chunk("tial"),
+                ]);
+                let (_, mut live) = fixture();
+                let mut watch = start_watch(&mut live, 3);
+                assert_rows(&mut live, &["third", "fourth", "partial"]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["third", "fourth", "partial"]);
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_oversized_unfinished_end_resumes_after_newline_once() {
+        sandbox(
+            "sandbox_oversized_unfinished_end_resumes_after_newline_once",
+            || {
+                let path = log_fixture(&[chunk("older")]);
+                let oversized = chunk(&"x".repeat(1024 * 1024 + 8192));
+                let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                write!(writer, "{oversized}").unwrap();
+                let (_, mut live) = fixture();
+                let mut watch = start_watch(&mut live, 3);
+                assert_rows(&mut live, &[]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &[]);
+                writeln!(writer).unwrap();
+                writeln!(writer, "{}", chunk("valid-after-newline")).unwrap();
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["valid-after-newline"]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["valid-after-newline"]);
+            },
+        );
+    }
+
+    #[test]
+    fn sandbox_small_retained_partial_completes_once() {
+        sandbox("sandbox_small_retained_partial_completes_once", || {
+            let path = log_fixture(&[chunk("seed\n")]);
+            let partial = chunk("completed-partial");
+            let split = partial.len() / 2;
+            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            write!(writer, "{}", &partial[..split]).unwrap();
+            let (_, mut live) = fixture();
+            let mut watch = start_watch(&mut live, 3);
+            assert_rows(&mut live, &["seed"]);
+            watch.tick(&mut live);
+            assert_rows(&mut live, &["seed"]);
+            writeln!(writer, "{}", &partial[split..]).unwrap();
+            watch.tick(&mut live);
+            assert_rows(&mut live, &["seed", "completed-partial"]);
+            watch.tick(&mut live);
+            assert_rows(&mut live, &["seed", "completed-partial"]);
+        });
+    }
+
+    #[test]
+    fn sandbox_initially_missing_file_uses_bounded_seed_on_tick() {
+        sandbox(
+            "sandbox_initially_missing_file_uses_bounded_seed_on_tick",
+            || {
+                let path = log_fixture(&[]);
+                fs::remove_file(&path).unwrap();
+                let (_, mut live) = fixture();
+                let mut watch = start_watch(&mut live, 2);
+                assert_rows(&mut live, &[]);
+                let wrong = record("R", "publish", &"wrong".repeat(1024));
+                let mut records = vec![chunk("older-match\n")];
+                records.extend(std::iter::repeat_n(wrong, 256));
+                records.extend([chunk("discarded\none\ntw"), chunk("o\nthree")]);
+                log_fixture(&records);
+                assert!(fs::metadata(path).unwrap().len() > 1024 * 1024);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["two", "three"]);
+                watch.tick(&mut live);
+                assert_rows(&mut live, &["two", "three"]);
+            },
+        );
     }
 
     #[test]
@@ -285,11 +849,12 @@ mod tests {
         sandbox("sandbox_tick_appends_once", || {
             let path = log_fixture(&[record("R", "inspect.plan", "initial-marker")]);
             let selected = selection(RowKey::Stage("inspect".into()));
-            let result = selected.start();
+            let result = selected.start(45);
             let mut watch = WatchLog {
                 selection: Some(selected),
                 generation: 1,
                 follow: None,
+                body_height: 45,
             };
             let (app, mut live) = fixture();
             watch.apply(
@@ -355,6 +920,41 @@ mod tests {
                 watch.apply(first, &mut live);
                 assert_eq!(rendered(&app, &mut live), painted);
                 assert!(watch.follow.is_some());
+                let height = watch.body_height;
+                // A layout change that does not grow the body does not reload.
+                app.watch_follow_error = Some("layout change".into());
+                watch.reconcile(&app, Some(7), &tx, &mut live);
+                assert_eq!(watch.body_height, height);
+                assert_eq!(watch.generation, second_generation);
+                // Replace an outstanding read, then deliver its successful stale result last.
+                watch.reconnected(&app, &tx, &mut live);
+                let stale = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                log_fixture(&[record("R", "publish", "fresh-marker")]);
+                // A reconnect of that same selection forces a fresh read.
+                watch.reconnected(&app, &tx, &mut live);
+                assert!(watch.generation > second_generation);
+                assert!(watch.follow.is_none());
+                let fresh = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                watch.apply(
+                    ResultEvent {
+                        generation: second_generation,
+                        result: Err("stale-reconnect-error".into()),
+                    },
+                    &mut live,
+                );
+                assert!(!rendered(&app, &mut live).contains("stale-reconnect-error"));
+                watch.apply(fresh, &mut live);
+                let refreshed = rendered(&app, &mut live);
+                assert!(refreshed.contains("fresh-marker"));
+                assert!(!refreshed.contains("second-marker"));
+                watch.apply(stale, &mut live);
+                assert_eq!(rendered(&app, &mut live), refreshed);
                 app.watch_following = None;
                 watch.reconcile(&app, None, &tx, &mut live);
                 assert!(watch.selection.is_none() && watch.follow.is_none());
@@ -362,11 +962,11 @@ mod tests {
                 // Keep the pane visible to detect any late result mutating its buffer.
                 app.watch_following = Some("R".into());
                 let closed = rendered(&app, &mut live);
-                assert_eq!(closed, painted);
+                assert!(!closed.contains("fresh-marker"));
                 watch.apply(
                     ResultEvent {
                         generation: second_generation,
-                        result: selection(RowKey::Root).start(),
+                        result: selection(RowKey::Root).start(45),
                     },
                     &mut live,
                 );
@@ -380,6 +980,7 @@ mod tests {
                 watch.tick(&mut live);
                 assert!(watch.follow.is_none());
                 assert_eq!(rendered(&app, &mut live), closed);
+                assert!(!rendered(&app, &mut live).contains("fresh-marker"));
             });
         });
     }

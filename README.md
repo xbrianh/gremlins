@@ -123,12 +123,17 @@ cargo build
 
 | Target | What it runs |
 |---|---|
-| `make test` | `cargo test -p gremlins --lib` |
-| `make rust-test` | `cargo test -p gremlins --lib` |
-| `make rust-fmt` | `cargo fmt --all` |
-| `make rust-fmt-check` | `cargo fmt --all -- --check` |
-| `make rust-clippy` | `cargo clippy --all-targets -- -D warnings` |
-| `make check` | rust-fmt-check + rust-clippy |
+| `make test` | All workspace Rust tests + overlay script tests |
+| `make test-rust` | `cargo test -q --workspace` |
+| `make test-overlay-tools` | `bats .gremlins/bin/tests/` |
+| `make fmt` | `cargo fmt --all` |
+| `make fmt-check` | `cargo fmt --all -- --check` |
+| `make clippy` | `cargo clippy --all-targets -- -D warnings -A deprecated` |
+| `make check` | fmt-check + clippy + cargo check |
+
+Overlay script tests require [bats-core](https://github.com/bats-core/bats-core).
+Install it with `sudo apt-get install bats` (Debian/Ubuntu) or
+`brew install bats-core` (macOS) before running `make test`.
 
 ## TUI selected conversation
 

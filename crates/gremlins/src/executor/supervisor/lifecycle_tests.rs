@@ -45,7 +45,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         reasoning_tokens: Some(1),
         turns: 1,
     };
-    let events = vec![
+    let mut events = vec![
         RunStarted {
             definition: "test".into(),
             stage: "plan".into(),
@@ -57,9 +57,11 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         },
         RunStopped {},
         RunRemoved {},
+        UsageCommitted {
+            revision: 0,
+            usage: Default::default(),
+        },
         TokenUsage {
-            usage: usage(),
-            cost_usd: Some(0.25),
             last_prompt_tokens: Some(10),
             last_cached_input_tokens: Some(2),
         },
@@ -83,6 +85,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 agent_id: "agent".into(),
                 reported: true,
                 completed: true,
+                cost_usd: None,
                 raw: serde_json::json!({"tokens": 13}),
                 usage: usage(),
             },
@@ -100,7 +103,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         Done {
             text: "done".into(),
             summary: "summary".into(),
-            usage: Some(usage()),
         },
         StreamChunk {
             text: "stream\nchunk".into(),
@@ -150,6 +152,21 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             turn: Some("turn".into()),
         },
     ];
+    let aggregate = events
+        .iter()
+        .find_map(|event| match event {
+            EventKind::ModelCallUsage { usage } => Some(usage.clone()),
+            _ => None,
+        })
+        .unwrap();
+    events.push(EventKind::ReportedAggregate { usage: aggregate });
+    for outcome in [
+        crate::events::TaskOutcome::Succeeded,
+        crate::events::TaskOutcome::Failed,
+        crate::events::TaskOutcome::Cancelled,
+    ] {
+        events.push(EventKind::TaskFinished { outcome });
+    }
     events
         .into_iter()
         .map(|event| {
@@ -159,11 +176,12 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | RunFailed { .. }
                 | RunStopped {}
                 | RunRemoved {}
+                | TaskFinished { .. }
+                | UsageCommitted { .. }
                 | TokenUsage { .. }
                 | StageTransition { .. }
                 | LogLine { .. }
                 | Bail { .. }
-                | EventKind::ModelCallUsage { .. }
                 | TurnStarted { .. }
                 | TurnComplete { .. }
                 | Done { .. }
@@ -179,6 +197,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | OperatorMessage { .. }
                 | Error { .. }
                 | SystemWarning { .. } => true,
+                EventKind::ModelCallUsage { .. } | EventKind::ReportedAggregate { .. } => false,
             };
             (event, persisted)
         })
@@ -186,7 +205,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
 }
 
 #[tokio::test]
-async fn writer_records_all_events_with_dispatch_metadata_and_dot_descendants() {
+async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendants() {
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
     use std::io::Read;
@@ -243,7 +262,7 @@ async fn writer_records_all_events_with_dispatch_metadata_and_dot_descendants() 
         if event.corr_id().run() != Some(id.as_str()) {
             descendants += 1;
         }
-        if LogRecord::for_run(&event, &id).is_some() {
+        if LogRecord::for_run(&event, &id).is_some() && !event.kind().is_usage() {
             expected.push(event);
         }
     }

@@ -145,6 +145,7 @@ fn usage_reads_all_six_counts_and_cost_for_persisted_and_live_status() {
     });
     let tree = tree.as_object().unwrap();
     let expected = RunUsage {
+        revision: 0,
         prompt_tokens: Some(101),
         completion_tokens: Some(52),
         reasoning_tokens: Some(23),

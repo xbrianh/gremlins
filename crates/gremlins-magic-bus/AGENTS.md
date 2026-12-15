@@ -87,7 +87,7 @@ helpers live in `gremlins::executor::socket`, not this crate.
 A `CorrId` names a point in the gremlin lifecycle:
 
 ```text
-run -> stage -> turn -> tool -> attempt
+run -> stage -> task -> launch -> turn -> tool
 ```
 
 - Every field is optional; the empty `CorrId::new()` matches everything.
@@ -104,9 +104,9 @@ run -> stage -> turn -> tool -> attempt
 - Stage-type metadata semantics are canonical in
   [`corr_id.rs`, “Stage type”](src/corr_id.rs). Keep that documentation authoritative
   rather than duplicating the contract here or in other bus modules.
-- The tagged string form is `r:<run>:s:<stage>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`,
-  in that fixed order, with stage type last. Legacy forms without `y` are unchanged,
-  with missing segments omitted. String values may contain `:` and `\`, escaped
+- The tagged string form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`,
+  in that fixed order, with stage type last and unset segments omitted.
+  String values may contain `:` and `\`, escaped
   as `\:` and `\\` on render, so `to_string().parse::<CorrId>()` always
   round-trips. String segments must be non-empty.
 - String builders (`with_run`, `with_stage`, `with_tool`, `with_stage_run_id`,

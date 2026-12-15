@@ -113,14 +113,31 @@ impl Client {
         Self::from_uri(ModelURI::parse(spec)?)
     }
 
+    /// Replace only the request model, retaining the selected provider and options.
+    pub(crate) fn with_request_model(&self, model: Option<&str>) -> Result<Self, String> {
+        match model.filter(|model| !model.is_empty()) {
+            Some(model) => Self::new(
+                self.provider().to_string(),
+                model.to_string(),
+                self.extra_params().clone(),
+            ),
+            None => Ok(self.clone()),
+        }
+    }
+
     /// Run one task through this client's backend, building it if needed.
     /// Use [`InteractiveSession::unattached`] when no operator controls the run.
     pub async fn run(
         &self,
-        params: RunParams,
+        mut params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
-        let backend = self
+        let client = self
+            .with_request_model(params.model.as_deref())
+            .map_err(|message| ClientError::Runtime { message })?;
+        params.model = Some(client.model().to_string());
+        params.event_model = Some(client.to_string());
+        let backend = client
             .get_or_build_backend()
             .map_err(|message| ClientError::Runtime { message })?;
         backend.run(params, interactive).await
@@ -201,14 +218,6 @@ impl Client {
         if let Some(backend) = pool.get(&spec) {
             backend.reap_all(gremlin_id);
         }
-    }
-
-    /// Cumulative spend reported by the backend, when it can report one and
-    /// when it has been built at all.
-    pub fn total_cost_usd(&self) -> Option<f64> {
-        let spec = self.to_string();
-        let pool = backend_pool().lock().expect("backend pool poisoned");
-        pool.get(&spec).and_then(|b| b.total_cost_usd())
     }
 
     /// The model half of the spec, after any parameter suffix was stripped.
@@ -338,6 +347,7 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
     } = model;
     Ok(super::agent::task::TaskModel {
         model,
+        event_model: Some(client.to_string()),
         backend: Some(backend),
         temperature: resolved.temperature,
         max_tokens: resolved.max_tokens,

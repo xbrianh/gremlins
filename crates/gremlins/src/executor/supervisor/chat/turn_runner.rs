@@ -11,7 +11,7 @@ use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::run::run_chat_stage;
+use crate::executor::run::run_chat_stage_with_client;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
 
@@ -106,6 +106,7 @@ impl TurnRunner {
         stage: ExecutorStage,
         mut gremlin: Gremlin,
         invocation: StageInvocation,
+        client: Option<Result<crate::executor::model_resolution::AgentClient, RunError>>,
     ) {
         // Lossless/unbounded bookkeeping, independent of lossy display readers.
         // Subscribe before spawning so neither skills nor Done can be lost.
@@ -122,7 +123,7 @@ impl TurnRunner {
             return;
         }
         let mut task = tokio::spawn(async move {
-            let result = run_chat_stage(&stage, &mut gremlin, invocation).await;
+            let result = run_chat_stage_with_client(&stage, &mut gremlin, invocation, client).await;
             // Stop waits for this sender, not TurnRunner cleanup (which can
             // itself call stop_run when the task loses its Gremlin).
             drop(producer_done);

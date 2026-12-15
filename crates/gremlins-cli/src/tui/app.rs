@@ -61,6 +61,16 @@ fn watch_run_preorder(ids: &[String]) -> Vec<&String> {
     ordered
 }
 
+/// Stable navigation identity shared by Watch state and its viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WatchRow {
+    List(String),
+    Tree {
+        run_id: String,
+        key: super::stage_tree::RowKey,
+    },
+}
+
 /// Application state for the TUI.
 ///
 /// Pure display state, no I/O and no widget ownership. Owned by the event
@@ -90,6 +100,7 @@ pub struct App {
     /// replacement session socket is installed.
     pub session_recreating: bool,
     pub chat_run_id: Option<String>,
+    pub retained_chat_usage: Option<gremlins::executor::gremlin::RunUsage>,
     /// Active screen. Chat is the default; the other variants are full-screen
     /// views entered from slash commands and dismissed with `Esc`.
     pub screen: Screen,
@@ -193,6 +204,7 @@ impl App {
             active_request: false,
             session_recreating: false,
             chat_run_id: Some(PENDING_SESSION_ID.to_owned()),
+            retained_chat_usage: None,
             screen: Screen::Chat,
             selected_target: Target::from_run(PENDING_SESSION_ID),
             conversation_statuses: HashMap::new(),
@@ -221,6 +233,9 @@ impl App {
 
     /// Install a new session identity, retiring the previous session's ownership.
     pub fn set_chat_run_id(&mut self, run_id: String) {
+        if self.chat_run_id.as_deref() != Some(&run_id) {
+            self.retained_chat_usage = None;
+        }
         self.conversations
             .set_session_chat_target(Target::from_run(run_id.clone()));
         self.chat_run_id = Some(run_id);
@@ -233,6 +248,7 @@ impl App {
         if old == new {
             return;
         }
+        self.retained_chat_usage = None;
         let status = self.conversation_status(&old);
         self.conversation_statuses.remove(&old);
         self.conversation_statuses.insert(new.clone(), status);
@@ -336,10 +352,24 @@ impl App {
         &self.project_name
     }
 
+    pub(crate) fn run_with_retained_usage(&mut self, id: &str) -> &mut ActiveRun {
+        let retained = (self.chat_run_id.as_deref() == Some(id))
+            .then_some(self.retained_chat_usage.as_ref())
+            .flatten();
+        self.active_runs.entry(id.to_owned()).or_insert_with(|| {
+            let mut run = ActiveRun::default();
+            if let Some(usage) = retained {
+                run.merge_usage(usage);
+            }
+            run
+        })
+    }
+
     /// Insert or merge a typed persisted run listing.
     pub fn upsert_run_from_listing(&mut self, listing: &RunListing) {
         let view = &listing.view;
-        let run = self.active_runs.entry(view.id.clone()).or_default();
+        let project_name = self.project_name.clone();
+        let run = self.run_with_retained_usage(&view.id);
         for (target, value) in [
             (&mut run.status, &view.status),
             (&mut run.stage, &view.stage),
@@ -352,7 +382,7 @@ impl App {
         if !view.project_root.as_os_str().is_empty() {
             run.project = view.project_root.to_string_lossy().into_owned();
         } else if run.project.is_empty() {
-            run.project.clone_from(&self.project_name);
+            run.project.clone_from(&project_name);
         }
         run.merge_usage(&view.usage);
     }
@@ -360,6 +390,9 @@ impl App {
     /// Update state when a run starts. If a placeholder was already inserted
     /// by an early `TokenUsage` event, merge into it instead of overwriting.
     pub fn on_run_started(&mut self, id: String, definition: String, stage: String) {
+        if self.chat_run_id.as_deref() == Some(&id) && self.retained_chat_usage.is_some() {
+            self.run_with_retained_usage(&id);
+        }
         use std::collections::hash_map::Entry;
         match self.active_runs.entry(id) {
             Entry::Occupied(mut e) => {
@@ -378,6 +411,7 @@ impl App {
                     sub_stage: String::new(),
                     definition,
                     project: self.project_name.clone(),
+                    usage_revision: None,
                     prompt_tokens: None,
                     completion_tokens: None,
                     reasoning_tokens: None,
@@ -410,7 +444,20 @@ impl App {
 
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
     pub fn on_run_removed(&mut self, id: &str) {
-        self.active_runs.remove(id);
+        if let Some(run) = self.active_runs.remove(id) {
+            if self.chat_run_id.as_deref() == Some(id) {
+                self.retained_chat_usage = Some(gremlins::executor::gremlin::RunUsage {
+                    revision: run.usage_revision.unwrap_or(0),
+                    prompt_tokens: run.prompt_tokens,
+                    completion_tokens: run.completion_tokens,
+                    reasoning_tokens: run.reasoning_tokens,
+                    cached_input_tokens: run.cached_input_tokens,
+                    cache_creation_input_tokens: run.cache_creation_input_tokens,
+                    turns: run.turns.map(|turns| turns as u64),
+                    cost_usd: run.cost_usd,
+                });
+            }
+        }
         self.live_executions
             .retain(|_, execution| execution.run_id != id);
         if self.watch_selection.as_deref() == Some(id) {
@@ -431,34 +478,21 @@ impl App {
         }
     }
 
-    /// Update token usage fields from a live `TokenUsage` daemon event.
-    /// If the run doesn't exist yet (event arrived before RunStarted),
-    /// insert a placeholder so the /watch table never shows stale `-`.
-    #[allow(clippy::too_many_arguments)]
+    /// Update only last-turn context from a live `TokenUsage` event.
+    /// Cumulative totals come from persisted listings. Early events create a placeholder.
     pub fn on_token_usage(
         &mut self,
         id: String,
-        prompt_tokens: Option<u64>,
-        completion_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        cached_input_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-        turns: usize,
-        cost_usd: Option<f64>,
         last_prompt_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
     ) {
+        if self.chat_run_id.as_deref() == Some(&id) && self.retained_chat_usage.is_some() {
+            self.run_with_retained_usage(&id);
+        }
         use std::collections::hash_map::Entry;
         match self.active_runs.entry(id) {
             Entry::Occupied(mut e) => {
                 let run = e.get_mut();
-                run.prompt_tokens = prompt_tokens;
-                run.completion_tokens = completion_tokens;
-                run.reasoning_tokens = reasoning_tokens;
-                run.cached_input_tokens = cached_input_tokens;
-                run.cache_creation_input_tokens = cache_creation_input_tokens;
-                run.turns = Some(turns);
-                run.cost_usd = cost_usd.or(run.cost_usd);
                 // Completed-turn updates replace both fields atomically
                 // so a turn with (prompt, None) doesn't combine with a
                 // stale cached value from the previous turn.
@@ -480,15 +514,9 @@ impl App {
                     sub_stage: String::new(),
                     definition: String::new(),
                     project: self.project_name.clone(),
-                    prompt_tokens,
-                    completion_tokens,
-                    reasoning_tokens,
-                    cached_input_tokens,
-                    cache_creation_input_tokens,
-                    turns: Some(turns),
-                    cost_usd,
                     last_prompt_tokens,
                     last_cached_input_tokens,
+                    ..Default::default()
                 });
                 self.ensure_watch_selection();
             }
@@ -496,13 +524,7 @@ impl App {
     }
 
     pub(crate) fn update_run_status(&mut self, id: &str, status: &str) {
-        match self.active_runs.get_mut(id) {
-            Some(run) => run.status = status.to_string(),
-            None => {
-                self.active_runs
-                    .insert(id.to_string(), ActiveRun::new(status));
-            }
-        }
+        self.run_with_retained_usage(id).status = status.to_string();
         self.ensure_watch_selection();
     }
 
@@ -643,6 +665,26 @@ impl App {
         }
     }
 
+    pub(super) fn apply_watch_usage(
+        &mut self,
+        subscription_ok: bool,
+        id: &str,
+        result: Result<super::store_queries::WatchUsage, String>,
+    ) {
+        if !subscription_ok || self.watch_following.as_deref() != Some(id) {
+            return;
+        }
+        if let Some(tree) = &mut self.watch_tree {
+            tree.finish_usage();
+            match result {
+                Ok(usage) => {
+                    tree.apply_usage(usage.revision, usage.totals);
+                }
+                Err(error) => log::warn!("watch usage for {id}: {error}"),
+            }
+        }
+    }
+
     pub fn apply_watch_tries(
         &mut self,
         subscription_ok: bool,
@@ -654,6 +696,24 @@ impl App {
         }
         if let Some(tree) = &mut self.watch_tree {
             tree.set_tries(tries.as_ref());
+        }
+    }
+
+    pub(super) fn watch_cursor_jump(&mut self, row: WatchRow) {
+        match row {
+            WatchRow::List(id) if self.watch_following.is_none() => {
+                if self.watch_ids().contains(&id) {
+                    self.watch_selection = Some(id);
+                }
+            }
+            WatchRow::Tree { run_id, key } if self.watch_following.as_ref() == Some(&run_id) => {
+                if let Some(tree) = &mut self.watch_tree {
+                    if tree.run_id == run_id && tree.rows.iter().any(|row| row.key == key) {
+                        tree.cursor = key;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1020,6 +1080,49 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removal_retains_unrevisioned_measured_usage_and_unrelated_updates_preserve_it() {
+        let mut app = super::App::new();
+        app.set_chat_run_id("chat".into());
+        app.active_runs.insert(
+            "chat".into(),
+            super::ActiveRun {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(20),
+                reasoning_tokens: Some(5),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(2),
+                turns: Some(3),
+                cost_usd: Some(0.25),
+                ..Default::default()
+            },
+        );
+        app.on_run_removed("chat");
+        app.on_run_removed("chat");
+        let retained = app.retained_chat_usage.unwrap();
+        assert_eq!(retained.revision, 0);
+        assert_eq!(retained.prompt_tokens, Some(0));
+        assert_eq!(retained.completion_tokens, Some(20));
+        assert_eq!(retained.reasoning_tokens, Some(5));
+        assert_eq!(retained.cached_input_tokens, Some(0));
+        assert_eq!(retained.cache_creation_input_tokens, Some(2));
+        assert_eq!(retained.turns, Some(3));
+        assert_eq!(retained.cost_usd, Some(0.25));
+        let mut unrelated = listing();
+        unrelated.view.definition = "renamed".into();
+        app.upsert_run_from_listing(&unrelated);
+        app.on_run_removed(&unrelated.view.id);
+        assert_eq!(
+            app.retained_chat_usage.as_ref().unwrap().completion_tokens,
+            Some(20)
+        );
+        app.on_run_started("chat".into(), "chat".into(), "work".into());
+        assert_eq!(app.active_runs["chat"].completion_tokens, Some(20));
+        assert_eq!(app.active_runs["chat"].usage_revision, Some(0));
+        app.set_chat_run_id("replacement".into());
+        assert!(app.retained_chat_usage.is_none());
+    }
+
     fn listing() -> super::RunListing {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
@@ -1070,6 +1173,7 @@ mod tests {
             cache_creation_input_tokens: Some(10),
             turns: Some(2),
             cost_usd: Some(0.5),
+            revision: 0,
         };
         app.upsert_run_from_listing(&listing);
         let run = app.active_runs.get_mut("listed").unwrap();
@@ -1101,6 +1205,90 @@ mod tests {
         assert_eq!(run.cost_usd, Some(0.0));
         assert_eq!(run.last_prompt_tokens, Some(40));
         assert_eq!(run.last_cached_input_tokens, Some(15));
+    }
+
+    #[test]
+    fn live_usage_preserves_aggregate_totals_and_listing_preserves_context() {
+        use gremlins::executor::gremlin::RunUsage;
+        let mut app = App::new();
+        let mut listing = listing();
+        listing.view.usage = RunUsage {
+            prompt_tokens: Some(12_800),
+            completion_tokens: Some(640),
+            reasoning_tokens: Some(160),
+            cached_input_tokens: Some(3_200),
+            cache_creation_input_tokens: Some(400),
+            turns: Some(8),
+            cost_usd: Some(0.8),
+            revision: 0,
+        };
+        app.upsert_run_from_listing(&listing);
+        app.on_token_usage("listed".into(), Some(500), Some(200));
+        let run = &app.active_runs["listed"];
+        assert_eq!(run.prompt_tokens, Some(12_800));
+        assert_eq!(run.completion_tokens, Some(640));
+        assert_eq!(run.reasoning_tokens, Some(160));
+        assert_eq!(run.cached_input_tokens, Some(3_200));
+        assert_eq!(run.cache_creation_input_tokens, Some(400));
+        assert_eq!(run.turns, Some(8));
+        assert_eq!(run.cost_usd, Some(0.8));
+        assert_eq!(run.last_prompt_tokens, Some(500));
+        assert_eq!(run.last_cached_input_tokens, Some(200));
+    }
+
+    #[test]
+    fn listing_revision_guard_only_rejects_usage() {
+        use gremlins::executor::gremlin::RunUsage;
+        let mut app = App::new();
+        let mut listing = listing();
+        app.upsert_run_from_listing(&listing);
+        app.active_runs
+            .get_mut("listed")
+            .unwrap()
+            .apply_pushed_usage(
+                2,
+                RunUsage {
+                    prompt_tokens: Some(12800),
+                    turns: Some(2),
+                    ..Default::default()
+                },
+            );
+        for (revision, tokens, expected) in [(1, 100, 12800), (2, 900, 900)] {
+            listing.view.status = "done".into();
+            listing.view.stage = "B".into();
+            listing.view.definition = "updated".into();
+            listing.view.project_root = "/new/project".into();
+            listing.view.usage = RunUsage {
+                revision,
+                prompt_tokens: Some(tokens),
+                ..Default::default()
+            };
+            app.upsert_run_from_listing(&listing);
+            let run = &app.active_runs["listed"];
+            assert_eq!(run.usage_revision, Some(2));
+            assert_eq!(run.prompt_tokens, Some(expected));
+            assert_eq!(run.turns, Some(2));
+            assert_eq!(run.status, "done");
+            assert_eq!(run.stage, "B");
+            assert_eq!(run.definition, "updated");
+            assert_eq!(run.project, "/new/project");
+        }
+        listing.view.status = "stopped".into();
+        listing.view.usage.revision = 1;
+        let removed = crate::tui::store_queries::reconcile_store_snapshot(
+            &mut app,
+            1,
+            1,
+            std::slice::from_ref(&listing),
+        );
+        assert!(removed.is_empty());
+        assert_eq!(app.active_runs["listed"].status, "stopped");
+        assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
+        assert_eq!(app.active_runs["listed"].usage_revision, Some(2));
+        listing.view.usage.revision = 3;
+        app.upsert_run_from_listing(&listing);
+        assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
+        assert_eq!(app.active_runs["listed"].usage_revision, Some(3));
     }
 
     #[test]
@@ -1803,37 +1991,22 @@ mod tests {
         // Simulate first live turn event with real cache-hit data.
         app.on_token_usage(
             "g1".into(),
-            Some(10_000), // prompt_tokens (cumulative)
-            Some(5_000),  // completion_tokens
-            Some(1_000),  // reasoning_tokens
-            Some(2_000),  // cached_input_tokens (cumulative)
-            Some(500),    // cache_creation_input_tokens
-            2,            // turns
-            Some(0.15),   // cost_usd
-            Some(5_000),  // last_prompt_tokens (this turn)
-            Some(2_500),  // last_cached_input_tokens (50% cache rate)
+            Some(5_000), // last_prompt_tokens (this turn)
+            Some(2_500), // last_cached_input_tokens (50% cache rate)
         );
 
         // Simulate terminal-finalize TokenUsage event — fields are None.
         app.on_token_usage(
             "g1".into(),
-            Some(10_000),
-            Some(5_000),
-            Some(1_000),
-            Some(2_000),
-            Some(500),
-            2,
-            None, // cost_usd comes in as None
             None, // last_prompt_tokens is None from terminal
             None, // last_cached_input_tokens is None from terminal
         );
 
         let run = app.active_runs.get("g1").expect("run must exist");
-        // Cumulative fields are overwritten (last write wins).
-        assert_eq!(run.prompt_tokens, Some(10_000));
-        assert_eq!(run.cached_input_tokens, Some(2_000));
-        // cost_usd uses .or() — preserved from first call.
-        assert_eq!(run.cost_usd, Some(0.15));
+        // Live events do not populate cumulative fields.
+        assert_eq!(run.prompt_tokens, None);
+        assert_eq!(run.cached_input_tokens, None);
+        assert_eq!(run.cost_usd, None);
         // Last-turn fields must also preserve the earlier Some values.
         assert_eq!(
             run.last_prompt_tokens,
@@ -1857,13 +2030,6 @@ mod tests {
         // Turn 1: 5000 prompt, 2500 cached → 50% cache rate.
         app.on_token_usage(
             "g1".into(),
-            Some(10_000), // cumulative prompt
-            Some(5_000),  // cumulative completion
-            Some(1_000),  // cumulative reasoning
-            Some(2_000),  // cumulative cached
-            Some(500),    // cumulative cache_creation
-            1,            // turns
-            Some(0.10),
             Some(5_000), // last_prompt_tokens
             Some(2_500), // last_cached_input_tokens
         );
@@ -1872,13 +2038,6 @@ mod tests {
         // atomically — prompt→Some(1000), cached→None.
         app.on_token_usage(
             "g1".into(),
-            Some(11_000), // cumulative prompt
-            Some(6_000),  // cumulative completion
-            Some(1_500),  // cumulative reasoning
-            Some(2_000),  // cumulative cached (unchanged)
-            Some(500),
-            2,
-            Some(0.15),
             Some(1_000), // last_prompt_tokens — this turn
             None,        // last_cached_input_tokens — no cache hits
         );

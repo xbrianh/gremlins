@@ -7,6 +7,44 @@ use crate::events::EventKind;
 
 mod text;
 
+/// Validated usage payload and correlation identity.
+#[derive(Debug)]
+pub(crate) struct UsageRecordParts {
+    pub corr_id: CorrId,
+    pub kind: crate::events::UsageRecordKind,
+    pub usage: crate::events::ModelCallUsage,
+}
+
+/// Ignore non-JSON and unrelated events; reject malformed recognized usage records.
+pub(crate) fn decode_usage_line(line: &[u8]) -> serde_json::Result<Option<UsageRecordParts>> {
+    let value: serde_json::Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    match value
+        .get("event")
+        .and_then(|event| event.get("type"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("model_call_usage" | "reported_aggregate") => {}
+        _ => return Ok(None),
+    }
+    let record = LogRecord::from_value(&value)?;
+    let Some((kind, usage)) = record.event.usage_record_parts() else {
+        return Ok(None);
+    };
+    Ok(Some(UsageRecordParts {
+        corr_id: record.corr_id,
+        kind,
+        usage: usage.clone(),
+    }))
+}
+
+/// Encode a complete journal line while preserving dispatch metadata.
+pub(crate) fn encode_usage_line(dispatch: &DispatchEvent<EventKind>) -> serde_json::Result<String> {
+    LogRecordRef::from(dispatch).encode_line()
+}
+
 /// One bus event, retaining its emission time, identity, context, and sequence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogRecord {
@@ -35,7 +73,7 @@ pub(crate) struct LogRecordRef<'a> {
     pub(crate) event: &'a EventKind,
 }
 
-impl LogRecordRef<'_> {
+impl<'a> LogRecordRef<'a> {
     /// Encode one complete JSONL record, including its line terminator.
     pub(crate) fn encode_line(&self) -> serde_json::Result<String> {
         let mut line = serde_json::to_string(self)?;
@@ -83,6 +121,11 @@ impl LogRecord {
         text::render_text_lines(self, owner)
     }
 
+    /// The readable event body, without timestamp or correlation labels.
+    pub fn text_body(&self) -> Option<std::borrow::Cow<'_, str>> {
+        text::text_body(self)
+    }
+
     /// Encode an event as compact JSON, without a trailing newline.
     pub fn encode(event: &DispatchEvent<EventKind>) -> serde_json::Result<String> {
         serde_json::to_string(&LogRecordRef::from(event))
@@ -119,6 +162,163 @@ mod corr_id_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_dispatch(aggregate: bool) -> DispatchEvent<EventKind> {
+        let usage = serde_json::from_value(serde_json::json!({
+            "request_id": "request", "request_kind": "workflow",
+            "provider": "provider", "model": "model", "agent_id": "agent",
+            "reported": true, "completed": false,
+            "raw": {"nested": [null, 3, "λ"]},
+            "usage": {"prompt_tokens": 0, "completion_tokens": null, "turns": 2}
+        }))
+        .unwrap();
+        DispatchEvent::new(
+            CorrId::new().with_run("codec.child").with_stage("leaf"),
+            if aggregate {
+                EventKind::ReportedAggregate { usage }
+            } else {
+                EventKind::ModelCallUsage { usage }
+            },
+        )
+    }
+
+    #[test]
+    fn usage_codec_round_trips_both_kinds() {
+        for aggregate in [false, true] {
+            let dispatch = usage_dispatch(aggregate);
+            let line = encode_usage_line(&dispatch).unwrap();
+            assert_eq!(line.lines().count(), 1);
+            let parts = decode_usage_line(line.as_bytes()).unwrap().unwrap();
+            assert_eq!(&parts.corr_id, dispatch.corr_id());
+            let (kind, usage) = dispatch.kind().usage_record_parts().unwrap();
+            assert_eq!(parts.kind, kind);
+            assert_eq!(
+                serde_json::to_value(parts.usage).unwrap(),
+                serde_json::to_value(usage).unwrap()
+            );
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(value.get("accounting_stage_path").is_none());
+            assert_eq!(
+                value,
+                serde_json::from_str::<serde_json::Value>(&LogRecord::encode(&dispatch).unwrap())
+                    .unwrap()
+            );
+        }
+        assert!(!EventKind::StreamReset.is_usage());
+    }
+
+    #[test]
+    fn usage_codec_ignores_invalid_json_and_nonusage() {
+        for line in [
+            "",
+            "{",
+            "not json",
+            "null",
+            "[]",
+            "{}",
+            r#"{"event":{"type":"unknown"}}"#,
+            r#"{"ts":false,"corr_id":[],"event":{"type":"stream_reset"}}"#,
+            r#"{"event":{"type":null}}"#,
+            r#"{"event":null}"#,
+        ] {
+            assert!(
+                decode_usage_line(line.as_bytes()).unwrap().is_none(),
+                "{line}"
+            );
+        }
+        assert!(decode_usage_line(&[0xff]).unwrap().is_none());
+    }
+
+    #[test]
+    fn usage_codec_rejects_malformed_recognized_records() {
+        for aggregate in [false, true] {
+            let dispatch = usage_dispatch(aggregate);
+            assert!(dispatch.kind().is_usage());
+            let valid: serde_json::Value =
+                serde_json::from_str(&encode_usage_line(&dispatch).unwrap()).unwrap();
+            for field in ["ts", "seq", "corr_id", "event"] {
+                let mut bad = valid.clone();
+                if field == "event" {
+                    bad["event"].as_object_mut().unwrap().remove("usage");
+                } else {
+                    bad.as_object_mut().unwrap().remove(field);
+                }
+                assert!(
+                    decode_usage_line(bad.to_string().as_bytes()).is_err(),
+                    "{bad}"
+                );
+            }
+            for usage in [
+                serde_json::Value::Null,
+                serde_json::json!(false),
+                serde_json::json!({}),
+            ] {
+                let mut bad = valid.clone();
+                bad["event"]["usage"] = usage;
+                assert!(
+                    decode_usage_line(bad.to_string().as_bytes()).is_err(),
+                    "{bad}"
+                );
+            }
+            for (field, value) in [
+                ("corr_id", serde_json::Value::Null),
+                ("corr_id", serde_json::json!([])),
+                ("corr_id", serde_json::json!("invalid")),
+                ("model", serde_json::json!(42)),
+                ("task_kind", serde_json::json!(false)),
+                ("ts", serde_json::json!(-1)),
+                ("seq", serde_json::json!("1")),
+            ] {
+                let mut bad = valid.clone();
+                bad[field] = value;
+                assert!(
+                    decode_usage_line(bad.to_string().as_bytes()).is_err(),
+                    "{bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reported_aggregate_round_trips_and_suppresses_text() {
+        let event = serde_json::json!({
+            "type": "reported_aggregate",
+            "usage": {
+                "request_id": "aggregate-1", "request_kind": "workflow",
+                "provider": "provider", "model": "model", "agent_id": "agent-1",
+                "reported": true, "completed": true,
+                "raw": {"input_tokens": 12, "details": {"cached": 3}},
+                "usage": {"prompt_tokens": 12, "completion_tokens": 0, "turns": 0}
+            }
+        });
+        let dispatch = DispatchEvent::new(
+            CorrId::new().with_run("owner.child").with_stage("stage"),
+            serde_json::from_value(event.clone()).unwrap(),
+        )
+        .with_context(gremlins_magic_bus::EventContext {
+            model: Some("model".into()),
+            task_kind: Some("review".into()),
+        });
+        let json = LogRecord::encode(&dispatch).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["event"], event);
+        assert_eq!(
+            LogRecord::for_run(&dispatch, "owner")
+                .unwrap()
+                .encode_line()
+                .unwrap(),
+            format!("{json}\n")
+        );
+        for record in [
+            LogRecord::decode(&json).unwrap(),
+            LogRecord::from_value(&value).unwrap(),
+        ] {
+            assert!(matches!(&record.event, EventKind::ReportedAggregate { .. }));
+            assert_eq!(serde_json::to_value(&record).unwrap(), value);
+            assert!(record.render_text("owner").is_empty());
+            assert!(record.render_text_lines("owner").next().is_none());
+        }
+    }
 
     #[test]
     fn from_value_matches_decode() {
@@ -325,6 +525,33 @@ mod tests {
             format!("{}\n", serde_json::to_string(&decoded).unwrap()),
             line
         );
+    }
+
+    #[test]
+    fn usage_line_preserves_dispatch_without_projection_metadata() {
+        let dispatch = DispatchEvent::new(
+            CorrId::new()
+                .with_run("record-test.child")
+                .with_stage("leaf"),
+            EventKind::StreamReset,
+        )
+        .with_context(gremlins_magic_bus::EventContext {
+            model: Some("model".into()),
+            task_kind: Some("Implement".into()),
+        });
+        let line = encode_usage_line(&dispatch).unwrap();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.lines().count(), 1);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(value.get("accounting_stage_path").is_none());
+        assert_eq!(
+            value,
+            serde_json::from_str::<serde_json::Value>(&LogRecord::encode(&dispatch).unwrap())
+                .unwrap()
+        );
+        let decoded = LogRecord::decode(&line).unwrap();
+        assert_eq!(&decoded.corr_id, dispatch.corr_id());
+        assert_eq!(decoded.seq, dispatch.seq());
     }
 
     #[test]

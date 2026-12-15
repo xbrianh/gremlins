@@ -1,15 +1,28 @@
 //! Pure, identity-keyed stage outline for one exact run.
 
+#[cfg(test)]
+mod model_tests;
+
+mod executions;
+mod models;
+mod tasks;
+mod usage;
+pub(crate) use tasks::TreeStatuses;
+use tasks::{Task, Tasks};
 pub(crate) mod view;
 
+use executions::{Execution, Executions};
+
 use gremlins::definition::r#static::StaticDefinition;
-use gremlins::events::EventKind;
+use gremlins::events::{CorrId, EventKind, TaskOutcome};
+use gremlins::executor::gremlin::RunUsage;
 use gremlins::log_record::LogRecord;
 use gremlins::stage_spec::node::StageSpec;
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
+use usage::UsageRefresh;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StageKind {
@@ -45,6 +58,7 @@ pub(crate) enum RowKind {
     Run,
     Stage(StageKind),
     Child,
+    Task,
 }
 
 impl RowKind {
@@ -63,6 +77,7 @@ impl fmt::Display for RowKind {
             Self::Run => f.write_str("run"),
             Self::Stage(kind) => write!(f, "{kind}"),
             Self::Child => f.write_str("child"),
+            Self::Task => f.write_str("task"),
         }
     }
 }
@@ -101,7 +116,41 @@ const MAX_PENDING_KEY_BYTES: usize = 4096;
 pub(crate) enum RowKey {
     Root,
     Stage(String),
+    Execution {
+        path: String,
+        stage_run_id: String,
+    },
     Child(String),
+    Task {
+        path: String,
+        stage_run_id: String,
+        task: String,
+    },
+}
+
+pub(super) type RowScopes = Vec<(RowKey, Vec<CorrId>)>;
+
+impl RowKey {
+    fn scope(&self, run_id: &str) -> CorrId {
+        match self {
+            Self::Root => CorrId::new().with_run(run_id),
+            Self::Stage(path) => CorrId::new().with_run(run_id).with_stage(path.as_str()),
+            Self::Execution { path, stage_run_id } => CorrId::new()
+                .with_run(run_id)
+                .with_stage(path.as_str())
+                .with_stage_run_id(stage_run_id.as_str()),
+            Self::Child(run) => CorrId::new().with_run(run.as_str()),
+            Self::Task {
+                path,
+                stage_run_id,
+                task,
+            } => CorrId::new()
+                .with_run(run_id)
+                .with_stage(path.as_str())
+                .with_stage_run_id(stage_run_id.as_str())
+                .with_task(task.as_str()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -130,6 +179,12 @@ pub(crate) struct StageTree {
     pub cursor: RowKey,
     loaded: bool,
     pending: Vec<PendingStatus>,
+    executions: Executions,
+    tasks: Tasks,
+    models: models::StageModels,
+    defer_execution_rows: bool,
+    execution_rows_changed: bool,
+    pending_task_closures: HashSet<(String, String)>,
     /// Persisted `parallel_tries`: (structural row path, local group, ordinal).
     tries: Vec<(String, String, u64)>,
     /// Keys updated by live frames; persisted seeds never overwrite them.
@@ -137,6 +192,9 @@ pub(crate) struct StageTree {
     /// Child runs whose structural parent awaits fresher parallel metadata.
     unresolved: Vec<(String, Status)>,
     wants_tries: bool,
+    pub(crate) usage: UsageRefresh,
+    usage_cache: view::UsageCache,
+    cached_row_scopes: RowScopes,
 }
 
 impl StageTree {
@@ -151,14 +209,23 @@ impl StageTree {
                 depth: 0,
                 status: Status::Pending,
             }],
-            run_id,
+            run_id: run_id.clone(),
             cursor: RowKey::Root,
             loaded: false,
             pending: Vec::new(),
+            executions: Executions::default(),
+            tasks: Tasks::default(),
+            models: models::StageModels::default(),
+            defer_execution_rows: false,
+            execution_rows_changed: false,
+            pending_task_closures: HashSet::new(),
             tries: Vec::new(),
             live: HashSet::new(),
             unresolved: Vec::new(),
             wants_tries: false,
+            usage: UsageRefresh::default(),
+            usage_cache: view::UsageCache::default(),
+            cached_row_scopes: vec![(RowKey::Root, vec![CorrId::new().with_run(run_id.as_str())])],
         }
     }
 
@@ -168,10 +235,91 @@ impl StageTree {
         }
         flatten(&mut self.rows, definition.stages(), "", 1);
         self.loaded = true;
+        let pending_tasks = self.tasks.drain_pending();
+        for task in pending_tasks {
+            if self.accepts_task(&task.path) {
+                self.tasks.record(task);
+            }
+        }
         for update in std::mem::take(&mut self.pending) {
             self.apply_status(update.key, update.status, true);
         }
-        self.rebuild_connectors();
+        // Loading needs refreshed connectors and usage scopes even without executions.
+        self.execution_rows_changed = true;
+        self.batch_executions(|tree| {
+            let pending: Vec<_> = tree
+                .executions
+                .drain_pending()
+                .filter(|(entry, _)| tree.accepts_execution(&entry.path))
+                .collect();
+            if tree
+                .executions
+                .seed(pending.iter().map(|(entry, _)| entry.clone()))
+            {
+                tree.executions_changed();
+            }
+            for (entry, is_live) in pending {
+                // Preserve completion tombstones before replay consumes pending history.
+                if entry.status == Status::Done {
+                    tree.close_execution_tasks(&entry.path, &entry.stage_run_id);
+                }
+                if is_live {
+                    tree.observe_execution(entry.path, entry.stage_run_id, entry.status, true);
+                }
+            }
+        });
+    }
+
+    /// Correlation-prefix unions in display order, including structurally attached children.
+    pub(crate) fn row_scopes(&self) -> RowScopes {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let mut scopes = vec![row.key.scope(&self.run_id)];
+                if matches!(row.key, RowKey::Stage(_)) {
+                    scopes.extend(self.descendant_child_scopes(index));
+                }
+                (row.key.clone(), scopes)
+            })
+            .collect()
+    }
+
+    fn descendant_child_scopes(&self, index: usize) -> impl Iterator<Item = CorrId> + '_ {
+        let depth = self.rows[index].depth;
+        self.rows[index + 1..]
+            .iter()
+            .take_while(move |child| child.depth > depth)
+            .filter(|child| matches!(child.key, RowKey::Child(_)))
+            .map(|child| child.key.scope(&self.run_id))
+    }
+
+    /// Install a snapshot unless a newer ledger revision has already been applied.
+    pub(crate) fn apply_usage(
+        &mut self,
+        revision: u64,
+        totals: impl IntoIterator<Item = (RowKey, RunUsage)>,
+    ) -> bool {
+        if !self.usage.apply(revision, totals) {
+            return false;
+        }
+        self.prune_task_totals();
+        self.usage_cache.apply(&self.usage.totals, &self.rows);
+        true
+    }
+
+    pub(crate) fn request_usage(&mut self) {
+        self.usage.request();
+    }
+
+    pub(crate) fn take_usage_request(&mut self) -> Option<RowScopes> {
+        self.usage
+            .take(self.loaded)
+            .then(|| self.cached_row_scopes.clone())
+    }
+
+    pub(crate) fn finish_usage(&mut self) {
+        self.usage.finish();
     }
 
     /// Install persisted parallel-group metadata and retry unresolved children.
@@ -200,25 +348,88 @@ impl StageTree {
     }
 
     /// Non-pending statuses, for seeding a live tree from persisted history.
-    pub(crate) fn statuses(&self) -> Vec<(RowKey, Status)> {
-        self.rows
+    pub(crate) fn statuses(&self) -> TreeStatuses {
+        let statuses = self
+            .rows
             .iter()
-            .filter(|row| row.key != RowKey::Root && row.status != Status::Pending)
+            .filter(|row| {
+                matches!(row.key, RowKey::Stage(_) | RowKey::Child(_))
+                    && row.status != Status::Pending
+            })
             .map(|row| (row.key.clone(), row.status))
-            .collect()
+            .chain(self.executions.statuses())
+            .collect();
+        TreeStatuses {
+            statuses,
+            tasks: self.tasks.entries().to_vec(),
+            models: self.models.clone(),
+        }
     }
 
     /// Apply persisted statuses without overriding anything seen live.
-    pub(crate) fn seed(&mut self, statuses: Vec<(RowKey, Status)>) {
-        for (key, status) in statuses {
-            if !self.live.contains(&key) {
-                self.apply_status(key, status, true);
+    pub(crate) fn seed(&mut self, statuses: impl Into<TreeStatuses>) {
+        let statuses = statuses.into();
+        self.batch_executions(|tree| tree.seed_inner(statuses));
+    }
+
+    fn seed_inner(&mut self, statuses: TreeStatuses) {
+        self.models.seed(statuses.models);
+        let tasks: Vec<_> = statuses
+            .tasks
+            .into_iter()
+            .filter(|task| !self.loaded || self.accepts_task(&task.path))
+            .collect();
+        let mut reconcile: HashSet<_> = tasks
+            .iter()
+            .map(|task| (task.path.clone(), task.stage_run_id.clone()))
+            .collect();
+        if self.loaded {
+            self.tasks.seed(tasks);
+        } else {
+            self.tasks
+                .buffer_seed(tasks, self.pending_total() - self.tasks.pending_len());
+        }
+        self.executions_changed();
+        let mut entries = Vec::new();
+        for (key, status) in statuses.statuses {
+            match key {
+                RowKey::Execution { path, stage_run_id } => {
+                    reconcile.insert((path.clone(), stage_run_id.clone()));
+                    let entry = Execution {
+                        path,
+                        stage_run_id,
+                        status,
+                    };
+                    if !self.loaded {
+                        self.executions.buffer_seed(
+                            entry,
+                            self.pending_total() - self.executions.pending().len(),
+                        );
+                    } else if self.accepts_execution(&entry.path) {
+                        entries.push(entry);
+                    }
+                }
+                key if !self.live.contains(&key) => {
+                    self.apply_status(key, status, true);
+                }
+                _ => {}
+            }
+        }
+        if self.executions.seed(entries) {
+            self.executions_changed();
+        }
+        for (path, id) in reconcile {
+            if self.executions.is_closed(&path, &id) {
+                self.close_execution_tasks(&path, &id);
             }
         }
     }
 
     pub(crate) fn fail_load(&mut self) {
         self.pending.clear();
+        self.tasks.clear();
+        self.pending_task_closures.clear();
+        self.executions.drain_pending().for_each(drop);
         self.loaded = true;
     }
 
@@ -234,9 +445,70 @@ impl StageTree {
             return;
         };
         if run == self.run_id {
+            self.models.observe(record);
             self.observe_boundary(&record.event);
+            self.observe_task(record);
         } else if is_descendant(run, &self.run_id) {
             self.observe_child(run, &record.event);
+        }
+    }
+
+    fn accepts_task(&self, path: &str) -> bool {
+        self.rows.iter().any(|row| {
+            matches!(&row.key, RowKey::Stage(p) if p == path)
+                && row.kind == RowKind::Stage(StageKind::Agent)
+        })
+    }
+
+    fn pending_total(&self) -> usize {
+        self.pending.len() + self.executions.pending().len() + self.tasks.pending_len()
+    }
+
+    fn close_execution_tasks(&mut self, path: &str, id: &str) {
+        if self.defer_execution_rows {
+            self.pending_task_closures
+                .insert((path.to_owned(), id.to_owned()));
+        } else if self.tasks.close(path, id) {
+            self.executions_changed();
+        }
+    }
+
+    fn close_finished_tasks(&mut self) {
+        for (path, id) in self.pending_task_closures.drain() {
+            if self.tasks.close(&path, &id) {
+                self.execution_rows_changed = true;
+            }
+        }
+    }
+
+    fn observe_task(&mut self, record: &LogRecord) {
+        let (Some(path), Some(execution), Some(id)) = (
+            record.corr_id.stage(),
+            record.corr_id.stage_run_id(),
+            record.corr_id.task(),
+        ) else {
+            return;
+        };
+        let outcome: Option<TaskOutcome> = match &record.event {
+            EventKind::TaskFinished { outcome } => Some(*outcome),
+            _ => None,
+        };
+        let task = Task {
+            path: path.into(),
+            stage_run_id: execution.into(),
+            task: id.into(),
+            kind: record.task_kind.clone(),
+            model: record.model.clone(),
+            outcome,
+            inferred_stopped: self.executions.is_closed(path, execution),
+        };
+        if self.loaded {
+            if self.accepts_task(path) && self.tasks.record(task) {
+                self.executions_changed();
+            }
+        } else {
+            self.tasks
+                .buffer(task, self.pending_total() - self.tasks.pending_len());
         }
     }
 
@@ -271,6 +543,21 @@ impl StageTree {
                     );
                 }
             }
+            if matches!(stage_type.as_str(), "agent" | "exec") {
+                self.observe_execution(
+                    stage.clone(),
+                    stage_run_id.clone(),
+                    if *active {
+                        Status::Running
+                    } else {
+                        Status::Done
+                    },
+                    true,
+                );
+            }
+            if !active {
+                self.close_execution_tasks(stage, stage_run_id);
+            }
             self.observe_status(
                 RowKey::Stage(stage.clone()),
                 if *active {
@@ -284,28 +571,35 @@ impl StageTree {
     }
 
     fn observe_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
-        self.live.insert(key.clone());
-        self.apply_status(key, status, overwrite);
+        self.apply_status(key.clone(), status, overwrite);
+        self.live.insert(key);
     }
 
-    fn apply_status(&mut self, key: RowKey, status: Status, overwrite: bool) {
+    fn apply_status(&mut self, key: RowKey, status: Status, overwrite: bool) -> bool {
+        debug_assert!(
+            !matches!(key, RowKey::Execution { .. }),
+            "execution statuses must go through Executions"
+        );
         if !self.loaded {
-            if let Some(update) = self.pending.iter_mut().find(|update| update.key == key) {
+            let pending_count = self.pending_total();
+            let pending = &mut self.pending;
+            if let Some(update) = pending.iter_mut().find(|update| update.key == key) {
                 if overwrite {
                     update.status = status;
                 }
-                return;
+                return true;
             }
             let bytes = match &key {
                 RowKey::Stage(path) | RowKey::Child(path) => path.len(),
-                RowKey::Root => return,
+                RowKey::Root | RowKey::Execution { .. } | RowKey::Task { .. } => return false,
             };
             // Keep first-seen identities when full; existing entries still update.
             // Bound key bytes as well as count; never retain JSON/output payloads.
-            if self.pending.len() < MAX_PENDING_STATUSES && bytes <= MAX_PENDING_KEY_BYTES {
-                self.pending.push(PendingStatus { key, status });
+            if pending_count < MAX_PENDING_STATUSES && bytes <= MAX_PENDING_KEY_BYTES {
+                pending.push(PendingStatus { key, status });
+                return true;
             }
-            return;
+            return false;
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.key == key) {
             if overwrite || row.status == Status::Pending {
@@ -321,7 +615,7 @@ impl StageTree {
                     }
                 }
                 self.wants_tries = true;
-                return;
+                return true;
             };
             {
                 self.insert_child(
@@ -338,6 +632,117 @@ impl StageTree {
                 );
             }
         }
+        true
+    }
+
+    /// Build execution rows and their caches once for a history or pending batch.
+    pub(crate) fn batch_executions(&mut self, apply: impl FnOnce(&mut Self)) {
+        let was_deferred = std::mem::replace(&mut self.defer_execution_rows, true);
+        apply(self);
+        if !was_deferred {
+            self.close_finished_tasks();
+        }
+        self.defer_execution_rows = was_deferred;
+        if !was_deferred && std::mem::take(&mut self.execution_rows_changed) {
+            self.structure_changed();
+        }
+    }
+
+    fn accepts_execution(&self, path: &str) -> bool {
+        self.rows.iter().any(|row| {
+            matches!(&row.key, RowKey::Stage(parent) if parent == path)
+                && matches!(row.kind, RowKind::Stage(StageKind::Agent | StageKind::Exec))
+        })
+    }
+
+    fn observe_execution(&mut self, path: String, id: String, status: Status, overwrite: bool) {
+        if !self.loaded {
+            self.executions.buffer(
+                path,
+                id,
+                status,
+                overwrite,
+                self.pending_total() - self.executions.pending().len(),
+            );
+        } else if self.accepts_execution(&path)
+            && self.executions.record(path, id, status, overwrite)
+        {
+            self.executions_changed();
+        }
+    }
+
+    fn executions_changed(&mut self) {
+        if self.defer_execution_rows {
+            self.execution_rows_changed = true;
+        } else {
+            self.structure_changed();
+        }
+    }
+
+    fn structure_changed(&mut self) {
+        self.rebuild_execution_rows();
+        self.rebuild_connectors();
+        self.request_usage();
+    }
+
+    fn fallback_cursor_chain(&self) -> Vec<RowKey> {
+        let index = self.cursor_index();
+        let depth = self.rows[index].depth;
+        self.rows[..index]
+            .iter()
+            .rev()
+            .scan(depth, |depth, row| {
+                if row.depth < *depth {
+                    *depth = row.depth;
+                    Some(Some(row.key.clone()))
+                } else {
+                    Some(None)
+                }
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn rebuild_execution_rows(&mut self) {
+        let fallback = self.fallback_cursor_chain();
+        let rows = std::mem::take(&mut self.rows);
+        for parent in rows
+            .into_iter()
+            .filter(|row| !matches!(row.key, RowKey::Execution { .. } | RowKey::Task { .. }))
+        {
+            let executions: Vec<_> = self.executions.rows_for(&parent).collect();
+            self.rows.push(parent.clone());
+            let displayed: std::collections::HashSet<_> = executions
+                .iter()
+                .filter_map(|row| match &row.key {
+                    RowKey::Execution { stage_run_id, .. } => Some(stage_run_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            // A Task can precede its boundary, even after other executions are shown.
+            self.tasks
+                .append_rows(&mut self.rows, &parent, |id| !displayed.contains(id));
+            for execution in &executions {
+                self.rows.push(execution.clone());
+                if let RowKey::Execution { stage_run_id, .. } = &execution.key {
+                    self.tasks
+                        .append_rows(&mut self.rows, execution, |id| id == stage_run_id);
+                }
+            }
+        }
+        if !self.rows.iter().any(|row| row.key == self.cursor) {
+            self.cursor = fallback
+                .into_iter()
+                .find(|key| self.rows.iter().any(|row| &row.key == key))
+                .unwrap_or(RowKey::Root);
+        }
+        self.prune_task_totals();
+    }
+
+    fn prune_task_totals(&mut self) {
+        self.usage.totals.retain(|key, _| {
+            !matches!(key, RowKey::Task { .. }) || self.rows.iter().any(|row| &row.key == key)
+        });
     }
 
     // Rebuilt only on structural changes; rendering needs no suffix scans.
@@ -359,15 +764,18 @@ impl StageTree {
             }
             row.connectors.clone_from(&ancestors);
         }
+        self.cached_row_scopes = self.row_scopes();
+        self.usage_cache.refresh_widths(&self.rows);
     }
 
-    // Executor child IDs are `{parent}.{local group}.{ordinal}.{child}`; the
-    // group's structural row is resolved through persisted parallel tries,
-    // which disambiguate repeated local group names.
+    pub(crate) fn covers_run(&self, run: &str) -> bool {
+        run == self.run_id || is_descendant(run, &self.run_id)
+    }
+
+    // Persisted parallel tries disambiguate repeated local group names in
+    // executor child IDs: `{parent}.{local group}.{ordinal}.{child}`.
     fn child_parent(&self, run: &str) -> Option<usize> {
-        let suffix = run
-            .strip_prefix(&self.run_id)?
-            .strip_prefix(HIERARCHY_SEPARATOR)?;
+        let suffix = descendant_suffix(run, &self.run_id)?;
         let parts: Vec<_> = suffix.split(HIERARCHY_SEPARATOR).collect();
         let [group, ordinal, child] = parts[..] else {
             return None;
@@ -401,7 +809,7 @@ impl StageTree {
             .find(|&index| self.rows[index].depth <= self.rows[parent].depth)
             .unwrap_or(self.rows.len());
         self.rows.insert(end, row);
-        self.rebuild_connectors();
+        self.structure_changed();
     }
 
     pub(crate) fn current_stage(&self) -> Option<&str> {
@@ -429,9 +837,12 @@ impl StageTree {
     }
 }
 
+fn descendant_suffix<'a>(run: &'a str, parent: &str) -> Option<&'a str> {
+    run.strip_prefix(parent)?.strip_prefix(HIERARCHY_SEPARATOR)
+}
+
 fn is_descendant(run: &str, parent: &str) -> bool {
-    run.strip_prefix(parent)
-        .is_some_and(|suffix| suffix.starts_with(HIERARCHY_SEPARATOR))
+    descendant_suffix(run, parent).is_some()
 }
 
 fn run_status(event: &EventKind) -> Option<Status> {
@@ -473,6 +884,810 @@ fn flatten(rows: &mut Vec<StageRow>, stages: &[StageSpec], parent: &str, depth: 
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::HashMap;
+
+    fn task_record(id: &str, execution: &str, kind: Option<&str>, end: bool) -> LogRecord {
+        LogRecord {
+            ts: 0,
+            seq: 1,
+            corr_id: CorrId::new()
+                .with_run("run")
+                .with_stage("loop.work")
+                .with_stage_run_id(execution)
+                .with_task(id),
+            model: None,
+            task_kind: kind.map(str::to_owned),
+            event: if end {
+                EventKind::TaskFinished {
+                    outcome: TaskOutcome::Succeeded,
+                }
+            } else {
+                EventKind::LogLine {
+                    level: gremlins::events::LogLevel::Info,
+                    line: "task: begin".into(),
+                }
+            },
+        }
+    }
+
+    fn task_rows(tree: &StageTree) -> Vec<(&str, usize)> {
+        tree.rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Task)
+            .map(|row| (row.name.as_str(), row.depth))
+            .collect()
+    }
+
+    #[test]
+    fn tasks_are_nested_buffered_and_retained_after_completion() {
+        for buffered in [false, true] {
+            let mut tree = StageTree::new("run".into());
+            if !buffered {
+                tree.load(&repeated_definition());
+            }
+            tree.observe(&execution_boundary("loop.work", "a", true));
+            for (id, kind) in [
+                ("1.aaaa", Some("Scout")),
+                ("1.aaaa.3.bbbb", None),
+                ("2.cccc", None),
+            ] {
+                tree.observe_record(&task_record(id, "a", kind, false));
+            }
+            tree.load(&repeated_definition());
+            assert_eq!(
+                task_rows(&tree),
+                vec![("Scout aaaa", 3), ("Task bbbb", 4), ("Task cccc", 3)]
+            );
+            let mut invalid = task_record("9.nope", "a", None, false);
+            invalid.corr_id = CorrId::new()
+                .with_run("run")
+                .with_stage("loop.work")
+                .with_task("9.nope");
+            tree.observe_record(&invalid);
+            invalid.corr_id = CorrId::new()
+                .with_run("run")
+                .with_stage("loop.check")
+                .with_stage_run_id("a")
+                .with_task("9.nope");
+            tree.observe_record(&invalid);
+            invalid.corr_id = CorrId::new()
+                .with_run("run.child")
+                .with_stage("loop.work")
+                .with_stage_run_id("a")
+                .with_task("9.nope");
+            tree.observe_record(&invalid);
+            assert_eq!(task_rows(&tree).len(), 3);
+            tree.cursor = task_record("1.aaaa.3.bbbb", "a", None, false)
+                .corr_id
+                .task()
+                .map(|task| RowKey::Task {
+                    path: "loop.work".into(),
+                    stage_run_id: "a".into(),
+                    task: task.into(),
+                })
+                .unwrap();
+            tree.observe_record(&task_record("1.aaaa.3.bbbb", "a", None, true));
+            assert_eq!(
+                tree.cursor,
+                RowKey::Task {
+                    path: "loop.work".into(),
+                    stage_run_id: "a".into(),
+                    task: "1.aaaa.3.bbbb".into()
+                }
+            );
+            tree.observe_record(&task_record("1.aaaa.3.bbbb", "a", None, false));
+            tree.observe_record(&task_record("1.aaaa.4.dddd", "a", None, false));
+            tree.observe_record(&task_record("1.aaaa", "a", None, true));
+            assert!(matches!(&tree.cursor, RowKey::Task { task, .. } if task == "1.aaaa.3.bbbb"));
+            assert_eq!(
+                task_rows(&tree),
+                vec![
+                    ("Scout aaaa", 3),
+                    ("Task bbbb", 4),
+                    ("Task dddd", 4),
+                    ("Task cccc", 3)
+                ]
+            );
+            tree.observe(&execution_boundary("loop.work", "b", true));
+            tree.observe_record(&task_record("1.eeee", "b", None, false));
+            assert_eq!(
+                task_rows(&tree),
+                vec![
+                    ("Scout aaaa", 4),
+                    ("Task bbbb", 5),
+                    ("Task dddd", 5),
+                    ("Task cccc", 4),
+                    ("Task eeee", 4)
+                ]
+            );
+            tree.observe(&execution_boundary("loop.work", "a", false));
+            assert_eq!(task_rows(&tree).len(), 5);
+            let mut seeded = StageTree::new("run".into());
+            seeded.load(&repeated_definition());
+            seeded.observe_record(&task_record("1.eeee", "b", None, true));
+            seeded.seed(tree.statuses());
+            assert_eq!(task_rows(&seeded).len(), 5);
+        }
+    }
+
+    #[test]
+    fn buffered_execution_completion_keeps_tasks_closed_after_load() {
+        for is_live in [false, true] {
+            let mut tree = StageTree::new("run".into());
+            tree.observe_record(&task_record("1.aaaa", "a", None, false));
+            if is_live {
+                tree.observe(&execution_boundary("loop.work", "a", false));
+            } else {
+                // Exercise historical pending replay independently of seed reconciliation.
+                tree.executions.buffer_seed(
+                    Execution {
+                        path: "loop.work".into(),
+                        stage_run_id: "a".into(),
+                        status: Status::Done,
+                    },
+                    tree.tasks.pending_len(),
+                );
+            }
+            tree.load(&repeated_definition());
+            assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+            assert!(tree.tasks.entries()[0].inferred_stopped);
+            // Even a repeated execution start cannot undo inferred completion.
+            tree.observe(&execution_boundary("loop.work", "a", true));
+            tree.observe_record(&task_record("1.aaaa", "a", None, false));
+            assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+        }
+    }
+
+    #[test]
+    fn nested_batches_reconcile_each_completion_only_at_outer_flush() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.observe_record(&task_record("1.aaaa", "a", None, false));
+        tree.batch_executions(|tree| {
+            tree.batch_executions(|tree| {
+                tree.observe(&execution_boundary("loop.work", "a", false));
+                tree.observe(&execution_boundary("loop.work", "a", false));
+            });
+            assert_eq!(tree.pending_task_closures.len(), 1);
+            assert!(!tree.tasks.entries()[0].inferred_stopped);
+            tree.batch_executions(|_| {});
+            assert_eq!(tree.pending_task_closures.len(), 1);
+            assert!(!tree.tasks.entries()[0].inferred_stopped);
+        });
+        assert!(tree.pending_task_closures.is_empty());
+        assert!(tree.tasks.entries()[0].inferred_stopped);
+        assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+        tree.batch_executions(|_| {});
+        assert!(tree.pending_task_closures.is_empty());
+    }
+
+    #[test]
+    fn task_history_completion_and_order_retain_terminal_rows_and_usage() {
+        let mut history = StageTree::new("run".into());
+        history.load(&repeated_definition());
+        history.observe_record(&task_record("1.aaaa", "a", Some("Scout"), false));
+        history.observe_record(&task_record("2.bbbb", "a", None, true));
+        let mut live = StageTree::new("run".into());
+        live.load(&repeated_definition());
+        live.observe_record(&task_record("3.cccc", "a", None, false));
+        live.observe_record(&task_record("2.bbbb", "a", None, false));
+        live.seed(history.statuses());
+        assert_eq!(
+            task_rows(&live),
+            vec![("Scout aaaa", 3), ("Task bbbb", 3), ("Task cccc", 3)]
+        );
+        live.observe_record(&task_record("1.aaaa", "a", None, true));
+        let removed = task_record("1.aaaa", "a", None, false);
+        let key = RowKey::Task {
+            path: "loop.work".into(),
+            stage_run_id: "a".into(),
+            task: removed.corr_id.task().unwrap().into(),
+        };
+        live.apply_usage(1, [(key.clone(), RunUsage::default())]);
+        assert!(live.usage.totals.contains_key(&key));
+        live.seed(history.statuses());
+        assert_eq!(
+            task_rows(&live),
+            vec![("Scout aaaa", 3), ("Task bbbb", 3), ("Task cccc", 3)]
+        );
+    }
+
+    fn task_key(id: &str, execution: &str) -> RowKey {
+        RowKey::Task {
+            path: "loop.work".into(),
+            stage_run_id: execution.into(),
+            task: id.into(),
+        }
+    }
+
+    fn task_status(tree: &StageTree, id: &str, execution: &str) -> Status {
+        tree.rows
+            .iter()
+            .find(|row| row.key == task_key(id, execution))
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn selected_nested_tasks_survive_parent_child_and_execution_completion() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.observe(&execution_boundary("loop.work", "a", true));
+        for id in ["1.root", "1.root.2.parent", "1.root.2.parent.3.child"] {
+            tree.observe_record(&task_record(id, "a", None, false));
+        }
+        let parent = "1.root.2.parent";
+        let child = "1.root.2.parent.3.child";
+        tree.cursor = task_key(parent, "a");
+        tree.observe_record(&task_record(parent, "a", None, true));
+        assert_eq!(tree.cursor, task_key(parent, "a"));
+        assert_eq!(task_status(&tree, parent, "a"), Status::Done);
+        assert_eq!(task_status(&tree, child, "a"), Status::Running);
+        assert_eq!(
+            task_rows(&tree),
+            vec![("Task root", 3), ("Task parent", 4), ("Task child", 5)]
+        );
+        tree.cursor = task_key(child, "a");
+        tree.observe_record(&task_record(child, "a", None, true));
+        assert_eq!(tree.cursor, task_key(child, "a"));
+        assert_eq!(task_status(&tree, child, "a"), Status::Done);
+        tree.observe(&execution_boundary("loop.work", "a", false));
+        assert_eq!(tree.cursor, task_key(child, "a"));
+        assert_eq!(task_status(&tree, "1.root", "a"), Status::Stopped);
+        assert_eq!(task_status(&tree, parent, "a"), Status::Done);
+        assert_eq!(task_status(&tree, child, "a"), Status::Done);
+        assert_eq!(task_rows(&tree).len(), 3);
+    }
+
+    #[test]
+    fn repeated_task_ids_have_independent_execution_outcomes() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        for execution in ["a", "b"] {
+            tree.observe(&execution_boundary("loop.work", execution, true));
+            tree.observe_record(&task_record("1.same", execution, None, false));
+        }
+        tree.cursor = task_key("1.same", "b");
+        tree.observe_record(&task_record("1.same", "a", None, true));
+        tree.observe(&execution_boundary("loop.work", "a", false));
+        assert_eq!(task_status(&tree, "1.same", "a"), Status::Done);
+        assert_eq!(task_status(&tree, "1.same", "b"), Status::Running);
+        assert_eq!(tree.cursor, task_key("1.same", "b"));
+        tree.observe(&execution_boundary("loop.work", "b", false));
+        assert_eq!(task_status(&tree, "1.same", "b"), Status::Stopped);
+        assert_eq!(task_rows(&tree), vec![("Task same", 4), ("Task same", 4)]);
+    }
+
+    #[test]
+    fn closure_before_definition_retains_tasks_and_explicit_failure_wins() {
+        for finish_before_load in [false, true] {
+            let mut tree = StageTree::new("run".into());
+            tree.observe(&execution_boundary("loop.work", "a", false));
+            tree.observe_record(&task_record("1.failed", "a", None, false));
+            tree.observe_record(&task_record("2.stopped", "a", None, false));
+            let mut failed = task_record("1.failed", "a", None, true);
+            failed.event = EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            };
+            if finish_before_load {
+                tree.observe_record(&failed);
+            }
+            tree.load(&repeated_definition());
+            if !finish_before_load {
+                assert_eq!(task_status(&tree, "1.failed", "a"), Status::Stopped);
+                tree.observe_record(&failed);
+            }
+            tree.observe_record(&task_record("1.failed", "a", None, false));
+            assert_eq!(task_status(&tree, "1.failed", "a"), Status::Failed);
+            assert_eq!(task_status(&tree, "2.stopped", "a"), Status::Stopped);
+            assert_eq!(task_rows(&tree).len(), 2);
+        }
+    }
+
+    #[test]
+    fn live_explicit_task_outcome_beats_history() {
+        for buffered in [false, true] {
+            let mut history = StageTree::new("run".into());
+            history.load(&repeated_definition());
+            history.observe_record(&task_record("1.same", "a", None, true));
+            history.observe(&execution_boundary("loop.work", "a", false));
+            let mut live = StageTree::new("run".into());
+            if !buffered {
+                live.load(&repeated_definition());
+            }
+            let mut failed = task_record("1.same", "a", None, true);
+            failed.event = EventKind::TaskFinished {
+                outcome: TaskOutcome::Failed,
+            };
+            live.observe_record(&failed);
+            live.seed(history.statuses());
+            live.load(&repeated_definition());
+            assert_eq!(task_status(&live, "1.same", "a"), Status::Failed);
+            live.observe_record(&task_record("1.same", "a", None, false));
+            live.seed(history.statuses());
+            assert_eq!(task_status(&live, "1.same", "a"), Status::Failed);
+        }
+    }
+
+    #[test]
+    fn tasks_preceding_their_execution_boundary_stay_visible() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        for id in ["a", "b"] {
+            tree.observe(&execution_boundary("loop.work", id, true));
+        }
+        tree.observe_record(&task_record("1.parent.2.child", "c", None, false));
+        tree.observe_record(&task_record("1.parent", "c", Some("Scout"), false));
+        assert_eq!(
+            task_rows(&tree),
+            vec![("Scout parent", 3), ("Task child", 4)]
+        );
+        let selected = RowKey::Task {
+            path: "loop.work".into(),
+            stage_run_id: "c".into(),
+            task: "1.parent.2.child".into(),
+        };
+        tree.cursor = selected.clone();
+        tree.observe(&execution_boundary("loop.work", "c", true));
+        assert_eq!(
+            task_rows(&tree),
+            vec![("Scout parent", 4), ("Task child", 5)]
+        );
+        assert_eq!(tree.cursor, selected);
+        let parent_index = tree
+            .rows
+            .iter()
+            .position(|row| row.name == "Scout parent")
+            .unwrap();
+        assert_eq!(
+            tree.rows[parent_index - 1].key,
+            execution_key("loop.work", "c")
+        );
+        assert!(tree.take_usage_request().is_some());
+    }
+
+    #[test]
+    fn preload_history_overlap_consumes_only_one_pending_slot() {
+        let mut tree = StageTree::new("run".into());
+        for index in 0..MAX_PENDING_STATUSES - 1 {
+            tree.observe_record(&task_record(&format!("1.{index}"), "a", None, false));
+        }
+        let mut history = StageTree::new("run".into());
+        history.load(&repeated_definition());
+        history.observe_record(&task_record("1.0", "a", Some("Scout"), false));
+        history.observe_record(&task_record("2.last", "a", None, false));
+        history.observe_record(&task_record("3.excess", "a", None, false));
+        tree.seed(history.statuses());
+        assert_eq!(tree.tasks.pending_len(), MAX_PENDING_STATUSES);
+        assert_eq!(tree.tasks.entries()[0].task, "1.0");
+        assert_eq!(tree.tasks.entries()[1].task, "2.last");
+        assert!(!tree
+            .tasks
+            .entries()
+            .iter()
+            .any(|task| task.task == "3.excess"));
+        tree.load(&repeated_definition());
+        assert_eq!(task_rows(&tree).len(), MAX_PENDING_STATUSES);
+        assert_eq!(task_rows(&tree)[..2], [("Scout 0", 3), ("Task last", 3)]);
+    }
+
+    #[test]
+    fn task_pending_limits_are_shared_and_bound_keys() {
+        let mut tree = StageTree::new("run".into());
+        tree.observe(&execution_boundary("loop.work", "a", true));
+        for index in 0..MAX_PENDING_STATUSES {
+            tree.observe_record(&task_record(&format!("1.{index}"), "a", None, false));
+        }
+        assert_eq!(tree.pending_total(), MAX_PENDING_STATUSES);
+        let count = tree.tasks.pending_len();
+        tree.observe_record(&task_record("2.extra", "a", None, false));
+        assert_eq!(tree.tasks.pending_len(), count);
+        let mut tree = StageTree::new("run".into());
+        tree.observe_record(&task_record(
+            &"x".repeat(MAX_PENDING_KEY_BYTES),
+            "a",
+            None,
+            false,
+        ));
+        assert!(tree.tasks.entries().is_empty());
+    }
+
+    fn execution_key(path: &str, id: &str) -> RowKey {
+        RowKey::Execution {
+            path: path.into(),
+            stage_run_id: id.into(),
+        }
+    }
+
+    fn repeated_definition() -> StaticDefinition {
+        StaticDefinition::deserialize_owned(
+            &serde_json::to_vec(&json!({
+                "__gremlins_expanded__": true, "name": "repeat", "default_model": "cmd/true",
+                "stages": [{"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
+                    {"name": "work", "type": "agent", "prompt": ["work"]},
+                    {"name": "check", "type": "exec", "options": {"cmds": ["true"]}}
+                ]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn execution_boundary(path: &str, id: &str, active: bool) -> Value {
+        frame(
+            "run",
+            json!({"type": "stage_boundary", "stage": path,
+            "stage_run_id": id, "stage_type": "agent", "active": active}),
+        )
+    }
+
+    #[test]
+    fn repeated_executions_keep_status_scope_connectors_and_cursor() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.observe(&execution_boundary("loop.work", "a", true));
+        tree.observe(&execution_boundary("loop.work", "a", false));
+        assert!(!tree
+            .rows
+            .iter()
+            .any(|row| matches!(row.key, RowKey::Execution { .. })));
+        tree.take_usage_request().unwrap();
+        tree.finish_usage();
+        tree.observe(&execution_boundary("loop.work", "b", true));
+        let rows: Vec<_> = tree
+            .rows
+            .iter()
+            .filter(|row| matches!(row.key, RowKey::Execution { .. }))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (&rows[0].name, rows[0].status),
+            (&"#1".to_owned(), Status::Done)
+        );
+        assert_eq!(
+            (&rows[1].name, rows[1].status),
+            (&"#2".to_owned(), Status::Running)
+        );
+        assert_eq!(rows[0].connectors, vec![false, true, true]);
+        assert_eq!(rows[1].connectors, vec![false, true, false]);
+        assert_eq!(rows[1].depth, 3);
+        assert_eq!(rows[1].kind, RowKind::Stage(StageKind::Agent));
+        let scopes = tree.take_usage_request().unwrap();
+        assert_eq!(
+            scopes
+                .iter()
+                .find(|(key, _)| *key == execution_key("loop.work", "b"))
+                .unwrap()
+                .1,
+            vec![CorrId::new()
+                .with_run("run")
+                .with_stage("loop.work")
+                .with_stage_run_id("b")]
+        );
+        assert_eq!(
+            scopes
+                .iter()
+                .find(|(key, _)| *key == RowKey::Stage("loop".into()))
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+        tree.cursor = execution_key("loop.work", "a");
+        tree.observe(&execution_boundary("loop.work", "c", true));
+        assert_eq!(
+            tree.rows[tree.cursor_index()].key,
+            execution_key("loop.work", "a")
+        );
+        assert_eq!(tree.rows[tree.cursor_index() + 2].name, "#3");
+        for path in ["loop", "missing", "loop.parallel.internal"] {
+            for id in ["a", "b"] {
+                tree.observe(&execution_boundary(path, id, true));
+            }
+        }
+        assert_eq!(tree.executions.statuses().count(), 3);
+        for id in ["a", "b"] {
+            tree.observe(&execution_boundary("loop.check", id, true));
+        }
+        assert_eq!(
+            tree.rows
+                .iter()
+                .find(|row| row.key == execution_key("loop.check", "b"))
+                .unwrap()
+                .kind,
+            RowKind::Stage(StageKind::Exec)
+        );
+    }
+
+    #[test]
+    fn execution_history_merges_live_status_and_preserves_hidden_first_execution() {
+        let mut history = StageTree::new("run".into());
+        history.load(&repeated_definition());
+        history.observe(&execution_boundary("loop.work", "a", false));
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.seed(history.statuses());
+        assert_eq!(tree.executions.statuses().count(), 1);
+        history.observe(&execution_boundary("loop.work", "b", false));
+        tree.observe(&execution_boundary("loop.work", "b", true));
+        tree.seed(history.statuses());
+        assert_eq!(
+            tree.executions
+                .statuses()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            vec![
+                execution_key("loop.work", "a"),
+                execution_key("loop.work", "b")
+            ]
+        );
+        assert_eq!(
+            tree.executions.statuses().collect::<Vec<_>>()[1].1,
+            Status::Running
+        );
+        tree.observe(&execution_boundary("loop.work", "b", false));
+        assert_eq!(tree.executions.statuses().count(), 2);
+
+        let mut late = StageTree::new("run".into());
+        late.load(&repeated_definition());
+        late.observe(&execution_boundary("loop.work", "b", true));
+        late.seed(history.statuses());
+        let executions = late.executions.statuses().collect::<Vec<_>>();
+        assert_eq!(executions[0].0, execution_key("loop.work", "a"));
+        assert_eq!(executions[1].0, execution_key("loop.work", "b"));
+        assert_eq!(executions[1].1, Status::Running);
+    }
+
+    #[test]
+    fn composite_boundaries_and_parallel_internal_stages_have_no_executions() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&definition());
+        for path in ["outer", "outer.fork", "outer.fork.leaf", "unknown"] {
+            for id in ["a", "b"] {
+                tree.observe(&execution_boundary(path, id, true));
+                tree.observe(&execution_boundary(path, id, false));
+            }
+        }
+        assert!(tree.executions.statuses().next().is_none());
+        assert!(!tree
+            .rows
+            .iter()
+            .any(|row| matches!(row.key, RowKey::Execution { .. })));
+    }
+
+    #[test]
+    fn execution_preload_seeds_preserve_order_and_live_provenance() {
+        let mut tree = StageTree::new("run".into());
+        tree.seed(vec![
+            (execution_key("loop.work", "a"), Status::Running),
+            (execution_key("loop.work", "b"), Status::Done),
+            (execution_key("loop.work", "a"), Status::Done),
+            (execution_key("loop", "invalid"), Status::Done),
+            (execution_key("missing", "invalid"), Status::Done),
+        ]);
+        tree.observe(&execution_boundary("loop.work", "b", true));
+        tree.seed(vec![(execution_key("loop.work", "b"), Status::Done)]);
+        tree.load(&repeated_definition());
+        assert_eq!(
+            tree.executions.statuses().collect::<Vec<_>>(),
+            vec![
+                (execution_key("loop.work", "a"), Status::Done),
+                (execution_key("loop.work", "b"), Status::Running),
+            ]
+        );
+        let names: Vec<_> = tree
+            .rows
+            .iter()
+            .filter(|row| matches!(row.key, RowKey::Execution { .. }))
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["#1", "#2"]);
+        tree.seed(vec![
+            (execution_key("loop.work", "a"), Status::Failed),
+            (execution_key("loop.work", "b"), Status::Done),
+        ]);
+        assert_eq!(
+            tree.executions.statuses().collect::<Vec<_>>(),
+            vec![
+                (execution_key("loop.work", "a"), Status::Failed),
+                (execution_key("loop.work", "b"), Status::Running),
+            ]
+        );
+    }
+
+    #[test]
+    fn execution_preload_seeds_share_pending_limits() {
+        let mut tree = StageTree::new("run".into());
+        tree.seed(
+            (0..=MAX_PENDING_STATUSES)
+                .map(|id| (execution_key("loop.work", &id.to_string()), Status::Done))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(tree.executions.pending().len(), MAX_PENDING_STATUSES);
+        tree.load(&repeated_definition());
+        assert_eq!(tree.executions.statuses().count(), MAX_PENDING_STATUSES);
+        let mut tree = StageTree::new("run".into());
+        tree.seed(vec![(
+            execution_key("loop.work", &"x".repeat(MAX_PENDING_KEY_BYTES)),
+            Status::Done,
+        )]);
+        assert!(tree.executions.pending().is_empty());
+    }
+
+    #[test]
+    fn execution_pending_replays_in_first_boundary_order_and_respects_limits() {
+        let mut tree = StageTree::new("run".into());
+        for (id, active) in [("a", true), ("a", false), ("b", true)] {
+            tree.observe(&execution_boundary("loop.work", id, active));
+        }
+        tree.load(&repeated_definition());
+        let executions = tree.executions.statuses().collect::<Vec<_>>();
+        assert_eq!(executions.len(), 2);
+        assert_eq!(executions[0].1, Status::Done);
+        let mut tree = StageTree::new("run".into());
+        tree.observe(&execution_boundary(
+            "loop.work",
+            &"x".repeat(MAX_PENDING_KEY_BYTES),
+            true,
+        ));
+        assert!(tree.executions.pending().is_empty());
+        assert!(!tree.executions.is_live(&execution_key(
+            "loop.work",
+            &"x".repeat(MAX_PENDING_KEY_BYTES)
+        )));
+        for n in 0..MAX_PENDING_STATUSES + 10 {
+            tree.observe(&execution_boundary("loop.work", &n.to_string(), true));
+        }
+        tree.observe(&execution_boundary("loop.work", "0", false));
+        assert_eq!(
+            tree.pending.len() + tree.executions.pending().len(),
+            MAX_PENDING_STATUSES
+        );
+        let execution_count = tree.executions.pending().len();
+        assert!(tree
+            .executions
+            .pending()
+            .iter()
+            .all(|entry| match entry.key() {
+                RowKey::Execution { path, stage_run_id } =>
+                    path.len() + stage_run_id.len() <= MAX_PENDING_KEY_BYTES,
+                _ => false,
+            }));
+        let dropped = execution_key("loop.work", &MAX_PENDING_STATUSES.to_string());
+        assert!(!tree.executions.is_live(&dropped));
+        tree.load(&repeated_definition());
+        let executions = tree.executions.statuses().collect::<Vec<_>>();
+        assert_eq!(executions.len(), execution_count);
+        assert_eq!(executions[0].1, Status::Done);
+        tree.seed(vec![(dropped.clone(), Status::Done)]);
+        assert!(tree.executions.statuses().any(|(key, _)| key == dropped));
+    }
+
+    #[test]
+    fn rejected_execution_boundaries_do_not_retain_live_ids_or_fill_pending() {
+        let mut tree = StageTree::new("run".into());
+        for n in 0..MAX_PENDING_STATUSES + 10 {
+            for (path, kind) in [("loop", "sequence"), ("fork", "parallel")] {
+                tree.observe(&frame(
+                    "run",
+                    json!({
+                        "type": "stage_boundary", "stage": path,
+                        "stage_run_id": n.to_string(), "stage_type": kind, "active": true
+                    }),
+                ));
+            }
+        }
+        assert!(tree.executions.pending().is_empty());
+        tree.observe(&execution_boundary("loop.work", "a", false));
+        tree.load(&repeated_definition());
+        assert_eq!(tree.executions.statuses().count(), 1);
+        for path in ["loop", "missing"] {
+            tree.observe(&execution_boundary(path, "rejected", true));
+            assert!(!tree.executions.is_live(&execution_key(path, "rejected")));
+        }
+        assert_eq!(tree.executions.statuses().count(), 1);
+    }
+
+    #[test]
+    fn execution_batch_defers_rows_until_all_boundaries_are_replayed() {
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        tree.batch_executions(|tree| {
+            for id in ["a", "b", "c"] {
+                tree.observe(&execution_boundary("loop.work", id, false));
+            }
+            assert!(!tree
+                .rows
+                .iter()
+                .any(|row| matches!(row.key, RowKey::Execution { .. })));
+        });
+        let mut live = StageTree::new("run".into());
+        live.load(&repeated_definition());
+        for id in ["a", "b", "c"] {
+            live.observe(&execution_boundary("loop.work", id, false));
+        }
+        assert_eq!(tree.rows, live.rows);
+        assert_eq!(tree.cached_row_scopes, live.cached_row_scopes);
+    }
+
+    #[test]
+    fn usage_scopes_follow_structure_and_typed_identities() {
+        let mut tree = StageTree::new("root".into());
+        tree.load(&definition());
+        tree.observe(&boundary("root.fork.0.a", "work", true));
+        tree.observe(&boundary("root.fork.0.b", "work", true));
+        let scopes: HashMap<_, _> = tree.row_scopes().into_iter().collect();
+        let root = CorrId::new().with_run("root");
+        let child = CorrId::new().with_run("root.fork.0.a");
+        assert_eq!(scopes[&RowKey::Root], vec![root.clone()]);
+        assert_eq!(
+            scopes[&RowKey::Stage("outer".into())],
+            vec![
+                root.clone().with_stage("outer"),
+                child.clone(),
+                CorrId::new().with_run("root.fork.0.b"),
+            ]
+        );
+        assert_eq!(scopes[&RowKey::Stage("outer.fork".into())].len(), 3);
+        assert_eq!(
+            scopes[&RowKey::Stage("outer.work".into())],
+            vec![root.clone().with_stage("outer.work")]
+        );
+        assert_eq!(
+            scopes[&RowKey::Stage("last".into())],
+            vec![root.with_stage("last")]
+        );
+        assert_eq!(scopes[&RowKey::Child("root.fork.0.a".into())], vec![child]);
+        let mut collision = tree.rows[1].clone();
+        collision.key = RowKey::Stage("root.fork.0.a".into());
+        collision.path = "root.fork.0.a".into();
+        collision.depth = 1;
+        tree.rows.push(collision);
+        let scopes: HashMap<_, _> = tree.row_scopes().into_iter().collect();
+        assert_ne!(
+            scopes[&RowKey::Stage("root.fork.0.a".into())],
+            scopes[&RowKey::Child("root.fork.0.a".into())]
+        );
+    }
+
+    #[test]
+    fn usage_requests_use_scopes_refreshed_by_structural_changes() {
+        let mut tree = StageTree::new("root".into());
+        tree.load(&definition());
+        assert_eq!(tree.take_usage_request().unwrap(), tree.row_scopes());
+        tree.finish_usage();
+        tree.observe(&boundary("root.fork.0.a", "work", true));
+        assert_eq!(tree.take_usage_request().unwrap(), tree.row_scopes());
+        tree.finish_usage();
+        let scopes = tree.cached_row_scopes.clone();
+        tree.request_usage();
+        assert_eq!(tree.take_usage_request().unwrap(), scopes);
+    }
+
+    #[test]
+    fn child_insertion_requests_usage_but_completion_does_not() {
+        let mut tree = StageTree::new("root".into());
+        tree.load(&definition());
+        assert!(tree.take_usage_request().is_some());
+        tree.finish_usage();
+        tree.observe(&boundary("root.fork.0.a", "work", true));
+        assert!(tree.take_usage_request().is_some());
+        tree.finish_usage();
+        tree.observe(&frame(
+            "root.fork.0.a",
+            json!({"type":"run_completed", "exit_code":0}),
+        ));
+        assert!(tree.take_usage_request().is_none());
+    }
+
+    #[test]
+    fn applying_usage_preserves_rows() {
+        let mut tree = StageTree::new("root".into());
+        tree.load(&definition());
+        let rows = tree.rows.clone();
+        assert!(tree.apply_usage(2, vec![(RowKey::Root, RunUsage::default())]));
+        assert_eq!(tree.rows, rows);
+    }
 
     fn definition() -> StaticDefinition {
         StaticDefinition::deserialize_owned(
@@ -697,10 +1912,13 @@ mod tests {
         }
         tree.observe(&boundary("A", "last", false));
         tree.observe(&boundary("A", &"x".repeat(MAX_PENDING_KEY_BYTES + 1), true));
-        assert_eq!(tree.pending.len(), MAX_PENDING_STATUSES);
+        assert_eq!(
+            tree.pending.len() + tree.executions.pending().len(),
+            MAX_PENDING_STATUSES
+        );
         assert!(tree.pending.iter().all(|entry| match &entry.key {
             RowKey::Stage(path) | RowKey::Child(path) => path.len() <= MAX_PENDING_KEY_BYTES,
-            RowKey::Root => false,
+            RowKey::Root | RowKey::Execution { .. } | RowKey::Task { .. } => false,
         }));
         tree.load(&definition());
         assert_eq!(status(&tree, "last"), Status::Done);
@@ -876,6 +2094,17 @@ mod tests {
         ] {
             assert_eq!(status.as_str(), label);
             assert_eq!(status.to_string(), label);
+        }
+    }
+
+    #[test]
+    fn covers_only_exact_run_and_separator_anchored_descendants() {
+        let tree = StageTree::new("root".into());
+        for run in ["root", "root.fork.0.child", "root.fork.0.child.nested"] {
+            assert!(tree.covers_run(run), "{run}");
+        }
+        for run in ["", "roo", "roots", "roots.fork.0.child", "other.root"] {
+            assert!(!tree.covers_run(run), "{run}");
         }
     }
 

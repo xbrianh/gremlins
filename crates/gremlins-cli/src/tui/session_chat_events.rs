@@ -263,6 +263,15 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 summary.len(),
                 live_area.target_has_current_turn(&session_chat)
             );
+            let mut retained_run = super::render_context::ActiveRun::default();
+            if let Some(usage) = &app.retained_chat_usage {
+                retained_run.merge_usage(usage);
+            }
+            let run = app
+                .chat_run_id
+                .as_ref()
+                .and_then(|id| app.active_runs.get(id))
+                .unwrap_or(&retained_run);
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
                 if !transcript.has_current_turn() {
                     return;
@@ -271,12 +280,14 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if transcript.response_is_empty() && text.is_empty() {
                     transcript.push_response(&summary);
                 }
-                let new_title = reasoning
-                    .title()
-                    .map(|t| t.replacen(REASONING_PLACEHOLDER_TITLE, REASONING_COMPLETED_TITLE, 1));
-                if let Some(new_title) = new_title {
-                    reasoning.set_title(&new_title);
-                }
+                let title = run.home_usage_title(Some(
+                    reasoning.title().unwrap_or(REASONING_PLACEHOLDER_TITLE),
+                ));
+                reasoning.set_title(&title.replacen(
+                    REASONING_PLACEHOLDER_TITLE,
+                    REASONING_COMPLETED_TITLE,
+                    1,
+                ));
                 let stream = std::mem::replace(reasoning, new_reasoning_band());
                 transcript.finish_turn();
                 transcript.commit_reasoning_title(stream);

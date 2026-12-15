@@ -31,6 +31,11 @@ pub(crate) fn build_task_selector(
 #[derive(Clone, Debug)]
 pub(crate) struct TaskModel {
     pub(crate) model: DynModel<Completion>,
+    /// Already-resolved selection URI, independent of the backend request ID.
+    /// Factories populate this with the resolved URI, not the configured alias;
+    /// inherited selections retain the launcher's URI. Unknown identities stay
+    /// absent: task launch must not reparse the spec or infer a request ID.
+    pub(crate) event_model: Option<String>,
     /// Backend that built the selected model; absent for standalone mock models.
     pub(crate) backend: Option<Arc<dyn crate::clients::backend::Backend>>,
     pub(crate) temperature: Option<f64>,

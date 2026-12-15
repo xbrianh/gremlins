@@ -754,11 +754,14 @@ async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() 
 #[tokio::test]
 async fn missing_output_bail_closes_leaf_and_enclosing_sequence() {
     let writer = built!(Agent::new("writer")
-        .model(ModelURI::parse("cmd/true").unwrap())
+        .model(ModelURI::parse("cmd/sh -c 'cat >/dev/null'").unwrap())
         .output("out", output("artifact://out.md"))
         .prompt("write {out}"));
     let result = Fixture::nested(writer, "writer", "agent").await;
-    assert!(matches!(result, Err(super::RunError::Bail { .. })));
+    assert!(
+        matches!(result, Err(super::RunError::Bail { .. })),
+        "expected missing-output bail, got {result:?}"
+    );
 }
 #[tokio::test]
 async fn parallel_children_have_own_run_identities_visible_to_parent_subscription() {

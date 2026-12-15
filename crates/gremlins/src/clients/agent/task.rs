@@ -136,6 +136,8 @@ fn make_task_runner_at_depth(
                 // never consults the task-models lookup.
                 let parent_selection = TaskModel {
                     model: model.clone(),
+                    // Inheritance keeps the launcher's already-resolved URI.
+                    event_model: child_ctx.route.context.model.clone(),
                     backend: None,
                     temperature,
                     max_tokens,
@@ -182,13 +184,14 @@ fn make_task_runner_at_depth(
                 let child_preserve_reasoning = selected
                     .preserve_reasoning
                     .unwrap_or(preserve_reasoning_in_history);
+                let event_model = selected.event_model.clone();
                 let task_id = child_task_id(&parent_task_id, turn);
                 let mut child_ctx = child_runtime(
                     child_ctx,
                     &task_id,
                     &raw_tool_call_id,
                     kind,
-                    selected_model.id(),
+                    event_model.as_deref(),
                 );
 
                 // Inject a child runner one level deeper so a nested task can
@@ -299,6 +302,7 @@ mod tests {
         let model = rig_core::test_utils::MockCompletionModel::from_turns([]);
         TaskModel {
             model: model.erase(),
+            event_model: None,
             backend: None,
             temperature: None,
             max_tokens: None,
@@ -322,7 +326,6 @@ mod tests {
         parent.route.corr_id = CorrId::new()
             .with_run("child-runtime-run")
             .with_stage("agent")
-            .with_attempt(7)
             .with_stage_run_id("parent-execution")
             .with_task("parent-task")
             .with_launch("parent-launch");
@@ -377,6 +380,7 @@ mod tests {
     async fn task_model_selector_builds_matched_model_or_defaults() {
         let target = TaskModel {
             model: rig_core::test_utils::MockCompletionModel::from_turns([]).erase(),
+            event_model: None,
             backend: None,
             temperature: Some(0.2),
             max_tokens: Some(123),
@@ -567,7 +571,206 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn invalid_mapped_spec_leaves_child_event_model_absent() {
+        let spec = "model://";
+        assert!(crate::model_uri::ModelURI::parse(spec).is_err());
+        for kind in [TaskKind::Scout, TaskKind::Implement] {
+            assert_task_bus_envelopes_with_spec(kind, Some(spec)).await;
+        }
+    }
+
     async fn assert_task_bus_envelopes(task_kind: TaskKind, alternate_model: bool) {
+        assert_task_bus_envelopes_with_spec(
+            task_kind,
+            alternate_model.then_some("alternate/model"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mapped_alias_emits_factory_resolved_uri() {
+        for kind in [TaskKind::Scout, TaskKind::Implement] {
+            assert_task_bus_envelopes_with_identity(
+                kind,
+                Some("configured/scout-alias"),
+                Some("model://openai/resolved-child?temperature=0.2".into()),
+            )
+            .await;
+        }
+    }
+
+    struct EffectiveIdentityBackend {
+        model: super::super::scripted::ScriptedModel,
+        effective_uri: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::clients::backend::Backend for EffectiveIdentityBackend {
+        async fn run(
+            &self,
+            params: crate::clients::backend::RunParams,
+            interactive: crate::clients::InteractiveSession,
+        ) -> Result<crate::clients::protocol::CompletedRun, crate::clients::backend::ClientError>
+        {
+            assert_eq!(params.model.as_deref(), Some(self.model()));
+            assert_eq!(
+                params.event_model.as_deref(),
+                Some(self.effective_uri.as_str())
+            );
+            let prompt = params.prompt.clone();
+            super::super::agent_loop::run_agent_loop(
+                self.model.clone().erase(),
+                &prompt,
+                super::super::run_context::RunContext::from_params(params),
+                crate::clients::cancel::CancelToken::new(),
+                super::super::agent_loop::loop_opts(None),
+                interactive,
+            )
+            .await
+        }
+
+        fn model(&self) -> &str {
+            "effective-request-model"
+        }
+    }
+
+    #[tokio::test]
+    async fn public_run_inherited_task_and_fork_emit_effective_override_identity() {
+        for kind in [TaskKind::Scout, TaskKind::Fork] {
+            assert_public_run_inherited_effective_identity(kind).await;
+        }
+    }
+
+    async fn assert_public_run_inherited_effective_identity(kind: TaskKind) {
+        use super::super::scripted::{named_mock, read_call, reply_turn, scripted_turn, task_call};
+        use crate::clients::backend::RunParams;
+        use crate::clients::client::{install_test_backend, Client};
+        use crate::clients::InteractiveSession;
+        use crate::events::EventKind;
+
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+        let run = format!(
+            "test.inherited-effective-identity.{kind}.{}",
+            NEXT_RUN.fetch_add(1, Ordering::Relaxed)
+        );
+        let launcher = Client::parse(&format!(
+            "openai/launcher-{run}?temperature=0.7,max_tokens=123"
+        ))
+        .unwrap();
+        let effective = Client::new(
+            launcher.provider().into(),
+            "effective-request-model".into(),
+            launcher.extra_params().clone(),
+        )
+        .unwrap();
+        let effective_uri = effective.to_string();
+        assert_ne!(launcher.to_string(), effective_uri);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input.txt"), "evidence").unwrap();
+        let model = named_mock(
+            "effective-request-model",
+            [
+                scripted_turn([task_call(
+                    "launch-child",
+                    &kind.to_string(),
+                    "read evidence",
+                )]),
+                scripted_turn([read_call("child-read", "input.txt")]),
+                reply_turn("child reply", "child finished"),
+                reply_turn("parent reply", "parent finished"),
+            ],
+        );
+        install_test_backend(
+            &effective_uri,
+            Arc::new(EffectiveIdentityBackend {
+                model: model.clone(),
+                effective_uri: effective_uri.clone(),
+            }),
+        );
+        let corr = CorrId::new()
+            .with_run(&run)
+            .with_stage("agent")
+            .with_stage_run_id("effective-execution");
+        let (_subscription, mut rx) = crate::events::init_bus()
+            .subscribe(SubscriberRegistration::lossless(corr.clone()))
+            .unwrap();
+        let mut params = RunParams::empty(corr.clone());
+        params.prompt = "delegate, then finish".into();
+        params.model = Some("effective-request-model".into());
+        // A stale supplied identity must not survive the public run boundary.
+        params.event_model = Some(launcher.to_string());
+        params.cwd = Some(dir.path().to_path_buf());
+        params.gremlin_id = Some(run);
+        params.idle_timeout = Some(5.0);
+        assert!(params.task_models.is_none());
+        let result = launcher
+            .run(params, InteractiveSession::unattached())
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(model.requests().len(), 4, "parent and child must both run");
+
+        let mut child_id = None;
+        let mut saw_stream = false;
+        let mut saw_complete = false;
+        let mut saw_read = false;
+        while let Ok(event) = rx.try_recv() {
+            let Some(task_id) = event.corr_id().task() else {
+                continue;
+            };
+            let expected_id = child_id.get_or_insert_with(|| task_id.to_owned());
+            assert_eq!(task_id, expected_id);
+            assert_eq!(
+                event.corr_id(),
+                &corr.clone().with_task(task_id).with_launch("launch-child")
+            );
+            assert_eq!(
+                event.context().model.as_deref(),
+                Some(effective_uri.as_str()),
+                "{event:?}"
+            );
+            assert_eq!(event.context().task_kind, Some(kind.to_string()));
+            match event.into_kind() {
+                EventKind::StreamChunk { text } => saw_stream |= text.contains("child reply"),
+                EventKind::TurnComplete { text, .. } => {
+                    saw_complete |= text.contains("child reply")
+                }
+                EventKind::ToolResult { id, .. } if id.ends_with(".child-read") => {
+                    assert!(!saw_read, "duplicate child Read result");
+                    saw_read = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(child_id.is_some(), "child events must be observable");
+        assert!(saw_stream, "child stream must carry effective identity");
+        assert!(
+            saw_complete,
+            "child completion must carry effective identity"
+        );
+        assert!(saw_read, "child tool result must carry effective identity");
+    }
+
+    #[tokio::test]
+    async fn unmapped_task_emits_inherited_launcher_uri() {
+        for kind in [TaskKind::Scout, TaskKind::Implement, TaskKind::Fork] {
+            assert_task_bus_envelopes_with_identity(kind, None, None).await;
+        }
+    }
+
+    async fn assert_task_bus_envelopes_with_spec(task_kind: TaskKind, spec: Option<&str>) {
+        let resolved = spec
+            .and_then(|spec| crate::model_uri::ModelURI::parse(spec).ok())
+            .map(|uri| uri.to_string());
+        assert_task_bus_envelopes_with_identity(task_kind, spec, resolved).await;
+    }
+
+    async fn assert_task_bus_envelopes_with_identity(
+        task_kind: TaskKind,
+        spec: Option<&str>,
+        resolved: Option<String>,
+    ) {
         use super::super::scripted::named_mock;
         use crate::events::EventKind;
         use rig_core::test_utils::MockStreamEvent;
@@ -575,14 +778,14 @@ mod tests {
         crate::events::init_bus();
         let mut ctx = depth_test_ctx();
         ctx.event_payload_id = "task-runner-payload".into();
-        let run = format!("test.task-runner.{task_kind}.{alternate_model}");
+        let alternate_model = spec.is_some();
+        let run = format!("test.task-runner.{task_kind}.{spec:?}");
         ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage("agent")
-            .with_attempt(7)
             .with_stage_run_id("execution-original");
         ctx.route.context = EventContext {
-            model: Some("parent-model".into()),
+            model: Some("model://anthropic/launcher?temperature=0.7".into()),
             task_kind: Some("parent-kind".into()),
         };
         let corr_id = ctx.route.corr_id.clone();
@@ -616,17 +819,25 @@ mod tests {
         );
 
         let expected_context = crate::events::EventContext {
-            model: Some(model.clone().erase().id().unwrap_or("?").to_string()),
+            model: if task_kind == TaskKind::Fork || spec.is_none() {
+                Some("model://anthropic/launcher?temperature=0.7".into())
+            } else {
+                resolved
+            },
             task_kind: Some(task_kind.to_string()),
         };
         let unused_parent = named_mock("unused-parent-model", []);
         let selected = model.clone();
+        let selected_event_model = expected_context.model.clone();
+        let configured_spec = spec.map(str::to_owned);
         let selector = alternate_model.then(|| {
             TaskModelSelector::new(
-                HashMap::from([(task_kind, "alternate/model".into())]),
-                crate::clients::agent::task_models::sync_factory(move |_| {
+                HashMap::from([(task_kind, spec.unwrap().into())]),
+                crate::clients::agent::task_models::sync_factory(move |requested| {
+                    assert_eq!(Some(requested), configured_spec.as_deref());
                     Ok(TaskModel {
                         model: selected.clone().erase(),
+                        event_model: selected_event_model.clone(),
                         backend: None,
                         temperature: None,
                         max_tokens: None,
@@ -751,6 +962,7 @@ mod tests {
             {
                 let run = format!("parent-envelope-{}", uuid::Uuid::new_v4());
                 let mut fixture = LoopFixture::new().identified(&run);
+                fixture.ctx.params.event_model = Some("model://openai/parent".into());
                 fixture.file("input.txt", "child evidence");
                 let route = fixture.ctx.params.output_corr_id.clone();
                 let (_sub, mut rx) = crate::events::init_bus()
@@ -784,9 +996,9 @@ mod tests {
                 let child_context = EventContext {
                     model: Some(
                         if selected {
-                            "child-model"
+                            "model://test/model"
                         } else {
-                            "parent-model"
+                            "model://openai/parent"
                         }
                         .into(),
                     ),
@@ -1028,6 +1240,7 @@ mod tests {
             crate::clients::agent::task_models::sync_factory(move |_spec: &str| {
                 Ok(TaskModel {
                     model: child_handle.clone().erase(),
+                    event_model: None,
                     backend: None,
                     temperature: Some(0.7),
                     max_tokens: Some(8192),
@@ -1105,6 +1318,8 @@ mod tests {
                 MockStreamEvent::final_response_with_default_usage(),
             ]
         };
+        const MAPPED: &str = "openrouter/scout?temperature=0.7,reasoning_effort=high";
+        const STAGE: &str = "openai/stage?temperature=0.2";
         let uses_stage = pinned_fallback && grandchild_kind != TaskKind::Fork;
         let mut mapped_turns = vec![vec![
             MockStreamEvent::text("mapped scout history sentinel"),
@@ -1140,16 +1355,18 @@ mod tests {
             crate::clients::agent::task_models::sync_factory(move |spec: &str| {
                 calls_for_factory.lock().unwrap().push(spec.to_owned());
                 match spec {
-                    "mapped/scout" => Ok(TaskModel {
+                    "configured/scout-alias" => Ok(TaskModel {
                         model: mapped_for_factory.clone().erase(),
+                        event_model: Some(format!("model://{MAPPED}")),
                         backend: None,
                         temperature: Some(0.7),
                         max_tokens: Some(8192),
                         extra: Some(mapped_options.clone()),
                         preserve_reasoning: None,
                     }),
-                    "stage/model" => Ok(TaskModel {
+                    STAGE => Ok(TaskModel {
                         model: stage_for_factory.clone().erase(),
+                        event_model: Some(format!("model://{STAGE}")),
                         backend: None,
                         temperature: Some(0.2),
                         max_tokens: Some(2048),
@@ -1160,11 +1377,11 @@ mod tests {
                 }
             });
         let selector = TaskModelSelector::from_overrides(
-            HashMap::from([(TaskKind::Scout, "mapped/scout".into())]),
+            HashMap::from([(TaskKind::Scout, "configured/scout-alias".into())]),
             factory,
         );
         let selector = if pinned_fallback {
-            selector.with_fallback_spec("stage/model")
+            selector.with_fallback_spec(STAGE)
         } else {
             selector
         };
@@ -1173,11 +1390,11 @@ mod tests {
         let run = format!("test.task-recursive.{pinned_fallback}.{grandchild_kind}");
         let mut ctx = depth_test_ctx();
         ctx.event_payload_id = "recursive-task-payload".into();
+        ctx.route.context.model = Some(format!("model://{STAGE}"));
         ctx.route.corr_id = CorrId::new()
             .with_run(&run)
             .with_stage_run_id("recursive-execution")
-            .with_stage("nested-agent")
-            .with_attempt(3);
+            .with_stage("nested-agent");
         let corr_id = ctx.route.corr_id.clone();
         let (_sub, mut rx) = crate::events::init_bus()
             .subscribe(SubscriberRegistration::lossless(corr_id.clone()))
@@ -1233,6 +1450,12 @@ mod tests {
                 TaskKind::Scout
             };
             assert_eq!(event.context().task_kind, Some(expected_kind.to_string()));
+            let expected_model = if nested && uses_stage { STAGE } else { MAPPED };
+            assert_eq!(
+                event.context().model.as_deref(),
+                Some(format!("model://{expected_model}").as_str()),
+                "event identity must follow actual selection, including nested Fork"
+            );
             if nested {
                 nested_launches.insert(launch.to_owned());
             }
@@ -1274,9 +1497,9 @@ mod tests {
         assert!(!nested_launches.contains(&format!("{parent_chain}.recursive-task")));
         assert!(result_ids.contains(&format!("{parent_chain}.recursive-task")));
         let expected_calls = if uses_stage {
-            vec!["mapped/scout", "stage/model"]
+            vec!["configured/scout-alias", STAGE]
         } else {
-            vec!["mapped/scout"]
+            vec!["configured/scout-alias"]
         };
         assert_eq!(*calls.lock().unwrap(), expected_calls);
         let mapped_requests = mapped.requests();

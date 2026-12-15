@@ -7,7 +7,6 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::presentation::Usage;
 use crate::tui::protocol::StreamFrame;
 use crate::tui::theme::DEFAULT_THEME;
 
@@ -62,12 +61,48 @@ impl StreamEntry {
     }
 }
 
-fn raw_display(value: &serde_json::Value, raw: &str) -> String {
-    value
-        .get("text")
-        .and_then(|text| text.as_str())
-        .unwrap_or(raw)
-        .to_owned()
+pub(super) fn connection_error(value: &serde_json::Value) -> &str {
+    ["message", "reason", "text"]
+        .into_iter()
+        .filter_map(|field| value[field].as_str())
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or("Watch connection error.")
+}
+
+pub(super) fn watch_record_visible(record: &gremlins::log_record::LogRecord) -> bool {
+    use gremlins::events::EventKind;
+    // Match decoded, known kinds only; never infer visibility from a `text` field.
+    // Keep admission allocation-free: CLI bodies are formatted only for display.
+    match &record.event {
+        EventKind::StreamChunk { .. }
+        | EventKind::ReasoningChunk { .. }
+        | EventKind::ToolOutputChunk { .. }
+        | EventKind::StreamReset
+        | EventKind::LogLine { .. }
+        | EventKind::ExecOutput { .. }
+        | EventKind::TurnComplete { .. }
+        | EventKind::Done { .. }
+        | EventKind::ToolResult { .. }
+        | EventKind::RunStarted { .. }
+        | EventKind::RunCompleted { .. }
+        | EventKind::RunFailed { .. }
+        | EventKind::RunStopped { .. }
+        | EventKind::RunRemoved { .. }
+        | EventKind::StageTransition { .. }
+        | EventKind::StageBoundary { .. }
+        | EventKind::Bail { .. }
+        | EventKind::SkillLoaded { .. }
+        | EventKind::OperatorMessage { .. }
+        | EventKind::Error { .. }
+        | EventKind::SystemWarning { .. } => true,
+        EventKind::TaskFinished { .. }
+        | EventKind::Ended { .. }
+        | EventKind::TokenUsage { .. }
+        | EventKind::ModelCallUsage { .. }
+        | EventKind::ReportedAggregate { .. }
+        | EventKind::UsageCommitted { .. }
+        | EventKind::TurnStarted { .. } => false,
+    }
 }
 
 #[derive(Default)]
@@ -107,13 +142,16 @@ impl StreamPane {
         };
         match frame {
             StreamFrame::Record(record) => {
+                if !watch_record_visible(&record) {
+                    return;
+                }
                 self.select_stream_invocation(super::protocol::stream_identity_from_record(
                     &record,
                 ));
-                self.push_stream_event(&record.event, line);
+                self.push_stream_event(&record);
             }
             StreamFrame::Notice("error" | "transport_error") => {
-                self.push_entry(StreamEntry::new(StreamKind::Raw, raw_display(&obj, &line)));
+                self.push_entry(StreamEntry::new(StreamKind::Notice, connection_error(&obj)));
             }
             StreamFrame::Notice(kind) => {
                 self.select_stream_invocation(None);
@@ -127,27 +165,13 @@ impl StreamPane {
                 };
                 self.push_entry(StreamEntry::new(StreamKind::Notice, text));
             }
-            StreamFrame::Other => {
-                if matches!(
-                    obj["type"].as_str(),
-                    Some(
-                        "stream_chunk"
-                            | "reasoning_chunk"
-                            | "tool_output_chunk"
-                            | "tool_result"
-                            | "turn_complete"
-                            | "done"
-                            | "stream_reset"
-                            | "stage_boundary"
-                            | "exec_output"
-                    )
-                ) {
-                    return;
-                }
-                self.push_entry(StreamEntry::new(StreamKind::Raw, raw_display(&obj, &line)));
-            }
+            StreamFrame::Other => return,
         }
         self.trim_stream_lines();
+    }
+
+    pub(super) fn push_notice(&mut self, text: &str) {
+        self.push_entry(StreamEntry::new(StreamKind::Notice, text));
     }
 
     fn push_entry(&mut self, entry: StreamEntry) {
@@ -157,9 +181,9 @@ impl StreamPane {
         self.trim_stream_lines();
     }
 
-    fn push_stream_event(&mut self, event: &gremlins::events::EventKind, raw: String) {
+    fn push_stream_event(&mut self, record: &gremlins::log_record::LogRecord) {
         use gremlins::events::EventKind;
-        let entry = match event {
+        let entry = match &record.event {
             EventKind::StreamChunk { text } => {
                 return self.emit_text_lines(StreamKind::Text, text, true)
             }
@@ -186,20 +210,8 @@ impl StreamPane {
                 StreamKind::Tool,
                 format!("◆ {name} {}", text.lines().next().unwrap_or("")),
             ),
-            EventKind::TurnComplete { stats, totals, .. } => {
-                let usage = usage_from(stats.as_ref());
-                let total = usage_from_totals(totals.as_ref());
-                let mut summary = crate::presentation::usage_title_from_counts(&usage, &total);
-                if let Some(new) = usage.cache_creation_input_tokens {
-                    summary.push_str(&format!(
-                        " · new {}",
-                        crate::presentation::compact_tokens(Some(new))
-                    ));
-                }
-                StreamEntry::new(
-                    StreamKind::Boundary,
-                    format!("── turn_complete · {summary}"),
-                )
+            EventKind::TurnComplete { .. } => {
+                StreamEntry::new(StreamKind::Boundary, "── turn_complete")
             }
             EventKind::Done { text, summary, .. } => return self.push_done_line(text, summary),
             EventKind::StreamReset => {
@@ -216,7 +228,10 @@ impl StreamPane {
                     format!("── {stage} ({stage_type})")
                 },
             ),
-            _ => StreamEntry::new(StreamKind::Raw, raw),
+            _ => match record.text_body() {
+                Some(body) => return self.emit_text_lines(StreamKind::Raw, &body, false),
+                None => return,
+            },
         };
         self.push_entry(entry);
     }
@@ -367,28 +382,128 @@ impl StreamPane {
     }
 }
 
-fn usage_from_totals(totals: Option<&gremlins::events::UsageStats>) -> Usage {
-    totals
-        .map(|totals| Usage {
-            prompt_tokens: totals.prompt_tokens,
-            completion_tokens: totals.completion_tokens,
-            reasoning_tokens: totals.reasoning_tokens,
-            cached_input_tokens: totals.cached_input_tokens,
-            cache_creation_input_tokens: totals.cache_creation_input_tokens,
-            ..Usage::default()
-        })
-        .unwrap_or_default()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
 
-fn usage_from(stats: Option<&gremlins::events::TurnStats>) -> Usage {
-    stats
-        .map(|stats| Usage {
-            prompt_tokens: stats.prompt_tokens,
-            completion_tokens: stats.completion_tokens,
-            reasoning_tokens: stats.reasoning_tokens,
-            cached_input_tokens: stats.cached_input_tokens,
-            cache_creation_input_tokens: stats.cache_creation_input_tokens,
-            ..Usage::default()
-        })
-        .unwrap_or_default()
+    fn push(pane: &mut StreamPane, invocation: &str, event: Value) {
+        if event["type"] != "unknown" {
+            serde_json::from_value::<gremlins::events::EventKind>(event.clone()).unwrap();
+        }
+        pane.push_stream_line(
+            json!({"ts":1,"seq":1,
+            "corr_id":format!("r:run:s:build:x:{invocation}"),"event":event})
+            .to_string(),
+        );
+    }
+
+    #[test]
+    fn watch_visibility_preserves_payloads_and_stream_reconciliation() {
+        let mut pane = StreamPane::default();
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"stream_chunk","text":"joined "}),
+        );
+        for event in [
+            json!({"type":"token_usage","prompt_tokens":42,"turns":1,"last_prompt_tokens":7}),
+            json!({"type":"model_call_usage","usage":{
+                "request_id":"1","provider":"test","model":"test","agent_id":"agent",
+                "reported":true,"completed":true,"raw":{},"usage":{"turns":1}}}),
+            json!({"type":"reported_aggregate","usage":{
+                "request_id":"1","provider":"test","model":"test","agent_id":"agent",
+                "reported":true,"completed":true,"raw":{},"usage":{"turns":1}}}),
+            json!({"type":"usage_committed","revision":1,"usage":{"revision":1}}),
+            json!({"type":"turn_started","stage_run_id":"sibling"}),
+        ] {
+            push(&mut pane, "sibling", event);
+        }
+        pane.push_stream_line(json!({"type":"unknown","text":"unknown leak"}).to_string());
+        push(
+            &mut pane,
+            "sibling",
+            json!({"type":"unknown","text":"unknown leak"}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"stream_chunk","text":"answer"}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"done","text":"joined answer","summary":""}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"exec_output","text":"{\"usage\":42}","is_stderr":false,"ts":"now"}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"log_line","level":"info","line":"usage is useful"}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"system_warning","message":"careful"}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"run_completed","exit_code":0}),
+        );
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"turn_complete","turn":1,"text":"answer","tool_calls":[],
+            "stats":{"turn":1,"prompt_tokens":42,"completion_tokens":9},"totals":{"prompt_tokens":99,"turns":1}}),
+        );
+        let lines: Vec<_> = pane
+            .stream_lines
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "joined answer",
+                "── done",
+                "{\"usage\":42}",
+                "usage is useful",
+                "warning: careful",
+                "run completed (exit 0)",
+                "── turn_complete"
+            ]
+        );
+    }
+
+    #[test]
+    fn connection_notices_are_readable_without_frames() {
+        let mut pane = StreamPane::default();
+        for kind in ["error", "transport_error"] {
+            pane.push_stream_line(
+                json!({"type":kind,"message":" ","reason":"diagnostic","text":"other"}).to_string(),
+            );
+            pane.push_stream_line(json!({"type":kind}).to_string());
+        }
+        let lines: Vec<_> = pane
+            .stream_lines
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "diagnostic",
+                "Watch connection error.",
+                "diagnostic",
+                "Watch connection error."
+            ]
+        );
+        pane.push_stream_line("loading…".into());
+        assert_eq!(pane.stream_lines.back().unwrap().text, "loading…");
+    }
 }

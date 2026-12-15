@@ -39,7 +39,6 @@ fn daemon_parser_validation() {
         "l:launch",
         "t:1",
         "c:tool",
-        "a:1",
         "x:invocation",
         "q:token",
         "y:type",
@@ -56,14 +55,13 @@ fn daemon_parser_validation() {
 
 #[test]
 fn builders_reject_every_mixed_segment_in_both_orders() {
-    let builders: [fn(CorrId) -> CorrId; 10] = [
+    let builders: [fn(CorrId) -> CorrId; 9] = [
         |id| id.with_run("run"),
         |id| id.with_stage("stage"),
         |id| id.with_task("task"),
         |id| id.with_launch("launch"),
         |id| id.with_turn(1),
         |id| id.with_tool("tool"),
-        |id| id.with_attempt(1),
         |id| id.with_stage_run_id("invocation"),
         |id| id.with_turn_token("token"),
         |id| id.with_stage_type("type"),

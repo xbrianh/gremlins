@@ -93,7 +93,6 @@ pub(super) fn descriptor(
         ("l", target.launch().is_some()),
         ("t", target.turn().is_some()),
         ("c", target.tool().is_some()),
-        ("a", target.attempt().is_some()),
         ("q", target.turn_token().is_some()),
         ("y", target.stage_type().is_some()),
     ] {
@@ -298,7 +297,6 @@ mod tests {
             ("l", "r:run:l:launch:x:stage"),
             ("t", "r:run:t:1:x:stage"),
             ("c", "r:run:c:tool:x:stage"),
-            ("a", "r:run:a:1:x:stage"),
             ("q", "r:run:x:stage:q:token"),
             ("y", "r:run:x:stage:y:build"),
         ] {

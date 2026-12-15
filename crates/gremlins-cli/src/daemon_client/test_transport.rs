@@ -15,6 +15,26 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+impl super::DaemonSession {
+    /// A session whose first outbound chat write remains blocked until released.
+    pub(crate) fn with_withheld_chat_events() -> (Self, oneshot::Sender<()>) {
+        let (requests, _) = mpsc::unbounded_channel();
+        let (opens, _) = mpsc::unbounded_channel();
+        let (operations, _) = mpsc::unbounded_channel();
+        let (release, before_write) = oneshot::channel();
+        let transport = Arc::new(FakeTransport {
+            session_id: "withheld-session",
+            requests,
+            opens,
+            operations,
+            closed: AtomicBool::new(false),
+            before_write: Mutex::new(Some(before_write)),
+            write_entered: tokio::sync::Notify::new(),
+        });
+        (Self::from_transport(transport, "home-chat".into()), release)
+    }
+}
+
 pub(super) type Request = (Value, oneshot::Sender<Result<ReplyEnvelope, String>>);
 pub(super) enum Operation {
     Release(Execution),

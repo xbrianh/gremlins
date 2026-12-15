@@ -331,7 +331,7 @@ impl Transport<MockScript> for PendingTransport {
 
 use crate::events::{CorrId, EventKind};
 type Attempts = Vec<(CorrId, crate::events::ModelCallUsage)>;
-type LiveUsage = Vec<(crate::events::UsageStats, Option<u64>, Option<u64>)>;
+type LiveUsage = Vec<(Option<u64>, Option<u64>)>;
 
 pub(crate) fn usage_events(
     events: Vec<crate::events::DispatchEvent<EventKind>>,
@@ -344,15 +344,9 @@ pub(crate) fn usage_events(
                 attempts.push((event.corr_id().clone(), usage.clone()))
             }
             EventKind::TokenUsage {
-                usage,
                 last_prompt_tokens,
                 last_cached_input_tokens,
-                ..
-            } => live.push((
-                usage.clone(),
-                *last_prompt_tokens,
-                *last_cached_input_tokens,
-            )),
+            } => live.push((*last_prompt_tokens, *last_cached_input_tokens)),
             _ => {}
         }
     }
@@ -426,6 +420,7 @@ pub(crate) fn task_model(
 ) -> TaskModel {
     TaskModel {
         model: child.clone().erase(),
+        event_model: Some("model://test/model".into()),
         backend,
         temperature: None,
         max_tokens,
@@ -620,15 +615,28 @@ impl LoopFixture {
             *ctx = test_ctx(None);
             ctx.params.gremlin_id = Some(run.into());
             ctx.params.output_corr_id = ctx.params.output_corr_id.clone().with_run(run);
-            ctx.params.usage_baseline = Some(UsageStats {
+            let usage = UsageStats {
                 prompt_tokens: Some(1000),
                 completion_tokens: Some(2000),
                 cached_input_tokens: Some(3000),
                 cache_creation_input_tokens: Some(4000),
                 reasoning_tokens: Some(5000),
                 turns: 7,
-            });
-            assert_eq!(ctx.params.clone().usage_baseline.unwrap().turns, 7);
+            };
+            let record = crate::events::ModelCallUsage {
+                request_id: "prior-chat-request".into(),
+                request_kind: String::new(),
+                provider: "test".into(),
+                model: "test".into(),
+                agent_id: String::new(),
+                reported: true,
+                completed: true,
+                cost_usd: None,
+                raw: serde_json::Value::Null,
+                usage,
+            };
+            ctx.params.usage_history = vec![record];
+            assert_eq!(ctx.params.clone().usage_history[0].usage.turns, 7);
         });
     }
 }

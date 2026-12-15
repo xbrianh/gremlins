@@ -1,9 +1,11 @@
 //! Presentation of the precomputed stage outline.
 
 use super::{RowKey, RowKind, StageKind, StageRow};
+use crate::presentation::{format_cache_pct, format_token_count};
 use crate::tui::{
     motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
 };
+use gremlins::executor::gremlin::RunUsage;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -11,7 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 use unicode_width::UnicodeWidthStr;
 
 fn connector(row: &StageRow, width: usize) -> String {
@@ -52,7 +54,7 @@ fn status_modifier(status: &str) -> Modifier {
 fn kind_glyph(kind: &RowKind) -> &'static str {
     match kind {
         RowKind::Run => glyph::KIND_RUN,
-        RowKind::Stage(StageKind::Agent) => glyph::KIND_AGENT,
+        RowKind::Stage(StageKind::Agent) | RowKind::Task => glyph::KIND_AGENT,
         RowKind::Stage(StageKind::Exec) => glyph::KIND_EXEC,
         RowKind::Stage(StageKind::Sequence(_)) => glyph::KIND_SEQUENCE,
         RowKind::Stage(StageKind::Parallel(_)) => glyph::KIND_PARALLEL,
@@ -75,6 +77,7 @@ fn kind_label(kind: &RowKind) -> Option<String> {
 
 fn row_line(
     row: &StageRow,
+    display_name: &str,
     status: &str,
     is_current: bool,
     is_cursor: bool,
@@ -102,7 +105,7 @@ fn row_line(
     if available >= marker.width() {
         let rest = available - marker.width();
         let label = kind_label(&row.kind).unwrap_or_default();
-        let name = truncate_str(&row.name, rest.saturating_sub(label.width()));
+        let name = truncate_str(display_name, rest.saturating_sub(label.width()));
         let label = truncate_str(&label, rest - name.width());
         spans.push(Span::styled(
             marker,
@@ -123,6 +126,141 @@ fn row_line(
     })
 }
 
+const USAGE_LABELS: [&str; 5] = ["Input", "Output", "Cached input %", "Reasoning", "Turns"];
+
+fn usage_cells(usage: Option<&RunUsage>) -> [String; 5] {
+    let usage = usage.copied().unwrap_or_default();
+    [
+        format_token_count(usage.prompt_tokens),
+        format_token_count(usage.completion_tokens),
+        format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
+        format_token_count(usage.reasoning_tokens),
+        format_token_count(usage.turns),
+    ]
+}
+
+/// Snapshot-formatted cells; redraws only look up visible rows.
+#[derive(Debug)]
+pub(super) struct UsageCache {
+    cells: HashMap<RowKey, [String; 5]>,
+    unknown: [String; 5],
+    widths: [usize; 5],
+}
+
+impl Default for UsageCache {
+    fn default() -> Self {
+        let unknown = usage_cells(None);
+        let widths = std::array::from_fn(|index| unknown[index].width());
+        Self {
+            cells: HashMap::new(),
+            unknown,
+            widths,
+        }
+    }
+}
+
+impl UsageCache {
+    pub(super) fn apply(&mut self, usage: &HashMap<RowKey, RunUsage>, rows: &[StageRow]) {
+        self.cells = usage
+            .iter()
+            .map(|(key, usage)| (key.clone(), usage_cells(Some(usage))))
+            .collect();
+        self.refresh_widths(rows);
+    }
+
+    // Structural changes may add rows whose usage arrived before their definition.
+    pub(super) fn refresh_widths(&mut self, rows: &[StageRow]) {
+        let mut widths = std::array::from_fn(|index| self.unknown[index].width());
+        for row in rows {
+            for (width, cell) in widths.iter_mut().zip(self.cells(&row.key)) {
+                *width = (*width).max(cell.width());
+            }
+        }
+        self.widths = widths;
+    }
+
+    fn cells(&self, key: &RowKey) -> &[String; 5] {
+        self.cells.get(key).unwrap_or(&self.unknown)
+    }
+}
+
+const MIN_NAME_WIDTH: usize = 12;
+const COLUMN_SEPARATOR_WIDTH: usize = 1;
+
+struct UsageColumns {
+    widths: [usize; 5],
+    count: usize,
+}
+
+impl UsageColumns {
+    fn new(widths: [usize; 5], width: usize) -> Self {
+        let widths = std::array::from_fn(|i| widths[i].max(USAGE_LABELS[i].width()));
+        let mut count = widths.len();
+        while count > 0 && width.saturating_sub(Self::reserved(&widths[..count])) < MIN_NAME_WIDTH {
+            count -= 1;
+        }
+        Self { widths, count }
+    }
+
+    fn reserved(widths: &[usize]) -> usize {
+        widths
+            .iter()
+            .map(|width| width + COLUMN_SEPARATOR_WIDTH)
+            .sum()
+    }
+
+    fn row_line(
+        &self,
+        (row, display_name): (&StageRow, &str),
+        status: &str,
+        is_current: bool,
+        is_cursor: bool,
+        width: usize,
+        cells: &[String; 5],
+    ) -> Line<'static> {
+        let widths = &self.widths[..self.count];
+        let name_width = width.saturating_sub(Self::reserved(widths));
+        let line = row_line(row, display_name, status, is_current, is_cursor, name_width);
+        self.finish_line(line, name_width, cells)
+    }
+
+    fn header(&self, width: usize) -> Line<'static> {
+        let name_width = width.saturating_sub(Self::reserved(&self.widths[..self.count]));
+        self.finish_line(
+            Line::from(truncate_str("Run / stage", name_width)),
+            name_width,
+            &USAGE_LABELS,
+        )
+        .style(
+            Style::default()
+                .fg(DEFAULT_THEME.heading_primary)
+                .add_modifier(Modifier::BOLD),
+        )
+    }
+
+    fn finish_line(
+        &self,
+        mut line: Line<'static>,
+        name_width: usize,
+        cells: &[impl AsRef<str>; 5],
+    ) -> Line<'static> {
+        let widths = &self.widths[..self.count];
+        if self.count > 0 {
+            line.spans.push(Span::raw(
+                " ".repeat(name_width.saturating_sub(line.width())),
+            ));
+            for (cell, width) in cells.iter().zip(widths) {
+                let cell = cell.as_ref();
+                line.spans.push(Span::styled(
+                    format!(" {}{cell}", " ".repeat(width.saturating_sub(cell.width()))),
+                    Style::default().fg(DEFAULT_THEME.subtle),
+                ));
+            }
+        }
+        line
+    }
+}
+
 fn scroll_window(selected: usize, height: usize, len: usize) -> Range<usize> {
     if height == 0 || len == 0 {
         return 0..0;
@@ -131,22 +269,57 @@ fn scroll_window(selected: usize, height: usize, len: usize) -> Range<usize> {
     start..start.saturating_add(height).min(len)
 }
 
+#[cfg(test)]
 pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+    render_window(area, buf, ctx, None);
+}
+
+pub(crate) fn render_window(
+    area: Rect,
+    buf: &mut Buffer,
+    ctx: &RenderContext,
+    preferred: Option<&[RowKey]>,
+) -> Vec<RowKey> {
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
             buf[(x, y)].reset();
         }
     }
     let Some(tree) = ctx.watch_tree else {
-        return;
+        return Vec::new();
     };
     if area.width == 0 || area.height == 0 {
-        return;
+        return Vec::new();
     }
+    // Cached maxima include off-screen rows, keeping columns stable when scrolling.
+    let columns = UsageColumns::new(tree.usage_cache.widths, area.width as usize);
     let current = tree.current_stage();
-    let window = scroll_window(tree.cursor_index(), area.height as usize, tree.rows.len());
+    let header_height = u16::from(area.height > 1);
+    if header_height > 0 {
+        Paragraph::new(columns.header(area.width as usize))
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+    }
+    let height = (area.height - header_height) as usize;
+    let window = preferred
+        .and_then(|keys| {
+            let first = keys.first()?;
+            let start = tree.rows.iter().position(|row| &row.key == first)?;
+            let end = (start + height).min(tree.rows.len());
+            (keys.len() == end - start
+                && tree.rows[start..end]
+                    .iter()
+                    .map(|row| &row.key)
+                    .eq(keys.iter()))
+            .then_some(start..end)
+        })
+        .unwrap_or_else(|| scroll_window(tree.cursor_index(), height, tree.rows.len()));
+    let visible = tree.rows[window.clone()]
+        .iter()
+        .map(|row| row.key.clone())
+        .collect();
     for (y, index) in window.enumerate() {
         let row = &tree.rows[index];
+        let display_name = tree.display_name(row);
         let status = if row.depth == 0 {
             ctx.active_runs
                 .get(&tree.run_id)
@@ -156,15 +329,20 @@ pub(crate) fn render(area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
             row.status.as_str()
         };
         let is_current = matches!(&row.key, RowKey::Stage(path) if current == Some(path.as_str()));
-        Paragraph::new(row_line(
-            row,
+        Paragraph::new(columns.row_line(
+            (row, &display_name),
             status,
             is_current,
             row.key == tree.cursor,
             area.width as usize,
+            tree.usage_cache.cells(&row.key),
         ))
-        .render(Rect::new(area.x, area.y + y as u16, area.width, 1), buf);
+        .render(
+            Rect::new(area.x, area.y + header_height + y as u16, area.width, 1),
+            buf,
+        );
     }
+    visible
 }
 
 #[cfg(test)]
@@ -200,6 +378,112 @@ mod tests {
             .join("\n")
     }
 
+    fn window_tree() -> StageTree {
+        let mut tree = StageTree::new("root".into());
+        for i in 0..9 {
+            tree.rows
+                .push(stage(&i.to_string(), vec![i < 8], Status::Pending));
+        }
+        tree.cursor = tree.rows[7].key.clone();
+        tree
+    }
+
+    fn visible_keys(tree: &StageTree, area: Rect, preferred: Option<&[RowKey]>) -> Vec<RowKey> {
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(tree);
+        render_window(area, &mut Buffer::empty(area), &ctx, preferred)
+    }
+
+    #[test]
+    fn render_window_returns_five_painted_keys_and_matches_wrapper() {
+        let tree = window_tree();
+        let area = Rect::new(0, 0, 40, 6);
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        let mut buf = Buffer::empty(area);
+        let keys = render_window(area, &mut buf, &ctx, None);
+        assert_eq!(
+            keys,
+            tree.rows[3..8]
+                .iter()
+                .map(|row| row.key.clone())
+                .collect::<Vec<_>>()
+        );
+        let mut expected = Buffer::empty(area);
+        render(area, &mut expected, &ctx);
+        assert_eq!(buf, expected);
+        for (y, key) in keys.iter().enumerate() {
+            let RowKey::Stage(name) = key else {
+                panic!("expected stage key");
+            };
+            assert!(buffer_row(&buf, y as u16 + 1).contains(name));
+        }
+    }
+
+    #[test]
+    fn preferred_window_survives_cursor_h_then_l() {
+        let mut tree = window_tree();
+        let area = Rect::new(0, 0, 40, 6);
+        let keys = visible_keys(&tree, area, None);
+        // H and L select the first and last visible identities.
+        tree.cursor = keys.first().unwrap().clone();
+        assert_ne!(visible_keys(&tree, area, None), keys);
+        let after_h = visible_keys(&tree, area, Some(&keys));
+        assert_eq!(after_h, keys);
+        tree.cursor = after_h.last().unwrap().clone();
+        assert_eq!(visible_keys(&tree, area, Some(&after_h)), keys);
+    }
+
+    #[test]
+    fn render_window_handles_one_line_zero_area_and_no_tree() {
+        let tree = window_tree();
+        let area = Rect::new(0, 0, 40, 1);
+        assert_eq!(visible_keys(&tree, area, None), vec![tree.cursor.clone()]);
+        let preferred = vec![tree.rows[2].key.clone()];
+        assert_eq!(visible_keys(&tree, area, Some(&preferred)), preferred);
+        for area in [Rect::new(0, 0, 0, 6), Rect::new(0, 0, 40, 0)] {
+            assert!(visible_keys(&tree, area, Some(&preferred)).is_empty());
+        }
+        let app = App::new();
+        let ctx = render_context(&app, "0");
+        // Keep the dirty/clear assertion explicitly separate from zero-area cases.
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buf = Buffer::empty(area);
+        buf.set_string(0, 0, "dirty", Style::default());
+        assert!(render_window(area, &mut buf, &ctx, Some(&preferred)).is_empty());
+        assert_eq!(buf, Buffer::empty(area));
+    }
+
+    #[test]
+    fn stale_preferred_windows_fall_back_to_normal_scroll() {
+        let mut tree = window_tree();
+        let area = Rect::new(0, 0, 40, 6);
+        let keys = visible_keys(&tree, area, None);
+        tree.cursor = tree.rows[1].key.clone();
+        let normal = visible_keys(&tree, area, None);
+        let mut missing = keys.clone();
+        missing[2] = RowKey::Stage("missing".into());
+        let mut reordered = keys.clone();
+        reordered.swap(1, 2);
+        for stale in [missing, reordered, keys[..4].to_vec(), Vec::new()] {
+            assert_eq!(visible_keys(&tree, area, Some(&stale)), normal);
+        }
+        let smaller = Rect::new(0, 0, 40, 5);
+        assert_eq!(
+            visible_keys(&tree, smaller, Some(&keys)),
+            visible_keys(&tree, smaller, None)
+        );
+        let tail: Vec<_> = tree.rows[8..].iter().map(|row| row.key.clone()).collect();
+        assert_eq!(visible_keys(&tree, area, Some(&tail)), tail);
+        tree.rows.push(stage("new", vec![false], Status::Pending));
+        assert_eq!(
+            visible_keys(&tree, area, Some(&tail)),
+            visible_keys(&tree, area, None)
+        );
+    }
+
     #[test]
     fn following_tree_narrow_keeps_metadata_marker_and_independent_cursor() {
         let mut app = App::new();
@@ -226,25 +510,25 @@ mod tests {
         assert!(rows.contains('›'));
         assert!(rows.contains("└─"));
         assert!(rows.contains('◇'));
-        assert_eq!(buf[(6, 1)].fg, DEFAULT_THEME.sunburst);
-        assert_eq!(buf[(6, 2)].fg, DEFAULT_THEME.subtle);
-        assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
-        assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
-        assert!(buf[(2, 2)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(6, 2)].fg, DEFAULT_THEME.sunburst);
+        assert_eq!(buf[(6, 3)].fg, DEFAULT_THEME.subtle);
+        assert_eq!(buf[(2, 2)].fg, DEFAULT_THEME.heading_primary);
+        assert!(!buf[(2, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(2, 3)].modifier.contains(Modifier::REVERSED));
         let mut selected_tree = StageTree::new(tree.run_id.clone());
         selected_tree.rows = tree.rows.clone();
         selected_tree.cursor = RowKey::Stage("long".into());
         ctx.watch_tree = Some(&selected_tree);
         render(area, &mut buf, &ctx);
-        assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
-        assert!(buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(2, 2)].fg, DEFAULT_THEME.heading_primary);
+        assert!(buf[(2, 2)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
     fn row_line_keeps_kind_glyph_when_only_glyph_fits() {
         let row = stage("name", vec![true], Status::Pending);
         // Connector "├─" (2) + marker column (2) leaves exactly one cell.
-        let line = row_line(&row, "pending", false, false, 5);
+        let line = row_line(&row, &row.name, "pending", false, false, 5);
         let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(rendered.ends_with(kind_glyph(&row.kind)));
     }
@@ -269,7 +553,7 @@ mod tests {
         render(area, &mut expected, &ctx);
         render(area, &mut buf, &ctx);
         assert!(text(&buf).contains('◈'));
-        assert_eq!(buf[(4, 0)].fg, DEFAULT_THEME.text);
+        assert_eq!(buf[(4, 1)].fg, DEFAULT_THEME.text);
         assert_eq!(buf, expected);
         ctx.watch_tree = None;
         render(area, &mut buf, &ctx);
@@ -288,13 +572,13 @@ mod tests {
         tree.cursor = RowKey::Child("same".into());
         let mut ctx = render_context(&app, "0");
         ctx.watch_tree = Some(&tree);
-        let area = Rect::new(0, 0, 40, 2);
+        let area = Rect::new(0, 0, 40, 3);
         let mut buf = Buffer::empty(area);
         render(area, &mut buf, &ctx);
-        assert_eq!(buf[(2, 0)].symbol(), "▶");
-        assert!(!buf[(2, 0)].modifier.contains(Modifier::REVERSED));
-        assert_eq!(buf[(2, 1)].symbol(), " ");
-        assert!(buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(2, 1)].symbol(), "▶");
+        assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(2, 2)].symbol(), " ");
+        assert!(buf[(2, 2)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
@@ -377,13 +661,13 @@ mod tests {
         ];
         for (status, color) in cases {
             let row = stage("name", vec![false], status);
-            let line = row_line(&row, status.as_str(), false, false, 30);
+            let line = row_line(&row, &row.name, status.as_str(), false, false, 30);
             assert_eq!(name_fg(&line), Some(color));
             assert!(!line.to_string().contains(status.as_str()));
         }
         let row = stage("name", vec![false], Status::Done);
         assert_eq!(
-            name_fg(&row_line(&row, "unknown", false, false, 30)),
+            name_fg(&row_line(&row, &row.name, "unknown", false, false, 30)),
             Some(DEFAULT_THEME.text)
         );
     }
@@ -397,23 +681,24 @@ mod tests {
             (RowKind::Stage(StageKind::Sequence("sequence".into())), "≡"),
             (RowKind::Stage(StageKind::Parallel("parallel".into())), "‖"),
             (RowKind::Child, "◦"),
+            (RowKind::Task, "◇"),
         ];
         for (kind, glyph) in kinds {
             let mut row = stage("plan", vec![false], Status::Running);
             row.kind = kind;
-            let line = row_line(&row, "running", false, false, 20);
+            let line = row_line(&row, &row.name, "running", false, false, 20);
             assert_eq!(line.to_string(), format!("└─  {glyph} plan"));
             assert_eq!(line.spans[2].style.fg, Some(DEFAULT_THEME.subtle));
         }
         let mut row = stage("plan", vec![false], Status::Running);
         row.kind = RowKind::Stage(StageKind::Agent);
         assert_eq!(
-            row_line(&row, "running", true, false, 20).to_string(),
+            row_line(&row, &row.name, "running", true, false, 20).to_string(),
             "└─▶ ◇ plan"
         );
         row.kind = RowKind::Stage(StageKind::Parallel("fanout".into()));
         assert_eq!(
-            row_line(&row, "running", false, false, 30).to_string(),
+            row_line(&row, &row.name, "running", false, false, 30).to_string(),
             "└─  ‖ plan fanout"
         );
     }
@@ -421,14 +706,316 @@ mod tests {
     #[test]
     fn row_line_truncates_unicode_names_and_keeps_styles() {
         let row = stage("界界界界", vec![false], Status::Running);
-        let line = row_line(&row, "running", true, true, 8);
+        let line = row_line(&row, &row.name, "running", true, true, 8);
         assert_eq!(line.to_string(), "└─▶ › …");
         assert!(line.width() <= 8);
         assert_eq!(line.spans[1].style.fg, Some(DEFAULT_THEME.heading_primary));
         assert!(line.style.add_modifier.contains(Modifier::REVERSED));
-        let line = row_line(&row, "done", false, false, 20);
+        let line = row_line(&row, &row.name, "done", false, false, 20);
         assert_eq!(line.spans[1].content, "  ");
         assert_eq!(line.style, Style::default());
+    }
+
+    fn render_tree(tree: &StageTree, width: u16, height: u16) -> Buffer {
+        let app = App::new();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(tree);
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        render(area, &mut buf, &ctx);
+        buf
+    }
+
+    fn buffer_row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| {
+                let symbol = buf[(x, y)].symbol();
+                if symbol.is_ascii() {
+                    symbol
+                } else {
+                    "?"
+                }
+            })
+            .collect()
+    }
+
+    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; 5]) {
+        let header = buffer_row(buf, 0);
+        let row = buffer_row(buf, y);
+        for (label, value) in USAGE_LABELS.iter().zip(values) {
+            let end = header.rfind(label).unwrap() + label.len();
+            assert_eq!(&row[end - value.len()..end], value, "{label}: {row}");
+        }
+    }
+
+    fn sample_usage() -> RunUsage {
+        RunUsage {
+            prompt_tokens: Some(1234),
+            cached_input_tokens: Some(617),
+            completion_tokens: Some(56),
+            turns: Some(7),
+            cost_usd: Some(0.25),
+            ..RunUsage::default()
+        }
+    }
+
+    #[test]
+    fn usage_cache_refreshes_on_snapshots_and_structural_changes() {
+        let mut tree = StageTree::new("root".into());
+        let row = stage("later", vec![false], Status::Done);
+        assert_eq!(tree.usage_cache.cells(&row.key), &["-", "-", "-", "-", "-"]);
+        tree.apply_usage(2, [(row.key.clone(), sample_usage())]);
+        // Values for rows not yet attached do not widen the outline.
+        assert_eq!(tree.usage_cache.widths, [1; 5]);
+        tree.rows.push(row);
+        tree.rebuild_connectors();
+        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 1]);
+        assert!(!tree.apply_usage(1, []));
+        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 1]);
+        tree.apply_usage(2, []);
+        assert_eq!(tree.usage_cache.widths, [1; 5]);
+        assert_eq!(
+            tree.usage_cache.cells(&tree.rows[1].key),
+            &["-", "-", "-", "-", "-"]
+        );
+    }
+
+    #[test]
+    fn usage_columns_align_using_offscreen_rows_and_stay_stable_when_scrolling() {
+        let mut tree = StageTree::new("root".into());
+        tree.rows.push(stage("small", vec![true], Status::Done));
+        tree.rows.push(stage("large", vec![false], Status::Done));
+        let mut small = sample_usage();
+        small.prompt_tokens = Some(1);
+        small.completion_tokens = Some(2);
+        small.cached_input_tokens = Some(0);
+        let mut large = sample_usage();
+        large.prompt_tokens = Some(123456789);
+        large.completion_tokens = Some(12345);
+        large.cached_input_tokens = Some(123456789);
+        large.turns = Some(123);
+        tree.apply_usage(
+            1,
+            [
+                (tree.rows[1].key.clone(), small),
+                (tree.rows[2].key.clone(), large),
+            ],
+        );
+        let first = render_tree(&tree, 120, 3);
+        assert_usage_row(&first, 2, ["1", "2", "0%", "-", "7"]);
+        tree.cursor = tree.rows[2].key.clone();
+        let scrolled = render_tree(&tree, 120, 3);
+        assert_eq!(buffer_row(&first, 0), buffer_row(&scrolled, 0));
+        let start = buffer_row(&first, 0).find("Input").unwrap();
+        for x in start as u16..120 {
+            assert_eq!(first[(x, 2)].symbol(), scrolled[(x, 1)].symbol());
+        }
+    }
+
+    #[test]
+    fn usage_columns_drop_from_the_right_and_reserve_twelve_name_cells() {
+        let mut tree = StageTree::new("root".into());
+        tree.apply_usage(1, [(tree.rows[0].key.clone(), sample_usage())]);
+        // Header labels also determine column widths.
+        for (width, suffix) in [
+            (56, "1,234     56            50%         -     7"),
+            (55, "1,234     56            50%         -"),
+            (50, "1,234     56            50%         -"),
+            (49, "1,234     56            50%"),
+            (40, "1,234     56            50%"),
+            (37, "1,234     56"),
+            (25, "1,234     56"),
+            (24, "1,234"),
+            (18, "1,234"),
+            (17, ""),
+        ] {
+            let buf = render_tree(&tree, width, 1);
+            let rendered = text(&buf);
+            if suffix.is_empty() {
+                assert!(!rendered.contains("1,234"));
+            } else {
+                assert!(rendered.ends_with(suffix), "{width}: {rendered:?}");
+            }
+            assert!(rendered.contains('◈'));
+        }
+        for width in 0..=2 {
+            let _ = render_tree(&tree, width, 1);
+        }
+    }
+
+    #[test]
+    fn usage_columns_keep_missing_distinct_from_zero() {
+        let mut tree = StageTree::new("root".into());
+        tree.rows.push(stage("zero", vec![false], Status::Done));
+        tree.apply_usage(
+            1,
+            [(
+                tree.rows[1].key.clone(),
+                RunUsage {
+                    prompt_tokens: Some(0),
+                    cached_input_tokens: Some(0),
+                    completion_tokens: Some(0),
+                    turns: Some(0),
+                    cost_usd: Some(0.0),
+                    ..RunUsage::default()
+                },
+            )],
+        );
+        let buf = render_tree(&tree, 110, 3);
+        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 2, ["0", "0", "-", "-", "0"]);
+    }
+
+    #[test]
+    fn usage_columns_stay_width_bounded_at_every_column_boundary() {
+        let row = stage("界界界界界界界界", vec![false], Status::Running);
+        let cells = usage_cells(Some(&sample_usage()));
+        let widths = std::array::from_fn(|index| cells[index].width());
+        for width in 2..=160 {
+            let columns = UsageColumns::new(widths, width);
+            let line = columns.row_line((&row, &row.name), "running", true, true, width, &cells);
+            assert!(line.width() <= width, "width={width}: {line}");
+            if columns.count > 0 {
+                assert!(width - UsageColumns::reserved(&columns.widths[..columns.count]) >= 12);
+                assert!(line.to_string().ends_with(&cells[columns.count - 1]));
+                assert_eq!(line.width(), width);
+            }
+        }
+    }
+
+    #[test]
+    fn usage_columns_preserve_unicode_name_status_marker_and_cursor_styles() {
+        let mut tree = StageTree::new("root".into());
+        tree.rows
+            .push(stage("界界界界界界界界", vec![false], Status::Running));
+        tree.cursor = tree.rows[1].key.clone();
+        tree.apply_usage(1, [(tree.rows[1].key.clone(), sample_usage())]);
+        let buf = render_tree(&tree, 54, 2);
+        assert!(text(&buf).contains('…'));
+        assert_eq!(buf[(2, 1)].symbol(), "▶");
+        assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
+        assert_eq!(buf[(6, 1)].fg, DEFAULT_THEME.sunburst);
+        assert!(buf[(6, 1)].modifier.contains(Modifier::BOLD));
+        for x in [2, 6, 53] {
+            assert!(buf[(x, 1)].modifier.contains(Modifier::REVERSED));
+        }
+        assert_eq!(buf[(53, 1)].symbol(), "-");
+        assert_eq!(buf[(53, 1)].fg, DEFAULT_THEME.subtle);
+    }
+
+    #[test]
+    fn rendered_usage_keeps_root_task_zero_and_absent_details_distinct() {
+        let mut tree = StageTree::new("root".into());
+        for (name, id) in [("task", "one"), ("zero", "zero"), ("absent", "absent")] {
+            let mut row = stage(name, vec![true], Status::Done);
+            row.kind = RowKind::Task;
+            row.key = RowKey::Task {
+                path: "agent".into(),
+                stage_run_id: "inv".into(),
+                task: id.into(),
+            };
+            tree.rows.push(row);
+        }
+        tree.apply_usage(
+            1,
+            [
+                (
+                    RowKey::Root,
+                    RunUsage {
+                        prompt_tokens: Some(1000),
+                        completion_tokens: Some(80),
+                        cached_input_tokens: Some(260),
+                        cache_creation_input_tokens: Some(37),
+                        reasoning_tokens: Some(19),
+                        turns: Some(3),
+                        cost_usd: Some(0.25),
+                        ..RunUsage::default()
+                    },
+                ),
+                (
+                    tree.rows[1].key.clone(),
+                    RunUsage {
+                        prompt_tokens: Some(200),
+                        completion_tokens: Some(11),
+                        cached_input_tokens: Some(50),
+                        cache_creation_input_tokens: Some(7),
+                        reasoning_tokens: Some(5),
+                        turns: Some(1),
+                        cost_usd: Some(0.01),
+                        ..RunUsage::default()
+                    },
+                ),
+                (
+                    tree.rows[2].key.clone(),
+                    RunUsage {
+                        prompt_tokens: Some(0),
+                        completion_tokens: Some(0),
+                        cached_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                        reasoning_tokens: Some(0),
+                        turns: Some(0),
+                        cost_usd: Some(0.0),
+                        ..RunUsage::default()
+                    },
+                ),
+            ],
+        );
+        let buf = render_tree(&tree, 120, 5);
+        assert_usage_row(&buf, 1, ["1,000", "80", "26%", "19", "3"]);
+        assert_usage_row(&buf, 2, ["200", "11", "25%", "5", "1"]);
+        assert_usage_row(&buf, 3, ["0", "0", "-", "0", "0"]);
+        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-"]);
+        let narrow = render_tree(&tree, 25, 5);
+        assert_eq!(
+            buffer_row(&narrow, 0)
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["Run", "/", "stage", "Input", "Output"]
+        );
+        assert!(buffer_row(&narrow, 1).ends_with("1,000     80"));
+    }
+
+    #[test]
+    fn wide_header_is_complete_and_metrics_are_right_aligned() {
+        let mut tree = StageTree::new("root".into());
+        let mut usage = sample_usage();
+        usage.reasoning_tokens = Some(4321);
+        tree.apply_usage(1, [(RowKey::Root, usage)]);
+        for width in [120, 240] {
+            let buf = render_tree(&tree, width, 2);
+            assert_eq!(
+                buffer_row(&buf, 0),
+                format!(
+                    "{:<name_width$} Input Output Cached input % Reasoning Turns",
+                    "Run / stage",
+                    name_width = width as usize - 44,
+                )
+            );
+            assert_usage_row(&buf, 1, ["1,234", "56", "50%", "4,321", "7"]);
+            assert!(buffer_row(&buf, 1).ends_with("1,234     56            50%     4,321     7"));
+        }
+    }
+
+    #[test]
+    fn usage_columns_change_only_at_exact_name_reservation_boundaries() {
+        for (boundary, count) in [(18, 1), (25, 2), (40, 3), (50, 4), (56, 5)] {
+            for width in [boundary - 1, boundary, boundary + 1] {
+                let columns = UsageColumns::new([1; 5], width);
+                let expected = if width < boundary { count - 1 } else { count };
+                assert_eq!(columns.count, expected, "width={width}");
+                let header = columns.header(width);
+                assert!(header.width() <= width);
+                let name_width = width - UsageColumns::reserved(&columns.widths[..columns.count]);
+                assert!(name_width >= MIN_NAME_WIDTH);
+                if width >= boundary {
+                    assert_eq!(name_width, MIN_NAME_WIDTH + width - boundary);
+                } else {
+                    assert!(
+                        UsageColumns::reserved(&columns.widths[..count]) + MIN_NAME_WIDTH > width
+                    );
+                }
+            }
+        }
     }
 
     #[test]

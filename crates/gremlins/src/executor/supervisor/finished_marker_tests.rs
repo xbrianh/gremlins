@@ -52,8 +52,7 @@ impl StateStore for CountingStore {
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
-    delegate!(inner, fn native_accounting(&self, record: Option<&crate::executor::accounting::UsageRecord>) -> Result<(), StateError>);
-    delegate!(inner, fn add_subprocess_cost(&self, amount: f64));
+    delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
     fn write_terminal_state(&self, exit_code: i32) {

@@ -90,8 +90,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         let route = CorrId::new()
             .with_run(run_id)
             .with_stage("implement")
-            .with_stage_run_id("cmd-invocation")
-            .with_attempt(2);
+            .with_stage_run_id("cmd-invocation");
         assert_ne!(route.stage_run_id(), session.snapshot().stage_run_id());
         let mut params = RunParams::empty(route.clone());
         params.gremlin_id = Some(run_id.into());
@@ -194,8 +193,7 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
         let corr_id = CorrId::new()
             .with_run(run_id)
             .with_stage("implement")
-            .with_stage_run_id("cmd-labeled-invocation")
-            .with_attempt(1);
+            .with_stage_run_id("cmd-labeled-invocation");
         let mut params = RunParams::empty(corr_id.clone());
         params.gremlin_id = Some(run_id.into());
         params.label = "implement".into();
@@ -684,10 +682,6 @@ impl Backend for CmdBackend {
     }
 
     fn build_model(&self, _spec: &str) -> Option<DynModel<Completion>> {
-        None
-    }
-
-    fn total_cost_usd(&self) -> Option<f64> {
         None
     }
 

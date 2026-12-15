@@ -44,7 +44,12 @@ pub enum RunError {
 
     /// A stage failed, named so the operator knows where.
     #[error("stage {stage}: {message}")]
-    StageFailed { stage: String, message: String },
+    StageFailed {
+        stage: String,
+        message: String,
+        #[source]
+        source: Option<Box<StateError>>,
+    },
 
     /// A git operation failed.
     #[error("{message}")]
@@ -73,6 +78,25 @@ pub enum RunError {
 }
 
 impl RunError {
+    pub(crate) fn accounting_conflict_request_id(&self) -> Option<&str> {
+        match self {
+            Self::StageFailed {
+                source: Some(error),
+                ..
+            } => error.accounting_conflict_request_id(),
+            Self::State(error) => error.accounting_conflict_request_id(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accounting_failed(stage: &str, error: StateError) -> Self {
+        Self::StageFailed {
+            stage: stage.to_owned(),
+            message: error.to_string(),
+            source: Some(Box::new(error)),
+        }
+    }
+
     pub(crate) fn artifact_resolution(
         error: crate::artifacts::resolve::ResolveError,
         stage: &str,
@@ -97,6 +121,7 @@ impl RunError {
         Self::StageFailed {
             stage: stage.to_string(),
             message: error.to_string(),
+            source: None,
         }
     }
 }
@@ -104,6 +129,10 @@ impl RunError {
 pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
     RunError::stage_failed(stage, error)
 }
+
+#[cfg(test)]
+#[path = "accounting_error_tests.rs"]
+mod accounting_error_tests;
 
 pub mod accounting;
 pub mod agent_runner;

@@ -18,7 +18,9 @@ use crate::executor::bootstrap::run_definition_bootstrap;
 use crate::executor::gremlin::Gremlin;
 #[cfg(test)]
 use crate::executor::gremlin::GremlinConfig;
+#[cfg(test)]
 use crate::executor::model_resolution::resolve_model_spec;
+use crate::executor::model_resolution::AgentClient;
 use crate::executor::parallel::run_parallel;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
@@ -46,12 +48,41 @@ pub(crate) async fn run_stage(
     run_stage_scoped(stage, gremlin, "", &[], None, None, None).await
 }
 
+/// Run an already-announced chat invocation with its exact resolved selection.
+pub(crate) async fn run_chat_stage_with_client(
+    stage: &ExecutorStage,
+    gremlin: &mut Gremlin,
+    invocation: StageInvocation,
+    client: Option<Result<AgentClient, RunError>>,
+) -> Result<(), RunError> {
+    run_stage_scoped(
+        stage,
+        gremlin,
+        "",
+        &[],
+        None,
+        None,
+        Some((invocation, client)),
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn run_chat_stage(
     stage: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: StageInvocation,
 ) -> Result<(), RunError> {
-    run_stage_scoped(stage, gremlin, "", &[], None, None, Some(invocation)).await
+    let client = if matches!(stage, ExecutorStage::Agent { .. }) {
+        Some(
+            gremlin
+                .resolve_agent_client(stage, gremlin.enclosing_model.as_ref())
+                .await,
+        )
+    } else {
+        None
+    };
+    run_chat_stage_with_client(stage, gremlin, invocation, client).await
 }
 
 /// Run one stage under `scope`.
@@ -66,28 +97,15 @@ async fn run_stage_scoped(
     sequences: &[&str],
     enclosing_model: Option<&ModelURI>,
     enclosing_task_models: Option<&IndexMap<String, String>>,
-    invocation: Option<StageInvocation>,
+    invocation: Option<(StageInvocation, Option<Result<AgentClient, RunError>>)>,
 ) -> Result<(), RunError> {
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
-    // Every dispatched stage gets boundaries, including stages omitted from display state.
-    let invocation = invocation.unwrap_or_else(|| {
-        StageInvocation::new(
-            gremlin.id.as_str(),
-            &invocation_path,
-            stage.stage_type(),
-            None,
-            gremlin.state.store_handle(),
-        )
-    });
     let _ = gremlin.state.read_str("attempt");
     let tm = gremlin.enclosing_task_models.clone();
     let enc_tm = enclosing_task_models.or(tm.as_ref());
     let m = gremlin.enclosing_model.clone();
     let enc_model = enclosing_model.or(m.as_ref());
-    emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
-
-    emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
@@ -102,6 +120,32 @@ async fn run_stage_scoped(
             .into_iter()
             .collect(),
     );
+
+    // Every dispatched stage gets boundaries, including stages omitted from display state.
+    let (invocation, client) = match invocation {
+        Some((invocation, client)) => (invocation, client),
+        None => {
+            // Retain errors as well as successful selections: execution must not
+            // retry resolution after the lifecycle identity has been announced.
+            let client = if matches!(stage, ExecutorStage::Agent { .. }) {
+                Some(gremlin.resolve_agent_client(stage, enc_model).await)
+            } else {
+                None
+            };
+            let model = super::model_resolution::stage_event_model(client.as_ref());
+            let invocation = StageInvocation::new_with_model(
+                gremlin.id.as_str(),
+                &invocation_path,
+                stage,
+                None,
+                gremlin.state.store_handle(),
+                model,
+            );
+            (invocation, client)
+        }
+    };
+    emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
+    emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
     // Keep `state.stage` pointed at the enclosing composite so `ls`,
     // `info`, and `/watch` show the human-readable stage name (not an
@@ -126,25 +170,18 @@ async fn run_stage_scoped(
 
     let result = match stage {
         ExecutorStage::Agent { .. } => {
-            if resolve_model_spec(
-                stage,
-                &gremlin.runtime_config,
-                gremlin.state.store_ref(),
-                gremlin.definition.default_model(),
-                enc_model,
-            )?
-            .provider()
-                != "cmd"
+            let client = client.expect("agent selection was resolved");
+            if client
+                .as_ref()
+                .is_ok_and(|resolved| resolved.client.provider() != "cmd")
             {
                 gremlin.ensure_accounting()?;
             }
-            crate::executor::run_agent::run_agent(
+            crate::executor::run_agent::run_agent_with_client(
                 stage,
                 gremlin,
                 &invocation,
-                scope,
-                &stage_usage_path,
-                enc_model,
+                client,
                 enc_tm,
             )
             .await
@@ -183,7 +220,9 @@ async fn run_stage_scoped(
     if top_level {
         let line = match &result {
             Err(RunError::Bail { reason }) => Some(format!("bailed: {reason}")),
-            Err(RunError::StageFailed { stage: _, message })
+            Err(RunError::StageFailed {
+                stage: _, message, ..
+            })
             | Err(RunError::Git { message })
             | Err(RunError::Message(message)) => Some(format!("error: {message}")),
             Err(RunError::BootstrapFailed { exit_code, stderr }) => Some(format!(
@@ -429,7 +468,7 @@ impl Gremlin {
             .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
         // Replay an interrupted native projection even when this run only uses
         // command/exec stages and never starts a native accounting collector.
-        self.state.store_handle().native_accounting(None)?;
+        self.state.store_handle().recover_native_accounting()?;
         self.init_runtime(resume_from).await?;
 
         let bootstrap = self.definition.bootstrap();
@@ -496,14 +535,24 @@ impl Gremlin {
             }
         }
 
-        self.finish(exit_code).await?;
+        let finish_result = self.finish(exit_code).await;
+        // Keep stage attribution when finish repeats the same sticky duplicate error.
+        if let (Some(stage_error), Err(finish_error)) = (&failure, &finish_result) {
+            if stage_error.accounting_conflict_request_id().is_some()
+                && stage_error.accounting_conflict_request_id()
+                    == finish_error.accounting_conflict_request_id()
+            {
+                return Err(failure.unwrap());
+            }
+        }
+        finish_result?;
         match failure {
             Some(error) => Err(error),
             None => Ok(exit_code),
         }
     }
 
-    /// Reap clients, fold subprocess cost into total, write terminal state.
+    /// Reap clients, emit projected usage, and write terminal state.
     async fn finish(&mut self, exit_code: i32) -> Result<(), RunError> {
         let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
@@ -517,51 +566,10 @@ impl Gremlin {
         let msg = format!("finished (exit_code={exit_code})");
         emit_corr_event(&corr, EventKind::info(msg));
         self.client.reap_all(self.id.as_str());
-        let mut total = self.client.total_cost_usd().unwrap_or(0.0);
-        let subprocess = self
-            .state
-            .read_str("subprocess_cost_usd")
-            .parse::<f64>()
-            .unwrap_or(0.0);
-        if subprocess.is_finite() && subprocess >= 0.0 {
-            total += subprocess;
-        }
-        if total > 0.0 {
-            let mut fields = Map::new();
-            fields.insert("total_cost_usd".into(), Value::from(total));
-            self.state.patch(&[], &fields);
-        }
 
-        // ── Emit final token usage with accumulated cost ─────
-        {
-            let tree = self.state.state_tree();
-            let tu = tree.get("token_usage").and_then(|v| v.as_object());
-            let usage = crate::clients::protocol::UsageStats {
-                prompt_tokens: tu.and_then(|o| o.get("prompt_tokens").and_then(|v| v.as_u64())),
-                completion_tokens: tu
-                    .and_then(|o| o.get("completion_tokens").and_then(|v| v.as_u64())),
-                cached_input_tokens: tu
-                    .and_then(|o| o.get("cached_input_tokens").and_then(|v| v.as_u64())),
-                cache_creation_input_tokens: tu.and_then(|o| {
-                    o.get("cache_creation_input_tokens")
-                        .and_then(|v| v.as_u64())
-                }),
-                reasoning_tokens: tu
-                    .and_then(|o| o.get("reasoning_tokens").and_then(|v| v.as_u64())),
-                turns: tu
-                    .and_then(|o| o.get("turns").and_then(|v| v.as_u64()))
-                    .unwrap_or(0) as usize,
-            };
-            let cost_usd = tree.get("total_cost_usd").and_then(|v| v.as_f64());
-            emit_corr_event(
-                &corr,
-                EventKind::TokenUsage {
-                    usage,
-                    cost_usd,
-                    last_prompt_tokens: None,
-                    last_cached_input_tokens: None,
-                },
-            );
+        if accounting_result.is_ok() {
+            let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
+            crate::events::emit_usage_committed(&corr, usage);
         }
         if !self.is_daemon_run {
             self.state.write_terminal_state(exit_code);
@@ -595,7 +603,7 @@ mod tests {
     use crate::builders::exec::ExecBuilder;
 
     use crate::definition::{GremlinDefinition, StageSpec, StaticDefinition};
-    use crate::executor::state::{self, StateData};
+    use crate::executor::state::StateData;
     use crate::schemas::bootstrap::Bootstrap;
     use crate::test_support::{GitSandbox, Sandbox};
 
@@ -614,7 +622,7 @@ mod tests {
 
     fn corrupt_accounting(gremlin: &Gremlin) {
         std::fs::write(
-            gremlin.state.state_dir().join("native_accounting.json"),
+            gremlin.state.state_dir().join("usage_checkpoint.json"),
             b"invalid journal",
         )
         .unwrap();
@@ -659,14 +667,49 @@ mod tests {
             &retained,
             &gremlin.ensure_accounting().unwrap()
         ));
-        retained.register_execution("leaf", "stage").unwrap();
         gremlin.flush_accounting().await.unwrap();
         corrupt_accounting(&gremlin);
+        let mut subscription = Subscription::for_run(&gremlin);
         assert!(gremlin.finish(0).await.is_err());
+        let events = subscription.drain();
+        assert!(!events.iter().any(|event| matches!(
+            event.kind(),
+            EventKind::UsageCommitted { .. } | EventKind::TokenUsage { .. }
+        )));
         assert!(
             !gremlin.state.read_str("stage_error").is_empty()
                 || gremlin.state.stage_error().is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn finish_emits_final_snapshot_without_token_usage() {
+        let (_sandbox, mut gremlin) = stage_fixture([]);
+        gremlin.ensure_accounting().unwrap();
+        gremlin.flush_accounting().await.unwrap();
+        let mut subscription = Subscription::for_run(&gremlin);
+
+        gremlin.finish(0).await.unwrap();
+
+        let projected = super::super::gremlin::RunUsage::from_tree(&gremlin.state.state_tree());
+        assert_eq!(projected.revision, 0);
+        let events = subscription.drain();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::TokenUsage { .. })));
+        let commits: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].corr_id(), &gremlin.run_corr_id());
+        match commits[0].kind() {
+            EventKind::UsageCommitted { revision, usage } => {
+                assert_eq!(*revision, projected.revision);
+                assert_eq!(usage, &projected);
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn sequence(
@@ -1701,12 +1744,12 @@ mod tests {
         let rows_path = state_dir.join("token_usage.jsonl");
         let original_state = std::fs::read(&state_path).unwrap();
         let record = crate::executor::accounting::UsageRecord {
+            kind: crate::executor::accounting::UsageRecordKind::Request,
             corr_id: CorrId::new()
                 .with_run(gremlin.id.as_str())
-                .with_stage("agent")
+                .with_stage("pipeline.agent")
                 .with_stage_run_id("interrupted-execution")
                 .with_turn(1),
-            stage_path: "pipeline/agent".into(),
             usage: serde_json::from_value(serde_json::json!({
                 "request_id": "interrupted-request", "provider": "test", "model": "test",
                 "agent_id": "agent", "request_kind": "", "reported": true, "completed": true,
@@ -1714,10 +1757,17 @@ mod tests {
             }))
             .unwrap(),
         };
+        let dispatch = crate::events::DispatchEvent::new(
+            record.corr_id.clone(),
+            EventKind::ModelCallUsage {
+                usage: record.usage.clone(),
+            },
+        );
+        let line = crate::log_record::encode_usage_line(&dispatch).unwrap();
         gremlin
             .state
             .store_handle()
-            .native_accounting(Some(&record))
+            .native_accounting_event(&record, line.as_bytes())
             .unwrap();
         // Simulate interruption after the journal commit but before either
         // derived projection was written.
@@ -1977,7 +2027,11 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).into(), *value))
             .collect();
-        state::emit_stage_token_usage(gremlin.state.store_ref(), stage, &usage);
+        crate::executor::accounting_test_support::emit_stage_token_usage(
+            gremlin.state.store_ref(),
+            stage,
+            &usage,
+        );
         read_json(gremlin.state.state_dir().join("token_usage.jsonl"))
     }
 

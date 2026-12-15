@@ -75,10 +75,11 @@ fn emit_record(
     format: Format,
     owner: &str,
     filter: &LogFilter,
+    record_admission: fn(&LogRecord) -> bool,
     sink: impl FnMut(String),
 ) {
     if let Ok(record) = LogRecord::decode(raw_line) {
-        if filter.admits(&record) {
+        if filter.admits(&record) && record_admission(&record) {
             format.render(&record, owner, sink);
         }
     }
@@ -104,6 +105,12 @@ pub struct LogFollow {
     tail: Option<usize>,
     format: Format,
     filter: LogFilter,
+    record_admission: fn(&LogRecord) -> bool,
+    watch: Option<fn(&[String], usize) -> bool>,
+}
+
+fn admit_all(_: &LogRecord) -> bool {
+    true
 }
 
 impl LogFollow {
@@ -113,12 +120,24 @@ impl LogFollow {
         format: Format,
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
+        Self::start_admitted(id, tail, format, filter, admit_all)
+    }
+
+    /// Apply record admission after correlation filtering, before rendering or tail retention.
+    pub fn start_admitted(
+        id: &str,
+        tail: Option<usize>,
+        format: Format,
+        filter: Option<&str>,
+        predicate: fn(&LogRecord) -> bool,
+    ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        Self::with_filter(id, tail, format, filter)
+        Self::with_filter(id, tail, format, filter, predicate)
     }
 
     /// Start with a typed correlation filter. With `exact_run`, records from
     /// descendant runs are excluded during the scan, before the tail cap.
+    #[cfg(test)]
     pub fn start_scoped(
         id: &str,
         tail: Option<usize>,
@@ -126,8 +145,21 @@ impl LogFollow {
         filter: CorrId,
         exact_run: bool,
     ) -> Result<(Self, Vec<String>), String> {
+        Self::start_scoped_admitted(id, tail, format, filter, exact_run, admit_all)
+    }
+
+    /// Combine typed correlation scope with admission before rendering or tail retention.
+    #[cfg(test)]
+    pub fn start_scoped_admitted(
+        id: &str,
+        tail: Option<usize>,
+        format: Format,
+        filter: CorrId,
+        exact_run: bool,
+        predicate: fn(&LogRecord) -> bool,
+    ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::typed(id, Some(filter), exact_run)?;
-        Self::with_filter(id, tail, format, filter)
+        Self::with_filter(id, tail, format, filter, predicate)
     }
 
     fn with_filter(
@@ -135,6 +167,7 @@ impl LogFollow {
         tail: Option<usize>,
         format: Format,
         filter: LogFilter,
+        record_admission: fn(&LogRecord) -> bool,
     ) -> Result<(Self, Vec<String>), String> {
         let gremlin = Gremlin::from(id)
             .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
@@ -145,17 +178,85 @@ impl LogFollow {
             tail,
             format,
             filter,
+            record_admission,
+            watch: None,
+        };
+        let lines = follow.open()?;
+        Ok((follow, lines))
+    }
+
+    /// Watch alone uses a source-bounded suffix and counts formatted output rows.
+    /// `enough` receives cached admitted JSON records in chronological order,
+    /// at geometrically growing record counts, not after every source block.
+    pub fn start_watch(
+        id: &str,
+        height: usize,
+        filter: Option<CorrId>,
+        exact_run: bool,
+        predicate: fn(&LogRecord) -> bool,
+        enough: fn(&[String], usize) -> bool,
+    ) -> Result<(Self, Vec<String>), String> {
+        let filter = LogFilter::typed(id, filter, exact_run)?;
+        let gremlin = Gremlin::from(id)
+            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+        let mut follow = Self {
+            gremlin,
+            follower: None,
+            ended: false,
+            tail: Some(height),
+            format: Format::Json,
+            filter,
+            record_admission: predicate,
+            watch: Some(enough),
         };
         let lines = follow.open()?;
         Ok((follow, lines))
     }
 
     fn emit(&self, raw_line: &str, sink: impl FnMut(String)) {
-        emit_record(raw_line, self.format, self.id(), &self.filter, sink);
+        emit_record(
+            raw_line,
+            self.format,
+            self.id(),
+            &self.filter,
+            self.record_admission,
+            sink,
+        );
     }
 
     fn open(&mut self) -> Result<Vec<String>, String> {
         match self.gremlin.open_log() {
+            Ok(blob) if self.watch.is_some() => {
+                let height = self.tail.unwrap_or_default();
+                let enough = self.watch.expect("Watch callback");
+                // Cache admitted output newest first. Admission and rendering
+                // happen once; formatter replay grows geometrically.
+                let mut cached = Vec::new();
+                let mut cached_bytes = 0usize;
+                let mut next_probe = 1;
+                let (follower, _) = LineFollower::bounded_tail(blob, 1024 * 1024, |records| {
+                    if height == 0 {
+                        return true;
+                    }
+                    for record in records {
+                        self.emit(record, |line| {
+                            cached_bytes += line.len();
+                            cached.push(line);
+                        });
+                    }
+                    if cached_bytes < next_probe {
+                        return false;
+                    }
+                    next_probe = cached_bytes.saturating_mul(2);
+                    let chronological: Vec<_> = cached.iter().rev().cloned().collect();
+                    enough(&chronological, height)
+                })
+                .map_err(|error| error.to_string())?;
+                cached.reverse();
+                let lines = cached;
+                self.follower = Some(follower);
+                Ok(lines)
+            }
             Ok(blob) if self.tail.is_none() => {
                 let (follower, lines) =
                     LineFollower::tail(blob, usize::MAX).map_err(|error| error.to_string())?;
@@ -190,6 +291,10 @@ impl LogFollow {
             Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    pub fn has_reader(&self) -> bool {
+        self.follower.is_some()
     }
 
     pub fn id(&self) -> &str {
@@ -257,7 +362,9 @@ mod tests {
         let filter = LogFilter::parse(owner, filter).unwrap();
         let mut rendered = Vec::new();
         for line in lines {
-            emit_record(&line, format, owner, &filter, |line| rendered.push(line));
+            emit_record(&line, format, owner, &filter, admit_all, |line| {
+                rendered.push(line)
+            });
         }
         rendered
     }
@@ -761,6 +868,256 @@ mod tests {
                     assert_eq!(follow.tick(), Tick::default());
                 }
             }
+        });
+    }
+
+    fn visible_record(record: &LogRecord) -> bool {
+        // Admission must never see records rejected by the correlation filter.
+        assert_eq!(record.corr_id.stage(), Some("a"));
+        !matches!(
+            record.event,
+            EventKind::TokenUsage { .. }
+                | EventKind::ModelCallUsage { .. }
+                | EventKind::ReportedAggregate { .. }
+                | EventKind::UsageCommitted { .. }
+        )
+    }
+
+    fn mixed_records() -> Vec<String> {
+        let usage = gremlins::events::ModelCallUsage {
+            request_id: "request".into(),
+            request_kind: String::new(),
+            provider: "test".into(),
+            model: "test".into(),
+            agent_id: "agent".into(),
+            reported: true,
+            completed: true,
+            cost_usd: Some(0.01),
+            raw: serde_json::Value::Null,
+            usage: Default::default(),
+        };
+        let mut records = vec![
+            correlated_log("P", "a", "visible first\nvisible last"),
+            correlated_log("P.child", "a", "child visible"),
+            correlated_log("P", "b", "other stage"),
+        ];
+        for event in [
+            EventKind::TokenUsage {
+                last_prompt_tokens: Some(42),
+                last_cached_input_tokens: Some(10),
+            },
+            EventKind::ModelCallUsage {
+                usage: usage.clone(),
+            },
+            EventKind::ReportedAggregate { usage },
+            EventKind::UsageCommitted {
+                revision: 1,
+                usage: Default::default(),
+            },
+        ] {
+            let mut decoded = LogRecord::decode(&record(event)).unwrap();
+            decoded.corr_id = CorrId::new().with_run("P").with_stage("a");
+            records.push(serde_json::to_string(&decoded).unwrap());
+        }
+        records
+    }
+
+    #[test]
+    fn record_admission_filters_mixed_history_and_ticks_without_changing_defaults() {
+        in_sandbox(
+            "record_admission_filters_mixed_history_and_ticks_without_changing_defaults",
+            || {
+                let dir = gremlins::config::state_root().join("P-0001");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+                let path = dir.join("log");
+                let records = mixed_records();
+                for format in [Format::Text, Format::Json] {
+                    for tail in [None, Some(1), Some(0)] {
+                        // String filters include descendants; typed filters exercise both scopes.
+                        for mode in 0..3 {
+                            let exact_run = mode == 2;
+                            let assert_default_records = |lines: &[String]| match format {
+                                Format::Text => {
+                                    // Text is "[<timestamp>] [<scope>] <body>". Strip both
+                                    // prefixes; do not derive bodies from the renderer.
+                                    let bodies: Vec<_> = lines
+                                        .iter()
+                                        .map(|line| {
+                                            let (_, scoped) = line.split_once("] [").unwrap();
+                                            scoped.split_once("] ").unwrap().1
+                                        })
+                                        .collect();
+                                    let mut expected = vec!["visible first", "visible last"];
+                                    if !exact_run {
+                                        expected.push("child visible");
+                                    }
+                                    assert_eq!(bodies, expected);
+                                }
+                                Format::Json => {
+                                    let decoded: Vec<LogRecord> = lines
+                                        .iter()
+                                        .map(|line| serde_json::from_str(line).unwrap())
+                                        .collect();
+                                    let events: Vec<_> = decoded
+                                        .iter()
+                                        .map(|record| match &record.event {
+                                            EventKind::LogLine { line, .. } => {
+                                                ("LogLine", line.as_str())
+                                            }
+                                            EventKind::TokenUsage { .. } => ("TokenUsage", ""),
+                                            EventKind::ModelCallUsage { .. } => {
+                                                ("ModelCallUsage", "")
+                                            }
+                                            EventKind::ReportedAggregate { .. } => {
+                                                ("ReportedAggregate", "")
+                                            }
+                                            EventKind::UsageCommitted { .. } => {
+                                                ("UsageCommitted", "")
+                                            }
+                                            event => panic!("unexpected default event: {event:?}"),
+                                        })
+                                        .collect();
+                                    let mut expected =
+                                        vec![("LogLine", "visible first\nvisible last")];
+                                    if !exact_run {
+                                        expected.push(("LogLine", "child visible"));
+                                    }
+                                    expected.extend([
+                                        ("TokenUsage", ""),
+                                        ("ModelCallUsage", ""),
+                                        ("ReportedAggregate", ""),
+                                        ("UsageCommitted", ""),
+                                    ]);
+                                    assert_eq!(events, expected);
+                                }
+                            };
+                            fs::write(&path, format!("{}\ninvalid\n", records.join("\n"))).unwrap();
+                            let scope = CorrId::new().with_stage("a");
+                            let (mut admitted, initial) = if mode == 0 {
+                                LogFollow::start_admitted(
+                                    "P",
+                                    tail,
+                                    format,
+                                    Some("s:a"),
+                                    visible_record,
+                                )
+                            } else {
+                                LogFollow::start_scoped_admitted(
+                                    "P",
+                                    tail,
+                                    format,
+                                    scope.clone(),
+                                    exact_run,
+                                    visible_record,
+                                )
+                            }
+                            .unwrap();
+                            let (mut default, default_initial) = if mode == 0 {
+                                LogFollow::start("P", tail, format, Some("s:a"))
+                            } else {
+                                LogFollow::start_scoped("P", tail, format, scope, exact_run)
+                            }
+                            .unwrap();
+                            let scoped: Vec<_> = records
+                                .iter()
+                                .filter(|raw| {
+                                    let record = LogRecord::decode(raw).unwrap();
+                                    record.corr_id.stage() == Some("a")
+                                        && (!exact_run || record.corr_id.run() == Some("P"))
+                                })
+                                .cloned()
+                                .collect();
+                            let visible: Vec<_> = scoped
+                                .iter()
+                                .filter(|raw| visible_record(&LogRecord::decode(raw).unwrap()))
+                                .cloned()
+                                .collect();
+                            let expected = rendered_records(&visible, format, "P");
+                            let default_expected = rendered_records(&scoped, format, "P");
+                            let capped = |lines: &[String]| {
+                                let skip = tail.map_or(0, |cap| lines.len().saturating_sub(cap));
+                                lines[skip..].to_vec()
+                            };
+                            assert_eq!(initial, capped(&expected));
+                            assert_eq!(default_initial, capped(&default_expected));
+                            if tail.is_none() {
+                                assert_default_records(&default_initial);
+                            }
+                            assert_eq!(admitted.tick(), Tick::default());
+                            assert_eq!(default.tick(), Tick::default());
+                            let mut writer =
+                                fs::OpenOptions::new().append(true).open(&path).unwrap();
+                            writeln!(writer, "{}\ninvalid", records.join("\n")).unwrap();
+                            assert_eq!(admitted.tick().lines, expected);
+                            let default_tick = default.tick();
+                            assert_default_records(&default_tick.lines);
+                            assert_eq!(default_tick.lines, default_expected);
+                            assert_eq!(admitted.tick(), Tick::default());
+                            assert_eq!(default.tick(), Tick::default());
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn watch_admits_once_and_probes_geometrically() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ADMISSIONS: AtomicUsize = AtomicUsize::new(0);
+        static REPLAYED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_PROBE: AtomicUsize = AtomicUsize::new(0);
+        fn admit(_: &LogRecord) -> bool {
+            ADMISSIONS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn enough(records: &[String], _: usize) -> bool {
+            let previous = LAST_PROBE.swap(records.len(), Ordering::SeqCst);
+            assert!(records.len() >= previous * 2);
+            REPLAYED.fetch_add(records.len(), Ordering::SeqCst);
+            false
+        }
+        in_sandbox("watch_admits_once_and_probes_geometrically", || {
+            ADMISSIONS.store(0, Ordering::SeqCst);
+            REPLAYED.store(0, Ordering::SeqCst);
+            LAST_PROBE.store(0, Ordering::SeqCst);
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let records: Vec<_> = (0..1500)
+                .map(|n| correlated_log("P", "a", &format!("row {n}")))
+                .collect();
+            fs::write(dir.join("log"), format!("{}\n", records.join("\n"))).unwrap();
+            let (mut follow, initial) =
+                LogFollow::start_watch("P", 1, None, false, admit, enough).unwrap();
+            assert_eq!(initial, rendered_records(&records, Format::Json, "P"));
+            assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
+            assert!(REPLAYED.load(Ordering::SeqCst) <= records.len() * 2);
+            assert_eq!(follow.tick(), Tick::default());
+            assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
+        });
+    }
+
+    #[test]
+    fn watch_zero_height_retains_long_partial() {
+        in_sandbox("watch_zero_height_retains_long_partial", || {
+            let dir = gremlins::config::state_root().join("P-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let record = correlated_log("P", "a", &"x".repeat(20_000));
+            let path = dir.join("log");
+            fs::write(&path, &record).unwrap();
+            let (mut follow, initial) =
+                LogFollow::start_watch("P", 0, None, false, admit_all, |_, _| true).unwrap();
+            assert!(initial.is_empty());
+            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(writer).unwrap();
+            assert_eq!(
+                follow.tick().lines,
+                rendered_records(&[record], Format::Json, "P")
+            );
+            assert_eq!(follow.tick(), Tick::default());
         });
     }
 

@@ -28,9 +28,11 @@
 
 mod definition_read;
 mod status;
+pub use super::accounting::UsageLedger;
+pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
-pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunUsage};
+pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -94,13 +96,12 @@ impl WorkDir {
 
 /// State keys that describe *this* run's live execution and must never leak
 /// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 15] = [
+pub(crate) const FORK_TRANSIENT: [&str; 14] = [
     "workdir",
     "parallel_attempts",
     "active_invocations",
     "active_children",
     "token_usage",
-    "subprocess_cost_usd",
     "total_cost_usd",
     "stage",
     "stage_updated_at",
@@ -362,6 +363,11 @@ impl Gremlin {
             .unwrap_or_default();
         view.bail_info = self.state.stage_error();
         view
+    }
+
+    /// Read native accounting without recovery, projection writes, or runtime initialization.
+    pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
+        super::state::read_usage_ledger(&self.state.state_dir())
     }
 
     /// Read active stage invocations without initializing the runtime.

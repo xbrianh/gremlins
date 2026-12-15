@@ -3,7 +3,6 @@
 // handle_done_decision   — inspect tool calls for a Done signal
 // handle_empty_turn      — act on a turn with no tool calls
 // commit_turn_to_history — append assistant turn to conversation
-// fold_turn_usage        — fold turn usage into running totals
 // emit_turn_artifacts    — emit TurnComplete and metrics
 //
 // Free functions that accept &mut LoopState to keep the turn-resolution
@@ -22,7 +21,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::conversation::Conversation;
 use crate::clients::error::ClientError;
 use crate::clients::format::{format_tool_call, trunc};
-use crate::clients::protocol::{add_opt, CompletedRun, TurnStats, UsageStats};
+use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::{self, AgentLoopRuntime};
 use crate::events::EventKind;
 
@@ -50,6 +49,7 @@ pub(super) struct RunResolution<'a> {
     pub(super) prefix: &'a str,
 }
 
+#[cfg(test)]
 fn usage_stats(
     turns: usize,
     prompt: Option<u64>,
@@ -65,23 +65,6 @@ fn usage_stats(
         cache_creation_input_tokens: cache_creation,
         reasoning_tokens: reasoning,
         turns,
-    }
-}
-
-pub(super) fn event_usage(baseline: Option<&UsageStats>, usage: &UsageStats) -> UsageStats {
-    let Some(baseline) = baseline else {
-        return usage.clone();
-    };
-    UsageStats {
-        turns: baseline.turns + usage.turns,
-        prompt_tokens: add_opt(baseline.prompt_tokens, usage.prompt_tokens),
-        completion_tokens: add_opt(baseline.completion_tokens, usage.completion_tokens),
-        cached_input_tokens: add_opt(baseline.cached_input_tokens, usage.cached_input_tokens),
-        cache_creation_input_tokens: add_opt(
-            baseline.cache_creation_input_tokens,
-            usage.cache_creation_input_tokens,
-        ),
-        reasoning_tokens: add_opt(baseline.reasoning_tokens, usage.reasoning_tokens),
     }
 }
 
@@ -275,25 +258,18 @@ pub(super) async fn handle_done_decision(
             } else {
                 text.to_string()
             };
-            let usage = usage_stats(
-                state.turn_num,
-                state.total_prompt_tokens,
-                state.total_completion_tokens,
-                state.total_cached_tokens,
-                state.total_cache_creation_tokens,
-                state.total_reasoning_tokens,
-            );
+            let usage = state.usage.local();
             if !nested {
                 state.emit_final(prefix, state.turns, "");
                 state.emit_summary(
                     prefix,
                     state.turn_num,
                     loop_start,
-                    state.total_prompt_tokens,
-                    state.total_completion_tokens,
-                    state.total_cached_tokens,
-                    state.total_cache_creation_tokens,
-                    state.total_reasoning_tokens,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens,
+                    usage.reasoning_tokens,
                 );
             }
             if !nested && !state.defer_done {
@@ -306,7 +282,6 @@ pub(super) async fn handle_done_decision(
                     _ = state.route.emit_async(EventKind::Done {
                         text: result_text.clone(),
                         summary: done_summary.clone(),
-                        usage: Some(event_usage(state.usage_baseline.as_ref(), &usage)),
                     }) => {}
                 }
             }
@@ -444,25 +419,18 @@ pub(super) async fn handle_empty_turn(
         reasoning.is_empty(),
         state.completion_nudge_budget,
     );
-    let usage = usage_stats(
-        state.turn_num,
-        state.total_prompt_tokens,
-        state.total_completion_tokens,
-        state.total_cached_tokens,
-        state.total_cache_creation_tokens,
-        state.total_reasoning_tokens,
-    );
+    let usage = state.usage.local();
     if !nested {
         state.emit_final(prefix, state.turns, " (exhausted)");
         state.emit_summary(
             prefix,
             state.turn_num,
             loop_start,
-            state.total_prompt_tokens,
-            state.total_completion_tokens,
-            state.total_cached_tokens,
-            state.total_cache_creation_tokens,
-            state.total_reasoning_tokens,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+            usage.reasoning_tokens,
         );
     }
     let artifact = state
@@ -490,35 +458,11 @@ pub(super) fn commit_turn_to_history(
         .record_turn(text, reasoning_items, tool_calls, input_tokens, origin);
 }
 
-/// Fold this turn's provider usage into the running totals and return the
-/// cumulative [`UsageStats`].
-pub(super) fn fold_turn_usage(state: &mut LoopState, turn_usage: Option<&Usage>) -> UsageStats {
-    if let Some(u) = turn_usage {
-        state.total_prompt_tokens = add_opt(state.total_prompt_tokens, u.input_tokens);
-        state.total_completion_tokens = add_opt(state.total_completion_tokens, u.output_tokens);
-        state.total_cached_tokens = add_opt(state.total_cached_tokens, u.cached_input_tokens);
-        state.total_cache_creation_tokens = add_opt(
-            state.total_cache_creation_tokens,
-            u.cache_creation_input_tokens,
-        );
-        state.total_reasoning_tokens = add_opt(state.total_reasoning_tokens, u.reasoning_tokens);
-    }
-    usage_stats(
-        state.turn_num + 1,
-        state.total_prompt_tokens,
-        state.total_completion_tokens,
-        state.total_cached_tokens,
-        state.total_cache_creation_tokens,
-        state.total_reasoning_tokens,
-    )
-}
-
 /// Emit TurnComplete and turn metrics for a completed turn.
 pub(super) async fn emit_turn_artifacts(
     state: &mut LoopState,
     turn: &CompletedTurn,
     cancel: &CancelToken,
-    totals: &UsageStats,
     prefix: &str,
     wants_events: bool,
 ) -> Result<(), ClientError> {
@@ -541,7 +485,7 @@ pub(super) async fn emit_turn_artifacts(
                 text: text.to_string(),
                 tool_calls: tool_calls.iter().map(format_tool_call).collect(),
                 stats: turn_stats.clone(),
-                totals: Some(event_usage(state.usage_baseline.as_ref(), totals)),
+                totals: Some(state.usage.conversational()),
             },
         )
         .await?;
@@ -565,13 +509,13 @@ pub(super) async fn emit_turn_artifacts(
 
 #[cfg(test)]
 mod tests {
-    use super::{event_usage, usage_stats};
+    use super::{usage_stats, UsageStats};
 
     #[test]
     fn event_baseline_preserves_missing_counters_and_reported_zero() {
         let local = usage_stats(1, None, Some(0), Some(3), None, None);
         let baseline = usage_stats(2, Some(9), None, Some(4), None, None);
-        let combined = event_usage(Some(&baseline), &local);
+        let combined = UsageStats::combine(Some(&baseline), Some(&local)).unwrap();
         assert_eq!(combined.turns, 3);
         assert_eq!(combined.prompt_tokens, Some(9));
         assert_eq!(combined.completion_tokens, Some(0));
@@ -579,7 +523,7 @@ mod tests {
         assert_eq!(combined.cache_creation_input_tokens, None);
         assert_eq!(combined.reasoning_tokens, None);
         assert_eq!(
-            serde_json::to_value(event_usage(None, &local)).unwrap(),
+            serde_json::to_value(UsageStats::combine(None, Some(&local))).unwrap(),
             serde_json::to_value(&local).unwrap(),
         );
         assert_eq!(local.turns, 1);

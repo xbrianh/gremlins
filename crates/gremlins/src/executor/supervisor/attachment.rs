@@ -213,7 +213,6 @@ mod corr_only_tests {
             .with_task("task.child")
             .with_turn(2)
             .with_tool("tool")
-            .with_attempt(3)
             .with_stage_run_id("invocation")
             .with_turn_token("token")
             .with_stage_type("agent");

@@ -14,7 +14,7 @@ pub use concrete::{
     subscribe_run_backpressured, subscribe_run_lag_tolerant,
 };
 pub use concrete::{emit_corr_event_async_with_context, emit_corr_event_with_context};
-pub use event_kind::{EventKind, LogLevel};
+pub use event_kind::{EventKind, LogLevel, TaskOutcome, UsageRecordKind};
 pub(crate) use gremlins_magic_bus::DispatchEvent;
 #[cfg(test)]
 pub(crate) use gremlins_magic_bus::{Bus, TryRecvError};
@@ -24,3 +24,15 @@ pub(crate) use run_log_level::{remove_run_log_level, run_log_level, set_run_log_
 pub use run_log_level::{ParseRunLogLevelError, RunLogLevel};
 pub use stats::{add_opt, ModelCallUsage, TurnStats, UsageStats};
 pub use subsystem::Subsystem;
+
+/// Publish after token usage and its associated store writes are committed.
+/// The event's `revision` mirrors `usage.revision`.
+pub(crate) fn emit_usage_committed(corr: &CorrId, usage: crate::usage::RunUsage) {
+    emit_corr_event(
+        corr,
+        EventKind::UsageCommitted {
+            revision: usage.revision,
+            usage,
+        },
+    );
+}

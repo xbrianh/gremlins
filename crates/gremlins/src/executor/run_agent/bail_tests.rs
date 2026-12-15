@@ -37,7 +37,7 @@ impl Backend for BailBackend {
         let corr = &params.output_corr_id;
         if self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            let journal = config::state_root().join("gr-test-0001/native_accounting.json");
+            let journal = config::state_root().join("gr-test-0001/usage_checkpoint.json");
             if journal.exists() {
                 std::fs::remove_file(&journal).unwrap();
             }
@@ -54,6 +54,7 @@ impl Backend for BailBackend {
                     request_kind: String::new(),
                     reported: true,
                     completed: false,
+                    cost_usd: None,
                     raw: serde_json::json!({}),
                     usage: UsageStats {
                         turns: 0,
@@ -200,7 +201,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(
-            run_agent(&node, &mut gremlin, &invocation, "", "", None, None),
+            run_agent(&node, &mut gremlin, &invocation, None, None),
             observe
         )
     })

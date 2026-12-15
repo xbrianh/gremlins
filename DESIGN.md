@@ -1114,7 +1114,7 @@ no lossless front-end delivery guarantee.
 A `CorrId` has one of two mutually exclusive roots:
 
 ```text
-r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:a:<attempt>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>
+r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>
 d:<subsystem>
 ```
 
@@ -1124,11 +1124,11 @@ Daemon subsystem names are `chat`, `supervisor`, `executor`, `agent`, `client`,
 Daemon events and logs without a run identity use this root, never an empty
 correlation id. Run-scoped events carry their run identity at the producer.
 
-The ten run-root segments render in the order shown above, omitting unset
+The nine run-root segments render in the order shown above, omitting unset
 fields. `CorrId::try_parse` requires this fixed order:
-`r → s → k → l → t → c → a → x → q → y`, with each tag at most once;
-unset fields may be omitted. `d:` is a separate, exclusive root, not an
-eleventh run segment.
+`r → s → k → l → t → c → x → q → y`, with each tag at most once;
+unset fields may be omitted. `d:` is a separate, exclusive root, not a
+tenth run segment.
 
 | Tag | Meaning | Filter semantics |
 |---|---|---|
@@ -1138,7 +1138,6 @@ eleventh run segment.
 | `l` | Launch identity | Exact |
 | `t` | Numeric turn | Exact |
 | `c` | Tool identity | Exact |
-| `a` | Numeric attempt | Exact |
 | `x` | Opaque stage invocation ID | Exact |
 | `q` | Turn token | Exact |
 | `y` | Producer-supplied stage type | Exact |

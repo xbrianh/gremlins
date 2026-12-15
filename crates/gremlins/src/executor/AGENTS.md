@@ -148,7 +148,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
   `RunError::BootstrapFailed` / `RunError::StageFailed`, recorded via
   `record_stage_error`, and the run finishes with a terminal state.
 - **`Gremlin::run` owns `finish`.** Every exit path — success, bail, or
-  error — must call `finish` so client reaping, cost folding, and
+  error — must call `finish` so client reaping, final usage publication, and
   `write_terminal_state` always run.
 
 ## Where to look for…
@@ -161,7 +161,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 | Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
 | Understand forking | `gremlin.rs::Gremlin::fork`, `parallel.rs::run_parallel` |
-| Change parallel error policy / merging | `parallel.rs` — `run_parallel`, `merge_child_artifacts`, `aggregate_child_costs` |
+| Change parallel error policy / merging | `parallel.rs` — `run_parallel`, `merge_child_artifacts` |
 | Add a supervisor op | `supervisor/ops/` — `control.rs` (launch/stop/resume/rm), `model.rs` (model/chat_model/compact), `query.rs` (ls/status/info/artifact/snapshot). Wire new ops through `dispatch_op` in `supervisor/mod.rs`. |
 | Add or change live stage display / input | `stage_boundary.rs` (boundary producer), `supervisor/attachment.rs` (live-only passive watch), and `supervisor/input.rs` (separate exact execution input) |
 | Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |

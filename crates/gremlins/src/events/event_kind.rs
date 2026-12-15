@@ -42,6 +42,22 @@ impl From<LogLevel> for log::Level {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageRecordKind {
+    Request,
+    ReportedAggregate,
+}
+
+/// Terminal outcome of a nested Task execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
 /// Every event kind that flows through the bus.
 ///
 /// Tagged with `"type"` so the wire envelope for the socket forwarder matches
@@ -66,10 +82,6 @@ pub enum EventKind {
     RunRemoved {},
     #[serde(rename = "token_usage")]
     TokenUsage {
-        #[serde(flatten)]
-        usage: UsageStats,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_prompt_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +101,19 @@ pub enum EventKind {
     /// Per-request accounting, not a chat or display event.
     ModelCallUsage { usage: ModelCallUsage },
 
+    /// Provider-reported aggregate accounting, not a chat or stream event.
+    ReportedAggregate { usage: ModelCallUsage },
+
+    /// Signals that usage accounting has been committed; not a chat or stream event.
+    #[serde(rename = "usage_committed")]
+    UsageCommitted {
+        revision: u64,
+        usage: crate::usage::RunUsage,
+    },
+
+    /// A terminal lifecycle fact on the nested Task's result route.
+    TaskFinished { outcome: TaskOutcome },
+
     // ── From InteractiveEvent ─────────────────────────────────────────
     #[serde(rename = "turn_started")]
     TurnStarted { stage_run_id: String },
@@ -103,12 +128,7 @@ pub enum EventKind {
         totals: Option<UsageStats>,
     },
     #[serde(rename = "done")]
-    Done {
-        text: String,
-        summary: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        usage: Option<UsageStats>,
-    },
+    Done { text: String, summary: String },
     #[serde(rename = "stream_chunk")]
     StreamChunk { text: String },
     #[serde(rename = "reasoning_chunk")]
@@ -135,8 +155,6 @@ pub enum EventKind {
     // ── Stage-stream protocol ─────────────────────────────────────────
     #[serde(rename = "stage_boundary")]
     StageBoundary {
-        // Legacy boundaries predate stage-run identities; new producers always supply one.
-        #[serde(default)]
         stage_run_id: String,
         stage: String,
         stage_type: String,
@@ -178,6 +196,18 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    pub(crate) fn is_usage(&self) -> bool {
+        self.usage_record_parts().is_some()
+    }
+
+    pub(crate) fn usage_record_parts(&self) -> Option<(UsageRecordKind, &ModelCallUsage)> {
+        match self {
+            Self::ModelCallUsage { usage } => Some((UsageRecordKind::Request, usage)),
+            Self::ReportedAggregate { usage } => Some((UsageRecordKind::ReportedAggregate, usage)),
+            _ => None,
+        }
+    }
+
     /// Creates a log-line event with the given severity.
     pub fn log_line(level: LogLevel, line: impl Into<String>) -> Self {
         Self::LogLine {
@@ -359,6 +389,16 @@ mod tests {
     }
 
     #[test]
+    fn usage_committed_is_not_chat_or_stream() {
+        let event = EventKind::UsageCommitted {
+            revision: 0,
+            usage: Default::default(),
+        };
+        assert!(!event.is_chat_event());
+        assert!(!event.is_stream_event());
+    }
+
+    #[test]
     fn model_call_usage_round_trips_nested_accounting_payload() {
         let payload = serde_json::json!({
             "request_id": "request-1",
@@ -386,6 +426,35 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
         assert!(!event.is_chat_event());
         assert!(!event.is_stream_event());
+    }
+
+    #[test]
+    fn reported_aggregate_round_trips_and_is_not_chat_or_stream() {
+        let payload = serde_json::json!({
+            "request_id": "aggregate-1",
+            "request_kind": "workflow",
+            "provider": "provider",
+            "model": "model",
+            "agent_id": "agent-1",
+            "reported": true,
+            "completed": true,
+            "raw": {"input_tokens": 12, "details": {"cached": 3}},
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 0,
+                "cached_input_tokens": 3,
+                "turns": 0
+            }
+        });
+        let usage: ModelCallUsage = serde_json::from_value(payload.clone()).unwrap();
+        let event = EventKind::ReportedAggregate { usage };
+        let expected = serde_json::json!({"type": "reported_aggregate", "usage": payload});
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let decoded: EventKind = serde_json::from_value(expected.clone()).unwrap();
+        assert!(matches!(&decoded, EventKind::ReportedAggregate { .. }));
+        assert!(!decoded.is_chat_event());
+        assert!(!decoded.is_stream_event());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
     }
 
     #[test]
@@ -420,19 +489,13 @@ mod tests {
 
     #[test]
     fn stage_boundary_preserves_invocation_payload() {
-        let legacy = serde_json::json!({
+        let current = serde_json::json!({
             "type": "stage_boundary",
+            "stage_run_id": "stage-run-id",
             "stage": "agent",
             "stage_type": "agent",
             "active": true
         });
-        let event: EventKind = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(
-            matches!(event, EventKind::StageBoundary { stage_run_id, .. } if stage_run_id.is_empty())
-        );
-
-        let mut current = legacy;
-        current["stage_run_id"] = "stage-run-id".into();
         let event: EventKind = serde_json::from_value(current.clone()).unwrap();
         assert_eq!(serde_json::to_value(event).unwrap(), current);
     }

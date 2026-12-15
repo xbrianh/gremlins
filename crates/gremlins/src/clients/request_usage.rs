@@ -21,6 +21,7 @@ impl RequestUsage {
     pub(crate) fn new(route: &EventRoute, provider: &str, model: &str, chain: &str) -> Self {
         Self {
             route: route.clone(),
+            // Until capture, this represents an unreported failed attempt.
             record: Some(ModelCallUsage {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 provider: provider.into(),
@@ -29,10 +30,15 @@ impl RequestUsage {
                 request_kind: String::new(),
                 reported: false,
                 completed: false,
+                cost_usd: None,
                 raw: serde_json::Value::Null,
                 usage: super::usage_normalize::normalize(&Usage::default(), false),
             }),
         }
+    }
+
+    pub(crate) fn record_opt(&self) -> Option<ModelCallUsage> {
+        self.record.clone()
     }
 
     pub(crate) fn mark_compaction(&mut self) {
@@ -85,10 +91,10 @@ impl Drop for RequestUsage {
 
 /// Only this request's final counters; never recovered from a broadcast bus.
 #[derive(Clone, Default)]
-pub(crate) struct FinalUsage(Arc<Mutex<Option<Usage>>>);
+pub(crate) struct FinalUsage(Arc<Mutex<Option<ModelCallUsage>>>);
 
 impl FinalUsage {
-    pub(crate) fn take(&self) -> Option<Usage> {
+    pub(crate) fn take(&self) -> Option<ModelCallUsage> {
         self.0.lock().unwrap().take()
     }
 }
@@ -145,6 +151,6 @@ impl Drop for UsageStream {
         let completed_turn = !self.usage.is_compaction();
         self.usage
             .capture_usage(&partial.usage, &partial.raw, completed, completed_turn);
-        *self.observation.0.lock().unwrap() = Some(partial.usage);
+        *self.observation.0.lock().unwrap() = self.usage.record_opt();
     }
 }

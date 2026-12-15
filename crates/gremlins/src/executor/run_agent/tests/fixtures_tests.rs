@@ -25,8 +25,6 @@ fn emit_usage(params: &RunParams, usage: UsageStats) {
         EventKind::TokenUsage {
             last_prompt_tokens: usage.prompt_tokens,
             last_cached_input_tokens: usage.cached_input_tokens,
-            usage,
-            cost_usd: None,
         },
     );
 }
@@ -84,7 +82,7 @@ impl Backend for UsageBackend {
             use rig_core::completion::Usage;
             use rig_core::test_utils::MockStreamEvent as E;
             assert!(params.defer_done, "executor owns native completion");
-            record_tokens(&self.baselines, params.usage_baseline.as_ref());
+            record_tokens(&self.baselines, &params.usage_history);
             let first_turn = self.locals.lock().unwrap().is_empty();
             let correction = inputs.filter(|_| first_turn).map(|inputs| {
                 let corr = &params.output_corr_id;
@@ -147,35 +145,38 @@ impl Backend for UsageBackend {
                 emit_corr_event(
                     &CorrId::new().with_run("another-run"),
                     EventKind::TokenUsage {
-                        usage: prompt_usage(9999),
                         last_prompt_tokens: Some(9999),
                         last_cached_input_tokens: None,
-                        cost_usd: None,
                     },
                 );
             }
             UsageMode::Command(true) => {
+                record_tokens(&self.baselines, &params.usage_history);
                 let snapshots = [cmd_usage(1, 5, 2, 1), cmd_usage(2, 11, 7, 3)];
                 for usage in snapshots.into_iter().skip(usize::from(succeeds)) {
                     emit_usage(&params, usage);
                 }
             }
             UsageMode::Reported => {
-                record_tokens(&self.baselines, params.usage_baseline.as_ref());
+                record_tokens(&self.baselines, &params.usage_history);
                 let corr = &params.output_corr_id;
                 // Live snapshots may be corrected or include Task usage. Only the
                 // final request record is durable, as with the native stream guard.
                 emit_usage(&params, prompt_usage(4));
-                for (request, tokens, agent) in [("outer", 6, ""), ("task", 100, "[task.test]")] {
+                for (request, tokens, request_corr, agent, request_kind) in [
+                    ("outer", 6, corr.clone(), "[outer]", "chat"),
+                    ("task", 100, corr.clone().with_task("test"), "", "chat"),
+                    ("compaction", 200, corr.clone(), "", "compaction"),
+                ] {
                     let usage = prompt_usage(tokens);
                     emit_usage(&params, usage.clone());
                     emit_corr_event(
-                        corr,
+                        &request_corr,
                         EventKind::ModelCallUsage {
                             usage: serde_json::from_value(json!({
                                 "request_id": format!("{}-{request}", corr.stage_run_id().unwrap()),
                                 "provider": "anthropic", "model": self.model(),
-                                "agent_id": agent,
+                                "agent_id": agent, "request_kind": request_kind,
                                 "reported": true, "completed": succeeds, "raw": {}, "usage": usage
                             }))
                             .unwrap(),
@@ -221,8 +222,11 @@ impl Backend for UsageBackend {
 
 pub(super) const SESSION_CHAT_CORRECTION: &str = "Use the corrected cobalt lighthouse coordinates.";
 
-fn record_tokens(target: &Mutex<Vec<u64>>, usage: Option<&UsageStats>) {
-    let tokens = usage.and_then(|u| u.prompt_tokens).unwrap_or(0);
+fn record_tokens(target: &Mutex<Vec<u64>>, history: &[crate::events::ModelCallUsage]) {
+    let tokens = history
+        .iter()
+        .filter_map(|record| record.usage.prompt_tokens)
+        .sum();
     target.lock().unwrap().push(tokens);
 }
 
@@ -293,8 +297,12 @@ pub(super) enum CmdOutcome {
 }
 
 fn cmd_usage(turns: usize, prompt: u64, completion: u64, reasoning: u64) -> UsageStats {
-    usage_baseline_from_state(Some(&json!({
-        "turns": turns, "prompt_tokens": prompt, "completion_tokens": completion,
-        "cached_input_tokens": 0, "reasoning_tokens": reasoning
-    })))
+    UsageStats {
+        turns,
+        prompt_tokens: Some(prompt),
+        completion_tokens: Some(completion),
+        cached_input_tokens: Some(0),
+        reasoning_tokens: Some(reasoning),
+        ..Default::default()
+    }
 }

@@ -451,6 +451,24 @@ impl<B: Backend> LiveArea<B> {
     fn compose_chat(&mut self, scene: &mut Scene, ctx: &RenderContext) -> io::Result<()> {
         let target = self.active_target.clone().expect("bound during compose");
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
+        // Run accounting is a live projection, never transcript history.
+        let reasoning_title = scene.reasoning.title().map(str::to_owned);
+        if ctx.target_is_session_chat
+            && reasoning_title
+                .as_deref()
+                .is_some_and(|title| title != REASONING_PLACEHOLDER_TITLE && !title.is_empty())
+        {
+            let mut retained_run = ActiveRun::default();
+            if let Some(usage) = ctx.retained_chat_usage {
+                retained_run.merge_usage(usage);
+            }
+            let run = ctx
+                .chat_run_id
+                .and_then(|id| ctx.active_runs.get(id))
+                .unwrap_or(&retained_run);
+            let title = run.home_usage_title(reasoning_title.as_deref());
+            scene.reasoning.set_title(&title);
+        }
         let mut widgets: Vec<&mut dyn LiveAreaWidget> =
             vec![&mut scene.transcript, &mut scene.reasoning];
         for (_, state) in &mut invocations {
@@ -473,6 +491,11 @@ impl<B: Backend> LiveArea<B> {
             ctx,
             true,
         );
+        // An empty title clears StreamingText's Option, restoring an idle scene
+        // to None rather than retaining the temporary accounting projection.
+        scene
+            .reasoning
+            .set_title(reasoning_title.as_deref().unwrap_or_default());
         self.invocation_states.insert(target, invocations);
         result
     }
@@ -894,6 +917,57 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
+    /// Append a local notice without interpreting its text as a wire frame.
+    pub fn push_watch_notice(&mut self, text: &str) {
+        if let Some(view) = self.runs_view_mut() {
+            view.stream_pane.push_notice(text);
+        }
+    }
+
+    /// Measure the same Runs allocation and stream chrome used during painting.
+    pub(super) fn watch_body_height(&self, ctx: &RenderContext) -> usize {
+        let Some(id) = ctx.watch_following else {
+            return 0;
+        };
+        if !ctx.watch_screen {
+            return 0;
+        }
+        // Measuring scratch widgets avoids changing the live viewport or transcript.
+        let mut view = RunsView::new();
+        if let Some(ScreenView::Runs(current)) = &self.scene.screen_view {
+            view.watch_pending = current.watch_pending;
+        }
+        let mut info = InfoBarWidget;
+        let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
+        let area = Rect::new(0, 0, self.cols, layout.heights[0]);
+        let Some((_, stream_area)) = watch_panes(area) else {
+            return 0;
+        };
+        view.stream_layout(stream_area, ctx, id).body.height as usize
+    }
+
+    /// Format a seed normally, retaining only its newest visible logical rows.
+    /// Keep formatter state so later fragments and Done dedup continue normally.
+    pub(super) fn seed_watch_lines(&mut self, lines: Vec<String>, height: usize) {
+        let Some(view) = self.runs_view_mut() else {
+            return;
+        };
+        let mut pane = StreamPane::default();
+        for line in lines {
+            pane.push_stream_line(line);
+        }
+        let mut excess = pane.log_lines().len().saturating_sub(height);
+        while excess > 0 {
+            let Some(entry) = pane.stream_lines.pop_front() else {
+                break;
+            };
+            if !entry.text.trim().is_empty() {
+                excess -= 1;
+            }
+        }
+        view.stream_pane = pane;
+    }
+
     /// Clear the watch stream pane's log buffer.
     pub fn clear_watch_stream(&mut self) {
         if let Some(w) = self.runs_view_mut() {
@@ -997,11 +1071,31 @@ fn stream_invocation(value: &serde_json::Value) -> Option<StreamInvocation> {
     super::protocol::stream_identity_from_record(&record)
 }
 
+use super::app::WatchRow;
+
+#[derive(Default)]
+struct WatchViewport {
+    area: Option<Rect>,
+    visible: Vec<WatchRow>,
+    heights: Vec<usize>,
+    range: std::ops::Range<usize>,
+    pinned: bool,
+}
+
+impl WatchViewport {
+    fn reusable(&self, area: Rect, selected: Option<&WatchRow>) -> bool {
+        self.pinned
+            && self.area == Some(area)
+            && selected.is_some_and(|row| self.visible.contains(row))
+    }
+}
+
 /// Watch table in app-owned navigation order, with an optional inline stream.
 pub struct RunsView {
     pub(crate) watch_pending: bool,
     pub(crate) watch_execution: Option<LiveExecution>,
     stream_pane: StreamPane,
+    viewport: std::cell::RefCell<WatchViewport>,
 }
 
 use super::text::truncate_str;
@@ -1009,17 +1103,16 @@ use super::text::truncate_str;
 use crate::presentation::Usage;
 
 fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
-    // Cache is per-turn; the other token counters are cumulative.
     Usage {
         prompt_tokens: run.prompt_tokens,
         completion_tokens: run.completion_tokens,
         reasoning_tokens: run.reasoning_tokens,
-        cached_input_tokens: run.last_cached_input_tokens,
+        cached_input_tokens: run.cached_input_tokens,
         cache_creation_input_tokens: run.cache_creation_input_tokens,
         turns: run.turns.map(|n| n as u64),
         cost_usd: run.cost_usd,
     }
-    .cells(run.last_prompt_tokens)
+    .cells(run.prompt_tokens)
 }
 
 fn run_status(run: &ActiveRun) -> String {
@@ -1075,7 +1168,7 @@ impl ColumnWidths {
             tokens_in: 9,   // "TOKENS IN" header
             tokens_out: 10, // "TOKENS OUT" header
             reasoning: 9,   // "REASONING" header
-            cache: 5,       // "CACHE" header
+            cache: 14,      // "Cached input %" header
             tokens_new: 3,  // "NEW" header
             turns: 5,       // "TURNS" header
             cost: 4,        // "COST" header
@@ -1165,7 +1258,28 @@ impl RunsView {
             watch_pending: false,
             watch_execution: None,
             stream_pane: StreamPane::default(),
+            viewport: std::cell::RefCell::default(),
         }
+    }
+
+    pub fn jump_target(&mut self, key: char) -> Option<WatchRow> {
+        let viewport = self.viewport.get_mut();
+        let n = viewport.visible.len();
+        if n == 0 {
+            return None;
+        }
+        let index = match key {
+            'H' => 0,
+            'M' => (n - 1) / 2,
+            'L' => n - 1,
+            _ => return None,
+        };
+        viewport.pinned = true;
+        Some(viewport.visible[index].clone())
+    }
+
+    pub fn release_jump_window(&mut self) {
+        self.viewport.get_mut().pinned = false;
     }
 
     /// Append a line to the inline stream pane.
@@ -1249,7 +1363,49 @@ impl RunsView {
     }
 
     fn render_stage_tree(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
-        crate::tui::stage_tree::view::render(area, buf, ctx);
+        let mut viewport = self.viewport.borrow_mut();
+        let Some(tree) = ctx.watch_tree.filter(|_| area.width > 0 && area.height > 0) else {
+            *viewport = WatchViewport::default();
+            crate::tui::stage_tree::view::render_window(area, buf, ctx, None);
+            return;
+        };
+        let identity = |key| WatchRow::Tree {
+            run_id: tree.run_id.clone(),
+            key,
+        };
+        let reuse = viewport.reusable(area, Some(&identity(tree.cursor.clone())))
+            && viewport.visible.iter().all(|row| {
+                matches!(row,
+                WatchRow::Tree { run_id, .. } if run_id == &tree.run_id)
+            });
+        let preferred: Vec<_> = if reuse {
+            viewport
+                .visible
+                .iter()
+                .filter_map(|row| match row {
+                    WatchRow::Tree { key, .. } => Some(key.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let visible = crate::tui::stage_tree::view::render_window(
+            area,
+            buf,
+            ctx,
+            reuse.then_some(preferred.as_slice()),
+        )
+        .into_iter()
+        .map(identity)
+        .collect();
+        let pinned = reuse && visible == viewport.visible;
+        *viewport = WatchViewport {
+            area: Some(area),
+            visible,
+            pinned,
+            ..Default::default()
+        };
     }
 
     fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
@@ -1259,6 +1415,7 @@ impl RunsView {
             }
         }
         if area.width == 0 || area.height == 0 {
+            *self.viewport.borrow_mut() = WatchViewport::default();
             return;
         }
 
@@ -1302,7 +1459,7 @@ impl RunsView {
                 "  ".to_string(),
                 pad_to_display_width("REASONING", widths.reasoning),
                 "  ".to_string(),
-                pad_to_display_width("CACHE", widths.cache),
+                pad_to_display_width("Cached input %", widths.cache),
                 "  ".to_string(),
                 pad_to_display_width("NEW", widths.tokens_new),
                 "  ".to_string(),
@@ -1349,6 +1506,14 @@ impl RunsView {
             body_rows,
         );
         let rows = &ctx.watch_ids;
+        let selected = ctx.watch_selection.map(|id| WatchRow::List(id.to_owned()));
+        let mut viewport = self.viewport.borrow_mut();
+        let reuse = viewport.reusable(body_area, selected.as_ref())
+            && rows.get(viewport.range.clone()).is_some();
+        let mut next = WatchViewport {
+            area: Some(body_area),
+            ..Default::default()
+        };
         if rows.is_empty() {
             Paragraph::new(vec![Line::from(Span::styled(
                 "  no gremlins",
@@ -1356,7 +1521,7 @@ impl RunsView {
             ))])
             .wrap(Wrap { trim: false })
             .render(body_area, buf);
-        } else {
+        } else if body_rows > 0 {
             // Scroll a contiguous window of running rows so the highlighted
             // id stays visible even when the sorted list is taller than the
             // table body.
@@ -1367,47 +1532,107 @@ impl RunsView {
             let row_line = |id: &String| {
                 let selected = ctx.watch_selection == Some(id.as_str());
                 if let Some(invocation) = ctx.live_executions.get(id) {
-                    Self::invocation_row(invocation, selected)
-                } else if let Some(run) = ctx
-                    .active_runs
-                    .get(id)
-                    .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                {
-                    Self::run_row(id, run, selected, &widths)
+                    Some(Self::invocation_row(invocation, selected))
                 } else {
-                    Line::default()
+                    ctx.active_runs
+                        .get(id)
+                        .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
+                        .map(|run| Self::run_row(id, run, selected, &widths))
                 }
             };
-            let selected_line = row_line(&rows[selected_idx]);
-            let mut height = line_wrapped_height(&selected_line, area.width);
-            let visible_rows = body_rows as usize;
-            let mut lines = VecDeque::from([selected_line]);
-            // Find the earliest window containing the selection without
-            // formatting rows that cannot appear in this viewport.
-            for id in rows[..selected_idx].iter().rev() {
-                let line = row_line(id);
-                let rows = line_wrapped_height(&line, area.width);
-                if height + rows > visible_rows {
-                    break;
+            // Validate wrapping as well as identity before retaining a window.
+            let pinned_lines: Vec<_> = if reuse {
+                rows[viewport.range.clone()]
+                    .iter()
+                    .filter_map(row_line)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let pinned_heights: Vec<_> = pinned_lines
+                .iter()
+                .map(|line| line_wrapped_height(line, area.width))
+                .collect();
+            let pinned_ids: Vec<_> = if reuse {
+                rows[viewport.range.clone()]
+                    .iter()
+                    .filter(|id| {
+                        ctx.live_executions.contains_key(*id)
+                            || ctx.active_runs.contains_key(*id)
+                            || ctx.chat_run_id == Some(id.as_str())
+                    })
+                    .cloned()
+                    .map(WatchRow::List)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let reuse =
+                reuse && pinned_heights == viewport.heights && pinned_ids == viewport.visible;
+            let mut lines = VecDeque::new();
+            let mut start = selected_idx;
+            let mut end = selected_idx + 1;
+            if reuse {
+                start = viewport.range.start;
+                end = viewport.range.end;
+                lines.extend(pinned_lines);
+            } else {
+                let mut height = 0;
+                if let Some(line) = row_line(&rows[selected_idx]) {
+                    height = line_wrapped_height(&line, area.width);
+                    lines.push_back(line);
                 }
-                height += rows;
-                lines.push_front(line);
-            }
-            for id in &rows[selected_idx + 1..] {
-                let line = row_line(id);
-                let rows = line_wrapped_height(&line, area.width);
-                if height + rows > visible_rows {
-                    break;
+                // Count a partially clipped selection once, but never unknown IDs.
+                for index in (0..selected_idx).rev() {
+                    let Some(line) = row_line(&rows[index]) else {
+                        start = index;
+                        continue;
+                    };
+                    let h = line_wrapped_height(&line, area.width);
+                    if height + h > body_rows as usize {
+                        break;
+                    }
+                    start = index;
+                    height += h;
+                    lines.push_front(line);
                 }
-                height += rows;
-                lines.push_back(line);
+                for (index, id) in rows.iter().enumerate().skip(selected_idx + 1) {
+                    let Some(line) = row_line(id) else {
+                        end = index + 1;
+                        continue;
+                    };
+                    let h = line_wrapped_height(&line, area.width);
+                    if height + h > body_rows as usize {
+                        break;
+                    }
+                    end = index + 1;
+                    height += h;
+                    lines.push_back(line);
+                }
             }
+            next.range = start..end;
+            next.heights = lines
+                .iter()
+                .map(|line| line_wrapped_height(line, area.width))
+                .collect();
+            next.visible = rows[start..end]
+                .iter()
+                .filter(|id| {
+                    ctx.live_executions.contains_key(*id)
+                        || ctx.active_runs.contains_key(*id)
+                        || ctx.chat_run_id == Some(id.as_str())
+                })
+                .cloned()
+                .map(WatchRow::List)
+                .collect();
+            next.pinned = reuse;
 
             Paragraph::new(Vec::from(lines))
                 .wrap(Wrap { trim: false })
                 .render(body_area, buf);
         }
 
+        *viewport = next;
         if footer_rows > 0 {
             let footer_area = Rect::new(
                 area.x,
@@ -1421,16 +1646,7 @@ impl RunsView {
         }
     }
 
-    fn render_stream(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext, id: &str) {
-        for y in 0..area.height {
-            for x in 0..area.width {
-                buf[(area.x + x, area.y + y)].reset();
-            }
-        }
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-
+    fn stream_layout(&self, area: Rect, ctx: &RenderContext, id: &str) -> StreamLayout {
         let status = ctx
             .active_runs
             .get(id)
@@ -1534,36 +1750,78 @@ impl RunsView {
             .saturating_sub(header_rows)
             .saturating_sub(footer_rows);
 
-        if header_rows > 0 {
-            Paragraph::new(header_lines)
-                .wrap(Wrap { trim: false })
-                .render(Rect::new(area.x, area.y, area.width, header_rows), buf);
-        }
-
-        let body_area = Rect::new(
-            area.x,
-            area.y.saturating_add(header_rows),
-            area.width,
-            body_rows,
-        );
-        let log_lines = self.stream_pane.log_lines();
-
-        // Tail-anchored by wrapped terminal rows, so a long wrapping entry
-        // never pushes the newest output below the visible body.
-        render_wrapped_tail(&log_lines, body_area, buf, body_rows as usize);
-
-        if footer_rows > 0 {
-            let footer_area = Rect::new(
+        StreamLayout {
+            header_lines,
+            footer_lines,
+            header: Rect::new(area.x, area.y, area.width, header_rows),
+            body: Rect::new(
+                area.x,
+                area.y.saturating_add(header_rows),
+                area.width,
+                body_rows,
+            ),
+            footer: Rect::new(
                 area.x,
                 area.y.saturating_add(header_rows).saturating_add(body_rows),
                 area.width,
                 footer_rows,
-            );
-            Paragraph::new(footer_lines)
-                .wrap(Wrap { trim: false })
-                .render(footer_area, buf);
+            ),
         }
     }
+
+    fn render_stream(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext, id: &str) {
+        for y in 0..area.height {
+            for x in 0..area.width {
+                buf[(area.x + x, area.y + y)].reset();
+            }
+        }
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let layout = self.stream_layout(area, ctx, id);
+
+        if layout.header.height > 0 {
+            Paragraph::new(layout.header_lines)
+                .wrap(Wrap { trim: false })
+                .render(layout.header, buf);
+        }
+        let log_lines = self.stream_pane.log_lines();
+
+        // Tail-anchored by wrapped terminal rows, so a long wrapping entry
+        // never pushes the newest output below the visible body.
+        render_wrapped_tail(&log_lines, layout.body, buf, layout.body.height as usize);
+
+        if layout.footer.height > 0 {
+            Paragraph::new(layout.footer_lines)
+                .wrap(Wrap { trim: false })
+                .render(layout.footer, buf);
+        }
+    }
+}
+
+fn watch_panes(area: Rect) -> Option<(Rect, Rect)> {
+    if area.width < 2 || area.height == 0 {
+        return None;
+    }
+    let tree_width = area.width / 2;
+    Some((
+        Rect::new(area.x, area.y, tree_width, area.height),
+        Rect::new(
+            area.x + tree_width,
+            area.y,
+            area.width - tree_width,
+            area.height,
+        ),
+    ))
+}
+
+struct StreamLayout {
+    header_lines: Vec<Line<'static>>,
+    footer_lines: Vec<Line<'static>>,
+    header: Rect,
+    body: Rect,
+    footer: Rect,
 }
 
 impl Default for RunsView {
@@ -1597,20 +1855,17 @@ impl LiveAreaWidget for RunsView {
             }
         }
         if area.width == 0 || area.height == 0 {
+            *self.viewport.get_mut() = WatchViewport::default();
             return;
         }
 
-        match ctx.watch_following {
-            Some(following) if area.width >= 2 => {
-                let left_width = area.width / 2;
-                let right_width = area.width - left_width;
-                let left_area = Rect::new(area.x, area.y, left_width, area.height);
-                let right_area = Rect::new(area.x + left_width, area.y, right_width, area.height);
-                self.render_stage_tree(left_area, buf, ctx);
-                self.render_stream(right_area, buf, ctx, following);
+        match (ctx.watch_following, watch_panes(area)) {
+            (Some(following), Some((tree_area, stream_area))) => {
+                self.render_stage_tree(tree_area, buf, ctx);
+                self.render_stream(stream_area, buf, ctx, following);
             }
-            Some(_) => self.render_stage_tree(area, buf, ctx),
-            None => self.render_table(area, buf, ctx),
+            (Some(_), None) => self.render_stage_tree(area, buf, ctx),
+            (None, _) => self.render_table(area, buf, ctx),
         }
     }
 }
@@ -1624,6 +1879,100 @@ mod tests {
     };
     use crate::tui::theme::DEFAULT_THEME;
     use ratatui::{backend::TestBackend, buffer::Buffer, style::Style, text::Line as TuiLine};
+
+    #[test]
+    fn watch_body_measurement_matches_painted_layout_without_mutation() {
+        for (width, height) in [
+            (160, 45),
+            (41, 18),
+            (13, 8),
+            (3, 3),
+            (2, 3),
+            (1, 3),
+            (80, 0),
+        ] {
+            for status in ["running", "done", "error"] {
+                let mut app = App::new();
+                app.on_run_started("long-run-identity".into(), "saved".into(), String::new());
+                app.show_runs();
+                app.watch_following = Some("long-run-identity".into());
+                app.active_runs.get_mut("long-run-identity").unwrap().status = status.into();
+                if status == "error" {
+                    app.watch_follow_error = Some("a long disconnected message that wraps".into());
+                }
+                let mut live =
+                    LiveArea::with_backend(TestBackend::new(width, height), width, height);
+                live.show_runs();
+                for _ in 0..100 {
+                    live.push_watch_line("z".into());
+                }
+                let before = live.curr.clone();
+                let measured = crate::tui::screen_app::watch_body_height(&live, &app);
+                assert_eq!(live.curr, before);
+                assert!(live.scrollback().is_empty());
+                compose(&mut live, &app, None).unwrap();
+                let buffer = live.backend().buffer();
+                let painted = (0..height)
+                    .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
+                    .count();
+                assert_eq!(measured, painted, "{width}x{height} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn watch_body_measurement_is_zero_without_a_visible_stream() {
+        let mut app = App::new();
+        let live = LiveArea::with_backend(TestBackend::new(81, 24), 81, 24);
+        app.watch_following = Some("run".into());
+        assert_eq!(crate::tui::screen_app::watch_body_height(&live, &app), 0);
+        app.show_runs();
+        app.watch_following = None;
+        assert_eq!(crate::tui::screen_app::watch_body_height(&live, &app), 0);
+    }
+
+    #[test]
+    fn watch_seed_trims_formatted_rows_and_preserves_fragment_and_done_state() {
+        let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
+        live.show_runs();
+        let frame = |event: serde_json::Value| {
+            serde_json::json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect", "event":event}).to_string()
+        };
+        let chunk = |text: &str| frame(serde_json::json!({"type":"stream_chunk", "text":text}));
+        live.seed_watch_lines(
+            vec![
+                "old".into(),
+                "   ".into(),
+                chunk("first\nsecond\npar"),
+                chunk("tial"),
+            ],
+            2,
+        );
+        let pane = &live.runs_view_mut().unwrap().stream_pane;
+        assert_eq!(pane.log_lines().len(), 2);
+        assert_eq!(pane.stream_lines[0].text, "second");
+        assert_eq!(pane.stream_lines[1].text, "partial");
+        assert!(pane.stream_tail_open);
+        live.push_watch_line(chunk("-continued"));
+        assert_eq!(
+            live.runs_view_mut()
+                .unwrap()
+                .stream_pane
+                .stream_lines
+                .back()
+                .unwrap()
+                .text,
+            "partial-continued"
+        );
+        live.push_watch_line(frame(serde_json::json!({"type":"done", "text":"first\nsecond\npartial-continued", "summary":""})));
+        let pane = &live.runs_view_mut().unwrap().stream_pane;
+        assert_eq!(pane.log_lines().len(), 3);
+        assert_eq!(pane.stream_lines.back().unwrap().text, "── done");
+        live.seed_watch_lines(vec![chunk("discarded")], 0);
+        let pane = &live.runs_view_mut().unwrap().stream_pane;
+        assert!(pane.log_lines().is_empty());
+        assert_eq!(pane.streamed_agent_text, "discarded");
+    }
 
     /// Helper: write a single text line at a given row.
     use crate::tui::app::Target;
@@ -1746,6 +2095,164 @@ mod tests {
     }
 
     #[test]
+    fn watch_snapshot_table_jumps_retain_wrapped_invocation_window() {
+        let mut app = App::new();
+        for id in ["0", "a", "b", "c", "d", "e", "f"] {
+            app.active_runs.insert(id.into(), ActiveRun::new("running"));
+        }
+        app.live_executions.insert(
+            "c".into(),
+            LiveExecution {
+                run_id: "b".into(),
+                stage: "wrapped".into(),
+                stage_type: "exec".into(),
+                stage_run_id: "x".repeat(260),
+            },
+        );
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = ["0", "a", "b", "c", "d", "e", "f"]
+            .map(String::from)
+            .to_vec();
+        ctx.watch_selection = Some("d");
+        // Leave six body rows for three runs and the wrapped invocation.
+        let area = Rect::new(0, 0, 240, 10);
+        let mut buf = Buffer::empty(area);
+        let mut view = RunsView::new();
+        view.render_table(area, &mut buf, &ctx);
+        let expected: Vec<_> = ["a", "b", "c", "d"]
+            .map(|id| WatchRow::List(id.into()))
+            .to_vec();
+        assert_eq!(view.viewport.borrow().visible, expected);
+        for (key, id) in [('H', "a"), ('M', "b"), ('L', "d")] {
+            assert_eq!(view.jump_target(key), Some(WatchRow::List(id.into())));
+            ctx.watch_selection = Some(id);
+            view.render_table(area, &mut buf, &ctx);
+            assert_eq!(view.viewport.borrow().visible, expected);
+            assert!(view.viewport.borrow().pinned);
+        }
+        view.release_jump_window();
+        assert!(!view.viewport.borrow().pinned);
+        view.jump_target('H');
+        view.render_table(Rect::new(0, 0, 240, 8), &mut buf, &ctx);
+        assert!(!view.viewport.borrow().pinned);
+        assert_eq!(
+            view.viewport.borrow().visible,
+            vec![WatchRow::List("c".into()), WatchRow::List("d".into())]
+        );
+        assert_eq!(view.jump_target('H'), Some(WatchRow::List("c".into())));
+        assert_eq!(view.jump_target('M'), Some(WatchRow::List("c".into())));
+        assert_eq!(view.jump_target('L'), Some(WatchRow::List("d".into())));
+        view.render_table(Rect::new(0, 0, 240, 0), &mut buf, &ctx);
+        assert_eq!(view.jump_target('H'), None);
+        ctx.watch_ids.clear();
+        view.render_table(area, &mut buf, &ctx);
+        assert_eq!(view.jump_target('L'), None);
+    }
+
+    #[test]
+    fn watch_snapshot_clipping_unknown_rows_and_height_changes() {
+        let mut app = App::new();
+        app.live_executions.insert(
+            "inv".into(),
+            LiveExecution {
+                run_id: "root".into(),
+                stage: "stage".into(),
+                stage_type: "exec".into(),
+                stage_run_id: "x".repeat(700),
+            },
+        );
+        let mut view = RunsView::new();
+        let area = Rect::new(0, 0, 240, 5);
+        let mut buf = Buffer::empty(area);
+        {
+            let mut ctx = render_context(&app, "0");
+            ctx.watch_ids = vec!["unknown".into(), "inv".into()];
+            ctx.watch_selection = Some("inv");
+            view.render_table(area, &mut buf, &ctx);
+            assert_eq!(
+                view.viewport.borrow().visible,
+                vec![WatchRow::List("inv".into())]
+            );
+            assert_eq!(view.jump_target('M'), Some(WatchRow::List("inv".into())));
+        }
+        app.live_executions.get_mut("inv").unwrap().stage_run_id = "short".into();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = vec!["unknown".into(), "inv".into()];
+        ctx.watch_selection = Some("inv");
+        view.render_table(area, &mut buf, &ctx);
+        assert!(!view.viewport.borrow().pinned);
+        view.render_table(Rect::new(0, 0, 240, 1), &mut buf, &ctx);
+        assert_eq!(view.jump_target('H'), None);
+        ctx.watch_ids = vec!["unknown".into()];
+        ctx.watch_selection = Some("unknown");
+        view.render_table(area, &mut buf, &ctx);
+        assert_eq!(view.jump_target('L'), None);
+    }
+
+    #[test]
+    fn watch_snapshot_tree_jumps_pin_both_pane_widths() {
+        use crate::tui::stage_tree::RowKey;
+        let app = App::new();
+        // Width one exercises the tree-only fallback; wide Watch splits tree/log.
+        for width in [1, 480] {
+            let mut tree = scrolling_tree();
+            let area = Rect::new(0, 0, width, 6);
+            tree.cursor = RowKey::Stage("stage7".into());
+            let mut buf = Buffer::empty(area);
+            let mut view = RunsView::new();
+            let paint = |view: &mut RunsView,
+                         tree: &crate::tui::stage_tree::StageTree,
+                         area,
+                         buf: &mut Buffer| {
+                let mut ctx = render_context(&app, "0");
+                ctx.watch_tree = Some(tree);
+                ctx.watch_following = Some("root");
+                view.render(area, buf, &ctx);
+            };
+            paint(&mut view, &tree, area, &mut buf);
+            let expected = view.viewport.borrow().visible.clone();
+            assert_eq!(expected.len(), 5);
+            assert_eq!(
+                expected,
+                (3..=7)
+                    .map(|index| WatchRow::Tree {
+                        run_id: "root".into(),
+                        key: RowKey::Stage(format!("stage{index}"))
+                    })
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                view.viewport.borrow().area,
+                Some(Rect::new(
+                    0,
+                    0,
+                    if width >= 2 { width / 2 } else { width },
+                    6
+                ))
+            );
+            for (key, index) in [('H', 0), ('M', 2), ('L', 4)] {
+                let target = view.jump_target(key).unwrap();
+                assert_eq!(target, expected[index]);
+                let WatchRow::Tree { run_id, key } = target else {
+                    panic!("not tree")
+                };
+                assert_eq!(run_id, "root");
+                tree.cursor = key;
+                paint(&mut view, &tree, area, &mut buf);
+                assert_eq!(view.viewport.borrow().visible, expected);
+            }
+            tree.cursor = RowKey::Stage("stage0".into());
+            paint(&mut view, &tree, area, &mut buf);
+            assert!(!view.viewport.borrow().pinned);
+            view.jump_target('H');
+            paint(&mut view, &tree, Rect::new(0, 0, area.width, 4), &mut buf);
+            assert!(!view.viewport.borrow().pinned);
+            paint(&mut view, &tree, Rect::new(0, 0, 0, 0), &mut buf);
+            assert_eq!(view.jump_target('M'), None);
+        }
+    }
+
+    #[test]
     fn following_composes_tree_instead_of_run_table() {
         let app = App::new();
         let tree = crate::tui::stage_tree::StageTree::new("root".into());
@@ -1755,12 +2262,233 @@ mod tests {
         let area = Rect::new(0, 0, 40, 8);
         let mut buf = Buffer::empty(area);
         RunsView::new().render(area, &mut buf, &ctx);
-        let left = (0..20).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+        let header = (0..20).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+        assert!(header.contains("Run / stage"), "{header}");
+        let left = (0..20).map(|x| buf[(x, 1)].symbol()).collect::<String>();
         assert!(left.contains('◈'), "{left}");
         let text = dump_buffer(&buf);
         assert!(!text.contains("TOKENS IN"));
         assert!(!text.contains("g r e m l i n s"));
         assert!(!text.contains("STATUS"));
+    }
+
+    fn scrolling_tree() -> crate::tui::stage_tree::StageTree {
+        use crate::tui::stage_tree::{RowKey, RowKind, StageKind, StageRow, StageTree, Status};
+        let mut tree = StageTree::new("root".into());
+        for index in 0..10 {
+            let name = format!("stage{index}");
+            tree.rows.push(StageRow {
+                key: RowKey::Stage(name.clone()),
+                connectors: vec![],
+                path: name.clone(),
+                name,
+                kind: RowKind::Stage(StageKind::Exec),
+                depth: 1,
+                status: Status::Pending,
+            });
+        }
+        tree.cursor = RowKey::Stage("stage9".into());
+        tree
+    }
+
+    fn paint_tree_layout(split: bool, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
+        let mut view = RunsView::new();
+        if split {
+            view.render(area, buf, ctx);
+        } else {
+            view.render_stage_tree(area, buf, ctx);
+        }
+    }
+
+    #[test]
+    fn tree_layouts_pin_headers_and_keep_last_selection_visible_at_small_heights() {
+        let app = App::new();
+        let tree = scrolling_tree();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        ctx.watch_following = Some("root");
+        for split in [false, true] {
+            for height in [4, 2, 1, 0] {
+                let pane_width = 240;
+                let area = Rect::new(3, 2, pane_width * if split { 2 } else { 1 }, height);
+                let mut buf = Buffer::empty(Rect::new(0, 0, 490, 8));
+                put_line(&mut buf, 7, "untouched");
+                let before = buf.clone();
+                paint_tree_layout(split, area, &mut buf, &ctx);
+                if height == 0 {
+                    assert_eq!(buf, before);
+                    continue;
+                }
+                let row = |y| {
+                    (area.x..area.x + pane_width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                };
+                if height > 1 {
+                    let header = row(area.y);
+                    assert_eq!(
+                        header.split_whitespace().collect::<Vec<_>>().join(" "),
+                        "Run / stage Input Output Cached input % Reasoning Turns"
+                    );
+                    assert!(!row(area.y + 1).contains("root"));
+                } else {
+                    assert!(!row(area.y).contains("Run / stage"));
+                }
+                let last = area.y + height - 1;
+                assert!(row(last).contains("stage9"), "{}", row(last));
+                assert!(buf[(area.x, last)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED));
+                assert_eq!(buf[(0, 7)], before[(0, 7)]);
+            }
+        }
+    }
+
+    #[test]
+    fn tree_usage_metrics_align_under_headers_in_full_and_split_layouts() {
+        use crate::tui::stage_tree::{RowKey, Status};
+        use gremlins::executor::gremlin::RunUsage;
+
+        let mut app = App::new();
+        let mut run = ActiveRun::new("running");
+        run.stage = "stage9".into();
+        app.active_runs.insert("root".into(), run);
+        let mut tree = scrolling_tree();
+        tree.rows.last_mut().unwrap().status = Status::Running;
+        // Keep the running root visible: its former Activity text was "stage9".
+        tree.rows
+            .retain(|row| row.key == RowKey::Root || row.key == RowKey::Stage("stage9".into()));
+        tree.apply_usage(
+            1,
+            [
+                (
+                    RowKey::Root,
+                    RunUsage {
+                        prompt_tokens: Some(2468),
+                        completion_tokens: Some(135),
+                        cached_input_tokens: Some(617),
+                        reasoning_tokens: Some(92),
+                        turns: Some(8),
+                        ..RunUsage::default()
+                    },
+                ),
+                (
+                    RowKey::Stage("stage9".into()),
+                    RunUsage {
+                        prompt_tokens: Some(1234),
+                        completion_tokens: Some(56),
+                        cached_input_tokens: Some(617),
+                        reasoning_tokens: Some(89),
+                        turns: Some(7),
+                        ..RunUsage::default()
+                    },
+                ),
+            ],
+        );
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        ctx.watch_following = Some("root");
+        for split in [false, true] {
+            let area = Rect::new(3, 2, if split { 480 } else { 240 }, 3);
+            let pane = if split {
+                watch_panes(area).unwrap().0
+            } else {
+                area
+            };
+            let mut buf = Buffer::empty(Rect::new(0, 0, 490, 8));
+            paint_tree_layout(split, area, &mut buf, &ctx);
+            let row = |y| {
+                (pane.x..pane.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            let header = row(pane.y);
+            assert_eq!(
+                header.split_whitespace().collect::<Vec<_>>().join(" "),
+                "Run / stage Input Output Cached input % Reasoning Turns"
+            );
+            let selected = row(pane.bottom() - 1);
+            for (label, value) in [
+                ("Input", "1,234"),
+                ("Output", "56"),
+                ("Cached input %", "50%"),
+                ("Reasoning", "89"),
+                ("Turns", "7"),
+            ] {
+                let end = header.find(label).unwrap() + label.len();
+                let cells = selected.chars().collect::<Vec<_>>();
+                assert_eq!(
+                    cells[end - value.len()..end].iter().collect::<String>(),
+                    value,
+                    "split={split}, label={label}: {selected}"
+                );
+                assert_eq!(cells[end - value.len() - 1], ' ');
+            }
+            assert!(header.ends_with("Turns"), "{header}");
+            assert!(selected.ends_with('7'), "{selected}");
+            assert!(selected.contains('▶'), "{selected}");
+            assert!(!header.contains("Activity"), "{header}");
+            let root = row(pane.y + 1);
+            assert!(root.contains("root"), "{root}");
+            assert!(!root.contains("stage9"), "split={split}: {root}");
+            assert!(root.ends_with('8'), "split={split}: {root}");
+            for (label, value) in [
+                ("Input", "2,468"),
+                ("Output", "135"),
+                ("Cached input %", "25%"),
+                ("Reasoning", "92"),
+                ("Turns", "8"),
+            ] {
+                let end = header.find(label).unwrap() + label.len();
+                let cells = root.chars().collect::<Vec<_>>();
+                assert_eq!(
+                    cells[end - value.len()..end].iter().collect::<String>(),
+                    value,
+                    "split={split}, label={label}: {root}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tree_usage_labels_follow_pane_width_not_terminal_width() {
+        let app = App::new();
+        let tree = scrolling_tree();
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_tree = Some(&tree);
+        ctx.watch_following = Some("root");
+        for split in [false, true] {
+            for (pane_width, expected) in [
+                (
+                    56,
+                    "Run / stage Input Output Cached input % Reasoning Turns",
+                ),
+                (55, "Run / stage Input Output Cached input % Reasoning"),
+                (49, "Run / stage Input Output Cached input %"),
+            ] {
+                let area = Rect::new(5, 2, pane_width * 2, 4);
+                let pane = if split {
+                    watch_panes(area).unwrap().0
+                } else {
+                    Rect::new(area.x, area.y, pane_width, area.height)
+                };
+                let mut buf = Buffer::empty(Rect::new(0, 0, 240, 8));
+                paint_tree_layout(split, if split { area } else { pane }, &mut buf, &ctx);
+                let row = |y| {
+                    (pane.x..pane.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                };
+                let header = row(pane.y);
+                assert_eq!(
+                    header.split_whitespace().collect::<Vec<_>>().join(" "),
+                    expected,
+                    "split={split}, pane width={pane_width}"
+                );
+                let selected = row(pane.bottom() - 1);
+                assert!(selected.contains("stage9"), "{selected}");
+            }
+        }
     }
 
     #[test]
@@ -2521,6 +3249,7 @@ mod tests {
         let cols: u16 = 10;
         let rows: u16 = 6;
         let (mut live_area, mut app) = chat_test_area(cols, rows);
+        app.set_chat_run_id("other-chat".into());
         // A non-empty input keeps the empty-state hint out of the input bar
         // so this test exercises transcript tail anchoring in isolation.
         app.input.replace_all("x");
@@ -2747,15 +3476,16 @@ mod tests {
             "active clanking label must be replaced on the finished header.\nBuffer:\n{visible}"
         );
         assert_eq!(
-            visible.matches('◈').count(),
+            visible.matches("◈ clawnked").count(),
             1,
-            "the clawnked header should render the reasoning glyph exactly once.\nBuffer:\n{visible}"
+            "the committed clawnked header should render exactly once.\nBuffer:\n{visible}"
         );
     }
 
     #[test]
     fn reasoning_placeholder_title_gives_way_to_turn_complete_stats() {
-        let (mut live_area, app) = prompted_chat_test_area();
+        let (mut live_area, mut app) = prompted_chat_test_area();
+        app.set_chat_run_id("another-chat".into());
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();
 
@@ -2791,7 +3521,8 @@ mod tests {
 
     #[test]
     fn fresh_reasoning_after_stats_keeps_stats_title() {
-        let (mut live_area, app) = prompted_chat_test_area();
+        let (mut live_area, mut app) = prompted_chat_test_area();
+        app.set_chat_run_id("another-chat".into());
         live_area.push_reasoning_text("first turn thinking\n");
         live_area.flush_reasoning();
         live_area.set_reasoning_title("clanking · turn 1 · ↑100 · ↓50 · ∴30 · cache 40%");
@@ -3058,6 +3789,7 @@ mod tests {
                 sub_stage: String::new(),
                 definition: "def".to_string(),
                 project: "gremlins".to_string(),
+                usage_revision: None,
                 prompt_tokens: None,
                 completion_tokens: None,
                 reasoning_tokens: None,
@@ -3313,6 +4045,7 @@ mod tests {
                 sub_stage: String::new(),
                 definition: "def".to_string(),
                 project: "gremlins".to_string(),
+                usage_revision: None,
                 prompt_tokens: None,
                 completion_tokens: None,
                 reasoning_tokens: None,
@@ -3383,7 +4116,7 @@ mod tests {
     }
 
     #[test]
-    fn error_notices_keep_invocation_state_and_raw_rendering() {
+    fn error_notices_keep_invocation_state_and_readable_rendering() {
         for kind in ["error", "transport_error"] {
             for text in [None, Some("diagnostic text")] {
                 let (mut live, mut app) = setup_watch_test(120, 20, "running");
@@ -3409,7 +4142,7 @@ mod tests {
                 assert_eq!(view.stream_pane.stream_tail_kind, None);
                 assert_eq!(
                     view.stream_pane.stream_lines.back(),
-                    Some(&StreamEntry::new(StreamKind::Raw, text.unwrap_or(&line)))
+                    Some(&StreamEntry::new(StreamKind::Notice, "connection changed"))
                 );
                 push_invocation_stream(view, "a", "stream_chunk", "after");
                 push_invocation_stream(view, "a", "done", "beforeafter");
@@ -3567,13 +4300,14 @@ mod tests {
     }
 
     #[test]
-    fn run_usage_cells_preserves_cumulative_counts_and_per_turn_cache() {
+    fn run_usage_cells_preserves_cumulative_counts_and_cache() {
         let mut run = ActiveRun {
             status: "running".to_string(),
             stage: String::new(),
             sub_stage: String::new(),
             definition: String::new(),
             project: String::new(),
+            usage_revision: None,
             prompt_tokens: Some(10_000),
             completion_tokens: Some(5_000),
             reasoning_tokens: Some(500),
@@ -3586,12 +4320,19 @@ mod tests {
         };
         assert_eq!(
             run_usage_cells(&run),
-            ["10,000", "5,000", "500", "75%", "100", "1000", "$0.4200"]
+            ["10,000", "5,000", "500", "20%", "100", "1000", "$0.4200"]
         );
         run.last_prompt_tokens = None;
-        assert_eq!(run_usage_cells(&run)[3], "-");
-        run.last_prompt_tokens = Some(1_000);
         run.last_cached_input_tokens = None;
+        assert_eq!(run_usage_cells(&run)[3], "20%");
+        run.cached_input_tokens = Some(0);
+        assert_eq!(run_usage_cells(&run)[3], "0%");
+        run.cached_input_tokens = Some(10_000);
+        assert_eq!(run_usage_cells(&run)[3], "100%");
+        run.prompt_tokens = Some(0);
+        assert_eq!(run_usage_cells(&run)[3], "-");
+        run.prompt_tokens = Some(10_000);
+        run.cached_input_tokens = None;
         assert_eq!(run_usage_cells(&run)[3], "-");
         run.prompt_tokens = None;
         run.completion_tokens = None;
@@ -3603,11 +4344,8 @@ mod tests {
     }
 
     #[test]
-    fn watch_table_cache_column_uses_last_turn_values_not_cumulative() {
-        // Give the run cumulative totals that would compute a different
-        // cache percentage than the per-turn values.  If the CACHE column
-        // renders the per-turn percentage (75%), the fix is working.
-        let mut live = new_live(120, 8);
+    fn watch_table_cache_column_uses_cumulative_values_not_last_turn() {
+        let mut live = new_live(140, 8);
         let mut app = App::new();
         app.project_name = "gremlins".to_string();
 
@@ -3619,7 +4357,8 @@ mod tests {
                 sub_stage: String::new(),
                 definition: "def".to_string(),
                 project: "gremlins".to_string(),
-                // Cumulative: 10k prompt, 2k cached → would give 20%
+                usage_revision: None,
+                // Cumulative: 10k prompt, 2k cached → 20%
                 prompt_tokens: Some(10_000),
                 completion_tokens: Some(5_000),
                 reasoning_tokens: Some(500),
@@ -3638,12 +4377,9 @@ mod tests {
         compose(&mut live, &app, None).unwrap();
 
         let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("75%"),
-            "CACHE column must show last-turn 75%, not cumulative 20%.
-Buffer:
-{visible}"
-        );
+        assert!(visible.contains("Cached input %"), "{visible}");
+        assert!(visible.contains("20%"), "{visible}");
+        assert!(!visible.contains("75%"), "{visible}");
     }
 
     #[test]
@@ -4168,7 +4904,7 @@ Buffer:
                 "type": kind, "text": "new output", "summary": "finished",
                 "id": "t1", "name": "Bash", "call": "Bash(echo)", "output": "tool output",
                 "is_stderr": false, "tool_calls": [],
-                "turn": 1, "stage": "implement", "stage_type": "agent", "active": true,
+                "turn": 1, "stage_run_id": "1", "stage": "implement", "stage_type": "agent", "active": true,
                 "ts": "now", "seq": 1,
                 "corr_id": "r:run:s:agent:k:2.a3f1:x:b:y:agent"
             });
@@ -4545,7 +5281,7 @@ Buffer:
             ),
             (
                 "stage_boundary",
-                serde_json::json!({"type":"stage_boundary","stage":"implement","stage_type":"agent","active":true}),
+                serde_json::json!({"type":"stage_boundary","stage_run_id":"1","stage":"implement","stage_type":"agent","active":true}),
                 "stage_boundary",
             ),
         ] {
@@ -4602,13 +5338,9 @@ Buffer:
             push_invocation_stream(&mut view, "a", "stream_chunk", "after");
             assert_eq!(stream_texts(&view), vec!["before", "after"]);
             let retained = &view.stream_pane.stream_lines[1];
-            let display_kind = match kind {
-                "error" | "transport_error" => StreamKind::Raw,
-                _ => StreamKind::Notice,
-            };
-            assert_eq!(retained.kind, display_kind);
-            if display_kind == StreamKind::Raw {
-                assert_eq!(retained.text, notice.to_string());
+            assert_eq!(retained.kind, StreamKind::Notice);
+            if matches!(kind, "error" | "transport_error") {
+                assert_eq!(retained.text, "connection changed");
             } else if kind == "lagged" {
                 assert_eq!(retained.text, "[stream discontinuity: skipped 0 events]");
             } else {

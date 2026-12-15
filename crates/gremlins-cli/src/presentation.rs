@@ -194,6 +194,7 @@ mod tests {
         assert_eq!(Usage::from(RunUsage::default()), Usage::default());
         assert_eq!(
             Usage::from(RunUsage {
+                revision: 0,
                 prompt_tokens: Some(0),
                 completion_tokens: Some(2),
                 reasoning_tokens: Some(3),
@@ -263,6 +264,7 @@ mod tests {
         );
         assert_eq!(format_cache_pct(Some(3), Some(1)), "33%");
         assert_eq!(format_cache_pct(Some(10), Some(15)), "150%");
+        assert_eq!(format_cache_pct(Some(u64::MAX), Some(u64::MAX)), "100%");
         assert_eq!(format_cache_pct(Some(10), Some(0)), "0%");
         assert_eq!(format_cache_pct(None, Some(1)), "-");
         assert_eq!(format_cache_pct(Some(10), None), "-");

@@ -343,12 +343,23 @@ async fn run_turn(
             .await;
         return;
     }
-    let invocation = StageInvocation::new(
+    let client = if matches!(stage, crate::definition::ExecutorStage::Agent { .. }) {
+        Some(
+            gremlin
+                .resolve_agent_client(&stage, gremlin.enclosing_model.as_ref())
+                .await,
+        )
+    } else {
+        None
+    };
+    let model = crate::executor::model_resolution::stage_event_model(client.as_ref());
+    let invocation = StageInvocation::new_with_model(
         id,
         &stage_path(&[], stage.name()),
-        stage.stage_type(),
+        &stage,
         runner.turn.as_deref(),
         gremlin.state.store_handle(),
+        model,
     );
     runner.bind_corr(invocation.corr_id());
     #[cfg(test)]
@@ -384,7 +395,7 @@ async fn run_turn(
             .await;
     }
 
-    runner.run(stage, gremlin, invocation).await;
+    runner.run(stage, gremlin, invocation, client).await;
 }
 
 /// Cancel the in-flight chat turn, or (for a permanent stop) the chat task.

@@ -26,6 +26,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
         watch_screen: false,
         target_is_session_chat: true,
         chat_run_id: None,
+        retained_chat_usage: None,
         conversation_status: ConversationStatus::Idle,
         active_runs: EMPTY.get_or_init(HashMap::new),
         watch_ids: Vec::new(),

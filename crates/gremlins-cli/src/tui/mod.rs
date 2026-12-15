@@ -35,11 +35,17 @@ pub mod widgets;
 #[cfg(test)]
 mod attachment_replay_tests;
 #[cfg(test)]
+mod home_usage_tests;
+#[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
 mod task_tests;
 #[cfg(test)]
+mod watch_motion_tests;
+#[cfg(test)]
 mod watch_tree_tests;
+#[cfg(test)]
+mod watch_usage_tests;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -806,6 +812,53 @@ fn abort_watch_follow(session: &Arc<DaemonSession>, handle: &mut Option<u64>) {
 }
 
 /// Route Watch navigation without changing run-selection semantics.
+fn watch_visible_motion(app: &App, key: &crossterm::event::KeyEvent) -> Option<char> {
+    use crossterm::event::KeyModifiers;
+    if app.screen != Screen::Runs
+        || app.history_search.is_some()
+        || !(key.modifiers - KeyModifiers::SHIFT).is_empty()
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(ch @ ('H' | 'M' | 'L')) => Some(ch),
+        _ => None,
+    }
+}
+
+/// Synchronous character dispatch shared by the event loop and routing tests.
+#[derive(Debug, PartialEq, Eq)]
+enum CharacterKeyAction {
+    Redraw,
+    WatchJump(char),
+    InputChanged,
+    Ignored,
+}
+
+fn dispatch_character_key(app: &mut App, key: &crossterm::event::KeyEvent) -> CharacterKeyAction {
+    use crossterm::event::KeyModifiers;
+    if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return CharacterKeyAction::Redraw;
+    }
+    if let Some(motion) = watch_visible_motion(app, key) {
+        return CharacterKeyAction::WatchJump(motion);
+    }
+    let KeyCode::Char(ch) = key.code else {
+        return CharacterKeyAction::Ignored;
+    };
+    if app.history_search.is_some() {
+        app.search_push_char(ch);
+    } else if app.screen.is_chat() {
+        app.insert_char(ch);
+        app.dismiss_completion();
+        // Typing a fresh character resets history navigation.
+        app.history_cursor = None;
+    } else {
+        return CharacterKeyAction::Ignored;
+    }
+    CharacterKeyAction::InputChanged
+}
+
 fn move_watch_cursor(app: &mut App, delta: i32) {
     app.watch_cursor_move(delta);
 }
@@ -851,39 +904,39 @@ fn handle_store_result<B: ratatui::backend::Backend>(
     watch_follow_handle: &mut Option<u64>,
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
     initial_snapshot_pending: &mut bool,
-    status_generation: u64,
+    status_reads: &mut store_queries::StatusReads,
     watch_seeds: &mut watch_seed::WatchSeeds,
 ) {
+    // Apply results before completing the read: completion may advance the
+    // generation for a queued usage refresh, invalidating this accepted result.
     match event {
         store_queries::ResultEvent::Snapshot { generation, runs } => {
-            if store_queries::prepare_initial_snapshot(
+            store_queries::prepare_initial_snapshot(
                 app,
                 initial_snapshot_pending,
                 generation,
-                status_generation,
+                status_reads.generation(),
                 &runs,
-            ) {
-                store_queries::fetch_runs(store_tx, status_generation);
-            }
+            );
             apply_store_snapshot(
                 app,
                 live_area,
                 session,
                 watch_follow_handle,
                 generation,
-                status_generation,
+                status_reads.generation(),
                 &runs,
             );
+            status_reads.complete(generation, store_tx);
         }
         store_queries::ResultEvent::SnapshotError {
             generation,
             message,
         } => {
-            if generation == status_generation {
+            if generation == status_reads.generation() {
                 live_area.push_transcript_line(message);
-            } else if *initial_snapshot_pending {
-                store_queries::fetch_runs(store_tx, status_generation);
             }
+            status_reads.complete(generation, store_tx);
         }
         store_queries::ResultEvent::ActiveInvocations {
             request,
@@ -906,6 +959,13 @@ fn handle_store_result<B: ratatui::backend::Backend>(
                 definition,
                 history,
             );
+        }
+        store_queries::ResultEvent::WatchUsage {
+            subscription,
+            id,
+            result,
+        } => {
+            app.apply_watch_usage(*watch_follow_handle == Some(subscription), &id, result);
         }
         store_queries::ResultEvent::WatchTries {
             subscription,
@@ -995,12 +1055,9 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
         view.watch_pending = false;
     } else if matches!(kind, "transport_error" | "error") {
         view.watch_pending = false;
-        let reason = frame["message"]
-            .as_str()
-            .or_else(|| frame["reason"].as_str())
-            .unwrap_or("watch disconnected");
+        let reason = stream_pane::connection_error(frame);
         app.watch_follow_error = Some(reason.to_owned());
-        live_area.push_watch_line(format!("error: {reason}"));
+        live_area.push_watch_notice(reason);
         return;
     } else if view.watch_pending {
         return;
@@ -1264,6 +1321,7 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     // Start a new turn with the prompt.
     live_area.clear_tool_output();
     live_area.submit_prompt(input.clone());
+    live_area.set_reasoning_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
 
     // Force an immediate frame so the pinned prompt appears without waiting
     // for the first daemon event.
@@ -1560,12 +1618,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
     // ── Initial state snapshot ────────────────────────────────────
     let (store_tx, mut store_rx) = mpsc::unbounded_channel();
-    store_queries::fetch_runs(&store_tx, 0);
+    let mut status_reads = store_queries::StatusReads::default();
+    status_reads.start(&store_tx);
 
     // Query the daemon for the active chat model before the first prompt so
     // the info bar can show a restored session's model immediately.
     request_chat_model(&client, &app.session_chat_target());
-    let mut status_generation: u64 = 0;
     let mut initial_snapshot_pending = true;
 
     // ── Log follow state ──────────────────────────────────────────
@@ -1603,6 +1661,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         interrupt.disarm_if_stale(&app, Instant::now());
         // A child run whose parallel group is ambiguous needs fresher persisted tries.
         if let (Some(subscription), Some(tree)) = (watch_follow_handle, app.watch_tree.as_mut()) {
+            if let Some(scopes) = tree.take_usage_request() {
+                store_queries::fetch_watch_usage(
+                    &store_tx,
+                    subscription,
+                    tree.run_id.clone(),
+                    scopes,
+                );
+            }
             if tree.take_tries_request() {
                 store_queries::fetch_watch_tries(&store_tx, subscription, tree.run_id.clone());
             }
@@ -1622,7 +1688,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             Some(event) = store_rx.recv() => {
                 handle_store_result(event, &mut app, live_area, session,
                     &mut watch_follow_handle, &store_tx, &mut initial_snapshot_pending,
-                    status_generation, &mut watch_seeds);
+                    &mut status_reads, &mut watch_seeds);
             }
             _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() => {
                 watch_log.tick(live_area);
@@ -1746,11 +1812,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 break;
                             }
                         }
-                        KeyCode::Char('l')
-                            if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
-                        {
-                            live_area.invalidate();
-                        }
                         KeyCode::Char('o')
                             if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                         {
@@ -1786,8 +1847,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     app.show_runs();
                                     live_area.show_runs();
                                     app.ensure_watch_selection();
-                                    status_generation = status_generation.wrapping_add(1);
-                                    store_queries::fetch_runs(&store_tx, status_generation);
+                                    status_reads.refresh(&store_tx);
                                 }
                                 WatchKeyAction::ClosePane => {
                                     close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
@@ -2118,8 +2178,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         live_area.show_runs();
                                         // Trigger a fresh ls so the table reflects the daemon's
                                         // current state, including any gremlins rm'd outside the TUI.
-                                        status_generation = status_generation.wrapping_add(1);
-                                        store_queries::fetch_runs(&store_tx, status_generation);
+                                        status_reads.refresh(&store_tx);
                                     }
                                     CommandResult::Lines(lines) => {
                                         let mut block = Vec::with_capacity(lines.len() + 1);
@@ -2289,12 +2348,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
+                            if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                             move_watch_cursor(&mut app, 1);
                         }
                         KeyCode::Char('k')
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
+                            if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                             move_watch_cursor(&mut app, -1);
                         }
                         KeyCode::Char('s')
@@ -2337,24 +2398,22 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":app.selected_target.to_string()}),
                                 SessionRequest::Resume { id: selected });
                         }
-                        KeyCode::Char(ch) => {
-                            if app.history_search.is_some() {
-                                app.search_push_char(ch);
-                                live_area.ensure_input_cursor_visible(
-                                    app.input_cursor,
-                                    app.input.text(),
-                                    app.width,
-                                );
-                            } else if app.screen.is_chat() {
-                                app.insert_char(ch);
-                                app.dismiss_completion();
-                                // Typing a fresh character resets history navigation.
-                                app.history_cursor = None;
-                                live_area.ensure_input_cursor_visible(
-                                    app.input_cursor,
-                                    app.input.text(),
-                                    app.width,
-                                );
+                        KeyCode::Char(_) => {
+                            match dispatch_character_key(&mut app, &key) {
+                                CharacterKeyAction::Redraw => live_area.invalidate(),
+                                CharacterKeyAction::WatchJump(motion) => {
+                                    if let Some(row) = live_area.runs_view_mut().and_then(|view| view.jump_target(motion)) {
+                                        app.watch_cursor_jump(row);
+                                    }
+                                }
+                                CharacterKeyAction::InputChanged => {
+                                    live_area.ensure_input_cursor_visible(
+                                        app.input_cursor,
+                                        app.input.text(),
+                                        app.width,
+                                    );
+                                }
+                                CharacterKeyAction::Ignored => {}
                             }
                         }
                         KeyCode::Up => {
@@ -2362,6 +2421,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             if app.screen == Screen::Runs {
+                                if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                                 move_watch_cursor(&mut app, -1);
                             } else if app.screen.is_chat() {
                                 if let Some(entry) = app.history_up().map(|s| s.to_string()) {
@@ -2381,6 +2441,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             if app.screen == Screen::Runs {
+                                if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
                                 move_watch_cursor(&mut app, 1);
                             } else if app.screen.is_chat() && app.history_cursor.is_some() {
                                 let entry = app.history_down().unwrap_or("").to_string();
@@ -2412,7 +2473,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         close_watch_follow(&mut app, live_area, session, &mut watch_follow_handle);
                     }
                     if effects.refresh_status {
-                        status_generation = status_generation.wrapping_add(1);
+                        status_reads.refresh(&store_tx);
                     }
                 }
 
@@ -2426,8 +2487,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     // Resync lifecycle status from the store so terminal
                     // events (RunCompleted / RunFailed / RunStopped) that
                     // were dropped are not permanently stuck at "running".
-                    status_generation = status_generation.wrapping_add(1);
-                    store_queries::fetch_runs(&store_tx, status_generation);
+                    status_reads.refresh(&store_tx);
                 } else if raw.get("type").and_then(|v| v.as_str()) == Some("error") {
                     let msg = raw
                         .get("message")
@@ -2473,6 +2533,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                         if attachment.subscription == Some(id) || watch_follow_handle == Some(id) {
                             if raw["type"] == "reconnected" {
                                 watch_seeds.reconnected(id, &store_tx);
+                                if watch_follow_handle == Some(id) {
+                                    watch_log.reconnected(&app, &watch_log_tx, live_area);
+                                }
                             }
                             watch_seeds.on_frame(Some(id), &raw);
                         }
@@ -2755,6 +2818,77 @@ mod attachment_tests {
         }
     }
 
+    fn active_watch_fixture() -> (App, TestArea) {
+        let (mut app, mut live, _, _) = passive_fixture();
+        app.show_runs();
+        live.show_runs();
+        app.watch_following = Some("run".to_owned());
+        app.watch_tree = Some(stage_tree::StageTree::new("run".to_owned()));
+        live.runs_view_mut().unwrap().watch_pending = true;
+        (app, live)
+    }
+
+    #[test]
+    fn active_watch_subscription_errors_render_readable_notices() {
+        for kind in ["error", "transport_error"] {
+            for (fields, expected) in [
+                (
+                    serde_json::json!({"message":"message wins", "reason":"unused reason", "text":"unused text"}),
+                    "message wins",
+                ),
+                (
+                    serde_json::json!({"message":" \t", "reason":"reason wins", "text":"unused text"}),
+                    "reason wins",
+                ),
+                (serde_json::json!({"reason":"reason only"}), "reason only"),
+                (
+                    serde_json::json!({"message":"", "reason":" \n", "text":"text wins"}),
+                    "text wins",
+                ),
+                (serde_json::json!({"text":"text only"}), "text only"),
+                (
+                    serde_json::json!({"message":" ", "reason":"\t", "text":"\n"}),
+                    "Watch connection error.",
+                ),
+                (serde_json::json!({}), "Watch connection error."),
+                (
+                    serde_json::json!({"message":null, "reason":42, "text":false}),
+                    "Watch connection error.",
+                ),
+            ] {
+                let (mut app, mut live) = active_watch_fixture();
+                let mut frame = fields;
+                frame["type"] = serde_json::json!(kind);
+                frame["raw_marker"] = serde_json::json!("unrendered payload");
+                apply_watch_frame(&mut app, &mut live, &frame, 7, &Some(7));
+                assert!(!live.runs_view_mut().unwrap().watch_pending, "{frame}");
+                assert_eq!(app.watch_follow_error.as_deref(), Some(expected), "{frame}");
+                assert_eq!(app.watch_following.as_deref(), Some("run"));
+                let rendered = rendered_attachment(&mut live, &app);
+                assert!(rendered.contains(expected), "{frame}: {rendered}");
+                assert!(rendered.contains("stream error"), "{rendered}");
+                for raw in [
+                    "raw_marker",
+                    "unrendered payload",
+                    "\"type\"",
+                    "unused reason",
+                    "unused text",
+                ] {
+                    assert!(!rendered.contains(raw), "{frame}: {rendered}");
+                }
+                assert!(!rendered.contains(&frame.to_string()), "{rendered}");
+
+                // Remove the status diagnostic so this checks the retained pane
+                // notice independently, rather than finding the status text.
+                app.watch_follow_error = None;
+                let pane = rendered_attachment(&mut live, &app);
+                assert!(pane.contains(expected), "{frame}: {pane}");
+                assert!(!pane.contains("raw_marker"), "{pane}");
+                assert!(!pane.contains(&frame.to_string()), "{pane}");
+            }
+        }
+    }
+
     #[test]
     fn request_tags_roundtrip_escaped_target_identities() {
         for target in [
@@ -2819,9 +2953,8 @@ mod attachment_tests {
     #[test]
     fn watch_identity_reduces_frame_to_run_stage_and_invocation() {
         let mut frame = record("execution", serde_json::json!({"type":"stream_reset"}));
-        frame["corr_id"] = serde_json::json!(
-            "r:run:s:review:k:task.child:t:2:c:tool:a:1:x:execution:q:turn:y:agent"
-        );
+        frame["corr_id"] =
+            serde_json::json!("r:run:s:review:k:task.child:t:2:c:tool:x:execution:q:turn:y:agent");
         assert_eq!(
             watch_frame_target(&frame),
             Some(Target::invocation("run", "review", "execution"))
@@ -3359,6 +3492,44 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn home_submission_paints_clanking_before_daemon_events() {
+        use super::{screen::LiveArea, send_chat_input};
+        use crate::daemon_client::DaemonSession;
+        use ratatui::backend::TestBackend;
+        use std::sync::Arc;
+
+        let (session, _withheld_write) = DaemonSession::with_withheld_chat_events();
+        let session = Arc::new(session);
+        let mut app = App::new();
+        app.set_chat_run_id(session.chat_run_id().await);
+        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+        let target = app.session_chat_target();
+        screen_app::select_conversation(&mut live, &mut app, target);
+
+        send_chat_input(&mut live, &mut app, &session, "first Home prompt".into()).unwrap();
+
+        // Read the frame painted by submission itself: composing again would
+        // hide a regression where only the later Running state adds the title.
+        let buffer = live.backend().buffer();
+        let frame = (0..24)
+            .map(|y| {
+                (0..120)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame.contains("first Home prompt"), "{frame}");
+        assert_eq!(frame.matches("clanking").count(), 1, "{frame}");
+        let header = frame
+            .lines()
+            .find(|line| line.contains("clanking"))
+            .unwrap();
+        assert_eq!(header.trim(), "◈ clanking", "{frame}");
+        assert!(!frame.contains("clawnked"), "{frame}");
+    }
 
     #[test]
     fn watch_seed_owners_tracks_live_owners_and_clears_stale_selector() {
