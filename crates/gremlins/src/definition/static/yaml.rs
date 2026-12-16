@@ -72,7 +72,7 @@ impl StaticDefinition {
             });
         }
         let project_root = project_root_for(&path);
-        let overlay = config::project_overlay_dir(&project_root);
+        let overlay = config::overlay_dir_without_env(&project_root);
         let expanded = super::markdown::parse(&path, &overlay)?;
         let settings = config::global_config()
             .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;

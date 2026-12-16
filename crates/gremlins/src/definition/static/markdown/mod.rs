@@ -1,8 +1,12 @@
 //! Line-based Markdown definitions, parsed into source nodes before translation.
 mod blocks;
+mod expansion;
+mod placeholders;
 mod settings;
 mod translate;
 
+#[cfg(test)]
+mod recipe_tests;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +15,21 @@ use serde_json::Value;
 use std::path::Path;
 
 pub(super) fn parse(path: &Path, overlay: &Path) -> Result<Value, SchemaError> {
+    let (absolute, header, body) = read(path, "header", None)?;
+    translate::translate(path, &absolute, overlay, header, body)
+}
+
+fn read(
+    path: &Path,
+    kind: &str,
+    ctx: Option<&placeholders::Context>,
+) -> Result<(std::path::PathBuf, Vec<settings::Setting>, blocks::Document), SchemaError> {
+    let (absolute, header, body) = read_source(path)?;
+    let header = settings::parse_with_context(&header, 2, kind, path, "", ctx)?;
+    Ok((absolute, header, body))
+}
+
+fn read_source(path: &Path) -> Result<(std::path::PathBuf, String, blocks::Document), SchemaError> {
     let absolute = path
         .canonicalize()
         .map_err(|error| SchemaError::Generic(format!("{}:1: {error}", path.display())))?;
@@ -32,7 +51,7 @@ pub(super) fn parse(path: &Path, overlay: &Path) -> Result<Value, SchemaError> {
         .skip(1)
         .find_map(|(index, line)| (*line == "---").then_some(index))
         .ok_or_else(|| translate::error(path, 1, "", "unclosed header"))?;
-    let header = settings::parse(&lines[1..end].join("\n"), 2, "header", path, "")?;
+    let header = lines[1..end].join("\n");
     let body = blocks::parse(&lines[end + 1..].join("\n"), end + 2, path)?;
-    translate::translate(path, &absolute, overlay, header, body)
+    Ok((absolute, header, body))
 }

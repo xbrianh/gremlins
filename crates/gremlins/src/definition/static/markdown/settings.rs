@@ -5,6 +5,8 @@ use serde_json::Value;
 
 use crate::schemas::error::SchemaError;
 
+use super::placeholders::{self, Context};
+
 #[derive(Debug)]
 pub(super) struct Setting {
     pub key: String,
@@ -33,6 +35,30 @@ const HEADER: &[(&str, Type)] = &[
     ("arguments.*", Type::String),
     ("require-one-of[]", Type::String),
     ("cli-out.*", Type::String),
+];
+const RECIPE_HEADER: &[(&str, Type)] = &[
+    ("metadata.*", Type::String),
+    ("flatten-into-parent", Type::Boolean),
+    ("max-iterations", Type::Integer),
+    ("interval", Type::Number),
+    ("skip-if-exists", Type::String),
+    ("name", Type::String),
+    ("description", Type::String),
+    ("required-prompt", Type::Boolean),
+    ("required-options[]", Type::String),
+    ("model", Type::String),
+    ("task-models.*", Type::String),
+];
+const USE: &[(&str, Type)] = &[
+    ("definition", Type::String),
+    ("inputs.*", Type::String),
+    ("outputs.*", Type::String),
+    ("skip-if-exists", Type::String),
+    ("model", Type::String),
+    ("task-models.*", Type::String),
+    ("prompt-files[]", Type::String),
+    ("options.*", Type::Option),
+    ("options.*[]", Type::Option),
 ];
 const AGENT: &[(&str, Type)] = &[
     ("prompt-files[]", Type::String),
@@ -76,12 +102,13 @@ const LAND: &[(&str, Type)] = &[
     ("timeout", Type::Integer),
 ];
 
-pub(super) fn parse(
+pub(super) fn parse_with_context(
     text: &str,
     start_line: usize,
     kind: &str,
     path: &Path,
     stage: &str,
+    ctx: Option<&Context>,
 ) -> Result<Vec<Setting>, SchemaError> {
     let error = |line, msg: String| error(path, line, stage, &msg);
     let allowed = schema(kind)
@@ -129,8 +156,12 @@ pub(super) fn parse(
                 format!("setting '{key}' requires a value; nested settings are not supported"),
             ));
         }
-        let value =
-            parse_value(raw, ty).map_err(|msg| error(line, format!("setting '{key}': {msg}")))?;
+        let value = if let Some(ctx) = ctx {
+            contextual_value(raw, ty, key, ctx)
+        } else {
+            parse_value(raw, ty)
+        }
+        .map_err(|msg| error(line, format!("setting '{key}': {msg}")))?;
         settings.push(Setting {
             key: key.to_owned(),
             value,
@@ -140,9 +171,33 @@ pub(super) fn parse(
     Ok(settings)
 }
 
+fn contextual_value(raw: &str, ty: Type, key: &str, ctx: &Context) -> Result<Value, String> {
+    if key == "prompt-files[]"
+        && placeholders::whole(raw).is_some_and(|expression| expression.trim() == "prompt")
+    {
+        return Ok(serde_json::json!({"__literal_prompts": ctx.prompt}));
+    }
+    if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+        return match ty {
+            Type::String | Type::Option => {
+                placeholders::text(&decoded, ctx, false).map(Value::String)
+            }
+            _ => Err("expected an unquoted boolean or number".into()),
+        };
+    }
+    if raw.contains("{{") {
+        placeholders::setting(raw, ctx)
+            .and_then(|value| validate_substitution(value, ty, key.ends_with("[]")))
+    } else {
+        parse_value(raw, ty)
+    }
+}
+
 fn schema(kind: &str) -> Option<&'static [(&'static str, Type)]> {
     Some(match kind {
         "header" => HEADER,
+        "recipe-header" => RECIPE_HEADER,
+        "use" => USE,
         "agent" => AGENT,
         "exec" => EXEC,
         "sequence" => SEQUENCE,
@@ -212,6 +267,36 @@ fn reject_option_alias(key: &str, kind: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_substitution(value: Value, ty: Type, list: bool) -> Result<Value, String> {
+    if let Value::Array(items) = &value {
+        if !list {
+            return Err("list placeholder requires a [] setting".into());
+        }
+        for item in items {
+            validate_substitution(item.clone(), ty, false)?;
+        }
+        return Ok(value);
+    }
+    let valid = match ty {
+        Type::String => value.is_string(),
+        Type::Boolean => value.is_boolean(),
+        Type::Integer => value.is_i64() || value.is_u64(),
+        Type::Number => value.is_number(),
+        Type::Option => value.is_string() || value.is_boolean() || value.is_number(),
+    };
+    if valid {
+        return Ok(value);
+    }
+    Err(match ty {
+        Type::String => "expected a string",
+        Type::Boolean => "expected boolean 'true' or 'false'",
+        Type::Integer => "expected a decimal integer",
+        Type::Number => "expected a decimal number",
+        Type::Option => "expected a string, boolean, or number",
+    }
+    .into())
 }
 
 fn parse_value(raw: &str, ty: Type) -> Result<Value, String> {
@@ -293,4 +378,66 @@ fn distance(left: &str, right: &str) -> usize {
         }
     }
     row[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn context() -> Context {
+        Context {
+            options: serde_json::from_value(json!({
+                "enabled": true,
+                "count": 3,
+                "label": "a\"b\\c",
+                "items": ["one", "two"]
+            }))
+            .unwrap(),
+            prompt: vec!["literal prompt".into(), "second prompt".into()],
+        }
+    }
+
+    fn parse(text: &str, kind: &str) -> Result<Vec<Setting>, SchemaError> {
+        parse_with_context(
+            text,
+            10,
+            kind,
+            Path::new("recipe.md"),
+            "stage",
+            Some(&context()),
+        )
+    }
+
+    #[test]
+    fn whole_prompt_forwarding_is_whitespace_independent_and_validated() {
+        for raw in ["{{prompt}}", "{{ prompt }}", "{{\tprompt\t}}"] {
+            let entries = parse(&format!("prompt-files[]:   {raw}  "), "use").unwrap();
+            assert_eq!(
+                entries[0].value,
+                json!({"__literal_prompts": context().prompt})
+            );
+            assert_eq!(entries[0].line, 10);
+        }
+    }
+
+    #[test]
+    fn quoted_settings_decode_before_interpolation_and_stay_strings() {
+        let entries = parse(
+            concat!(
+                "options.flag: \"{{options.enabled}}\"\n",
+                "options.count: \"{{options.count}}\"\n",
+                "options.label: \"line\\n{{options.label}}\"\n",
+                "options.fallback: \"{{options.missing | default(\\\"fallback\\\")}}\"\n",
+                "options.typed: {{options.enabled}}"
+            ),
+            "agent",
+        )
+        .unwrap();
+        assert_eq!(entries[0].value, json!("true"));
+        assert_eq!(entries[1].value, json!("3"));
+        assert_eq!(entries[2].value, json!("line\na\"b\\c"));
+        assert_eq!(entries[3].value, json!("fallback"));
+        assert_eq!(entries[4].value, json!(true));
+    }
 }

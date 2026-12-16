@@ -52,7 +52,7 @@ pub(super) struct Block {
     pub level: usize,
     pub content: Vec<Content>,
     pub children: Vec<Block>,
-    explicit_name: bool,
+    pub(super) explicit_name: bool,
 }
 
 #[derive(Debug)]
@@ -74,7 +74,7 @@ pub(super) fn parse(text: &str, start_line: usize, path: &Path) -> Result<Docume
     while index < lines.len() {
         let line = start_line + index;
         let source = lines[index];
-        let stage = stage_path(&stack);
+        let stage = stage_path(&stack, &names);
         if let Some((character, length, label, indent)) = fence_start(source) {
             if indent != 0 && PAYLOADS.contains(&label.as_str()) {
                 return Err(error(
@@ -127,15 +127,7 @@ pub(super) fn parse(text: &str, start_line: usize, path: &Path) -> Result<Docume
             while stack.last().is_some_and(|block| block.level >= level) {
                 close_block(&mut document, &mut stack);
             }
-            let parent_path = stage_path(&stack);
-            if matches!(kind.as_str(), "use" | "include") {
-                return Err(error(
-                    path,
-                    line,
-                    &parent_path,
-                    &format!("Markdown definitions do not support {kind} yet"),
-                ));
-            }
+            let parent_path = stage_path(&stack, &names);
             if level > 4 {
                 return Err(error(
                     path,
@@ -172,7 +164,7 @@ pub(super) fn parse(text: &str, start_line: usize, path: &Path) -> Result<Docume
             }
             let explicit_name = name.is_some();
             stack.push(Block {
-                name: names[&line].clone(),
+                name: name.unwrap_or_else(|| kind.clone()),
                 kind,
                 line,
                 level,
@@ -205,6 +197,7 @@ fn marker_names(
     };
     let mut stack: Vec<Block> = Vec::new();
     let mut fence = None;
+    let mut names = HashMap::new();
     for (index, source) in lines.iter().enumerate() {
         if let Some((character, length)) = fence {
             if fence_end(source, character, length) {
@@ -224,8 +217,9 @@ fn marker_names(
             close_block(&mut document, &mut stack);
         }
         let explicit_name = name.is_some();
+        let name = name.unwrap_or_else(|| kind.clone());
         stack.push(Block {
-            name: name.unwrap_or_else(|| kind.clone()),
+            name,
             kind,
             line,
             level,
@@ -238,8 +232,7 @@ fn marker_names(
         close_block(&mut document, &mut stack);
     }
     validate_names(&document.blocks, path, "")?;
-    let mut names = HashMap::new();
-    assign_names(&mut document.blocks, &mut names);
+    diagnostic_names(&document.blocks, &mut names);
     Ok(names)
 }
 
@@ -258,10 +251,30 @@ fn close_block(document: &mut Document, stack: &mut Vec<Block>) {
     }
 }
 
-fn stage_path(stack: &[Block]) -> String {
+fn diagnostic_names(blocks: &[Block], names: &mut HashMap<usize, String>) {
+    let reserved: HashSet<_> = blocks
+        .iter()
+        .filter(|block| block.explicit_name)
+        .map(|block| block.name.as_str())
+        .collect();
+    let mut taken = HashSet::new();
+    for block in blocks {
+        let mut name = block.name.clone();
+        let mut suffix = 2;
+        while taken.contains(&name) || (name != block.name && reserved.contains(name.as_str())) {
+            name = format!("{}-{suffix}", block.name);
+            suffix += 1;
+        }
+        taken.insert(name.clone());
+        names.insert(block.line, name);
+        diagnostic_names(&block.children, names);
+    }
+}
+
+fn stage_path(stack: &[Block], names: &HashMap<usize, String>) -> String {
     stack
         .iter()
-        .map(|block| block.name.as_str())
+        .map(|block| names[&block.line].as_str())
         .collect::<Vec<_>>()
         .join(".")
 }
@@ -421,29 +434,6 @@ fn validate_fence(
     Ok(())
 }
 
-fn assign_names(blocks: &mut [Block], names: &mut HashMap<usize, String>) {
-    let reserved: HashSet<_> = blocks
-        .iter()
-        .filter(|block| block.explicit_name)
-        .map(|block| block.name.clone())
-        .collect();
-    let mut used = HashSet::new();
-    for block in blocks {
-        if !matches!(block.kind.as_str(), "bootstrap" | "land") && used.contains(&block.name) {
-            let mut suffix = 2;
-            while used.contains(&format!("{}-{suffix}", block.name))
-                || reserved.contains(&format!("{}-{suffix}", block.name))
-            {
-                suffix += 1;
-            }
-            block.name = format!("{}-{suffix}", block.name);
-        }
-        used.insert(block.name.clone());
-        names.insert(block.line, block.name.clone());
-        assign_names(&mut block.children, names);
-    }
-}
-
 fn validate_names(blocks: &[Block], path: &Path, parent: &str) -> Result<(), SchemaError> {
     let mut reserved = HashSet::new();
     let mut special = HashSet::new();
@@ -478,7 +468,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_reserve_future_explicit_siblings_and_ignore_fenced_markers() {
+    fn names_preserve_original_names_and_ignore_fenced_markers() {
         let source = "# @agent\n```markdown\n# @agent agent-3\n```\n# @agent\n# @agent agent\n# @agent agent-2\n";
         let document = parse(source, 1, Path::new("GREMLIN.md")).unwrap();
         let names: Vec<_> = document
@@ -486,7 +476,21 @@ mod tests {
             .iter()
             .map(|block| block.name.as_str())
             .collect();
-        assert_eq!(names, ["agent", "agent-3", "agent-4", "agent-2"]);
+        assert_eq!(names, ["agent", "agent", "agent", "agent-2"]);
+    }
+
+    #[test]
+    fn use_prompt_fences_and_include_blocks_are_allowed() {
+        let source = "# @use recipe\n```prompt\nmodel: literal prompt\n```\n# @include pipeline\n";
+        let document = parse(source, 1, Path::new("GREMLIN.md")).unwrap();
+        assert_eq!(document.blocks[0].kind, "use");
+        assert!(document.blocks[0].explicit_name);
+        assert!(matches!(
+            &document.blocks[0].content[0],
+            Content::Fence { label, text, .. }
+                if label == "prompt" && text == "model: literal prompt"
+        ));
+        assert_eq!(document.blocks[1].kind, "include");
     }
 
     #[test]

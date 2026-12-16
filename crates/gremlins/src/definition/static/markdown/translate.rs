@@ -4,16 +4,38 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::blocks::{Block, Content, Document};
+use super::placeholders::{self, Context};
 use super::settings::{self, Setting};
 use crate::schemas::error::SchemaError;
 
 pub(super) use super::settings::error;
 
-struct Translator<'a> {
-    path: &'a Path,
-    directory: &'a Path,
-    overlay: &'a Path,
+pub(super) struct FileContext {
+    pub(super) path: PathBuf,
+    pub(super) directory: PathBuf,
+    pub(super) context: Option<Context>,
+}
+
+pub(super) struct Translator {
+    pub(super) file: FileContext,
+    launch_directory: PathBuf,
+    pub(super) overlay: PathBuf,
+    pub(super) stack: Vec<PathBuf>,
     prompts: HashMap<PathBuf, String>,
+}
+
+impl std::ops::Deref for Translator {
+    type Target = FileContext;
+
+    fn deref(&self) -> &FileContext {
+        &self.file
+    }
+}
+
+impl std::ops::DerefMut for Translator {
+    fn deref_mut(&mut self) -> &mut FileContext {
+        &mut self.file
+    }
 }
 
 pub(super) fn translate(
@@ -25,9 +47,14 @@ pub(super) fn translate(
 ) -> Result<Value, SchemaError> {
     let directory = absolute.parent().expect("canonical file has a parent");
     let mut translator = Translator {
-        path,
-        directory,
-        overlay,
+        file: FileContext {
+            path: path.to_path_buf(),
+            directory: directory.to_path_buf(),
+            context: None,
+        },
+        launch_directory: directory.to_path_buf(),
+        overlay: overlay.to_path_buf(),
+        stack: vec![absolute.to_path_buf()],
         prompts: HashMap::new(),
     };
     let mut root = translator.header(header)?;
@@ -57,17 +84,77 @@ pub(super) fn translate(
                 "land" => {
                     root.insert("land".into(), translator.block(&block, "land")?);
                 }
-                _ => stages.push(translator.block(&block, &block.name)?),
+                _ => stages.extend(translator.expand(&block, &block.name, false)?),
             }
         }
     }
+    final_names(&mut stages);
     root.insert("stages".into(), Value::Array(stages));
     root.insert("__gremlins_expanded__".into(), Value::Bool(true));
     Ok(Value::Object(root))
 }
 
-impl Translator<'_> {
-    fn header(&self, entries: Vec<Setting>) -> Result<Map<String, Value>, SchemaError> {
+impl Translator {
+    fn payload(
+        &self,
+        text: &str,
+        commands: bool,
+        line: usize,
+        stage: &str,
+    ) -> Result<String, SchemaError> {
+        let text = self.substitute(text);
+        match &self.context {
+            Some(context) => placeholders::text_with_location(&text, context, commands)
+                .map_err(|(offset, message)| error(&self.path, line + offset, stage, &message)),
+            None => Ok(text),
+        }
+    }
+
+    // Keep the assembled body unchanged, but retain each chunk's source lines.
+    // In particular, a removed config fence must not shift diagnostics below it.
+    fn prompt_payload(
+        &self,
+        content: &[&Content],
+        body: &str,
+        stage: &str,
+    ) -> Result<String, SchemaError> {
+        if let Some(Content::Fence { line, label, .. }) = content
+            .iter()
+            .copied()
+            .find(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"))
+        {
+            debug_assert_eq!(label, "prompt");
+            return self.payload(body, false, line + 1, stage);
+        }
+        let start = content
+            .iter()
+            .position(|node| !blank(node))
+            .unwrap_or(content.len());
+        let end = content
+            .iter()
+            .rposition(|node| !blank(node))
+            .map_or(start, |index| index + 1);
+        let mut lines = Vec::new();
+        for node in &content[start..end] {
+            let text = match node {
+                Content::Text { text, .. } => text,
+                Content::Fence { raw, .. } => raw,
+            };
+            lines.extend(
+                text.split('\n')
+                    .enumerate()
+                    .map(|(offset, _)| node.line() + offset),
+            );
+        }
+        let text = self.substitute(body);
+        match &self.context {
+            Some(context) => placeholders::text_with_location(&text, context, false)
+                .map_err(|(offset, message)| error(&self.path, lines[offset], stage, &message)),
+            None => Ok(text),
+        }
+    }
+
+    pub(super) fn header(&self, entries: Vec<Setting>) -> Result<Map<String, Value>, SchemaError> {
         let dirname = self
             .directory
             .file_name()
@@ -84,7 +171,7 @@ impl Translator<'_> {
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         };
         if !valid_name(dirname) {
-            return Err(error(self.path, 2, "", "directory name must use lowercase letters, digits and single hyphens, at most 64 characters"));
+            return Err(error(&self.path, 2, "", "directory name must use lowercase letters, digits and single hyphens, at most 64 characters"));
         }
         let mut root = Map::new();
         root.insert("name".into(), json!(dirname));
@@ -95,14 +182,14 @@ impl Translator<'_> {
             match entry.key.as_str() {
                 "name" => {
                     if !valid_name(text) || text != dirname {
-                        return Err(error(self.path, entry.line, "", "name must match the directory name and use lowercase letters, digits and single hyphens, at most 64 characters"));
+                        return Err(error(&self.path, entry.line, "", "name must match the directory name and use lowercase letters, digits and single hyphens, at most 64 characters"));
                     }
                 }
                 "description" => {
                     description = true;
                     if text.chars().count() > 1024 {
                         return Err(error(
-                            self.path,
+                            &self.path,
                             entry.line,
                             "",
                             "description exceeds 1,024 characters",
@@ -112,7 +199,7 @@ impl Translator<'_> {
                 "compatibility" => {
                     if text.chars().count() > 500 {
                         return Err(error(
-                            self.path,
+                            &self.path,
                             entry.line,
                             "",
                             "compatibility exceeds 500 characters",
@@ -127,7 +214,7 @@ impl Translator<'_> {
                     let names: Vec<_> = text.split(',').map(str::trim).map(String::from).collect();
                     if names.iter().any(String::is_empty) {
                         return Err(error(
-                            self.path,
+                            &self.path,
                             entry.line,
                             "",
                             "require-one-of needs argument names",
@@ -150,7 +237,7 @@ impl Translator<'_> {
                         && types != ["filepath"]
                         && types != ["filepath", "string"]
                     {
-                        return Err(error(self.path, entry.line, "", "argument type must be string, filepath or filepath, string, optionally followed by ? and a default"));
+                        return Err(error(&self.path, entry.line, "", "argument type must be string, filepath or filepath, string, optionally followed by ? and a default"));
                     }
                     let mut argument = json!({"type":types, "optional":optional});
                     if let Some(default) = default {
@@ -164,10 +251,10 @@ impl Translator<'_> {
                 key if key.starts_with("task-models.") => {
                     let value = if crate::config::profile_name(text).is_some() {
                         let settings = crate::config::global_config().map_err(|failure| {
-                            error(self.path, entry.line, "", &failure.to_string())
+                            error(&self.path, entry.line, "", &failure.to_string())
                         })?;
                         json!(crate::config::resolve_model_reference(text, &settings)
-                            .map_err(|failure| error(self.path, entry.line, "", &failure))?)
+                            .map_err(|failure| error(&self.path, entry.line, "", &failure))?)
                     } else {
                         entry.value
                     };
@@ -177,7 +264,7 @@ impl Translator<'_> {
             }
         }
         if !description {
-            return Err(error(self.path, 2, "", "description is required"));
+            return Err(error(&self.path, 2, "", "description is required"));
         }
         for (line, names) in &groups {
             for name in names {
@@ -188,7 +275,7 @@ impl Translator<'_> {
                     .is_none()
                 {
                     return Err(error(
-                        self.path,
+                        &self.path,
                         *line,
                         "",
                         &format!("require-one-of names undeclared argument {name:?}"),
@@ -209,11 +296,12 @@ impl Translator<'_> {
         Ok(root)
     }
 
-    fn block(&mut self, block: &Block, stage: &str) -> Result<Value, SchemaError> {
+    pub(super) fn block(&mut self, block: &Block, stage: &str) -> Result<Value, SchemaError> {
         let mut value = Map::new();
         if !matches!(block.kind.as_str(), "bootstrap" | "land") {
             value.insert("type".into(), json!(block.kind));
             value.insert("name".into(), json!(block.name));
+            value.insert("__explicit_name".into(), json!(block.explicit_name));
         }
         let mut content: Vec<_> = block.content.iter().collect();
         let mut prompts = Vec::new();
@@ -223,9 +311,39 @@ impl Translator<'_> {
             } = content[index]
             {
                 if label == "config" {
-                    for setting in settings::parse(text, line + 1, &block.kind, self.path, stage)? {
+                    for setting in settings::parse_with_context(
+                        &self.substitute(text),
+                        line + 1,
+                        &block.kind,
+                        &self.path,
+                        stage,
+                        self.context.as_ref(),
+                    )? {
                         if setting.key == "prompt-files[]" {
-                            prompts.push(self.prompt_file(&setting, stage)?);
+                            if let Some(literals) = setting
+                                .value
+                                .get("__literal_prompts")
+                                .and_then(Value::as_array)
+                            {
+                                prompts.extend(
+                                    literals
+                                        .iter()
+                                        .map(|value| value.as_str().unwrap().to_owned()),
+                                );
+                            } else if let Some(files) = setting.value.as_array() {
+                                for file in files {
+                                    prompts.push(self.prompt_file(
+                                        &Setting {
+                                            key: setting.key.clone(),
+                                            value: file.clone(),
+                                            line: setting.line,
+                                        },
+                                        stage,
+                                    )?);
+                                }
+                            } else {
+                                prompts.push(self.prompt_file(&setting, stage)?);
+                            }
                         } else {
                             apply_setting(&mut value, setting);
                         }
@@ -240,17 +358,17 @@ impl Translator<'_> {
             .filter(|node| !blank(node))
             .collect();
         match block.kind.as_str() {
-            "agent" => {
-                let body = prompt_body(&content, self.path, stage)?;
+            "agent" | "use" => {
+                let body = prompt_body(&content, &self.path, stage)?;
                 let verbatim = meaningful
                     .iter()
                     .any(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"));
                 if !body.is_empty() || verbatim {
-                    prompts.push(self.substitute(&body));
+                    prompts.push(self.prompt_payload(&content, &body, stage)?);
                 }
-                if prompts.is_empty() {
+                if prompts.is_empty() && block.kind == "agent" {
                     return Err(error(
-                        self.path,
+                        &self.path,
                         block.line,
                         stage,
                         "agent needs at least one prompt entry",
@@ -268,13 +386,17 @@ impl Translator<'_> {
                 for node in &meaningful {
                     if let Content::Fence { label, text, .. } = node {
                         if accepted.contains(&label.as_str()) {
-                            append(&mut value, &[label, "cmds"], self.substitute(text));
+                            append(
+                                &mut value,
+                                &[label, "cmds"],
+                                self.payload(text, true, node.line() + 1, stage)?,
+                            );
                         }
                     }
                 }
                 if block.children.is_empty() {
                     return Err(error(
-                        self.path,
+                        &self.path,
                         block.line,
                         stage,
                         "composite stage needs at least one child",
@@ -282,7 +404,11 @@ impl Translator<'_> {
                 }
                 let mut children = Vec::new();
                 for child in &block.children {
-                    children.push(self.block(child, &format!("{stage}.{}", child.name))?);
+                    children.extend(self.expand(
+                        child,
+                        &format!("{stage}.{}", child.name),
+                        block.kind == "parallel",
+                    )?);
                 }
                 value.insert("body".into(), Value::Array(children));
             }
@@ -304,7 +430,7 @@ impl Translator<'_> {
                             if label == "env" {
                                 if env_seen {
                                     return Err(error(
-                                        self.path,
+                                        &self.path,
                                         *line,
                                         stage,
                                         "only one env fence is allowed",
@@ -320,7 +446,11 @@ impl Translator<'_> {
                                     (_, "launch") => &["launch_cmds"],
                                     _ => &["cmds"],
                                 };
-                                append(&mut value, keys, self.substitute(text));
+                                append(
+                                    &mut value,
+                                    keys,
+                                    self.payload(text, true, *line + 1, stage)?,
+                                );
                                 if label == "run" {
                                     runs += 1;
                                 }
@@ -329,7 +459,7 @@ impl Translator<'_> {
                         }
                     }
                     return Err(error(
-                        self.path,
+                        &self.path,
                         node.line(),
                         stage,
                         &format!("{kind} accepts only {} fences", accepted.join(", ")),
@@ -337,7 +467,7 @@ impl Translator<'_> {
                 }
                 if kind == "exec" && runs == 0 {
                     return Err(error(
-                        self.path,
+                        &self.path,
                         block.line,
                         stage,
                         "exec needs at least one run fence",
@@ -348,7 +478,7 @@ impl Translator<'_> {
         Ok(Value::Object(value))
     }
 
-    fn substitute(&self, text: &str) -> String {
+    pub(super) fn substitute(&self, text: &str) -> String {
         text.replace("${GREMLIN_DIR}", &self.directory.to_string_lossy())
     }
 
@@ -361,19 +491,23 @@ impl Translator<'_> {
                 .any(|component| matches!(component, Component::ParentDir))
         {
             return Err(error(
-                self.path,
+                &self.path,
                 setting.line,
                 stage,
                 "prompt-files paths must be relative and must not contain ..",
             ));
         }
-        let directories = [self.directory.to_path_buf(), self.overlay.join("prompts")];
+        let mut directories = Vec::new();
+        if self.context.is_some() {
+            directories.push(self.launch_directory.clone());
+        }
+        directories.extend([self.directory.clone(), self.overlay.join("prompts")]);
         for directory in &directories {
             let candidate = directory.join(relative);
             if candidate.is_file() {
                 let candidate = candidate.canonicalize().map_err(|failure| {
                     error(
-                        self.path,
+                        &self.path,
                         setting.line,
                         stage,
                         &format!("cannot resolve {}: {failure}", candidate.display()),
@@ -384,7 +518,7 @@ impl Translator<'_> {
                 }
                 let text = std::fs::read_to_string(&candidate).map_err(|failure| {
                     error(
-                        self.path,
+                        &self.path,
                         setting.line,
                         stage,
                         &format!("cannot read {}: {failure}", candidate.display()),
@@ -395,7 +529,7 @@ impl Translator<'_> {
             }
         }
         Err(error(
-            self.path,
+            &self.path,
             setting.line,
             stage,
             &format!(
@@ -409,7 +543,7 @@ impl Translator<'_> {
         ))
     }
 
-    fn documentation(
+    pub(super) fn documentation(
         &self,
         content: &[Content],
         stage: &str,
@@ -433,7 +567,7 @@ impl Translator<'_> {
                     && !accepted.contains(&label.as_str())
                 {
                     return Err(error(
-                        self.path,
+                        &self.path,
                         *line,
                         stage,
                         &format!("{label} fence is not accepted in documentation"),
@@ -445,7 +579,7 @@ impl Translator<'_> {
     }
 }
 
-fn apply_setting(value: &mut Map<String, Value>, setting: Setting) {
+pub(super) fn apply_setting(value: &mut Map<String, Value>, setting: Setting) {
     let list = setting.key.ends_with("[]");
     let key = setting.key.trim_end_matches("[]");
     if let Some((group, entry)) = key.split_once('.') {
@@ -487,7 +621,7 @@ fn apply_setting(value: &mut Map<String, Value>, setting: Setting) {
     }
 }
 
-fn put(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
+pub(super) fn put(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
     if keys.len() == 1 {
         mapping.insert(keys[0].into(), value);
     } else {
@@ -514,7 +648,10 @@ fn append_value(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .unwrap()
-            .push(value);
+            .extend(match value {
+                Value::Array(items) => items,
+                scalar => vec![scalar],
+            });
     } else {
         append_value(
             mapping
@@ -528,7 +665,11 @@ fn append_value(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
     }
 }
 
-fn prompt_body(content: &[&Content], path: &Path, stage: &str) -> Result<String, SchemaError> {
+pub(super) fn prompt_body(
+    content: &[&Content],
+    path: &Path,
+    stage: &str,
+) -> Result<String, SchemaError> {
     let meaningful: Vec<_> = content
         .iter()
         .copied()
@@ -553,7 +694,7 @@ fn prompt_body(content: &[&Content], path: &Path, stage: &str) -> Result<String,
     Ok(prose_refs(content))
 }
 
-fn blank(content: &Content) -> bool {
+pub(super) fn blank(content: &Content) -> bool {
     matches!(content, Content::Text { text, .. } if text.trim().is_empty())
 }
 
@@ -578,4 +719,33 @@ fn prose_refs(content: &[&Content]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn final_names(stages: &mut [Value]) {
+    let reserved: std::collections::HashSet<String> = stages
+        .iter()
+        .filter(|stage| stage["__explicit_name"].as_bool() == Some(true))
+        .filter_map(|stage| stage["name"].as_str().map(str::to_owned))
+        .collect();
+    let mut taken = std::collections::HashSet::new();
+    for stage in stages {
+        let base = stage
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| stage.get("type").and_then(Value::as_str))
+            .unwrap_or("stage")
+            .to_owned();
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while taken.contains(&name) || (name != base && reserved.contains(&name)) {
+            name = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        taken.insert(name.clone());
+        stage.as_object_mut().unwrap().remove("__explicit_name");
+        stage["name"] = json!(name);
+        if let Some(children) = stage.get_mut("body").and_then(Value::as_array_mut) {
+            final_names(children);
+        }
+    }
 }

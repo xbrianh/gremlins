@@ -1,0 +1,222 @@
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+struct Project {
+    _temporary: tempfile::TempDir,
+    overlay: PathBuf,
+}
+
+impl Project {
+    fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let overlay = temporary.path().join(".gremlins");
+        Self {
+            _temporary: temporary,
+            overlay,
+        }
+    }
+
+    fn write(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.overlay.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn pipeline(&self, body: &str) -> PathBuf {
+        self.write(
+            "local/GREMLIN.md",
+            &format!("---\ndescription: Test pipeline\nmodel: cmd/true\n---\n{body}"),
+        )
+    }
+
+    fn parse(&self, path: &Path) -> Value {
+        let expanded = super::parse(path, &self.overlay).unwrap();
+        crate::definition::r#static::StaticDefinition::from_source_file(path, None, None).unwrap();
+        expanded
+    }
+}
+
+#[test]
+fn nested_flattened_recipes_expand_commands_names_limits_and_prompts() {
+    let project = Project::new();
+    project.write("prompts/shared.md", "Shared prompt");
+    project.write("local/caller.md", "Caller prompt");
+    project.write("stages/verify/GREMLIN.md", "---\nrequired-options[]: cmds\nrequired-prompt: true\nmax-iterations: {{options.max_iterations | default(3)}}\n---\n# @exec commands\n```run\n{{options.cmds}}\n```\n# @agent repair\n```config\nprompt-files[]: {{prompt}}\n```\n");
+    project.write("stages/check-and-fix/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @exec format\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
+    let path = project.pipeline("# @use verify-implementation\n```config\ndefinition: check-and-fix\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nImplementation prompt\n# @use verify-address\n```config\ndefinition: check-and-fix\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nAddress prompt\n");
+    let expanded = project.parse(&path);
+    let stages = expanded["stages"].as_array().unwrap();
+    assert_eq!(
+        stages
+            .iter()
+            .map(|stage| stage["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "verify-implementation",
+            "verify",
+            "commit",
+            "verify-address",
+            "verify-2",
+            "commit-2"
+        ]
+    );
+    for (offset, prompt) in [(0, "Implementation prompt"), (3, "Address prompt")] {
+        assert_eq!(stages[offset]["options"]["cmds"], json!(["echo format"]));
+        assert_eq!(stages[offset + 1]["max-iterations"], 3);
+        assert_eq!(
+            stages[offset + 1]["body"][0]["options"]["cmds"],
+            json!(["{ make check\n} || exit $?\n{ make test\n} || exit $?"])
+        );
+        assert_eq!(
+            stages[offset + 1]["body"][1]["prompt"],
+            json!(["Shared prompt", "Caller prompt", prompt])
+        );
+        assert_eq!(
+            stages[offset + 2]["options"]["cmds"],
+            json!(["echo commit"])
+        );
+    }
+}
+
+#[test]
+fn wrapped_recipe_applies_call_model_and_boundary_artifacts() {
+    let project = Project::new();
+    project.write("stages/work/GREMLIN.md", "---\nmodel: cmd/header\n---\n# @exec first\n```run\ncat {brief}\n```\n# @exec last\n```run\nprintf done > {result}\n```\n");
+    let path = project.pipeline("# @use named\n```config\ndefinition: work\nmodel: cmd/caller\ninputs.brief: input.txt\noutputs.result: output.txt\n```\n");
+    let expanded = project.parse(&path);
+    let sequence = &expanded["stages"][0];
+    assert_eq!(sequence["type"], "sequence");
+    assert_eq!(sequence["name"], "named");
+    assert_eq!(sequence["model"], "cmd/caller");
+    assert_eq!(
+        sequence["body"][0]["interpolation"]["inputs"]["brief"],
+        "input.txt"
+    );
+    assert_eq!(
+        sequence["body"][1]["interpolation"]["outputs"]["result"],
+        "output.txt"
+    );
+}
+
+#[test]
+fn recipe_requirements_and_generated_names_preserve_typed_settings() {
+    let project = Project::new();
+    project.write("stages/work/GREMLIN.md", "---\nrequired-options[]: {{options.required}}\nmax-iterations: {{options.limit}}\n---\n# @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");
+    let path = project.pipeline("# @sequence\n## @exec first\n```run\ntrue\n```\n# @sequence\n## @exec second\n```run\ntrue\n```\n# @use sequence-2\n```config\ndefinition: work\noptions.required[]: limit\noptions.required[]: tool\noptions.limit: 4\noptions.tool: true\n```\n");
+    let expanded = project.parse(&path);
+    let stages = expanded["stages"].as_array().unwrap();
+    assert_eq!(
+        stages
+            .iter()
+            .map(|stage| stage["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["sequence", "sequence-3", "sequence-2"]
+    );
+    assert_eq!(stages[2]["max-iterations"], 4);
+    assert_eq!(stages[2]["body"][0]["model"], "cmd/true");
+}
+
+#[test]
+fn command_lists_stop_inside_redirected_subshells() {
+    let project = Project::new();
+    project.write("stages/check/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @exec check\n```run\n(\n{{options.cmds}}\n) > \"{log}\" 2>&1; rc=$?\nexit $rc\n```\n");
+    for (first, succeeds, expected) in [
+        ("true && false", false, ""),
+        ("echo first", true, "first\nsecond\n"),
+    ] {
+        let path = project.pipeline(&format!(
+            "# @use check\n```config\noptions.cmds[]: {first}\noptions.cmds[]: echo second\n```\n"
+        ));
+        let expanded = project.parse(&path);
+        let command = expanded["stages"][0]["options"]["cmds"][0]
+            .as_str()
+            .unwrap();
+        let log = project.overlay.join("command.log");
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(command.replace("{log}", log.to_str().unwrap()))
+            .status()
+            .unwrap();
+        assert_eq!(status.success(), succeeds);
+        assert_eq!(std::fs::read_to_string(log).unwrap(), expected);
+    }
+}
+
+#[test]
+fn nested_prompt_forwarding_preserves_literal_and_file_identity() {
+    let project = Project::new();
+    project.write("local/literal", "A different file");
+    project.write("local/file.md", "File prompt");
+    project.write("stages/outer/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @use inner\n```config\nprompt-files[]:   {{ prompt }}\n```\n");
+    project.write("stages/inner/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @agent worker\n```config\nprompt-files[]: {{prompt}}\n```\n");
+    let path = project.pipeline("# @use outer\n```config\nprompt-files[]: file.md\n```\nliteral\n");
+    let expanded = project.parse(&path);
+    assert_eq!(
+        expanded["stages"][0]["prompt"],
+        json!(["File prompt", "literal"])
+    );
+}
+
+#[test]
+fn recipe_prompt_lookup_prefers_launching_pipeline_then_recipe() {
+    let project = Project::new();
+    project.write("stages/work/default.md", "Recipe default");
+    project.write("stages/work/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @agent work\n```config\nprompt-files[]: default.md\n```\n");
+    let path = project.pipeline("# @use work\n");
+    assert_eq!(
+        project.parse(&path)["stages"][0]["prompt"],
+        json!(["Recipe default"])
+    );
+    project.write("local/default.md", "Pipeline override");
+    assert_eq!(
+        project.parse(&path)["stages"][0]["prompt"],
+        json!(["Pipeline override"])
+    );
+}
+
+#[test]
+fn use_and_include_resolve_separate_namespaces_and_wrap_parallel_includes() {
+    let project = Project::new();
+    project.write(
+        "stages/base/GREMLIN.md",
+        "---\n---\n# @exec recipe\n```run\necho recipe\n```\n",
+    );
+    project.write("base/GREMLIN.md", "---\nname: ignored-header\ntask-models.default: profile/nonexistent\nrequire-one-of[]: undeclared\n---\n# @exec one\n```run\necho one\n```\n# @exec two\n```run\necho two\n```\n");
+    let path = project.pipeline("# @use recipe-call\n```config\ndefinition: base\n```\n# @include base\n# @parallel together\n## @include base\n");
+    let expanded = project.parse(&path);
+    let stages = &expanded["stages"];
+    assert_eq!(
+        stages[0]["body"][0]["options"]["cmds"],
+        json!(["echo recipe"])
+    );
+    assert_eq!(stages[1]["name"], "one");
+    assert_eq!(stages[2]["name"], "two");
+    assert_eq!(stages[3]["body"][0]["type"], "sequence");
+    assert_eq!(stages[3]["body"][0]["name"], "base");
+    assert_eq!(stages[3]["body"][0]["body"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn nested_recipe_errors_report_source_and_each_call_site() {
+    let project = Project::new();
+    project.write("stages/outer/GREMLIN.md", "---\n---\n# @use inner\n");
+    project.write(
+        "stages/inner/GREMLIN.md",
+        "---\n---\n# @agent broken\n```config\nmodle: cmd/true\n```\nPrompt\n",
+    );
+    let path = project.pipeline("# @use outer\n");
+    let error = super::parse(&path, &project.overlay)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("stages/inner/GREMLIN.md:5: broken:"),
+        "{error}"
+    );
+    assert!(
+        error.contains("used from") && error.contains("stages/outer/GREMLIN.md:3"),
+        "{error}"
+    );
+    assert!(error.contains("local/GREMLIN.md:5"), "{error}");
+}
