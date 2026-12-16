@@ -478,10 +478,10 @@ Give important stages explicit names to keep their paths recognizable.
 
 | Kind | Purpose | Configuration |
 |---|---|---|
-| `agent` | Run a model with a prompt | `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `idle-timeout`, `done-check`, `capture-events` |
-| `exec` | Run shell commands | `inputs.*`, `outputs.*`, `options.*`, `timeout` |
+| `agent` | Run a model with a prompt | `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `idle-timeout`, `done-check`, `capture-events`, `skip-if-exists` |
+| `exec` | Run shell commands | `inputs.*`, `outputs.*`, `options.*`, `timeout`, `skip-if-exists` |
 | `sequence` | Run children in order, optionally repeatedly | `max-iterations`, `interval`, `skip-if-exists` |
-| `parallel` | Run children concurrently | `max-concurrent`, `cancel-on-error`, `error-policy` |
+| `parallel` | Run children concurrently | `max-concurrent`, `cancel-on-error`, `error-policy`, `skip-if-exists` |
 | `use` | Invoke a recipe | `definition`, `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `skip-if-exists` on wrapped recipes |
 | `include` | Splice another pipeline's stages | No config or body |
 

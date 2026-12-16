@@ -103,16 +103,10 @@ timeout: 900
 (make -j8 check && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
-## @sequence fix
+## @agent fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-
-### @agent
-
-```config
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
@@ -381,16 +375,10 @@ timeout: 900
 (make -j8 check && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
-## @sequence fix
+## @agent fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-
-### @agent
-
-```config
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md

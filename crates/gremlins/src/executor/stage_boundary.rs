@@ -173,6 +173,7 @@ mod tests {
             },
             model: None,
             task_models: None,
+            skip_if_exists: String::new(),
         }
     }
 

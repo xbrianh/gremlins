@@ -3,15 +3,10 @@ flatten-into-parent: true
 required-prompt: true
 ---
 
-# @sequence plan
+# @agent plan
 
 ```config
 skip-if-exists: artifact://plan.md
-```
-
-## @agent
-
-```config
 inputs.instructions: artifact://instructions.md?
 outputs.plan: artifact://plan.md
 idle-timeout: 600

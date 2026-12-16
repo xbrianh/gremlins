@@ -370,6 +370,7 @@ impl LandBuilder {
         };
         Ok((
             StageSpec::Exec {
+                skip_if_exists: String::new(),
                 stage,
                 model: self.model,
                 task_models: None,

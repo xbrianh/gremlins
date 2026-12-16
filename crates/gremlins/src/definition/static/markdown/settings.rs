@@ -62,6 +62,7 @@ const USE: &[(&str, Type)] = &[
     ("options.*[]", Type::Option),
 ];
 const AGENT: &[(&str, Type)] = &[
+    ("skip-if-exists", Type::String),
     ("prompt-files[]", Type::String),
     ("model", Type::String),
     ("task-models.*", Type::String),
@@ -74,6 +75,7 @@ const AGENT: &[(&str, Type)] = &[
     ("capture-events", Type::Boolean),
 ];
 const EXEC: &[(&str, Type)] = &[
+    ("skip-if-exists", Type::String),
     ("model", Type::String),
     ("task-models.*", Type::String),
     ("inputs.*", Type::String),
@@ -90,6 +92,7 @@ const SEQUENCE: &[(&str, Type)] = &[
     ("skip-if-exists", Type::String),
 ];
 const PARALLEL: &[(&str, Type)] = &[
+    ("skip-if-exists", Type::String),
     ("model", Type::String),
     ("task-models.*", Type::String),
     ("max-concurrent", Type::Integer),

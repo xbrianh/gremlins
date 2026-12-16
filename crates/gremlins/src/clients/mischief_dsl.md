@@ -149,13 +149,12 @@ a config key. There are no special inputs, outputs or options headings.
 | `idle-timeout`, `done-check`, `capture-events` | `agent` | Idle seconds, completion-check command, event capture |
 | `timeout` | `exec`, `land` | Timeout seconds |
 | `max-iterations`, `interval` | `sequence` | Pass limit (default 1), delay seconds |
-| `skip-if-exists` | `sequence`, wrapped `use` | Skip the entire sequence if this artifact URI already exists |
+| `skip-if-exists` | `agent`, `exec`, `sequence`, `parallel`, wrapped `use` | Skip the stage if this artifact URI already exists; repeating sequences check before and after each pass |
 | `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
 
 Built-in settings are direct keys, not `options.timeout` or
 `options.idle_timeout`. Unknown config keys are errors. Builder-only `landscape`
-is not exposed because it does not survive snapshots. Put a skip guard around
-non-sequence stages by wrapping them in a sequence.
+is not exposed because it does not survive snapshots.
 
 Documentation can live before the first marker, under composite markers after
 config, in whole-line settings comments, or in shell comments. It never reaches

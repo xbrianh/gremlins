@@ -51,7 +51,8 @@ Paths below are relative to `crates/gremlins/src/` unless explicitly local.
   return an empty slice from `body()`.
 - Every variant carries an optional model and optional task-model overrides,
   exposed by `model()` and `task_models()`.
-- `skip_if_exists()` is composite-only; leaf variants return an empty string.
+- `skip_if_exists()` exposes the artifact guard for every stage kind. Guarded
+  stages are conditional artifact producers.
 - `ParallelBuilder::build` in `builders/composite.rs` rejects direct parallel
   children and zero concurrency, fills child names, and validates group and
   child identifiers with `validate_child_names`.

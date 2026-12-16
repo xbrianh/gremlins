@@ -447,19 +447,23 @@ impl StaticDefinition {
         match stage {
             StageSpec::Agent {
                 stage,
+                skip_if_exists,
                 model,
                 task_models,
             } => ExecutorStage::Agent {
                 stage,
+                skip_if_exists,
                 model,
                 task_models,
             },
             StageSpec::Exec {
                 stage,
+                skip_if_exists,
                 model,
                 task_models,
             } => ExecutorStage::Exec {
                 stage,
+                skip_if_exists,
                 model,
                 task_models,
             },
@@ -868,6 +872,7 @@ mod tests {
     /// Build a minimal Agent StageSpec for use in test definitions.
     fn parsed_agent(name: &str) -> StageSpec {
         StageSpec::Agent {
+            skip_if_exists: String::new(),
             stage: Agent {
                 name: name.to_string(),
                 prompts: vec![],
@@ -885,6 +890,7 @@ mod tests {
     /// Build a minimal Exec StageSpec.
     fn parsed_exec(name: &str) -> StageSpec {
         StageSpec::Exec {
+            skip_if_exists: String::new(),
             stage: Exec {
                 name: name.to_string(),
                 options: std::collections::HashMap::new(),

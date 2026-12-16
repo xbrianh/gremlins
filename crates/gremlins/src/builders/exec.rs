@@ -31,6 +31,7 @@ use crate::stage_spec::node::StageSpec;
 #[derive(Debug, Clone)]
 pub struct ExecBuilder {
     name: String,
+    skip_if_exists: String,
     options: HashMap<String, serde_json::Value>,
     interpolation_map: HashMap<String, String>,
     outputs_map: HashMap<String, String>,
@@ -43,12 +44,19 @@ impl ExecBuilder {
     pub fn new(name: impl Into<String>) -> Self {
         ExecBuilder {
             name: name.into(),
+            skip_if_exists: String::new(),
             options: HashMap::new(),
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             model: None,
             task_models: None,
         }
+    }
+
+    /// Set the artifact guard.
+    pub fn skip_if_exists(mut self, uri: impl Into<String>) -> Self {
+        self.skip_if_exists = uri.into();
+        self
     }
 
     /// Set the stage name.
@@ -241,6 +249,7 @@ impl ExecBuilder {
             outputs_map: self.outputs_map,
         };
         Ok(StageSpec::Exec {
+            skip_if_exists: self.skip_if_exists,
             stage,
             model: self.model,
             task_models: self.task_models,

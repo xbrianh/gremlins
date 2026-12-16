@@ -261,6 +261,41 @@ async fn run_stage_scoped(
     emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
     emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
+    let runs_once = !matches!(stage, ExecutorStage::Sequence(seq) if seq.max_iterations > 1);
+    if runs_once && !stage.skip_if_exists().is_empty() {
+        let mut frame = resume_frame(gremlin, sequences.len())
+            .cloned()
+            .unwrap_or_else(|| cursor_frame(stage));
+        let admitted = frame["admitted"] == true
+            || frame.get("child").is_some()
+            || frame["child_index"].as_u64().is_some_and(|index| index > 0)
+            || frame["branches"]
+                .as_object()
+                .is_some_and(|branches| !branches.is_empty());
+        if !admitted {
+            if skip_guard_exists(
+                gremlin.state.store_ref(),
+                stage.skip_if_exists(),
+                &gremlin.loop_iter,
+            )
+            .await
+            {
+                emit_corr_event(
+                    &invocation.corr_id(),
+                    EventKind::info("skipped (artifact exists)"),
+                );
+                gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+                gremlin.resume_cursor = None;
+                return Ok(());
+            }
+            frame["admitted"] = true.into();
+            gremlin
+                .state
+                .store_ref()
+                .cursor_enter(&cursor_path, frame)?;
+        }
+    }
+
     let is_leaf = matches!(
         stage,
         ExecutorStage::Agent { .. } | ExecutorStage::Exec { .. }
@@ -398,21 +433,9 @@ async fn run_sequence(
             || frame["child_index"].as_u64().is_some_and(|index| index > 0)
     });
 
-    // Non-repeating: run children once.
+    // Non-repeating: run children once. Preparing each child persists the parent
+    // position and admission before dispatch, including on unguarded sequences.
     if max_iterations == 1 {
-        if !admitted
-            && !skip_guard.is_empty()
-            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &gremlin.loop_iter).await
-        {
-            emit_corr_event(
-                &invocation.corr_id(),
-                EventKind::info("skipped (artifact exists)"),
-            );
-            return Ok(());
-        }
-        if !admitted {
-            set_sequence_position(gremlin, node, sequences.len(), start_child, 1)?;
-        }
         for (index, child) in seq.stages.iter().enumerate().skip(start_child) {
             prepare_child_cursor(gremlin, node, sequences.len(), index, 1)?;
             Box::pin(run_stage_scoped(

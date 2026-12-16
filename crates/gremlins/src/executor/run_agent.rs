@@ -141,6 +141,7 @@ pub(crate) async fn run_agent_with_client(
         stage: agent,
         model: _stage_model,
         task_models: stage_task_models,
+        ..
     } = node
     else {
         unreachable!("run_agent is only called for agent stages")

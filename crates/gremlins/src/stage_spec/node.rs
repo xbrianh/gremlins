@@ -50,11 +50,13 @@ impl From<StageError> for SchemaError {
 pub enum StageSpec {
     Agent {
         stage: Agent,
+        skip_if_exists: String,
         model: Option<ModelURI>,
         task_models: Option<IndexMap<String, String>>,
     },
     Exec {
         stage: Exec,
+        skip_if_exists: String,
         model: Option<ModelURI>,
         task_models: Option<IndexMap<String, String>>,
     },
@@ -123,7 +125,9 @@ impl StageSpec {
     /// The artifact guard that makes the stage a conditional producer.
     pub fn skip_if_exists(&self) -> &str {
         match self {
-            StageSpec::Agent { .. } | StageSpec::Exec { .. } => "",
+            StageSpec::Agent { skip_if_exists, .. } | StageSpec::Exec { skip_if_exists, .. } => {
+                skip_if_exists
+            }
             StageSpec::Sequence { attrs, .. } | StageSpec::Parallel { attrs, .. } => {
                 &attrs.skip_if_exists
             }
@@ -269,14 +273,16 @@ impl StageSpec {
         match self {
             StageSpec::Agent {
                 stage,
+                skip_if_exists,
                 model,
                 task_models,
-            } => agent_to_json(stage, model, task_models),
+            } => agent_to_json(stage, skip_if_exists, model, task_models),
             StageSpec::Exec {
                 stage,
+                skip_if_exists,
                 model,
                 task_models,
-            } => exec_to_json(stage, model, task_models),
+            } => exec_to_json(stage, skip_if_exists, model, task_models),
             StageSpec::Sequence {
                 attrs,
                 max_iterations,
@@ -422,10 +428,12 @@ fn insert_task_models(m: &mut Map<String, Value>, task_models: &Option<IndexMap<
 
 fn agent_to_json(
     stage: &Agent,
+    skip_if_exists: &str,
     model: &Option<ModelURI>,
     task_models: &Option<IndexMap<String, String>>,
 ) -> Value {
     let mut m = Map::new();
+    insert_str_if_nonempty(&mut m, "skip_if_exists", skip_if_exists);
     m.insert("name".to_string(), Value::String(stage.name.clone()));
     m.insert("type".to_string(), Value::String("agent".to_string()));
     // prompt: omit if empty list (same as what the Markdown definition loader accepts)
@@ -460,10 +468,12 @@ fn agent_to_json(
 
 fn exec_to_json(
     stage: &Exec,
+    skip_if_exists: &str,
     model: &Option<ModelURI>,
     task_models: &Option<IndexMap<String, String>>,
 ) -> Value {
     let mut m = Map::new();
+    insert_str_if_nonempty(&mut m, "skip_if_exists", skip_if_exists);
     m.insert("name".to_string(), Value::String(stage.name.clone()));
     m.insert("type".to_string(), Value::String("exec".to_string()));
     insert_if_nonempty(&mut m, "options", options_to_json(&stage.options));
@@ -599,6 +609,7 @@ mod tests {
         outputs_map: HashMap<String, String>,
     ) -> StageSpec {
         StageSpec::Agent {
+            skip_if_exists: String::new(),
             stage: Agent {
                 name: name.to_string(),
                 prompts: Vec::new(),

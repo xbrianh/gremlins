@@ -30,15 +30,10 @@ options.poll_interval: 30
 ci_wait "{pr_url}" "{fix_head}" "{done}" "{status}" {startup_grace_secs} {poll_interval}
 ```
 
-## @sequence ci-failure-log
+## @exec ci-failure-log
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-### @exec
-
-```config
 inputs.pr_url: content("artifact://pr-url.txt")
 outputs.ci_log?: artifact://{loop_iter}/ci_failure.txt
 timeout: 120
@@ -48,28 +43,18 @@ timeout: 120
 ci_failure_log "{pr_url}" "{ci_log}"
 ```
 
-## @sequence fix
+## @agent fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-### @agent
-
-```config
 inputs.failure_output: content("artifact://{loop_iter}/ci_failure.txt")?
 prompt-files[]: {{prompt}}
 ```
 
-## @sequence push-fix
+## @exec push-fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-### @exec
-
-```config
 inputs.pr_branch: content("artifact://pr-branch.txt")
 ```
 
@@ -77,15 +62,10 @@ inputs.pr_branch: content("artifact://pr-branch.txt")
 ci_push_fix "{pr_branch}"
 ```
 
-## @sequence capture-head
+## @exec capture-head
 
 ```config
 skip-if-exists: artifact://fix-head
-```
-
-### @exec
-
-```config
 outputs.fix_head: artifact://fix-head
 ```
 

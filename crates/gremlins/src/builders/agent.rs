@@ -32,6 +32,7 @@ use crate::stage_spec::node::StageSpec;
 #[derive(Debug, Clone)]
 pub struct AgentBuilder {
     name: String,
+    skip_if_exists: String,
     prompts: Vec<String>,
     options: HashMap<String, serde_json::Value>,
     interpolation_map: HashMap<String, String>,
@@ -47,6 +48,7 @@ impl AgentBuilder {
     pub fn new(name: impl Into<String>) -> Self {
         AgentBuilder {
             name: name.into(),
+            skip_if_exists: String::new(),
             prompts: Vec::new(),
             options: HashMap::new(),
             interpolation_map: HashMap::new(),
@@ -56,6 +58,12 @@ impl AgentBuilder {
             landscape: true,
             done_check: None,
         }
+    }
+
+    /// Set the artifact guard.
+    pub fn skip_if_exists(mut self, uri: impl Into<String>) -> Self {
+        self.skip_if_exists = uri.into();
+        self
     }
 
     /// Set the stage name.
@@ -282,6 +290,7 @@ impl AgentBuilder {
             done_check: self.done_check,
         };
         Ok(StageSpec::Agent {
+            skip_if_exists: self.skip_if_exists,
             stage,
             model: self.model,
             task_models: self.task_models,

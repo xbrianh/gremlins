@@ -29,15 +29,10 @@ if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi
 true
 ```
 
-## @sequence fix
+## @agent fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-### @agent
-
-```config
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
 prompt-files[]: {{prompt}}
 ```

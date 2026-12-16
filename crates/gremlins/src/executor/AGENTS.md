@@ -64,7 +64,10 @@ below, not bus events or inferred status.
 `run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,
 `Exec` → `run_exec`, `Sequence` → `run_sequence`, `Parallel` →
 `run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) and
-`skip_if_exists` guards are sequence-level concerns, not leaf concerns.
+`skip_if_exists` guards apply to agent, exec, parallel, and sequence stages.
+Dispatch admits once-only stages durably before work; resumed admitted stages
+continue without rechecking their guard. Repeating sequences check their guard
+before and after each pass.
 
 Client resolution lives in the narrow `model_resolution.rs::resolve_client_with_context`
 helper (using `resolve_model_spec`); `Gremlin::resolve_client` in `gremlin.rs`

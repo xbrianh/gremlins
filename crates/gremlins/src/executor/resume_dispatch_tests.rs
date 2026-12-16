@@ -344,6 +344,94 @@ async fn guard_at_fresh_cursor_frame_skips_but_pending_child_continues(iteration
 }
 
 #[tokio::test]
+async fn once_only_guards_distinguish_fresh_entered_and_admitted_frames() {
+    use crate::builders::{agent::AgentBuilder, composite::ParallelBuilder};
+    use crate::events::EventKind;
+    use crate::test_support::Subscription;
+
+    let guard = "artifact://guard.txt";
+    for kind in ["agent", "exec", "parallel"] {
+        for (exists, admission, runs) in [
+            (false, "fresh", true),
+            (true, "fresh", false),
+            (true, "entered", false),
+            (true, "admitted", true),
+            (true, "branches", true),
+        ] {
+            if admission == "branches" && kind != "parallel" {
+                continue;
+            }
+            let stage = match kind {
+                "agent" => AgentBuilder::new("guarded")
+                    .prompt("hello")
+                    .skip_if_exists(guard)
+                    .build()
+                    .unwrap(),
+                "exec" => ExecBuilder::new("guarded")
+                    .cmd("true")
+                    .skip_if_exists(guard)
+                    .build()
+                    .unwrap(),
+                _ => ParallelBuilder::new("guarded")
+                    .skip_if_exists(guard)
+                    .stage(exec("child", "true"))
+                    .build()
+                    .unwrap(),
+            };
+            let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).random_id().build();
+            if exists {
+                gremlin
+                    .state
+                    .write_into_registry(
+                        &crate::artifacts::uri::Uri::parse(guard).unwrap(),
+                        "present",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let stage = next(&mut gremlin).await;
+            if admission != "fresh" {
+                let mut frame = cursor_frame(&stage);
+                frame["admitted"] = (admission == "admitted").into();
+                if admission == "branches" {
+                    frame["branches"] =
+                        json!({"child": {"name": "child", "type": "branch", "done": false}});
+                }
+                gremlin
+                    .state
+                    .store_ref()
+                    .cursor_enter(&[], frame.clone())
+                    .unwrap();
+                gremlin.resume_cursor = Some(frame);
+            }
+            let mut subscription = Subscription::for_run(&gremlin);
+            run_stage(&stage, &mut gremlin).await.unwrap();
+            let events = subscription.drain();
+            let has_log = |text: &str| {
+                events.iter().any(
+                    |event| matches!(event.kind(), EventKind::LogLine { line, .. } if line == text),
+                )
+            };
+            assert_eq!(
+                has_log("skipped (artifact exists)"),
+                !runs,
+                "{kind}: {admission:?}"
+            );
+            match kind {
+                "agent" => assert_eq!(has_log("agent: preparing"), runs),
+                "exec" => assert_eq!(has_log("exec: preparing"), runs),
+                _ => assert_eq!(
+                    snapshot(&gremlin.state.state_dir())["cursor"]["branches"]["child"]["done"]
+                        == true,
+                    runs
+                ),
+            }
+            assert_eq!(snapshot(&gremlin.state.state_dir())["cursor"]["done"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn single_sequence_fresh_cursor_frame_still_checks_guard() {
     guard_at_fresh_cursor_frame_skips_but_pending_child_continues(1).await;
 }

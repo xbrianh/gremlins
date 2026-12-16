@@ -265,6 +265,7 @@ impl GremlinDefinition for ChatDefinition {
         };
 
         Ok(ExecutorStage::Agent {
+            skip_if_exists: String::new(),
             stage: agent,
             model: Some(model),
             task_models,

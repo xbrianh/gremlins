@@ -530,7 +530,6 @@ async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
 }
 #[tokio::test]
 async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
-    // Leaves have no skip guard; the smallest supported guard is a sequence.
     let stages = [guarded("guarded", "skipped"), exec("sibling", "true")];
     let mut fx = Fixture::with_ready(sequence(OUTER, stages)).await;
     let [mut skipped, mut sibling] = fx.subscriptions(["outer.guarded.skipped", "outer.sibling"]);

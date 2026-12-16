@@ -32,6 +32,7 @@ pub(crate) async fn run_exec(
         stage: exec,
         model: _stage_model,
         task_models: _task_models,
+        ..
     } = node
     else {
         unreachable!("run_exec is only called for exec stages")
