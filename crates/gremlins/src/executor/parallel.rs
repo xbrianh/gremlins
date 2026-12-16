@@ -515,7 +515,8 @@ pub(crate) async fn run_parallel(
                     Ok(child)
                 }
                 .await;
-                let child = prepared?;
+                let mut child = prepared?;
+                child.loop_iter = gremlin.loop_iter.clone();
                 if completed
                     || (child.is_finished() && child.exit_code() == Some(0))
                     || child

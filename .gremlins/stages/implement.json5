@@ -8,7 +8,7 @@
       interpolation: {
         inputs: {
           original: 'artifact://{{options.artifact_ns | default("")}}plan.md',
-          retry: 'content("artifact://{prev_loop_iter}/retry-plan.md")?',
+          retry: 'content("artifact://{loop_iter@0-1}/retry-plan.md")?',
         },
         outputs: { selected: "artifact://{loop_iter}/implementation-plan.md" },
       },

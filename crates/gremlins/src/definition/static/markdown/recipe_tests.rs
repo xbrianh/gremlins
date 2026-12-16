@@ -81,6 +81,43 @@ fn nested_flattened_recipes_expand_commands_names_limits_and_prompts() {
 }
 
 #[test]
+fn loop_references_keep_caller_binding_across_recipes() {
+    let project = Project::new();
+    project.write("stages/forward/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @use worker\n```config\noptions.previous: {{options.previous}}\noptions.again: {{options.previous}}\noptions.count: {{options.count | default(3)}}\n```\n");
+    project.write("stages/worker/GREMLIN.md", "---\nmax-iterations: {{options.count}}\n---\n# @exec read\n```config\ninputs.previous: {{options.previous}}\ninputs.again: {{options.again}}\ninputs.repeated: {{options.previous}}\ninputs.literal: literal-{__gremlins_loop_ref_0}\noutputs.current: artifact://{loop_iter}/current\n```\n```run\necho {previous} {again} {repeated} {literal} {current} {{options.previous}} {__gremlins_loop_ref_0}\n```\n");
+    for (count, depth) in [(1, 0), (3, 1)] {
+        let path = project.pipeline(&format!("# @sequence outer\n```config\nmax-iterations: 4\n```\n## @use forward\n```config\noptions.count: {count}\noptions.previous: artifact://{{loop_iter - 1}}/previous?fallback\n```\n"));
+        let expanded = project.parse(&path);
+        let wrapper = &expanded["stages"][0]["body"][0];
+        assert_eq!(wrapper["max-iterations"], count);
+        let reader = &wrapper["body"][0];
+        for key in ["previous", "again", "repeated"] {
+            assert_eq!(
+                reader["interpolation"]["inputs"][key],
+                format!("artifact://{{loop_iter@{depth}-1}}/previous?fallback")
+            );
+        }
+        assert_eq!(
+            reader["interpolation"]["inputs"]["literal"],
+            "literal-{__gremlins_loop_ref_0}"
+        );
+        assert_eq!(
+            reader["interpolation"]["outputs"]["current"],
+            "artifact://{loop_iter@0-0}/current"
+        );
+        assert_eq!(reader["options"]["cmds"], json!(["echo {previous} {again} {repeated} {literal} {current} artifact://{loop_iter - 1}/previous?fallback {__gremlins_loop_ref_0}"]));
+    }
+    let path = project.pipeline(
+        "# @use forward\n```config\noptions.previous: artifact://{loop_iter - 1}/previous?\n```\n",
+    );
+    let expanded = project.parse(&path);
+    assert_eq!(
+        expanded["stages"][0]["body"][0]["interpolation"]["inputs"]["previous"],
+        "artifact://{loop_iter@1-1}/previous?"
+    );
+}
+
+#[test]
 fn wrapped_recipe_applies_call_model_and_boundary_artifacts() {
     let project = Project::new();
     project.write("stages/work/GREMLIN.md", "---\nmodel: cmd/header\n---\n# @exec first\n```run\ncat {brief}\n```\n# @exec last\n```run\nprintf done > {result}\n```\n");

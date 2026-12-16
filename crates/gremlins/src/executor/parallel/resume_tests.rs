@@ -193,7 +193,10 @@ async fn regression(nested: bool) {
             child_id.push_str(".inner.1.leaf");
         }
         let child = Gremlin::from(&child_id).unwrap();
-        format!("artifact://{}/1/{name}.txt", child.cwd().display())
+        format!(
+            "artifact://{}/1~rounds~{ordinal}/{name}.txt",
+            child.cwd().display()
+        )
     };
     for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
         assert_eq!(

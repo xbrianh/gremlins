@@ -1,6 +1,7 @@
 //! Line-based Markdown definitions, parsed into source nodes before translation.
 mod blocks;
 mod expansion;
+mod loop_refs;
 mod placeholders;
 mod settings;
 mod translate;

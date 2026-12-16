@@ -7,6 +7,8 @@ use thiserror::Error;
 use crate::executor::state::{MissingArtifact, StateStore};
 use crate::executor::vars;
 
+use super::loop_refs::replace_loop_references;
+
 /// Check whether a raw interpolation value is a `content("...")` expression.
 pub(crate) fn is_content_interpolation(raw: &str) -> bool {
     CONTENT_RE.is_match(raw.trim_end().trim_end_matches('?'))
@@ -61,18 +63,6 @@ pub enum ResolveError {
     Other(Box<dyn std::error::Error>),
 }
 
-/// Repeating sequences append `~name~iteration[~attempt]` to the parent scope.
-fn previous_loop_iter(scope: &str) -> Option<String> {
-    let (prefix, last) = scope.rsplit_once('~')?;
-    let (parent, iteration, suffix) = if let Ok(iteration) = last.parse::<u32>() {
-        (prefix, iteration, String::new())
-    } else {
-        let (parent, iteration) = prefix.rsplit_once('~')?;
-        (parent, iteration.parse().ok()?, format!("~{last}"))
-    };
-    (iteration > 1).then(|| format!("{parent}~{}{suffix}", iteration - 1))
-}
-
 pub async fn resolve_interpolation_map(
     artifacts: &(impl StateStore + ?Sized),
     interpolation_map: &HashMap<String, String>,
@@ -85,20 +75,14 @@ pub async fn resolve_interpolation_map(
         let raw_clean = trimmed.trim_end_matches('?');
 
         if let Some(caps) = CONTENT_RE.captures(raw_clean) {
-            let mut uri_str = caps.get(1).unwrap().as_str().to_string();
-            if !loop_iter.is_empty() {
-                uri_str = uri_str.replace("{loop_iter}", loop_iter);
-            }
-            if uri_str.contains("{prev_loop_iter}") {
-                let Some(previous) = previous_loop_iter(loop_iter) else {
-                    if optional {
-                        result.insert(var.clone(), String::new());
-                        continue;
-                    }
-                    return Err(ResolveError::MissingArtifact(uri_str));
-                };
-                uri_str = uri_str.replace("{prev_loop_iter}", &previous);
-            }
+            let raw_uri = caps.get(1).unwrap().as_str();
+            let Some(uri_str) = replace_loop_references(raw_uri, loop_iter) else {
+                if optional {
+                    result.insert(var.clone(), String::new());
+                    continue;
+                }
+                return Err(ResolveError::MissingArtifact(raw_uri.to_owned()));
+            };
             let json_path = caps.get(2).map(|m| m.as_str());
             let content_raw = caps.get(3).is_some() || caps.get(4).is_some();
 
@@ -150,10 +134,13 @@ pub async fn resolve_interpolation_map(
         } else {
             (raw, None)
         };
-        let mut key = key.to_string();
-        if !loop_iter.is_empty() {
-            key = key.replace("{loop_iter}", loop_iter);
-        }
+        let Some(key) = replace_loop_references(key, loop_iter) else {
+            if let Some(default) = default {
+                result.insert(var.clone(), default.to_owned());
+                continue;
+            }
+            return Err(ResolveError::MissingArtifact(key.to_owned()));
+        };
         match artifacts.data_uri(&key).await {
             Ok(val) => {
                 log::debug!("resolve: {var:?} = {key:?} -> {} bytes", val.len());
@@ -192,10 +179,8 @@ pub(crate) async fn collect_checkout_keys(
     for raw in outputs_map.values().chain(filepath_map.values()) {
         let resolved = vars::substitute_vars(raw, &str_opts, &uri_subs, framework_subs);
         let resolved = resolved.split('?').next().unwrap_or("");
-        let resolved = if loop_iter.is_empty() {
-            resolved.to_string()
-        } else {
-            resolved.replace("{loop_iter}", loop_iter)
+        let Some(resolved) = replace_loop_references(resolved, loop_iter) else {
+            continue;
         };
         if resolved.starts_with("artifact://") {
             keys.push(resolved);
@@ -302,18 +287,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_keys_resolve_loop_depth() {
+        let (_tmp, reg) = setup_registry();
+        let inputs = HashMap::from([(
+            "outer".to_owned(),
+            "artifact://{loop_iter@1-1}/input".to_owned(),
+        )]);
+        let outputs = HashMap::from([(
+            "out".to_owned(),
+            "artifact://{loop_iter@0-0}/output".to_owned(),
+        )]);
+        let mut keys = unwrap_result(
+            collect_checkout_keys(
+                &reg,
+                &inputs,
+                &outputs,
+                &HashMap::new(),
+                "1~outer~4~inner~3",
+                &HashMap::new(),
+            )
+            .await,
+        );
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "artifact://1~outer~3/input",
+                "artifact://1~outer~4~inner~3/output"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_scope_uses_optional_fallbacks_for_bare_loop_references() {
+        let (_tmp, reg) = setup_registry();
+        // A literal unresolved token must not accidentally bind an artifact.
+        register_file(&reg, "{loop_iter}/note", "unexpected").await;
+        let map = HashMap::from([
+            (
+                "content".to_owned(),
+                r#"content("artifact://{loop_iter}/note")?"#.to_owned(),
+            ),
+            (
+                "path".to_owned(),
+                "artifact://{loop_iter}/note?fallback".to_owned(),
+            ),
+        ]);
+        let inputs = unwrap_result(resolve_interpolation_map(&reg, &map, "").await);
+        assert_eq!(inputs["content"], "");
+        assert_eq!(inputs["path"], "fallback");
+    }
+
+    #[tokio::test]
     async fn retry_reads_previous_iteration_feedback() {
         let (_tmp, reg) = setup_registry();
-        let first = "1~outer~4~attempt~implement~1~attempt";
+        let first = "1~outer~4~implement~1";
         register_file(&reg, &format!("{first}/verdict"), "RETRY").await;
         let map = HashMap::from([(
             "feedback".to_owned(),
-            r#"content("artifact://{prev_loop_iter}/verdict")?"#.to_owned(),
+            r#"content("artifact://{loop_iter@0-1}/verdict")?"#.to_owned(),
         )]);
-        for (scope, expected) in [
-            (first, ""),
-            ("1~outer~4~attempt~implement~2~attempt", "RETRY"),
-        ] {
+        for (scope, expected) in [(first, ""), ("1~outer~4~implement~2", "RETRY")] {
             let inputs = unwrap_result(resolve_interpolation_map(&reg, &map, scope).await);
             assert_eq!(inputs["feedback"], expected);
         }

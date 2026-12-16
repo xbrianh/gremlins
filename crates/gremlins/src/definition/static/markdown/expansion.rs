@@ -136,8 +136,14 @@ impl Translator {
             },
         );
         self.stack.push(target.clone());
+        self.references.calls.push(format!(
+            " (used from {}:{})",
+            call_path.display(),
+            block.line
+        ));
         let result = self.expand_file(&target, &name, block, &call, include, parallel);
         self.stack.pop();
+        self.references.calls.pop();
         self.file = previous;
         result.map_err(|failure| {
             SchemaError::Generic(format!(
@@ -160,6 +166,7 @@ impl Translator {
         let (_, header_text, document) = super::read_source(target)?;
         let mut wrapper = Map::new();
         let mut flattened = false;
+        let mut entered_loop = false;
         // Includes consume only the body: even malformed or unresolved header settings
         // must not be interpreted in the caller's context.
         if !include {
@@ -300,7 +307,12 @@ impl Translator {
                 });
             }
             self.header(common)?;
-            for entry in header {
+            if let Some(entry) = header.iter().find(|entry| entry.key == "max-iterations") {
+                wrapper.insert("max-iterations".into(), entry.value.clone());
+            }
+            entered_loop = self.enter_loop(&mut wrapper);
+            for mut entry in header {
+                self.bind_setting(&mut entry, "")?;
                 match entry.key.as_str() {
                     "name" if entry.value.as_str() != Some(name) => {
                         return Err(error(
@@ -396,6 +408,9 @@ impl Translator {
                     }
                 }
             }
+        }
+        if entered_loop {
+            self.references.scope.pop();
         }
         if (!include && !flattened) || (parallel && stages.len() > 1) {
             wrapper.insert("type".into(), json!("sequence"));

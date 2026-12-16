@@ -22,6 +22,7 @@ pub(super) struct Translator {
     pub(super) overlay: PathBuf,
     pub(super) stack: Vec<PathBuf>,
     prompts: HashMap<PathBuf, String>,
+    pub(super) references: super::loop_refs::References,
 }
 
 impl std::ops::Deref for Translator {
@@ -56,6 +57,7 @@ pub(super) fn translate(
         overlay: overlay.to_path_buf(),
         stack: vec![absolute.to_path_buf()],
         prompts: HashMap::new(),
+        references: Default::default(),
     };
     let mut root = translator.header(header)?;
     let mut stages = Vec::new();
@@ -91,7 +93,9 @@ pub(super) fn translate(
     final_names(&mut stages);
     root.insert("stages".into(), Value::Array(stages));
     root.insert("__gremlins_expanded__".into(), Value::Bool(true));
-    Ok(Value::Object(root))
+    let mut root = Value::Object(root);
+    translator.references.finalize(&mut root)?;
+    Ok(root)
 }
 
 impl Translator {
@@ -305,20 +309,31 @@ impl Translator {
         }
         let mut content: Vec<_> = block.content.iter().collect();
         let mut prompts = Vec::new();
+        let mut entered_loop = false;
         if let Some(index) = content.iter().position(|node| !blank(node)) {
             if let Content::Fence {
                 label, text, line, ..
             } = content[index]
             {
                 if label == "config" {
-                    for setting in settings::parse_with_context(
+                    let entries = settings::parse_with_context(
                         &self.substitute(text),
                         line + 1,
                         &block.kind,
                         &self.path,
                         stage,
                         self.context.as_ref(),
-                    )? {
+                    )?;
+                    if block.kind == "sequence" {
+                        if let Some(setting) =
+                            entries.iter().find(|entry| entry.key == "max-iterations")
+                        {
+                            value.insert("max-iterations".into(), setting.value.clone());
+                        }
+                        entered_loop = self.enter_loop(&mut value);
+                    }
+                    for mut setting in entries {
+                        self.bind_setting(&mut setting, stage)?;
                         if setting.key == "prompt-files[]" {
                             if let Some(literals) = setting
                                 .value
@@ -474,6 +489,9 @@ impl Translator {
                     ));
                 }
             }
+        }
+        if entered_loop {
+            self.references.scope.pop();
         }
         Ok(Value::Object(value))
     }

@@ -331,6 +331,7 @@ impl StageSpec {
         StageNode {
             name: self.name().to_string(),
             stage_type: self.stage_type().to_string(),
+            is_loop: matches!(self, StageSpec::Sequence { max_iterations, .. } if *max_iterations > 1),
             outputs_map,
             interpolation_map,
             skip_if_exists: self.skip_if_exists().to_string(),
@@ -609,6 +610,24 @@ mod tests {
             },
             model: None,
             task_models: None,
+        }
+    }
+
+    #[test]
+    fn stage_node_is_loop_for_repeating_sequences() {
+        let leaf = agent_spec("child", HashMap::new(), HashMap::new());
+
+        for max_iterations in [2, u32::MAX] {
+            let spec = StageSpec::Sequence {
+                attrs: StageAttrs::new("wrap".to_string()),
+                max_iterations,
+                interval: None,
+                model: None,
+                task_models: None,
+                body: vec![leaf.clone()],
+            };
+            let node = spec.to_stage_node();
+            assert!(node.is_loop);
         }
     }
 

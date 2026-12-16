@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::artifacts::loop_refs::LOOP_REFERENCE_RE;
 use crate::schemas::error::SchemaError;
 
 /// A flattened stage descriptor used for name-filling.
@@ -13,6 +14,7 @@ pub struct StageEntry {
 pub(crate) struct StageNode {
     pub name: String,
     pub stage_type: String,
+    pub is_loop: bool,
     pub outputs_map: HashMap<String, String>,
     pub interpolation_map: HashMap<String, String>,
     pub skip_if_exists: String,
@@ -232,14 +234,68 @@ pub(crate) fn check_unresolved_consumers_with_inputs(
         }
     }
 
-    check_consumers_inner(stages, &mut produced, false)?;
+    produced = produced
+        .into_iter()
+        .filter_map(|uri| canonical_artifact(&uri, &[]))
+        .collect();
+    check_consumers_inner(
+        stages,
+        &mut produced,
+        false,
+        &[],
+        &[],
+        !inherited_inputs.is_empty(),
+    )?;
     Ok(())
+}
+
+/// Symbolic scope keys retain loop identity, not the reference's relative depth.
+fn canonical_artifact(uri: &str, loops: &[Vec<usize>]) -> Option<String> {
+    let mut result = String::new();
+    let mut end = 0;
+    for caps in LOOP_REFERENCE_RE.captures_iter(uri) {
+        let matched = caps.get(0)?;
+        result.push_str(&uri[end..matched.start()]);
+        let depth = caps
+            .get(1)
+            .map_or(Some(0), |v| v.as_str().parse::<usize>().ok())?;
+        let offset = caps
+            .get(2)
+            .map_or(Some(0), |v| v.as_str().parse::<u64>().ok())?;
+        if depth == loops.len() && offset == 0 {
+            // A caller outside all loops keeps the root scope even when its
+            // setting lands inside one or more recipe loops.
+            result.push('1');
+        } else {
+            let selected = loops.len().checked_sub(depth.checked_add(1)?)?;
+            let identity = loops[selected]
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            result.push_str(&format!("{{loop:{identity}-{offset}}}"));
+        }
+        end = matched.end();
+    }
+    result.push_str(&uri[end..]);
+    Some(result)
+}
+
+fn references_enclosing_scope(uri: &str, loop_count: usize) -> bool {
+    LOOP_REFERENCE_RE.captures_iter(uri).any(|caps| {
+        caps.get(1)
+            .map_or(Some(0), |v| v.as_str().parse::<usize>().ok())
+            .is_none_or(|depth| depth >= loop_count)
+    })
 }
 
 fn check_consumers_inner(
     stages: &[StageNode],
     produced: &mut HashSet<String>,
     is_parallel_child: bool,
+    path: &[usize],
+    loops: &[Vec<usize>],
+    inherited: bool,
 ) -> Result<(), SchemaError> {
     let base_produced = if is_parallel_child {
         // Each parallel child sees only the pre-parallel produced set
@@ -248,7 +304,13 @@ fn check_consumers_inner(
         HashSet::new() // unused — sequential children share produced
     };
 
-    for stage in stages {
+    for (index, stage) in stages.iter().enumerate() {
+        let mut stage_path = path.to_vec();
+        stage_path.push(index);
+        let mut child_loops = loops.to_vec();
+        if stage.is_loop {
+            child_loops.push(stage_path.clone());
+        }
         let check_set = if is_parallel_child {
             &base_produced
         } else {
@@ -261,7 +323,15 @@ fn check_consumers_inner(
                 if optional {
                     continue;
                 }
-                if !check_set.contains(&uri) {
+                let canonical = canonical_artifact(&uri, loops);
+                if inherited && references_enclosing_scope(&uri, loops.len()) {
+                    // A child snapshot omits its enclosing runtime loops.
+                    continue;
+                }
+                if canonical
+                    .as_ref()
+                    .is_none_or(|uri| !check_set.contains(uri))
+                {
                     return Err(SchemaError::UnresolvedArtifactConsumer {
                         stage: stage.name.clone(),
                         uri,
@@ -293,7 +363,9 @@ fn check_consumers_inner(
 
         // Add to the shared produced set (needed for sequential siblings)
         for uri in &stage_outputs {
-            produced.insert(uri.clone());
+            if let Some(uri) = canonical_artifact(uri, loops) {
+                produced.insert(uri);
+            }
         }
 
         // Recurse into body children.
@@ -307,9 +379,18 @@ fn check_consumers_inner(
             if is_parallel_child {
                 let mut child_produced = base_produced.clone();
                 for uri in &stage_outputs {
-                    child_produced.insert(uri.clone());
+                    if let Some(uri) = canonical_artifact(uri, loops) {
+                        child_produced.insert(uri);
+                    }
                 }
-                check_consumers_inner(&stage.body, &mut child_produced, is_parallel)?;
+                check_consumers_inner(
+                    &stage.body,
+                    &mut child_produced,
+                    is_parallel,
+                    &stage_path,
+                    &child_loops,
+                    inherited,
+                )?;
                 // Propagate outputs discovered in the child subtree up to parent.
                 for uri in &child_produced {
                     if !base_produced.contains(uri) {
@@ -317,7 +398,14 @@ fn check_consumers_inner(
                     }
                 }
             } else {
-                check_consumers_inner(&stage.body, produced, is_parallel)?;
+                check_consumers_inner(
+                    &stage.body,
+                    produced,
+                    is_parallel,
+                    &stage_path,
+                    &child_loops,
+                    inherited,
+                )?;
             }
         }
     }
@@ -370,12 +458,34 @@ mod tests {
         assert_eq!(stages[0].name.as_deref(), Some("custom"));
     }
 
+    #[test]
+    fn nested_loop_consumes_outer_identity() {
+        let producer = stage_with_bind(
+            "produce",
+            "exec",
+            HashMap::from([("out".into(), "artifact://{loop_iter}/x".into())]),
+        );
+        let consumer = stage_with_interp(
+            "consume",
+            "exec",
+            HashMap::from([("in".into(), "artifact://{loop_iter@1-0}/x".into())]),
+        );
+        let mut inner = stage_node("inner", "sequence");
+        inner.is_loop = true;
+        inner.body = vec![consumer];
+        let mut outer = stage_node("outer", "sequence");
+        outer.is_loop = true;
+        outer.body = vec![producer, inner];
+        check_unresolved_consumers(&[outer], &[], &HashMap::new()).unwrap();
+    }
+
     // --- StageNode helpers ---
 
     fn stage_node(name: &str, stage_type: &str) -> StageNode {
         StageNode {
             name: name.to_string(),
             stage_type: stage_type.to_string(),
+            is_loop: false,
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
@@ -478,6 +588,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -505,6 +616,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -714,6 +826,7 @@ mod tests {
                 outputs_map: HashMap::new(),
                 interpolation_map: HashMap::new(),
                 skip_if_exists: String::new(),
+                is_loop: false,
                 body: vec![
                     stage_with_bind(
                         "c1",
@@ -749,6 +862,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -762,12 +876,14 @@ mod tests {
                     outputs_map: HashMap::new(),
                     interpolation_map: HashMap::new(),
                     skip_if_exists: String::new(),
+                    is_loop: false,
                     body: vec![StageNode {
                         name: "nested-par".to_string(),
                         stage_type: "parallel".to_string(),
                         outputs_map: HashMap::new(),
                         interpolation_map: HashMap::new(),
                         skip_if_exists: String::new(),
+                        is_loop: false,
                         body: vec![stage_with_interp(
                             "nc1",
                             "agent",
@@ -797,6 +913,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -859,6 +976,7 @@ mod tests {
                 outputs_map: HashMap::new(),
                 interpolation_map: HashMap::new(),
                 skip_if_exists: String::new(),
+                is_loop: false,
                 body: vec![stage_with_bind(
                     "c1",
                     "agent",
@@ -892,6 +1010,7 @@ mod tests {
                 outputs_map: HashMap::new(),
                 interpolation_map: HashMap::new(),
                 skip_if_exists: String::new(),
+                is_loop: false,
                 body: vec![
                     StageNode {
                         name: "seq".to_string(),
@@ -899,6 +1018,7 @@ mod tests {
                         outputs_map: HashMap::new(),
                         interpolation_map: HashMap::new(),
                         skip_if_exists: String::new(),
+                        is_loop: false,
                         body: vec![stage_with_bind(
                             "nested-agent",
                             "agent",

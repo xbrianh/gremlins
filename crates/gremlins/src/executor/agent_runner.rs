@@ -5,6 +5,7 @@ use crate::stage_spec::done_check::DoneOutput;
 
 use thiserror::Error;
 
+use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::definition::Agent;
@@ -162,11 +163,14 @@ pub async fn prepare_agent(
                 detail: format!("multiple outputs resolve to the same key {key:?}"),
             });
         }
-        let mut uri_str =
+        let uri_str =
             vars::substitute_vars(raw_uri_str, &str_opts, &interpolation_map, framework_subs);
-        if !loop_iter.is_empty() {
-            uri_str = uri_str.replace("{loop_iter}", loop_iter);
-        }
+        let uri_str = replace_loop_references(&uri_str, loop_iter).ok_or_else(|| {
+            AgentError::Generic {
+                name: name.clone(),
+                detail: format!("output {key:?}: loop reference in {uri_str:?} has no pass in scope {loop_iter:?}"),
+            }
+        })?;
         let uri = Uri::parse(&uri_str).map_err(|e| AgentError::Generic {
             name: name.clone(),
             detail: e.to_string(),
@@ -463,6 +467,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prepare_shared_loop_references_in_bind_uri() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = make_state_store(ensure_artifact_dir(&tmp));
+        let mut agent = Agent {
+            name: "loop-output".to_string(),
+            prompts: vec!["{out}".to_string()],
+            options: HashMap::new(),
+            interpolation_map: HashMap::new(),
+            outputs_map: HashMap::new(),
+            landscape: true,
+            done_check: None,
+        };
+        for (reference, scope, expected) in [
+            ("{loop_iter@0-0}", "1~outer~3~inner~2", "1~outer~3~inner~2"),
+            ("{loop_iter@1-0}", "1~outer~3~inner~2", "1~outer~3"),
+        ] {
+            agent.outputs_map =
+                HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
+            let prepared = prepare_agent(&agent, &store, &store, scope, &HashMap::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                prepared.output_uris[0].1,
+                format!("artifact://{expected}/out.txt")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_prepare_loop_iter_in_bind_uri() {
         let tmp = tempfile::TempDir::new().unwrap();
         let ad = ensure_artifact_dir(&tmp);
@@ -480,10 +513,10 @@ mod tests {
             done_check: None,
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "my-agent~3", &fw)
+        let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~3", &fw)
             .await
             .unwrap();
-        assert_eq!(prepared.output_uris[0].1, "artifact://my-agent~3/out.txt");
+        assert_eq!(prepared.output_uris[0].1, "artifact://1~my-agent~3/out.txt");
     }
 
     #[tokio::test]
@@ -492,7 +525,7 @@ mod tests {
         let ad = ensure_artifact_dir(&tmp);
         let store = make_state_store(ad.clone());
         // Pre-register the artifact that content() will look up
-        let plan_uri = Uri::parse("artifact://my-agent~2/plan.md").unwrap();
+        let plan_uri = Uri::parse("artifact://1~my-agent~2/plan.md").unwrap();
         store
             .write_into_registry(&plan_uri, "# Plan")
             .await
@@ -511,7 +544,7 @@ mod tests {
             done_check: None,
         };
         let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "my-agent~2", &fw)
+        let prepared = prepare_agent(&agent, &store, &store, "1~my-agent~2", &fw)
             .await
             .unwrap();
         assert!(prepared.prompt.contains("Plan: # Plan"));
