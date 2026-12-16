@@ -3192,7 +3192,16 @@ fn attempt_of(data: &Map<String, Value>) -> String {
 }
 
 fn validate_blob_name(name: &str) -> Result<(), StateError> {
-    if name.contains("..") || name.starts_with('/') || name.contains('\0') {
+    if name.contains("..")
+        || name.starts_with('/')
+        || name.contains('\0')
+        || Path::new(name).components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        })
+    {
         return Err(StateError::Other(format!(
             "invalid blob name {name:?}: traversal or absolute path rejected"
         )));
@@ -3519,6 +3528,26 @@ mod tests {
         assert!(store.delete_blob("nested").is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn blob_operations_reject_windows_prefixes_and_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        for name in [
+            r"C:\outside",
+            r"C:outside",
+            r"\outside",
+            r"\\server\share\outside",
+            r"\\?\C:\outside",
+        ] {
+            assert!(store.open(name, BlobMode::Read).is_err());
+            assert!(store.publish_blob_if_absent(name, b"bad").is_err());
+            assert!(store.delete_blob(name).is_err());
+            assert!(!store.exists(name));
+        }
+        assert!(directory_entries(dir.path()).is_empty());
+    }
+
     #[test]
     fn stage_error_selection_and_strict_read_contracts() {
         let dir = tempfile::tempdir().unwrap();
@@ -3559,13 +3588,14 @@ mod tests {
             stage_error_for_attempt(&store, "old").unwrap().unwrap()["detail"],
             "historical"
         );
+        let entries_before = directory_entries(dir.path());
         record_stage_error(&store, "other", "no state");
+        assert_eq!(directory_entries(dir.path()), entries_before);
         assert!(stage_error(&store).is_none());
         assert!(stage_error_for_attempt(&store, "B").is_err());
         assert!(stage_error_for_attempt(&store, "missing")
             .unwrap()
             .is_none());
-        assert!(!dir.path().join("bail_missing.json").exists());
     }
 
     #[test]

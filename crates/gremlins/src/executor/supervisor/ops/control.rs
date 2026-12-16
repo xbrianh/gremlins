@@ -388,7 +388,9 @@ fn snapshot_has_bail(
     if attempt.is_empty() {
         return Ok(false);
     }
-    state::stage_error_for_attempt(state.store_ref(), &attempt).map(|error| error.is_some())
+    state
+        .stage_error_for_attempt(&attempt)
+        .map(|error| error.is_some())
 }
 
 fn resume_definition_bytes(
