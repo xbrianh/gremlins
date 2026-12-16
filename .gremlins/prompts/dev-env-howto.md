@@ -11,12 +11,13 @@ parallelism and ensures consistent flags.
 |---|---|---|
 | `make build` | `cargo build` (debug build). | Quick compile check. |
 | `make release` | `cargo build --release` (optimized build). | Production builds. |
-| `make test` | `cargo test -q -p gremlins --lib`. | Before commit / PR. |
+| `make test` | All workspace crates with all features, plus bats tests in `.gremlins/bin/tests/`. | Before commit / PR. |
+| `make test-rust` | `cargo test -q --workspace --all-features`. | Rust tests only. |
 | `make check` | `fmt-check` + `clippy` + `cargo check`. | Before commit. |
 | `make autoformat` | `cargo fmt --all` + `cargo clippy --fix`. | After messy edits. |
 | `make fmt` | `cargo fmt --all`. | Format only. |
 | `make fmt-check` | `cargo fmt --all -- --check`. | CI format gate. |
-| `make clippy` | `cargo clippy -q --all-targets -- -D warnings`. | Lint gate. |
+| `make clippy` | `cargo clippy -q --workspace --all-targets --all-features -- -D warnings -A deprecated`. | Lint gate. |
 | `make install` | `cargo install --path crates/gremlins-cli`. | System-wide install. |
 | `make test-overlay-tools` | `bats .gremlins/bin/tests/`. | After editing overlay scripts. |
 
@@ -25,7 +26,7 @@ parallelism and ensures consistent flags.
 To run a targeted single test:
 
 ```bash
-cargo test -p gremlins --lib -- <test_name>
+cargo test -p <crate> -- <test_name>
 ```
 
 To run the entire suite:

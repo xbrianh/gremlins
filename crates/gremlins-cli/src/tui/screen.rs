@@ -219,11 +219,7 @@ impl<B: Backend> LiveArea<B> {
                     let row: String = (0..width).map(|x| tmp[(x, y)].symbol()).collect();
                     let trimmed = row.trim_end();
                     let preview: String = trimmed.chars().take(40).collect();
-                    if trimmed.len() > 40 {
-                        format!("{}|{}c", preview, trimmed.len())
-                    } else {
-                        format!("{}|{}c", preview, trimmed.len())
-                    }
+                    format!("{}|{}c", preview, trimmed.len())
                 })
                 .collect();
             log::info!(

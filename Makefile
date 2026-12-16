@@ -18,7 +18,7 @@ CARGO_HOME = $(shell pwd)/.cargo-home
 test: test-rust test-overlay-tools
 
 test-rust:
-	cargo test -q --workspace
+	cargo test -q --workspace --all-features
 
 test-drag:
 	cargo test -q -p drag
@@ -45,7 +45,7 @@ fmt-check:
 # --- Lint ---
 
 clippy:
-	cargo clippy -q --all-targets -- -D warnings -A deprecated
+	cargo clippy -q --workspace --all-targets --all-features -- -D warnings -A deprecated
 
 # --- Autoformat ---
 
