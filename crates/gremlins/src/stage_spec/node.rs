@@ -313,8 +313,8 @@ impl StageSpec {
     ///
     /// The producer/consumer validators walk this form. Names are read from the
     /// typed tree, so auto-filled names of nested stages are visible to the
-    /// validators — unlike a snapshot taken from the raw YAML, whose nested
-    /// mappings never receive their filled names.
+    /// validators — unlike a snapshot of the Markdown `.gremlin.md` expansion
+    /// taken before name-filling updates the typed tree.
     pub(crate) fn to_stage_node(&self) -> StageNode {
         let (outputs_map, interpolation_map) = match self {
             StageSpec::Agent { stage, .. } => {
@@ -428,7 +428,7 @@ fn agent_to_json(
     let mut m = Map::new();
     m.insert("name".to_string(), Value::String(stage.name.clone()));
     m.insert("type".to_string(), Value::String("agent".to_string()));
-    // prompt: omit if empty list (same as what the YAML path accepts)
+    // prompt: omit if empty list (same as what the Markdown definition loader accepts)
     if !stage.prompts.is_empty() {
         let prompts: Vec<Value> = stage
             .prompts

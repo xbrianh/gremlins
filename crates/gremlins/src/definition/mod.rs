@@ -1,6 +1,6 @@
 //! The `GremlinDefinition` trait — the abstraction boundary between the
-//! executor run-loop and concrete definition sources (static Markdown/JSON, Python
-//! plugins, etc.).
+//! executor run-loop and concrete definition sources (authored Markdown
+//! `.gremlin.md`, expanded JSON, Python plugins, etc.).
 //!
 //! This module defines the trait and the `ExecutorStage` enum the trait
 //! returns.  `StaticDefinition` is a cursor-driven implementation that owns

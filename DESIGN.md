@@ -11,7 +11,7 @@ without re-deriving the trade-offs each time.
 
 ### The workflow language is unopinionated
 
-Gremlins is an agentic *workflow language*, not a workflow. The gremlin definition YAML
+Gremlins is an agentic *workflow language*, not a workflow. The Markdown gremlin definition (`.gremlin.md`)
 is the program; the harness is only its runtime. The runtime supplies
 mechanics — stage sequencing, resumption, worktrees, artifact plumbing, bail
 bookkeeping, client construction — and keeps injected opinion to a minimum.
@@ -31,12 +31,31 @@ own prompt files — not the harness's.
 ## 1. The shape of a gremlin
 
 A gremlin is a sequence of **stages** executed by a thin orchestrator. The
-sequence is described in a YAML gremlin definition (`gremlins/definitions/local.yaml`,
-`gh.yaml`, optionally a project-scoped override at `.gremlins/`).
+sequence is described in a Markdown gremlin definition (`.gremlin.md`), such as
+`.gremlins/local.gremlin.md` or `.gremlins/gh.gremlin.md`. Reusable stage
+definitions live under `.gremlins/stages/`, for example
+`.gremlins/stages/implement.gremlin.md`. Settings and provider configuration
+remain YAML (`settings.yaml` and `providers.yaml`).
+
+Markdown fits because prompts and commands make up most of a definition:
+readers can write them without quoting or escaping, while headings expose the
+stage structure.
 
 A typical definition looks like this:
 
-    plan → implement → review-code → address-code → verify → github-open-pull-request → ...
+```markdown
+---
+description: Plans and implements a change. Use for a scoped development task.
+---
+
+# @agent plan
+
+Read the task and relevant code, then outline the implementation.
+
+# @agent implement
+
+Implement the change and run the relevant checks.
+```
 
 Each stage is one of two kinds:
 
@@ -66,7 +85,7 @@ allow agency and where we refuse to.
 
 **Use deterministic code for:**
 
-- The sequence itself. The definition YAML is the contract; stages do not get
+- The sequence itself. The Markdown definition is the contract; stages do not get
   to decide what runs next. This is what makes resumption,
   rescue-after-bail, and chained-boss workflows tractable — the operator
   always knows what stage a gremlin is in, and what comes after, by reading
@@ -76,7 +95,7 @@ allow agency and where we refuse to.
   `state.json` and read by the launcher, the fleet manager, the rescue
   protocol, and shell hooks. A model rewording any of these would silently
   break cross-process consumers, so they live in byte-stable convention
-  strings and YAML rather than in prompts.
+  strings and structured definition configuration rather than in prompts.
 - Filesystem and git mechanics. Worktree creation, branch handling, commit
   authorship, PR opening — these are deterministic helpers. The model writes
   *content* (a commit message, a plan, a code change) but does not run `git`
@@ -102,7 +121,7 @@ The dividing line is consistent: **the model produces content; deterministic
 code moves it around.** A stage that needed a model to decide *whether to run*
 would be a sign the definition was modeled wrong.
 
-### 2.1 Why a YAML definition rather than an agent loop
+### 2.1 Why a Markdown definition rather than an agent loop
 
 We could build this as a single long-lived agent that reads tools, makes
 decisions, and produces a PR — and we considered it. We don't, for three
@@ -137,7 +156,7 @@ produce is *the green check itself*: the loop's exit condition is a
 deterministic re-run, the number of fix attempts isn't known up front, and
 from the outside the stage still either produces its artifact or bails.
 Splitting the loop across definition stages would require either loop
-semantics in the definition YAML (a much larger change) or unrolled stages
+semantics in the Markdown definition or unrolled stages
 that decide whether to skip — which §2 explicitly forbids.
 
 The cost of this exception:
@@ -232,8 +251,9 @@ This is a deliberate constraint, not an oversight:
 
 A stage's prompt is the concatenation of:
 
-1. Prompt files declared in the definition YAML (`prompts/code_style.md`,
-   `prompts/implement_local.md`, etc.). These are pinned per-definition.
+1. Prompt files declared in the Markdown definition (for example,
+   `.gremlins/prompts/style_guide.md` and `.gremlins/prompts/plan.md`).
+   These are pinned per-definition.
 2. The artifacts produced by upstream stages, read from disk and embedded
    into the prompt by the stage body.
 3. The minimum task framing the stage needs to do its job.
@@ -273,7 +293,7 @@ bail without inheriting any of the child's confusion.
 
 ### 3.5 Parallel stages
 
-A `type: parallel` block in a definition YAML runs N children concurrently.
+An `# @parallel` heading in a Markdown definition runs N children concurrently.
 At runtime the block materialises as **three stages**, keeping §2's
 deterministic-vs-agentic line intact:
 
@@ -301,14 +321,14 @@ State patching holds an exclusive file lock on a per-`state.json` lock
 file for the duration of each read-modify-write. This prevents concurrent
 state writes from racing within a single child's state file.
 
-**Per-block knobs** (declared on the parallel block in the definition YAML):
+**Per-block knobs** (declared in the parallel heading's `config` fence):
 
-- `cancel_on_error: false` (default). All children run to completion even if
+- `cancel-on-error: false` (default). All children run to completion even if
   one bails. Right for review lenses where each lens is independent.
   Set to `true` for parallel implementers where a structural bail by one
   child makes the others irrelevant — on first bail a cancel flag is set
   and children that have not yet started are skipped.
-- `error_policy: any` (default). Any bailing child causes the group to bail
+- `error-policy: any` (default). Any bailing child causes the group to bail
   after fan-in. Set to `all` to require every child to bail before the
   group bails.
 
@@ -441,8 +461,7 @@ The boss reuses the §2 dividing line, applied at a different scale:
   PRs, writing `boss_state.json`, parsing children's `state.json`,
   deciding when the chain has structurally stalled.
 - **Agentic, exactly once per step:** the **handoff agent** (invoked via
-  the `handoff` recipe, bundled as
-  `crates/gremlins/src/assets/data/stages/handoff.yaml`). It reads
+  the `handoff` recipe). It reads
   the rolling plan, the chain spec, and the diff accumulated on the branch,
   and produces one of three decisions: `next-plan` (here is the plan for
   child N+1), `chain-done` (we are finished), or `bail` (something is
@@ -492,7 +511,7 @@ rather than papered over by another model call.
 
 ### 5.4 Why a boss isn't just a longer definition
 
-We could express boss workflows as a single longer YAML definition with
+We could express boss workflows as a single longer Markdown definition with
 many `plan → implement → review-code → ...` repetitions. We don't,
 because:
 
@@ -551,7 +570,7 @@ Per-gremlin cost is dominated by two things:
 
 - **Token volume per stage.** Driven by prompt size + how much the agent
   reads from the worktree. Bounded by §3 — small prompts, scoped agents.
-- **Number of stages × per-stage volume.** Bounded by the definition YAML.
+- **Number of stages × per-stage volume.** Bounded by the Markdown definition.
 
 We measure cost per run via `cost_usd` reported by the backend (from
 subprocess output for `cmd:` backends, or computed by API backends) and
@@ -1312,7 +1331,7 @@ or closes the session.
 A chat gremlin's definition is built programmatically at creation time and
 grows with every user message — each turn appends a new Agent stage to the
 chain. The definition is never written to `.gremlins/`; it lives in the
-ephemeral gremlin's state directory as `definition.yaml`.
+ephemeral gremlin's state directory as an internal execution snapshot.
 
 ### 9.2 Daemon owns context; front-ends are thin
 

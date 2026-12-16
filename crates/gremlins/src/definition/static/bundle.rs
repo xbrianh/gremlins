@@ -4,7 +4,7 @@ use crate::config;
 use crate::core::discovery::markdown_definition_name;
 use crate::schemas::error::SchemaError;
 
-/// Bundle a Markdown definition or read a standalone JSON definition.
+/// Bundle an authored Markdown `.gremlin.md` definition or read an expanded JSON bundle.
 ///
 /// Markdown references are expanded relative to the source project's overlay.
 /// Model and profile references remain verbatim: bundling does not load settings

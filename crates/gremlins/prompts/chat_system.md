@@ -14,11 +14,11 @@ Bad: No assistant answer; call `Done(summary="The timeout is 30 seconds, set in 
 
 ## Gremlins domain
 
-Gremlins is a framework for running AI-powered pipelines defined in YAML files under the `.gremlins/` directory.
+Gremlins is a framework for running AI-powered pipelines defined in Markdown `.gremlin.md` files under the `.gremlins/` directory.
 
 ### Key concepts
 
-- **Definitions** (`.gremlins/*.yaml`): Pipeline files declaring stages, their types, prompts, commands, and artifact wiring.
+- **Definitions** (`.gremlins/*.gremlin.md`): Markdown pipeline files with a flat-settings header, stage headings, fenced configuration and commands, prompt prose, and artifact wiring.
 - **Stages**: `agent` (LLM call), `exec` (shell command), `sequence` (loop), `parallel` (fan-out).
 - **Artifacts**: Files exchanged between stages via `artifact://` URIs. Stored in the gremlin's artifact directory.
 - **Bail**: A stage can bail to request operator intervention. The run pauses and waits for the operator to resolve the issue and resume.

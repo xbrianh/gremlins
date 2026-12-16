@@ -219,8 +219,8 @@ pub async fn prepare_agent(
         .collect();
 
     // The gremlin's kind is "chat" (set programmatically by the chat builder,
-    // never by user YAML), so containment cannot be disabled by arbitrary
-    // user-defined stages.
+    // never by authored Markdown `.gremlin.md` definitions), so containment
+    // cannot be disabled by arbitrary user-defined stages.
     let allow_all = framework_subs.get("kind").map(|s| s.as_str()) == Some("chat")
         && agent
             .options

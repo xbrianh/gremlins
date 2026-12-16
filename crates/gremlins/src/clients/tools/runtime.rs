@@ -57,7 +57,7 @@ pub(crate) type TaskFn = Arc<dyn Fn(TaskLaunch, Box<dyn Conversation>) -> ToolFu
 /// of the listed roots (empty roots deny everything). `AllowAll` disables
 /// containment entirely — every check short-circuits to "allowed" without
 /// canonicalizing or comparing paths. It is a hidden, programmatic-only mode
-/// (not exposed in the YAML schema) used by the chat gremlin.
+/// (not exposed in authored Markdown `.gremlin.md` definitions) used by the chat gremlin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SandboxMode {
     Roots(Vec<PathBuf>),

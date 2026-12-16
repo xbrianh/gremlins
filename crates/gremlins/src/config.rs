@@ -986,7 +986,8 @@ pub(crate) fn resolve_tui_model_spec(
 ///
 /// This is the shared spelling used by every model-profile resolution path
 /// ([`resolve_model_reference`], `default-model-by-stage` in [`Config::load`],
-/// and task-model inheritance in the YAML loader). The old `profile:<name>`
+/// and task-model inheritance in the Markdown `.gremlin.md` definition loader).
+/// The old `profile:<name>`
 /// spelling is intentionally not recognized here: it passes through
 /// resolution unchanged and fails normal client-specifier shape parsing.
 /// Only a provider token of `profile` (as in `profile/<name>`) reaches the

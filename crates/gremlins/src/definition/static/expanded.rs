@@ -43,7 +43,7 @@ const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing a default mod
 // ---------------------------------------------------------------------------
 
 impl StaticDefinition {
-    /// Load a strict JSON definition or a flat `<name>.gremlin.md` definition.
+    /// Load an authored Markdown `<name>.gremlin.md` definition or an expanded JSON bundle.
     /// Both formats use the same builders and settings-based model resolution.
     pub fn from_source_file(
         path: &Path,
@@ -76,7 +76,7 @@ impl StaticDefinition {
         Ok(definition)
     }
 
-    /// Load a strict JSON source definition with settings-based model resolution.
+    /// Load an expanded JSON bundle with settings-based model resolution.
     /// `model_override` is consulted only when the JSON declares no default.
     fn from_json_file(
         path: &Path,

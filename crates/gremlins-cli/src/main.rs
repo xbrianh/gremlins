@@ -131,7 +131,7 @@ enum Cmds {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Re-snapshot a gremlin's definition from its source .json or .gremlin.md file.
+    /// Re-snapshot a gremlin's definition from its .gremlin.md or expanded .json file.
     Snapshot {
         /// Gremlin id whose definition snapshot to refresh.
         id: String,
@@ -231,7 +231,7 @@ enum Cmds {
         /// Gremlin id whose land block to run.
         id: String,
     },
-    /// Bundle a Markdown/JSON definition into self-contained JSON.
+    /// Bundle a Markdown or expanded JSON definition into self-contained JSON.
     Bundle {
         /// Gremlin definition: a bare name (resolved under .gremlins/) or a path.
         definition: String,
@@ -874,7 +874,7 @@ async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<()
 // snapshot
 // ---------------------------------------------------------------------------
 
-/// Re-snapshot a gremlin's definition from its source `.json` or `.gremlin.md` file.
+/// Re-snapshot a gremlin's definition from its `.gremlin.md` or expanded `.json` file.
 ///
 /// Useful after editing a pipeline definition: `resume` loads the hermetic
 /// `definition.json` snapshot, so a stale snapshot would replay the old
