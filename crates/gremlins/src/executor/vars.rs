@@ -1,9 +1,5 @@
+use crate::interpolation::{is_shell_reference, resolve_key, VAR_SUB_RE};
 use std::collections::HashMap;
-use std::sync::LazyLock;
-
-use regex::Regex;
-
-static VAR_SUB_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([-\w]+)\}").unwrap());
 
 /// Convert every JSON value to its natural string form for substitution.
 /// Strings pass through, numbers use `to_string()`, booleans become
@@ -32,8 +28,8 @@ pub fn string_options(options: &HashMap<String, serde_json::Value>) -> HashMap<S
 
 /// Substitute `{var}` tokens in `text` using the same resolution order:
 /// string options → extra (bind/interpolation) → framework_subs.
-/// Framework subs win on collision. Hyphen-normalized variants are added
-/// for underscore keys.
+/// Framework subs win on exact-key collision. Exact token names take precedence
+/// over interchangeable hyphen/underscore aliases.
 pub fn substitute_vars(
     text: &str,
     string_options: &HashMap<String, String>,
@@ -45,33 +41,15 @@ pub fn substitute_vars(
     subs.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
     subs.extend(framework_subs.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    let hyphenated: Vec<(String, String)> = subs
-        .iter()
-        .filter_map(|(k, v)| {
-            if k.contains('_') {
-                Some((k.replace('_', "-"), v.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    for (hk, hv) in hyphenated {
-        subs.entry(hk).or_insert(hv);
-    }
-
     VAR_SUB_RE
         .replace_all(text, |caps: &regex::Captures| {
             let start = caps.get(0).unwrap().start();
-            if start > 0 && text.as_bytes()[start - 1] == b'$' {
+            if is_shell_reference(text, start) {
                 return caps.get(0).unwrap().as_str().to_string();
             }
             let key = caps.get(1).unwrap().as_str();
-            if let Some(val) = subs.get(key) {
-                return val.clone();
-            }
-            let alt = key.replace('-', "_");
-            if let Some(val) = subs.get(&alt) {
-                return val.clone();
+            if let Some(resolved_key) = resolve_key(key, subs.keys()) {
+                return subs[resolved_key].clone();
             }
             caps.get(0).unwrap().as_str().to_string()
         })
@@ -101,8 +79,8 @@ fn sanitize_key(key: &str) -> String {
 /// accumulators produce consistent env var names.
 ///
 /// Uses the same resolution order as [`substitute_vars`]: string options →
-/// extra → framework_subs (framework wins). Hyphen-normalized variants are
-/// added for underscore keys. Token semantics: `${key}` left verbatim,
+/// extra → framework_subs (framework wins for exact keys). Hyphens and
+/// underscores are interchangeable after exact lookup. `${key}` is left verbatim,
 /// `{{key}}` collapses to `{$GREMLINS_KEY}`, unknown tokens left verbatim.
 pub fn substitute_vars_to_env(
     text: &str,
@@ -118,41 +96,17 @@ pub fn substitute_vars_to_env(
     subs.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
     subs.extend(framework_subs.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    let hyphenated: Vec<(String, String)> = subs
-        .iter()
-        .filter_map(|(k, v)| {
-            if k.contains('_') {
-                Some((k.replace('_', "-"), v.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    for (hk, hv) in hyphenated {
-        subs.entry(hk).or_insert(hv);
-    }
-
     VAR_SUB_RE
         .replace_all(text, |caps: &regex::Captures| {
             let start = caps.get(0).unwrap().start();
-            if start > 0 && text.as_bytes()[start - 1] == b'$' {
+            if is_shell_reference(text, start) {
                 return caps.get(0).unwrap().as_str().to_string();
             }
             let key = caps.get(1).unwrap().as_str();
 
             // Resolve the key to a value, then look up or assign an env var name.
-            let resolve = |k: &str| -> Option<(&String, String)> {
-                subs.get(k).map(|val| (val, k.to_string()))
-            };
-
-            if let Some((val, resolved_key)) = resolve(key).or_else(|| {
-                let alt = key.replace('-', "_");
-                if alt != key {
-                    resolve(&alt)
-                } else {
-                    None
-                }
-            }) {
+            if let Some(resolved_key) = resolve_key(key, subs.keys()) {
+                let val = &subs[resolved_key];
                 // Normalize to underscores so that hyphen and underscore
                 // aliases (e.g. {child-plan} and {child_plan}) share the
                 // same env-var name.

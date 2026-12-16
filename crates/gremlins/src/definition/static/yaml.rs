@@ -26,6 +26,7 @@ use crate::stage_spec::node::StageSpec;
 use crate::stage_spec::parallel::ErrorPolicy;
 use crate::task_kind::TaskKind;
 
+use super::error::StageError;
 use super::{ResolvedModelSelection, StaticDefinition};
 
 // ---------------------------------------------------------------------------
@@ -73,16 +74,19 @@ impl StaticDefinition {
         }
         let project_root = project_root_for(&path);
         let overlay = config::overlay_dir_without_env(&project_root);
-        let expanded = super::markdown::parse(&path, &overlay)?;
+        let (expanded, sources) = super::markdown::parse_with_sources(&path, &overlay)?;
         let settings = config::global_config()
             .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
-        from_expanded_value(
-            expanded,
+        let mut definition = from_expanded_value(
+            expanded.clone(),
             &path,
             model_override,
             config_default_model,
             Some(&settings),
         )
+        .map_err(|error| contextual_error(error, &sources, &path))?;
+        definition.warnings = super::markdown::diagnostics::check(&expanded, &sources)?;
+        Ok(definition)
     }
 
     /// Load a definition from a JSON5 file, expanding includes, stage-definitions,
@@ -113,6 +117,7 @@ impl StaticDefinition {
             config_default_model,
             Some(&settings),
         )
+        .map_err(|error| error.error)
     }
 
     /// Parse already-expanded JSON bytes directly — no file I/O, no
@@ -136,6 +141,7 @@ impl StaticDefinition {
             config_default_model,
             None,
         )
+        .map_err(|error| error.error)
     }
 }
 
@@ -176,7 +182,7 @@ fn from_expanded_value(
     default_model_override: Option<&str>,
     config_default_model: Option<&str>,
     settings: Option<&config::Config>,
-) -> Result<StaticDefinition, SchemaError> {
+) -> Result<StaticDefinition, StageError> {
     let root = expanded
         .as_object()
         .ok_or_else(|| SchemaError::YamlNotMapping {
@@ -272,7 +278,8 @@ fn from_expanded_value(
         let land_mapping = land_val
             .as_object()
             .ok_or_else(|| SchemaError::Generic("'land' must be a mapping".to_string()))?;
-        let (land_stage, clean) = land_from_json_builder(land_mapping, settings)?;
+        let (land_stage, clean) = land_from_json_builder(land_mapping, settings)
+            .map_err(|error| StageError::from(error).in_stage("land"))?;
         (Some(land_stage), clean)
     } else {
         (None, Vec::new())
@@ -310,7 +317,7 @@ fn from_expanded_value(
         .transpose()
         .map_err(|e| SchemaError::Generic(format!("invalid resolved_model_selection: {e}")))?
         .flatten();
-    let mut definition = builder.build()?;
+    let mut definition = builder.build_with_context()?;
     if let Some(selection) = selection {
         definition
             .apply_resolved_model_selection(selection)
@@ -328,7 +335,7 @@ fn stage_from_json(
     mapping: &Map<String, Value>,
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
-) -> Result<StageSpec, SchemaError> {
+) -> Result<StageSpec, StageError> {
     let name = mapping
         .get("name")
         .and_then(Value::as_str)
@@ -337,21 +344,27 @@ fn stage_from_json(
 
     let stage_type = mapping.get("type").and_then(Value::as_str).unwrap_or("");
     if stage_type.is_empty() {
-        return Err(SchemaError::Generic(format!(
+        return Err(StageError::from(SchemaError::Generic(format!(
             "stage {name:?}: must have a 'type' field"
-        )));
+        )))
+        .in_stage(&name));
     }
-    reject_legacy_stage_model_keys(mapping, &name)?;
+    reject_legacy_stage_model_keys(mapping, &name)
+        .map_err(|error| StageError::from(error).in_stage(&name))?;
 
-    match stage_type {
-        "agent" => agent_from_json(mapping, &name, settings, effective_profile),
-        "exec" => exec_from_json(mapping, &name, settings, effective_profile),
-        "sequence" => sequence_from_json(mapping, &name, settings, effective_profile),
-        "parallel" => parallel_from_json(mapping, &name, settings, effective_profile),
-        other => Err(SchemaError::Generic(format!(
-            "stage {name:?}: unknown type {other:?}"
-        ))),
-    }
+    let result =
+        match stage_type {
+            "agent" => agent_from_json(mapping, &name, settings, effective_profile)
+                .map_err(StageError::from),
+            "exec" => exec_from_json(mapping, &name, settings, effective_profile)
+                .map_err(StageError::from),
+            "sequence" => sequence_from_json(mapping, &name, settings, effective_profile),
+            "parallel" => parallel_from_json(mapping, &name, settings, effective_profile),
+            other => {
+                Err(SchemaError::Generic(format!("stage {name:?}: unknown type {other:?}")).into())
+            }
+        };
+    result.map_err(|error| error.in_stage(&name))
 }
 
 /// Read a JSON string key, returning `None` when absent or null.
@@ -720,7 +733,7 @@ fn sequence_from_json(
     name: &str,
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
-) -> Result<StageSpec, SchemaError> {
+) -> Result<StageSpec, StageError> {
     let max_iterations = match mapping.get("max-iterations").filter(|v| !v.is_null()) {
         None => 1u32,
         Some(v) => {
@@ -729,7 +742,8 @@ fn sequence_from_json(
             } else {
                 return Err(SchemaError::Generic(format!(
                     "'max-iterations' must be a positive integer, got {v:?}"
-                )));
+                ))
+                .into());
             }
         }
     };
@@ -747,7 +761,8 @@ fn sequence_from_json(
             None => {
                 return Err(SchemaError::Generic(format!(
                     "'interval' must be a number, got {v:?}"
-                )));
+                ))
+                .into());
             }
         },
     };
@@ -770,7 +785,7 @@ fn sequence_from_json(
         builder = builder.task_models(tc);
     }
 
-    builder.build()
+    builder.build().map_err(StageError::from)
 }
 
 /// Build a [`ParallelBuilder`] from a JSON stage mapping.
@@ -779,7 +794,7 @@ fn parallel_from_json(
     name: &str,
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
-) -> Result<StageSpec, SchemaError> {
+) -> Result<StageSpec, StageError> {
     let max_concurrent = match mapping.get("max_concurrent").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => {
@@ -848,7 +863,7 @@ fn parallel_from_json(
         builder = builder.join(join_cmds);
     }
 
-    builder.build()
+    builder.build().map_err(StageError::from)
 }
 
 /// Parse a `fork` or `join` key from a parallel stage mapping.
@@ -874,7 +889,7 @@ fn json_children(
     key: &str,
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
-) -> Result<Vec<StageSpec>, SchemaError> {
+) -> Result<Vec<StageSpec>, StageError> {
     let Some(raw) = mapping.get(key).filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };
@@ -1099,6 +1114,50 @@ fn resolve_default_model(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+static PRODUCER_STAGE_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"stage '([^']+)'").unwrap());
+
+fn contextual_error(
+    error: StageError,
+    sources: &super::markdown::Sources,
+    file: &Path,
+) -> SchemaError {
+    let StageError { path, error } = error;
+    if let Some(path) = path {
+        if let Some(source) = sources.stages.get(&path) {
+            let message = match error {
+                SchemaError::Stage { msg, .. } => msg,
+                SchemaError::UnusedStageKey { key, map, .. } => format!(
+                    "key {key:?} declared in {map}: is not referenced in any prompt or command"
+                ),
+                error => {
+                    let message = error.to_string();
+                    let message = if message.starts_with("duplicate artifact producer:") {
+                        let parent = path.rsplit_once('.').map(|(parent, _)| parent);
+                        PRODUCER_STAGE_RE
+                            .replace_all(&message, |captures: &regex::Captures| match parent {
+                                Some(parent) => format!("stage '{}.{}'", parent, &captures[1]),
+                                None => captures[0].to_owned(),
+                            })
+                            .into_owned()
+                    } else {
+                        message
+                    };
+                    let leaf = path.rsplit('.').next().unwrap();
+                    message
+                        .strip_prefix(&format!("stage {leaf}: "))
+                        .or_else(|| message.strip_prefix(&format!("stage {leaf:?}: ")))
+                        .unwrap_or(&message)
+                        .to_owned()
+                }
+            };
+            return source.error(&path, &message);
+        }
+        return SchemaError::Generic(format!("{}: {error}", file.display()));
+    }
+    SchemaError::Generic(format!("{}: {error}", file.display()))
+}
 
 #[cfg(test)]
 mod tests {

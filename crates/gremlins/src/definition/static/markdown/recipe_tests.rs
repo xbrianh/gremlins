@@ -257,3 +257,45 @@ fn nested_recipe_errors_report_source_and_each_call_site() {
     );
     assert!(error.contains("local/GREMLIN.md:5"), "{error}");
 }
+
+#[test]
+fn recipe_build_error_has_final_path_and_call_site() {
+    let project = Project::new();
+    let recipe = project.write("stages/review/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @agent\n```config\ninputs.plan: content(\"artifact://plan.md\")?\nprompt-files[]: {{prompt}}\n```\n");
+    let path = project.pipeline("# @parallel reviews\n## @use\n```config\ndefinition: review\n```\nRead {plan}.\n## @use\n```config\ndefinition: review\n```\nReview the change.\n");
+    let error = crate::definition::r#static::StaticDefinition::from_source_file(&path, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("{}:4: reviews.agent-2:", recipe.display())),
+        "{error}"
+    );
+    assert!(
+        error.contains("key \"plan\" declared in interpolation: is not referenced"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!(
+            "(used from {}:11)",
+            path.canonicalize().unwrap().display()
+        )),
+        "{error}"
+    );
+}
+
+#[test]
+fn nested_consumer_error_has_marker_and_path() {
+    let project = Project::new();
+    let path = project.pipeline("# @sequence implement\n## @agent attempt\n```config\ninputs.plan: content(\"artifact://missing.md\")\n```\nRead {plan}.\n");
+    let error = crate::definition::r#static::StaticDefinition::from_source_file(&path, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "{}:6: implement.attempt: artifact",
+            path.display()
+        )),
+        "{error}"
+    );
+    assert!(error.contains("artifact://missing.md"), "{error}");
+}

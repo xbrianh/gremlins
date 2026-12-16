@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::clients::client::ModelURI;
+use crate::definition::r#static::error::StageError;
 use crate::definition::r#static::expand::key_referenced_in_text;
 use crate::definition::r#static::loader::{self, StageEntry, StageNode};
 use crate::definition::r#static::StaticDefinition;
@@ -488,7 +489,11 @@ impl DefinitionBuilder {
 
     /// Consume the builder, run validators, and produce a
     /// [`StaticDefinition`].
-    pub fn build(mut self) -> Result<StaticDefinition, SchemaError> {
+    pub fn build(self) -> Result<StaticDefinition, SchemaError> {
+        self.build_with_context().map_err(|error| error.error)
+    }
+
+    pub(crate) fn build_with_context(mut self) -> Result<StaticDefinition, StageError> {
         let name = self.name.clone();
 
         // Validate land stage: must be an exec stage named "land".
@@ -500,13 +505,15 @@ impl DefinitionBuilder {
                         "land stage must be an exec stage, got {}",
                         land.stage_type()
                     ),
-                });
+                }
+                .into());
             }
             if land.name() != "land" {
                 return Err(SchemaError::Stage {
                     name: name.clone(),
                     msg: format!("land stage must be named 'land', got {:?}", land.name()),
-                });
+                }
+                .into());
             }
         }
 

@@ -9,6 +9,7 @@ pub mod core;
 pub mod definition;
 pub mod events;
 pub mod executor;
+pub(crate) mod interpolation;
 pub use executor::state::GremlinBlobReader;
 pub use gremlins_landscape as landscape;
 pub use gremlins_magic_bus as magic_bus;

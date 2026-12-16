@@ -14,6 +14,7 @@ pub(super) struct FileContext {
     pub(super) path: PathBuf,
     pub(super) directory: PathBuf,
     pub(super) context: Option<Context>,
+    pub(super) prompt_origins: Vec<super::PromptOrigin>,
 }
 
 pub(super) struct Translator {
@@ -45,13 +46,14 @@ pub(super) fn translate(
     overlay: &Path,
     header: Vec<Setting>,
     document: Document,
-) -> Result<Value, SchemaError> {
+) -> Result<(Value, super::Sources), SchemaError> {
     let directory = absolute.parent().expect("canonical file has a parent");
     let mut translator = Translator {
         file: FileContext {
             path: path.to_path_buf(),
             directory: directory.to_path_buf(),
             context: None,
+            prompt_origins: Vec::new(),
         },
         launch_directory: directory.to_path_buf(),
         overlay: overlay.to_path_buf(),
@@ -68,8 +70,10 @@ pub(super) fn translate(
         }
         let content: Vec<_> = document.preamble.iter().collect();
         let body = prompt_body(&content, path, "agent")?;
-        stages
-            .push(json!({"type":"agent", "name":"agent", "prompt":[translator.substitute(&body)]}));
+        let body = translator.substitute(&body);
+        let source = translator.source(1);
+        stages.push(json!({"type":"agent", "name":"agent", "prompt":[body],
+            "__source": source, "__prompt_origins": [super::PromptOrigin::Inline(source.clone())]}));
     } else {
         translator.documentation(&document.preamble, "", &[])?;
         for block in document.blocks {
@@ -95,10 +99,49 @@ pub(super) fn translate(
     root.insert("__gremlins_expanded__".into(), Value::Bool(true));
     let mut root = Value::Object(root);
     translator.references.finalize(&mut root)?;
-    Ok(root)
+    let mut sources = super::Sources::default();
+    fn collect(stage: &mut Value, parent: &str, sources: &mut super::Sources) {
+        let name = stage["name"].as_str().unwrap_or("land");
+        let path = if parent.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent}.{name}")
+        };
+        let object = stage.as_object_mut().unwrap();
+        if let Some(source) = object.remove("__source") {
+            sources
+                .stages
+                .insert(path.clone(), serde_json::from_value(source).unwrap());
+        }
+        if let Some(origins) = object.remove("__prompt_origins") {
+            sources
+                .prompts
+                .insert(path.clone(), serde_json::from_value(origins).unwrap());
+        }
+        if let Some(children) = object.get_mut("body").and_then(Value::as_array_mut) {
+            for child in children {
+                collect(child, &path, sources);
+            }
+        }
+    }
+    for stage in root["stages"].as_array_mut().unwrap() {
+        collect(stage, "", &mut sources);
+    }
+    if let Some(land) = root.get_mut("land") {
+        collect(land, "", &mut sources);
+    }
+    Ok((root, sources))
 }
 
 impl Translator {
+    pub(super) fn source(&self, line: usize) -> super::Source {
+        super::Source {
+            path: self.path.clone(),
+            line,
+            calls: self.references.calls.clone(),
+        }
+    }
+
     fn payload(
         &self,
         text: &str,
@@ -302,6 +345,9 @@ impl Translator {
 
     pub(super) fn block(&mut self, block: &Block, stage: &str) -> Result<Value, SchemaError> {
         let mut value = Map::new();
+        if block.kind != "bootstrap" {
+            value.insert("__source".into(), json!(self.source(block.line)));
+        }
         if !matches!(block.kind.as_str(), "bootstrap" | "land") {
             value.insert("type".into(), json!(block.kind));
             value.insert("name".into(), json!(block.name));
@@ -309,6 +355,7 @@ impl Translator {
         }
         let mut content: Vec<_> = block.content.iter().collect();
         let mut prompts = Vec::new();
+        let mut origins = Vec::new();
         let mut entered_loop = false;
         if let Some(index) = content.iter().position(|node| !blank(node)) {
             if let Content::Fence {
@@ -340,6 +387,7 @@ impl Translator {
                                 .get("__literal_prompts")
                                 .and_then(Value::as_array)
                             {
+                                origins.extend(self.file.prompt_origins.clone());
                                 prompts.extend(
                                     literals
                                         .iter()
@@ -347,17 +395,21 @@ impl Translator {
                                 );
                             } else if let Some(files) = setting.value.as_array() {
                                 for file in files {
-                                    prompts.push(self.prompt_file(
+                                    let (text, origin) = self.prompt_file(
                                         &Setting {
                                             key: setting.key.clone(),
                                             value: file.clone(),
                                             line: setting.line,
                                         },
                                         stage,
-                                    )?);
+                                    )?;
+                                    prompts.push(text);
+                                    origins.push(origin);
                                 }
                             } else {
-                                prompts.push(self.prompt_file(&setting, stage)?);
+                                let (text, origin) = self.prompt_file(&setting, stage)?;
+                                prompts.push(text);
+                                origins.push(origin);
                             }
                         } else {
                             apply_setting(&mut value, setting);
@@ -380,6 +432,7 @@ impl Translator {
                     .any(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"));
                 if !body.is_empty() || verbatim {
                     prompts.push(self.prompt_payload(&content, &body, stage)?);
+                    origins.push(super::PromptOrigin::Inline(self.source(block.line)));
                 }
                 if prompts.is_empty() && block.kind == "agent" {
                     return Err(error(
@@ -389,6 +442,7 @@ impl Translator {
                         "agent needs at least one prompt entry",
                     ));
                 }
+                value.insert("__prompt_origins".into(), json!(origins));
                 value.insert("prompt".into(), json!(prompts));
             }
             "sequence" | "parallel" => {
@@ -500,7 +554,11 @@ impl Translator {
         text.replace("${GREMLIN_DIR}", &self.directory.to_string_lossy())
     }
 
-    fn prompt_file(&mut self, setting: &Setting, stage: &str) -> Result<String, SchemaError> {
+    fn prompt_file(
+        &mut self,
+        setting: &Setting,
+        stage: &str,
+    ) -> Result<(String, super::PromptOrigin), SchemaError> {
         let name = setting.value.as_str().unwrap();
         let relative = Path::new(name);
         if relative.is_absolute()
@@ -532,7 +590,7 @@ impl Translator {
                     )
                 })?;
                 if let Some(text) = self.prompts.get(&candidate) {
-                    return Ok(text.clone());
+                    return Ok((text.clone(), super::PromptOrigin::File(candidate)));
                 }
                 let text = std::fs::read_to_string(&candidate).map_err(|failure| {
                     error(
@@ -542,8 +600,8 @@ impl Translator {
                         &format!("cannot read {}: {failure}", candidate.display()),
                     )
                 })?;
-                self.prompts.insert(candidate, text.clone());
-                return Ok(text);
+                self.prompts.insert(candidate.clone(), text.clone());
+                return Ok((text, super::PromptOrigin::File(candidate)));
             }
         }
         Err(error(

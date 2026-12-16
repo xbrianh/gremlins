@@ -22,11 +22,13 @@ fn default_model_placeholder() -> ModelURI {
 }
 
 pub(crate) mod bundle;
+pub(crate) mod error;
 pub(crate) mod expand;
 pub mod loader;
 pub(crate) mod markdown;
 pub(crate) mod prompts;
 pub(crate) mod resolve;
+mod tree;
 pub(crate) mod yaml;
 
 // ---------------------------------------------------------------------------
@@ -122,10 +124,17 @@ pub struct StaticDefinition {
     pub(crate) default_task_models: Option<IndexMap<String, String>>,
     /// Actual registry inputs copied into a persistent branch snapshot.
     pub(crate) inherited_artifact_inputs: Vec<String>,
+    /// Source-only diagnostics, never included in persisted definitions.
+    pub(crate) warnings: Vec<String>,
     cursor: usize,
 }
 
 impl StaticDefinition {
+    /// Non-fatal diagnostics collected while loading a Markdown definition.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// Create a new cursor-driven definition starting at position 0.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -153,6 +162,7 @@ impl StaticDefinition {
             expanded_json,
             default_task_models,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }
@@ -176,6 +186,7 @@ impl StaticDefinition {
             default_task_models: None,
             resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }
@@ -222,6 +233,7 @@ impl StaticDefinition {
             default_task_models: None,
             resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }
@@ -904,6 +916,7 @@ mod tests {
             default_task_models: None,
             resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }

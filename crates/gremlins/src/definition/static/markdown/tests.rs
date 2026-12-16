@@ -49,7 +49,7 @@ capture-events: true
 options.temperature: 0.5
 options.flag: "false"
 ```
-Plan {brief} {{literally}} into {report}.
+Plan {brief} carefully into {report}.
 # @exec build
 ```config
 timeout: 15
@@ -113,7 +113,7 @@ printf clean
                 "launch_cmds":["printf launch"], "cmds":["printf bootstrap"],"env":"MODE=test"
             },
             "stages":[
-                {"type":"agent","name":"plan","prompt":["Plan {brief} {{literally}} into {report}."],
+                {"type":"agent","name":"plan","prompt":["Plan {brief} carefully into {report}."],
                  "interpolation":{"inputs":{"brief":"{brief}"},"outputs":{"report?":"artifact://report"}},
                  "options":{"idle_timeout":30,"done_check":"ready","capture_events":true,"temperature":0.5,"flag":"false"}},
                 {"type":"exec","name":"build","options":{"timeout":15,"retries":2,"cmds":["printf first","printf second"]}},
@@ -147,7 +147,7 @@ printf clean
     assert_eq!(snapshot["land"]["land_cmds"], json!(["printf land"]));
     assert_eq!(
         snapshot["stages"][0]["prompt"],
-        json!(["Plan {brief} {{literally}} into {report}."])
+        json!(["Plan {brief} carefully into {report}."])
     );
     assert_eq!(
         snapshot["stages"][1]["options"]["cmds"],

@@ -1,5 +1,8 @@
 //! Line-based Markdown definitions, parsed into source nodes before translation.
 mod blocks;
+pub(super) mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 mod expansion;
 mod loop_refs;
 mod placeholders;
@@ -15,9 +18,45 @@ use crate::schemas::error::SchemaError;
 use serde_json::Value;
 use std::path::Path;
 
-pub(super) fn parse(path: &Path, overlay: &Path) -> Result<Value, SchemaError> {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct Source {
+    pub path: std::path::PathBuf,
+    pub line: usize,
+    pub calls: Vec<String>,
+}
+
+impl Source {
+    pub(super) fn error(&self, stage: &str, message: &str) -> SchemaError {
+        let mut message = format!("{}:{}: {stage}: {message}", self.path.display(), self.line);
+        for call in self.calls.iter().rev() {
+            message.push_str(call);
+        }
+        SchemaError::Generic(message)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) enum PromptOrigin {
+    Inline(Source),
+    File(std::path::PathBuf),
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Sources {
+    pub stages: std::collections::HashMap<String, Source>,
+    pub prompts: std::collections::HashMap<String, Vec<PromptOrigin>>,
+}
+
+pub(super) fn parse_with_sources(
+    path: &Path,
+    overlay: &Path,
+) -> Result<(Value, Sources), SchemaError> {
     let (absolute, header, body) = read(path, "header", None)?;
     translate::translate(path, &absolute, overlay, header, body)
+}
+
+pub(super) fn parse(path: &Path, overlay: &Path) -> Result<Value, SchemaError> {
+    parse_with_sources(path, overlay).map(|(value, _)| value)
 }
 
 fn read(

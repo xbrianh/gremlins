@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::artifacts::loop_refs::LOOP_REFERENCE_RE;
 use crate::schemas::error::SchemaError;
 
+use super::error::StageError;
+
 /// A flattened stage descriptor used for name-filling.
 pub struct StageEntry {
     pub name: Option<String>,
@@ -105,7 +107,7 @@ pub fn fill_names(stages: &mut [StageEntry]) -> Result<(), SchemaError> {
 pub(crate) fn check_duplicate_producers(
     stages: &[StageNode],
     extra_out: &HashMap<String, String>,
-) -> Result<(), SchemaError> {
+) -> Result<(), StageError> {
     let mut seen: HashMap<String, (String, String)> = HashMap::new();
 
     for (key, uri_str) in extra_out {
@@ -120,7 +122,8 @@ pub(crate) fn check_duplicate_producers(
             return Err(SchemaError::Generic(format!(
                 "duplicate artifact producer: stage '{}' and stage '{}' both produce '{}'",
                 prev_name, "bootstrap", clean_uri
-            )));
+            ))
+            .into());
         }
         seen.insert(clean_uri, ("bootstrap".to_string(), uri_str.clone()));
     }
@@ -141,10 +144,11 @@ pub(crate) fn check_duplicate_producers(
                 }
                 let clean_uri = uri_str.clone();
                 if let Some((prev_name, _)) = seen.get(&clean_uri) {
-                    return Err(SchemaError::Generic(format!(
+                    return Err(StageError::from(SchemaError::Generic(format!(
                         "duplicate artifact producer: stage '{}' and stage '{}' both produce '{}'",
                         prev_name, stage.name, clean_uri
-                    )));
+                    )))
+                    .in_stage(&stage.name));
                 }
                 seen.insert(clean_uri, (stage.name.clone(), uri_str.clone()));
             }
@@ -156,7 +160,8 @@ pub(crate) fn check_duplicate_producers(
         // a seen map.
         for child in &stage.body {
             let child_slice = std::slice::from_ref(child);
-            check_duplicate_producers(child_slice, &HashMap::new())?;
+            check_duplicate_producers(child_slice, &HashMap::new())
+                .map_err(|error| error.in_stage(&stage.name))?;
         }
     }
 
@@ -203,7 +208,7 @@ pub(crate) fn check_unresolved_consumers(
     stages: &[StageNode],
     launch_cmds: &[String],
     cli_out: &HashMap<String, String>,
-) -> Result<(), SchemaError> {
+) -> Result<(), StageError> {
     check_unresolved_consumers_with_inputs(stages, launch_cmds, cli_out, &[])
 }
 
@@ -212,7 +217,7 @@ pub(crate) fn check_unresolved_consumers_with_inputs(
     launch_cmds: &[String],
     cli_out: &HashMap<String, String>,
     inherited_inputs: &[String],
-) -> Result<(), SchemaError> {
+) -> Result<(), StageError> {
     let mut produced: HashSet<String> = inherited_inputs.iter().cloned().collect();
 
     // Parse launch_cmds for gremlins:bind_artifact(...) — any argument
@@ -250,7 +255,7 @@ pub(crate) fn check_unresolved_consumers_with_inputs(
 }
 
 /// Symbolic scope keys retain loop identity, not the reference's relative depth.
-fn canonical_artifact(uri: &str, loops: &[Vec<usize>]) -> Option<String> {
+pub(super) fn canonical_artifact(uri: &str, loops: &[Vec<usize>]) -> Option<String> {
     let mut result = String::new();
     let mut end = 0;
     for caps in LOOP_REFERENCE_RE.captures_iter(uri) {
@@ -296,7 +301,7 @@ fn check_consumers_inner(
     path: &[usize],
     loops: &[Vec<usize>],
     inherited: bool,
-) -> Result<(), SchemaError> {
+) -> Result<(), StageError> {
     let base_produced = if is_parallel_child {
         // Each parallel child sees only the pre-parallel produced set
         produced.clone()
@@ -332,10 +337,11 @@ fn check_consumers_inner(
                     .as_ref()
                     .is_none_or(|uri| !check_set.contains(uri))
                 {
-                    return Err(SchemaError::UnresolvedArtifactConsumer {
+                    return Err(StageError::from(SchemaError::UnresolvedArtifactConsumer {
                         stage: stage.name.clone(),
                         uri,
-                    });
+                    })
+                    .in_stage(&stage.name));
                 }
             }
         }
@@ -390,7 +396,8 @@ fn check_consumers_inner(
                     &stage_path,
                     &child_loops,
                     inherited,
-                )?;
+                )
+                .map_err(|error| error.in_stage(&stage.name))?;
                 // Propagate outputs discovered in the child subtree up to parent.
                 for uri in &child_produced {
                     if !base_produced.contains(uri) {
@@ -405,7 +412,8 @@ fn check_consumers_inner(
                     &stage_path,
                     &child_loops,
                     inherited,
-                )?;
+                )
+                .map_err(|error| error.in_stage(&stage.name))?;
             }
         }
     }

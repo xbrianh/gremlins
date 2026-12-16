@@ -1683,6 +1683,7 @@ fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
 /// to create and run the gremlin.
 struct PreparedLaunch {
     definition: String,
+    built_definition: StaticDefinition,
     resolved_args: Vec<String>,
     project_root: PathBuf,
     model_override: Option<String>,
@@ -1766,6 +1767,7 @@ async fn prepare_launch(
 
     Ok(PreparedLaunch {
         definition: definition.to_string(),
+        built_definition: gremlin_def,
         resolved_args,
         project_root,
         model_override: model_override_str,
@@ -1807,6 +1809,17 @@ async fn validate(
     cli_model: Option<String>,
 ) -> Result<(), String> {
     let prepared = prepare_launch(definition, raw_args, cli_model).await?;
+    {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(prepared.built_definition.stage_tree().as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("cannot print stage tree: {error}"))?;
+    }
+    for warning in prepared.built_definition.warnings() {
+        eprintln!("warning: {warning}");
+    }
     eprintln!(
         "valid: {} (root: {})",
         prepared.definition,

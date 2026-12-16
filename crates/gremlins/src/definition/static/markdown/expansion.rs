@@ -133,15 +133,37 @@ impl Translator {
                 path: target.clone(),
                 directory: target.parent().unwrap().to_path_buf(),
                 context,
+                prompt_origins: call
+                    .get("__prompt_origins")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
             },
         );
+        let call_source = super::Source {
+            path: call_path.clone(),
+            line: block.line,
+            calls: self.references.calls.clone(),
+        };
         self.stack.push(target.clone());
         self.references.calls.push(format!(
             " (used from {}:{})",
             call_path.display(),
             block.line
         ));
-        let result = self.expand_file(&target, &name, block, &call, include, parallel);
+        let result = self
+            .expand_file(&target, &name, block, &call, include, parallel)
+            .map(|mut stages| {
+                for stage in &mut stages {
+                    if stage.get("__source").is_none() {
+                        stage["__source"] = json!(call_source);
+                    }
+                }
+                stages
+            });
         self.stack.pop();
         self.references.calls.pop();
         self.file = previous;
@@ -354,7 +376,7 @@ impl Translator {
                 return Err(error(target, 1, "", "the body must not be empty"));
             }
             stages.push(
-                json!({"type": "agent", "name": "agent", "prompt": [self.substitute(&body)]}),
+                json!({"type": "agent", "name": "agent", "prompt": [self.substitute(&body)], "__source": self.source(1), "__prompt_origins": [super::PromptOrigin::Inline(self.source(1))]}),
             );
         } else {
             self.documentation(&document.preamble, "", &[])?;
