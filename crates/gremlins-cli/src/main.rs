@@ -1824,23 +1824,10 @@ async fn validate(
     }
     eprintln!(
         "valid: {} (root: {})",
-        validation_definition_path(&prepared.definition, &prepared.definition_path).display(),
+        prepared.definition_path.display(),
         prepared.project_root.display()
     );
     Ok(())
-}
-
-fn validation_definition_path<'a>(definition: &'a str, resolved: &'a Path) -> &'a Path {
-    let path = Path::new(definition);
-    if path.components().count() > 1
-        || path
-            .extension()
-            .is_some_and(|ext| ext == "json5" || ext.eq_ignore_ascii_case("md"))
-    {
-        path
-    } else {
-        resolved
-    }
 }
 
 /// Rewrite `--key value` args so that `filepath`-typed bootstrap sources carry
@@ -2369,15 +2356,6 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn validation_output_resolves_names() {
-        let resolved = std::path::Path::new("/project/.gremlins/demo/GREMLIN.md");
-        assert_eq!(
-            super::validation_definition_path("demo", resolved),
-            resolved
-        );
-    }
-
     #[test]
     fn ls_usage_columns_preserve_reasoning_new_and_turns() {
         let _sandbox = LandSandbox::new();

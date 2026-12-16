@@ -26,14 +26,18 @@ fn project_definition_dirs_in(overlay: PathBuf, project_root: &std::path::Path) 
     dirs
 }
 
-/// The name shown for a definition, including directory-based Markdown definitions.
+pub(crate) fn markdown_definition_name(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(".gremlin.md")
+        .filter(|name| !name.is_empty())
+}
+
+/// The name shown for a definition.
 pub(crate) fn definition_display_name(path: &Path) -> Option<String> {
-    let name = if path.file_name().is_some_and(|name| name == "GREMLIN.md") {
-        path.parent()?.file_name()?
-    } else {
-        path.file_stem()?
-    };
-    name.to_str().map(String::from)
+    markdown_definition_name(path)
+        .or_else(|| path.file_stem()?.to_str())
+        .map(String::from)
 }
 
 fn definition_candidates(dir: &Path) -> Vec<PathBuf> {
@@ -43,9 +47,7 @@ fn definition_candidates(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir() && path.file_name().is_some_and(|name| name != "stages"))
-        .map(|path| path.join("GREMLIN.md"))
-        .filter(|path| path.is_file())
+        .filter(|path| path.is_file() && markdown_definition_name(path).is_some())
         .collect();
     paths.sort();
     paths
@@ -56,10 +58,10 @@ fn named_definition(dir: &Path, name: &str) -> Option<PathBuf> {
     let Component::Normal(name) = components.next()? else {
         return None;
     };
-    if name == "stages" || components.next().is_some() {
+    if name.is_empty() || components.next().is_some() {
         return None;
     }
-    let path = dir.join(name).join("GREMLIN.md");
+    let path = dir.join(format!("{}.gremlin.md", name.to_str()?));
     path.is_file().then_some(path)
 }
 
@@ -138,28 +140,15 @@ pub fn resolve_definition_path_in(
     let is_markdown = candidate
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-    if is_markdown
-        && candidate
-            .file_name()
-            .is_none_or(|name| name != "GREMLIN.md")
-    {
+    if is_markdown && markdown_definition_name(&candidate).is_none() {
         return Err(DiscoveryError::File { path: candidate });
     }
     if candidate.extension().is_some_and(|ext| ext == "json5")
         || is_markdown
         || candidate.components().count() > 1
     {
-        let candidate = if candidate.is_dir() {
-            let markdown = candidate.join("GREMLIN.md");
-            if !markdown.is_file() {
-                return Err(DiscoveryError::MarkdownDirectory { path: candidate });
-            }
-            markdown
-        } else {
-            candidate
-        };
         let resolved = candidate.canonicalize().unwrap_or(candidate);
-        if !resolved.exists() {
+        if !resolved.is_file() {
             return Err(DiscoveryError::File { path: resolved });
         }
         return Ok(resolved);
@@ -189,32 +178,29 @@ mod tests {
     }
 
     fn write_markdown(overlay: &Path, name: &str) -> PathBuf {
-        let dir = overlay.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("GREMLIN.md");
+        fs::create_dir_all(overlay).unwrap();
+        let path = overlay.join(format!("{name}.gremlin.md"));
         fs::write(&path, "# Definition").unwrap();
         path.canonicalize().unwrap()
     }
 
     #[test]
-    fn display_names_use_markdown_parent_or_file_stem() {
+    fn display_names_use_markdown_name_or_file_stem() {
         assert_eq!(
-            definition_display_name(Path::new("overlay/demo/GREMLIN.md")),
+            definition_display_name(Path::new("overlay/demo.gremlin.md")),
             Some("demo".into())
         );
     }
 
     #[test]
-    fn explicit_markdown_paths_and_directories() {
+    fn explicit_markdown_paths() {
         let (_env, project) = setup_dirs();
         let markdown = write_markdown(project.path(), "demo");
-        for path in [&markdown, markdown.parent().unwrap()] {
-            assert_eq!(
-                resolve_definition_path(path.to_str().unwrap(), project.path().to_path_buf())
-                    .unwrap(),
-                markdown
-            );
-        }
+        assert_eq!(
+            resolve_definition_path(markdown.to_str().unwrap(), project.path().to_path_buf())
+                .unwrap(),
+            markdown
+        );
     }
 
     #[test]
@@ -308,17 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_definition_name_skips_stages_dir() {
-        let (_env, project) = setup_dirs();
-        let stages = project.path().join(".gremlins").join("stages");
-        fs::create_dir_all(&stages).unwrap();
-        write_markdown(&stages, "foo");
-
-        let err = resolve_definition_name("foo", project.path().to_path_buf()).unwrap_err();
-        assert!(matches!(err, DiscoveryError::Name { available, .. } if available.is_empty()));
-    }
-
-    #[test]
     fn explicit_overlay_wins_over_the_env_override() {
         let mut env = EnvGuard::lock();
         let project = TempDir::new().unwrap();
@@ -352,12 +327,6 @@ mod tests {
         write_markdown(&fallback, "demo");
         let extra = write_markdown(&fallback, "extra");
         write_markdown(&overlay.join("stages"), "foo");
-        write_markdown(&fallback.join("stages"), "foo");
-        fs::write(overlay.join("legacy.json5"), "{}").unwrap();
-        fs::write(overlay.join("loose.md"), "# Loose").unwrap();
-        fs::create_dir_all(overlay.join("empty")).unwrap();
-        fs::create_dir_all(fallback.join("empty")).unwrap();
-        fs::create_dir_all(overlay.join("not-a-file/GREMLIN.md")).unwrap();
         env.set("GREMLINS_OVERLAY_DIR", &overlay);
 
         assert_eq!(

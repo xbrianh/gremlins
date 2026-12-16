@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn names_preserve_original_names_and_ignore_fenced_markers() {
         let source = "# @agent\n```markdown\n# @agent agent-3\n```\n# @agent\n# @agent agent\n# @agent agent-2\n";
-        let document = parse(source, 1, Path::new("GREMLIN.md")).unwrap();
+        let document = parse(source, 1, Path::new("sample.gremlin.md")).unwrap();
         let names: Vec<_> = document
             .blocks
             .iter()
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn use_prompt_fences_and_include_blocks_are_allowed() {
         let source = "# @use recipe\n```prompt\nmodel: literal prompt\n```\n# @include pipeline\n";
-        let document = parse(source, 1, Path::new("GREMLIN.md")).unwrap();
+        let document = parse(source, 1, Path::new("sample.gremlin.md")).unwrap();
         assert_eq!(document.blocks[0].kind, "use");
         assert!(document.blocks[0].explicit_name);
         assert!(matches!(
@@ -497,7 +497,7 @@ mod tests {
     fn known_payloads_are_not_mistaken_for_config() {
         for label in PAYLOADS.iter().filter(|label| **label != "config") {
             let source = format!("# @agent\n```{label}\nmodel: example\n```\n");
-            let document = parse(&source, 1, Path::new("GREMLIN.md")).unwrap();
+            let document = parse(&source, 1, Path::new("sample.gremlin.md")).unwrap();
             assert!(matches!(
                 &document.blocks[0].content[0],
                 Content::Fence { label: actual, .. } if actual == *label
@@ -525,21 +525,21 @@ mod tests {
         .map(|heading| {
             (
                 format!("# @agent review\nCheck the change.\n{heading}\n"),
-                "sample/GREMLIN.md:7: review:",
+                "sample.gremlin.md:7: review:",
             )
         })
         .chain([
             (
                 "# @agent\n# @agent\n```yaml\nmodel: example\n```\n# @agent agent-2\n".to_owned(),
-                "sample/GREMLIN.md:7: agent-3:",
+                "sample.gremlin.md:7: agent-3:",
             ),
             (
                 "# @sequence\n# @sequence\n## @agent\n```yaml\nmodel: example\n```\n# @sequence sequence-2\n"
                     .to_owned(),
-                "sample/GREMLIN.md:8: sequence-3.agent:",
+                "sample.gremlin.md:8: sequence-3.agent:",
             ),
         ]) {
-            let error = parse(&source, 5, Path::new("sample/GREMLIN.md"))
+            let error = parse(&source, 5, Path::new("sample.gremlin.md"))
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(context), "{error}");
@@ -552,7 +552,7 @@ mod tests {
         }
         let source =
             "# @agent review\n### Acceptance criteria\n\n```markdown\n# @exec example\n```\n";
-        let document = parse(source, 5, Path::new("sample/GREMLIN.md")).unwrap();
+        let document = parse(source, 5, Path::new("sample.gremlin.md")).unwrap();
         let block = &document.blocks[0];
         assert_eq!(block.name, "review");
         assert!(

@@ -13,7 +13,7 @@ impl Project {
     }
     fn check(&self, body: &str) -> Result<Vec<String>, crate::schemas::error::SchemaError> {
         let path = self.write(
-            "local/GREMLIN.md",
+            "local.gremlin.md",
             &format!("---\ndescription: Test\nmodel: cmd/true\n---\n{body}"),
         );
         let definition =
@@ -25,7 +25,7 @@ impl Project {
 #[test]
 fn prompt_diagnostics_resolve_runtime_names_and_warn_for_file_tokens() {
     let project = Project::new();
-    let file = project.write("local/context.md", "Ask {owner}");
+    let file = project.write("prompts/context.md", "Ask {owner}");
     let warnings = project.check("# @agent draft\n```config\ninputs.plan: notes.txt\noptions.review-style: careful\nprompt-files[]: context.md\n```\nUse {plan} in {review-style}/{review_style} style from {cwd}, leave ${HOME}.\n").unwrap();
     assert_eq!(
         warnings,
@@ -40,14 +40,14 @@ fn prompt_diagnostics_resolve_runtime_names_and_warn_for_file_tokens() {
 fn inline_use_token_reports_the_call_marker() {
     let project = Project::new();
     project.write(
-        "stages/review/GREMLIN.md",
+        "stages/review.gremlin.md",
         "---\n---\n# @agent\n```config\nprompt-files[]: {{prompt}}\n```\n",
     );
     let failure = project
         .check("# @use review\nReview {plna}.\n")
         .unwrap_err()
         .to_string();
-    assert!(failure.contains("local/GREMLIN.md:5:"), "{failure}");
+    assert!(failure.contains("local.gremlin.md:5:"), "{failure}");
     assert!(
         failure.contains("{plna}; literal braces belong in a prompt file"),
         "{failure}"
@@ -57,8 +57,8 @@ fn inline_use_token_reports_the_call_marker() {
 #[test]
 fn earlier_pass_warnings_match_the_callers_loop_through_nested_recipes() {
     let project = Project::new();
-    project.write("stages/forward/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n");
-    project.write("stages/writer/GREMLIN.md", "---\nmax-iterations: 3\n---\n# @exec write\n```config\noutputs.verdict: {{options.destination}}\n```\n```run\necho yes > {verdict}\n```\n");
+    project.write("stages/forward.gremlin.md", "---\nflatten-into-parent: true\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n");
+    project.write("stages/writer.gremlin.md", "---\nmax-iterations: 3\n---\n# @exec write\n```config\noutputs.verdict: {{options.destination}}\n```\n```run\necho yes > {verdict}\n```\n");
     let warnings = project.check("# @sequence outer\n```config\nmax-iterations: 4\n```\n## @use forward\n```config\noptions.destination: artifact://{loop_iter}/read.md\n```\n## @agent read\n```config\ninputs.previous: content(\"artifact://{loop_iter - 1}/{name}.md\")?\ninputs.missing: content(\"artifact://{loop_iter - 1}/missing.md\")?\n```\nRead {previous} and {missing}.\n").unwrap();
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("input \"missing\""), "{warnings:?}");
@@ -66,7 +66,7 @@ fn earlier_pass_warnings_match_the_callers_loop_through_nested_recipes() {
     let path = project
         .0
         .path()
-        .join(".gremlins/local/GREMLIN.md")
+        .join(".gremlins/local.gremlin.md")
         .canonicalize()
         .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();

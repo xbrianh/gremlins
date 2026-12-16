@@ -403,7 +403,7 @@ mod tests {
             text,
             10,
             kind,
-            Path::new("recipe.md"),
+            Path::new("stages/recipe.gremlin.md"),
             "stage",
             Some(&context()),
         )

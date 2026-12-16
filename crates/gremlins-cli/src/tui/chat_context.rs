@@ -800,8 +800,7 @@ mod tests {
                 "---\ndisable-model-invocation: not-a-boolean\n---\nBroken work.\n",
             ),
         ] {
-            std::fs::create_dir_all(overlay.join(name)).unwrap();
-            std::fs::write(overlay.join(name).join("GREMLIN.md"), source).unwrap();
+            std::fs::write(overlay.join(format!("{name}.gremlin.md")), source).unwrap();
         }
         std::fs::write(overlay.join("stages/unused.json5"), "{ stages: [] }\n").unwrap();
 
@@ -809,7 +808,7 @@ mod tests {
         let ctx = build_chat_context(&cwd);
 
         let error =
-            gremlins::definition::r#static::summarize_definition(&overlay.join("c/GREMLIN.md"))
+            gremlins::definition::r#static::summarize_definition(&overlay.join("c.gremlin.md"))
                 .unwrap_err()
                 .to_string()
                 .split_whitespace()
@@ -844,9 +843,8 @@ mod tests {
         let sandbox = tempfile::TempDir::new().unwrap();
         let project = tempfile::TempDir::new().unwrap();
         let custom = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(custom.path().join("custom")).unwrap();
         std::fs::write(
-            custom.path().join("custom/GREMLIN.md"),
+            custom.path().join("custom.gremlin.md"),
             "---\ndescription: Custom definition\n---\nDo the work.\n",
         )
         .unwrap();

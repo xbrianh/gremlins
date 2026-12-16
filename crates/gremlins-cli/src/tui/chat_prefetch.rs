@@ -427,15 +427,14 @@ mod tests {
         let sandbox = SandboxGuard::new();
         let project = sandbox.path().join("project");
         let overlay = project.join(".gremlins");
-        std::fs::create_dir_all(overlay.join("local")).unwrap();
-        std::fs::create_dir_all(overlay.join("stages/check")).unwrap();
+        std::fs::create_dir_all(overlay.join("stages")).unwrap();
         std::fs::write(
-            overlay.join("local/GREMLIN.md"),
+            overlay.join("local.gremlin.md"),
             "---\ndescription: Local work\ndisable-model-invocation: true\n---\n# @use verify\n```config\ndefinition: check\n```\n# @exec finish\n```run\necho done\n```\n",
         )
         .unwrap();
         std::fs::write(
-            overlay.join("stages/check/GREMLIN.md"),
+            overlay.join("stages/check.gremlin.md"),
             "---\ndescription: Check work\nflatten-into-parent: true\n---\n# @exec format\n```run\necho format\n```\n# @exec test\n```run\necho test\n```\n",
         )
         .unwrap();

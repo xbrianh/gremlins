@@ -8,7 +8,7 @@ use crate::test_support::Sandbox;
 
 fn write(sandbox: &Sandbox, source: &str) -> (PathBuf, PathBuf) {
     let overlay = sandbox.join("project/.gremlins");
-    let path = overlay.join("demo/GREMLIN.md");
+    let path = overlay.join("demo.gremlin.md");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, source).unwrap();
     (path, overlay)
@@ -18,7 +18,7 @@ fn write(sandbox: &Sandbox, source: &str) -> (PathBuf, PathBuf) {
 fn repository_markdown_pipelines_load() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     for name in ["local", "gh", "qa", "undrag", "drag-optimizer"] {
-        let path = root.join(".gremlins").join(name).join("GREMLIN.md");
+        let path = root.join(".gremlins").join(format!("{name}.gremlin.md"));
         StaticDefinition::from_source_file(&path, Some("cmd/true"), None)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     }
@@ -260,19 +260,14 @@ fn markdown_prompt_files_precede_inline_body() {
     let sandbox = Sandbox::new();
     let (path, overlay) = write(&sandbox, &format!("{HEADER}# @agent\n```config\nprompt-files[]: brief.md\nprompt-files[]: shared.md\n```\nInline body."));
     fs::create_dir_all(overlay.join("prompts")).unwrap();
-    fs::write(
-        path.parent().unwrap().join("brief.md"),
-        "Local brief.\n${GREMLIN_DIR}\n",
-    )
-    .unwrap();
-    fs::write(overlay.join("prompts/brief.md"), "Shared brief.").unwrap();
+    fs::write(overlay.join("prompts/brief.md"), "Shared brief.\n${HOME}\n").unwrap();
     fs::write(
         overlay.join("prompts/shared.md"),
         "# @exec example\n\nShared text.  \n",
     )
     .unwrap();
     let expected = json!([
-        "Local brief.\n${GREMLIN_DIR}\n",
+        "Shared brief.\n${HOME}\n",
         "# @exec example\n\nShared text.  \n",
         "Inline body."
     ]);

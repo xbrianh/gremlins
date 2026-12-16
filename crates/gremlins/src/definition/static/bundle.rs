@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config;
+use crate::core::discovery::markdown_definition_name;
 use crate::definition::r#static::expand;
 use crate::schemas::error::SchemaError;
 
@@ -21,10 +22,7 @@ use crate::schemas::error::SchemaError;
 /// relative to the target project.
 pub fn bundle_definition(yaml_path: &Path) -> Result<serde_json::Value, SchemaError> {
     let project_root = project_root_for(yaml_path);
-    let expanded = if yaml_path
-        .file_name()
-        .is_some_and(|name| name == "GREMLIN.md")
-    {
+    let expanded = if markdown_definition_name(yaml_path).is_some() {
         let overlay_dir = config::overlay_dir_without_env(&project_root);
         super::markdown::parse(yaml_path, &overlay_dir)?
     } else {

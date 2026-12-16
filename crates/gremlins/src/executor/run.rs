@@ -1745,13 +1745,12 @@ mod tests {
     fn markdown_fixture(source: &str, recipes: &[(&str, &str)]) -> Fixture {
         let (sandbox, mut gremlin) = stage_fixture([]);
         let overlay = sandbox.path().join(".gremlins");
+        std::fs::create_dir_all(overlay.join("stages")).unwrap();
         for (name, text) in recipes {
-            let path = overlay.join("stages").join(name).join("GREMLIN.md");
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let path = overlay.join("stages").join(format!("{name}.gremlin.md"));
             std::fs::write(path, text).unwrap();
         }
-        let path = overlay.join("local/GREMLIN.md");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = overlay.join("local.gremlin.md");
         let source = source.replace("{fixture_root}", &sandbox.path().to_string_lossy());
         std::fs::write(
             &path,

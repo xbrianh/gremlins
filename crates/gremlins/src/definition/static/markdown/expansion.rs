@@ -73,12 +73,12 @@ impl Translator {
                 "invalid definition name",
             ));
         }
-        let directory = if include {
-            self.overlay.join(&name)
+        let filename = format!("{name}.gremlin.md");
+        let target = if include {
+            self.overlay.join(&filename)
         } else {
-            self.overlay.join("stages").join(&name)
+            self.overlay.join("stages").join(&filename)
         };
-        let target = directory.join("GREMLIN.md");
         if !target.is_file() {
             return Err(error(
                 &self.path,
@@ -86,7 +86,7 @@ impl Translator {
                 stage,
                 &format!(
                     "definition {name:?} not found; searched {}",
-                    directory.display()
+                    target.display()
                 ),
             ));
         }
@@ -131,7 +131,6 @@ impl Translator {
             &mut self.file,
             FileContext {
                 path: target.clone(),
-                directory: target.parent().unwrap().to_path_buf(),
                 context,
                 prompt_origins: call
                     .get("__prompt_origins")
@@ -192,7 +191,6 @@ impl Translator {
         // Includes consume only the body: even malformed or unresolved header settings
         // must not be interpreted in the caller's context.
         if !include {
-            let header_text = self.substitute(&header_text);
             let select = |predicate: fn(&str) -> bool| {
                 header_text
                     .lines()
@@ -341,7 +339,7 @@ impl Translator {
                             &self.path,
                             entry.line,
                             "",
-                            "name must match the directory name",
+                            "name must match the file name",
                         ));
                     }
                     "model" | "max-iterations" | "interval" | "skip-if-exists" => {
@@ -376,7 +374,7 @@ impl Translator {
                 return Err(error(target, 1, "", "the body must not be empty"));
             }
             stages.push(
-                json!({"type": "agent", "name": "agent", "prompt": [self.substitute(&body)], "__source": self.source(1), "__prompt_origins": [super::PromptOrigin::Inline(self.source(1))]}),
+                json!({"type": "agent", "name": "agent", "prompt": [body], "__source": self.source(1), "__prompt_origins": [super::PromptOrigin::Inline(self.source(1))]}),
             );
         } else {
             self.documentation(&document.preamble, "", &[])?;

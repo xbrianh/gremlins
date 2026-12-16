@@ -12,14 +12,12 @@ pub(super) use super::settings::error;
 
 pub(super) struct FileContext {
     pub(super) path: PathBuf,
-    pub(super) directory: PathBuf,
     pub(super) context: Option<Context>,
     pub(super) prompt_origins: Vec<super::PromptOrigin>,
 }
 
 pub(super) struct Translator {
     pub(super) file: FileContext,
-    launch_directory: PathBuf,
     pub(super) overlay: PathBuf,
     pub(super) stack: Vec<PathBuf>,
     prompts: HashMap<PathBuf, String>,
@@ -47,15 +45,12 @@ pub(super) fn translate(
     header: Vec<Setting>,
     document: Document,
 ) -> Result<(Value, super::Sources), SchemaError> {
-    let directory = absolute.parent().expect("canonical file has a parent");
     let mut translator = Translator {
         file: FileContext {
             path: path.to_path_buf(),
-            directory: directory.to_path_buf(),
             context: None,
             prompt_origins: Vec::new(),
         },
-        launch_directory: directory.to_path_buf(),
         overlay: overlay.to_path_buf(),
         stack: vec![absolute.to_path_buf()],
         prompts: HashMap::new(),
@@ -70,7 +65,6 @@ pub(super) fn translate(
         }
         let content: Vec<_> = document.preamble.iter().collect();
         let body = prompt_body(&content, path, "agent")?;
-        let body = translator.substitute(&body);
         let source = translator.source(1);
         stages.push(json!({"type":"agent", "name":"agent", "prompt":[body],
             "__source": source, "__prompt_origins": [super::PromptOrigin::Inline(source.clone())]}));
@@ -149,11 +143,10 @@ impl Translator {
         line: usize,
         stage: &str,
     ) -> Result<String, SchemaError> {
-        let text = self.substitute(text);
         match &self.context {
-            Some(context) => placeholders::text_with_location(&text, context, commands)
+            Some(context) => placeholders::text_with_location(text, context, commands)
                 .map_err(|(offset, message)| error(&self.path, line + offset, stage, &message)),
-            None => Ok(text),
+            None => Ok(text.to_owned()),
         }
     }
 
@@ -193,20 +186,16 @@ impl Translator {
                     .map(|(offset, _)| node.line() + offset),
             );
         }
-        let text = self.substitute(body);
         match &self.context {
-            Some(context) => placeholders::text_with_location(&text, context, false)
+            Some(context) => placeholders::text_with_location(body, context, false)
                 .map_err(|(offset, message)| error(&self.path, lines[offset], stage, &message)),
-            None => Ok(text),
+            None => Ok(body.to_owned()),
         }
     }
 
     pub(super) fn header(&self, entries: Vec<Setting>) -> Result<Map<String, Value>, SchemaError> {
-        let dirname = self
-            .directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
+        let file_name =
+            crate::core::discovery::markdown_definition_name(&self.path).unwrap_or_default();
         let valid_name = |name: &str| {
             !name.is_empty()
                 && name.len() <= 64
@@ -217,19 +206,19 @@ impl Translator {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         };
-        if !valid_name(dirname) {
-            return Err(error(&self.path, 2, "", "directory name must use lowercase letters, digits and single hyphens, at most 64 characters"));
+        if !valid_name(file_name) {
+            return Err(error(&self.path, 2, "", "file name must use lowercase letters, digits and single hyphens, at most 64 characters"));
         }
         let mut root = Map::new();
-        root.insert("name".into(), json!(dirname));
+        root.insert("name".into(), json!(file_name));
         let mut description = false;
         let mut groups = Vec::new();
         for entry in entries {
             let text = entry.value.as_str().unwrap_or_default();
             match entry.key.as_str() {
                 "name" => {
-                    if !valid_name(text) || text != dirname {
-                        return Err(error(&self.path, entry.line, "", "name must match the directory name and use lowercase letters, digits and single hyphens, at most 64 characters"));
+                    if !valid_name(text) || text != file_name {
+                        return Err(error(&self.path, entry.line, "", "name must match the file name and use lowercase letters, digits and single hyphens, at most 64 characters"));
                     }
                 }
                 "description" => {
@@ -364,7 +353,7 @@ impl Translator {
             {
                 if label == "config" {
                     let entries = settings::parse_with_context(
-                        &self.substitute(text),
+                        text,
                         line + 1,
                         &block.kind,
                         &self.path,
@@ -550,10 +539,6 @@ impl Translator {
         Ok(Value::Object(value))
     }
 
-    pub(super) fn substitute(&self, text: &str) -> String {
-        text.replace("${GREMLIN_DIR}", &self.directory.to_string_lossy())
-    }
-
     fn prompt_file(
         &mut self,
         setting: &Setting,
@@ -573,50 +558,39 @@ impl Translator {
                 "prompt-files paths must be relative and must not contain ..",
             ));
         }
-        let mut directories = Vec::new();
-        if self.context.is_some() {
-            directories.push(self.launch_directory.clone());
+        let candidate = self.overlay.join("prompts").join(relative);
+        if !candidate.is_file() {
+            return Err(error(
+                &self.path,
+                setting.line,
+                stage,
+                &format!(
+                    "prompt file {name:?} not found; searched {}",
+                    candidate.display()
+                ),
+            ));
         }
-        directories.extend([self.directory.clone(), self.overlay.join("prompts")]);
-        for directory in &directories {
-            let candidate = directory.join(relative);
-            if candidate.is_file() {
-                let candidate = candidate.canonicalize().map_err(|failure| {
-                    error(
-                        &self.path,
-                        setting.line,
-                        stage,
-                        &format!("cannot resolve {}: {failure}", candidate.display()),
-                    )
-                })?;
-                if let Some(text) = self.prompts.get(&candidate) {
-                    return Ok((text.clone(), super::PromptOrigin::File(candidate)));
-                }
-                let text = std::fs::read_to_string(&candidate).map_err(|failure| {
-                    error(
-                        &self.path,
-                        setting.line,
-                        stage,
-                        &format!("cannot read {}: {failure}", candidate.display()),
-                    )
-                })?;
-                self.prompts.insert(candidate.clone(), text.clone());
-                return Ok((text, super::PromptOrigin::File(candidate)));
-            }
+        let candidate = candidate.canonicalize().map_err(|failure| {
+            error(
+                &self.path,
+                setting.line,
+                stage,
+                &format!("cannot resolve {}: {failure}", candidate.display()),
+            )
+        })?;
+        if let Some(text) = self.prompts.get(&candidate) {
+            return Ok((text.clone(), super::PromptOrigin::File(candidate)));
         }
-        Err(error(
-            &self.path,
-            setting.line,
-            stage,
-            &format!(
-                "prompt file {name:?} not found; searched {}",
-                directories
-                    .iter()
-                    .map(|directory| directory.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ))
+        let text = std::fs::read_to_string(&candidate).map_err(|failure| {
+            error(
+                &self.path,
+                setting.line,
+                stage,
+                &format!("cannot read {}: {failure}", candidate.display()),
+            )
+        })?;
+        self.prompts.insert(candidate.clone(), text.clone());
+        Ok((text, super::PromptOrigin::File(candidate)))
     }
 
     pub(super) fn documentation(

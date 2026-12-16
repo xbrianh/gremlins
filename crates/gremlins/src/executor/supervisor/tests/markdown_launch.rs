@@ -10,23 +10,21 @@ use serde_json::json;
 use std::fs;
 
 #[tokio::test]
-async fn markdown_directory_launch_and_snapshot_refresh() {
+async fn markdown_file_launch_and_snapshot_refresh() {
     let sandbox = Sandbox::new();
     let project = sandbox.join("project");
-    let directory = project.join(".gremlins/markdown-launch");
+    let directory = project.join(".gremlins");
     fs::create_dir_all(&directory).unwrap();
     let output = sandbox.join("executed.txt");
-    fs::write(
-        directory.join("execute.sh"),
-        format!("#!/bin/sh\nprintf 'executed' > '{}'\n", output.display()),
-    )
-    .unwrap();
-    let source = "---\ndescription: Launch a Markdown gremlin\nmodel: cmd/true\n---\n# @exec execute\n```run\nsh '${GREMLIN_DIR}/execute.sh'\n```\n";
-    let definition = directory.join("GREMLIN.md");
-    fs::write(&definition, source).unwrap();
+    let source = format!(
+        "---\ndescription: Launch a Markdown gremlin\nmodel: cmd/true\n---\n# @exec execute\n```run\nprintf 'executed' > '{}'\n```\n",
+        output.display()
+    );
+    let definition = directory.join("markdown-launch.gremlin.md");
+    fs::write(&definition, &source).unwrap();
     let (registry, _shutdown) = spawn_test_actor().await;
     let response = handle_launch(
-        &json!({"definition":directory,"project_root":project}),
+        &json!({"definition":definition,"project_root":project}),
         &registry,
     )
     .await;

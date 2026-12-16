@@ -18,6 +18,7 @@ use crate::builders::definition::{fill_builder_names, DefinitionBuilder, LandBui
 use crate::builders::exec::ExecBuilder;
 use crate::clients::client::validate_task_model_spec;
 use crate::config;
+use crate::core::discovery::markdown_definition_name;
 use crate::definition::r#static::expand;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -56,14 +57,14 @@ const LEGACY_STAGE_MODEL_KEYS: [(&str, &str); 2] =
 // ---------------------------------------------------------------------------
 
 impl StaticDefinition {
-    /// Load a JSON5 definition or a directory-based `GREMLIN.md` definition.
+    /// Load a JSON5 definition or a flat `<name>.gremlin.md` definition.
     /// Both formats use the same builders and settings-based model resolution.
     pub fn from_source_file(
         path: &Path,
         model_override: Option<&str>,
         config_default_model: Option<&str>,
     ) -> Result<Self, SchemaError> {
-        if path.file_name().is_none_or(|name| name != "GREMLIN.md") {
+        if markdown_definition_name(path).is_none() {
             return Self::from_json5_file(path, model_override, config_default_model);
         }
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());

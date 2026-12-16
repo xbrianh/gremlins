@@ -26,7 +26,7 @@ impl Project {
 
     fn pipeline(&self, body: &str) -> PathBuf {
         self.write(
-            "local/GREMLIN.md",
+            "local.gremlin.md",
             &format!("---\ndescription: Test pipeline\nmodel: cmd/true\n---\n{body}"),
         )
     }
@@ -42,9 +42,9 @@ impl Project {
 fn nested_flattened_recipes_expand_commands_names_limits_and_prompts() {
     let project = Project::new();
     project.write("prompts/shared.md", "Shared prompt");
-    project.write("local/caller.md", "Caller prompt");
-    project.write("stages/verify/GREMLIN.md", "---\nrequired-options[]: cmds\nrequired-prompt: true\nmax-iterations: {{options.max_iterations | default(3)}}\n---\n# @exec commands\n```run\n{{options.cmds}}\n```\n# @agent repair\n```config\nprompt-files[]: {{prompt}}\n```\n");
-    project.write("stages/check-and-fix/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @exec format\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
+    project.write("prompts/caller.md", "Caller prompt");
+    project.write("stages/verify.gremlin.md", "---\nrequired-options[]: cmds\nrequired-prompt: true\nmax-iterations: {{options.max_iterations | default(3)}}\n---\n# @exec commands\n```run\n{{options.cmds}}\n```\n# @agent repair\n```config\nprompt-files[]: {{prompt}}\n```\n");
+    project.write("stages/check-and-fix.gremlin.md", "---\nflatten-into-parent: true\n---\n# @exec format\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
     let path = project.pipeline("# @use verify-implementation\n```config\ndefinition: check-and-fix\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nImplementation prompt\n# @use verify-address\n```config\ndefinition: check-and-fix\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nAddress prompt\n");
     let expanded = project.parse(&path);
     let stages = expanded["stages"].as_array().unwrap();
@@ -83,8 +83,8 @@ fn nested_flattened_recipes_expand_commands_names_limits_and_prompts() {
 #[test]
 fn loop_references_keep_caller_binding_across_recipes() {
     let project = Project::new();
-    project.write("stages/forward/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @use worker\n```config\noptions.previous: {{options.previous}}\noptions.again: {{options.previous}}\noptions.count: {{options.count | default(3)}}\n```\n");
-    project.write("stages/worker/GREMLIN.md", "---\nmax-iterations: {{options.count}}\n---\n# @exec read\n```config\ninputs.previous: {{options.previous}}\ninputs.again: {{options.again}}\ninputs.repeated: {{options.previous}}\ninputs.literal: literal-{__gremlins_loop_ref_0}\noutputs.current: artifact://{loop_iter}/current\n```\n```run\necho {previous} {again} {repeated} {literal} {current} {{options.previous}} {__gremlins_loop_ref_0}\n```\n");
+    project.write("stages/forward.gremlin.md", "---\nflatten-into-parent: true\n---\n# @use worker\n```config\noptions.previous: {{options.previous}}\noptions.again: {{options.previous}}\noptions.count: {{options.count | default(3)}}\n```\n");
+    project.write("stages/worker.gremlin.md", "---\nmax-iterations: {{options.count}}\n---\n# @exec read\n```config\ninputs.previous: {{options.previous}}\ninputs.again: {{options.again}}\ninputs.repeated: {{options.previous}}\ninputs.literal: literal-{__gremlins_loop_ref_0}\noutputs.current: artifact://{loop_iter}/current\n```\n```run\necho {previous} {again} {repeated} {literal} {current} {{options.previous}} {__gremlins_loop_ref_0}\n```\n");
     for (count, depth) in [(1, 0), (3, 1)] {
         let path = project.pipeline(&format!("# @sequence outer\n```config\nmax-iterations: 4\n```\n## @use forward\n```config\noptions.count: {count}\noptions.previous: artifact://{{loop_iter - 1}}/previous?fallback\n```\n"));
         let expanded = project.parse(&path);
@@ -120,7 +120,7 @@ fn loop_references_keep_caller_binding_across_recipes() {
 #[test]
 fn wrapped_recipe_applies_call_model_and_boundary_artifacts() {
     let project = Project::new();
-    project.write("stages/work/GREMLIN.md", "---\nmodel: cmd/header\n---\n# @exec first\n```run\ncat {brief}\n```\n# @exec last\n```run\nprintf done > {result}\n```\n");
+    project.write("stages/work.gremlin.md", "---\nmodel: cmd/header\n---\n# @exec first\n```run\ncat {brief}\n```\n# @exec last\n```run\nprintf done > {result}\n```\n");
     let path = project.pipeline("# @use named\n```config\ndefinition: work\nmodel: cmd/caller\ninputs.brief: input.txt\noutputs.result: output.txt\n```\n");
     let expanded = project.parse(&path);
     let sequence = &expanded["stages"][0];
@@ -140,7 +140,7 @@ fn wrapped_recipe_applies_call_model_and_boundary_artifacts() {
 #[test]
 fn recipe_requirements_and_generated_names_preserve_typed_settings() {
     let project = Project::new();
-    project.write("stages/work/GREMLIN.md", "---\nrequired-options[]: {{options.required}}\nmax-iterations: {{options.limit}}\n---\n# @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");
+    project.write("stages/work.gremlin.md", "---\nrequired-options[]: {{options.required}}\nmax-iterations: {{options.limit}}\n---\n# @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");
     let path = project.pipeline("# @sequence\n## @exec first\n```run\ntrue\n```\n# @sequence\n## @exec second\n```run\ntrue\n```\n# @use sequence-2\n```config\ndefinition: work\noptions.required[]: limit\noptions.required[]: tool\noptions.limit: 4\noptions.tool: true\n```\n");
     let expanded = project.parse(&path);
     let stages = expanded["stages"].as_array().unwrap();
@@ -158,7 +158,7 @@ fn recipe_requirements_and_generated_names_preserve_typed_settings() {
 #[test]
 fn command_lists_stop_inside_redirected_subshells() {
     let project = Project::new();
-    project.write("stages/check/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @exec check\n```run\n(\n{{options.cmds}}\n) > \"{log}\" 2>&1; rc=$?\nexit $rc\n```\n");
+    project.write("stages/check.gremlin.md", "---\nflatten-into-parent: true\n---\n# @exec check\n```run\n(\n{{options.cmds}}\n) > \"{log}\" 2>&1; rc=$?\nexit $rc\n```\n");
     for (first, succeeds, expected) in [
         ("true && false", false, ""),
         ("echo first", true, "first\nsecond\n"),
@@ -184,10 +184,10 @@ fn command_lists_stop_inside_redirected_subshells() {
 #[test]
 fn nested_prompt_forwarding_preserves_literal_and_file_identity() {
     let project = Project::new();
-    project.write("local/literal", "A different file");
-    project.write("local/file.md", "File prompt");
-    project.write("stages/outer/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @use inner\n```config\nprompt-files[]:   {{ prompt }}\n```\n");
-    project.write("stages/inner/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @agent worker\n```config\nprompt-files[]: {{prompt}}\n```\n");
+    project.write("prompts/literal", "A different file");
+    project.write("prompts/file.md", "File prompt");
+    project.write("stages/outer.gremlin.md", "---\nflatten-into-parent: true\n---\n# @use inner\n```config\nprompt-files[]:   {{ prompt }}\n```\n");
+    project.write("stages/inner.gremlin.md", "---\nflatten-into-parent: true\n---\n# @agent worker\n```config\nprompt-files[]: {{prompt}}\n```\n");
     let path = project.pipeline("# @use outer\n```config\nprompt-files[]: file.md\n```\nliteral\n");
     let expanded = project.parse(&path);
     assert_eq!(
@@ -197,19 +197,17 @@ fn nested_prompt_forwarding_preserves_literal_and_file_identity() {
 }
 
 #[test]
-fn recipe_prompt_lookup_prefers_launching_pipeline_then_recipe() {
+fn recipe_prompt_files_resolve_subdirectories_under_overlay_prompts() {
     let project = Project::new();
-    project.write("stages/work/default.md", "Recipe default");
-    project.write("stages/work/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @agent work\n```config\nprompt-files[]: default.md\n```\n");
+    project.write(
+        "prompts/review/context.md",
+        "Recipe context from a subdirectory",
+    );
+    project.write("stages/work.gremlin.md", "---\nflatten-into-parent: true\n---\n# @agent work\n```config\nprompt-files[]: review/context.md\n```\n");
     let path = project.pipeline("# @use work\n");
     assert_eq!(
         project.parse(&path)["stages"][0]["prompt"],
-        json!(["Recipe default"])
-    );
-    project.write("local/default.md", "Pipeline override");
-    assert_eq!(
-        project.parse(&path)["stages"][0]["prompt"],
-        json!(["Pipeline override"])
+        json!(["Recipe context from a subdirectory"])
     );
 }
 
@@ -217,10 +215,10 @@ fn recipe_prompt_lookup_prefers_launching_pipeline_then_recipe() {
 fn use_and_include_resolve_separate_namespaces_and_wrap_parallel_includes() {
     let project = Project::new();
     project.write(
-        "stages/base/GREMLIN.md",
+        "stages/base.gremlin.md",
         "---\n---\n# @exec recipe\n```run\necho recipe\n```\n",
     );
-    project.write("base/GREMLIN.md", "---\nname: ignored-header\ntask-models.default: profile/nonexistent\nrequire-one-of[]: undeclared\n---\n# @exec one\n```run\necho one\n```\n# @exec two\n```run\necho two\n```\n");
+    project.write("base.gremlin.md", "---\nname: ignored-header\ntask-models.default: profile/nonexistent\nrequire-one-of[]: undeclared\n---\n# @exec one\n```run\necho one\n```\n# @exec two\n```run\necho two\n```\n");
     let path = project.pipeline("# @use recipe-call\n```config\ndefinition: base\n```\n# @include base\n# @parallel together\n## @include base\n");
     let expanded = project.parse(&path);
     let stages = &expanded["stages"];
@@ -238,9 +236,9 @@ fn use_and_include_resolve_separate_namespaces_and_wrap_parallel_includes() {
 #[test]
 fn nested_recipe_errors_report_source_and_each_call_site() {
     let project = Project::new();
-    project.write("stages/outer/GREMLIN.md", "---\n---\n# @use inner\n");
+    project.write("stages/outer.gremlin.md", "---\n---\n# @use inner\n");
     project.write(
-        "stages/inner/GREMLIN.md",
+        "stages/inner.gremlin.md",
         "---\n---\n# @agent broken\n```config\nmodle: cmd/true\n```\nPrompt\n",
     );
     let path = project.pipeline("# @use outer\n");
@@ -248,20 +246,20 @@ fn nested_recipe_errors_report_source_and_each_call_site() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("stages/inner/GREMLIN.md:5: broken:"),
+        error.contains("stages/inner.gremlin.md:5: broken:"),
         "{error}"
     );
     assert!(
-        error.contains("used from") && error.contains("stages/outer/GREMLIN.md:3"),
+        error.contains("used from") && error.contains("stages/outer.gremlin.md:3"),
         "{error}"
     );
-    assert!(error.contains("local/GREMLIN.md:5"), "{error}");
+    assert!(error.contains("local.gremlin.md:5"), "{error}");
 }
 
 #[test]
 fn recipe_build_error_has_final_path_and_call_site() {
     let project = Project::new();
-    let recipe = project.write("stages/review/GREMLIN.md", "---\nflatten-into-parent: true\n---\n# @agent\n```config\ninputs.plan: content(\"artifact://plan.md\")?\nprompt-files[]: {{prompt}}\n```\n");
+    let recipe = project.write("stages/review.gremlin.md", "---\nflatten-into-parent: true\n---\n# @agent\n```config\ninputs.plan: content(\"artifact://plan.md\")?\nprompt-files[]: {{prompt}}\n```\n");
     let path = project.pipeline("# @parallel reviews\n## @use\n```config\ndefinition: review\n```\nRead {plan}.\n## @use\n```config\ndefinition: review\n```\nReview the change.\n");
     let error = crate::definition::r#static::StaticDefinition::from_source_file(&path, None, None)
         .unwrap_err()
