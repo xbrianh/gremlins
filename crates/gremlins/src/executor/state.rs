@@ -3213,7 +3213,7 @@ pub(crate) fn record_stage_error(store: &dyn StateStore, class: &str, detail: &s
     if class.is_empty() || !store.exists("state.json") {
         return;
     }
-    let attempt = attempt_of(&store.state_tree());
+    let attempt = attempt_of(&store.checkpoint_tree());
     if attempt.is_empty() {
         return;
     }
@@ -3228,7 +3228,7 @@ pub(crate) fn stage_error(store: &dyn StateStore) -> Option<Map<String, Value>> 
     if !store.exists("state.json") {
         return None;
     }
-    let attempt = attempt_of(&store.state_tree());
+    let attempt = attempt_of(&store.checkpoint_tree());
     if attempt.is_empty() {
         return None;
     }
@@ -4854,6 +4854,9 @@ mod tests {
                 unreachable!("checkout stub does not execute stages")
             }
             fn state_tree(&self) -> Map<String, Value> {
+                panic!("bail helpers must not replay progress history")
+            }
+            fn checkpoint_tree(&self) -> Map<String, Value> {
                 serde_json::json!({"attempt": "current"})
                     .as_object()
                     .unwrap()
@@ -4980,6 +4983,7 @@ mod tests {
             assert_eq!(store.read_field("map"), Some(serde_json::json!({})));
         }
         record_stage_error(&store, "other", "structured bail");
+        assert_eq!(stage_error(&store).unwrap()["detail"], "structured bail");
         assert_eq!(
             stage_error_for_attempt(&store, "current").unwrap().unwrap()["detail"],
             "structured bail"
