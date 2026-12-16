@@ -2695,10 +2695,10 @@ mod tests {
         let mut env = EnvGuard::lock();
         let project = tempfile::tempdir().unwrap();
         let overlay = project.path().join(config::overlay_dirname());
-        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::create_dir_all(overlay.join("demo")).unwrap();
         std::fs::write(
-            overlay.join("demo.json5"),
-            r#"{ default_model: "cmd/true", stages: [] }"#,
+            overlay.join("demo/GREMLIN.md"),
+            "---\ndescription: Demo\n---\nDo the work.\n",
         )
         .unwrap();
 
@@ -2708,7 +2708,7 @@ mod tests {
         let found = resolve_definition_in_project("demo", project.path());
         let missing = resolve_definition_in_project("nope", project.path());
 
-        assert!(found.is_some_and(|path| path.ends_with("demo.json5")));
+        assert!(found.is_some_and(|path| path.ends_with("demo/GREMLIN.md")));
         assert!(missing.is_none());
     }
 

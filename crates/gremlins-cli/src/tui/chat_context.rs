@@ -329,7 +329,7 @@ fn toolchain_hints_section(inputs: &ContextInputs<'_>) -> Vec<ChatSection> {
     }
 }
 
-/// Launchable gremlin definition names, in discovery-layer order.
+/// Invocable gremlin descriptions, in discovery-layer order.
 ///
 /// Loading the global config first ensures `paths.overlay-dir` from
 /// `settings.yaml` is visible to the discovery layer. The load is allowed to
@@ -339,16 +339,35 @@ fn gremlin_definitions_section(inputs: &ContextInputs<'_>) -> Vec<ChatSection> {
     let _ = gremlins::config::global_config();
 
     let definitions = gremlins::core::discovery::list_definitions(inputs.cwd.into());
-    if definitions.is_empty() {
-        return Vec::new();
-    }
-
-    let body = definitions
+    let rows = definitions
         .into_iter()
-        .map(|(name, _path)| name)
-        .collect::<Vec<_>>()
-        .join("\n");
-    vec![ChatSection::new("Gremlin definitions", body)]
+        .filter_map(|(name, path)| {
+            match gremlins::definition::r#static::summarize_definition(&path) {
+                Ok(summary) if summary.disable_model_invocation => None,
+                Ok(summary) => {
+                    let description = summary
+                        .description
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Some(format!("{name} — {description}"))
+                }
+                Err(error) => {
+                    let error = error
+                        .to_string()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Some(format!("{name} — cannot be loaded: {error}"))
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        Vec::new()
+    } else {
+        vec![ChatSection::new("Gremlin definitions", rows.join("\n"))]
+    }
 }
 
 /// The multi-section git block: branch, remotes, status, recent commits, and
@@ -762,23 +781,46 @@ mod tests {
     }
 
     #[test]
-    fn gremlin_definitions_list_bare_names_in_order_and_excludes_stages() {
+    fn gremlin_definitions_describe_working_skip_disabled_and_report_broken() {
         let _guard = ConfigEnvGuard::lock();
         let tmp = tempfile::TempDir::new().unwrap();
         let overlay = tmp.path().join(".gremlins");
         std::fs::create_dir_all(overlay.join("stages")).unwrap();
-        std::fs::write(overlay.join("a.json5"), "{ stages: [] }\n").unwrap();
-        std::fs::write(overlay.join("b.json5"), "{ stages: [] }\n").unwrap();
-        std::fs::write(overlay.join("stages/c.json5"), "{ stages: [] }\n").unwrap();
+        for (name, source) in [
+            (
+                "a",
+                "---\ndescription: \"Working\\ndefinition\"\n---\nDo the work.\n",
+            ),
+            (
+                "b",
+                "---\ndescription: Hidden definition\ndisable-model-invocation: true\n---\nHidden work.\n",
+            ),
+            (
+                "c",
+                "---\ndisable-model-invocation: not-a-boolean\n---\nBroken work.\n",
+            ),
+        ] {
+            std::fs::create_dir_all(overlay.join(name)).unwrap();
+            std::fs::write(overlay.join(name).join("GREMLIN.md"), source).unwrap();
+        }
+        std::fs::write(overlay.join("stages/unused.json5"), "{ stages: [] }\n").unwrap();
 
         let cwd = tmp.path().to_string_lossy().into_owned();
         let ctx = build_chat_context(&cwd);
 
-        assert!(ctx.contains("Gremlin definitions:\na\nb"), "ctx: {ctx}");
-        assert!(!ctx.contains(".json5"), "ctx: {ctx}");
-        assert!(!ctx.contains("c.json5"), "ctx: {ctx}");
-        assert!(!ctx.contains("stages/"), "ctx: {ctx}");
-        assert!(!ctx.contains("Gremlin definitions:\na\nb\nc"), "ctx: {ctx}");
+        let error =
+            gremlins::definition::r#static::summarize_definition(&overlay.join("c/GREMLIN.md"))
+                .unwrap_err()
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+        assert_eq!(
+            ctx.split("\n\n")
+                .find(|section| section.starts_with("Gremlin definitions:"))
+                .unwrap(),
+            format!("Gremlin definitions:\na — Working definition\nc — cannot be loaded: {error}")
+        );
     }
 
     #[test]
@@ -802,7 +844,12 @@ mod tests {
         let sandbox = tempfile::TempDir::new().unwrap();
         let project = tempfile::TempDir::new().unwrap();
         let custom = tempfile::TempDir::new().unwrap();
-        std::fs::write(custom.path().join("custom.json5"), "{ stages: [] }\n").unwrap();
+        std::fs::create_dir_all(custom.path().join("custom")).unwrap();
+        std::fs::write(
+            custom.path().join("custom/GREMLIN.md"),
+            "---\ndescription: Custom definition\n---\nDo the work.\n",
+        )
+        .unwrap();
 
         let config_dir = sandbox.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -813,8 +860,10 @@ mod tests {
         let cwd = project.path().to_string_lossy().into_owned();
         let ctx = build_chat_context(&cwd);
 
-        assert!(ctx.contains("Gremlin definitions:\ncustom"), "ctx: {ctx}");
-        assert!(!ctx.contains("custom.json5"), "ctx: {ctx}");
+        assert!(
+            ctx.contains("Gremlin definitions:\ncustom — Custom definition"),
+            "ctx: {ctx}"
+        );
     }
 
     #[test]

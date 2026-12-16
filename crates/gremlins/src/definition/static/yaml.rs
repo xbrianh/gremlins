@@ -959,7 +959,7 @@ fn land_from_json_builder(
 
 /// The project root: the parent of the nearest ancestor `.gremlins` directory,
 /// falling back to the definition's own directory.
-fn project_root_for(path: &Path) -> PathBuf {
+pub(super) fn project_root_for(path: &Path) -> PathBuf {
     let mut current = path.parent();
     while let Some(directory) = current {
         if directory

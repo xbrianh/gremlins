@@ -26,6 +26,7 @@ pub(crate) mod error;
 pub(crate) mod expand;
 pub mod loader;
 pub(crate) mod markdown;
+pub use markdown::{summarize_definition, DefinitionSummary};
 pub(crate) mod prompts;
 pub(crate) mod resolve;
 mod tree;

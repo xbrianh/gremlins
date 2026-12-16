@@ -55,6 +55,44 @@ pub(super) fn parse_with_sources(
     translate::translate(path, &absolute, overlay, header, body)
 }
 
+/// Display metadata and expanded top-level stage names for a Markdown definition.
+#[derive(Debug)]
+pub struct DefinitionSummary {
+    pub description: String,
+    pub disable_model_invocation: bool,
+    pub stages: Vec<String>,
+}
+
+/// Read and expand a Markdown definition without building stages or selecting models.
+pub fn summarize_definition(path: &Path) -> Result<DefinitionSummary, SchemaError> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let project = super::yaml::project_root_for(&path);
+    let overlay = crate::config::overlay_dir_without_env(&project);
+    let (absolute, header, body) = read(&path, "header", None)?;
+    let mut summary = DefinitionSummary {
+        description: String::new(),
+        disable_model_invocation: false,
+        stages: Vec::new(),
+    };
+    for entry in &header {
+        match entry.key.as_str() {
+            "description" => summary.description = entry.value.as_str().unwrap_or_default().into(),
+            "disable-model-invocation" => {
+                summary.disable_model_invocation = entry.value.as_bool().unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    let (value, _) = translate::translate(&path, &absolute, &overlay, header, body)?;
+    summary.stages = value["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|stage| stage["name"].as_str().map(String::from))
+        .collect();
+    Ok(summary)
+}
+
 pub(super) fn parse(path: &Path, overlay: &Path) -> Result<Value, SchemaError> {
     parse_with_sources(path, overlay).map(|(value, _)| value)
 }

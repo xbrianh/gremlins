@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub mod error;
 pub use error::DiscoveryError;
@@ -43,15 +43,24 @@ fn definition_candidates(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json5"))
+        .filter(|path| path.is_dir() && path.file_name().is_some_and(|name| name != "stages"))
+        .map(|path| path.join("GREMLIN.md"))
+        .filter(|path| path.is_file())
         .collect();
     paths.sort();
     paths
 }
 
 fn named_definition(dir: &Path, name: &str) -> Option<PathBuf> {
-    let path = dir.join(format!("{name}.json5"));
-    path.exists().then_some(path)
+    let mut components = Path::new(name).components();
+    let Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    if name == "stages" || components.next().is_some() {
+        return None;
+    }
+    let path = dir.join(name).join("GREMLIN.md");
+    path.is_file().then_some(path)
 }
 
 pub fn list_definitions(project_root: PathBuf) -> Vec<(String, PathBuf)> {
@@ -93,10 +102,6 @@ pub fn resolve_definition_name_in(
         }
     }
 
-    // Stage-definition JSON5s live under .gremlins/stages/ and are resolved
-    // by load_stage_def_from_dirs, not by gremlin-definition resolution.
-    let stages_dir = overlay.join("stages");
-
     let mut names: Vec<String> = Vec::new();
     for d in project_definition_dirs_in(overlay, &project_root) {
         let mut local_names: Vec<String> = definition_candidates(&d)
@@ -105,17 +110,6 @@ pub fn resolve_definition_name_in(
             .collect();
         local_names.sort();
         names.extend(local_names);
-    }
-    // Include stages/ names in error listing.
-    if let Ok(entries) = std::fs::read_dir(&stages_dir) {
-        let mut stems: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "json5"))
-            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-            .collect();
-        stems.sort();
-        names.extend(stems);
     }
     let mut seen = HashSet::new();
     names.retain(|n| seen.insert(n.clone()));
@@ -141,12 +135,6 @@ pub fn resolve_definition_path_in(
     base_dir: PathBuf,
 ) -> Result<PathBuf, DiscoveryError> {
     let candidate = PathBuf::from(name_or_path);
-    if candidate
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
-    {
-        return Err(DiscoveryError::LegacyYaml { path: candidate });
-    }
     let is_markdown = candidate
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
@@ -177,30 +165,7 @@ pub fn resolve_definition_path_in(
         return Ok(resolved);
     }
 
-    let overlay = crate::config::overlay_dir_preferring(explicit_overlay, &base_dir);
-    let definition_dirs = project_definition_dirs_in(overlay.clone(), &base_dir);
-    for d in &definition_dirs {
-        if let Some(project_scoped) = named_definition(d, name_or_path) {
-            return Ok(project_scoped.canonicalize().unwrap_or(project_scoped));
-        }
-    }
-
-    // Also search .gremlins/stages/ for stage-definition JSON5s.
-    let stages_dir = overlay.join("stages");
-    let candidate = stages_dir.join(format!("{}.json5", name_or_path));
-    if candidate.exists() {
-        return Ok(candidate.canonicalize().unwrap_or(candidate));
-    }
-
-    let dirs: Vec<String> = definition_dirs
-        .iter()
-        .chain(std::iter::once(&stages_dir))
-        .map(|d| d.display().to_string())
-        .collect();
-    Err(DiscoveryError::Path {
-        name: name_or_path.to_string(),
-        dirs: dirs.join(" or "),
-    })
+    resolve_definition_name_in(name_or_path, explicit_overlay, base_dir)
 }
 
 #[cfg(test)]
@@ -263,8 +228,8 @@ mod tests {
     fn test_list_definitions_project_only() {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
-        fs::write(overlay.join("foo.json5"), "stages: []").unwrap();
-        fs::write(overlay.join("bar.json5"), "stages: []").unwrap();
+        write_markdown(&overlay, "foo");
+        write_markdown(&overlay, "bar");
 
         let result = list_definitions(project.path().to_path_buf());
         assert_eq!(result.len(), 2);
@@ -277,7 +242,7 @@ mod tests {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
-        fs::write(overlay.join("boss.json5"), "stages: [a]").unwrap();
+        write_markdown(&overlay, "boss");
 
         let result = list_definitions(project.path().to_path_buf());
         assert_eq!(result.len(), 1);
@@ -292,16 +257,19 @@ mod tests {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
-        fs::write(overlay.join("test.json5"), "stages: []").unwrap();
+        let markdown = write_markdown(&overlay, "test");
 
         let result = resolve_definition_name("test", project.path().to_path_buf()).unwrap();
-        assert!(result.ends_with("test.json5"));
+        assert_eq!(result, markdown);
     }
 
     #[test]
     fn test_resolve_definition_name_not_found() {
         let (_env, project) = setup_dirs();
+        let overlay = project.path().join(".gremlins");
+        write_markdown(&overlay, "available");
         let err = resolve_definition_name("nope", project.path().to_path_buf()).unwrap_err();
+        assert!(matches!(&err, DiscoveryError::Name { available, .. } if available == "available"));
         let msg = err.to_string();
         assert!(msg.contains("nope"));
         assert!(msg.contains("not found"));
@@ -312,10 +280,10 @@ mod tests {
         let (_env, project) = setup_dirs();
         let overlay = project.path().join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
-        fs::write(overlay.join("bare.json5"), "stages: []").unwrap();
+        let markdown = write_markdown(&overlay, "bare");
 
         let result = resolve_definition_path("bare", project.path().to_path_buf()).unwrap();
-        assert!(result.ends_with("bare.json5"));
+        assert_eq!(result, markdown);
     }
 
     #[test]
@@ -323,22 +291,6 @@ mod tests {
         let (_env, project) = setup_dirs();
         let err = resolve_definition_path("nope.json5", project.path().to_path_buf()).unwrap_err();
         assert!(err.to_string().contains("not found"));
-    }
-
-    #[test]
-    fn test_resolve_definition_path_rejects_absolute_yaml_path() {
-        let (_env, project) = setup_dirs();
-        let overlay = project.path().join(".gremlins");
-        fs::create_dir_all(&overlay).unwrap();
-        let yaml = overlay.join("demo.yaml");
-        fs::write(&yaml, "stages: []").unwrap();
-        let err = resolve_definition_path(yaml.to_str().unwrap(), project.path().to_path_buf())
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("legacy YAML") && msg.contains(".json5"),
-            "{msg}"
-        );
     }
 
     #[test]
@@ -360,12 +312,10 @@ mod tests {
         let (_env, project) = setup_dirs();
         let stages = project.path().join(".gremlins").join("stages");
         fs::create_dir_all(&stages).unwrap();
-        fs::write(stages.join("foo.json5"), "stages: []").unwrap();
+        write_markdown(&stages, "foo");
 
-        // Stage JSON5s under .gremlins/stages/ are resolved by
-        // load_stage_def_from_dirs, not by gremlin-definition resolution.
         let err = resolve_definition_name("foo", project.path().to_path_buf()).unwrap_err();
-        assert!(err.to_string().contains("foo"), "{err}");
+        assert!(matches!(err, DiscoveryError::Name { available, .. } if available.is_empty()));
     }
 
     #[test]
@@ -374,11 +324,11 @@ mod tests {
         let project = TempDir::new().unwrap();
         let project_overlay = project.path().join(".gremlins");
         fs::create_dir_all(&project_overlay).unwrap();
-        fs::write(project_overlay.join("demo.json5"), "stages: []").unwrap();
+        write_markdown(&project_overlay, "demo");
 
         let explicit = project.path().join("elsewhere");
         fs::create_dir_all(&explicit).unwrap();
-        fs::write(explicit.join("demo.json5"), "stages: []").unwrap();
+        write_markdown(&explicit, "demo");
 
         // A running gremlin's export points at its own overlay; the caller
         // that names one explicitly must still be believed.
@@ -393,17 +343,34 @@ mod tests {
     }
 
     #[test]
-    fn test_list_definitions_excludes_stages() {
-        let (_env, project) = setup_dirs();
-        let overlay = project.path().join(".gremlins");
-        fs::write(overlay.join("definition.json5"), "stages: []").unwrap();
-        let stages = overlay.join("stages");
-        fs::create_dir_all(&stages).unwrap();
-        fs::write(stages.join("foo.json5"), "stages: []").unwrap();
+    fn listing_filters_sorts_and_prefers_overlay_markdown() {
+        let (mut env, project) = setup_dirs();
+        let fallback = project.path().join(".gremlins");
+        let overlay = project.path().join("custom");
+        let preferred = write_markdown(&overlay, "demo");
+        let alpha = write_markdown(&overlay, "alpha");
+        write_markdown(&fallback, "demo");
+        let extra = write_markdown(&fallback, "extra");
+        write_markdown(&overlay.join("stages"), "foo");
+        write_markdown(&fallback.join("stages"), "foo");
+        fs::write(overlay.join("legacy.json5"), "{}").unwrap();
+        fs::write(overlay.join("loose.md"), "# Loose").unwrap();
+        fs::create_dir_all(overlay.join("empty")).unwrap();
+        fs::create_dir_all(fallback.join("empty")).unwrap();
+        fs::create_dir_all(overlay.join("not-a-file/GREMLIN.md")).unwrap();
+        env.set("GREMLINS_OVERLAY_DIR", &overlay);
 
-        let result = list_definitions(project.path().to_path_buf());
-        let names: Vec<&str> = result.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(names.contains(&"definition"));
-        assert!(!names.contains(&"foo"));
+        assert_eq!(
+            list_definitions(project.path().to_path_buf()),
+            vec![
+                ("alpha".into(), alpha),
+                ("demo".into(), preferred.clone()),
+                ("extra".into(), extra),
+            ]
+        );
+        assert_eq!(
+            resolve_definition_name("demo", project.path().to_path_buf()).unwrap(),
+            preferred
+        );
     }
 }
