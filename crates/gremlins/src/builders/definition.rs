@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use indexmap::IndexMap;
 
+use super::key_referenced_in_text;
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::clients::client::ModelURI;
 use crate::definition::r#static::error::StageError;
-use crate::definition::r#static::expand::key_referenced_in_text;
 use crate::definition::r#static::loader::{self, StageEntry, StageNode};
 use crate::definition::r#static::StaticDefinition;
 use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
@@ -405,8 +405,8 @@ impl Default for LandBuilder {
 #[derive(Debug, Clone)]
 pub struct DefinitionBuilder {
     pub(crate) name: String,
+    pub(crate) path: PathBuf,
     pub(crate) default_model: ModelURI,
-    pub(crate) prompt_dir: Option<PathBuf>,
     pub(crate) bootstrap: Bootstrap,
     pub(crate) stages: Vec<StageSpec>,
     pub(crate) land: Option<StageSpec>,
@@ -422,8 +422,8 @@ impl DefinitionBuilder {
     pub fn new(name: impl Into<String>, default_model: ModelURI) -> Self {
         DefinitionBuilder {
             name: name.into(),
+            path: PathBuf::from("."),
             default_model,
-            prompt_dir: None,
             bootstrap: Bootstrap::default(),
             stages: Vec::new(),
             land: None,
@@ -442,12 +442,6 @@ impl DefinitionBuilder {
     /// Set the default model.
     pub fn default_model(mut self, default_model: ModelURI) -> Self {
         self.default_model = default_model;
-        self
-    }
-
-    /// Set the prompt directory.
-    pub fn prompt_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.prompt_dir = Some(dir.into());
         self
     }
 
@@ -517,7 +511,7 @@ impl DefinitionBuilder {
             }
         }
 
-        // Run name-filling pass first (same as the YAML path).
+        // Run name-filling pass first (same as the JSON path).
         fill_builder_names(&mut self.stages)?;
 
         // Build the node list for validation, including land.
@@ -534,11 +528,9 @@ impl DefinitionBuilder {
             &self.inherited_artifact_inputs,
         )?;
 
-        let path = self.prompt_dir.unwrap_or_else(|| PathBuf::from("."));
-
         let mut definition = StaticDefinition::new(
             self.name,
-            path,
+            self.path,
             self.default_model,
             self.bootstrap,
             self.stages,
@@ -574,7 +566,7 @@ impl StaticDefinition {
 /// Run the name-filling pass over a flat list of stages, recursing into
 /// composite bodies so every unnamed stage at every depth gets a name.
 ///
-/// Mirrors the YAML path: unnamed stages get auto-generated names based on
+/// Mirrors the JSON path: unnamed stages get auto-generated names based on
 /// their stage type, and duplicate explicit names are disambiguated with
 /// `-N` suffixes.
 pub(crate) fn fill_builder_names(stages: &mut [StageSpec]) -> Result<(), SchemaError> {
@@ -609,7 +601,6 @@ mod tests {
     use crate::builders::artifacts::{content, output};
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::builders::exec::ExecBuilder;
-    use serde_json::Value;
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
@@ -806,12 +797,8 @@ mod tests {
             "expanded_json must be populated by the builder"
         );
 
-        // It must be an object with the sentinel.
+        // It must be a JSON object.
         let mapping = def.expanded_json.as_object().unwrap();
-        assert_eq!(
-            mapping.get("__gremlins_expanded__"),
-            Some(&Value::Bool(true))
-        );
 
         // It must contain the stages.
         let stages = mapping.get("stages").unwrap().as_array().unwrap();
@@ -923,7 +910,7 @@ mod tests {
     #[test]
     fn parallel_builder_disambiguates_duplicate_child_names() {
         // Name-filling runs before child-name validation, so duplicates
-        // are auto-disambiguated (matching the YAML path).
+        // are auto-disambiguated (matching the JSON path).
         let group = ParallelBuilder::new("group")
             .stage(ExecBuilder::new("shard").cmd("echo hi").build().unwrap())
             .stage(ExecBuilder::new("shard").cmd("echo hi").build().unwrap())

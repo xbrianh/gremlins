@@ -2373,11 +2373,11 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn create_then_run_end_to_end() {
         let fx = GitSandbox::with_definition(
             r#"{
-                default_model: "cmd/true",
-                stages: [
-                    { name: "solo", type: "exec", options: { cmds: ["true"] } },
-                    { name: "seq", type: "sequence", body: [ { name: "inner", type: "exec", options: { cmds: ["true"] } } ] },
-                ],
+                "default_model": "cmd/true",
+                "stages": [
+                    { "name": "solo", "type": "exec", "options": { "cmds": ["true"] } },
+                    { "name": "seq", "type": "sequence", "body": [ { "name": "inner", "type": "exec", "options": { "cmds": ["true"] } } ] }
+                ]
             }"#,
         );
         if fx.is_skipped() {
@@ -2386,7 +2386,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         }
 
         let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
+            StaticDefinition::from_source_file(fx.definition_path(), None, None).unwrap();
         let mut gremlin = Gremlin::init(
             "gr-e2e",
             fx.definition_path(),

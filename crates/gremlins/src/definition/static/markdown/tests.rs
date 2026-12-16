@@ -112,7 +112,7 @@ printf clean
     assert_eq!(
         expanded,
         json!({
-            "name":"demo", "default_model":"cmd/true", "__gremlins_expanded__":true,
+            "name":"demo", "default_model":"cmd/true",
             "bootstrap":{
                 "source":{
                     "brief":{"type":["filepath","string"],"optional":true,"default":"Write a report"},
@@ -217,9 +217,9 @@ fn markdown_exact_payload_strings() {
             "model: literal prompt text",
         ),
         (
-            "# @agent\n```yaml\nmodel.version: 1\n```\n",
+            "# @agent\n```toml\nmodel.version = 1\n```\n",
             "prompt",
-            "```yaml\nmodel.version: 1\n```",
+            "```toml\nmodel.version = 1\n```",
         ),
         (
             "# @agent\n\nPrompt.  \n### Acceptance criteria\n\n```run\nprintf example\n```\n\n",

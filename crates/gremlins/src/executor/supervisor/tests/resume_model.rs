@@ -18,12 +18,12 @@ type WriteFailure = Option<&'static str>;
 
 const ID: &str = "gr-resume-model";
 const SOURCE: &str = r#"{
-  default_model: "cmd/true",
-  default_task_models: { Scout: "openai/original-scout" },
-  stages: [
-    { name: "pinned", type: "exec", model: "cmd/true", options: { cmds: ["true"] },
-      "task-models": { Implement: "openai/original-implement" } },
-    { name: "run", type: "exec", options: { cmds: ["true"] } }
+  "default_model": "cmd/true",
+  "default_task_models": { "Scout": "openai/original-scout" },
+  "stages": [
+    { "name": "pinned", "type": "exec", "model": "cmd/true", "options": { "cmds": ["true"] },
+      "task-models": { "Implement": "openai/original-implement" } },
+    { "name": "run", "type": "exec", "options": { "cmds": ["true"] } }
   ]
 }"#;
 
@@ -43,9 +43,9 @@ model-profiles:
 fn seed(sandbox: &Sandbox) -> PathBuf {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
-    let source = project.join(".gremlins/demo.json5");
+    let source = project.join(".gremlins/demo.json");
     fs::write(&source, SOURCE).unwrap();
-    let definition = StaticDefinition::from_json5_file(&source, None, None).unwrap();
+    let definition = StaticDefinition::from_source_file(&source, None, None).unwrap();
     let dir = sandbox.join(format!("state/{ID}-0001"));
     fs::create_dir_all(dir.join("artifacts")).unwrap();
     fs::write(dir.join("definition.json"), definition.serialize().unwrap()).unwrap();
@@ -114,7 +114,7 @@ fn patch(dir: &Path, change: impl FnOnce(&mut Value)) {
 }
 
 fn corrupt_source(sandbox: &Sandbox) {
-    let source = sandbox.join("project/.gremlins/demo.json5");
+    let source = sandbox.join("project/.gremlins/demo.json");
     fs::write(source, "not a definition").unwrap();
 }
 
@@ -352,28 +352,21 @@ async fn resume_padded_raw_model_persists_trimmed_without_losing_internal_spaces
     retry_unchanged(&sandbox, &dir, &registry, REPLACEMENT).await;
 }
 
-async fn assert_json5_resume_before_runtime_failure(stage: Option<&str>) {
+async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>) {
     let (sandbox, parent) = seeded_attempt();
-    // Reuse the same stages and mappings, but exercise default-less baked JSON5.
-    let snapshot = SOURCE
-        .replace(
-            "default_model: \"cmd/true\",",
-            "__gremlins_expanded__: true,
-         extra: { sentinel: ['keep', 42, null], },
-         bootstrap: { env: 'exit 37', },",
-        )
-        .replace(
-            "cmds: [\"true\"]",
-            "cmds: [\"true\"], extra: 'keep pinned options'",
-        );
-    assert!(serde_json::from_str::<Value>(&snapshot).is_err());
-    StaticDefinition::from_expanded_bytes(snapshot.as_bytes(), Some("cmd/true"), None)
+    // Reuse the same stages and mappings, but exercise default-less expanded JSON.
+    let mut before: Value = serde_json::from_str(SOURCE).unwrap();
+    before.as_object_mut().unwrap().remove("default_model");
+    before["extra"] = json!({"sentinel": ["keep", 42, null]});
+    before["bootstrap"] = json!({"env": "exit 37"});
+    before["stages"][0]["options"]["extra"] = json!("keep pinned options");
+    let snapshot = serde_json::to_vec(&before).unwrap();
+    StaticDefinition::from_expanded_bytes(&snapshot, Some("cmd/true"), None)
         .expect("old override must make the default-less baked snapshot valid");
     fs::write(parent.join("definition.json"), &snapshot).unwrap();
     patch(&parent, |data| data["model"] = json!("cmd/true"));
     corrupt_source(&sandbox);
     let original = AttemptBytes::read(&parent);
-    let before = json5::from_str(&snapshot).unwrap();
     let expected = selected_definition(before, REPLACEMENT, REPLACEMENT);
 
     let _registry = resumed(request(REPLACEMENT, stage)).await;
@@ -399,13 +392,14 @@ async fn assert_json5_resume_before_runtime_failure(stage: Option<&str>) {
 }
 
 #[tokio::test]
-async fn resume_json5_without_default_model_persists_both_models_before_runtime_failure() {
-    assert_json5_resume_before_runtime_failure(None).await;
+async fn resume_expanded_json_without_default_model_persists_both_models_before_runtime_failure() {
+    assert_expanded_json_resume_before_runtime_failure(None).await;
 }
 
 #[tokio::test]
-async fn resume_stage_json5_without_default_model_preserves_parent_before_runtime_failure() {
-    assert_json5_resume_before_runtime_failure(Some("run")).await;
+async fn resume_stage_expanded_json_without_default_model_preserves_parent_before_runtime_failure()
+{
+    assert_expanded_json_resume_before_runtime_failure(Some("run")).await;
 }
 
 #[tokio::test]
@@ -725,7 +719,7 @@ fn assert_inherited_input_validation(snapshot: &Value) {
 async fn launched_inherited_branch(sandbox: &Sandbox) -> (TestRegistry, String) {
     use crate::executor::supervisor::handle_launch;
 
-    let path = sandbox.join("project/.gremlins/inherited.json5");
+    let path = sandbox.join("project/.gremlins/inherited.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     write_json(
         &path,

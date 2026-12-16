@@ -7,7 +7,7 @@ pub(super) fn prepare(
     metadata: &Map<String, Value>,
 ) -> Map<String, Value> {
     let mut entry = metadata.clone();
-    let snapshot = crate::definition::r#static::yaml::parse_expanded_json(bytes).ok();
+    let snapshot = crate::definition::r#static::expanded::parse_expanded_json(bytes).ok();
     let selection = snapshot.as_ref().and_then(|value| {
         value
             .get("resolved_model_selection")

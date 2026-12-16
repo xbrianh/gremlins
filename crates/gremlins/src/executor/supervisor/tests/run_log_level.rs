@@ -16,7 +16,7 @@ struct Gate {
 impl Gate {
     fn new(sandbox: &Sandbox) -> Self {
         let release_file = sandbox.join("gate-release");
-        let source = sandbox.join("project/.gremlins/log-policy.json5");
+        let source = sandbox.join("project/.gremlins/log-policy.json");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, json!({
             "default_model": "cmd/true",

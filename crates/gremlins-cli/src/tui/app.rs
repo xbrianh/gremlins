@@ -1127,9 +1127,11 @@ mod tests {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("demo.json5");
-        std::fs::write(&path, r#"{ default_model: "cmd/true", stages: [] }"#).unwrap();
-        let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
+        let path = dir.path().join("demo.json");
+        std::fs::write(&path, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+        let definition =
+            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
+                .unwrap();
         let gremlin = Gremlin::init(
             "listing-test",
             &path,

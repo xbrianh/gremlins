@@ -621,30 +621,12 @@ async fn standalone_reloaded_dsl_agent_checks_checkout_files() {
 
 // ── shared `implement` stage: baseline resolution ──────────────────────────
 
-const IMPLEMENT_DEFINITION: &str = r#"{
-  prompt_dir: "prompts",
-  bootstrap: {
-    source: { plan: { type: "filepath" } },
-    launch_cmds: [
-      'gremlins:bind_artifact("artifact://plan.md", plan)',
-      'SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD) && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"',
-    ],
-    cli_out: { base_sha: "artifact://base_sha" },
-  },
-  default_model: "chatgpt/gpt-implement-nudge",
-  "stage-definitions": { "check-and-fix": "check-and-fix" },
-  stages: [
-    {
-      name: "implement-and-qa",
-      type: "implement-and-qa",
-      options: { verify_cmds: "true" },
-    },
-  ],
-}"#;
-
 /// A disposable project carrying the checked-in `.gremlins` definitions.
-fn implement_project(definition: &str) -> crate::test_support::GitSandbox {
-    let fx = crate::test_support::GitSandbox::with_definition(definition);
+fn implement_project() -> crate::test_support::GitSandbox {
+    // GitSandbox only writes this seed; the callers below are the loaded definitions.
+    let fx = crate::test_support::GitSandbox::with_definition(
+        r#"{"default_model":"cmd/true","stages":[]}"#,
+    );
     assert!(!fx.is_skipped(), "git sandbox setup must succeed");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.gremlins");
     let overlay = fx.repo_path().join(".gremlins");
@@ -701,7 +683,7 @@ fn baseline_key(stage: &serde_json::Value, side: &str) -> String {
 
 #[test]
 fn callers_resolve_baseline_producer_and_consumer_to_one_key() {
-    let fx = implement_project(IMPLEMENT_DEFINITION);
+    let fx = implement_project();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.gremlins");
     let overlay = fx.repo_path().join(".gremlins");
     // (definition, namespaces of its implement-and-qa invocations)
@@ -712,10 +694,10 @@ fn callers_resolve_baseline_producer_and_consumer_to_one_key() {
         ("undrag", &["", "drag/"]),
     ];
     for (name, namespaces) in &callers {
-        let path = overlay.join(format!("{name}.json5"));
-        fs::copy(source.join(format!("{name}.json5")), &path).unwrap();
+        let path = overlay.join(format!("{name}.gremlin.md"));
+        fs::copy(source.join(format!("{name}.gremlin.md")), &path).unwrap();
         let def =
-            crate::definition::StaticDefinition::from_json5_file(&path, Some("cmd/true"), None)
+            crate::definition::StaticDefinition::from_source_file(&path, Some("cmd/true"), None)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         let json = def.to_expanded_json();
         let (mut captures, mut implements) = (Vec::new(), Vec::new());
@@ -750,12 +732,12 @@ fn callers_resolve_baseline_producer_and_consumer_to_one_key() {
                 .find(|key| **key == produced)
                 .unwrap_or_else(|| panic!("{name}: no consumer for {produced}"));
             assert_eq!(&produced, consumed);
-            assert!(produced.contains("{loop_iter}"), "{name}: {produced}");
+            assert!(produced.contains("{loop_iter@0-0}"), "{name}: {produced}");
             seen.push(produced);
         }
         let mut expected: Vec<String> = namespaces
             .iter()
-            .map(|ns| format!("artifact://{ns}{{loop_iter}}/implement-baseline"))
+            .map(|ns| format!("artifact://{ns}{{loop_iter@0-0}}/implement-baseline"))
             .collect();
         let (mut seen_sorted, mut distinct) = (seen.clone(), seen.clone());
         seen_sorted.sort();

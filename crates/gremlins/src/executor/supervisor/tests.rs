@@ -413,18 +413,18 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
     std::fs::create_dir_all(&project_root).unwrap();
     std::fs::write(project_root.join("plan.md"), "plan").unwrap();
 
-    let definition_path = project_root.join(".gremlins").join("demo.json5");
+    let definition_path = project_root.join(".gremlins").join("demo.json");
     std::fs::create_dir_all(definition_path.parent().unwrap()).unwrap();
     std::fs::write(
         &definition_path,
         r#"{
-  default_model: "cmd/echo",
-  bootstrap: {
-    source: {
-      plan: { type: "filepath", optional: true },
-    },
+  "default_model": "cmd/echo",
+  "bootstrap": {
+    "source": {
+      "plan": { "type": "filepath", "optional": true }
+    }
   },
-  stages: [],
+  "stages": []
 }
 "#,
     )

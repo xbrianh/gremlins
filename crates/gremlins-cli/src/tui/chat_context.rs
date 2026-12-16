@@ -802,7 +802,7 @@ mod tests {
         ] {
             std::fs::write(overlay.join(format!("{name}.gremlin.md")), source).unwrap();
         }
-        std::fs::write(overlay.join("stages/unused.json5"), "{ stages: [] }\n").unwrap();
+        std::fs::write(overlay.join("stages/unused.json"), r#"{"stages": []}"#).unwrap();
 
         let cwd = tmp.path().to_string_lossy().into_owned();
         let ctx = build_chat_context(&cwd);

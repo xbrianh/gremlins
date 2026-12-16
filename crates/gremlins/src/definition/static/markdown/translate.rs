@@ -90,7 +90,6 @@ pub(super) fn translate(
     }
     final_names(&mut stages);
     root.insert("stages".into(), Value::Array(stages));
-    root.insert("__gremlins_expanded__".into(), Value::Bool(true));
     let mut root = Value::Object(root);
     translator.references.finalize(&mut root)?;
     let mut sources = super::Sources::default();

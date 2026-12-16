@@ -50,13 +50,13 @@ fn real_startup_and_command_lines_are_persisted_once() {
         "default-model-by-stage:\n  '*': cmd/true\n",
     )
     .unwrap();
-    let definition = root.path().join("command.json5");
+    let definition = root.path().join("command.json");
     fs::write(
         &definition,
         r#"{
-        default_model: "cmd/true",
-        stages: [{name: "produce", type: "exec", options: {
-            cmds: ["printf 'daemon-command-first\\ndaemon-command-last\\n'"]
+        "default_model": "cmd/true",
+        "stages": [{"name": "produce", "type": "exec", "options": {
+            "cmds": ["printf 'daemon-command-first\\ndaemon-command-last\\n'"]
         }}]
     }"#,
     )

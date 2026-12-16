@@ -42,7 +42,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
     let store = create(
         "gr-active-sort",
         json!({
-            "definition_path": "/missing/pipeline.json5",
+            "definition_path": "/missing/pipeline.json",
             "active_invocations": {
                 "a": {"stage": "zebra", "stage_type": "exec"},
                 "z": {"stage": "alpha", "stage_type": "agent"},
@@ -216,7 +216,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
     let _sandbox = Sandbox::new();
     let store = create(
         "gr-status",
-        json!({"definition_path": "/gone/pipeline.json5", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}, "total_cost_usd": 1.25}),
+        json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}, "total_cost_usd": 1.25}),
     );
     std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
     let gremlin = Gremlin::from("gr-status").unwrap();
@@ -351,10 +351,11 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
 }
 
 #[test]
-fn definition_bytes_revision_is_authoritative_and_legacy_is_exact() {
+fn definition_bytes_revision_is_authoritative_and_unrevisioned_alias_is_exact() {
     let _sandbox = Sandbox::new();
     let store = create("gr-definition", json!({}));
-    let legacy = b"{ /* original bytes */ stages: [] }";
+    // Unrevisioned stores use the alias verbatim, including whitespace.
+    let legacy = br#"{ "stages": [] }"#;
     store
         .open("definition.json", BlobMode::Write)
         .unwrap()
@@ -362,7 +363,7 @@ fn definition_bytes_revision_is_authoritative_and_legacy_is_exact() {
         .unwrap();
     let gremlin = Gremlin::from("gr-definition").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), legacy);
-    let committed = b"{\"stages\":[]}";
+    let committed = br#"{"stages":[]}"#;
     store.initialize_definition(committed).unwrap();
     store
         .open("definition.json", BlobMode::Write)
@@ -506,7 +507,7 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
         json!({
             "stage": "stale-stage",
             "sub_stage": "stale-sub-stage",
-            "definition_path": "/missing/pipeline.json5",
+            "definition_path": "/missing/pipeline.json",
             "cursor": {
                 "name": "pipeline", "type": "sequence", "done": false,
                 "child": {

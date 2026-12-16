@@ -116,7 +116,7 @@ impl SequenceBuilder {
             });
         }
 
-        // Fill names for unnamed children (same as the YAML path).
+        // Fill names for unnamed children (same as the JSON path).
         crate::builders::definition::fill_builder_names(&mut self.body)?;
 
         let mut attrs = StageAttrs::new(self.name);
@@ -253,7 +253,7 @@ impl ParallelBuilder {
     pub fn build(mut self) -> Result<StageSpec, SchemaError> {
         let name = self.name.clone();
 
-        // Reject max_concurrent(0) — YAML rejects it, and the executor
+        // Reject max_concurrent(0) — definition validation rejects it, and the executor
         // silently treats zero as unlimited.
         if self.max_concurrent == Some(0) {
             return Err(SchemaError::Stage {

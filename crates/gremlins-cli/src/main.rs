@@ -53,7 +53,7 @@ fn model_help() -> String {
     let providers = gremlins::clients::provider_names()
         .collect::<Vec<_>>()
         .join(", ");
-    format!("Model spec supplying `default_model` only when the definition YAML has none. Providers: {providers}.")
+    format!("Model spec supplying `default_model` only when the definition has none. Providers: {providers}.")
 }
 
 #[derive(Subcommand)]
@@ -131,7 +131,7 @@ enum Cmds {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Re-snapshot a gremlin's definition from its source .json5 file.
+    /// Re-snapshot a gremlin's definition from its source .json or .gremlin.md file.
     Snapshot {
         /// Gremlin id whose definition snapshot to refresh.
         id: String,
@@ -231,7 +231,7 @@ enum Cmds {
         /// Gremlin id whose land block to run.
         id: String,
     },
-    /// Expand a modular definition into a self-contained YAML monolith.
+    /// Bundle a Markdown/JSON definition into self-contained JSON.
     Bundle {
         /// Gremlin definition: a bare name (resolved under .gremlins/) or a path.
         definition: String,
@@ -874,7 +874,7 @@ async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<()
 // snapshot
 // ---------------------------------------------------------------------------
 
-/// Re-snapshot a gremlin's definition from its source `.json5` file.
+/// Re-snapshot a gremlin's definition from its source `.json` or `.gremlin.md` file.
 ///
 /// Useful after editing a pipeline definition: `resume` loads the hermetic
 /// `definition.json` snapshot, so a stale snapshot would replay the old
@@ -2600,7 +2600,6 @@ mod tests {
 
     fn land_definition_fixture(with_land: bool) -> Vec<u8> {
         let mut definition = serde_json::json!({
-            "__gremlins_expanded__": true,
             "name": "land-test",
             "default_model": "openai/gpt-4",
             "stages": []
@@ -2646,7 +2645,7 @@ mod tests {
             .unwrap();
             Gremlin::init(
                 "land-test",
-                &self.root.path().join("land-test.yaml"),
+                &self.root.path().join("land-test.json"),
                 &definition,
                 &HashMap::new(),
                 None,

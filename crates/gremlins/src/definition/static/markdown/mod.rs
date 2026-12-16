@@ -66,7 +66,7 @@ pub struct DefinitionSummary {
 /// Read and expand a Markdown definition without building stages or selecting models.
 pub fn summarize_definition(path: &Path) -> Result<DefinitionSummary, SchemaError> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let project = super::yaml::project_root_for(&path);
+    let project = super::expanded::project_root_for(&path);
     let overlay = crate::config::overlay_dir_without_env(&project);
     let (absolute, header, body) = read(&path, "header", None)?;
     let mut summary = DefinitionSummary {

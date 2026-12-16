@@ -512,7 +512,7 @@ fn prepare_resume_model(
     crate::clients::client::Client::parse(&concrete)?;
     let bytes = resume_definition_bytes(gremlin, snapshot)
         .map_err(|e| format!("failed to read definition snapshot: {e}"))?;
-    let mut snapshot = crate::definition::r#static::yaml::parse_expanded_json(&bytes)
+    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| e.to_string())?;
     let root = snapshot
         .as_object_mut()

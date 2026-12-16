@@ -61,13 +61,13 @@ printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","is_er
         "cmd/sh -c 'sh \"$0\"' '{}' --output-format stream-json",
         script.display()
     );
-    let definition = root.join("command.json5");
+    let definition = root.join("command.json");
     let json = serde_json::json!({
         "default_model": model,
         "stages": [{
             "name": "scripted",
             "type": "agent",
-            "prompts": ["Return the scripted tool results."]
+            "prompt": ["Return the scripted tool results."]
         }]
     });
     fs::write(&definition, serde_json::to_string_pretty(&json).unwrap()).unwrap();
@@ -331,7 +331,7 @@ fn scripted_cmd_logging_live_run_log_level() {
             serde_json::json!({
                 "name": phase,
                 "type": "agent",
-                "prompts": [phase]
+                "prompt": [phase]
             })
         })
         .collect();

@@ -17,7 +17,7 @@ pub(super) fn read_json(path: impl AsRef<Path>) -> Value {
 }
 
 pub(super) fn source(sandbox: &Sandbox, program: Value) -> PathBuf {
-    let path = sandbox.join("project/.gremlins/context.json5");
+    let path = sandbox.join("project/.gremlins/context.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, serde_json::to_vec(&program).unwrap()).unwrap();
     path

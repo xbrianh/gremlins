@@ -143,7 +143,7 @@ pub fn resolve_definition_path_in(
     if is_markdown && markdown_definition_name(&candidate).is_none() {
         return Err(DiscoveryError::File { path: candidate });
     }
-    if candidate.extension().is_some_and(|ext| ext == "json5")
+    if candidate.extension().is_some_and(|ext| ext == "json")
         || is_markdown
         || candidate.components().count() > 1
     {
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn test_resolve_definition_path_missing() {
         let (_env, project) = setup_dirs();
-        let err = resolve_definition_path("nope.json5", project.path().to_path_buf()).unwrap_err();
+        let err = resolve_definition_path("nope.json", project.path().to_path_buf()).unwrap_err();
         assert!(err.to_string().contains("not found"));
     }
 
@@ -285,7 +285,7 @@ mod tests {
         let overlay = project.path().join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
         let bundle = overlay.join("bundle.json");
-        fs::write(&bundle, r#"{"__gremlins_expanded__": true}"#).unwrap();
+        fs::write(&bundle, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
 
         let result =
             resolve_definition_path(bundle.to_str().unwrap(), project.path().to_path_buf())

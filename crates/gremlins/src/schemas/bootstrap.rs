@@ -1,3 +1,5 @@
+pub mod command_parsing;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -245,12 +247,6 @@ impl Bootstrap {
                         "'bootstrap' must be a mapping with optional source:/launch_cmds:/cmds:/cli_out:/env:".to_string(),
                     )
                 })?;
-
-                if mapping.contains_key("out") {
-                    return Err(SchemaError::Generic(
-                        "'bootstrap.out' is not valid; use 'cli_out'".to_string(),
-                    ));
-                }
 
                 let unknown: Vec<String> = mapping
                     .keys()

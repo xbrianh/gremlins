@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::artifacts::loop_refs::LOOP_REFERENCE_RE;
+use crate::schemas::bootstrap::command_parsing::{
+    parse_bind_artifact_args, parse_gremlins_command,
+};
 use crate::schemas::error::SchemaError;
 
 use super::error::StageError;
@@ -201,8 +204,7 @@ fn extract_artifact_uris(raw: &str) -> Vec<(String, bool)> {
 /// produced by a prior stage's outputs or by bootstrap.
 ///
 /// Bootstrap-produced URIs come from `launch_cmds` (parsed gremlins:bind_artifact
-/// calls) and `cli_out` values.  `artifact://base_sha` and `artifact://base_ref`
-/// are always available.
+/// calls) and `cli_out` values.
 #[cfg(test)]
 pub(crate) fn check_unresolved_consumers(
     stages: &[StageNode],
@@ -220,14 +222,12 @@ pub(crate) fn check_unresolved_consumers_with_inputs(
 ) -> Result<(), StageError> {
     let mut produced: HashSet<String> = inherited_inputs.iter().cloned().collect();
 
-    // Parse launch_cmds for gremlins:bind_artifact(...) — any argument
-    // position, quoted or unquoted (2-arg and legacy 3-arg forms).
-    let bind_call_re = regex::Regex::new(r#"gremlins:bind_artifact\(([^)]*)\)"#).unwrap();
-    let uri_re = regex::Regex::new(r#"artifact://[^\s"',)]+"#).unwrap();
     for cmd in launch_cmds {
-        for caps in bind_call_re.captures_iter(cmd) {
-            for m in uri_re.find_iter(&caps[1]) {
-                produced.insert(m.as_str().to_string());
+        if let Some((name, args)) = parse_gremlins_command(cmd) {
+            if name == "bind_artifact" {
+                if let Ok((_, uri)) = parse_bind_artifact_args(&args) {
+                    produced.insert(uri);
+                }
             }
         }
     }
@@ -783,8 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unresolved_launch_cmds_2arg_form() {
-        // 2-arg form: (uri, source_key)
+    fn test_unresolved_launch_cmds_bind_artifact() {
         let launch_cmds =
             vec!["gremlins:bind_artifact(\"artifact://session/plan.md\", plan)".to_string()];
         let stages = vec![stage_with_interp(

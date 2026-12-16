@@ -27,7 +27,6 @@ impl Default for References {
     }
 }
 
-// Only tokens minted by this translation participate; literal legacy markers are text.
 fn tokens<'a>(
     text: &'a str,
     marker: &'a str,

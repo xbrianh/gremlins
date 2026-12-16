@@ -23,14 +23,13 @@ fn read_json(path: impl AsRef<Path>) -> Value {
 fn seed(sandbox: &Sandbox) -> PathBuf {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
-    let source = project.join(".gremlins/demo.json5");
+    let source = project.join(".gremlins/demo.json");
     fs::write(&source, "not a definition").unwrap();
     let dir = sandbox.join(format!("state/{ID}-0001"));
     fs::create_dir_all(dir.join("artifacts")).unwrap();
     fs::write(
         dir.join("definition.json"),
         serde_json::to_vec(&json!({
-            "__gremlins_expanded__": true,
             "default_task_models": { "Scout": "openai/original-scout" },
             "stages": [
                 { "name": "pinned", "type": "exec", "model": "cmd/true",

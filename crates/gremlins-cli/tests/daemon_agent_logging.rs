@@ -183,17 +183,17 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
     let (url, peer) = scripted_peer();
     std::env::set_var("OPENAI_BASE_URL", url);
     std::env::set_var("OPENAI_API_KEY", "scripted-not-a-secret");
-    let definition_path = root.join("agent.json5");
+    let definition_path = root.join("agent.json");
     // Backends are pooled by model URI; each peer needs a fresh backend URL.
     fs::write(
         &definition_path,
         serde_json::to_string(&serde_json::json!({
             "default_model": format!("openai/scripted-{phase}"),
-            "stages": [{"name": "scripted", "type": "agent", "prompts": ["Return an empty completion."]}]
+            "stages": [{"name": "scripted", "type": "agent", "prompt": ["Return an empty completion."]}]
         })).unwrap(),
     )
     .unwrap();
-    let definition = StaticDefinition::from_json5_file(&definition_path, None, None).unwrap();
+    let definition = StaticDefinition::from_source_file(&definition_path, None, None).unwrap();
     let mut run = Gremlin::init(
         &format!("agent-log-{phase}"),
         &definition_path,

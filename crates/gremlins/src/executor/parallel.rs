@@ -186,7 +186,7 @@ fn propagate_selection(
         .state
         .open_blob("definition.json", BlobMode::Read)?
         .read_to_end(&mut bytes)?;
-    let mut snapshot = crate::definition::r#static::yaml::parse_expanded_json(&bytes)
+    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| RunError::Message(e.to_string()))?;
     let root = snapshot
         .as_object_mut()

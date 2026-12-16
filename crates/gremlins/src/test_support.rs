@@ -182,7 +182,7 @@ pub(crate) fn with_sandbox<T>(config_json: Option<&str>, body: impl FnOnce(&Sand
 
 /// A throwaway git repository inside a throwaway sandbox root, wired together
 /// so that [`Gremlin::init`] and [`Gremlin::from`] see a real project with a
-/// `.gremlins/demo.json5` definition.
+/// `.gremlins/demo.json` definition.
 ///
 /// The constructor checks for `git` on `PATH` and runs `git init` + commit;
 /// when either fails the fixture is marked skipped and the test should return
@@ -196,21 +196,20 @@ pub(crate) struct GitSandbox {
 }
 
 impl GitSandbox {
-    /// A sandbox whose `.gremlins/demo.json5` holds the default
-    /// `default_model: 'cmd/true'` + empty stages.
+    /// A sandbox with a strict expanded definition and empty stages.
     pub(crate) fn new() -> Self {
-        Self::with_definition(r#"{ default_model: "cmd/true", stages: [] }"#)
+        Self::with_definition(r#"{ "default_model": "cmd/true", "stages": [] }"#)
     }
 
-    /// A sandbox whose `.gremlins/demo.json5` holds `json5`.
-    pub(crate) fn with_definition(json5: &str) -> Self {
+    /// A sandbox whose `.gremlins/demo.json` holds `json`.
+    pub(crate) fn with_definition(json: &str) -> Self {
         let mut env = EnvGuard::lock();
         let sandbox = tempfile::tempdir().unwrap();
         env.set("GREMLINS_SANDBOX_ROOT", sandbox.path());
 
         let repo = tempfile::tempdir().unwrap();
-        let definition_path = repo.path().join(".gremlins").join("demo.json5");
-        let skipped = !git_available() || !init_repo(repo.path(), json5);
+        let definition_path = repo.path().join(".gremlins").join("demo.json");
+        let skipped = !git_available() || !init_repo(repo.path(), json);
 
         GitSandbox {
             _env: env,
@@ -227,7 +226,7 @@ impl GitSandbox {
         self.skipped
     }
 
-    /// The `.gremlins/demo.json5` inside the repo.
+    /// The `.gremlins/demo.json` inside the repo.
     pub(crate) fn definition_path(&self) -> &Path {
         &self.definition_path
     }
@@ -265,8 +264,8 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to run git")
 }
 
-/// A repository with one commit and a `.gremlins/demo.json5` holding `json5`.
-fn init_repo(root: &Path, json5: &str) -> bool {
+/// A repository with one commit and a `.gremlins/demo.json` holding `json`.
+fn init_repo(root: &Path, json: &str) -> bool {
     if !git(root, &["init", "-q"]).status.success() {
         return false;
     }
@@ -274,7 +273,7 @@ fn init_repo(root: &Path, json5: &str) -> bool {
     if std::fs::create_dir_all(&overlay).is_err() {
         return false;
     }
-    if std::fs::write(overlay.join("demo.json5"), json5).is_err() {
+    if std::fs::write(overlay.join("demo.json"), json).is_err() {
         return false;
     }
     if !git(root, &["add", "."]).status.success() {

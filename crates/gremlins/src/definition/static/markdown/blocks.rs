@@ -519,7 +519,7 @@ mod tests {
             "## agent: review",
             "```config\nmodel: cmd/true\n```",
             "```\ninputs.brief: value\n```",
-            "```yaml\ninputs:\n```",
+            "```toml\ninputs:\n```",
         ]
         .into_iter()
         .map(|heading| {
@@ -530,11 +530,11 @@ mod tests {
         })
         .chain([
             (
-                "# @agent\n# @agent\n```yaml\nmodel: example\n```\n# @agent agent-2\n".to_owned(),
+                "# @agent\n# @agent\n```toml\nmodel: example\n```\n# @agent agent-2\n".to_owned(),
                 "sample.gremlin.md:7: agent-3:",
             ),
             (
-                "# @sequence\n# @sequence\n## @agent\n```yaml\nmodel: example\n```\n# @sequence sequence-2\n"
+                "# @sequence\n# @sequence\n## @agent\n```toml\nmodel: example\n```\n# @sequence sequence-2\n"
                     .to_owned(),
                 "sample.gremlin.md:8: sequence-3.agent:",
             ),

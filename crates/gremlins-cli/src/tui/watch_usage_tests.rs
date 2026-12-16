@@ -45,20 +45,21 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self::with_definition(
-            r#"{default_model: "cmd/true", stages: [
-            {name: "inspect", type: "sequence", body: [
-                {name: "agent", type: "agent", options: {prompt: "Inspect"}},
-                {name: "shell", type: "exec", options: {cmds: ["true"]}},
-                {name: "fork", type: "parallel", body: [
-                    {name: "worker", type: "exec", options: {cmds: ["true"]}}]}]}]}"#,
+            r#"{"default_model": "cmd/true", "stages": [
+            {"name": "inspect", "type": "sequence", "body": [
+                {"name": "agent", "type": "agent", "prompt": ["Inspect"]},
+                {"name": "shell", "type": "exec", "options": {"cmds": ["true"]}},
+                {"name": "fork", "type": "parallel", "body": [
+                    {"name": "worker", "type": "exec", "options": {"cmds": ["true"]}}]}]}]}"#,
         )
     }
 
     fn with_definition(source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pipeline.json5");
+        let path = dir.path().join("pipeline.json");
         std::fs::write(&path, source).unwrap();
-        let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
+        let definition =
+            StaticDefinition::from_expanded_bytes(source.as_bytes(), None, None).unwrap();
         let gremlin = Gremlin::init(
             "watch-usage",
             &path,
@@ -283,10 +284,10 @@ fn execution(path: &str, stage_run_id: &str) -> RowKey {
 
 fn execution_fixture() -> Fixture {
     Fixture::with_definition(
-        r#"{default_model: "cmd/true", stages: [
-            {name: "loop", type: "sequence", "max-iterations": 3, body: [
-                {name: "work", type: "agent", options: {prompt: "Work"}},
-                {name: "check", type: "exec", options: {cmds: ["true"]}}]}]}"#,
+        r#"{"default_model": "cmd/true", "stages": [
+            {"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
+                {"name": "work", "type": "agent", "prompt": ["Work"]},
+                {"name": "check", "type": "exec", "options": {"cmds": ["true"]}}]}]}"#,
     )
 }
 

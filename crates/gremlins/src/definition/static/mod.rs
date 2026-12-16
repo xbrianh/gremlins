@@ -23,14 +23,11 @@ fn default_model_placeholder() -> ModelURI {
 
 pub(crate) mod bundle;
 pub(crate) mod error;
-pub(crate) mod expand;
+pub(crate) mod expanded;
 pub mod loader;
 pub(crate) mod markdown;
 pub use markdown::{summarize_definition, DefinitionSummary};
-pub(crate) mod prompts;
-pub(crate) mod resolve;
 mod tree;
-pub(crate) mod yaml;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -98,7 +95,7 @@ impl ResolvedModelSelection {
 /// [`ExecutorStage`] via a pure recursive projection.
 #[derive(Debug, Clone)]
 pub struct StaticDefinition {
-    /// The definition's identity: the YAML file stem.
+    /// The definition's identity: the source file stem.
     pub name: String,
     /// Where the definition was loaded from, canonicalised where possible.
     pub path: PathBuf,
@@ -169,7 +166,7 @@ impl StaticDefinition {
     }
 
     /// A placeholder carrying no identity: the value a [`Gremlin`] holds until
-    /// [`Gremlin::init_runtime`] reads the real YAML.
+    /// [`Gremlin::init_runtime`] reads the source definition.
     ///
     /// [`Gremlin`]: crate::executor::gremlin::Gremlin
     /// [`Gremlin::init_runtime`]: crate::executor::gremlin::Gremlin::init_runtime
@@ -253,7 +250,7 @@ impl StaticDefinition {
     ///
     /// Used by the parallel executor to give each child a definition that
     /// contains only the child's own stage(s), while inheriting every other
-    /// field (name, path, default_model, base_ref, bootstrap) from the
+    /// field (name, path, default_model, bootstrap) from the
     /// parent. `land` is cleared so parallel children never duplicate the
     /// parent's land side effects.
     pub(crate) fn clone_with_stages(&self, stages: Vec<StageSpec>) -> Self {
@@ -339,14 +336,8 @@ impl StaticDefinition {
 
     /// Serialize this definition to a [`serde_json::Value`] matching the
     /// canonical expanded-JSON shape.
-    ///
-    /// The output always includes `__gremlins_expanded__: true` so
-    /// [`StaticDefinition::from_json5_file`] recognizes it.
     pub(crate) fn to_expanded_json(&self) -> Value {
         let mut root = Map::new();
-
-        // Sentinel — always emitted.
-        root.insert("__gremlins_expanded__".to_string(), Value::Bool(true));
 
         // name — always present, so round-trips preserve definition identity.
         root.insert("name".to_string(), Value::String(self.name.clone()));
@@ -906,7 +897,7 @@ mod tests {
         let stage_names: Vec<String> = stages.iter().map(|s| s.name().to_string()).collect();
         StaticDefinition {
             name: "test-def".into(),
-            path: "/tmp/test.yaml".into(),
+            path: "/tmp/test.json".into(),
             default_model: model("openai/gpt-4"),
             bootstrap: Bootstrap::default(),
             stages,

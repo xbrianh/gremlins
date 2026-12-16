@@ -51,10 +51,10 @@ pub enum SchemaError {
     DefinitionFileNotFound { path: String },
 
     #[error("JSON parse error in {label}: {msg}")]
-    YamlParse { label: String, msg: String },
+    JsonParse { label: String, msg: String },
 
     #[error("expected a JSON mapping in {label}, got {got}")]
-    YamlNotMapping { label: String, got: String },
+    JsonNotMapping { label: String, got: String },
 }
 
 impl From<std::io::Error> for SchemaError {
@@ -65,16 +65,7 @@ impl From<std::io::Error> for SchemaError {
 
 impl From<serde_json::Error> for SchemaError {
     fn from(e: serde_json::Error) -> Self {
-        SchemaError::YamlParse {
-            label: "json".to_string(),
-            msg: e.to_string(),
-        }
-    }
-}
-
-impl From<json5::Error> for SchemaError {
-    fn from(e: json5::Error) -> Self {
-        SchemaError::YamlParse {
+        SchemaError::JsonParse {
             label: "json".to_string(),
             msg: e.to_string(),
         }

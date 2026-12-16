@@ -6,7 +6,6 @@ use serde_json::json;
 
 fn initialize_resume_definition(store: &dyn StateStore) {
     let bytes = serde_json::to_vec(&json!({
-        "__gremlins_expanded__": true,
         "default_model": "cmd/true",
         "stages": [{"name": "work", "type": "agent", "prompt": ["Do not dispatch."]}]
     }))

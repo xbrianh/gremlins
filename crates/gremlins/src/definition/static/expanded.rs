@@ -1,7 +1,7 @@
-//! JSON5 ingestion for StaticDefinition.
+//! Strict JSON ingestion for StaticDefinition.
 //!
-//! All JSON5-reading logic lives here: the public [`StaticDefinition::from_json5_file`]
-//! constructor, the private `from_expanded_value` dispatcher, per-stage JSON→builder
+//! All JSON-reading logic lives here: the private JSON loader used by
+//! [`StaticDefinition::from_source_file`], the `from_expanded_value` dispatcher, per-stage JSON→builder
 //! conversion helpers, and the small helper functions that extract fields from a JSON
 //! object.
 
@@ -19,7 +19,6 @@ use crate::builders::exec::ExecBuilder;
 use crate::clients::client::validate_task_model_spec;
 use crate::config;
 use crate::core::discovery::markdown_definition_name;
-use crate::definition::r#static::expand;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::schemas::error::SchemaError;
@@ -35,29 +34,16 @@ use super::{ResolvedModelSelection, StaticDefinition};
 // ---------------------------------------------------------------------------
 
 /// The message emitted when no layer supplied a default model.
-const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing 'default_model' — set a \
-     'default_model' in the JSON5 definition, pass --model on the command line, or set \
-     'default-model' in settings.yaml";
-
-/// Legacy model-selection keys carried over from the `client` grammar.
-///
-/// These were renamed in #1928/#1931 with **no** backward-compatibility
-/// aliases. A JSON5 file that still uses them is rejected rather than silently
-/// ignoring the model selection and falling back to a default (or losing a
-/// stage override).
-const LEGACY_DEFAULT_MODEL_KEYS: [(&str, &str); 2] = [
-    ("default_client", "default_model"),
-    ("default_task_clients", "default_task_models"),
-];
-const LEGACY_STAGE_MODEL_KEYS: [(&str, &str); 2] =
-    [("client", "model"), ("task-clients", "task-models")];
+const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing a default model — set \
+     'model' in Markdown front matter or 'default_model' in expanded JSON, pass --model \
+     on the command line, or set 'default-model' in settings.yaml";
 
 // ---------------------------------------------------------------------------
 // Public constructors
 // ---------------------------------------------------------------------------
 
 impl StaticDefinition {
-    /// Load a JSON5 definition or a flat `<name>.gremlin.md` definition.
+    /// Load a strict JSON definition or a flat `<name>.gremlin.md` definition.
     /// Both formats use the same builders and settings-based model resolution.
     pub fn from_source_file(
         path: &Path,
@@ -65,7 +51,7 @@ impl StaticDefinition {
         config_default_model: Option<&str>,
     ) -> Result<Self, SchemaError> {
         if markdown_definition_name(path).is_none() {
-            return Self::from_json5_file(path, model_override, config_default_model);
+            return Self::from_json_file(path, model_override, config_default_model);
         }
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if !path.is_file() {
@@ -90,24 +76,33 @@ impl StaticDefinition {
         Ok(definition)
     }
 
-    /// Load a definition from a JSON5 file, expanding includes, stage-definitions,
-    /// and prompts. `model_override` is the CLI `--model` value; consulted only
-    /// when the JSON5 declares none.
-    pub fn from_json5_file(
+    /// Load a strict JSON source definition with settings-based model resolution.
+    /// `model_override` is consulted only when the JSON declares no default.
+    fn from_json_file(
         path: &Path,
         model_override: Option<&str>,
         config_default_model: Option<&str>,
     ) -> Result<Self, SchemaError> {
+        if path.extension().is_none_or(|extension| extension != "json") {
+            return Err(SchemaError::Generic(format!(
+                "unsupported definition extension: {}; expected .json or .gremlin.md",
+                path.display()
+            )));
+        }
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if !path.exists() {
+        if !path.is_file() {
             return Err(SchemaError::DefinitionFileNotFound {
                 path: path.display().to_string(),
             });
         }
 
-        let project_root = project_root_for(&path);
-        let overlay_dir = config::overlay_dir_without_env(&project_root);
-        let expanded = expand::parse_definition_file(&path, &project_root, &overlay_dir)?;
+        let data = std::fs::read(&path).map_err(|error| {
+            SchemaError::Generic(format!("failed to read {}: {error}", path.display()))
+        })?;
+        let expanded = serde_json::from_slice(&data).map_err(|error| SchemaError::JsonParse {
+            label: path.display().to_string(),
+            msg: error.to_string(),
+        })?;
 
         let settings = config::global_config()
             .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
@@ -123,21 +118,15 @@ impl StaticDefinition {
 
     /// Parse already-expanded JSON bytes directly — no file I/O, no
     /// project-root walk.
-    ///
-    /// Strips the `__gremlins_expanded__` sentinel if present, but tolerates
-    /// its absence.
     pub fn from_expanded_bytes(
         data: &[u8],
         model_override: Option<&str>,
         config_default_model: Option<&str>,
     ) -> Result<Self, SchemaError> {
-        let mut expanded = parse_expanded_json(data)?;
-        if let Some(object) = expanded.as_object_mut() {
-            object.remove("__gremlins_expanded__");
-        }
+        let expanded = parse_expanded_json(data)?;
         from_expanded_value(
             expanded,
-            Path::new("definition.json5"),
+            Path::new("definition.json"),
             model_override,
             config_default_model,
             None,
@@ -150,25 +139,12 @@ impl StaticDefinition {
 // Private: parse_expanded_json
 // ---------------------------------------------------------------------------
 
-/// Parse already-expanded JSON bytes without changing the persisted object.
-///
-/// The hermetic snapshot is written as plain JSON, but its readers honor the
-/// JSON5-on-read contract: comments, unquoted keys, single-quoted strings, and
-/// trailing commas are all accepted here. The same non-representable numeric
-/// literal validation used by the file reader is applied.
+/// Parse strict JSON bytes without changing the persisted object.
 pub(crate) fn parse_expanded_json(data: &[u8]) -> Result<Value, SchemaError> {
-    let label = Path::new("definition.json");
-    let text = std::str::from_utf8(data).map_err(|e| {
-        SchemaError::Generic(format!(
-            "failed to parse definition JSON: invalid UTF-8: {e}"
-        ))
-    })?;
-    expand::reject_json5_numeric_literals(text, label)?;
-    let expanded: Value = json5::from_str(text).map_err(|e| SchemaError::YamlParse {
-        label: label.display().to_string(),
-        msg: e.to_string(),
-    })?;
-    Ok(expanded)
+    serde_json::from_slice(data).map_err(|error| SchemaError::JsonParse {
+        label: "definition JSON".to_string(),
+        msg: error.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -186,12 +162,10 @@ fn from_expanded_value(
 ) -> Result<StaticDefinition, StageError> {
     let root = expanded
         .as_object()
-        .ok_or_else(|| SchemaError::YamlNotMapping {
+        .ok_or_else(|| SchemaError::JsonNotMapping {
             label: path.display().to_string(),
             got: format!("{expanded:?}"),
         })?;
-
-    reject_legacy_default_model_keys(root)?;
 
     let name = root
         .get("name")
@@ -205,7 +179,6 @@ fn from_expanded_value(
         .unwrap_or_default();
 
     let raw_json_default_model = default_model_from_json(root)?;
-    base_ref_from_json(root)?;
 
     let raw_stages = stages_from_json(root)?;
 
@@ -302,8 +275,11 @@ fn from_expanded_value(
 
     let builder = DefinitionBuilder {
         name,
+        path: path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
         default_model,
-        prompt_dir: path.parent().map(Path::to_path_buf),
         bootstrap,
         stages,
         land,
@@ -350,8 +326,6 @@ fn stage_from_json(
         )))
         .in_stage(&name));
     }
-    reject_legacy_stage_model_keys(mapping, &name)
-        .map_err(|error| StageError::from(error).in_stage(&name))?;
 
     let result =
         match stage_type {
@@ -377,50 +351,15 @@ fn json_str(mapping: &Map<String, Value>, key: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Reject legacy top-level model-selection keys on a definition mapping.
-fn reject_legacy_default_model_keys(root: &Map<String, Value>) -> Result<(), SchemaError> {
-    for (legacy, replacement) in LEGACY_DEFAULT_MODEL_KEYS {
-        if root.contains_key(legacy) {
-            return Err(SchemaError::Generic(format!(
-                "top-level '{legacy}' is no longer supported; use '{replacement}' instead"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Reject legacy stage-level model-selection keys on a stage mapping.
-fn reject_legacy_stage_model_keys(
-    mapping: &Map<String, Value>,
-    label: &str,
-) -> Result<(), SchemaError> {
-    for (legacy, replacement) in LEGACY_STAGE_MODEL_KEYS {
-        if mapping.contains_key(legacy) {
-            return Err(SchemaError::Generic(format!(
-                "{label}: '{legacy}' is no longer supported; use '{replacement}' instead"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Read the nested `interpolation:` structure: `{inputs: {…}, outputs: {…}}`.
 /// Returns (inputs_map, outputs_map). If `interpolation` is absent, returns
 /// empty maps.
 ///
-/// Rejects legacy flat `interpolation:` (keys other than `inputs`/`outputs`),
-/// non-mapping values, and the deprecated top-level `bind:` key.
+/// Rejects keys other than `inputs`/`outputs` and non-mapping values.
 #[allow(clippy::type_complexity)]
 fn json_interpolation_nested(
     mapping: &Map<String, Value>,
 ) -> Result<(HashMap<String, String>, HashMap<String, String>), SchemaError> {
-    // Reject legacy top-level `bind:` key
-    if mapping.contains_key("bind") {
-        return Err(SchemaError::Generic(
-            "top-level 'bind:' is no longer supported; use 'interpolation: {outputs: {\u{2026}}}' instead"
-                .to_string(),
-        ));
-    }
     if let Some(interp_val) = mapping.get("interpolation").filter(|v| !v.is_null()) {
         let interp_map = interp_val
             .as_object()
@@ -914,18 +853,8 @@ fn land_from_json_builder(
     mapping: &Map<String, Value>,
     settings: Option<&config::Config>,
 ) -> Result<(StageSpec, Vec<String>), SchemaError> {
-    reject_legacy_stage_model_keys(mapping, "land")?;
-
     let (interpolation_map, bind_map) = json_interpolation_nested(mapping)?;
     let options = json_options(mapping)?;
-    // Reject legacy options.cmds — land_cmds / clean_cmds are the only
-    // supported command keys in the land mapping.
-    if options.contains_key("cmds") {
-        return Err(SchemaError::Generic(
-            "land: options.cmds is no longer supported — use land_cmds and clean_cmds instead"
-                .to_string(),
-        ));
-    }
     let model = json_model(mapping, settings)?;
 
     let land_cmds = json_string_list(mapping, "land_cmds")?;
@@ -992,15 +921,6 @@ fn default_model_from_json(root: &Map<String, Value>) -> Result<Option<String>, 
         ));
     }
     Ok(Some(model.to_string()))
-}
-
-fn base_ref_from_json(root: &Map<String, Value>) -> Result<(), SchemaError> {
-    if root.contains_key("base_ref") {
-        return Err(SchemaError::Generic(
-            "top-level 'base_ref:' is no longer supported. Use bootstrap.source to declare a base_ref input and set up the worktree in launch_cmds with: git worktree add --detach \"$GREMLIN_WORKDIR\" \"$SHA\"".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn stages_from_json(root: &Map<String, Value>) -> Result<Vec<Value>, SchemaError> {
@@ -1179,7 +1099,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Profile-reference JSON5-loader regression tests
+    // Profile-reference JSON-loader regression tests
     // ------------------------------------------------------------------
 
     const PROFILE_SETTINGS: &str = r#"
@@ -1193,49 +1113,49 @@ model-profiles:
 
     const DEFINITION_WITH_DEFAULT_PROFILE: &str = r#"
 {
-  default_model: "profile/demo",
-  stages: [
+  "default_model": "profile/demo",
+  "stages": [
     {
-      name: "plan",
-      type: "agent",
-      prompt: ["hello\n"],
+      "name": "plan",
+      "type": "agent",
+      "prompt": ["hello\n"],
       "task-models": {
-        Implement: "openai/stage-implement",
-      },
-    },
-  ],
+        "Implement": "openai/stage-implement"
+      }
+    }
+  ]
 }
 "#;
 
     const DEFINITION_WITHOUT_DEFAULT: &str = r#"
 {
-  stages: [
+  "stages": [
     {
-      name: "plan",
-      type: "agent",
-      prompt: ["hello\n"],
+      "name": "plan",
+      "type": "agent",
+      "prompt": ["hello\n"],
       "task-models": {
-        Implement: "openai/stage-implement",
-      },
-    },
-  ],
+        "Implement": "openai/stage-implement"
+      }
+    }
+  ]
 }
 "#;
 
     const DEFINITION_WITH_STAGE_PROFILE: &str = r#"
 {
-  default_model: "cmd/default",
-  stages: [
+  "default_model": "cmd/default",
+  "stages": [
     {
-      name: "plan",
-      type: "agent",
-      prompt: ["hello\n"],
-      model: "profile/demo",
+      "name": "plan",
+      "type": "agent",
+      "prompt": ["hello\n"],
+      "model": "profile/demo",
       "task-models": {
-        Implement: "openai/stage-implement",
-      },
-    },
-  ],
+        "Implement": "openai/stage-implement"
+      }
+    }
+  ]
 }
 "#;
 
@@ -1285,7 +1205,10 @@ model-profiles:
                     let json = serde_json::to_string(&definition).unwrap();
                     let path = write_definition(&sandbox, &json);
                     for (loader, result) in [
-                        ("file", StaticDefinition::from_json5_file(&path, None, None)),
+                        (
+                            "file",
+                            StaticDefinition::from_source_file(&path, None, None),
+                        ),
                         (
                             "expanded",
                             StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None),
@@ -1304,47 +1227,27 @@ model-profiles:
         }
     }
 
-    #[test]
-    fn repository_overlay_definitions_load() {
-        let _sandbox = Sandbox::new();
-        let overlay = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.gremlins");
-        let mut paths: Vec<_> = fs::read_dir(&overlay)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "json5"))
-            .collect();
-        paths.sort();
-        assert!(
-            !paths.is_empty(),
-            "repository overlay must contain definitions"
-        );
-        for path in paths {
-            StaticDefinition::from_json5_file(&path, Some("cmd/echo"), None)
-                .unwrap_or_else(|error| panic!("{} must load: {error}", path.display()));
-        }
-    }
-
-    fn write_definition(sandbox: &Sandbox, json5: &str) -> PathBuf {
+    fn write_definition(sandbox: &Sandbox, json: &str) -> PathBuf {
         let overlay = sandbox.path().join("project").join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
-        let definition_path = overlay.join("demo.json5");
-        fs::write(&definition_path, json5).unwrap();
+        let definition_path = overlay.join("demo.json");
+        fs::write(&definition_path, json).unwrap();
         definition_path
     }
 
     fn load_with_profile_settings(
-        definition_json5: &str,
+        definition_json: &str,
         model_override: Option<&str>,
         config_default_model: Option<&str>,
     ) -> (Sandbox, StaticDefinition) {
         let sandbox = Sandbox::with_config(Some(PROFILE_SETTINGS));
-        let definition_path = write_definition(&sandbox, definition_json5);
-        let def = StaticDefinition::from_json5_file(
+        let definition_path = write_definition(&sandbox, definition_json);
+        let def = StaticDefinition::from_source_file(
             &definition_path,
             model_override,
             config_default_model,
         )
-        .expect("profile reference must resolve through the JSON5 loader");
+        .expect("profile reference must resolve through the JSON loader");
         (sandbox, def)
     }
 
@@ -1589,36 +1492,12 @@ model-profiles:
     }
 
     #[test]
-    fn from_expanded_bytes_accepts_json5_syntax() {
-        // JSON5-on-read: comments, unquoted keys, single quotes, and trailing
-        // commas must all survive the expanded-byte path.
-        let json5 = r#"{
-            // resume snapshot
-            __gremlins_expanded__: true,
-            name: 'resume-me',
-            default_model: "openai/gpt-4",
-            stages: [],
-        }"#;
-        let def = StaticDefinition::from_expanded_bytes(json5.as_bytes(), None, None).unwrap();
-        assert_eq!(def.default_model(), &model("openai/gpt-4"));
-    }
-
-    #[test]
-    fn from_expanded_bytes_rejects_non_representable_numeric_literals() {
-        let bad = "{ __gremlins_expanded__: true, default_model: 'openai/gpt-4', stages: [NaN] }";
-        let err = StaticDefinition::from_expanded_bytes(bad.as_bytes(), None, None)
-            .expect_err("unrepresentable numeric literals must be rejected");
-        let msg = err.to_string();
-        assert!(msg.contains("not supported"), "{msg}");
-    }
-
-    #[test]
     fn from_expanded_bytes_does_not_load_settings() {
         // Expanded definitions are already concrete and must deserialize even
         // when settings.yaml is malformed / unavailable.
         let _sandbox = crate::test_support::Sandbox::with_config(Some("default-model: [\n"));
 
-        let json = r#"{"__gremlins_expanded__": true, "name": "resume-me", "default_model": "openai/gpt-4", "stages": []}"#;
+        let json = r#"{"name": "resume-me", "default_model": "openai/gpt-4", "stages": []}"#;
         let def = StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None).unwrap();
         assert_eq!(def.default_model(), &model("openai/gpt-4"));
     }
@@ -1757,97 +1636,6 @@ model-profiles:
     }
 
     #[test]
-    fn from_json5_file_rejects_legacy_top_level_model_keys() {
-        let sandbox = crate::test_support::Sandbox::new();
-        let project = sandbox.path().join("project");
-        let overlay = project.join(".gremlins");
-        fs::create_dir_all(&overlay).unwrap();
-
-        for (legacy, replacement) in [
-            ("default_client", "default_model"),
-            ("default_task_clients", "default_task_models"),
-        ] {
-            let definition_path = overlay.join(format!("legacy-{legacy}.json5"));
-            fs::write(
-                &definition_path,
-                format!("{{ {legacy}: \"openai/gpt-4\", stages: [] }}"),
-            )
-            .unwrap();
-
-            let err = StaticDefinition::from_json5_file(&definition_path, None, None)
-                .expect_err("legacy top-level model keys must be rejected");
-            let msg = err.to_string();
-            assert!(
-                msg.contains(legacy) && msg.contains(replacement),
-                "error must name {legacy:?} and its replacement {replacement:?}, got: {msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn from_json5_file_rejects_legacy_stage_model_keys() {
-        let sandbox = crate::test_support::Sandbox::new();
-        let project = sandbox.path().join("project");
-        let overlay = project.join(".gremlins");
-        fs::create_dir_all(&overlay).unwrap();
-
-        for (legacy, replacement) in [("client", "model"), ("task-clients", "task-models")] {
-            let definition_path = overlay.join(format!("legacy-stage-{legacy}.json5"));
-            let value = match legacy {
-                "client" => "\"openai/gpt-4\"",
-                _ => "{ Scout: \"openai/gpt-4\" }",
-            };
-            fs::write(
-                &definition_path,
-                format!(
-                    "{{ default_model: \"openai/gpt-4\", stages: [ {{ name: \"plan\", type: \"agent\", \"{legacy}\": {value} }} ] }}"
-                ),
-            )
-            .unwrap();
-
-            let err = StaticDefinition::from_json5_file(&definition_path, None, None)
-                .expect_err("legacy stage model keys must be rejected");
-            let msg = err.to_string();
-            assert!(
-                msg.contains(legacy) && msg.contains(replacement),
-                "error must name {legacy:?} and its replacement {replacement:?}, got: {msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn from_expanded_bytes_rejects_legacy_model_keys() {
-        let _sandbox = crate::test_support::Sandbox::new();
-
-        for (kind, json) in [
-            (
-                "default_client",
-                r#"{"__gremlins_expanded__": true, "name": "old", "default_client": "openai/gpt-4", "stages": []}"#,
-            ),
-            (
-                "default_task_clients",
-                r#"{"__gremlins_expanded__": true, "name": "old", "default_model": "openai/gpt-4", "default_task_clients": {"Scout": "openai/gpt-4"}, "stages": []}"#,
-            ),
-            (
-                "stage-client",
-                r#"{"__gremlins_expanded__": true, "name": "old", "default_model": "openai/gpt-4", "stages": [{"name": "plan", "type": "agent", "client": "openai/gpt-4"}]}"#,
-            ),
-            (
-                "stage-task-clients",
-                r#"{"__gremlins_expanded__": true, "name": "old", "default_model": "openai/gpt-4", "stages": [{"name": "plan", "type": "agent", "task-clients": {"Scout": "openai/gpt-4"}}]}"#,
-            ),
-        ] {
-            let err = StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None)
-                .expect_err("expanded definitions with legacy keys must be rejected");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("no longer supported"),
-                "{kind}: expected a legacy-key rejection, got: {msg}"
-            );
-        }
-    }
-
-    #[test]
     fn json_task_models_rejects_invalid_specs_without_settings() {
         for spec in ["no-slash", "fake/model", "cmd/true"] {
             let mut mapping = Map::new();
@@ -1900,9 +1688,9 @@ model-profiles:
             let settings = format!("default-task-models:\n  Scout: {spec}\n");
             let sandbox = Sandbox::with_config(Some(&settings));
             let definition_path =
-                write_definition(&sandbox, r#"{ default_model: "cmd/true", stages: [] }"#);
+                write_definition(&sandbox, r#"{ "default_model": "cmd/true", "stages": [] }"#);
 
-            let err = StaticDefinition::from_json5_file(&definition_path, None, None)
+            let err = StaticDefinition::from_source_file(&definition_path, None, None)
                 .expect_err("an invalid settings default-task-models spec must fail the load");
             let msg = err.to_string();
             assert!(
@@ -1954,24 +1742,24 @@ model-profiles:
 "#;
         let definition = r#"
 {
-  default_model: "profile/demo",
-  stages: [
+  "default_model": "profile/demo",
+  "stages": [
     {
-      name: "plan",
-      type: "agent",
-      prompt: ["hello\n"],
+      "name": "plan",
+      "type": "agent",
+      "prompt": ["hello\n"],
       "task-models": {
-        Scout: "openai/scout",
-      },
-    },
-  ],
+        "Scout": "openai/scout"
+      }
+    }
+  ]
 }
 "#;
 
         let sandbox = Sandbox::with_config(Some(settings));
         let definition_path = write_definition(&sandbox, definition);
 
-        let err = StaticDefinition::from_json5_file(&definition_path, None, None).expect_err(
+        let err = StaticDefinition::from_source_file(&definition_path, None, None).expect_err(
             "an invalid profile task-model overridden by a stage entry must still be rejected",
         );
         let msg = err.to_string();

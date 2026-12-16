@@ -42,13 +42,13 @@ fn help_documents_corr_filter() {
 async fn finished_run_log_matches_blob_without_daemon() {
     let root = tempfile::tempdir().unwrap();
     git_repo(root.path());
-    let definition = root.path().join("log-test.json5");
+    let definition = root.path().join("log-test.json");
     fs::write(
         &definition,
         r#"{
-        default_model: "cmd/true",
-        stages: [{name: "produce", type: "exec", options: {
-            cmds: ["printf 'first line\\nsecond line\\nlast line\\n'"]
+        "default_model": "cmd/true",
+        "stages": [{"name": "produce", "type": "exec", "options": {
+            "cmds": ["printf 'first line\\nsecond line\\nlast line\\n'"]
         }}]
     }"#,
     )
