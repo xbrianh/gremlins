@@ -164,6 +164,9 @@ async fn regression(nested: bool) {
         format!("{id}.fanout.2.done")
     );
     assert_eq!(cursor(&slow_id)["child_index"], 1);
+    let mut reopened = Gremlin::from(&slow_id).unwrap();
+    reopened.init_runtime(None).await.unwrap();
+    assert_eq!(reopened.loop_iter, "1~rounds~2");
     if !nested {
         assert_eq!(branches["queued"]["done"], false);
         assert!(branches["queued"].get("cursor_run_id").is_none());
@@ -287,7 +290,10 @@ async fn regression(nested: bool) {
     }
     for ordinal in [1, 2] {
         let child = Gremlin::from(&format!("{id}.fanout.{ordinal}.slow")).unwrap();
-        assert_eq!(child.state.read_str("parallel_loop_iter"), "1");
+        assert_eq!(
+            child.state.read_str("parallel_loop_iter"),
+            format!("1~rounds~{ordinal}")
+        );
     }
     for (key, expected) in [
         ("artifact://1~rounds~1/approved.txt", "approved"),

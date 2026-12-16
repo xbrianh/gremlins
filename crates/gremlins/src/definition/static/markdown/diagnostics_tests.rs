@@ -55,6 +55,18 @@ fn inline_use_token_reports_the_call_marker() {
 }
 
 #[test]
+fn tilde_in_sequence_name_is_only_rejected_for_repeating_sequences() {
+    let project = Project::new();
+    let sequence = |iterations| {
+        format!("# @sequence retry~check\n```config\nmax-iterations: {iterations}\n```\n## @exec check\n```run\ntrue\n```\n")
+    };
+    project.check(&sequence(1)).unwrap();
+    let error = project.check(&sequence(2)).unwrap_err().to_string();
+    assert!(error.contains("retry~check"), "{error}");
+    assert!(error.contains("loop scope separator '~'"), "{error}");
+}
+
+#[test]
 fn earlier_pass_warnings_match_the_callers_loop_through_nested_recipes() {
     let project = Project::new();
     project.write("stages/forward.gremlin.md", "---\nflatten-into-parent: true\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n");

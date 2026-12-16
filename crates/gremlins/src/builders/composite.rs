@@ -116,6 +116,14 @@ impl SequenceBuilder {
             });
         }
 
+        if self.max_iterations > 1 && name.contains('~') {
+            return Err(SchemaError::Stage {
+                name,
+                msg: "repeating sequence names must not contain the loop scope separator '~'"
+                    .into(),
+            });
+        }
+
         // Fill names for unnamed children (same as the JSON path).
         crate::builders::definition::fill_builder_names(&mut self.body)?;
 

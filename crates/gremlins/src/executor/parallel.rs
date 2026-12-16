@@ -438,16 +438,6 @@ pub(crate) async fn run_parallel(
                                 Some(child.state.state_dir().join("definition.json"));
                         }
                         child.init_runtime(None).await?;
-                        child.loop_iter = child
-                            .state
-                            .read_field("parallel_loop_iter")
-                            .and_then(|value| value.as_str().map(str::to_owned))
-                            .filter(|iteration| !iteration.is_empty())
-                            .ok_or_else(|| {
-                                RunError::Message(format!(
-                                    "child {child_id} has missing or invalid parallel_loop_iter"
-                                ))
-                            })?;
                         if child
                             .state
                             .read_field("cursor")
@@ -491,7 +481,6 @@ pub(crate) async fn run_parallel(
                     let admission = serde_json::json!({
                         "parallel_admitted": seed.is_none(),
                         "model_stage_prefix": prefix,
-                        "parallel_loop_iter": child.loop_iter,
                     });
                     child
                         .state
@@ -515,8 +504,7 @@ pub(crate) async fn run_parallel(
                     Ok(child)
                 }
                 .await;
-                let mut child = prepared?;
-                child.loop_iter = gremlin.loop_iter.clone();
+                let child = prepared?;
                 if completed
                     || (child.is_finished() && child.exit_code() == Some(0))
                     || child

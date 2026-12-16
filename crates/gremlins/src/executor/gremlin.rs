@@ -943,6 +943,16 @@ impl Gremlin {
     /// transient bootstrap failure — starts the whole sequence over instead of
     /// finding a half-built runtime it believes is finished.
     pub async fn init_runtime(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
+        let loop_iter = match self.state.read_field("parallel_loop_iter") {
+            Some(Value::String(scope)) if !scope.is_empty() => scope,
+            None if self.state.read_field("parallel_admitted").is_none() => self.loop_iter.clone(),
+            _ => {
+                return Err(RunError::Message(format!(
+                    "child {} has missing or invalid parallel_loop_iter",
+                    self.id
+                )))
+            }
+        };
         let resume_cursor = if resume_from.is_none() {
             self.state.read_field("cursor")
         } else {
@@ -968,6 +978,7 @@ impl Gremlin {
                 self.runtime_config.resolved_model_selection =
                     definition.resolved_model_selection.clone();
             }
+            self.loop_iter = loop_iter;
             self.resume_cursor = resume_cursor;
             return Ok(());
         }
@@ -1057,6 +1068,7 @@ impl Gremlin {
             definition.goto(name);
         }
         self.definition = Box::new(definition);
+        self.loop_iter = loop_iter;
         self.resume_cursor = resume_cursor;
         self.native_definition = None;
         self.client = client;
@@ -1288,6 +1300,10 @@ impl Gremlin {
 
         // A fresh branch has its own complete publication timeline; inherited
         // parent artifacts are its bootstrap inputs, not branch publications.
+        child.insert(
+            "parallel_loop_iter".into(),
+            Value::String(self.loop_iter.clone()),
+        );
         child.insert("progress_history_complete".into(), Value::Bool(true));
         child.insert("progress_history".into(), Value::Array(Vec::new()));
         child.insert(
@@ -1386,7 +1402,7 @@ impl Gremlin {
             state: child_state,
             env: self.env.clone(),
             client,
-            loop_iter: "1".to_string(),
+            loop_iter: self.loop_iter.clone(),
             // A child inherits the parent's source values: its bootstrap binds
             // the same inputs the parent launched with.
             stage_inputs: self.stage_inputs.clone(),
