@@ -203,11 +203,9 @@ pub(crate) fn with_test_http_client<T>(
 
 /// Resolve raw client params for an OpenAI-protocol backend.
 ///
-/// `temperature` and `max_tokens` are typed top-level fields.  `reasoning` is
-/// a shaped param (client-param-first, env-var-fallback) expanded to the
-/// harness `{"effort": .., "summary": "auto"}` object, and
-/// `parallel_tool_calls` is a typed bool defaulted to `true`.  Every other key
-/// passes through JSON-coerced.
+/// `temperature` and `max_tokens` are typed top-level fields, and
+/// `parallel_tool_calls` is a typed bool defaulted to `true`. Every other key,
+/// including `reasoning`, passes through JSON-coerced.
 pub(crate) fn resolve_openai_protocol(
     provider: &str,
     raw: &IndexMap<String, String>,
@@ -221,16 +219,11 @@ pub(crate) fn resolve_openai_protocol(
 
     let mut temperature = None;
     let mut max_tokens = None;
-    // reasoning effort: client param > env var. The explicit value is resolved
-    // and validated first; the env fallback is only read/validated when the
-    // spec omits the key, so a valid override wins over a malformed env var.
-    let mut reasoning_effort = None;
 
     for (k, v) in raw {
         match k.as_str() {
             "temperature" => temperature = Some(params::parse_f64(provider, k, v)?),
             "max_tokens" => max_tokens = Some(params::parse_u64(provider, k, v)?),
-            "reasoning" => reasoning_effort = Some(validate_reasoning(provider, v)?),
             "parallel_tool_calls" => {
                 let b = params::parse_bool(provider, k, v)?;
                 additional.insert(k.clone(), serde_json::Value::Bool(b));
@@ -241,42 +234,11 @@ pub(crate) fn resolve_openai_protocol(
         }
     }
 
-    if reasoning_effort.is_none() {
-        reasoning_effort = match crate::config::reasoning_effort() {
-            Some(effort) => Some(validate_reasoning(provider, &effort)?),
-            None => None,
-        };
-    }
-
-    // `openrouter` and `xai` reason by default: when neither the per-client
-    // param nor the env var supplied an effort, default these two providers to
-    // `high`. `openai` and `azure-openai` stay opt-in.
-    if reasoning_effort.is_none() && matches!(provider, "openrouter" | "xai") {
-        reasoning_effort = Some("high".to_string());
-    }
-
-    if let Some(effort) = reasoning_effort {
-        additional.insert(
-            "reasoning".to_string(),
-            serde_json::json!({ "effort": effort, "summary": "auto" }),
-        );
-    }
-
     Ok(ResolvedParams {
         temperature,
         max_tokens,
         additional,
     })
-}
-
-/// Validate a `reasoning` effort value (`low`/`medium`/`high`).
-fn validate_reasoning(provider: &str, value: &str) -> Result<String, String> {
-    match value {
-        "low" | "medium" | "high" => Ok(value.to_string()),
-        _ => Err(format!(
-            "{provider}: invalid value {value:?} for client param \"reasoning\": expected one of low, medium, high"
-        )),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,12 +314,6 @@ mod tests {
     use super::*;
 
     fn resolve(raw: &[(&str, &str)]) -> ResolvedParams {
-        // `resolve_openai_protocol` falls back to `GREMLINS_REASONING_EFFORT`
-        // from the environment. Take the shared EnvGuard lock so these
-        // env-independent cases serialize with the tests that set that
-        // variable (e.g. `malformed_env_reasoning_fails`) instead of racing
-        // them and observing a transient value.
-        let _guard = crate::test_support::EnvGuard::lock();
         let map: IndexMap<String, String> = raw
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -366,65 +322,44 @@ mod tests {
     }
 
     #[test]
-    fn client_reasoning_overrides() {
-        let r = resolve(&[("reasoning", "low")]);
-        let additional = r.additional_value().unwrap();
-        assert_eq!(additional["reasoning"]["effort"], "low");
-        assert_eq!(additional["reasoning"]["summary"], "auto");
-    }
-
-    /// `openrouter` and `xai` default `reasoning` to `high` when neither a
-    /// per-client `reasoning=` param nor `GREMLINS_REASONING_EFFORT` is set,
-    /// while `openai` and `azure-openai` stay opt-in.
-    #[test]
-    fn reasoning_by_default_for_openrouter_and_xai() {
-        let _guard = crate::test_support::EnvGuard::lock();
-        let map: IndexMap<String, String> = IndexMap::new();
-
-        for provider in ["openrouter", "xai"] {
-            let r = resolve_openai_protocol(provider, &map).unwrap();
-            let additional = r.additional_value().unwrap();
-            assert_eq!(additional["reasoning"]["effort"], "high");
-            assert_eq!(additional["reasoning"]["summary"], "auto");
-        }
-
-        for provider in ["openai", "azure-openai"] {
-            let r = resolve_openai_protocol(provider, &map).unwrap();
-            let additional = r.additional_value().unwrap();
-            assert!(additional.get("reasoning").is_none());
-        }
-    }
-
-    /// An explicit `reasoning=` client param still wins over the `high`
-    /// default for the reasoning-by-default providers.
-    #[test]
-    fn explicit_reasoning_overrides_default_for_openrouter_and_xai() {
-        let _guard = crate::test_support::EnvGuard::lock();
-        for provider in ["openrouter", "xai"] {
-            let map: IndexMap<String, String> = [("reasoning".to_string(), "low".to_string())]
-                .into_iter()
-                .collect();
-            let r = resolve_openai_protocol(provider, &map).unwrap();
-            let additional = r.additional_value().unwrap();
-            assert_eq!(additional["reasoning"]["effort"], "low");
+    fn empty_model_params() {
+        for provider in ["openai", "azure-openai", "openrouter", "xai"] {
+            let resolved = resolve_openai_protocol(provider, &IndexMap::new()).unwrap();
+            assert!(!resolved.additional.contains_key("reasoning"));
         }
     }
 
     #[test]
-    fn reasoning_effort_extraction_locked() {
-        let r = resolve(&[("reasoning", "low")]);
-        let effort = r
-            .additional_value()
-            .and_then(|v| v.get("reasoning").cloned())
-            .and_then(|v| v.get("effort").and_then(|e| e.as_str().map(String::from)));
-        assert_eq!(effort.as_deref(), Some("low"));
-
-        let r = resolve(&[]);
-        let effort = r
-            .additional_value()
-            .and_then(|v| v.get("reasoning").cloned())
-            .and_then(|v| v.get("effort").and_then(|e| e.as_str().map(String::from)));
-        assert_eq!(effort, None);
+    fn model_spec_reasoning_passthrough() {
+        let cases = [
+            (
+                r#"reasoning={"effort":"high"}"#,
+                serde_json::json!({
+                    "reasoning": {"effort": "high"},
+                    "parallel_tool_calls": true,
+                }),
+            ),
+            (
+                r#"reasoning={"effort":"high","summary":"auto","exclude":true},parallel_tool_calls=false"#,
+                serde_json::json!({
+                    "reasoning": {"effort": "high", "summary": "auto", "exclude": true},
+                    "parallel_tool_calls": false,
+                }),
+            ),
+            (
+                "reasoning=high",
+                serde_json::json!({"reasoning": "high", "parallel_tool_calls": true}),
+            ),
+        ];
+        for provider in ["openai", "azure-openai", "openrouter", "xai"] {
+            for (query, expected) in &cases {
+                let spec =
+                    crate::model_uri::ModelURI::parse(&format!("{provider}/test-model?{query}"))
+                        .unwrap();
+                let resolved = resolve_openai_protocol(provider, spec.extra_params()).unwrap();
+                assert_eq!(resolved.additional_value().unwrap(), *expected);
+            }
+        }
     }
 
     #[test]
@@ -456,15 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_plus_passthrough() {
-        let r = resolve(&[("reasoning", "high"), ("thinking", "deepseek")]);
-        let additional = r.additional_value().unwrap();
-        assert_eq!(additional["reasoning"]["effort"], "high");
-        assert_eq!(additional["thinking"], "deepseek");
-        assert_eq!(additional["parallel_tool_calls"], true);
-    }
-
-    #[test]
     fn parallel_tool_calls_override_and_malformed() {
         let r = resolve(&[("parallel_tool_calls", "false")]);
         assert_eq!(r.additional_value().unwrap()["parallel_tool_calls"], false);
@@ -491,45 +417,6 @@ mod tests {
             .collect();
         let err = resolve_openai_protocol("openai", &map).unwrap_err();
         assert!(err.contains("max_tokens"), "{err}");
-    }
-
-    #[test]
-    fn malformed_reasoning_fails() {
-        let map: IndexMap<String, String> = [("reasoning".to_string(), "extreme".to_string())]
-            .into_iter()
-            .collect();
-        let err = resolve_openai_protocol("openai", &map).unwrap_err();
-        assert!(err.contains("reasoning"), "{err}");
-        assert!(err.contains("extreme"), "{err}");
-    }
-
-    /// An invalid `GREMLINS_REASONING_EFFORT` env fallback must fail the
-    /// client build, not silently produce a malformed `reasoning` object.
-    #[test]
-    fn malformed_env_reasoning_fails() {
-        let mut guard = crate::test_support::EnvGuard::lock();
-        guard.set("GREMLINS_REASONING_EFFORT", "extreme");
-
-        let map: IndexMap<String, String> = IndexMap::new();
-        let err = resolve_openai_protocol("openai", &map).unwrap_err();
-        assert!(err.contains("reasoning"), "{err}");
-        assert!(err.contains("extreme"), "{err}");
-    }
-
-    /// A valid client `reasoning=` override wins over a malformed env var:
-    /// the explicit value is resolved and validated before the env fallback is
-    /// ever read, so the build succeeds.
-    #[test]
-    fn client_reasoning_overrides_malformed_env() {
-        let mut guard = crate::test_support::EnvGuard::lock();
-        guard.set("GREMLINS_REASONING_EFFORT", "extreme");
-
-        let map: IndexMap<String, String> = [("reasoning".to_string(), "low".to_string())]
-            .into_iter()
-            .collect();
-        let r = resolve_openai_protocol("openai", &map).unwrap();
-        let additional = r.additional_value().unwrap();
-        assert_eq!(additional["reasoning"]["effort"], "low");
     }
 
     #[test]

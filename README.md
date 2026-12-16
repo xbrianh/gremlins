@@ -898,7 +898,6 @@ The boss resumes from its child-spawn stage and proceeds with the next iteration
 
 | Variable | Default | Description |
 |---|---|---|
-| `GREMLINS_REASONING_EFFORT` | *(unset)* | Reasoning effort for OpenAI-compatible backends (`openai`, `xai`, `openrouter`, `azure-openai`). One of `low`, `medium`, `high`. Unset disables reasoning entirely (no token cost) for `openai` and `azure-openai`; `xai` and `openrouter` reason by default with effort `high`. Only takes effect for models that support reasoning. Per-model `reasoning=` params override this default — see [Model specifier syntax](#model-specifier-syntax) below. |
 | `GREMLINS_STREAM_IDLE_TIMEOUT` | `600` | Stream idle timeout in seconds for OpenAI-compatible backends. If the model produces no output for this duration the stream is cancelled and the call is retried. |
 | `GREMLINS_AGENT_MAX_TURNS` | `1000` | Maximum agent loop turns. Guards against runaway tool-call loops. Falls back to `GREMLINS_OPENAI_AGENTS_MAX_TURNS` for backward compatibility. |
 | `GREMLINS_LOG_LEVEL` | `info` | Daemon startup threshold for daemon diagnostics (including `executor.log`); `RUST_LOG` does not take precedence. Does not initialize run levels. Use `gremlins log-level` for live daemon control or `gremlins log-level --id RUN` for live run control; see [log levels](#live-log-levels-and-launch-time-capture). |
@@ -1012,10 +1011,10 @@ provider/model?k1=v1,k2=v2,...
 **Examples:**
 
 ```
-xai/grok-4?reasoning=high
-openrouter/deepseek/deepseek-v4-pro?reasoning=high,thinking=deepseek
+xai/grok-4?reasoning={"effort":"high","summary":"auto"}
+openrouter/deepseek/deepseek-v4-pro?reasoning={"effort":"high","summary":"auto"},thinking=deepseek
 openai/gpt-4o-mini?temperature=0.7
-model://xai/grok-4?reasoning=high
+model://xai/grok-4?reasoning={"effort":"high","summary":"auto"}
 ```
 
 `?` is the only params introducer. The provider is the first path segment; the
@@ -1025,7 +1024,7 @@ suffixes like `:free`, `:online`, or `:nitro` stay inside the model.
 
 Params after the `?` are resolved per backend. A key either sets a
 **typed** request field — overriding that backend's default for the key — or
-passes through to `additional_params` unchanged. Knowing which is which matters:
+passes through to `additional_params` with JSON-coerced typing. Knowing which is which matters:
 a typed key parses strictly, so `temperature=hot` fails the model build rather
 than being forwarded as a string.
 
@@ -1043,7 +1042,6 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 |---|---|---|
 | `temperature` | `f64` (e.g. `0.7`) | all native backends |
 | `max_tokens` | `u64` (e.g. `4096`) | all native backends |
-| `reasoning` | `low` / `medium` / `high`, expanded to `{"effort": .., "summary": "auto"}` | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic` |
 | `intent` | `edits` / `panel` | `copilot` |
@@ -1056,15 +1054,20 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 `anthropic` and is opt-in elsewhere. `temperature` is opt-in only — it is
 emitted solely from a resolved `temperature`, with no default re-introduced.
 
-**Override precedence:** a model-spec key always wins over any backend or
-harness default for the same key. A default is applied only when the spec omits
-the key. A per-model `reasoning=` param overrides `GREMLINS_REASONING_EFFORT`
-for that model.
+**Override precedence:** a typed model-spec key overrides the backend or
+harness default for that key; the default applies only when the key is omitted.
+Passthrough keys are forwarded as supplied, with JSON-coerced typing.
 
-**Malformed typed values are a model-build error**, replacing the old lenient
-behavior — for example, an invalid Copilot `intent` no longer silently falls
-back to `Panel`. Unknown keys (e.g. `foo=bar`) pass through to
-`additional_params` with JSON-coerced typing and never displace a default.
+On `openai`, `azure-openai`, `openrouter`, and `xai`, `reasoning` is an ordinary
+passthrough key, not a typed key. Its value is JSON-coerced into
+`additional_params`: `reasoning={"effort":"high","summary":"auto"}` forwards
+that object without adding fields or validating its shape or effort value.
+Omitting `reasoning` leaves reasoning behavior to the provider; it does not
+mean zero reasoning or zero reasoning-token cost.
+
+**Malformed typed values are a model-build error** — for example, an invalid
+Copilot `intent` fails the model build. Unknown keys (e.g. `foo=bar`) pass through
+to `additional_params` with JSON-coerced typing.
 
 Copilot's `route` option accepts only `responses` or `chat`; invalid values are
 rejected before inference. It overrides endpoint discovery and is never sent in

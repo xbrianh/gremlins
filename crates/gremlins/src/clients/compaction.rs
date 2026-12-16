@@ -342,7 +342,7 @@ mod prompt_cache_tests {
             for explicit in [false, true] {
                 let raw = indexmap::IndexMap::from_iter(
                     [
-                        ("reasoning".into(), "low".into()),
+                        ("reasoning".into(), r#"{"effort":"low"}"#.into()),
                         ("parallel_tool_calls".into(), "false".into()),
                     ]
                     .into_iter()

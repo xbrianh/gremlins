@@ -1135,11 +1135,6 @@ pub(crate) fn max_agent_turns() -> usize {
         .unwrap_or(1000)
 }
 
-/// GREMLINS_REASONING_EFFORT override. None means use provider default.
-pub(crate) fn reasoning_effort() -> Option<String> {
-    std::env::var("GREMLINS_REASONING_EFFORT").ok()
-}
-
 /// Copilot API key: `GITHUB_COPILOT_API_KEY` then `COPILOT_API_KEY`.
 pub(crate) fn copilot_api_key() -> Option<String> {
     std::env::var("GITHUB_COPILOT_API_KEY")
