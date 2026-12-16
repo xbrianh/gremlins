@@ -36,7 +36,7 @@ async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<Grem
             id,
             &tree,
             live_state_dir(&store, id),
-            store.stage_error(),
+            state::stage_error(store.as_ref()),
         ));
     }
     let gremlin = Gremlin::from(id).map_err(|e| error_response(&format!("gremlin {id}: {e}")))?;

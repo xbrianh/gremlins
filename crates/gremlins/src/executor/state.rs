@@ -341,8 +341,12 @@ pub trait StateStore: Send + Sync + Debug {
     /// Check whether a named blob exists without creating it.
     fn exists(&self, name: &str) -> bool;
 
-    /// Remove a stale bail file for the given attempt.
-    fn clear_stage_error(&self, attempt: &str);
+    /// Publish a complete blob without replacing an existing winner.
+    /// Returns true if created, false if the name already exists.
+    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
+
+    /// Delete a blob. A missing blob is already deleted.
+    fn delete_blob(&self, name: &str) -> Result<(), StateError>;
 
     // --- reads ---
 
@@ -354,22 +358,6 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Value with fallback to its default.
     fn get_field(&self, field: &str) -> Option<Value>;
-
-    /// The bail record for the current attempt, if any.
-    fn stage_error(&self) -> Option<Map<String, Value>>;
-
-    /// Read a specific attempt's structured bail record without hiding read errors.
-    /// Backends without history support may only answer for the current attempt.
-    fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String> {
-        if attempt_of(&self.state_tree()) != attempt {
-            return Err("historical bail lookup is unsupported by this state store".into());
-        }
-        let error = self.stage_error();
-        if attempt_of(&self.state_tree()) != attempt {
-            return Err("bail lookup conflict: attempt changed during lookup".into());
-        }
-        Ok(error)
-    }
 
     // --- writes ---
 
@@ -397,9 +385,6 @@ pub trait StateStore: Send + Sync + Debug {
             self.patch_map_entry("parallel_attempts", child_key, Some(Value::from(attempt)));
         }
     }
-
-    /// Write a bail record with first-writer-wins semantics.
-    fn record_stage_error(&self, class: &str, detail: &str);
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
 
@@ -1590,12 +1575,7 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
-        // Reject traversal and absolute paths.
-        if name.contains("..") || name.starts_with('/') || name.contains('\0') {
-            return Err(StateError::Other(format!(
-                "invalid blob name {name:?}: traversal or absolute path rejected"
-            )));
-        }
+        validate_blob_name(name)?;
         let path = self.root.path().join(name);
         if let Some(parent) = path.parent() {
             // Only create parent directories for write-capable modes.
@@ -1624,16 +1604,49 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn exists(&self, name: &str) -> bool {
-        // Reject traversal.
-        if name.contains("..") || name.starts_with('/') || name.contains('\0') {
+        if validate_blob_name(name).is_err() {
             return false;
         }
         self.root.path().join(name).exists()
     }
 
-    fn clear_stage_error(&self, attempt: &str) {
-        let bail_path = self.root.path().join(format!("bail_{attempt}.json"));
-        let _ = std::fs::remove_file(&bail_path);
+    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
+        use std::io::Write;
+        validate_blob_name(name)?;
+        let path = self.root.path().join(name);
+        let parent = path
+            .parent()
+            .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
+        std::fs::create_dir_all(parent)?;
+        let (mut file, _cleanup, tmp) = loop {
+            let tmp = parent.join(format!(".blob_{}.tmp", rand_hex(16)));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => break (file, RemoveOnDrop(tmp.clone()), tmp),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match std::fs::hard_link(&tmp, &path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn delete_blob(&self, name: &str) -> Result<(), StateError> {
+        validate_blob_name(name)?;
+        match std::fs::remove_file(self.root.path().join(name)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn get_field(&self, name: &str) -> Option<Value> {
@@ -1698,24 +1711,6 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
-    fn record_stage_error(&self, class: &str, detail: &str) {
-        let sf = self.state_file();
-        if !sf.exists() || class.is_empty() {
-            return;
-        }
-        let attempt = attempt_of(&read_state_json(Some(&sf)));
-        if attempt.is_empty() {
-            return;
-        }
-        let bail_path = self.root.path().join(format!("bail_{attempt}.json"));
-        let payload = serde_json::json!({
-            "class": class,
-            "detail": detail,
-            "ts": now_iso(),
-        });
-        write_bail_atomically(self.root.path(), &bail_path, &attempt, &payload);
-    }
-
     fn validate_native_accounting(&self) -> Result<(), StateError> {
         Ok(())
     }
@@ -1759,32 +1754,6 @@ impl StateStore for FileSystemStateStore {
             }
             data.insert("token_usage".into(), Value::Object(total));
         });
-    }
-
-    fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String> {
-        let blob = match self.open(&format!("bail_{attempt}.json"), BlobMode::Read) {
-            Ok(blob) => blob,
-            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None)
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        serde_json::from_reader(blob)
-            .map(Some)
-            .map_err(|error| error.to_string())
-    }
-
-    fn stage_error(&self) -> Option<Map<String, Value>> {
-        let sf = self.state_file();
-        if !sf.exists() {
-            return None;
-        }
-        let attempt = attempt_of(&read_state_json(Some(&sf)));
-        if attempt.is_empty() {
-            return None;
-        }
-        let bail_path = self.root.path().join(format!("bail_{attempt}.json"));
-        serde_json::from_str(&std::fs::read_to_string(bail_path).ok()?).ok()
     }
 
     fn write_terminal_state(&self, exit_code: i32) {
@@ -2402,16 +2371,14 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn recover_resume(&self) -> Result<bool, String>);
     delegate!(inner, fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
-    delegate!(inner, fn clear_stage_error(&self, attempt: &str));
+    delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
+    delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
     delegate!(inner, fn read_str(&self, field: &str) -> String);
     delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
     delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    delegate!(inner, fn stage_error(&self) -> Option<Map<String, Value>>);
-    delegate!(inner, fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String>);
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
     delegate!(inner, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
-    delegate!(inner, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
@@ -2654,14 +2621,24 @@ impl StateData {
             self.store.read_str(field)
         }
     }
-    delegate!(pub store, fn stage_error(&self) -> Option<Map<String, Value>>);
-    delegate!(pub store, fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String>);
+    pub fn stage_error(&self) -> Option<Map<String, Value>> {
+        stage_error(self.store.as_ref())
+    }
+
+    pub fn stage_error_for_attempt(
+        &self,
+        attempt: &str,
+    ) -> Result<Option<Map<String, Value>>, String> {
+        stage_error_for_attempt(self.store.as_ref(), attempt)
+    }
 
     // --- delegating writes ---
 
     delegate!(pub store, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
     delegate!(pub store, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
-    delegate!(pub store, fn record_stage_error(&self, class: &str, detail: &str));
+    pub fn record_stage_error(&self, class: &str, detail: &str) {
+        record_stage_error(self.store.as_ref(), class, detail);
+    }
     delegate!(pub store, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
     delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
@@ -2684,7 +2661,9 @@ impl StateData {
         self.store.open(name, mode)
     }
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
-    delegate!(pub store, fn clear_stage_error(&self, attempt: &str));
+    pub fn clear_stage_error(&self, attempt: &str) {
+        clear_stage_error(self.store.as_ref(), attempt);
+    }
     delegate!(pub store, fn patch_parallel_attempt(&self, child_key: &str, attempt: &str));
 
     delegate!(pub store, fn publish_snapshot_conditional(&self, expected: &Map<String, Value>, definition: &[u8]) -> Result<(), String>);
@@ -3212,23 +3191,59 @@ fn attempt_of(data: &Map<String, Value>) -> String {
     }
 }
 
-/// Write `payload` to `bail_path` with first-writer-wins semantics.
-///
-/// The destination is created with no-replace semantics via a hard link from a
-/// uniquely named temporary file, so two concurrent writers can never clobber
-/// each other's payload: the loser's link fails with `AlreadyExists` and its
-/// temporary file is removed. This replaces the racy `exists()`-then-`rename`
-/// check-then-act sequence.
-fn write_bail_atomically(state_dir: &Path, bail_path: &Path, attempt: &str, payload: &Value) {
-    let tmp = state_dir.join(format!(".bail_{attempt}_{}.tmp", rand_hex(4)));
-    if std::fs::write(&tmp, payload.to_string()).is_err() {
+fn validate_blob_name(name: &str) -> Result<(), StateError> {
+    if name.contains("..") || name.starts_with('/') || name.contains('\0') {
+        return Err(StateError::Other(format!(
+            "invalid blob name {name:?}: traversal or absolute path rejected"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn record_stage_error(store: &dyn StateStore, class: &str, detail: &str) {
+    if class.is_empty() || !store.exists("state.json") {
         return;
     }
-    // `hard_link` fails if the destination already exists, giving us an atomic
-    // create-if-absent without a separate existence check. Either way the
-    // temporary file is no longer needed.
-    let _ = std::fs::hard_link(&tmp, bail_path);
-    let _ = std::fs::remove_file(&tmp);
+    let attempt = attempt_of(&store.state_tree());
+    if attempt.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({"class": class, "detail": detail, "ts": now_iso()});
+    let _ = store.publish_blob_if_absent(
+        &format!("bail_{attempt}.json"),
+        payload.to_string().as_bytes(),
+    );
+}
+
+pub(crate) fn stage_error(store: &dyn StateStore) -> Option<Map<String, Value>> {
+    if !store.exists("state.json") {
+        return None;
+    }
+    let attempt = attempt_of(&store.state_tree());
+    if attempt.is_empty() {
+        return None;
+    }
+    stage_error_for_attempt(store, &attempt).ok().flatten()
+}
+
+pub(crate) fn stage_error_for_attempt(
+    store: &dyn StateStore,
+    attempt: &str,
+) -> Result<Option<Map<String, Value>>, String> {
+    let blob = match store.open(&format!("bail_{attempt}.json"), BlobMode::Read) {
+        Ok(blob) => blob,
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    serde_json::from_reader(blob)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
+    let _ = store.delete_blob(&format!("bail_{attempt}.json"));
 }
 
 /// Recursively copy `src` into `dst`, creating directories as needed.
@@ -3457,10 +3472,100 @@ mod tests {
                 .unwrap()
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| n.starts_with(".bail_"))
+                .filter(|n| n.starts_with(".blob_"))
                 .collect();
             assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         });
+    }
+
+    #[test]
+    fn blob_publication_validation_collision_and_failure_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
+            assert!(store.open(name, BlobMode::Read).is_err());
+            assert!(store.publish_blob_if_absent(name, b"bad").is_err());
+            assert!(store.delete_blob(name).is_err());
+        }
+        assert!(store
+            .publish_blob_if_absent("nested/data", b"complete")
+            .unwrap());
+        assert!(!store
+            .publish_blob_if_absent("nested/data", b"loser")
+            .unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join("nested/data")).unwrap(),
+            b"complete"
+        );
+        // A non-directory parent fails before creating a temporary file.
+        assert!(store
+            .publish_blob_if_absent("nested/data/child", b"bad")
+            .is_err());
+        // A name with a trailing slash fails at publication, after writing the temp.
+        assert!(store
+            .publish_blob_if_absent("nested/missing/", b"bad")
+            .is_err());
+        for parent in [dir.path().to_path_buf(), dir.path().join("nested")] {
+            assert!(std::fs::read_dir(parent).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".blob_")
+            }));
+        }
+        store.delete_blob("nested/data").unwrap();
+        store.delete_blob("nested/data").unwrap();
+        assert!(store.delete_blob("nested").is_err());
+    }
+
+    #[test]
+    fn stage_error_selection_and_strict_read_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let select = |attempt: &str| {
+            store
+                .write_state(&Map::from_iter([("attempt".into(), Value::from(attempt))]))
+                .unwrap();
+        };
+        select("A");
+        record_stage_error(&store, "other", "A detail");
+        select("B");
+        assert!(stage_error(&store).is_none());
+        record_stage_error(&store, "other", "B detail");
+        assert_eq!(stage_error(&store).unwrap()["detail"], "B detail");
+        assert_eq!(
+            stage_error_for_attempt(&store, "A").unwrap().unwrap()["detail"],
+            "A detail"
+        );
+        clear_stage_error(&store, "A");
+        clear_stage_error(&store, "A");
+        assert!(stage_error_for_attempt(&store, "A").unwrap().is_none());
+        assert!(stage_error(&store).is_some());
+        for corrupt in ["not json", "[]", "null", "42"] {
+            std::fs::write(dir.path().join("bail_B.json"), corrupt).unwrap();
+            assert!(stage_error_for_attempt(&store, "B").is_err());
+            assert!(stage_error(&store).is_none());
+        }
+        store.delete_blob("bail_B.json").unwrap();
+        std::fs::create_dir(dir.path().join("bail_B.json")).unwrap();
+        assert!(stage_error_for_attempt(&store, "B").is_err());
+        assert!(stage_error_for_attempt(&store, "../invalid").is_err());
+        store
+            .publish_blob_if_absent("bail_old.json", br#"{"detail":"historical"}"#)
+            .unwrap();
+        store.delete_blob("state.json").unwrap();
+        assert_eq!(
+            stage_error_for_attempt(&store, "old").unwrap().unwrap()["detail"],
+            "historical"
+        );
+        record_stage_error(&store, "other", "no state");
+        assert!(stage_error(&store).is_none());
+        assert!(stage_error_for_attempt(&store, "B").is_err());
+        assert!(stage_error_for_attempt(&store, "missing")
+            .unwrap()
+            .is_none());
+        assert!(!dir.path().join("bail_missing.json").exists());
     }
 
     #[test]
@@ -4685,7 +4790,10 @@ mod tests {
         // Use a minimal struct that only implements StateStore to
         // verify the default checkout stub.
         #[derive(Default)]
-        struct StubStore(std::sync::Mutex<Map<String, Value>>);
+        struct StubStore(
+            std::sync::Mutex<Map<String, Value>>,
+            std::sync::Mutex<HashMap<String, Vec<u8>>>,
+        );
         impl Debug for StubStore {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("StubStore")
@@ -4724,14 +4832,29 @@ mod tests {
             fn write_state(&self, _data: &Map<String, Value>) -> Result<(), StateError> {
                 unimplemented!()
             }
-            fn open(&self, _name: &str, _mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
-                unimplemented!()
+            fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
+                assert!(matches!(mode, BlobMode::Read));
+                let bytes = self.1.lock().unwrap().get(name).cloned().ok_or_else(|| {
+                    StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))
+                })?;
+                Ok(Box::new(std::io::Cursor::new(bytes)))
             }
-            fn exists(&self, _name: &str) -> bool {
-                unimplemented!()
+            fn exists(&self, name: &str) -> bool {
+                name == "state.json" || self.1.lock().unwrap().contains_key(name)
             }
-            fn clear_stage_error(&self, _attempt: &str) {
-                unimplemented!()
+            fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
+                validate_blob_name(name)?;
+                let mut blobs = self.1.lock().unwrap();
+                if blobs.contains_key(name) {
+                    return Ok(false);
+                }
+                blobs.insert(name.into(), bytes.to_vec());
+                Ok(true)
+            }
+            fn delete_blob(&self, name: &str) -> Result<(), StateError> {
+                validate_blob_name(name)?;
+                self.1.lock().unwrap().remove(name);
+                Ok(())
             }
             fn read_str(&self, _field: &str) -> String {
                 unimplemented!()
@@ -4742,14 +4865,6 @@ mod tests {
             fn get_field(&self, _field: &str) -> Option<Value> {
                 unimplemented!()
             }
-            fn stage_error(&self) -> Option<Map<String, Value>> {
-                Some(
-                    serde_json::json!({"class": "other", "detail": "structured bail"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                )
-            }
             fn patch(&self, delete: &[String], fields: &Map<String, Value>) {
                 let mut data = self.0.lock().unwrap();
                 for key in delete {
@@ -4759,9 +4874,6 @@ mod tests {
             }
             fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>) {
                 patch_map(&mut self.0.lock().unwrap(), key, entry_id, value);
-            }
-            fn record_stage_error(&self, _class: &str, _detail: &str) {
-                unimplemented!()
             }
             fn accumulate_token_usage(&self, _usage: &HashMap<String, i64>) {
                 unimplemented!()
@@ -4837,14 +4949,28 @@ mod tests {
             store.patch_map_entry("map", "b", None);
             assert_eq!(store.read_field("map"), Some(serde_json::json!({})));
         }
+        record_stage_error(&store, "other", "structured bail");
         assert_eq!(
-            store.stage_error_for_attempt("current").unwrap().unwrap()["detail"],
+            stage_error_for_attempt(&store, "current").unwrap().unwrap()["detail"],
             "structured bail"
         );
-        assert!(store
-            .stage_error_for_attempt("historical")
-            .unwrap_err()
-            .contains("unsupported"));
+        assert!(stage_error_for_attempt(&store, "historical")
+            .unwrap()
+            .is_none());
+        store
+            .publish_blob_if_absent("bail_historical.json", br#"{"detail":"old"}"#)
+            .unwrap();
+        assert_eq!(
+            stage_error_for_attempt(&store, "historical")
+                .unwrap()
+                .unwrap()["detail"],
+            "old"
+        );
+        clear_stage_error(&store, "historical");
+        clear_stage_error(&store, "historical");
+        assert!(stage_error_for_attempt(&store, "historical")
+            .unwrap()
+            .is_none());
         assert!(store
             .publish_resume_conditional(&Map::new(), &Map::new(), Some(b"snapshot"), &Map::new())
             .unwrap_err()

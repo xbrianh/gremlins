@@ -296,6 +296,33 @@ mod snapshot_tests {
         assert!(snapshot_has_bail(&data, &snapshot).is_err());
     }
 
+    #[test]
+    fn snapshot_bail_lookup_keeps_the_snapshot_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = state::FileSystemStateStore::from_path(dir.path().to_path_buf());
+        let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
+        store.write_state(&snapshot).unwrap();
+        let data = state::StateData::from_store(None, Box::new(store));
+        data.record_stage_error("other", "A detail");
+        data.write_state(&serde_json::Map::from_iter([(
+            "attempt".into(),
+            Value::from("B"),
+        )]))
+        .unwrap();
+        data.record_stage_error("security", "B detail");
+        assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
+        assert!(snapshot_has_bail(&data, &snapshot).unwrap());
+        assert_eq!(
+            data.stage_error_for_attempt("A").unwrap().unwrap()["detail"],
+            "A detail"
+        );
+        data.clear_stage_error("A");
+        data.clear_stage_error("A");
+        assert!(!snapshot_has_bail(&data, &snapshot).unwrap());
+        assert_eq!(data.stage_error().unwrap()["detail"], "B detail");
+        assert!(!snapshot_has_bail(&data, &serde_json::Map::new()).unwrap());
+    }
+
     #[tokio::test]
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
         let dir = tempfile::tempdir().unwrap();
@@ -361,9 +388,7 @@ fn snapshot_has_bail(
     if attempt.is_empty() {
         return Ok(false);
     }
-    state
-        .stage_error_for_attempt(&attempt)
-        .map(|error| error.is_some())
+    state::stage_error_for_attempt(state.store_ref(), &attempt).map(|error| error.is_some())
 }
 
 fn resume_definition_bytes(

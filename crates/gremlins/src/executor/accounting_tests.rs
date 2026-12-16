@@ -967,14 +967,13 @@ impl StateStore for LegacyStore {
         fn write_state(&self, data: &serde_json::Map<String, Value>) -> Result<(), super::super::state::StateError>;
         fn open(&self, name: &str, mode: super::super::state::BlobMode) -> Result<Box<dyn super::super::state::StateBlob>, super::super::state::StateError>;
         fn exists(&self, name: &str) -> bool;
-        fn clear_stage_error(&self, attempt: &str);
+        fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, super::super::state::StateError>;
+        fn delete_blob(&self, name: &str) -> Result<(), super::super::state::StateError>;
         fn read_str(&self, field: &str) -> String;
         fn read_field(&self, field: &str) -> Option<Value>;
         fn get_field(&self, field: &str) -> Option<Value>;
-        fn stage_error(&self) -> Option<serde_json::Map<String, Value>>;
         fn patch(&self, delete: &[String], fields: &serde_json::Map<String, Value>);
         fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
-        fn record_stage_error(&self, class: &str, detail: &str);
         fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
         fn write_terminal_state(&self, exit_code: i32);
         fn as_any(&self) -> Option<&dyn std::any::Any>;
