@@ -45,7 +45,7 @@ struct Journal {
 fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
-    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    crate::core::durable::sync(file.as_file()).map_err(|e| e.to_string())?;
     Ok(file)
 }
 
@@ -58,7 +58,7 @@ fn replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 fn sync_dir(dir: &Path) -> Result<(), String> {
     fs::File::open(dir)
-        .and_then(|file| file.sync_all())
+        .and_then(|file| crate::core::durable::sync(&file))
         .map_err(|e| e.to_string())
 }
 

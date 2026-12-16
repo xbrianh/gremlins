@@ -36,9 +36,9 @@ pub(super) fn append(
     let mut bytes = serde_json::to_vec(entry)?;
     bytes.push(b'\n');
     file.write_all(&bytes)?;
-    file.sync_all()?;
+    crate::core::durable::sync(&file)?;
     // Persist the new directory entry before the checkpoint can reference it.
-    std::fs::File::open(state_file.parent().unwrap())?.sync_all()?;
+    crate::core::durable::sync(&std::fs::File::open(state_file.parent().unwrap())?)?;
     state.insert(CHECKPOINT.into(), (committed + bytes.len() as u64).into());
     Ok(())
 }

@@ -184,9 +184,9 @@ fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
         .write(true)
         .open(&tmp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    crate::core::durable::sync(&file)?;
     std::fs::rename(&tmp, path)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
     Ok(())
 }
 
