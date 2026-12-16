@@ -30,7 +30,7 @@ semantics. Keep those seams intact.
 | `stage_boundary.rs` | `StageInvocation` guard: assigns exact invocation identity, emits a starting `StageBoundary` before content, and closes it on drop (including cancellation). `stage_type` is descriptive, not input authority. |
 | `socket.rs` | Unix-domain socket + daemon lock helpers. Lives in `executor::socket`. The socket lives at `$state_root/executor.sock`. |
 | `exec_runner.rs` | Exec leaf execution: `prepare_exec`, `run_shell`, and `commit_exec`. Owns `ExecPrepared` and `ExecError`. |
-| `bootstrap.rs` | Worktree bootstrap: `bootstrap.cmds`, `bootstrap.launch_cmds`, and `bootstrap.cli_out`, plus the small `gremlins:bind_artifact(...)` DSL. |
+| `bootstrap.rs` | Worktree bootstrap: `bootstrap.bind` source bindings, `bootstrap.launch_cmds`, per-worktree `bootstrap.cmds`, and `bootstrap.cli_out`. |
 | `vars.rs` | `{var}` substitution. `substitute_vars` is the shared resolver used by bootstrap, exec, and agent paths; `substitute_vars_to_env` exports to environment. |
 
 ## Architecture
@@ -170,7 +170,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 | Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |
 | Add or change exec stage execution | `run_exec.rs` + `exec_runner.rs` |
 | Change the daemon socket/lock protocol | `executor::socket::GremlinsDaemonLock`, `bind_socket`, `connect_socket` |
-| Change bootstrap behavior / DSL | `bootstrap.rs::run_definition_bootstrap`, `parse_gremlins_command`, `bind_artifact` |
+| Change bootstrap behavior / bindings | `bootstrap.rs::run_definition_bootstrap`, `bind_argument` |
 | Change exec/agent leaf execution | `exec_runner.rs` / `agent_runner.rs` (`prepare_*` + `commit_*`) |
 | Change agent system prompt | `agent_runner.rs` (`prepare_agent`'s `system_prompt`) and `clients/system_prompts.rs` |
 | Change the `Landscape` tool | `gremlins-landscape/src/lib.rs` (`format_landscape_block_tool`) and `clients/tools/handlers/landscape.rs` |

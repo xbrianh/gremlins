@@ -9,10 +9,10 @@ use std::fs;
 #[tokio::test]
 async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_state() {
     let sandbox = Sandbox::with_config(None);
-    let source = sandbox.join("pipeline.json5");
-    let original = r#"{default_model: "cmd/true", stages: [{name: "old", type: "exec", options: {cmds: ["true"]}}]}"#;
+    let source = sandbox.join("pipeline.json");
+    let original = r#"{"default_model": "cmd/true", "stages": [{"name": "old", "type": "exec", "options": {"cmds": ["true"]}}]}"#;
     fs::write(&source, original).unwrap();
-    let bytes = StaticDefinition::from_json5_file(&source, None, None)
+    let bytes = StaticDefinition::from_source_file(&source, None, None)
         .unwrap()
         .serialize()
         .unwrap();
@@ -37,7 +37,7 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
     let registry = Arc::new(RunRegistry::new(tx));
     for (index, name) in ["new", "newer"].iter().enumerate() {
         fs::write(&source, original.replace("old", name)).unwrap();
-        let expected_bytes = StaticDefinition::from_json5_file(&source, None, None)
+        let expected_bytes = StaticDefinition::from_source_file(&source, None, None)
             .unwrap()
             .serialize()
             .unwrap();

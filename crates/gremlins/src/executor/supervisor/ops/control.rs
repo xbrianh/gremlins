@@ -122,7 +122,7 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         .get("model")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let gremlin_def = match StaticDefinition::from_json5_file(
+    let gremlin_def = match StaticDefinition::from_source_file(
         &definition_path,
         model_override,
         default_model.as_deref(),
@@ -140,17 +140,15 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         return error_response(&e);
     }
 
-    let definition_name = definition_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("gremlin");
+    let definition_name = crate::core::discovery::definition_display_name(&definition_path)
+        .unwrap_or_else(|| "gremlin".to_owned());
 
     let ephemeral = request
         .get("ephemeral")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let gremlin = match Gremlin::init(
-        definition_name,
+        &definition_name,
         &definition_path,
         &gremlin_def,
         &resolved_stage_inputs,
@@ -169,7 +167,7 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         .map(|arg| shell_escape(&arg))
         .collect::<Vec<_>>()
         .join(" ");
-    launch_initialized(registry, gremlin, definition_name, launch_cmd, log_level).await
+    launch_initialized(registry, gremlin, &definition_name, launch_cmd, log_level).await
 }
 
 async fn launch_initialized(
@@ -514,7 +512,7 @@ fn prepare_resume_model(
     crate::clients::client::Client::parse(&concrete)?;
     let bytes = resume_definition_bytes(gremlin, snapshot)
         .map_err(|e| format!("failed to read definition snapshot: {e}"))?;
-    let mut snapshot = crate::definition::r#static::yaml::parse_expanded_json(&bytes)
+    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| e.to_string())?;
     let root = snapshot
         .as_object_mut()
@@ -670,6 +668,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
     let current_attempt = snapshot_str(&expected_state, "attempt");
     running.extend(serde_json::json!({
         "status": "running", "ended_at": null, "exit_code": null,
+        "pid": std::process::id(), "pid_recorded_at": state::now_stamp(),
         "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, state::token_hex(2)),
     }).as_object().unwrap().clone());
     if let Some((model, _)) = &replacement {
@@ -700,7 +699,6 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         rewind_state.extend(running.clone());
         rewind_state.insert("stage".into(), Value::String(target.clone()));
 
-        rewind_state.insert("pid".into(), Value::Null);
         rewind_state.insert("exit_code".into(), Value::Null);
         rewind_state.insert("ended_at".into(), Value::Null);
         rewind_state.remove("parallel_attempts");

@@ -1,388 +1,348 @@
-# Gremlins JSON5 DSL Reference
+# Gremlin Definition Reference
 
-## File conventions
+## Files and discovery
 
-| Convention | Example |
+Write pipelines in `.gremlins/<name>.gremlin.md`, recipes in
+`.gremlins/stages/<name>.gremlin.md`, shared prompts in `.gremlins/prompts/`,
+and scripts in `.gremlins/bin/`. The filename before `.gremlin.md` is the name:
+lowercase letters, digits and single hyphens, at most 64 characters, without
+leading or trailing hyphens. The selected overlay is searched before the
+project's `.gremlins/`. Other files are not discovered as definitions.
+Agents see pipelines as `name — description`.
+
+`gremlins validate <name>` validates and prints the expanded stage tree.
+`gremlins bundle <name>` prints expanded JSON; a run stores it as
+`definition.json`. A `.json` file can also be launched by path. Expanded JSON is
+machine output, not something to write by hand. Prompt files are captured at
+launch; scripts are not, so resumed runs use the current scripts.
+
+## Header and settings
+
+A pipeline starts with a `---` header. This complete small pipeline belongs in
+`.gremlins/summarize.gremlin.md`:
+
+````markdown
+---
+description: Summarizes the latest commit for a reviewer. Use to explain what just changed.
+---
+
+# @bootstrap
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" HEAD
+```
+
+# @agent summarize
+
+```config
+outputs.summary: artifact://summary.md
+```
+
+Read the latest commit and write a plain-language summary for a reviewer to
+{summary}.
+
+# @land
+
+```clean
+git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
+```
+````
+
+A run starts in an empty `$GREMLIN_WORKDIR`; a gremlin that reads or changes the
+project must check it out there in a `launch` fence, as above.
+
+Without block markers, the body is one agent stage named `agent`. Adding any
+marker makes a stage tree; prose before the first marker is documentation that
+no model sees. Prefer inline prompts; move shared or lengthy text into files.
+About 500 lines is a reasonable ceiling for a definition.
+
+The header and `config` fences use the same flat settings syntax:
+
+```text
+# Whole-line comment.
+timeout: 300
+inputs.brief: artifact://brief.md
+outputs.report?: artifact://report.md
+prompt-files[]: style_guide.md
+options.limit: {{options.limit | default(7)}}
+```
+
+- One `key: value` per line, split at the first colon followed by a space.
+  Blank lines and whole-line `#` comments are ignored; later `#` is literal.
+- Groups use dots; entry names cannot contain dots. Lists append one item per
+  `key[]` line. Do not repeat scalar keys or mix scalar and list forms.
+- Settings cannot be indented, lack a key, or have an empty value. Values are
+  trimmed but need no quoting or escaping, including colons and shell text.
+- Types follow the key. `options` recognizes booleans and decimal numbers,
+  otherwise strings. A whole valid JSON string literal is always a string;
+  use `""` for empty text or `"false"` for text rather than a boolean.
+  Types are checked after recipe substitution.
+- Harness keys are hyphenated, with no aliases. Author-chosen bindings,
+  arguments and options can use either naming style.
+
+| Pipeline header key | Meaning |
 |---|---|
-| Definition file | `.gremlins/<name>.json5` (e.g. `.gremlins/gh.json5`) |
-| Stage definition | `.gremlins/stages/<name>.json5` (e.g. `.gremlins/stages/plan.json5`) |
+| `name` | Optional; must match the filename |
+| `description` | Required, at most 1,024 characters; describe what it does and when to use it, in the third person, with likely request words |
+| `disable-model-invocation` | Default `false`; `true` hides it from agents, not human launchers |
+| `license`, `compatibility` | Optional text; compatibility is at most 500 characters and is not enforced |
+| `metadata.<key>` | Free-form metadata for other tools |
+| `model`, `task-models.<task>` | Default model and per-task models, including profiles resolved at launch |
+| `arguments.<name>` | Launch flag `--<name>`: `string`, `filepath`, or `filepath, string`, then optional `?`, then optional `= default` |
+| `require-one-of[]` | Comma-separated argument group; at least one must be supplied |
+| `bind.<argument>` | Bind a declared launch argument to an artifact URI, for example `bind.plan: artifact://plan.md` |
+| `cli-out.<name>` | Artifact written by bootstrap commands and registered before stages run |
 
-## JSON5 syntax notes
+An argument with a default may always be omitted. Scripts belong in blocks, not
+the header. Description, invocation visibility, license, compatibility and
+metadata are not stored in the snapshot. Pipeline-only keys in recipes, and
+recipe-only keys in pipelines, are errors.
 
-Definition files are written in JSON5, a superset of JSON. Its data model is
-identical to JSON (objects, arrays, strings, numbers, booleans, and `null` —
-there are no custom types); JSON5 only relaxes the *syntax*:
+## Stage tree and names
 
-```json5
-{
-  // Unquoted keys (when they are valid identifiers):
-  key: "value",
+An unindented ATX heading `# @kind name` opens a block outside fences. Kinds are
+lowercase; names are single words without dots. Names are optional except on
+`include`. Two authored siblings cannot have the same name.
 
-  // Single-quoted strings:
-  greeting: 'hello',
-
-  // Trailing commas:
-  list: [1, 2, 3,],
-
-  /* Block comments
-     work too. */
-  block: true,
-
-  // Multiline strings use a backslash continuation:
-  message: 'first line \
-second line',
-}
-```
-
-Keys that are not valid identifiers (for example those containing hyphens, such
-as `task-models` or `required-prompt`) must still be quoted.
-
-## Top-level keys
-
-```json5
-{
-  // ordered sequence of stage mappings (required for execution)
-  stages: [],
-  // relative directory for prompt file resolution (string)
-  prompt_dir: "",
-  // model reference: "provider/model", "profile/name", or concrete URI
-  default_model: "",
-  // per-task-kind models: { Scout: "provider/model", Implement: "provider/model" }
-  default_task_models: {},
-  // initialisation: source, launch_cmds, env, cli_out
-  bootstrap: {},
-  // final squash stage: interpolation, land_cmds, clean_cmds
-  land: {},
-  // named recipes: either an inline stage mapping or a string naming a file under stages/
-  "stage-definitions": {},
-}
-```
-
-- `name` (optional) — defaults to the JSON5 file stem.
-
-## Stage types
-
-Every stage has a `type` field. The four built-in types:
-
-### `agent`
-
-An LLM-agent stage with a chat loop.
-
-```json5
-{
-  name: "my-agent",            // string (optional — auto-named if missing)
-  type: "agent",
-  prompt: ["my-prompt.md"],    // string or list of strings (one or more prompt file .md names relative to prompt_dir)
-  model: "provider/model",     // per-stage model override (optional)
-  "task-models": {             // per-task-kind models for this stage (optional)
-    Scout: "provider/model",
-    Implement: "provider/model",
-  },
-  interpolation: {
-    inputs: {
-      var_name: 'content("artifact://path")', // read artifact content into {var_name}
-      other: "artifact://path",               // bare URI: resolve to file path
-    },
-    outputs: {
-      out_name: "artifact://path",            // bind artifact path (required)
-      "out_opt?": "artifact://path",          // ? suffix = optional artifact
-    },
-  },
-  options: {
-    // arbitrary key/value pairs passed through
-  },
-  // Turn limits, idle timeout, and event capture are controlled via
-  // environment variables (GREMLINS_AGENT_MAX_TURNS, GREMLINS_STREAM_IDLE_TIMEOUT)
-  // and are not stage options.
-}
-```
-
-### `exec`
-
-A shell-command stage (no LLM).
-
-```json5
-{
-  name: "my-exec",
-  type: "exec",
-  interpolation: {             // same shape as agent
-    inputs: {},
-    outputs: {},
-  },
-  options: {
-    cmds: [                    // required: list of bash -c command strings
-      'echo "{my_var}"',
-    ],
-    timeout: 300,              // seconds (optional)
-    // arbitrary key/value pairs passed through
-  },
-}
-```
-
-### `sequence`
-
-Runs child stages in order. Can loop.
-
-```json5
-{
-  name: "my-sequence",
-  type: "sequence",
-  body: [                      // ordered list of child stage mappings
-    { type: "agent", prompt: ["stuff.md"] },
-    { type: "exec", options: { cmds: ["echo done"] } },
-  ],
-  "max-iterations": 3,         // loop count (default 1)
-  skip_if_exists: "artifact://path", // skip entire sequence if artifact exists
-  interval: 5.0,               // seconds between iterations (optional)
-  model: "provider/model",     // propagated to children (optional)
-  "task-models": {},           // propagated to children (optional)
-}
-```
-
-### `parallel`
-
-Runs child stages concurrently.
-
-```json5
-{
-  name: "my-parallel",
-  type: "parallel",
-  body: [                      // list of child stage mappings
-    { type: "agent", prompt: ["review.md"] },
-    { type: "agent", prompt: ["review.md"] },
-  ],
-  max_concurrent: 4,           // max concurrent children (optional)
-  cancel_on_error: true,       // stop all on first failure (default false)
-  error_policy: "any",         // "any" (default): fail if any child fails; "all": fail only if all fail
-  fork: {
-    cmds: [                    // per-child: run before each child is launched
-      'git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD',
-    ],
-  },
-  join: {
-    cmds: [                    // per-child: run after each child finishes
-      // Substitution map is empty for join commands.
-      'echo "all done"',
-    ],
-  },
-}
-```
-
-## Stage definition references
-
-A stage can reference a named definition instead of inlining its config.
-
-The **call site** provides a definition name via `type` and supplies concrete
-`prompt` and `options` values:
-
-```json5
-// In a definition file (e.g. .gremlins/gh.json5):
-{
-  stages: [
-    {
-      name: "plan",
-      type: "plan",                          // references stages/plan.json5
-      prompt: ["style_guide.md", "plan.md"], // concrete prompts
-    },
-  ],
-}
-```
-
-The **definition body** (e.g. `.gremlins/stages/plan.json5`) uses templates to
-inject the caller's values:
-
-```json5
-// In .gremlins/stages/plan.json5:
-{
-  "required-prompt": true,
-  stages: [
-    {
-      type: "agent",
-      prompt: [
-        "{{prompt}}",                  // expands to caller's prompt list
-      ],
-      options: {
-        timeout: '{{options.timeout | default(600)}}',
-      },
-    },
-  ],
-}
-```
-
-- `"required-prompt": true` in a definition file marks that the caller must supply `prompt`.
-- `"required-options": [key1, key2]` marks required option keys.
-- `{{prompt}}` expands to the caller's prompt value (string or list).
-- `{{options.<key>}}` expands to an option from the caller.
-- `{{options.<key> | default(<val>)}}` supplies a default if the caller doesn't provide the key.
-
-### Stage definition lookup
-
-- `type: "my-def"` with no sub-keys other than `prompt`/`options`:
-  looks for `my-def` in the parent definition's `stage-definitions` map,
-  then in `.gremlins/stages/my-def.json5`.
-- If the value in `stage-definitions` is a string rather than an inline mapping,
-  it names the file under `stages/`.
-- If the value is an inline mapping, it's used directly as the definition.
-
-## Artifact URIs
-
-| URI | Meaning |
+| Kind | Meaning |
 |---|---|
-| `artifact://<name>` | Required artifact path. Fails if not produced. |
-| `artifact://<name>?` | Optional artifact. Resolves to empty string if missing. |
-| `artifact://{loop_iter}/<name>` | Scoped artifact within a sequence loop iteration. |
-| `content("artifact://{prev_loop_iter}/<name>")?` | Read the preceding iteration of the same sequence and attempt; empty on the first iteration. |
+| `agent` | Model stage; body is its prompt |
+| `exec` | Shell stage; commands are `run` fences |
+| `sequence` | Ordered children, optionally repeated |
+| `parallel` | Concurrent children, with optional `fork` and `join` fences before children |
+| `use` | Recipe call: `# @use check` selects recipe `check`; use `definition` to select a different recipe or name an otherwise unnamed call |
+| `include` | Splice the named pipeline's stages; no config or body; multiple included stages under parallel become one sequence |
+| `bootstrap`, `land` | Root-only, unnamed, unique setup/landing blocks, not executable stages |
 
-## Interpolation shapes
+Root blocks are level 1, children exactly one level deeper than their composite
+parent. Leaves cannot have children, and a parallel stage cannot directly contain
+another parallel stage. Maximum depth is four; put deeper structure
+in a recipe, whose tree restarts at level 1. `use` resolves only recipes and
+`include` only pipelines; neither falls back to a kind or the other registry.
 
-### `inputs`
+After expansion, an unnamed stage takes its kind as its name. A wrapped recipe
+uses the call name, or recipe name if unnamed. A flattened recipe's first stage
+uses the call name if supplied; other stages keep their recipe names. Remaining
+sibling collisions gain `-2`, `-3`, etc., in declaration order. Snapshot names
+are frozen for resume. Name important stages so inserting unnamed siblings does
+not change their paths in later runs.
 
-```json5
-{
-  inputs: {
-    my_content: 'content("artifact://plan.md")',      // reads file content → {my_content}
-    my_path: "artifact://plan.md",                    // bare URI → file path → {my_path}
-    my_optional: "artifact://plan.md?",               // optional bare URI
-    my_opt_content: 'content("artifact://plan.md")?', // optional content
-  },
-}
+Mistyped markers are errors, including indented `@` headings, unknown or
+capitalized kinds, names with spaces, and headings that lose `@` but still look
+like a kind alone, a kind plus one word, or a kind followed by a colon.
+Other headings inside an agent are prompt text. Fence examples that would look
+like markers, use a verbatim prompt, or put them in a prompt file.
+
+## Configuration
+
+An optional `config` fence must be the first nonblank content after its marker.
+A later config fence is an error, as is a mislabeled first fence starting with
+a config key. There are no special inputs, outputs or options headings.
+
+| Key | Allowed on | Meaning |
+|---|---|---|
+| `definition` | `use` | Recipe name; required if call heading is unnamed |
+| `prompt-files[]` | `agent`, `use` | Ordered files relative to `.gremlins/prompts/` |
+| `model`, `task-models.<task>` | stages, `use` | Model overrides; land accepts `model` only |
+| `inputs.<name>`, `outputs.<name>` | `agent`, `exec`, `use`, `land` | Named bindings |
+| `options.<name>` | `agent`, `exec`, `use` | Recipe arguments on calls, `{name}` text elsewhere; lists use `[]` |
+| `idle-timeout`, `done-check`, `capture-events` | `agent` | Idle seconds, completion-check command, event capture |
+| `timeout` | `exec`, `land` | Timeout seconds |
+| `max-iterations`, `interval` | `sequence` | Pass limit (default 1), delay seconds |
+| `skip-if-exists` | `sequence`, wrapped `use` | Skip the entire sequence if this artifact URI already exists |
+| `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
+
+Built-in settings are direct keys, not `options.timeout` or
+`options.idle_timeout`. Unknown config keys are errors. Builder-only `landscape`
+is not exposed because it does not survive snapshots. Put a skip guard around
+non-sequence stages by wrapping them in a sequence.
+
+Documentation can live before the first marker, under composite markers after
+config, in whole-line settings comments, or in shell comments. It never reaches
+a model. Exec, bootstrap and land reject prose. Unsupported payload fences are
+errors; a generic `bash` example never implies execution.
+
+## Prompts and commands
+
+Agent prompts consist of the `prompt-files[]` entries in order, then the inline
+body. This also supplies the caller's prompt on `use`. File paths have one base:
+`.gremlins/prompts/`, including subdirectories. To put text before a file, put
+that text in another prompt file. Snapshot entries remain separate; execution
+joins them with a blank line and trims trailing whitespace from the result.
+
+A single `prompt` fence can be the entire body after config for exact text that
+would otherwise look like structure. No adjacent text or second prompt fence is
+allowed. A `run` fence inside an agent body is an example, never a command.
+
+Line endings normalize to LF. Payload fences (`prompt`, `run`, `env`, etc.) keep
+the text between fences except the final line ending before the close. Add a
+blank line before the close to preserve a trailing newline. Nothing else is
+trimmed, so heredocs retain their bytes. Prose prompts lose leading/trailing
+blank lines and the final newline; interior formatting remains. Use longer
+outer fences when nesting fences.
+
+Each `run` fence is one command entry. Entries run in order in one shell session,
+share variables, and stop on the first nonzero entry. Prefer one fence per
+command: within one fence only the last command's status counts. Use multiline
+fences for heredocs, loops or conditionals, handling intermediate failures.
+Parallel `fork` and `join` fences follow the same command-entry rules.
+
+Fork commands receive only `{child_key}`, `{child_name}`, `{child_id}`,
+`{parent_id}`, `{group_name}` and the workdir environment variables below.
+Join commands have an empty substitution map: no artifact or input placeholders.
+
+## Artifacts and runtime substitution
+
+| Setting value | Meaning |
+|---|---|
+| `artifact://plan.md` | Artifact path; required inputs must exist |
+| `artifact://plan.md?` | Optional input path; empty if missing |
+| `content("artifact://plan.md")` | Artifact contents instead of path |
+| `content("artifact://plan.md")?` | Optional contents; empty if missing |
+| `filepath://...` | File input |
+| `artifact://{loop_iter}/report.md` | Artifact scoped to a loop pass |
+
+Declare an optional output with a key such as `outputs.report?`; values are
+artifact URIs, possibly templated. Required outputs must be written. Bindings
+and options substitute as `{name}` in prompts/commands; runtime normalizes
+hyphens and underscores in binding tokens. Unresolved inline-body tokens are
+errors; unresolved tokens in prompt files warn because files may contain
+literal API paths such as `{owner}`. `${name}` is never a binding token.
+
+`{loop_iter}` means the current pass of the nearest repeating sequence.
+`{loop_iter - N}` means N passes earlier, for any positive integer N; spaces
+around `-` are optional. No other arithmetic is supported. Offsets are allowed
+only in optional inputs, including `content(...)`, never outputs or skip guards.
+Early passes and use outside a loop resolve missing optional inputs to empty.
+In nested loops only the innermost repeating loop moves back.
+
+References in a `use` setting bind to the loop enclosing the call, even if the
+recipe introduces another loop. Expanded JSON stores bound references as
+`{loop_iter@D-N}`; authors never write that form in Markdown. Validation warns
+if no stage in the enclosing loop produces an optional earlier-pass artifact.
+
+## Bootstrap and land
+
+Bootstrap accepts repeatable `launch` and `cmds` fences and at most one `env`
+fence, with no config. Declare arguments, `bind.<argument>` and `cli-out` in
+the pipeline header. Put bindings after the argument declarations, for example
+`arguments.plan: filepath?` followed by `bind.plan: artifact://plan.md`.
+`launch` fences contain only shell commands and run once, after argument values
+are available. `cmds` runs after them in the worktree, and again for each
+parallel child. `bind` binds launch arguments to artifacts; `cli-out` registers
+files produced by setup and writes nothing by itself. The `env` script is sourced
+before stages. For example, this block fragment exports shared environment settings:
+
+````markdown
+# @bootstrap
+
+```env
+export CARGO_INCREMENTAL=0
+export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+```
+````
+
+Land accepts config bindings, `model`, `timeout`, repeatable `run` fences and
+repeatable `clean` fences. Declared inputs must be referenced by commands.
+Choose bare artifact paths for commands such as `git commit -F "{message}"`,
+not `content(...)`. See `.gremlins/local.gremlin.md` for a complete worktree flow.
+Landing runs explicitly via `gremlins land <id>`, not automatically after the
+pipeline. Cleanup commands are separate from landing commands: they execute
+during cleanup, including removal and cleanup after successful CLI landing.
+
+## Reusable stages and substitution
+
+Recipes always contain a stage tree and cannot contain bootstrap or land.
+Bindings belong on stages or the call, not in the recipe header.
+
+| Recipe header key | Meaning |
+|---|---|
+| `name`, `description`, `metadata.<key>` | As for pipelines, but description is optional |
+| `required-options[]`, `required-prompt` | Caller requirements checked at the call site |
+| `flatten-into-parent` | Insert stages directly, rather than wrapping in a sequence |
+| `model`, `task-models.<task>`, `max-iterations`, `interval`, `skip-if-exists` | Wrapper settings; invalid when flattening |
+
+Without flattening, even a single-stage recipe becomes a sequence. Call-site
+model, task models and skip guard override wrapper settings. When flattened,
+call-site model/task models apply only to the first stage, and call-site
+inputs/outputs are available as `{{options.<name>}}`.
+
+`{{options.x}}`, optionally `{{options.x | default(7)}}`, substitutes only in
+recipe-authored config, commands and inline bodies (including verbatim bodies).
+Prompt files are never substituted; inserted values are never scanned again.
+In pipelines `{{…}}` remains literal. Moving prompt-file text into a recipe body
+makes its double-brace expressions active.
+
+- A whole setting placeholder preserves the value's type; a list is an error.
+- A whole list-item placeholder splices a list into that list.
+- `prompt-files[]: {{prompt}}` preserves caller prompt entries and their tags.
+  This is the only valid position for `{{prompt}}`.
+- A command-list placeholder alone on a command-fence line emits commands with
+  a failure check after each (`{ command\n} || exit $?`). Inside a subshell,
+  exit leaves only that subshell. Empty lists are errors. Do not put a list
+  placeholder in a heredoc: expansion does not parse shell.
+- Elsewhere only scalars can be inserted as text. Lists in agent bodies are
+  always errors. Pass separate commands as separate `options.cmds[]` entries,
+  not a string joined with `&&`; newline joining or `set -e` is not equivalent.
+
+Complete recipe `.gremlins/stages/review-with-focus.gremlin.md`:
+
+````markdown
+---
+description: Reviews a change with the caller's focus and instructions.
+required-options[]: focus
+required-prompt: true
+---
+
+# @agent review
+
+```config
+prompt-files[]: {{prompt}}
 ```
 
-- `content()` wraps an artifact URI to inline the artifact's contents rather than its path.
-- Bare URIs (no `content()` wrapper) resolve to the file path.
-- Optional artifacts (`?` suffix) resolve to empty string when missing.
+Review the latest commit for {{options.focus}}. Explain any actionable findings.
+````
 
-### `outputs`
+Complete caller `.gremlins/review.gremlin.md`:
 
-```json5
-{
-  outputs: {
-    required_artifact: "artifact://out.md",    // required — fails if not written
-    "optional_artifact?": "artifact://out.md", // ? suffix — optional, no error if missing
-  },
-}
+````markdown
+---
+description: Reviews the latest commit for correctness. Use to check a committed change.
+---
+
+# @bootstrap
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" HEAD
 ```
 
-- The `?` in the key name marks the artifact as optional.
-- All output values are artifact URIs (they name where the stage writes its output).
+# @use review-with-focus
 
-### Interpolation in command strings
-
-In `exec` stages and `bootstrap.launch_cmds`, interpolation vars from
-`inputs` appear as `{var_name}` tokens. Runtime normalises hyphens ↔
-underscores: `{my-var}` and `{my_var}` are equivalent.
-
-Fork commands receive only fixed child-metadata placeholders (`{child_key}`,
-`{child_name}`, `{child_id}`, `{parent_id}`, `{group_name}`) plus
-environment variables `GREMLIN_WORKDIR` and `GREMLIN_FORK_WORKDIR`.
-Join commands receive an empty substitution map — artifact and input
-placeholders are not available in join hooks.
-
-## Bootstrap
-
-```json5
-{
-  bootstrap: {
-    source: {
-      require_one_of: [["instructions", "plan"]], // at least one of each group must be non-empty
-      instructions: {
-        type: ["filepath", "string"],             // accepts either
-        optional: true,
-      },
-      plan: {
-        type: "filepath",
-        optional: true,
-      },
-      base_ref: {
-        type: "string",
-        optional: true,
-      },
-    },
-    launch_cmds: [                                // shell commands run at bootstrap (file setup)
-      'gremlins:bind_artifact("artifact://plan.md", plan)',
-      'gremlins:bind_artifact("artifact://instructions.md", instructions)',
-      'gremlins:bind_artifact("artifact://base_ref", base_ref)',
-      'BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"',
-    ],
-    env: 'export CARGO_INCREMENTAL=0',            // shell script sourced into environment
-    cli_out: {                                    // artifact registrations at bootstrap time
-      base_sha: "artifact://base_sha",
-    },
-  },
-}
+```config
+options.focus: correctness and missing tests
 ```
 
-- `source` declares input parameters. `type` can be `"string"`, `"filepath"`, or a list of both.
-- `require_one_of` groups: each inner list names sources; at least one per group must be provided.
-- `launch_cmds` run after source values are available. `gremlins:bind_artifact(uri, key)` binds
-  a source value to an artifact for downstream stages.
-- `env` is a shell script sourced before every stage.
-- `cli_out` registers artifacts into the store during bootstrap by binding files that were
-  written by `launch_cmds`. It does not emit output on its own — it is a mechanical
-  registration step that happens before any pipeline stage runs.
+Read the changed code and relevant tests before drawing conclusions.
 
-## Land
+# @land
 
-```json5
-{
-  land: {
-    interpolation: {
-      inputs: {
-        message: "artifact://commit_message.txt",
-      },
-    },
-    land_cmds: [                                // commands to execute (e.g. merge worktree, push)
-      'WORKTREE_HEAD=$(git -C "$GREMLIN_WORKDIR" rev-parse HEAD)',
-      'git merge --squash "$WORKTREE_HEAD"',
-      'git diff --cached --quiet || git commit -F "{message}"',
-    ],
-    clean_cmds: [                               // cleanup commands (run on both success and failure)
-      'git worktree remove --force "$GREMLIN_WORKDIR" || true',
-      "git worktree prune",
-    ],
-  },
-}
+```clean
+git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
 ```
+````
 
-- `land` is a final exec stage that runs **explicitly** via `gremlins land <id>`, not
-  automatically after pipeline execution.
-- `land.inputs` uses bare artifact URIs (not `content()`): `git commit -F` expects
-  a file path, not inline text. See `.gremlins/local.json5` for a working example.
-- `clean_cmds` run separately during `Gremlin::clean` (triggered by `gremlins rm`
-  or `gremlins clean`), not automatically after `land_cmds`.
+## Environment and models
 
-## `skip_if_exists`
-
-Available on `sequence` stages only (and definition references that expand to
-sequences). Agent and exec stages do not read it, and `run_parallel` discards
-it. Wrap non-sequence stages in a guarded sequence when a skip guard is needed.
-
-```json5
-{
-  skip_if_exists: "artifact://plan.md",
-}
-```
-
-- If the artifact already exists at stage start, the entire stage is skipped.
-- The value is always an artifact URI string.
-
-## Environment variables
-
-These are set by the runtime and available in all commands:
-
-| Variable | Meaning |
+| Runtime variable | Meaning |
 |---|---|
 | `GREMLIN_WORKDIR` | Per-gremlin isolated worktree |
-| `GREMLINS_PROJECT_ROOT` | The project root (parent of `.gremlins/`) |
+| `GREMLINS_PROJECT_ROOT` | Project root (parent of `.gremlins/`) |
 | `GREMLINS_STATE_DIR` | Per-run state directory |
-| `GREMLIN_FORK_WORKDIR` | Isolated worktree for a `parallel` fork child |
+| `GREMLIN_FORK_WORKDIR` | Isolated worktree for a parallel fork child |
 
-## Model references
-
-Model references use the `provider/model` format, e.g. `openai/gpt-4o`,
-`anthropic/claude-sonnet-4-20250514`. Profile references use `profile/name`.
-
-- `default_model` — sets the model for all stages without an explicit `model`.
-- `model` on a stage — overrides for that stage and its children (if composite).
-- `task-models` / `default_task_models` — per-kind model overrides for Task tool workers.
-  Valid task kinds: `Scout`, `Implement`. (`Fork` always inherits the parent model.)
+Model references are `provider/model` (for example `openai/gpt-4o`), concrete
+model URIs, or `profile/name` settings profiles, resolved at launch. Header
+`model` supplies the default; stage `model` overrides a stage and its children.
+`task-models.Scout` and `task-models.Implement` select Task worker models;
+`Fork` always inherits its parent's model. Environment controls include
+`GREMLINS_AGENT_MAX_TURNS` and `GREMLINS_STREAM_IDLE_TIMEOUT`.

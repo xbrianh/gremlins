@@ -509,7 +509,7 @@ mod tests {
             tree.load(
                 &gremlins::definition::r#static::StaticDefinition::deserialize_owned(
                     &serde_json::to_vec(&json!({
-                        "__gremlins_expanded__": true, "name": "tasks",
+                        "name": "tasks",
                         "default_model": "cmd/true",
                         "stages": [{"name": "inspect:debug\\x", "type": "agent",
                             "prompt": ["inspect"]}]

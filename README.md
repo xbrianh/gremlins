@@ -124,13 +124,15 @@ cargo build
 | Target | What it runs |
 |---|---|
 | `make test` | All workspace Rust tests with all features + bats tests in `.gremlins/bin/tests/` |
-| `make test-rust` | `cargo test -q --workspace --all-features` |
+| `make test-rust` | `cargo nextest run --workspace --all-features` |
 | `make test-overlay-tools` | `bats .gremlins/bin/tests/` |
 | `make fmt` | `cargo fmt --all` |
 | `make fmt-check` | `cargo fmt --all -- --check` |
 | `make clippy` | `cargo clippy -q --workspace --all-targets --all-features -- -D warnings -A deprecated` |
 | `make check` | fmt-check + clippy + cargo check |
 
+Rust tests require [cargo-nextest](https://nexte.st/docs/installation/)
+(`brew install cargo-nextest` on macOS).
 Overlay script tests require [bats-core](https://github.com/bats-core/bats-core).
 Install it with `sudo apt-get install bats` (Debian/Ubuntu) or
 `brew install bats-core` (macOS) before running `make test`.
@@ -283,7 +285,9 @@ description lives in the CLI dispatch table.
 
 | Subcommand | Purpose |
 |---|---|
-| `launch <name>` | Launch a background gremlin by definition name (`gremlins launch --list` to see available) |
+| `launch <name>` | Launch a Markdown pipeline by definition name (`gremlins launch --list` to see available) |
+| `validate <name>` | Validate a definition and print its expanded stage tree |
+| `bundle <name>` | Print the expanded definition as JSON |
 | `resume` | Re-spawn an existing gremlin from its recorded stage |
 | `stop` | Send SIGTERM to a running gremlin and wait for it to exit |
 | `land` | Land a finished gremlin onto the current branch, then clean up |
@@ -340,151 +344,389 @@ These flags are accepted by every gremlin definition:
 | `--print-id` | Print the gremlin ID to stdout after launch |
 | `--print-id-only` | Print only the gremlin id on stdout; suppress the launch banner |
 | `--wait` | Block until the spawned gremlin exits; return its exit code |
-| `--base-ref <ref>` | Git ref to branch the worktree from; defaults to `"HEAD"` (current branch). When the definition declares a `base_ref` bootstrap source, this flag overrides it. |
-| `--model <spec>` | `provider/model` string supplying the definition default only when the YAML has no `default_model` |
+| `--base-ref <ref>` | Git ref to branch the worktree from; defaults to `"HEAD"` (current branch). When the definition declares an `arguments.base_ref` header setting, this flag overrides it. |
+| `--model <spec>` | `provider/model` string supplying the definition default only when the Markdown header has no `model` |
 | `--telemetry` / `-v` | Enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log |
 | `--log-level LEVEL` | Reserved launch option, not a pipeline argument: save the run threshold from launch (`off`, `error`, `warn`, `info`, `debug`, exact lowercase). Example: `gremlins launch --log-level debug DEFINITION`, where `DEFINITION` is a pipeline name. |
 
 #### Per-definition flags
 
-Additional flags are generated from the definition's `bootstrap.source` block.
-Each source key becomes a `--<key>` flag (required unless `optional: true`).
-For example, the `gh` definition declares `plan` and `instructions` sources, so
+Additional flags are generated from the header's `arguments.<name>` settings.
+Each argument becomes a `--<name>` flag, with optionality and defaults declared
+in its type expression. For example, `gh` declares `plan` and `instructions`, so
 `gremlins launch gh --help` shows `--plan` and `--instructions`. Run
 `gremlins launch <name> --help` to see the full list for a given definition.
 
 ## Definition configuration
 
-Gremlins runs a sequence of stages defined in a YAML file. The bundled
-definitions work out of the box; a project-local YAML can override any of them.
+Gremlins are Markdown documents: prompts and commands are written directly,
+while headings show the stage tree. For the complete syntax and runtime binding
+rules, see the [Gremlin Definition Reference](crates/gremlins/src/clients/mischief_dsl.md).
 
-### Discovery order
+### Write your first gremlin
 
-`--definition <name|path>` resolves as follows:
+Create `.gremlins/summarize.gremlin.md`:
 
-1. A value with a `.yaml` suffix or more than one path component is loaded
-   directly as a filesystem path.
-2. Otherwise `./.gremlins/<name>.yaml` is checked
-   (project-local definition).
+````markdown
+---
+description: Summarizes the latest commit for a reviewer. Use to explain what just changed.
+---
 
-The definition name is the first non-flag argument to `gremlins launch`. Run `gremlins launch --list` to see all available definition names.
+# @bootstrap
 
-### Selecting a definition
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" HEAD
+```
+
+# @agent summarize
+
+```config
+outputs.summary: artifact://summary.md
+```
+
+Read the latest commit and write a plain-language summary for a reviewer to
+{summary}.
+
+# @land
+
+```clean
+git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
+```
+````
+
+Then inspect the definition before launching it:
 
 ```sh
-gremlins launch local   # bundled local.yaml
-gremlins launch gh      # bundled gh.yaml
+gremlins validate summarize
+gremlins launch summarize                          # prints the run id
+gremlins artifact <id> artifact://summary.md       # read the result
+gremlins rm <id>                                   # runs the clean fence
 ```
 
-### Schema reference
+`gremlins validate` prints the resulting stage tree. A run starts in an empty
+directory, `$GREMLIN_WORKDIR`; the `launch` command checks the project out there.
+A gremlin that does not need the project can omit the bootstrap. A body with no
+stage markers is a single agent stage named `agent`. Once you add a marker, prose
+before the first marker becomes documentation that no model sees.
 
-**Top-level keys:**
+### Files and discovery
 
-```yaml
-default_model: xai/grok-4    # required; provider/model string
-
-github_integration: true      # optional; enables gh CLI integration
-
-bootstrap:                    # optional; CLI contract and setup commands
-  source:
-    plan:
-      type: [filepath, string]
-      optional: true
-  launch_cmds:
-    - gremlins:bind_artifact("artifact://plan.md", plan)
-  cmds:
-    - "cargo build"
-  code-style: code_style.md
-
-prompt_dir: ../prompts        # optional; relative to YAML, defaults to the YAML's directory
-
-stage-definitions:            # optional; reusable stage patterns
-  normalize:
-    type: exec
-    options:
-      cmds: ["cargo fmt --all && cargo clippy --fix --allow-dirty"]
-
-land:                         # optional; exec stage run by `gremlins land`
-  interpolation:
-    PR_URL: content("artifact://pr-url.txt")
-  options:
-    cmds:
-      - gh pr merge --squash --delete-branch "{PR_URL}"
-
-stages:
-  - type: plan
-    prompt: [code-style, plan.md]
+```text
+.gremlins/
+  local.gremlin.md              # pipeline: gremlins launch local
+  stages/
+    review-change.gremlin.md    # recipe: invoked with @use
+  prompts/                       # shared prompt files
+  bin/                           # supporting scripts, on PATH
 ```
 
-| Key | Description |
-|---|---|
-| `default_model` | **Required.** `provider/model` string used for stages without an explicit `model:` |
-| `github_integration` | If true, fetches `origin/<branch>` before creating worktrees and enables `gh` CLI use. |
-| `bootstrap` | CLI source flags, launch-only commands, per-worktree commands, and `cli_out` artifact bindings. See [Bootstrap block](#bootstrap-block). |
-| `prompts` | Named prompt map. Each key maps to a prompt string or list; referenced by name in stage `prompt:` fields. |
-| `prompt_dir` | Directory that bare-name `prompt:` paths resolve against, relative to the YAML file. Defaults to the YAML's directory. |
-| `stage-definitions` | Named reusable stage patterns. Values can be inline dicts or names that resolve to YAMLs under `.gremlins/stages/`. |
-| `land` | An `exec` stage run by `gremlins land` (e.g. `gh pr merge`). See [Land block](#land-block). |
-| `stages` | Ordered list of stage entries or parallel groups |
+The part before `.gremlin.md` is the definition name. Discovery searches the
+selected overlay before the project's `.gremlins/`; other files in those
+locations are not definitions. Agents see each pipeline as `name — description`.
+`@use` resolves recipes under `stages/`; `@include` resolves pipelines and
+splices their stages into the current tree. Neither falls back to the other
+registry. A definition can also be launched by path.
 
-**Per-stage keys:**
+`gremlins bundle` prints expanded JSON, and a run stores that expanded snapshot
+as `definition.json`. A `.json` file can also be launched by path; expanded JSON
+is machine output, not the authoring format. Prompt files are read at launch
+and captured in the snapshot. Scripts are not captured: resumed runs use the
+current scripts.
 
-| Key | Description |
-|---|---|
-| `name` | Unique stage identifier; used for `resume` targeting |
-| `type` | Stage type — a primitive (`agent`, `exec`, `loop`, `parallel`, `sequence`), a recipe YAML from `.gremlins/stages/` (`plan`, `implement`, `verify`, etc.), or a `stage-definitions` key |
-| `model` | `provider/model` string; overrides `default_model` for this stage |
-| `prompt` | Path or list of paths. A bare `NAME` resolves from the definition's `prompt_dir`. |
-| `options` | Free-form dict passed to the stage |
-| `skip_if_exists` | Artifact key; if this artifact is verified to exist, skip the stage |
-| `interpolation` | Map of variable names to registry key lookups: URI strings, `content("URI")` expressions, and optional `?default` fallbacks (see [Artifact binding](#artifact-binding)) |
-| `bind` | Map of local variable names to URI strings; bound files are registered under the URI and the key is available for `{var}` substitution within the same stage (see [Artifact binding](#artifact-binding)) |
-| `body` | List of child stages (for `loop` and `sequence` types) |
-| `max-iterations` | Max loop iterations (for `loop` type; also settable via `options.max_iterations`) |
-| `stop_when_exists` | Artifact key that terminates the loop when bound (for `loop` type) |
-| `max_concurrent` | Max simultaneously running children (for `parallel` groups) |
-| `cancel_on_error` | If true, cancel outstanding parallel children when one bails (default: false) |
-| `error_policy` | `"any"` (default) or `"all"` — when to halt the parallel group on child bail |
+### Header and settings
 
-**Launch model precedence (highest first):** per-stage `model:`, enclosing composite's explicit `model:`, selected default profile's `model-by-stage`, settings `default-model-by-stage`, then the definition default. Stage maps use an exact match, then the longest matching prefix. The definition default is the YAML's `default_model:`; launch `--model` or settings `default-model` fill that default only when the YAML does not declare one. Resume `--model` instead replaces all selection pins for remaining or rerun work (see [recovery](#recovering-from-gremlin-failures)).
+Every pipeline starts with a `---` header containing a required `description`
+(at most 1,024 characters). Describe what it does and when to use it. Names use
+lowercase letters, digits and single hyphens, at most 64 characters, with no
+leading or trailing hyphen. Optional `name` must match the filename. Other header
+keys include:
 
-**Parallel-group form:**
+- `model` and `task-models.<task>`: default model and task-specific models.
+- `arguments.<name>`: launch arguments, for example `arguments.plan: filepath?`
+  or `arguments.base_ref: string = HEAD`. Types are `string`, `filepath`, or
+  `filepath, string`; `?` makes an argument optional, and a default also permits
+  omission. `require-one-of[]` declares a comma-separated group in which at
+  least one argument must be supplied.
+- `bind.<argument>`: bind a declared launch argument to an artifact, for example
+  `bind.plan: artifact://plan.md` after `arguments.plan: filepath?`.
+- `cli-out.<name>`: artifacts produced by bootstrap commands.
+- `disable-model-invocation: true`: hide the pipeline from agents' list without
+  preventing people from launching it.
+- `license`, `compatibility` and `metadata.<key>`: descriptive information for
+  readers and tools; compatibility requirements are not enforced.
 
-```yaml
-- name: reviews
-  type: parallel
-  body:
-    - name: review-detail
-      type: review-code
-      model: xai/grok-4
-    - name: review-security
-      type: review-code
-      model: xai/grok-4
-  max_concurrent: 2         # optional; defaults to all children at once
+The header and stage `config` fences use flat settings, not nested blocks.
+Each line is `key: value`, split at the first colon followed by a space.
+Groups use dots (`inputs.brief`); lists append one item per `key[]` line.
+Blank lines and whole-line `#` comments are ignored. Do not indent settings,
+repeat a scalar key, mix scalar and list forms, or leave a value empty.
+Values need no quoting or escaping. A complete JSON string literal can express
+an empty string, surrounding spaces, or text such as `"false"` that must not be
+interpreted as a boolean. Types follow the key; arbitrary `options` values
+recognize booleans and decimal numbers, with other values treated as strings.
+Harness keys are hyphenated, with no aliases; author-chosen binding and option
+names may use either naming style.
+
+### Stage tree and configuration
+
+An unindented heading such as `# @agent review` opens a stage. Composite
+children use headings exactly one level deeper, up to level four. Stage names
+are optional except on `include`, cannot contain dots, and must not duplicate
+an authored sibling name. Unnamed stages receive their kind as a name; after
+recipe expansion, remaining sibling collisions gain `-2`, `-3`, and so on.
+Give important stages explicit names to keep their paths recognizable.
+
+| Kind | Purpose | Configuration |
+|---|---|---|
+| `agent` | Run a model with a prompt | `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `idle-timeout`, `done-check`, `capture-events` |
+| `exec` | Run shell commands | `inputs.*`, `outputs.*`, `options.*`, `timeout` |
+| `sequence` | Run children in order, optionally repeatedly | `max-iterations`, `interval`, `skip-if-exists` |
+| `parallel` | Run children concurrently | `max-concurrent`, `cancel-on-error`, `error-policy` |
+| `use` | Invoke a recipe | `definition`, `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `skip-if-exists` on wrapped recipes |
+| `include` | Splice another pipeline's stages | No config or body |
+
+Stages and recipe calls also accept `model` and `task-models.<task>` overrides.
+The optional `config` fence must be the first nonblank content after a marker.
+Built-in settings belong directly in it: use `timeout`, not `options.timeout`.
+Prose under a sequence or parallel marker documents the structure and is not
+sent to a model. Prose under an agent marker is its prompt, including ordinary
+Markdown headings. Mistyped stage markers are errors, not prompt text.
+
+### Prompts, commands and artifacts
+
+Prefer inline prompts. Use `prompt-files[]: review.md` for shared or lengthy
+text, always relative to `.gremlins/prompts/`. Files are joined in list order,
+then the inline body is appended. As with skills, about 500 lines is a useful
+ceiling for a definition. A single `prompt` fence can hold a verbatim body that
+would otherwise look like structure; it must be the entire body after config.
+
+Exec stages use `run` fences. Each fence is one command entry, entries share a
+shell session, and a nonzero entry stops the stage. Prefer one fence per command:
+within a multi-command fence, only the last command's status counts unless you
+handle intermediate failures explicitly. Multiline constructs such as heredocs
+remain in one fence. A `run` fence in an agent prompt is only an example.
+
+Declare named bindings with `inputs.<name>` and `outputs.<name>`, then reference
+them as `{name}` in prompts or commands. `artifact://report.md` names a run
+artifact; `filepath://` is available for file inputs. An input such as
+`content("artifact://report.md")` substitutes its contents rather than its path.
+Append `?` to an input URI/content expression or an output binding name to make
+it optional. Missing optional inputs substitute empty text. Required outputs
+must be produced. Arbitrary `options.<name>` values also substitute as `{name}`.
+Unknown inline tokens are errors; unknown tokens in prompt files are warnings.
+`${name}` is shell syntax, not a binding token.
+
+Repeating sequences can use `artifact://{loop_iter}/report.md` to keep separate
+artifacts per pass. Optional inputs may refer back with `{loop_iter - 1}` (or
+another positive integer); outputs and skip conditions cannot target earlier
+passes. See the reference for nested-loop binding and validation warnings.
+
+### Bootstrap and land
+
+Root-only `# @bootstrap` and `# @land` blocks are optional, unnamed and unique.
+They are not stages. Bootstrap takes no config: launch arguments and outputs
+are declared in the header, alongside `bind.<argument>` artifact bindings.
+It accepts shell-only `launch` fences, run once at launch to check out the
+project or perform other setup; `cmds` fences, run in the worktree at
+launch and again for each parallel child; and at most one `env` fence for exports. For
+example, this is a bootstrap block fragment:
+
+````markdown
+# @bootstrap
+
+```env
+export CARGO_INCREMENTAL=0
+export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+```
+````
+
+Land accepts `inputs.*`, `outputs.*`, `model` and `timeout` in config, `run`
+fences for landing commands, and `clean` fences for cleanup. `gremlins land`
+executes these hooks; when no land commands are supplied it performs the default
+cherry-pick. Cleanup runs after a successful land, and also when the gremlin is
+removed. Neither block accepts prose. See the reference for launch bindings and
+the environment variables available to commands.
+
+### Parallel groups
+
+A parallel block's child stages run concurrently. Optional `fork` and `join`
+command fences belong before its children. Fork runs once per child and can
+prepare an isolated worktree; join runs for each successful child and can merge
+its results. Fork receives `{child_key}`, `{child_name}`, `{child_id}`,
+`{parent_id}` and `{group_name}`, plus `GREMLIN_WORKDIR` and
+`GREMLIN_FORK_WORKDIR`. Join receives no substitution placeholders.
+`cancel-on-error` controls sibling cancellation, and `error-policy` controls
+whether a failing child fails the group. Included pipelines with several stages
+are wrapped in a sequence when included under a parallel block.
+
+### Reusable stages
+
+A recipe is `.gremlins/stages/<name>.gremlin.md` with a header and a stage tree.
+It cannot contain bootstrap or land. `# @use review-change` selects the recipe;
+a call with a different name uses `definition: review-change` in its config.
+`required-options[]` and `required-prompt` declare caller requirements. By default,
+a recipe expands into a wrapping sequence. `flatten-into-parent: true` inserts
+its stages directly; wrapping-sequence settings cannot be used when flattening.
+
+Recipe text uses `{{options.name}}` for caller options, with optional defaults
+such as `{{options.limit | default(3)}}`. Only recipe-authored config, commands
+and inline bodies are substituted, never prompt files or substituted values.
+`{{prompt}}` is valid only as a `prompt-files[]` item and preserves the caller's
+ordered prompt entries. Lists can splice into list settings; a command list
+alone on a line in a command fence expands with a failure check after each
+entry. Pass separate commands as separate `options.cmds[]` items, not one
+string joined with `&&`.
+
+### Worked example: project-local pipeline
+
+Create `.gremlins/commit-review.gremlin.md`. This pipeline checks out the current
+committed `HEAD` in its own worktree, collects that commit's diff, then calls a
+reusable review recipe. It does not review uncommitted changes:
+
+````markdown
+---
+description: Reviews the latest commit. Use for a local correctness and test review.
+---
+
+# @bootstrap
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" HEAD
 ```
 
-| Key | Description |
-|---|---|
-| `name` | Group identifier |
-| `type` | Must be `parallel` |
-| `body` | List of child stage entries (no nesting allowed) |
-| `max_concurrent` | Max simultaneously running children (optional) |
+# @exec collect
+
+```config
+outputs.diff: artifact://diff.txt
+```
+```run
+git show --format=fuller --patch HEAD > "{diff}"
+```
+
+# @use review-change
+
+```config
+options.focus: correctness and missing tests
+```
+
+# @land
+
+```run
+printf '%s\n' 'Review only: no code to land.'
+```
+
+```clean
+git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
+```
+````
+
+Its complete recipe, `.gremlins/stages/review-change.gremlin.md`, is:
+
+````markdown
+---
+description: Reviews the collected diff with the caller's focus.
+required-options[]: focus
+---
+
+# @agent review
+
+```config
+inputs.diff: artifact://diff.txt
+outputs.report: artifact://review.md
+```
+
+Read {diff}. Review for {{options.focus}} and write your findings (or an
+explicit no-findings report) to {report}. Do not modify the checkout or create
+commits.
+````
+
+Run `gremlins validate commit-review`, then `gremlins launch commit-review`. Neither file needs
+a supporting prompt file. The artifact connects the exec stage to the recipe's
+agent without embedding the diff in the definition.
+
+### Worked example: parallel reviewers
+
+Create `.gremlins/parallel-review.gremlin.md`. This self-contained pipeline
+reviews the latest committed change, not uncommitted edits. The reviewers only
+read the same worktree and write separate artifacts, so they can safely share it:
+
+````markdown
+---
+description: Reviews the latest commit for security and test gaps in parallel. Use for independent review perspectives.
+---
+
+# @bootstrap
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" HEAD
+```
+
+# @parallel review
+
+```config
+max-concurrent: 2
+cancel-on-error: true
+```
+
+## @agent security
+
+```config
+outputs.report: artifact://security.md
+```
+
+Review `git show HEAD` for security issues. Do not modify the checkout or create
+commits. Write findings (or an explicit no-findings report) to {report}.
+
+## @agent tests
+
+```config
+outputs.report: artifact://tests.md
+```
+
+Review `git show HEAD` for missing tests. Do not modify the checkout or create
+commits. Write findings (or an explicit no-findings report) to {report}.
+
+# @agent summarize
+
+```config
+inputs.security: artifact://security.md
+inputs.tests: artifact://tests.md
+outputs.summary: artifact://summary.md
+```
+
+Read {security} and {tests}. Write a consolidated review to {summary}.
+Do not modify the checkout or create commits.
+
+# @land
+
+```run
+printf '%s\n' 'Review only: no code to land.'
+```
+
+```clean
+git -C "$GREMLINS_PROJECT_ROOT" worktree remove --force "$GREMLIN_WORKDIR"
+```
+````
+
+Run `gremlins validate parallel-review` to inspect the parallel children and the
+following summary stage, then `gremlins launch parallel-review`. No supporting
+files are needed. For parallel stages that modify code, use fork/join commands
+to isolate worktrees rather than letting agents edit the same checkout.
 
 ### Model specifiers
 
-Model values accept canonical `model://provider/model` URIs or scheme-omitted `provider/model` strings everywhere a model is selected: definition defaults, stages, settings, task mappings, and CLI `--model`. Both support `?key=value,...` parameters. The command backend is the exception: use `cmd/<command>`, never `model://cmd/...`. Use `profile/<name>` to select a named settings profile.
+Model selections accept `model://provider/model` or `provider/model`, with
+optional `?key=value,...` parameters. Use `cmd/<command>` for the command
+backend, never `model://cmd/...`; use `profile/<name>` for a settings profile.
+Supported providers include `openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
+`azure-openai`, `copilot` and `cmd`.
 
-```yaml
-default_model: xai/grok-4     # all stages default to this
-stages:
-  - name: plan
-    type: plan
-  - name: implement
-    type: implement
-    model: openai/gpt-4o      # this stage uses openai instead
-```
-
-Providers: `openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`, `azure-openai`, `copilot`, `cmd`. Launch `--model` supplies the definition default only when the YAML does not declare `default_model:`; it does not override stage selections. Resume `--model` has replacement semantics instead.
+At launch, model precedence is: per-stage model, enclosing composite's explicit
+model, selected default profile's `model-by-stage`, settings
+`default-model-by-stage`, then the definition default. Maps prefer exact matches,
+then the longest matching prefix. The header's `model` supplies the definition
+default; launch `--model` or settings `default-model` fills it only when absent.
+Resume `--model` replaces selection pins for remaining or rerun work instead.
 
 #### Model profile example
 
@@ -517,7 +759,8 @@ effective model of their stage, not an old task-model pin.
 #### Copilot endpoint routing
 
 Copilot stages and Task overrides automatically use the HTTP endpoint advertised
-by the authenticated account's `/models` catalog for the exact model ID. For example:
+by the authenticated account's `/models` catalog for the exact model ID. For example,
+in `settings.yaml`:
 
 ```yaml
 model-profiles:
@@ -544,305 +787,16 @@ diagnostic. To bypass discovery, explicitly select
 Responses tool continuations preserve structured reasoning; chat history behavior
 is unchanged.
 
-### `prompt:` field
-
-```yaml
-prompt: plan.md                                             # single file
-prompt: [code_style.md, plan.md]                            # concatenated with \n\n
-```
-
-Each entry resolves relative to the definition's top-level `prompt_dir:`
-(relative to the YAML file; defaults to the YAML's own directory).
-
-Lists are joined with `\n\n` before being passed to the stage.
-
-By convention, project-local prompts live in `./.gremlins/prompts/` (a peer
-of `./.gremlins/`, not nested under it) and definitions set
-`prompt_dir: ../prompts`.
-
-### `options:` field
-
-A free-form dict passed verbatim to the stage. Selected options by stage
-(see [`gremlins/stages/AGENTS.md`](gremlins/stages/AGENTS.md) for the full list):
-
-**`verify`** — runs a list of shell commands with an agent fix-loop:
-
-```yaml
-options:
-  cmds: ["make check", "make test"]  # commands to run (joined with &&)
-  max_iterations: 3                  # fix-loop retries (default: 3)
-```
-
-**`agent`** — supports `options.model` to override the definition-default model for that stage (used by the `handoff` recipe's `model: haiku`).
-
-### Stage types: primitives
-
-Five primitive stage types are built into the engine:
-
-| Type | Description |
-|---|---|
-| `agent` | Resolves `interpolation:` artifacts, renders prompt, invokes the agent, verifies `bind:` artifacts |
-| `exec` | Runs shell commands (`options.cmds` joined with `&&`) with `interpolation:`/`bind:` artifact bindings |
-| `loop` | Iterates `body` stages until `stop_when_exists` is bound or `max-iterations` is exhausted |
-| `parallel` | Fan-out/fan-in: runs `body:` children concurrently (up to `max_concurrent`) |
-| `sequence` | Runs `body` stages sequentially using child state |
-
-### Stage types: recipes
-
-Stages provided as YAML recipes under `.gremlins/stages/` that the
-preprocessor auto-resolves by type name. Use them as `type: <name>` —
-the preprocessor checks recipe names when no primitive or
-`stage-definitions:` key matches, so bare `type: plan`, `type: implement`, etc.
-will find the corresponding YAML in `.gremlins/stages/`.
-
-| Recipe type | Recipe file | Description |
-|---|---|---|
-| `plan` | `stages/plan.yaml` | Local planning: agent writes `plan.md` + set-description |
-| `plan-gh` | `stages/plan_gh.yaml` | GitHub planning: agent writes plan, publishes as issue, sets description |
-| `implement` | `stages/implement.yaml` | Implementation: agent + git-commit + progress guard |
-| `verify` | `stages/verify.yaml` | Run commands, fix loop, bail on exhaustion |
-| `github-open-pr` | `stages/github_open_pr.yaml` | Compose PR title/body, push branch, open PR |
-| `github-push-to-pr-branch` | `stages/github_push_to_pr_branch.yaml` | Push HEAD to existing PR branch |
-| `github-request-copilot-review` | `stages/github_request_copilot_review.yaml` | Add Copilot as PR reviewer |
-| `github-wait-copilot` | `stages/github_wait_copilot.yaml` | Poll until Copilot posts a non-pending review |
-| `github-wait-ci` | `stages/github_wait_ci.yaml` | Poll CI checks, fix loop, bail on exhaustion or `REVIEW_REQUIRED` |
-
-Recipes with `required-prompt: true` (`plan`, `plan-gh`, `implement`, `verify`, `github-wait-ci`) must receive a `prompt:` at the call site. Recipes with `required-options` (`verify` requires `cmds`) must receive those options.
-
-### Bootstrap block
-
-The `bootstrap:` top-level key controls CLI flags and setup commands:
-
-```yaml
-bootstrap:
-  source:
-    plan:
-      type: [filepath, string]
-      optional: true
-    instructions:
-      type: string
-      optional: true
-  launch_cmds:
-    - gremlins:bind_artifact("artifact://plan.md", plan)
-  cmds:
-    - "cargo build"
-  cli_out:
-    pr: "opaque://pr/{read:pr-num}"
-```
-
-| Key | Description |
-|---|---|
-| `source` | Declares CLI flags. Each key becomes a `--<key>` flag (required unless `optional: true`). Supported types: `filepath`, `string`. |
-| `launch_cmds` | Shell commands run once at launch. Supports the `gremlins:bind_artifact(uri, source_key)` DSL for resolving source values into artifacts. |
-| `cmds` | Shell commands run in every worktree (e.g. `cargo build` to build the crate). |
-| `cli_out` | Artifact bindings computed at launch from source values (e.g. binding an `opaque://pr/{read:pr-num}` URI from a `--pr-num` flag). |
-
-The `gremlins:bind_artifact` DSL resolves a source value (GitHub issue ref, filepath, or inline text) and binds it as an artifact in the registry. GitHub issue refs (`#N` or `owner/repo#N`) are downloaded via `gh issue view`.
-
-> **Note:** Per-worktree bootstrap commands now live exclusively in the definition's `bootstrap.cmds`. The old `.gremlins/bootstrap.yaml` overlay file is no longer read — move any entries there into the `bootstrap.cmds` block of your gremlin definition YAML.
-
-### Land block
-
-The `land:` top-level key defines an `exec` stage run by `gremlins land`. It replaces the default land behavior (squash-merge or fast-forward) with a custom command:
-
-```yaml
-land:
-  interpolation:
-    PR_URL: content("artifact://pr-url.txt")
-  options:
-    cmds:
-      - gh pr merge --squash --delete-branch "{PR_URL}"
-```
-
-When a definition declares `land:`, `gremlins land` runs this stage instead of the built-in merge logic. The stage runs in the project root (not the worktree). Land commands receive the same `GREMLINS_*` runtime environment variables that stages and bootstrap commands get (`GREMLIN_WORKDIR`, `GREMLINS_GREMLIN_ID`, `GREMLINS_PROJECT_ROOT`, etc.).
-
-### Parallel groups
-
-Wrap sibling stages in a `type: parallel` group with a `body:` list to run them concurrently:
-
-```yaml
-default_model: xai/grok-4
-
-stages:
-  - type: plan
-    prompt: [code-style, plan.md]
-
-  - name: reviews
-    type: parallel
-    body:
-      - name: review-detail
-        type: review-code
-      - name: review-security
-        type: review-code
-    max_concurrent: 2
-
-  - name: address-code
-    type: agent
-```
-
-**Execution and failure:** The parallel group executes in three phases:
-1. **Fan-out** — each child stage starts independently as a subprocess
-2. **Concurrent execution** — all children run simultaneously (up to `max_concurrent`)
-3. **Fan-in** — all children finish or one bails; siblings continue running until group completion
-
-If any child fails (raises `Bail`), the definition halts after the group finishes —
-siblings are not cancelled mid-run by default. This can be changed with `cancel_on_error: true`
-to cancel outstanding tasks immediately. The bail is evaluated via `error_policy` (default: `any`,
-meaning one failed child halts the group; set `error_policy: all` to halt only when all children bail).
-Subsequent stages are skipped; the operator can resume or ack the group via CLI.
-
-**State isolation:** Each child gets its own state directory and subprocess.
-Model overrides, worktree paths, and artifact bindings are isolated per-child.
-Children run in parallel without blocking each other. Parent `state.json` is updated
-during the concurrent phase (e.g., `active_children` snapshot); copying child artifact
-bindings into the parent registry is deferred until fan-in completes.
-
-**Resume targeting:** Use the full child gremlin ID (form: `<parent-id>--<group-name>--<child-key>`,
-visible in fleet view) to resume a specific child. Resuming the parent group ID re-spawns all
-children that haven't landed.
-
-**Base ref propagation:** Child worktrees are derived from the parent's `base_ref` as recorded in state.
-
-### Worked example: project-local override
-
-Create `.gremlins/local.yaml` to override the bundled `local`
-definition. This example adds a `verify` stage before `review-code` and
-overrides the model for the address stage:
-
-```yaml
-default_model: xai/grok-4
-
-stages:
-  - { type: plan,       prompt: [code-style, plan.md] }
-  - { type: implement,  prompt: [code-style, implement.md] }
-  - { type: verify,              options: { cmds: ["cargo test"] }, prompt: verify_fix }
-  - { type: review-code }
-  - { name: address-code, type: agent, model: openai/gpt-4o, prompt: [code-style, address.md, bail_section.md], interpolation: {text: review-code} }
-```
-
-Add a `prompt:` key to any stage to supply a custom prompt; paths are
-relative to the YAML file. `review-code` uses a fixed prompt and ignores
-per-stage `prompt:` overrides.
-
-### Worked example: parallel reviewers
-
-Run two `review-code` passes in parallel, then address both:
-
-```yaml
-default_model: xai/grok-4
-
-stages:
-  - { type: plan,       prompt: [code-style, plan.md] }
-  - { type: implement,  prompt: [code-style, implement.md] }
-
-  - name: reviews
-    type: parallel
-    body:
-      - name: review-detail
-        type: review-code
-      - name: review-security
-        type: review-code
-    max_concurrent: 2
-
-  - { name: address-code, type: agent, prompt: [code-style, address.md, bail_section.md], interpolation: {text: review-code} }
-```
-
-### Stage definitions
-
-YAML `stage-definitions:` lets you name and reuse stage patterns within a definition:
-
-```yaml
-stage-definitions:
-  review-base: &review-base
-    type: review-code
-    model: xai/grok-4
-    prompt: code_style.md
-
-stages:
-  - { type: plan, prompt: [code-style, plan.md] }
-  - { type: implement, prompt: [code-style, implement.md] }
-  - name: review-detail
-    <<: *review-base
-    prompt: [code_style.md, detail_review.md]
-  - name: review-security
-    <<: *review-base
-    prompt: security_review.md
-```
-
-Definitions provide base `type`, `options`, and `prompt`. Call-sites can override
-`prompt` and `options` via YAML anchors (as shown above) or via template placeholders
-in multi-stage recipes. Call-sites own the `name:`, `interpolation:`, and `bind:` keys;
-`bind:` is forbidden inside a definition, but `interpolation:` can be declared and will be
-merged with call-site `interpolation:` values. For single-stage definitions, only `name`, `interpolation`,
-and `bind` keys can be safely overridden; to vary `prompt` or `options`, use anchors.
-
-### Artifact binding
-
-Stages can bind artifacts via `interpolation:` and `bind:` maps. These define what data
-flows between stages in the definition:
-
-```yaml
-stages:
-  - name: scan
-    type: exec
-    options:
-      cmds: ["./scan > \"{report}\""]
-    bind:
-      report: file://session/report
-
-  - name: analyze
-    type: agent
-    interpolation:
-      report: content("file://session/report")
-    prompt: |
-      The scanning report:
-      {report}
-
-      Propose fixes.
-```
-
-**Artifact URI schemes:**
-- `file://session/<name>` — Session artifact: a file created under the gremlin's artifact directory
-- `git://ref/<name>` — Git ref name (e.g., `git://ref/main` returns the string `main`)
-- `git://commit/<sha>` — Commit SHA (e.g., `git://commit/abc123def` returns the full SHA)
-- `git://range/<base>..<head>` — Commit range/log between two refs
-- `opaque://pr/<n>` — Opaque PR identifier. Resolution returns `{"uri": "opaque://pr/<n>"}`
-  (the URI string itself) without calling external tools; downstream stages pass it to shell
-  commands that need the PR number (e.g., `${uri##*/}` to extract `<n>`)
-- `git://range` — Special shorthand: the `exec` stage snapshots HEAD before running and binds the resulting range afterwards
-
-**Artifact binding semantics:**
-- `interpolation:` values are registry key lookups: a URI string (e.g., `file://session/report`), an optional `?default` fallback (e.g., `mykey?fallback`), or a `content("URI")` expression that reads and inlines file contents. To avoid bugs from shell-written files injecting stray newlines, `content()` trims leading and trailing whitespace by default. Pass `raw=True` to preserve the exact file content: `content("artifact://hash.txt", raw=True)`
-- `bind:` values are URI strings naming what the stage produces; the bind map key is a local variable name for `{var}` substitution within the same stage's templates (prompts, cmds)
-- After a stage completes, bound artifacts are registered under their URI strings; downstream stages reference those URI strings in their `interpolation:` maps
-- `interpolation:` can be declared in a stage definition and will be merged with call-site `interpolation:` values; `bind:` cannot appear inside a definition
-
-### Stage definitions and recipes
-
-Some stage types are provided as YAML recipes under `.gremlins/stages/` that the
-preprocessor auto-resolves by type name. For custom stages not in that directory,
-wire them via `stage-definitions:`:
-
-```yaml
-stage-definitions:
-  github-push-to-pr-branch: github_push_to_pr_branch
-
-stages:
-  - { name: push, type: github-push-to-pr-branch }
-```
-
-A bare name resolves to `.gremlins/stages/<name>.yaml`. If no such file exists,
-the definition's own directory is searched next.
-
 ### Reference definitions
 
-The canonical pipeline definitions ship as examples under `.gremlins/`:
+Working pipelines in this checkout include
+[local](.gremlins/local.gremlin.md), [gh](.gremlins/gh.gremlin.md),
+[qa](.gremlins/qa.gremlin.md) and [undrag](.gremlins/undrag.gremlin.md).
+Their reusable stages live in [.gremlins/stages/](.gremlins/stages/), with shared
+prompts in [.gremlins/prompts/](.gremlins/prompts/). For the complete authoring
+reference, see [Gremlin Definition Reference](crates/gremlins/src/clients/mischief_dsl.md).
 
-- `.gremlins/local.yaml` — `gremlins launch local`
-- `.gremlins/gh.yaml` — `gremlins launch gh`
-
-Copy or reference these in your own `.gremlins/` overlay directory when
-bootstrapping a new project.
+---
 
 ## Error handling and recovery
 
@@ -922,7 +876,7 @@ in the fleet; the new attempt begins from the start.
 ### Handling parallel group failures
 
 When a child in a parallel group bails:
-- The group halts after all currently-running children finish (not mid-run), unless `cancel_on_error: true`
+- The group halts after all currently-running children finish (not mid-run), unless `cancel-on-error: true`
 - The bail reason is attributed to the child stage name
 - `gremlins resume <parent-id>` re-spawns all children that haven't landed
 - `gremlins resume <parent-id>--<group-name>--<child-key>` resumes only that child (use the full child ID from fleet view)
@@ -947,7 +901,6 @@ The boss resumes from its child-spawn stage and proceeds with the next iteration
 
 | Variable | Default | Description |
 |---|---|---|
-| `GREMLINS_REASONING_EFFORT` | *(unset)* | Reasoning effort for OpenAI-compatible backends (`openai`, `xai`, `openrouter`, `azure-openai`). One of `low`, `medium`, `high`. Unset disables reasoning entirely (no token cost) for `openai` and `azure-openai`; `xai` and `openrouter` reason by default with effort `high`. Only takes effect for models that support reasoning. Per-model `reasoning=` params override this default — see [Model specifier syntax](#model-specifier-syntax) below. |
 | `GREMLINS_STREAM_IDLE_TIMEOUT` | `600` | Stream idle timeout in seconds for OpenAI-compatible backends. If the model produces no output for this duration the stream is cancelled and the call is retried. |
 | `GREMLINS_AGENT_MAX_TURNS` | `1000` | Maximum agent loop turns. Guards against runaway tool-call loops. Falls back to `GREMLINS_OPENAI_AGENTS_MAX_TURNS` for backward compatibility. |
 | `GREMLINS_LOG_LEVEL` | `info` | Daemon startup threshold for daemon diagnostics (including `executor.log`); `RUST_LOG` does not take precedence. Does not initialize run levels. Use `gremlins log-level` for live daemon control or `gremlins log-level --id RUN` for live run control; see [log levels](#live-log-levels-and-launch-time-capture). |
@@ -1061,10 +1014,10 @@ provider/model?k1=v1,k2=v2,...
 **Examples:**
 
 ```
-xai/grok-4?reasoning=high
-openrouter/deepseek/deepseek-v4-pro?reasoning=high,thinking=deepseek
+xai/grok-4?reasoning={"effort":"high","summary":"auto"}
+openrouter/deepseek/deepseek-v4-pro?reasoning={"effort":"high","summary":"auto"},thinking=deepseek
 openai/gpt-4o-mini?temperature=0.7
-model://xai/grok-4?reasoning=high
+model://xai/grok-4?reasoning={"effort":"high","summary":"auto"}
 ```
 
 `?` is the only params introducer. The provider is the first path segment; the
@@ -1074,7 +1027,7 @@ suffixes like `:free`, `:online`, or `:nitro` stay inside the model.
 
 Params after the `?` are resolved per backend. A key either sets a
 **typed** request field — overriding that backend's default for the key — or
-passes through to `additional_params` unchanged. Knowing which is which matters:
+passes through to `additional_params` with JSON-coerced typing. Knowing which is which matters:
 a typed key parses strictly, so `temperature=hot` fails the model build rather
 than being forwarded as a string.
 
@@ -1092,7 +1045,6 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 |---|---|---|
 | `temperature` | `f64` (e.g. `0.7`) | all native backends |
 | `max_tokens` | `u64` (e.g. `4096`) | all native backends |
-| `reasoning` | `low` / `medium` / `high`, expanded to `{"effort": .., "summary": "auto"}` | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
 | `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic` |
 | `intent` | `edits` / `panel` | `copilot` |
@@ -1105,15 +1057,20 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 `anthropic` and is opt-in elsewhere. `temperature` is opt-in only — it is
 emitted solely from a resolved `temperature`, with no default re-introduced.
 
-**Override precedence:** a model-spec key always wins over any backend or
-harness default for the same key. A default is applied only when the spec omits
-the key. A per-model `reasoning=` param overrides `GREMLINS_REASONING_EFFORT`
-for that model.
+**Override precedence:** a typed model-spec key overrides the backend or
+harness default for that key; the default applies only when the key is omitted.
+Passthrough keys are forwarded as supplied, with JSON-coerced typing.
 
-**Malformed typed values are a model-build error**, replacing the old lenient
-behavior — for example, an invalid Copilot `intent` no longer silently falls
-back to `Panel`. Unknown keys (e.g. `foo=bar`) pass through to
-`additional_params` with JSON-coerced typing and never displace a default.
+On `openai`, `azure-openai`, `openrouter`, and `xai`, `reasoning` is an ordinary
+passthrough key, not a typed key. Its value is JSON-coerced into
+`additional_params`: `reasoning={"effort":"high","summary":"auto"}` forwards
+that object without adding fields or validating its shape or effort value.
+Omitting `reasoning` leaves reasoning behavior to the provider; it does not
+mean zero reasoning or zero reasoning-token cost.
+
+**Malformed typed values are a model-build error** — for example, an invalid
+Copilot `intent` fails the model build. Unknown keys (e.g. `foo=bar`) pass through
+to `additional_params` with JSON-coerced typing.
 
 Copilot's `route` option accepts only `responses` or `chat`; invalid values are
 rejected before inference. It overrides endpoint discovery and is never sent in
@@ -1144,7 +1101,7 @@ These are set by the launcher or executor and should not be set manually:
 |---|---|---|
 | `GREMLINS_GREMLIN_ID` | Launcher | The current gremlin's unique ID. Stages and state bookkeeping no-op without it. |
 | `GREMLIN_WORKDIR` | Executor | The gremlin's workspace directory. Always created by the harness before any stage runs. Referenced in the agent stage's system prompt preamble. |
-| `GREMLINS_STATE_DIR` | Executor | The gremlin's state directory (contains `state.json`, artifacts, and the hermetic `definition.yaml` snapshot). |
+| `GREMLINS_STATE_DIR` | Executor | The gremlin's state directory (contains `state.json`, artifacts, and the hermetic `definition.json` snapshot). |
 | `GREMLINS_BOOTSTRAP_CWD` | Launcher | The original cwd captured at launch time. |
 
 ## What can a gremlin do to my machine?
@@ -1224,10 +1181,6 @@ export TEST_DATABASE_URL=postgresql://localhost/mydb_test
 ```
 
 Add `.gremlins/env` to your `~/.gitignore_global` or project `.gitignore`.
-
-### Loader API
-
-- `gremlins/definition/` — `GremlinDefinition`, loader, discovery, and preprocess modules for YAML definition loading, stage parsing, and recipe expansion.
 
 ## Internals docs
 

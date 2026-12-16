@@ -1,8 +1,8 @@
 # gremlins — top-level AGENTS
 
-Background orchestration for coding agents: a gremlin is a detached process that runs a YAML-defined pipeline (plan → implement → review → address → open-PR …) against a goal or GitHub issue, writing artifacts to a per-user state directory.
+Background orchestration for coding agents: a gremlin is a detached process that runs a Markdown-defined pipeline (plan → implement → review → address → open-PR …) against a goal or GitHub issue, writing artifacts to a per-user state directory.
 
-Gremlins is an **unopinionated agentic workflow language**: the pipeline YAML is the program, and the harness is only its runtime. The harness keeps injected opinion to a minimum — a thin system prompt carries tool definitions, directory layout, and (for now) some pragmatic guidance like delegation policy. Major behavioral opinions (what to re-check, how to communicate, when to bail) belong in the pipeline's own prompt files, never in harness code or a bundled default.
+Gremlins is an **unopinionated agentic workflow language**: the Markdown pipeline definition is the program, and the harness is only its runtime. The harness keeps injected opinion to a minimum — a thin system prompt carries tool definitions, directory layout, and (for now) some pragmatic guidance like delegation policy. Major behavioral opinions (what to re-check, how to communicate, when to bail) belong in the pipeline's own prompt files, never in harness code or a bundled default.
 
 > **Note:** model-specific guidance will need to live in the harness system prompt in the future. The current opinionated bits (e.g. `<important>` delegation block) are a temporary compromise; the boundary will firm up as we learn what each model needs.
 
@@ -22,10 +22,10 @@ crates/
       artifacts/            Artifact registry + URI model
       core/                 Core utilities: git, proc, discovery, yaml_io, env_file
       schemas/              Pipeline schema types
-.gremlins/                   Project-overlay pipeline YAMLs (project-scoped)
+.gremlins/                   Project-overlay Markdown pipeline definitions (`*.gremlin.md`, project-scoped)
   bin/                      Shell scripts used by pipelines
   prompts/                  Bundled prompt templates
-  stages/                   Custom stage YAMLs
+  stages/                   Custom Markdown stage definitions (`*.gremlin.md`)
 plans/                       Design notes, in-flights plan documents, per-feature sketches
 DESIGN.md                    System design
 README.md                   Dev install + CLI usage
@@ -54,8 +54,8 @@ The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || npr
 
 These values are persisted to `state.json` and read by other writers (the fleet manager, the launcher). Renaming any of them silently breaks cross-process consumers.
 
-- **Bail classes** (`state.json.bail_class`): `reviewer_requested_changes`, `security`, `secrets`, `other`. These are convention tokens parsed by the agent stage from the `BAIL: <class>: <detail>` marker (`crates/gremlins/src/stages/agent.rs`).
-- **Stage names** (`state.json.stage`): defined per-pipeline in YAML. The authoritative list for a pipeline is its YAML file under `.gremlins/`.
+- **Bail classes** (`state.json.bail_class`): `reviewer_requested_changes`, `security`, `secrets`, `other`. These are convention tokens parsed by the agent stage from the `BAIL: <class>: <detail>` marker (see `crates/gremlins/src/executor/AGENTS.md`).
+- **Stage names** (`state.json.stage`): `gremlins validate <name>` prints the current expanded stage tree, including recipe and include expansion and collision suffixes. For an existing run, its `definition.json` snapshot records the concrete names used by that run.
 
 ## Where to look for…
 
@@ -63,9 +63,9 @@ These values are persisted to `state.json` and read by other writers (the fleet 
 |---|---|
 | Understand the run-time architecture | `DESIGN.md` |
 | Understand passive watch and exact execution input | `crates/gremlins/src/executor/supervisor/AGENTS.md` (`watch` displays bus events; `input` controls an exact execution; wire `attach` is retired; TUI selection is Watch → Up/Down → Enter only, without pausing); replay background in `docs/actor-removal.md` / `docs/attachment-protocol.md` |
-| Add a new stage | `crates/gremlins/src/stages/` and an existing stage as a model |
+| Add a new stage | `crates/gremlins/src/stage_spec/AGENTS.md`, `crates/gremlins/src/builders/`, and `crates/gremlins/src/executor/` |
 | Add a new client provider | `crates/gremlins/src/clients/` |
-| Add a new pipeline | YAMLs in `.gremlins/` |
+| Add a new pipeline | Markdown `.gremlin.md` definitions in `.gremlins/` |
 | Find the design backlog | `plans/` (rough notes, not authoritative) |
 | Find open work | GitHub issues, `gh issue list --repo xbrianh/gremlins` |
 

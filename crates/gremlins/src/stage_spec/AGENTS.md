@@ -1,106 +1,83 @@
-# stages/ — pipeline stage definitions
+# stage_spec/ — typed stage definitions
 
-Pipeline YAML stage definitions flow through the builder API into a typed
-stage tree (`BuilderStage`). Each YAML `type` string dispatches to a
-per-stage builder (`AgentBuilder`, `ExecBuilder`, `SequenceBuilder`,
-`ParallelBuilder`), which validates constraints and produces a
-`BuilderStage` variant.
+Markdown `.gremlin.md` definitions are parsed and expanded in
+`definition/static/markdown/`, then converted by
+`definition/static/expanded.rs` into the `StageSpec` typed tree. This directory
+owns stage data, tree accessors, validation helpers, and expanded-JSON
+serialization—not Markdown parsing or execution.
 
-## File map
+Paths below are relative to `crates/gremlins/src/` unless explicitly local.
 
-| File | Role |
+## Definition flow
+
+1. `StaticDefinition::from_source_file` in `definition/static/expanded.rs`
+   routes Markdown definitions through `markdown::parse_with_sources`.
+2. `definition/static/markdown/mod.rs` reads front matter and body content.
+   `blocks.rs` parses body blocks; `settings.rs` parses settings;
+   `translate.rs` translates the document; `expansion.rs` expands calls.
+   The result is expanded JSON plus source locations, not a typed stage tree.
+3. `from_expanded_value` in `definition/static/expanded.rs` builds the
+   definition. Its `stage_from_json` dispatches `agent`, `exec`, `sequence`,
+   and `parallel` to `agent_from_json`, `exec_from_json`,
+   `sequence_from_json`, and `parallel_from_json`. `json_children` recursively
+   parses composite bodies. These helpers use `AgentBuilder`, `ExecBuilder`,
+   `SequenceBuilder`, and `ParallelBuilder` to produce `StageSpec` nodes.
+4. `DefinitionBuilder::build_with_context` in `builders/definition.rs` runs
+   `fill_builder_names`, builds `StageNode` snapshots, and validates artifact
+   producers and consumers before constructing `StaticDefinition`.
+   `fill_builder_names` uses `StageSpec::to_stage_entry`,
+   `definition/static/loader.rs::fill_names`, and `StageSpec::set_name`,
+   recursing through composite bodies.
+5. The Markdown entry point attaches source-aware build errors and runs
+   `definition/static/markdown/diagnostics.rs::check` for warnings.
+
+## Local file map
+
+| File | Responsibility |
 |---|---|
-| `node.rs` | `BuilderStage` enum — the typed stage tree. Pure data: accessors (`name()`, `stage_type()`, `model()`, `skip_if_exists()`, `body()`, `set_name()`), serialization to YAML (`to_yaml`, `to_stage_node`), and `to_stage_entry` for name-filling. No parsing logic. |
-| `agent.rs` | `Agent` struct. Leaf stage: prompt list, options, interpolation/bind maps. |
-| `exec.rs` | `Exec` struct. Leaf stage: shell commands via `options.cmds`. |
-| `sequence.rs` | `Sequence` struct. Composite: iterates its body up to `max_iterations` with an optional `interval`. |
-| `parallel.rs` | `ParallelGroup` struct, `ErrorPolicy` enum, child-name validation. Composite: runs children concurrently. |
-| `composite.rs` | `StageAttrs` — shared composite infrastructure (name, type, path, `skip_if_exists`, `model_explicit`). |
-| `constants.rs` | `FRAMEWORK_KEYS` — variable names (`name`, `model`, `cwd`, `base_ref`) reserved for runtime injection and excluded from interpolation maps. |
-| `builders/agent.rs` | `AgentBuilder` — builder pattern for `BuilderStage::Agent`. Validates interpolation syntax, framework-key collisions, bind/interpolation key collisions, and unused keys. |
-| `builders/exec.rs` | `ExecBuilder` — builder pattern for `BuilderStage::Exec`. Validates interpolation syntax, bind/interpolation key collisions, and unused keys. Unlike `AgentBuilder`, rejects **all** `FRAMEWORK_KEYS` in options (including `model`). |
-| `builders/composite.rs` | `SequenceBuilder`, `ParallelBuilder` — builder patterns for composite stages. Validates empty-body rejection, max-iterations, nested-parallel rejection, and child-name uniqueness/validity. |
-| `builders/definition.rs` | `DefinitionBuilder` — programmatic (non-YAML) builder for `StaticDefinition`. Also `BootstrapBuilder` and `LandBuilder`. |
-| `definition/static/yaml.rs` | JSON5 ingestion — `StaticDefinition::from_json5_file` expands, then `stage_from_json` dispatches to the per-stage builders. |
+| `node.rs` | `StageSpec` enum: `Agent`, `Exec`, `Sequence`, and `Parallel` variants; accessors; recursive JSON serialization; name-filling and artifact-validation snapshots. Also defines the tree's `StageError`. |
+| `agent.rs` | `Agent`: prompts, options, interpolation and output maps, tool availability, and optional native completion check. |
+| `exec.rs` | `Exec`: name, command options, interpolation and output maps. |
+| `composite.rs` | `StageAttrs`: shared composite name, type, path, explicit-model flag, and artifact guard. |
+| `sequence.rs` | `Sequence`: composite data with a raw JSON body, model, iteration limit, and interval. The typed recursive body lives in `StageSpec::Sequence`. |
+| `parallel.rs` | `ParallelGroup`: composite data with a raw JSON body. Also `ErrorPolicy`, `ForkSpec`, `JoinSpec`, `is_valid_child_id`, and `validate_child_names`. The typed recursive body lives in `StageSpec::Parallel`. |
+| `done_check.rs` | `DoneCheck`, `DoneContext`, and `DoneVerdict` for native asynchronous completion checks; `require_answer_text` supplies a reusable text check. |
+| `constants.rs` | `FRAMEWORK_KEYS` reserves `name`, `model`, and `cwd` for framework substitution. `DSL_STAGE_KEY` and `DONE_CHECK_KEY` identify DSL-related stage options. |
+| `mod.rs` | Module declarations. |
 
-## Architecture
+## Tree invariants
 
-Parsing happens in two layers:
+- Composite bodies in `StageSpec` contain fully parsed child nodes. Leaves
+  return an empty slice from `body()`.
+- Every variant carries an optional model and optional task-model overrides,
+  exposed by `model()` and `task_models()`.
+- `skip_if_exists()` is composite-only; leaf variants return an empty string.
+- `ParallelBuilder::build` in `builders/composite.rs` rejects direct parallel
+  children and zero concurrency, fills child names, and validates group and
+  child identifiers with `validate_child_names`.
+- `StageSpec::to_json` recursively emits expanded JSON.
+  `options_to_json` in `node.rs` filters the runtime-injected `cwd` option;
+  it does not filter every framework key.
+- `StageSpec::to_stage_node` produces a recursive `StageNode` snapshot with
+  resolved names, output maps, interpolation maps, guards, and loop status.
+- Native `Agent::done_check` callbacks are not serialized.
+  `StageSpec::native_check_stage` locates them; `graft_done_checks` restores
+  them onto a matching tree and rejects structural mismatches.
 
-1. **JSON5 layer** (`definition/static/yaml.rs::stage_from_json`). Runs
-   first. Matches `type` to the correct builder (`AgentBuilder`,
-   `ExecBuilder`, `SequenceBuilder`, `ParallelBuilder`), calls
-   `.build()` → `BuilderStage`, and descends into composite bodies
-   (recursing into `stage_from_json`). Builders validate per-stage
-   constraints (interpolation syntax, framework-key collisions,
-   bind/interpolation key collisions, unused keys, empty-body rejection,
-   nested-parallel rejection, child-name uniqueness).
+## Editing guide
 
-2. **Name-filling pass** (`builders/definition.rs::fill_builder_names`).
-   Runs after the `BuilderStage` tree is built (inside
-   `DefinitionBuilder::build`). Converts each stage to a `StageEntry`
-   (with `auto_name: None`), calls `definition/static/loader::fill_names`
-   to assign auto-generated names to unnamed stages and disambiguate
-   duplicates, then writes the resolved names back via `set_name()`.
-   Recurses into composite bodies.
-
-Parallel groups use `type: parallel` with a `body:` list — there is no
-bare `parallel:` sugar.
-
-## Key invariants
-
-- **`model` is read by every stage type.** Both leaf builders
-  (`agent_from_yaml`, `exec_from_yaml`) and composite builders read the
-  `model` key and store it as `Option<ModelURI>` on their
-  `BuilderStage` variant. At runtime, an explicit leaf model takes
-  precedence over an enclosing composite's model (see
-  `executor/model_resolution.rs::resolve_model_spec`).
-- **`skip_if_exists` is composite-only.** Set on `Sequence` and `Parallel`
-  via the builder; leaf `BuilderStage` accessors return `""`.
-- **Composite bodies are fully parsed.** Children are `Vec<BuilderStage>`,
-  not raw YAML. Descent happens in `definition/static/yaml.rs::stage_from_yaml`
-  via `yaml_children`.
-- **Framework-key filtering.** `cwd` and `base_ref` are stripped from
-  `options` during `to_yaml` serialization — they're runtime-injected,
-  not user-visible.
-- **Nested `parallel` is rejected.** `ParallelBuilder::build` rejects any
-  child that is itself a parallel stage.
-
-## Canonical stage type strings
-
-| User writes | `stage_type()` returns | BuilderStage variant |
-|---|---|---|
-| `type: agent` | `"agent"` | `BuilderStage::Agent` |
-| `type: exec` | `"exec"` | `BuilderStage::Exec` |
-| `type: sequence` | `"sequence"` | `BuilderStage::Sequence` |
-| `type: parallel` | `"parallel"` | `BuilderStage::Parallel` |
-
-## Where to look for…
-
-| You want to … | Look at |
+| Change | Files to inspect |
 |---|---|
-| Add a new stage type | Recipe below; `builders/agent.rs` for leaf, `builders/composite.rs` for composite |
-| Understand parse flow | `definition/static/yaml.rs` — `StaticDefinition::from_json5_file` → `stage_from_json` → per-type builder → `BuilderStage` |
-| Understand name-filling | `builders/definition.rs::fill_builder_names` → `definition/static/loader::fill_names` |
-| Change serialization shape | `node.rs` — `to_json` / `*_to_json` helpers |
-| Add a composite-only attribute | `composite.rs` (struct), `node.rs` (serialize), `builders/composite.rs` (builder) |
-| Understand variable substitution | `executor/vars.rs::substitute_vars` |
-| Find `ModelURI` | `model_uri.rs` — the canonical definition of `ModelURI::parse` |
+| Markdown syntax or source diagnostics | `definition/static/markdown/blocks.rs`, `settings.rs`, `translate.rs`, `expansion.rs`, and `diagnostics.rs` in that directory |
+| Expanded JSON ingestion | `definition/static/expanded.rs` |
+| Leaf validation and construction | `builders/agent.rs` (`AgentBuilder`), `builders/exec.rs` (`ExecBuilder`) |
+| Composite validation and construction | `builders/composite.rs` (`SequenceBuilder`, `ParallelBuilder`) |
+| Definition-wide naming and artifact validation | `builders/definition.rs` (`DefinitionBuilder`, `fill_builder_names`), `definition/static/loader.rs` |
+| Tree shape, accessors, or serialization | Local `node.rs` and the corresponding local data module |
 
-## Adding a new stage type
-
-1. **Struct + builder.** Add a module (or extend an existing one) with a
-   struct and a builder (e.g., `FooBuilder`) following the pattern in
-   `builders/agent.rs` (leaf) or `builders/composite.rs` (composite).
-2. **BuilderStage variant.** Add a variant to `BuilderStage` in `node.rs`.
-   For composites, include `StageAttrs`, `model: Option<ModelURI>`,
-   and `body: Vec<BuilderStage>`.
-3. **Wire into `stage_from_json`.** Add a match arm and a `foo_from_json`
-   helper in `definition/static/yaml.rs`.
-4. **Serialization.** Add a `*_to_json` helper and a match arm in
-   `BuilderStage::to_json`. Add a match arm in `to_stage_node` for
-   bind/interpolation propagation.
-5. **Accessors.** Add match arms to `name()`, `stage_type()`, `model()`,
-   `skip_if_exists()`, `body()`, `set_name()`.
-6. **Tests.** Add parse round-trip tests in `builders/definition.rs`'s
-   test module.
+When extending a stage, keep the Markdown translator, expanded-JSON ingestion,
+builder validation, typed tree, accessors, and serialization consistent.
+Test parsing and expansion in `definition/static/markdown/tests.rs` and
+`recipe_tests.rs` in that directory; test expanded JSON in
+`definition/static/expanded.rs`; test builders and local tree behavior in their
+respective test modules.

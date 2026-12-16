@@ -25,7 +25,7 @@ the defaults.
 | `glob.rs` | Glob | File globbing. Wraps the `glob` crate with sandbox-aware path resolution. |
 | `grep.rs` | Grep | Regex search. Walks directories, skips binaries, collects matches with configurable context lines, merges overlapping blocks, and separates non-contiguous results. |
 | `landscape.rs` | Landscape | File/directory structural outline. Delegates to `gremlins-landscape` for the tree-formatted output. |
-| `mischief.rs` | Mischief | Gremlins YAML DSL reference. Skills-gated (`skills_gated() == true`). Returns the full DSL reference document. |
+| `mischief.rs` | Mischief | Gremlin Markdown definition reference. Skills-gated (`skills_gated() == true`). Returns the full DSL reference document. |
 | `read.rs` | Read | File reading with 1-based line number prefixes. Supports offset/limit pagination. Has a larger `display_truncation` (500) because its body is a focal artifact. |
 | `skills.rs` | LoadSkill | Skill loading. Skills-gated (`skills_gated() == true`). Emits `EventKind::SkillLoaded { id, name }` on the bus; the supervisor applies the activation at the next turn boundary. |
 | `task.rs` | Task | Fan-out worker delegation. Dispatches `Fork`/`Scout`/`Implement` tasks via the `task_fn` callback, which spawns nested agent loops. Implements `max_per_message()` to return `TASK_MAX_PER_TURN` (8). |

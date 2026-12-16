@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 
+use super::key_referenced_in_text;
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::clients::client::ModelURI;
-use crate::definition::r#static::expand::key_referenced_in_text;
 use crate::schemas::error::SchemaError;
 use crate::stage_spec::constants::FRAMEWORK_KEYS;
 use crate::stage_spec::exec::Exec;

@@ -14,14 +14,14 @@ mod process;
 
 fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
     let status = str_field(tree, "status");
-    let started_at = str_field(tree, "started_at");
+    let pid_recorded_at = str_field(tree, "pid_recorded_at");
     let pid = tree.get("pid").and_then(Value::as_u64);
     if status == "running"
         && matches!(
             state_dir.join(state::FINISHED_MARKER).try_exists(),
             Ok(false)
         )
-        && pid.is_some_and(|pid| process::is_gone(pid, &started_at))
+        && pid.is_some_and(|pid| process::is_gone(pid, &pid_recorded_at))
     {
         "orphan".into()
     } else {
@@ -100,11 +100,7 @@ impl GremlinStatus {
         state::projection::project(&mut projected);
         let tree = &projected;
         let recorded = str_field(tree, "definition_path");
-        let definition = Path::new(&recorded)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        let definition = crate::core::discovery::definition_display_name(Path::new(&recorded))
             .unwrap_or_else(|| str_field(tree, "kind"));
         Self {
             id: id.to_owned(),

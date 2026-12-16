@@ -270,7 +270,6 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
         false,
     )]);
     let snapshot = json!({
-        "__gremlins_expanded__": true,
         "name": "test",
         "default_model": "cmd/true",
         "stages": [spec.to_json()]

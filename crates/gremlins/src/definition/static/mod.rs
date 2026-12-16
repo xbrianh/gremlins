@@ -22,11 +22,12 @@ fn default_model_placeholder() -> ModelURI {
 }
 
 pub(crate) mod bundle;
-pub(crate) mod expand;
+pub(crate) mod error;
+pub(crate) mod expanded;
 pub mod loader;
-pub(crate) mod prompts;
-pub(crate) mod resolve;
-pub(crate) mod yaml;
+pub(crate) mod markdown;
+pub use markdown::{summarize_definition, DefinitionSummary};
+mod tree;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -94,7 +95,7 @@ impl ResolvedModelSelection {
 /// [`ExecutorStage`] via a pure recursive projection.
 #[derive(Debug, Clone)]
 pub struct StaticDefinition {
-    /// The definition's identity: the YAML file stem.
+    /// The definition's identity: the source file stem.
     pub name: String,
     /// Where the definition was loaded from, canonicalised where possible.
     pub path: PathBuf,
@@ -121,10 +122,17 @@ pub struct StaticDefinition {
     pub(crate) default_task_models: Option<IndexMap<String, String>>,
     /// Actual registry inputs copied into a persistent branch snapshot.
     pub(crate) inherited_artifact_inputs: Vec<String>,
+    /// Source-only diagnostics, never included in persisted definitions.
+    pub(crate) warnings: Vec<String>,
     cursor: usize,
 }
 
 impl StaticDefinition {
+    /// Non-fatal diagnostics collected while loading a Markdown definition.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// Create a new cursor-driven definition starting at position 0.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -152,12 +160,13 @@ impl StaticDefinition {
             expanded_json,
             default_task_models,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }
 
     /// A placeholder carrying no identity: the value a [`Gremlin`] holds until
-    /// [`Gremlin::init_runtime`] reads the real YAML.
+    /// [`Gremlin::init_runtime`] reads the source definition.
     ///
     /// [`Gremlin`]: crate::executor::gremlin::Gremlin
     /// [`Gremlin::init_runtime`]: crate::executor::gremlin::Gremlin::init_runtime
@@ -175,6 +184,7 @@ impl StaticDefinition {
             default_task_models: None,
             resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }
@@ -221,6 +231,7 @@ impl StaticDefinition {
             default_task_models: None,
             resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }
@@ -239,7 +250,7 @@ impl StaticDefinition {
     ///
     /// Used by the parallel executor to give each child a definition that
     /// contains only the child's own stage(s), while inheriting every other
-    /// field (name, path, default_model, base_ref, bootstrap) from the
+    /// field (name, path, default_model, bootstrap) from the
     /// parent. `land` is cleared so parallel children never duplicate the
     /// parent's land side effects.
     pub(crate) fn clone_with_stages(&self, stages: Vec<StageSpec>) -> Self {
@@ -325,14 +336,8 @@ impl StaticDefinition {
 
     /// Serialize this definition to a [`serde_json::Value`] matching the
     /// canonical expanded-JSON shape.
-    ///
-    /// The output always includes `__gremlins_expanded__: true` so
-    /// [`StaticDefinition::from_json5_file`] recognizes it.
     pub(crate) fn to_expanded_json(&self) -> Value {
         let mut root = Map::new();
-
-        // Sentinel — always emitted.
-        root.insert("__gremlins_expanded__".to_string(), Value::Bool(true));
 
         // name — always present, so round-trips preserve definition identity.
         root.insert("name".to_string(), Value::String(self.name.clone()));
@@ -681,6 +686,10 @@ fn bootstrap_to_json(bootstrap: &Bootstrap) -> Value {
         m.insert("cli_out".to_string(), Value::Object(cli));
     }
 
+    if !bootstrap.bind.is_empty() {
+        m.insert("bind".to_string(), serde_json::json!(bootstrap.bind));
+    }
+
     if !bootstrap.env.is_empty() {
         m.insert("env".to_string(), Value::String(bootstrap.env.clone()));
     }
@@ -892,7 +901,7 @@ mod tests {
         let stage_names: Vec<String> = stages.iter().map(|s| s.name().to_string()).collect();
         StaticDefinition {
             name: "test-def".into(),
-            path: "/tmp/test.yaml".into(),
+            path: "/tmp/test.json".into(),
             default_model: model("openai/gpt-4"),
             bootstrap: Bootstrap::default(),
             stages,
@@ -903,6 +912,7 @@ mod tests {
             default_task_models: None,
             resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
+            warnings: Vec::new(),
             cursor: 0,
         }
     }

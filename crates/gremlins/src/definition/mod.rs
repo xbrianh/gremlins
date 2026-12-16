@@ -1,6 +1,6 @@
 //! The `GremlinDefinition` trait — the abstraction boundary between the
-//! executor run-loop and concrete definition sources (static YAML, Python
-//! plugins, etc.).
+//! executor run-loop and concrete definition sources (authored Markdown
+//! `.gremlin.md`, expanded JSON, Python plugins, etc.).
 //!
 //! This module defines the trait and the `ExecutorStage` enum the trait
 //! returns.  `StaticDefinition` is a cursor-driven implementation that owns
@@ -34,7 +34,7 @@ pub use r#static::{ResolvedModelSelection, StaticDefinition};
 
 /// The name a not-yet-loaded definition carries. [`Gremlin::init_runtime`]
 /// treats it as "nothing loaded yet", so it must never be a real definition's
-/// name — the builder derives that from the YAML file stem.
+/// name — file-backed definitions derive that from the definition file stem.
 pub const UNLOADED_NAME: &str = "unknown";
 
 // ---------------------------------------------------------------------------
@@ -162,7 +162,7 @@ impl ExecutorStage {
 /// and may move it across threads.
 #[async_trait]
 pub trait GremlinDefinition: Send + Sync {
-    /// The definition's identity (the YAML file stem, or equivalent).
+    /// The definition's identity (the definition file stem, or equivalent).
     fn name(&self) -> &str;
 
     /// The model every stage uses unless it declares its own.

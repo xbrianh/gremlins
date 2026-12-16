@@ -13,7 +13,7 @@
 //! — a fresh workspace.
 //!
 //! Construction is cheap on purpose. `create` and `from` populate only the
-//! path and identity fields; the definition YAML, the artifact registry, the
+//! path and identity fields; the definition, the artifact registry, the
 //! client, and the resolved environment are deferred to
 //! [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before it drives a
 //! single stage. A caller that only wants a handle — to read metadata, or to
@@ -35,7 +35,6 @@ pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,8 +47,8 @@ use crate::clients::client::{Client, ModelURI};
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
+use crate::core::env_file;
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
-use crate::core::{discovery, env_file};
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
@@ -75,7 +74,7 @@ pub struct GremlinConfig {
     pub ephemeral: bool,
     /// Additional filesystem roots to expose to the agent's tools
     /// sandbox beyond the worktree and artifact directory.
-    /// Programmatic-only — not settable from YAML.
+    /// Programmatic-only — not settable from a definition.
     pub extra_sandbox_roots: Vec<PathBuf>,
 }
 
@@ -96,7 +95,7 @@ impl WorkDir {
 
 /// State keys that describe *this* run's live execution and must never leak
 /// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 14] = [
+pub(crate) const FORK_TRANSIENT: [&str; 15] = [
     "workdir",
     "parallel_attempts",
     "active_invocations",
@@ -110,6 +109,7 @@ pub(crate) const FORK_TRANSIENT: [&str; 14] = [
     "ended_at",
     "status",
     "pid",
+    "pid_recorded_at",
     "exit_code",
 ];
 
@@ -291,7 +291,7 @@ impl RuntimeConfig {
 /// One gremlin run, reconstructed from its state directory.
 pub struct Gremlin {
     pub id: GremlinId,
-    /// Where the definition YAML lives, resolved at construction time but not
+    /// Where the definition source lives, resolved at construction time but not
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
     pub definition_path: Option<PathBuf>,
@@ -307,7 +307,7 @@ pub struct Gremlin {
     pub loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
-    /// Bootstrap's `bind_artifact` DSL reads from here: a source key that is
+    /// Bootstrap's argument bindings read from here: a source key that is
     /// absent or empty is an optional source with nothing to bind.
     pub stage_inputs: HashMap<String, String>,
     pub(crate) runtime_config: RuntimeConfig,
@@ -704,6 +704,10 @@ impl Gremlin {
         );
         initial.insert("stage".to_string(), Value::String("starting".to_string()));
         initial.insert("pid".to_string(), Value::from(std::process::id() as i64));
+        initial.insert(
+            "pid_recorded_at".to_string(),
+            Value::from(state::now_stamp()),
+        );
         initial.insert("stage_inputs".to_string(), Value::Object(inputs));
         if !initial.contains_key("attempt") {
             initial.insert("attempt".to_string(), Value::String(String::new()));
@@ -739,9 +743,9 @@ impl Gremlin {
             // replacement dispatch and override explicit stage/call-site pins.
             snapshot["launch_model_selection"] =
                 runtime_config.launch_model_selection(_definition, model_override);
-            let yaml_bytes = serde_json::to_vec(&snapshot)
+            let json_bytes = serde_json::to_vec(&snapshot)
                 .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
-            state.initialize_definition(&yaml_bytes).map_err(|e| {
+            state.initialize_definition(&json_bytes).map_err(|e| {
                 RunError::Message(format!("failed to write hermetic definition: {e}"))
             })?;
         }
@@ -795,13 +799,12 @@ impl Gremlin {
     /// This is the cheap read: it resolves the paths a caller needs to inspect
     /// a run — its workspace, its project, its definition — and nothing more. A
     /// caller that only wants to read metadata, or to `clean` the run up,
-    /// never pays for a YAML parse, a client build, or a bootstrap `source`.
+    /// never pays for a definition parse, a client build, or a bootstrap `source`.
     ///
-    /// `from` is deliberately lenient about a missing or unloadable definition —
-    /// status checks must still work on a run whose definition has since been
-    /// deleted — but strict about the state directory itself. The definition is
-    /// loaded later, by [`Gremlin::init_runtime`], which is also where a
-    /// missing definition becomes a hard error.
+    /// `from` is deliberately lenient about a missing or unloadable snapshot —
+    /// status checks must still work — but strict about the state directory itself.
+    /// The definition is loaded later, by [`Gremlin::init_runtime`], where a
+    /// missing snapshot becomes a hard error.
     pub fn from(id: &str) -> Result<Gremlin, RunError> {
         let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
         let state_data = StateData::open(gremlin_id.as_str())?;
@@ -824,7 +827,6 @@ impl Gremlin {
             return Err(RunError::Message(format!("{detail} for {id:?}")));
         }
 
-        let kind = str_field(&raw, "kind");
         let project_root = {
             let from_state = str_field(&raw, "project_root");
             if from_state.is_empty() {
@@ -839,25 +841,13 @@ impl Gremlin {
         let workdir: Option<WorkDir> =
             (!workdir.is_empty()).then(|| WorkDir::Persistent(PathBuf::from(&workdir)));
 
-        // `definition_path` records the *source* path the run was launched
-        // from (or the kind-resolved path): the hermetic `definition.json`
-        // snapshot is loaded through the store by `init_runtime`, not read by
-        // filesystem path here. Prefer the exact recorded source path, and
-        // only resolve by kind when no path was recorded, so a same-named
-        // project definition added or changed since launch does not replace
-        // the path the run actually used.
+        // Runtime loading uses the run's snapshot, never a definition discovered
+        // by name. An explicit snapshot refresh still reads the recorded source path.
         let definition_path = (!recorded_path.is_empty())
             .then(|| PathBuf::from(&recorded_path))
-            .or_else(|| {
-                (!kind.is_empty())
-                    .then(|| resolve_definition_in_project(&kind, &project_root))
-                    .flatten()
-            })
-            // Canonicalise so a caller comparing the handle's path to a resolved
-            // one (the way `definition.path` is read) sees the same string.
             .map(|path| path.canonicalize().unwrap_or(path));
 
-        // `stage_inputs` is what bootstrap's `bind_artifact` resolves against;
+        // `stage_inputs` is what bootstrap's `bind_argument` resolves against;
         // an absent or null field is an empty map, exactly as the Python
         // `state_json.get("stage_inputs") or {}` read it.
         let stage_inputs: HashMap<String, String> = state_data
@@ -953,6 +943,16 @@ impl Gremlin {
     /// transient bootstrap failure — starts the whole sequence over instead of
     /// finding a half-built runtime it believes is finished.
     pub async fn init_runtime(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
+        let loop_iter = match self.state.read_field("parallel_loop_iter") {
+            Some(Value::String(scope)) if !scope.is_empty() => scope,
+            None if self.state.read_field("parallel_admitted").is_none() => self.loop_iter.clone(),
+            _ => {
+                return Err(RunError::Message(format!(
+                    "child {} has missing or invalid parallel_loop_iter",
+                    self.id
+                )))
+            }
+        };
         let resume_cursor = if resume_from.is_none() {
             self.state.read_field("cursor")
         } else {
@@ -978,24 +978,10 @@ impl Gremlin {
                 self.runtime_config.resolved_model_selection =
                     definition.resolved_model_selection.clone();
             }
+            self.loop_iter = loop_iter;
             self.resume_cursor = resume_cursor;
             return Ok(());
         }
-        if resume_cursor.is_some()
-            && self.state.read_field("definition_revision").is_none()
-            && !self.state.exists("definition.json")
-        {
-            return Err(RunError::Message(
-                "resume requires a hermetic definition snapshot".into(),
-            ));
-        }
-        let Some(definition_path) = self.definition_path.clone() else {
-            return Err(RunError::Message(format!(
-                "gremlin {}: no definition path to load",
-                self.id
-            )));
-        };
-
         let native = self.native_definition.clone();
         let mut definition = if let Some(live) = &native {
             live.reload_keeping_native_checks(
@@ -1026,12 +1012,10 @@ impl Gremlin {
             )
             .map_err(|error| RunError::Message(error.to_string()))?
         } else {
-            StaticDefinition::from_json5_file(
-                &definition_path,
-                self.model_override.as_deref(),
-                self.runtime_config.default_model.as_deref(),
-            )
-            .map_err(|error| RunError::Message(error.to_string()))?
+            return Err(RunError::Message(format!(
+                "gremlin {}: definition snapshot is missing",
+                self.id
+            )));
         };
 
         if let Some(cursor) = &resume_cursor {
@@ -1042,24 +1026,10 @@ impl Gremlin {
         // Persist the loaded definition's path so `definition.path()` still
         // names the definition this run used, even when it was loaded from the
         // hermetic snapshot blob.
-        definition.path = definition_path.clone();
-        self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
-
-        // Preserve legacy snapshot fallback without publishing a new revision.
-        if native.is_none()
-            && self.state.read_field("definition_revision").is_none()
-            && !self.state.exists("definition.json")
-        {
-            let yaml_bytes = definition
-                .serialize()
-                .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
-            let mut blob = self
-                .state
-                .open_blob("definition.json", state::BlobMode::Write)
-                .map_err(|e| RunError::Message(format!("failed to snapshot definition: {e}")))?;
-            blob.write_all(&yaml_bytes)
-                .map_err(|e| RunError::Message(format!("failed to snapshot definition: {e}")))?;
+        if let Some(path) = &self.definition_path {
+            definition.path = path.clone();
         }
+        self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
 
         // An unusable client must not abort a run: the state directory, the
         // workspace and the artifacts all have to exist before any stage can
@@ -1098,6 +1068,7 @@ impl Gremlin {
             definition.goto(name);
         }
         self.definition = Box::new(definition);
+        self.loop_iter = loop_iter;
         self.resume_cursor = resume_cursor;
         self.native_definition = None;
         self.client = client;
@@ -1329,6 +1300,10 @@ impl Gremlin {
 
         // A fresh branch has its own complete publication timeline; inherited
         // parent artifacts are its bootstrap inputs, not branch publications.
+        child.insert(
+            "parallel_loop_iter".into(),
+            Value::String(self.loop_iter.clone()),
+        );
         child.insert("progress_history_complete".into(), Value::Bool(true));
         child.insert("progress_history".into(), Value::Array(Vec::new()));
         child.insert(
@@ -1427,7 +1402,7 @@ impl Gremlin {
             state: child_state,
             env: self.env.clone(),
             client,
-            loop_iter: "1".to_string(),
+            loop_iter: self.loop_iter.clone(),
             // A child inherits the parent's source values: its bootstrap binds
             // the same inputs the parent launched with.
             stage_inputs: self.stage_inputs.clone(),
@@ -1873,20 +1848,6 @@ async fn register_stage_inputs(
             Err(error) => log::warn!("launch: invalid stage input URI {uri_str:?}: {error}"),
         }
     }
-}
-
-/// Resolve a definition kind against `project_root`, ignoring the process-wide
-/// overlay override.
-///
-/// Discovery threads the project root through its `base_dir` argument, but it
-/// would otherwise read `GREMLINS_OVERLAY_DIR` from the process environment,
-/// and a running gremlin exports that variable as its own overlay path. Naming
-/// the project's own overlay explicitly is what lets `status` look inside the
-/// project the state file names rather than the overlay of whoever asked —
-/// without the process-global env ever being cleared, and so without a lock.
-fn resolve_definition_in_project(kind: &str, project_root: &Path) -> Option<PathBuf> {
-    let overlay = config::overlay_dir_without_env(project_root);
-    discovery::resolve_definition_path_in(kind, Some(&overlay), project_root.to_path_buf()).ok()
 }
 
 /// A fork's identity field: the caller's value when non-empty, else the
@@ -2340,7 +2301,7 @@ mod tests {
     }
 
     fn load_definition(fx: &GitSandbox) -> StaticDefinition {
-        StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap()
+        StaticDefinition::from_source_file(fx.definition_path(), None, None).unwrap()
     }
 
     fn init_definition(
@@ -2436,7 +2397,7 @@ mod tests {
         assert!(raw["definition_path"]
             .as_str()
             .unwrap()
-            .ends_with("demo.json5"));
+            .ends_with("demo.json"));
         // Construction is cheap: the model label is blank until the run
         // loads the definition, and nothing has been parsed yet.
         assert_eq!(raw["model"], "");
@@ -2563,11 +2524,11 @@ mod tests {
     async fn reopened_child_keeps_cleanup_without_parent_land_actions() {
         let fx = GitSandbox::with_definition(
             r#"{
-                default_model: "cmd/true",
-                stages: [],
-                land: {
-                    land_cmds: ["touch parent-land-ran"],
-                    clean_cmds: ["touch \"$GREMLINS_PROJECT_ROOT/child-clean-ran\""]
+                "default_model": "cmd/true",
+                "stages": [],
+                "land": {
+                    "land_cmds": ["touch parent-land-ran"],
+                    "clean_cmds": ["touch \"$GREMLINS_PROJECT_ROOT/child-clean-ran\""]
                 }
             }"#,
         );
@@ -2690,28 +2651,6 @@ mod tests {
         assert_eq!(grouped["child_key"], "key");
     }
 
-    #[test]
-    fn resolve_definition_in_project_ignores_the_overlay_override() {
-        let mut env = EnvGuard::lock();
-        let project = tempfile::tempdir().unwrap();
-        let overlay = project.path().join(config::overlay_dirname());
-        std::fs::create_dir_all(&overlay).unwrap();
-        std::fs::write(
-            overlay.join("demo.json5"),
-            r#"{ default_model: "cmd/true", stages: [] }"#,
-        )
-        .unwrap();
-
-        // A running gremlin exports its own overlay path; `open` still has to
-        // find the definition inside the project the state file names.
-        env.set("GREMLINS_OVERLAY_DIR", "/nonexistent/overlay");
-        let found = resolve_definition_in_project("demo", project.path());
-        let missing = resolve_definition_in_project("nope", project.path());
-
-        assert!(found.is_some_and(|path| path.ends_with("demo.json5")));
-        assert!(missing.is_none());
-    }
-
     // --- cleanup ---
 
     struct CleanupFixture {
@@ -2793,13 +2732,9 @@ mod tests {
 
     // --- hermetic snapshot resume ---
 
-    /// A minimal expanded definition YAML that an executor test can write
+    /// A minimal self-contained definition JSON that an executor test can write
     /// directly into a state directory.
-    const HERMETIC_DEFINITION: &str = r#"{"__gremlins_expanded__": true, "default_model": "cmd/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
-
-    /// Same definition without the sentinel — the direct-load path must
-    /// tolerate its absence.
-    const HERMETIC_DEFINITION_NO_SENTINEL: &str = r#"{"default_model": "cmd/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
+    const HERMETIC_DEFINITION: &str = r#"{"default_model": "cmd/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
 
     struct ResumeFixture {
         sandbox: Sandbox,
@@ -2861,7 +2796,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn from_with_hermetic_snapshot_loads_via_expanded_path() {
+    async fn from_with_hermetic_snapshot_loads_saved_definition() {
         let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
         assert!(fx.state_dir.join("definition.json").is_file());
 
@@ -2872,49 +2807,6 @@ mod tests {
         // project_root came from state.json, not from a walk.
         assert_eq!(gremlin.project_root, fx.project_root);
         assert_resumed_stage(&mut gremlin, true).await;
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn from_with_hermetic_snapshot_without_sentinel_still_loads() {
-        let fx = ResumeFixture::hermetic("gr-hermetic-nosent", HERMETIC_DEFINITION_NO_SENTINEL);
-        assert!(fx.state_dir.join("definition.json").is_file());
-
-        let mut gremlin = fx.open();
-
-        gremlin.init_runtime(None).await.unwrap();
-
-        assert_resumed_stage(&mut gremlin, false).await;
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn from_without_hermetic_snapshot_falls_back_to_kind() {
-        let fx = git_fixture!();
-
-        // Manually create a state directory without a definition.json so
-        // `from` falls back to resolving by kind.
-        let state_dir = fx.join("state/gr-noherm-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let state = serde_json::json!({
-            "id": "gr-noherm",
-            "kind": "demo",
-            "project_root": fx.repo_path(),
-            "definition_path": fx.definition_path(),
-            "workdir": "",
-            "status": "running",
-            "pid": null,
-            "exit_code": null,
-            "model": "",
-            "attempt": "0001",
-        });
-        std::fs::write(state_dir.join("state.json"), state.to_string()).unwrap();
-
-        let mut gremlin = Gremlin::from("gr-noherm").unwrap();
-        init_stub(&mut gremlin).await;
-
-        assert_definition(&gremlin, "demo");
-        assert_done(&mut gremlin).await;
     }
 
     // --- clean_cmds execution ---
@@ -2930,7 +2822,7 @@ mod tests {
 
         // Write a hermetic definition with clean_cmds.
         let definition_json = format!(
-            r#"{{"__gremlins_expanded__": true, "default_model": "cmd/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
+            r#"{{"default_model": "cmd/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
             marker_path = marker.display(),
         );
         let definition_path = state_dir.join("definition.json");
@@ -2973,7 +2865,7 @@ mod tests {
             (
                 "malformed_snapshot_reports_error_and_clean_continues",
                 "gr-attach-malformed",
-                Some("failed to parse definition JSON"),
+                Some("JSON parse error in definition JSON"),
             ),
         ];
 
@@ -2987,13 +2879,13 @@ mod tests {
             } = &fx;
 
             // Only the hermetic snapshot is available, not the recorded source.
-            let source_definition = project_root.join("since-deleted.json5");
+            let source_definition = project_root.join("since-deleted.json");
             let marker = fx.sandbox.join("clean-ran");
             let bootstrap_ran = fx.sandbox.join("bootstrap-ran");
 
             // Clean-only parsing must not require a default model or settings.
             let definition_json = format!(
-                r#"{{"__gremlins_expanded__": true, "stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
+                r#"{{"stages": [{{"name": "run", "type": "exec", "options": {{"cmds": ["echo hello"]}}}}], "land": {{"clean_cmds": ["touch {marker_path}"]}}, "bootstrap": {{"env": "touch {bootstrap_path}\n"}}}}"#,
                 marker_path = marker.display(),
                 bootstrap_path = bootstrap_ran.display(),
             );
@@ -3254,18 +3146,17 @@ mod tests {
  "#,
         ));
         config::init_global().unwrap();
-        std::fs::write(sandbox.join("test"), "test prompt").unwrap();
-        let path = sandbox.join("demo.json5");
+        let path = sandbox.join("demo.json");
         std::fs::write(
             &path,
             r#"{
-            name: 'demo',
-            stages: [{type: 'agent', name: 'plan', model: 'cmd/pinned', prompt: 'test'}]
+            "name": "demo",
+            "stages": [{"type": "agent", "name": "plan", "model": "cmd/pinned", "prompt": ["test prompt"]}]
         }"#,
         )
         .unwrap();
         let definition =
-            StaticDefinition::from_json5_file(&path, Some("profile/launch"), Some("profile/base"))
+            StaticDefinition::from_source_file(&path, Some("profile/launch"), Some("profile/base"))
                 .unwrap();
         let mut gremlin = Gremlin::init(
             "audit",

@@ -126,6 +126,14 @@ async fn is_registered_uri(state: &dyn StateStore, key: &str) -> bool {
     state.is_registered(key).await || state.is_registered(&format!("artifact://{key}")).await
 }
 
+/// An unavailable loop reference is false, never a literal registry key.
+async fn skip_guard_exists(state: &dyn StateStore, text: &str, scope: &str) -> bool {
+    let Some(key) = crate::artifacts::loop_refs::replace_loop_references(text, scope) else {
+        return false;
+    };
+    !key.is_empty() && is_registered_uri(state, &key).await
+}
+
 fn set_sequence_position(
     gremlin: &Gremlin,
     stage: &ExecutorStage,
@@ -394,11 +402,7 @@ async fn run_sequence(
     if max_iterations == 1 {
         if !admitted
             && !skip_guard.is_empty()
-            && is_registered_uri(
-                gremlin.state.store_ref(),
-                &skip_guard.replace("{loop_iter}", &gremlin.loop_iter),
-            )
-            .await
+            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &gremlin.loop_iter).await
         {
             emit_corr_event(
                 &invocation.corr_id(),
@@ -437,11 +441,7 @@ async fn run_sequence(
         // Guard before body: skip/stops if artifact exists.
         if !(admitted && iteration == start_iteration)
             && !skip_guard.is_empty()
-            && is_registered_uri(
-                gremlin.state.store_ref(),
-                &skip_guard.replace("{loop_iter}", &loop_iter),
-            )
-            .await
+            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &loop_iter).await
         {
             emit_corr_event(
                 &invocation.corr_id(),
@@ -497,11 +497,7 @@ async fn run_sequence(
 
         // Guard after body: produced artifact stops loop.
         if !skip_guard.is_empty()
-            && is_registered_uri(
-                gremlin.state.store_ref(),
-                &skip_guard.replace("{loop_iter}", &loop_iter),
-            )
-            .await
+            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &loop_iter).await
         {
             let msg = "stopped (artifact produced)".to_string();
             emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
@@ -597,7 +593,10 @@ impl Gremlin {
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
-            || (!is_fork && (!bootstrap.launch_cmds.is_empty() || !bootstrap.cli_out.is_empty()));
+            || (!is_fork
+                && (!bootstrap.bind.is_empty()
+                    || !bootstrap.launch_cmds.is_empty()
+                    || !bootstrap.cli_out.is_empty()));
         if self.workdir.is_some()
             && resume_from.is_none()
             && self.resume_cursor.is_none()
@@ -1734,6 +1733,240 @@ mod tests {
         assert_eq!(gremlin.loop_iter, "1");
     }
 
+    async fn assert_feedback_artifacts(gremlin: &Gremlin) {
+        for iteration in 1..=4 {
+            let uri = format!("artifact://feedback/1~passes~{iteration}");
+            assert_eq!(
+                gremlin.state.store_ref().content(&uri, None).await.unwrap(),
+                "x".repeat(iteration),
+            );
+        }
+    }
+
+    // --- Markdown loop and recipe integration ---
+
+    fn markdown_fixture(source: &str, recipes: &[(&str, &str)]) -> Fixture {
+        let (sandbox, mut gremlin) = stage_fixture([]);
+        let overlay = sandbox.path().join(".gremlins");
+        std::fs::create_dir_all(overlay.join("stages")).unwrap();
+        for (name, text) in recipes {
+            let path = overlay.join("stages").join(format!("{name}.gremlin.md"));
+            std::fs::write(path, text).unwrap();
+        }
+        let path = overlay.join("local.gremlin.md");
+        let source = source.replace("{fixture_root}", &sandbox.path().to_string_lossy());
+        std::fs::write(
+            &path,
+            format!("---\ndescription: Runtime integration\nmodel: cmd/true\n---\n{source}"),
+        )
+        .unwrap();
+        gremlin.definition =
+            Box::new(StaticDefinition::from_source_file(&path, None, None).unwrap());
+        gremlin.definition_path = Some(path);
+        std::fs::write(
+            gremlin.state.state_dir().join("definition.json"),
+            gremlin.definition.serialize().unwrap(),
+        )
+        .unwrap();
+        (sandbox, gremlin)
+    }
+
+    #[tokio::test]
+    async fn four_pass_previous_feedback_flow() {
+        let mut source = String::from("# @sequence passes\n```config\nmax-iterations: 4\n```\n## @exec feedback\n```config\noutputs.out: artifact://feedback/{loop_iter}\n");
+        for offset in 1..=3 {
+            source.push_str(&format!(
+                "inputs.c{offset}: content(\"artifact://feedback/{{loop_iter-{offset}}}\")?\ninputs.p{offset}: artifact://feedback/{{loop_iter-{offset}}}?\n"
+            ));
+        }
+        source.push_str("```\n```run\nprevious=\"{c1}\"\nn=$((${previous:-0} + 1))\nprintf '%s' \"$n\" > {out}\n");
+        for offset in 1..=3 {
+            source.push_str(&format!(
+                "if [ \"$n\" -gt {offset} ]; then expected=$((n - {offset})); test \"{{c{offset}}}\" = \"$expected\" && test -f \"{{p{offset}}}\" && test \"$(cat \"{{p{offset}}}\")\" = \"$expected\" || exit 1; else test \"{{c{offset}}}\" = '' && test \"{{p{offset}}}\" = '' || exit 1; fi\n"
+            ));
+        }
+        source.push_str("printf '%s\\n' \"$n\" >> feedback.trace\n```\n");
+        let (sandbox, mut gremlin) = markdown_fixture(&source, &[]);
+        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        for iteration in 1..=4 {
+            let uri = format!("artifact://feedback/1~passes~{iteration}");
+            assert_eq!(
+                gremlin.state.store_ref().content(&uri, None).await.unwrap(),
+                iteration.to_string()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(sandbox.path().join("feedback.trace")).unwrap(),
+            "1\n2\n3\n4\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn markdown_caller_namespace_crosses_two_recipes_and_parallel_snapshot() {
+        let forward = r#"---
+flatten-into-parent: true
+required-options[]: ns
+---
+# @use worker
+```config
+options.ns: {{options.ns}}
+```
+"#;
+        let worker = r#"---
+flatten-into-parent: true
+required-options[]: ns
+---
+# @sequence inner
+```config
+max-iterations: 2
+```
+## @exec produce
+```config
+inputs.seed: content("artifact://{{options.ns}}seed")
+outputs.mixed: artifact://{{options.ns}}{loop_iter}/note
+```
+```run
+printf '%s' "{seed}" > {mixed}
+```
+## @exec consume
+```config
+inputs.mixed: content("artifact://{{options.ns}}{loop_iter}/note")
+inputs.seed: content("artifact://{{options.ns}}seed")
+outputs.consumed: artifact://{{options.ns}}{loop_iter}/consumed
+```
+```run
+test "{mixed}" = "{seed}" && printf '%s' "{mixed}" > {consumed}
+```
+## @sequence publish_once
+```config
+skip-if-exists: artifact://{{options.ns}}result
+```
+### @exec publish
+```config
+inputs.seed: content("artifact://{{options.ns}}seed")
+outputs.result: artifact://{{options.ns}}result
+```
+```run
+printf '%s' "{seed}" > {result}
+```
+## @parallel fanout
+### @exec reader
+```config
+inputs.seed: content("artifact://{{options.ns}}seed")
+inputs.seed_path: artifact://{{options.ns}}seed
+```
+```run
+test "{seed}" = "$(cat {seed_path})"
+```
+"#;
+        let caller = r#"# @sequence caller
+```config
+max-iterations: 2
+```
+## @exec seed
+```config
+outputs.seed: artifact://drag/{loop_iter}/seed
+```
+```run
+printf '%s' "{seed}" > {seed}
+```
+## @use inner
+```config
+definition: forward
+options.ns: drag/{loop_iter}/
+```
+## @exec after
+```config
+inputs.result: content("artifact://drag/{loop_iter}/result")
+inputs.seed: content("artifact://drag/{loop_iter}/seed")
+outputs.checked: artifact://drag/{loop_iter}/checked
+```
+```run
+test "{result}" = "{seed}" && printf '%s' "{result}" > {checked}
+```
+"#;
+        let (_sandbox, mut gremlin) =
+            markdown_fixture(caller, &[("forward", forward), ("worker", worker)]);
+        assert_eq!(gremlin.run(None).await.unwrap(), 0);
+        for pass in 1..=2 {
+            let ns = format!("artifact://drag/1~caller~{pass}/");
+            let seed = gremlin
+                .state
+                .store_ref()
+                .content(&format!("{ns}seed"), None)
+                .await
+                .unwrap();
+            for suffix in ["result", "checked"] {
+                assert_eq!(
+                    gremlin
+                        .state
+                        .store_ref()
+                        .content(&format!("{ns}{suffix}"), None)
+                        .await
+                        .unwrap(),
+                    seed
+                );
+            }
+            for inner in 1..=2 {
+                for suffix in ["note", "consumed"] {
+                    let uri = format!("{ns}1~caller~{pass}~inner~{inner}/{suffix}");
+                    let path = gremlin.state.store_ref().data_uri(&uri).await.unwrap();
+                    assert!(std::path::Path::new(&path).is_file(), "{path}");
+                    assert_eq!(
+                        gremlin.state.store_ref().content(&uri, None).await.unwrap(),
+                        seed
+                    );
+                }
+                let ordinal = (pass - 1) * 2 + inner;
+                let child_id = format!("{}.fanout.{ordinal}.reader", gremlin.id);
+                let child = Gremlin::from(&child_id).unwrap();
+                let snapshot = child.definition_snapshot().unwrap();
+                let expanded = snapshot.to_expanded_json();
+                let inputs = &expanded["stages"][0]["interpolation"]["inputs"];
+                assert_eq!(
+                    inputs["seed"],
+                    "content(\"artifact://drag/{loop_iter@1-0}/seed\")"
+                );
+                assert_eq!(inputs["seed_path"], "artifact://drag/{loop_iter@1-0}/seed");
+                assert_eq!(child.exit_code(), Some(0), "{child_id}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn four_pass_previous_feedback_resumes_at_interrupted_iteration() {
+        let source = r#"# @sequence passes
+```config
+max-iterations: 4
+```
+## @exec feedback
+```config
+inputs.previous: content("artifact://feedback/{loop_iter - 1}")?
+outputs.out: artifact://feedback/{loop_iter}
+```
+```run
+if [ "{previous}" = xx ] && [ ! -f {fixture_root}/interrupted.marker ]; then touch {fixture_root}/interrupted.marker; exit 1; fi
+printf '%s' "{previous}" > {out}
+printf x >> {out}
+printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
+```
+"#;
+        let (sandbox, mut gremlin) = markdown_fixture(source, &[]);
+        assert_stage_failed(gremlin.run(None).await, "feedback");
+        let cursor = gremlin.state.read_field("cursor").unwrap();
+        assert_eq!(cursor["iteration"], 3);
+        let mut resumed = Gremlin::from(gremlin.id.as_str()).unwrap();
+        resumed.definition_path = Some(gremlin.state.state_dir().join("definition.json"));
+        resumed.workdir = gremlin.workdir.take();
+        assert_eq!(resumed.run(None).await.unwrap(), 0);
+        assert_feedback_artifacts(&resumed).await;
+        // Completed iterations must not run again on resume.
+        assert_eq!(
+            std::fs::read_to_string(sandbox.path().join("feedback.trace")).unwrap(),
+            "\nx\nxx\nxxx\n",
+        );
+    }
+
     // --- parallel ---
 
     async_cases! { assert_dispatch;
@@ -2143,11 +2376,11 @@ mod tests {
     async fn create_then_run_end_to_end() {
         let fx = GitSandbox::with_definition(
             r#"{
-                default_model: "cmd/true",
-                stages: [
-                    { name: "solo", type: "exec", options: { cmds: ["true"] } },
-                    { name: "seq", type: "sequence", body: [ { name: "inner", type: "exec", options: { cmds: ["true"] } } ] },
-                ],
+                "default_model": "cmd/true",
+                "stages": [
+                    { "name": "solo", "type": "exec", "options": { "cmds": ["true"] } },
+                    { "name": "seq", "type": "sequence", "body": [ { "name": "inner", "type": "exec", "options": { "cmds": ["true"] } } ] }
+                ]
             }"#,
         );
         if fx.is_skipped() {
@@ -2156,7 +2389,7 @@ mod tests {
         }
 
         let definition =
-            StaticDefinition::from_json5_file(fx.definition_path(), None, None).unwrap();
+            StaticDefinition::from_source_file(fx.definition_path(), None, None).unwrap();
         let mut gremlin = Gremlin::init(
             "gr-e2e",
             fx.definition_path(),

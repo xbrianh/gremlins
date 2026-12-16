@@ -138,7 +138,7 @@ pub(super) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Mischief",
-        description: "Return the gremlins YAML DSL reference. Call with no arguments to get a complete reference for definition files, stage types, artifact URIs, interpolation, bootstrap, land, and stage definitions.",
+        description: "Return the Gremlin Definition Reference for authored Markdown .gremlin.md files. Call with no arguments to get a complete reference for definition files, stage types, artifact URIs, artifact bindings, bootstrap, land, and recipes.",
         fields: &[],
         skills_gated: true,
     },

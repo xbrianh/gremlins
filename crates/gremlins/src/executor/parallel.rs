@@ -186,7 +186,7 @@ fn propagate_selection(
         .state
         .open_blob("definition.json", BlobMode::Read)?
         .read_to_end(&mut bytes)?;
-    let mut snapshot = crate::definition::r#static::yaml::parse_expanded_json(&bytes)
+    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| RunError::Message(e.to_string()))?;
     let root = snapshot
         .as_object_mut()
@@ -438,16 +438,6 @@ pub(crate) async fn run_parallel(
                                 Some(child.state.state_dir().join("definition.json"));
                         }
                         child.init_runtime(None).await?;
-                        child.loop_iter = child
-                            .state
-                            .read_field("parallel_loop_iter")
-                            .and_then(|value| value.as_str().map(str::to_owned))
-                            .filter(|iteration| !iteration.is_empty())
-                            .ok_or_else(|| {
-                                RunError::Message(format!(
-                                    "child {child_id} has missing or invalid parallel_loop_iter"
-                                ))
-                            })?;
                         if child
                             .state
                             .read_field("cursor")
@@ -491,7 +481,6 @@ pub(crate) async fn run_parallel(
                     let admission = serde_json::json!({
                         "parallel_admitted": seed.is_none(),
                         "model_stage_prefix": prefix,
-                        "parallel_loop_iter": child.loop_iter,
                     });
                     child
                         .state

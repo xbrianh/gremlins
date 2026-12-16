@@ -5,6 +5,9 @@ pub enum SchemaError {
     #[error("{0}")]
     Generic(String),
 
+    #[error("unknown key {key:?} in {location}")]
+    UnknownKey { key: String, location: String },
+
     #[error("include cycle detected: {0}")]
     IncludeCycle(String),
 
@@ -41,7 +44,7 @@ pub enum SchemaError {
     #[error("stage {stage}: key {key:?} declared in both outputs: and inputs: — a stage cannot both produce and consume the same key")]
     DuplicateStageKey { stage: String, key: String },
 
-    #[error("stage {stage}: artifact {uri:?} is consumed via interpolation but never produced by any prior stage's outputs, bootstrap bind_artifact, or cli_out")]
+    #[error("stage {stage}: artifact {uri:?} is consumed via interpolation but never produced by any prior stage's outputs, bootstrap bind, or cli_out")]
     UnresolvedArtifactConsumer { stage: String, uri: String },
 
     #[error("gremlin definition is missing 'default_model' — every definition must declare one")]
@@ -51,10 +54,10 @@ pub enum SchemaError {
     DefinitionFileNotFound { path: String },
 
     #[error("JSON parse error in {label}: {msg}")]
-    YamlParse { label: String, msg: String },
+    JsonParse { label: String, msg: String },
 
     #[error("expected a JSON mapping in {label}, got {got}")]
-    YamlNotMapping { label: String, got: String },
+    JsonNotMapping { label: String, got: String },
 }
 
 impl From<std::io::Error> for SchemaError {
@@ -65,16 +68,7 @@ impl From<std::io::Error> for SchemaError {
 
 impl From<serde_json::Error> for SchemaError {
     fn from(e: serde_json::Error) -> Self {
-        SchemaError::YamlParse {
-            label: "json".to_string(),
-            msg: e.to_string(),
-        }
-    }
-}
-
-impl From<json5::Error> for SchemaError {
-    fn from(e: json5::Error) -> Self {
-        SchemaError::YamlParse {
+        SchemaError::JsonParse {
             label: "json".to_string(),
             msg: e.to_string(),
         }

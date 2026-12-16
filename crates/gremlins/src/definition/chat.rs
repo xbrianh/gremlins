@@ -1,7 +1,7 @@
 //! A [`ChatDefinition`] implementing [`GremlinDefinition`] for the
 //! persistent chat-session gremlin.
 //!
-//! Unlike [`StaticDefinition`], this is not a cursor over a YAML stage list —
+//! Unlike [`StaticDefinition`], this is not a cursor over a static stage list —
 //! it is a stage *factory*. Each call to [`next_stage`] consumes a pending
 //! operator prompt (set by the supervisor via [`set_pending`]) and builds an
 //! [`ExecutorStage::Agent`] on demand, named `chat-NNNN` (4-digit zero-padded
@@ -158,6 +158,7 @@ impl GremlinDefinition for ChatDefinition {
             cmds: Vec::new(),
             launch_cmds: Vec::new(),
             cli_out: std::collections::HashMap::new(),
+            bind: std::collections::HashMap::new(),
             env: String::new(),
             source: None,
         });
@@ -176,7 +177,7 @@ impl GremlinDefinition for ChatDefinition {
         self.turn == 0
     }
 
-    /// Always `false` — chat definitions never trigger the YAML-loading path
+    /// Always `false` — chat definitions never trigger the definition-loading path
     /// in [`init_runtime`].
     fn is_stub(&self) -> bool {
         false

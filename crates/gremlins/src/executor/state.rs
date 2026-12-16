@@ -184,9 +184,9 @@ fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
         .write(true)
         .open(&tmp)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    crate::core::durable::sync(&file)?;
     std::fs::rename(&tmp, path)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
     Ok(())
 }
 
@@ -2860,12 +2860,12 @@ pub fn default_for(name: &str) -> Option<Value> {
         | "child_key" => Value::String(String::new()),
         "definition_args" => Value::Array(Vec::new()),
         "stage_inputs" | "metadata" => Value::Object(Map::new()),
-        "pid" | "exit_code" => Value::Null,
+        "pid" | "pid_recorded_at" | "exit_code" => Value::Null,
         _ => return None,
     })
 }
 
-pub fn field_names() -> [&'static str; 18] {
+pub fn field_names() -> [&'static str; 19] {
     [
         "attempt",
         "kind",
@@ -2880,6 +2880,7 @@ pub fn field_names() -> [&'static str; 18] {
         "definition_path",
         "stage",
         "pid",
+        "pid_recorded_at",
         "stage_inputs",
         "metadata",
         "group_name",

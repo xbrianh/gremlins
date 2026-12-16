@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gremlins::definition::r#static::loader::{fill_names, StageEntry};
+use gremlins::definition::r#static::summarize_definition;
 
 /// Maximum bytes for the entire pre-fetch block.
 const MAX_BLOCK_BYTES: usize = 2000;
@@ -246,48 +246,15 @@ fn prefetch_definitions(text: &str, project_root: &str, deadline: Instant) -> Op
         if Instant::now() >= deadline {
             break;
         }
-        let raw = match std::fs::read_to_string(path) {
-            Ok(r) => r,
+        let summary = match summarize_definition(path) {
+            Ok(summary) => summary,
             Err(_) => continue,
         };
-        let parsed: serde_json::Value = match json5::from_str(&raw) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        // Build StageEntry list from the raw JSON, then apply the canonical
-        // naming/expansion rules via fill_names so unnamed stages get their
-        // auto-generated names (e.g. "exec", "exec-2") and duplicates are
-        // disambiguated.
-        let mut entries: Vec<StageEntry> = parsed
-            .get("stages")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|s| StageEntry {
-                        name: s.get("name").and_then(|n| n.as_str()).map(String::from),
-                        auto_name: s.get("type").and_then(|n| n.as_str()).map(String::from),
-                        stage_type: s.get("type").and_then(|n| n.as_str()).map(String::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if entries.is_empty() {
+        if summary.stages.is_empty() {
             continue;
         }
 
-        if fill_names(&mut entries).is_err() {
-            continue;
-        }
-
-        let stage_list: Vec<String> = entries.iter().filter_map(|e| e.name.clone()).collect();
-
-        if stage_list.is_empty() {
-            continue;
-        }
-
-        let stage_list = stage_list.join(" → ");
+        let stage_list = summary.stages.join(" → ");
         lines.push(format!("{name}: {stage_list}"));
     }
 
@@ -453,6 +420,30 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let result = prefetch_context("just some random text here", "/tmp", deadline);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn mentioned_definition_expands_flattened_recipe_even_when_disabled() {
+        let sandbox = SandboxGuard::new();
+        let project = sandbox.path().join("project");
+        let overlay = project.join(".gremlins");
+        std::fs::create_dir_all(overlay.join("stages")).unwrap();
+        std::fs::write(
+            overlay.join("local.gremlin.md"),
+            "---\ndescription: Local work\ndisable-model-invocation: true\n---\n# @use verify\n```config\ndefinition: check\n```\n# @exec finish\n```run\necho done\n```\n",
+        )
+        .unwrap();
+        std::fs::write(
+            overlay.join("stages/check.gremlin.md"),
+            "---\ndescription: Check work\nflatten-into-parent: true\n---\n# @exec format\n```run\necho format\n```\n# @exec test\n```run\necho test\n```\n",
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        assert_eq!(
+            prefetch_context("please run local", project.to_str().unwrap(), deadline),
+            "## Pre-fetched context\n\n### Definitions\nlocal: verify → test → finish\n"
+        );
     }
 
     #[test]

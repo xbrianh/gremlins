@@ -1,4 +1,5 @@
 pub mod discovery;
+pub(crate) mod durable;
 pub(crate) mod entropy;
 pub mod env_file;
 pub(crate) mod paths;

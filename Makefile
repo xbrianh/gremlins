@@ -17,8 +17,14 @@ CARGO_HOME = $(shell pwd)/.cargo-home
 # --workspace (not a -p list) so new crates can never be silently skipped.
 test: test-rust test-overlay-tools
 
+# nextest runs each test in its own process, so tests that hold the process-wide
+# environment lock do not queue behind each other.
 test-rust:
-	cargo test -q --workspace --all-features
+	@command -v cargo-nextest >/dev/null 2>&1 || { \
+		echo "error: cargo-nextest is required; install it with 'brew install cargo-nextest' or see https://nexte.st/docs/installation/." >&2; \
+		exit 1; \
+	}
+	cargo nextest run --workspace --all-features --cargo-quiet --show-progress none --status-level fail --no-fail-fast
 
 test-drag:
 	cargo test -q -p drag

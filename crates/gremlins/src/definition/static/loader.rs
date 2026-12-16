@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::artifacts::loop_refs::LOOP_REFERENCE_RE;
 use crate::schemas::error::SchemaError;
+
+use super::error::StageError;
 
 /// A flattened stage descriptor used for name-filling.
 pub struct StageEntry {
@@ -13,6 +16,7 @@ pub struct StageEntry {
 pub(crate) struct StageNode {
     pub name: String,
     pub stage_type: String,
+    pub is_loop: bool,
     pub outputs_map: HashMap<String, String>,
     pub interpolation_map: HashMap<String, String>,
     pub skip_if_exists: String,
@@ -103,7 +107,7 @@ pub fn fill_names(stages: &mut [StageEntry]) -> Result<(), SchemaError> {
 pub(crate) fn check_duplicate_producers(
     stages: &[StageNode],
     extra_out: &HashMap<String, String>,
-) -> Result<(), SchemaError> {
+) -> Result<(), StageError> {
     let mut seen: HashMap<String, (String, String)> = HashMap::new();
 
     for (key, uri_str) in extra_out {
@@ -118,7 +122,8 @@ pub(crate) fn check_duplicate_producers(
             return Err(SchemaError::Generic(format!(
                 "duplicate artifact producer: stage '{}' and stage '{}' both produce '{}'",
                 prev_name, "bootstrap", clean_uri
-            )));
+            ))
+            .into());
         }
         seen.insert(clean_uri, ("bootstrap".to_string(), uri_str.clone()));
     }
@@ -139,10 +144,11 @@ pub(crate) fn check_duplicate_producers(
                 }
                 let clean_uri = uri_str.clone();
                 if let Some((prev_name, _)) = seen.get(&clean_uri) {
-                    return Err(SchemaError::Generic(format!(
+                    return Err(StageError::from(SchemaError::Generic(format!(
                         "duplicate artifact producer: stage '{}' and stage '{}' both produce '{}'",
                         prev_name, stage.name, clean_uri
-                    )));
+                    )))
+                    .in_stage(&stage.name));
                 }
                 seen.insert(clean_uri, (stage.name.clone(), uri_str.clone()));
             }
@@ -154,7 +160,8 @@ pub(crate) fn check_duplicate_producers(
         // a seen map.
         for child in &stage.body {
             let child_slice = std::slice::from_ref(child);
-            check_duplicate_producers(child_slice, &HashMap::new())?;
+            check_duplicate_producers(child_slice, &HashMap::new())
+                .map_err(|error| error.in_stage(&stage.name))?;
         }
     }
 
@@ -193,37 +200,25 @@ fn extract_artifact_uris(raw: &str) -> Vec<(String, bool)> {
 /// Validate that every artifact:// URI consumed via interpolation has been
 /// produced by a prior stage's outputs or by bootstrap.
 ///
-/// Bootstrap-produced URIs come from `launch_cmds` (parsed gremlins:bind_artifact
-/// calls) and `cli_out` values.  `artifact://base_sha` and `artifact://base_ref`
-/// are always available.
+/// Bootstrap-produced URIs come from `bind` and `cli_out` values.
 #[cfg(test)]
 pub(crate) fn check_unresolved_consumers(
     stages: &[StageNode],
-    launch_cmds: &[String],
+    bind: &HashMap<String, String>,
     cli_out: &HashMap<String, String>,
-) -> Result<(), SchemaError> {
-    check_unresolved_consumers_with_inputs(stages, launch_cmds, cli_out, &[])
+) -> Result<(), StageError> {
+    check_unresolved_consumers_with_inputs(stages, bind, cli_out, &[])
 }
 
 pub(crate) fn check_unresolved_consumers_with_inputs(
     stages: &[StageNode],
-    launch_cmds: &[String],
+    bind: &HashMap<String, String>,
     cli_out: &HashMap<String, String>,
     inherited_inputs: &[String],
-) -> Result<(), SchemaError> {
+) -> Result<(), StageError> {
     let mut produced: HashSet<String> = inherited_inputs.iter().cloned().collect();
 
-    // Parse launch_cmds for gremlins:bind_artifact(...) — any argument
-    // position, quoted or unquoted (2-arg and legacy 3-arg forms).
-    let bind_call_re = regex::Regex::new(r#"gremlins:bind_artifact\(([^)]*)\)"#).unwrap();
-    let uri_re = regex::Regex::new(r#"artifact://[^\s"',)]+"#).unwrap();
-    for cmd in launch_cmds {
-        for caps in bind_call_re.captures_iter(cmd) {
-            for m in uri_re.find_iter(&caps[1]) {
-                produced.insert(m.as_str().to_string());
-            }
-        }
-    }
+    produced.extend(bind.values().cloned());
 
     // cli_out values are artifact URIs
     for uri in cli_out.values() {
@@ -232,15 +227,69 @@ pub(crate) fn check_unresolved_consumers_with_inputs(
         }
     }
 
-    check_consumers_inner(stages, &mut produced, false)?;
+    produced = produced
+        .into_iter()
+        .filter_map(|uri| canonical_artifact(&uri, &[]))
+        .collect();
+    check_consumers_inner(
+        stages,
+        &mut produced,
+        false,
+        &[],
+        &[],
+        !inherited_inputs.is_empty(),
+    )?;
     Ok(())
+}
+
+/// Symbolic scope keys retain loop identity, not the reference's relative depth.
+pub(super) fn canonical_artifact(uri: &str, loops: &[Vec<usize>]) -> Option<String> {
+    let mut result = String::new();
+    let mut end = 0;
+    for caps in LOOP_REFERENCE_RE.captures_iter(uri) {
+        let matched = caps.get(0)?;
+        result.push_str(&uri[end..matched.start()]);
+        let depth = caps
+            .get(1)
+            .map_or(Some(0), |v| v.as_str().parse::<usize>().ok())?;
+        let offset = caps
+            .get(2)
+            .map_or(Some(0), |v| v.as_str().parse::<u64>().ok())?;
+        if depth == loops.len() && offset == 0 {
+            // A caller outside all loops keeps the root scope even when its
+            // setting lands inside one or more recipe loops.
+            result.push('1');
+        } else {
+            let selected = loops.len().checked_sub(depth.checked_add(1)?)?;
+            let identity = loops[selected]
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            result.push_str(&format!("{{loop:{identity}-{offset}}}"));
+        }
+        end = matched.end();
+    }
+    result.push_str(&uri[end..]);
+    Some(result)
+}
+
+fn references_enclosing_scope(uri: &str, loop_count: usize) -> bool {
+    LOOP_REFERENCE_RE.captures_iter(uri).any(|caps| {
+        caps.get(1)
+            .map_or(Some(0), |v| v.as_str().parse::<usize>().ok())
+            .is_none_or(|depth| depth >= loop_count)
+    })
 }
 
 fn check_consumers_inner(
     stages: &[StageNode],
     produced: &mut HashSet<String>,
     is_parallel_child: bool,
-) -> Result<(), SchemaError> {
+    path: &[usize],
+    loops: &[Vec<usize>],
+    inherited: bool,
+) -> Result<(), StageError> {
     let base_produced = if is_parallel_child {
         // Each parallel child sees only the pre-parallel produced set
         produced.clone()
@@ -248,7 +297,13 @@ fn check_consumers_inner(
         HashSet::new() // unused — sequential children share produced
     };
 
-    for stage in stages {
+    for (index, stage) in stages.iter().enumerate() {
+        let mut stage_path = path.to_vec();
+        stage_path.push(index);
+        let mut child_loops = loops.to_vec();
+        if stage.is_loop {
+            child_loops.push(stage_path.clone());
+        }
         let check_set = if is_parallel_child {
             &base_produced
         } else {
@@ -261,11 +316,20 @@ fn check_consumers_inner(
                 if optional {
                     continue;
                 }
-                if !check_set.contains(&uri) {
-                    return Err(SchemaError::UnresolvedArtifactConsumer {
+                let canonical = canonical_artifact(&uri, loops);
+                if inherited && references_enclosing_scope(&uri, loops.len()) {
+                    // A child snapshot omits its enclosing runtime loops.
+                    continue;
+                }
+                if canonical
+                    .as_ref()
+                    .is_none_or(|uri| !check_set.contains(uri))
+                {
+                    return Err(StageError::from(SchemaError::UnresolvedArtifactConsumer {
                         stage: stage.name.clone(),
                         uri,
-                    });
+                    })
+                    .in_stage(&stage.name));
                 }
             }
         }
@@ -293,7 +357,9 @@ fn check_consumers_inner(
 
         // Add to the shared produced set (needed for sequential siblings)
         for uri in &stage_outputs {
-            produced.insert(uri.clone());
+            if let Some(uri) = canonical_artifact(uri, loops) {
+                produced.insert(uri);
+            }
         }
 
         // Recurse into body children.
@@ -307,9 +373,19 @@ fn check_consumers_inner(
             if is_parallel_child {
                 let mut child_produced = base_produced.clone();
                 for uri in &stage_outputs {
-                    child_produced.insert(uri.clone());
+                    if let Some(uri) = canonical_artifact(uri, loops) {
+                        child_produced.insert(uri);
+                    }
                 }
-                check_consumers_inner(&stage.body, &mut child_produced, is_parallel)?;
+                check_consumers_inner(
+                    &stage.body,
+                    &mut child_produced,
+                    is_parallel,
+                    &stage_path,
+                    &child_loops,
+                    inherited,
+                )
+                .map_err(|error| error.in_stage(&stage.name))?;
                 // Propagate outputs discovered in the child subtree up to parent.
                 for uri in &child_produced {
                     if !base_produced.contains(uri) {
@@ -317,7 +393,15 @@ fn check_consumers_inner(
                     }
                 }
             } else {
-                check_consumers_inner(&stage.body, produced, is_parallel)?;
+                check_consumers_inner(
+                    &stage.body,
+                    produced,
+                    is_parallel,
+                    &stage_path,
+                    &child_loops,
+                    inherited,
+                )
+                .map_err(|error| error.in_stage(&stage.name))?;
             }
         }
     }
@@ -370,12 +454,34 @@ mod tests {
         assert_eq!(stages[0].name.as_deref(), Some("custom"));
     }
 
+    #[test]
+    fn nested_loop_consumes_outer_identity() {
+        let producer = stage_with_bind(
+            "produce",
+            "exec",
+            HashMap::from([("out".into(), "artifact://{loop_iter}/x".into())]),
+        );
+        let consumer = stage_with_interp(
+            "consume",
+            "exec",
+            HashMap::from([("in".into(), "artifact://{loop_iter@1-0}/x".into())]),
+        );
+        let mut inner = stage_node("inner", "sequence");
+        inner.is_loop = true;
+        inner.body = vec![consumer];
+        let mut outer = stage_node("outer", "sequence");
+        outer.is_loop = true;
+        outer.body = vec![producer, inner];
+        check_unresolved_consumers(&[outer], &HashMap::new(), &HashMap::new()).unwrap();
+    }
+
     // --- StageNode helpers ---
 
     fn stage_node(name: &str, stage_type: &str) -> StageNode {
         StageNode {
             name: name.to_string(),
             stage_type: stage_type.to_string(),
+            is_loop: false,
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
@@ -478,6 +584,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -505,6 +612,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -627,7 +735,7 @@ mod tests {
                 )]),
             ),
         ];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -640,7 +748,8 @@ mod tests {
                 r#"content("artifact://diff.txt")"#.to_string(),
             )]),
         )];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://diff.txt"),
@@ -659,23 +768,7 @@ mod tests {
                 r#"content("artifact://diff.txt")?"#.to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
-    }
-
-    #[test]
-    fn test_unresolved_launch_cmds_2arg_form() {
-        // 2-arg form: (uri, source_key)
-        let launch_cmds =
-            vec!["gremlins:bind_artifact(\"artifact://session/plan.md\", plan)".to_string()];
-        let stages = vec![stage_with_interp(
-            "consumer",
-            "agent",
-            HashMap::from([(
-                "plan".to_string(),
-                r#"content("artifact://session/plan.md")"#.to_string(),
-            )]),
-        )];
-        check_unresolved_consumers(&stages, &launch_cmds, &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -690,7 +783,8 @@ mod tests {
                 r#"content("artifact://base_sha")"#.to_string(),
             )]),
         )];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://base_sha"),
@@ -714,6 +808,7 @@ mod tests {
                 outputs_map: HashMap::new(),
                 interpolation_map: HashMap::new(),
                 skip_if_exists: String::new(),
+                is_loop: false,
                 body: vec![
                     stage_with_bind(
                         "c1",
@@ -732,7 +827,8 @@ mod tests {
                 ],
             },
         ];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://c1-out.txt"),
@@ -749,6 +845,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -762,12 +859,14 @@ mod tests {
                     outputs_map: HashMap::new(),
                     interpolation_map: HashMap::new(),
                     skip_if_exists: String::new(),
+                    is_loop: false,
                     body: vec![StageNode {
                         name: "nested-par".to_string(),
                         stage_type: "parallel".to_string(),
                         outputs_map: HashMap::new(),
                         interpolation_map: HashMap::new(),
                         skip_if_exists: String::new(),
+                        is_loop: false,
                         body: vec![stage_with_interp(
                             "nc1",
                             "agent",
@@ -780,7 +879,8 @@ mod tests {
                 },
             ],
         }];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://c1-out.txt"),
@@ -797,6 +897,7 @@ mod tests {
             outputs_map: HashMap::new(),
             interpolation_map: HashMap::new(),
             skip_if_exists: String::new(),
+            is_loop: false,
             body: vec![
                 stage_with_bind(
                     "c1",
@@ -813,7 +914,7 @@ mod tests {
                 ),
             ],
         }];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -827,7 +928,7 @@ mod tests {
                 r#"content("artifact://plan.md")"#.to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &[], &cli_out).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &cli_out).unwrap();
     }
 
     #[test]
@@ -840,7 +941,7 @@ mod tests {
                 "artifact://instructions.md?".to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -859,6 +960,7 @@ mod tests {
                 outputs_map: HashMap::new(),
                 interpolation_map: HashMap::new(),
                 skip_if_exists: String::new(),
+                is_loop: false,
                 body: vec![stage_with_bind(
                     "c1",
                     "agent",
@@ -877,7 +979,7 @@ mod tests {
                 )]),
             ),
         ];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -892,6 +994,7 @@ mod tests {
                 outputs_map: HashMap::new(),
                 interpolation_map: HashMap::new(),
                 skip_if_exists: String::new(),
+                is_loop: false,
                 body: vec![
                     StageNode {
                         name: "seq".to_string(),
@@ -899,6 +1002,7 @@ mod tests {
                         outputs_map: HashMap::new(),
                         interpolation_map: HashMap::new(),
                         skip_if_exists: String::new(),
+                        is_loop: false,
                         body: vec![stage_with_bind(
                             "nested-agent",
                             "agent",
@@ -924,7 +1028,7 @@ mod tests {
                 )]),
             ),
         ];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -937,7 +1041,8 @@ mod tests {
                 "artifact://instructions.md".to_string(),
             )]),
         )];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("artifact://instructions.md"));
     }
 }

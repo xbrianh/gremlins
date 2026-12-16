@@ -52,7 +52,7 @@ fn agent(name: &str) -> Value {
 fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
-    let source = project.join(".gremlins/dispatch.json5");
+    let source = project.join(".gremlins/dispatch.json");
     // Resume must use the persisted program, never this source.
     fs::write(&source, "not a definition").unwrap();
     let dir = sandbox.join(format!("state/{ID}-0001"));
@@ -60,7 +60,6 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
     fs::write(
         dir.join("definition.json"),
         serde_json::to_vec(&json!({
-            "__gremlins_expanded__": true,
             "default_model": "openai/old-default",
             "default_task_models": {"Scout": "openai/old-default-scout", "Implement": "openai/old-default-implement"},
             "stages": [stage]

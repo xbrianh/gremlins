@@ -12,7 +12,7 @@ parallelism and ensures consistent flags.
 | `make build` | `cargo build` (debug build). | Quick compile check. |
 | `make release` | `cargo build --release` (optimized build). | Production builds. |
 | `make test` | All workspace crates with all features, plus bats tests in `.gremlins/bin/tests/`. | Before commit / PR. |
-| `make test-rust` | `cargo test -q --workspace --all-features`. | Rust tests only. |
+| `make test-rust` | `cargo nextest run --workspace --all-features`. | Rust tests only. |
 | `make check` | `fmt-check` + `clippy` + `cargo check`. | Before commit. |
 | `make autoformat` | `cargo fmt --all` + `cargo clippy --fix`. | After messy edits. |
 | `make fmt` | `cargo fmt --all`. | Format only. |

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ProcResult, ShellResult};
@@ -183,11 +184,14 @@ pub async fn prepare_exec(
         let k = vars::substitute_vars(raw_key, &str_opts, &interpolation_map, framework_subs);
         let optional = k.ends_with('?');
         let key = k.trim_end_matches('?').to_string();
-        let mut uri_str =
+        let uri_str =
             vars::substitute_vars(raw_uri_str, &str_opts, &interpolation_map, framework_subs);
-        if !loop_iter.is_empty() {
-            uri_str = uri_str.replace("{loop_iter}", loop_iter);
-        }
+        let uri_str = replace_loop_references(&uri_str, loop_iter).ok_or_else(|| {
+            ExecError::Generic {
+                name: name.clone(),
+                detail: format!("output {key:?}: loop reference in {uri_str:?} has no pass in scope {loop_iter:?}"),
+            }
+        })?;
         let uri = Uri::parse(&uri_str).map_err(|e| ExecError::Generic {
             name: name.clone(),
             detail: e.to_string(),
@@ -454,6 +458,35 @@ mod tests {
         let state_file = artifact_dir.parent().unwrap().join("state.json");
         std::fs::write(&state_file, "{}").unwrap();
         FileSystemStateStore::from_path(state_file.parent().unwrap().to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn test_prepare_shared_loop_references_in_bind_uri() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let artifact_dir = tmp.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        let store = make_state_store(&artifact_dir);
+        let mut exec = Exec {
+            name: "loop-output".to_string(),
+            options: HashMap::from([("cmds".to_string(), serde_json::json!(["cat {out}"]))]),
+            interpolation_map: HashMap::new(),
+            outputs_map: HashMap::new(),
+        };
+        for (reference, expected) in [
+            ("{loop_iter@0-0}", "1~outer~3~inner~2"),
+            ("{loop_iter@1-0}", "1~outer~3"),
+        ] {
+            exec.outputs_map =
+                HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
+            let prepared =
+                prepare_exec(&exec, &store, &store, "1~outer~3~inner~2", &HashMap::new())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                prepared.output_uris[0].1,
+                format!("artifact://{expected}/out.txt")
+            );
+        }
     }
 
     #[tokio::test]

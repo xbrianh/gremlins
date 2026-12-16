@@ -30,7 +30,7 @@ recommendations.
 - **Aggregate usage from logs**: Search for all `"type":"turn_stats"` lines across stages and
   sum their per-turn `stats` deltas to cross-check against `state.json` totals.
   Note gaps rather than assuming these logs cover every turn.
-- **Definition**: Read the `.gremlins/<name>.yaml` definition file. Map it out: stage types, prompts
+- **Definition**: Read the `.gremlins/<name>.gremlin.md` Markdown definition file. Map it out: stage types, prompts
   (full text of referenced `.md` files), artifact wiring, bootstrap commands, land commands.
 
 Telemetry and diagnostic lines are not guaranteed to be available. For a completed

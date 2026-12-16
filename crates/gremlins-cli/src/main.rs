@@ -53,7 +53,7 @@ fn model_help() -> String {
     let providers = gremlins::clients::provider_names()
         .collect::<Vec<_>>()
         .join(", ");
-    format!("Model spec supplying `default_model` only when the definition YAML has none. Providers: {providers}.")
+    format!("Model spec supplying `default_model` only when the definition has none. Providers: {providers}.")
 }
 
 #[derive(Subcommand)]
@@ -131,7 +131,7 @@ enum Cmds {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Re-snapshot a gremlin's definition from its source .json5 file.
+    /// Re-snapshot a gremlin's definition from its .gremlin.md or expanded .json file.
     Snapshot {
         /// Gremlin id whose definition snapshot to refresh.
         id: String,
@@ -231,7 +231,7 @@ enum Cmds {
         /// Gremlin id whose land block to run.
         id: String,
     },
-    /// Expand a modular definition into a self-contained YAML monolith.
+    /// Bundle a Markdown or expanded JSON definition into self-contained JSON.
     Bundle {
         /// Gremlin definition: a bare name (resolved under .gremlins/) or a path.
         definition: String,
@@ -874,7 +874,7 @@ async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<()
 // snapshot
 // ---------------------------------------------------------------------------
 
-/// Re-snapshot a gremlin's definition from its source `.json5` file.
+/// Re-snapshot a gremlin's definition from its `.gremlin.md` or expanded `.json` file.
 ///
 /// Useful after editing a pipeline definition: `resume` loads the hermetic
 /// `definition.json` snapshot, so a stale snapshot would replay the old
@@ -1683,6 +1683,8 @@ fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
 /// to create and run the gremlin.
 struct PreparedLaunch {
     definition: String,
+    definition_path: PathBuf,
+    built_definition: StaticDefinition,
     resolved_args: Vec<String>,
     project_root: PathBuf,
     model_override: Option<String>,
@@ -1719,7 +1721,7 @@ async fn prepare_launch(
     let default_model = config::global_config()
         .ok()
         .and_then(|c| c.default_model().map(String::from));
-    let gremlin_def = StaticDefinition::from_json5_file(
+    let gremlin_def = StaticDefinition::from_source_file(
         &definition_path,
         model_override.as_deref(),
         default_model.as_deref(),
@@ -1728,7 +1730,7 @@ async fn prepare_launch(
 
     // Resolve `filepath`-typed bootstrap sources to absolute paths so the
     // daemon can bind them regardless of its own working directory. The
-    // precedence mirrors `gremlins::executor::bootstrap::bind_artifact`: the
+    // precedence mirrors `gremlins::executor::bootstrap::bind_argument`: the
     // invoking cwd wins, then `project_root`.
     let resolved_args = match &gremlin_def.bootstrap.source {
         Some(source) => {
@@ -1766,6 +1768,8 @@ async fn prepare_launch(
 
     Ok(PreparedLaunch {
         definition: definition.to_string(),
+        definition_path,
+        built_definition: gremlin_def,
         resolved_args,
         project_root,
         model_override: model_override_str,
@@ -1807,9 +1811,20 @@ async fn validate(
     cli_model: Option<String>,
 ) -> Result<(), String> {
     let prepared = prepare_launch(definition, raw_args, cli_model).await?;
+    {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(prepared.built_definition.stage_tree().as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("cannot print stage tree: {error}"))?;
+    }
+    for warning in prepared.built_definition.warnings() {
+        eprintln!("warning: {warning}");
+    }
     eprintln!(
         "valid: {} (root: {})",
-        prepared.definition,
+        prepared.definition_path.display(),
         prepared.project_root.display()
     );
     Ok(())
@@ -1818,7 +1833,7 @@ async fn validate(
 /// Rewrite `--key value` args so that `filepath`-typed bootstrap sources carry
 /// absolute paths. Other args pass through verbatim, in order.
 ///
-/// Resolution precedence mirrors `gremlins::executor::bootstrap::bind_artifact`:
+/// Resolution precedence mirrors `gremlins::executor::bootstrap::bind_argument`:
 /// an already-absolute path is kept as-is; otherwise the value is rooted at
 /// `cwd` when that names an existing file, then at `project_root` when that
 /// names an existing file. Values that resolve to no existing file are left
@@ -1853,7 +1868,7 @@ fn resolve_filepath_args(
 }
 
 /// Resolve one `filepath` source value to an absolute path, mirroring
-/// `bind_artifact`'s cwd-first, then `project_root` precedence. A relative
+/// `bind_argument`'s cwd-first, then `project_root` precedence. A relative
 /// `project_root` is anchored to `cwd` before joining so the resulting path is
 /// absolute even when `GREMLINS_PROJECT_ROOT` (or an equivalent override) is
 /// relative.
@@ -2585,7 +2600,6 @@ mod tests {
 
     fn land_definition_fixture(with_land: bool) -> Vec<u8> {
         let mut definition = serde_json::json!({
-            "__gremlins_expanded__": true,
             "name": "land-test",
             "default_model": "openai/gpt-4",
             "stages": []
@@ -2631,7 +2645,7 @@ mod tests {
             .unwrap();
             Gremlin::init(
                 "land-test",
-                &self.root.path().join("land-test.yaml"),
+                &self.root.path().join("land-test.json"),
                 &definition,
                 &HashMap::new(),
                 None,

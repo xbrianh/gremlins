@@ -108,7 +108,6 @@ fn following() -> App {
     let mut app = runs();
     let definition = StaticDefinition::deserialize_owned(
         &serde_json::to_vec(&serde_json::json!({
-            "__gremlins_expanded__": true,
             "name": "pipeline", "default_model": "cmd/true",
             "stages": [
                 {"name": "first", "type": "exec", "options": {"cmds": ["true"]}},

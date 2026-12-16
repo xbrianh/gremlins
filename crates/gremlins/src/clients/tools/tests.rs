@@ -1308,7 +1308,7 @@ async fn mischief_invoke_allowed_when_skills_available() {
     };
     let out = invoke("tool-test-id", "Mischief", &c, "{}").await;
     assert!(
-        out.starts_with("# Gremlins JSON5 DSL Reference"),
+        out.starts_with("# Gremlin Definition Reference"),
         "chat Mischief must succeed, got: {out}"
     );
 }

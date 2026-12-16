@@ -350,15 +350,15 @@ fn publish_sync(
         let destination = if is_file_artifact(&source) {
             let path = staging.path().join(index.to_string());
             std::fs::copy(&source, &path)?;
-            File::open(&path)?.sync_all()?;
+            crate::core::durable::sync(&File::open(&path)?)?;
             path.to_string_lossy().into_owned()
         } else {
             source.clone()
         };
         staged.push((key, source, destination));
     }
-    File::open(staging.path())?.sync_all()?;
-    File::open(store.artifact_dir())?.sync_all()?;
+    crate::core::durable::sync(&File::open(staging.path())?)?;
+    crate::core::durable::sync(&File::open(store.artifact_dir())?)?;
     check_cancel(lease, &cancellation)?;
 
     // Copy and sync even potentially colliding outputs before locking. This may

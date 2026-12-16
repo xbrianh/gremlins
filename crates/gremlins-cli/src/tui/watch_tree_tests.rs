@@ -9,7 +9,7 @@ type TestArea = LiveArea<TestBackend>;
 
 fn definition_bytes() -> Vec<u8> {
     serde_json::to_vec(&json!({
-        "__gremlins_expanded__": true, "name":"saved", "default_model":"cmd/true",
+        "name":"saved", "default_model":"cmd/true",
         "stages":[
             {"name":"inspect", "type":"sequence", "body":[
                 {"name":"plan", "type":"exec", "options":{"cmds":["true"]}},

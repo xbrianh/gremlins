@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::schemas::error::SchemaError;
 
 const VALID_SOURCE_TYPES: [&str; 2] = ["filepath", "string"];
-const BOOTSTRAP_KEYS: [&str; 5] = ["source", "launch_cmds", "cmds", "cli_out", "env"];
+const BOOTSTRAP_KEYS: [&str; 6] = ["source", "launch_cmds", "cmds", "cli_out", "bind", "env"];
 
 #[derive(Debug, Clone)]
 pub struct InputSource {
@@ -91,6 +91,15 @@ impl InputSources {
                     name: key.to_string(),
                     msg: format!("expected a mapping, got {:?}", entry_val),
                 })?;
+
+            for field in entry_map.keys() {
+                if !["type", "optional", "default"].contains(&field.as_str()) {
+                    return Err(SchemaError::UnknownKey {
+                        key: field.clone(),
+                        location: format!("bootstrap.source.{key}"),
+                    });
+                }
+            }
 
             let type_raw = entry_map
                 .get("type")
@@ -232,6 +241,7 @@ pub struct Bootstrap {
     pub launch_cmds: Vec<String>,
     pub cmds: Vec<String>,
     pub cli_out: HashMap<String, String>,
+    pub bind: HashMap<String, String>,
     pub env: String,
 }
 
@@ -242,15 +252,9 @@ impl Bootstrap {
             Some(v) => {
                 let mapping = v.as_object().ok_or_else(|| {
                     SchemaError::Generic(
-                        "'bootstrap' must be a mapping with optional source:/launch_cmds:/cmds:/cli_out:/env:".to_string(),
+                        "'bootstrap' must be a mapping with optional source:/launch_cmds:/cmds:/cli_out:/bind:/env:".to_string(),
                     )
                 })?;
-
-                if mapping.contains_key("out") {
-                    return Err(SchemaError::Generic(
-                        "'bootstrap.out' is not valid; use 'cli_out'".to_string(),
-                    ));
-                }
 
                 let unknown: Vec<String> = mapping
                     .keys()
@@ -297,6 +301,8 @@ impl Bootstrap {
                     .transpose()?
                     .unwrap_or_default();
 
+                let bind = string_map(mapping.get("bind"), "bootstrap.bind")?;
+
                 let env = match mapping.get("env") {
                     Some(v) => {
                         let s = v.as_str().ok_or_else(|| {
@@ -312,11 +318,32 @@ impl Bootstrap {
                     launch_cmds: string_list(mapping.get("launch_cmds"), "bootstrap.launch_cmds")?,
                     cmds: string_list(mapping.get("cmds"), "bootstrap.cmds")?,
                     cli_out,
+                    bind,
                     env,
                 })
             }
         }
     }
+}
+
+fn string_map(
+    raw: Option<&serde_json::Value>,
+    label: &str,
+) -> Result<HashMap<String, String>, SchemaError> {
+    let Some(raw) = raw else {
+        return Ok(HashMap::new());
+    };
+    let map = raw
+        .as_object()
+        .ok_or_else(|| SchemaError::Generic(format!("'{label}' must be a mapping")))?;
+    map.iter()
+        .map(|(key, value)| {
+            let value = value
+                .as_str()
+                .ok_or_else(|| SchemaError::Generic(format!("'{label}.{key}' must be a string")))?;
+            Ok((key.clone(), value.to_owned()))
+        })
+        .collect()
 }
 
 fn string_list(raw: Option<&serde_json::Value>, label: &str) -> Result<Vec<String>, SchemaError> {

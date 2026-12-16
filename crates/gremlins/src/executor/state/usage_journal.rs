@@ -251,8 +251,8 @@ fn append_usage_line(root: &Path, line: &[u8]) -> Result<(), StateError> {
         )
         .into());
     }
-    log.sync_all()?;
-    File::open(root)?.sync_all()?;
+    crate::core::durable::sync(&log)?;
+    crate::core::durable::sync(&File::open(root)?)?;
     Ok(())
 }
 

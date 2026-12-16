@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use indexmap::IndexMap;
 
+use super::key_referenced_in_text;
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::clients::client::ModelURI;
-use crate::definition::r#static::expand::key_referenced_in_text;
+use crate::definition::r#static::error::StageError;
 use crate::definition::r#static::loader::{self, StageEntry, StageNode};
 use crate::definition::r#static::StaticDefinition;
 use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
@@ -28,7 +29,8 @@ use crate::stage_spec::node::StageSpec;
 /// use gremlins::builders::*;
 ///
 /// let bootstrap = BootstrapBuilder::new()
-///     .launch_cmd("gremlins:bind_artifact(\"artifact://plan.md\", plan)")
+///     .source("plan", &["filepath"], false)?
+///     .bind("plan", "artifact://plan.md")
 ///     .build();
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -37,6 +39,7 @@ pub struct BootstrapBuilder {
     launch_cmds: Vec<String>,
     cmds: Vec<String>,
     cli_out: HashMap<String, String>,
+    bind: HashMap<String, String>,
     env: String,
 }
 
@@ -82,6 +85,12 @@ impl BootstrapBuilder {
         self
     }
 
+    /// Bind a declared argument to an artifact URI.
+    pub fn bind(mut self, argument: impl Into<String>, uri: impl Into<String>) -> Self {
+        self.bind.insert(argument.into(), uri.into());
+        self
+    }
+
     /// Set the bootstrap environment script.
     pub fn env(mut self, env: impl Into<String>) -> Self {
         self.env = env.into();
@@ -124,6 +133,7 @@ impl BootstrapBuilder {
             launch_cmds: self.launch_cmds,
             cmds: self.cmds,
             cli_out: self.cli_out,
+            bind: self.bind,
             env: self.env,
         }
     }
@@ -404,8 +414,8 @@ impl Default for LandBuilder {
 #[derive(Debug, Clone)]
 pub struct DefinitionBuilder {
     pub(crate) name: String,
+    pub(crate) path: PathBuf,
     pub(crate) default_model: ModelURI,
-    pub(crate) prompt_dir: Option<PathBuf>,
     pub(crate) bootstrap: Bootstrap,
     pub(crate) stages: Vec<StageSpec>,
     pub(crate) land: Option<StageSpec>,
@@ -421,8 +431,8 @@ impl DefinitionBuilder {
     pub fn new(name: impl Into<String>, default_model: ModelURI) -> Self {
         DefinitionBuilder {
             name: name.into(),
+            path: PathBuf::from("."),
             default_model,
-            prompt_dir: None,
             bootstrap: Bootstrap::default(),
             stages: Vec::new(),
             land: None,
@@ -441,12 +451,6 @@ impl DefinitionBuilder {
     /// Set the default model.
     pub fn default_model(mut self, default_model: ModelURI) -> Self {
         self.default_model = default_model;
-        self
-    }
-
-    /// Set the prompt directory.
-    pub fn prompt_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.prompt_dir = Some(dir.into());
         self
     }
 
@@ -488,8 +492,53 @@ impl DefinitionBuilder {
 
     /// Consume the builder, run validators, and produce a
     /// [`StaticDefinition`].
-    pub fn build(mut self) -> Result<StaticDefinition, SchemaError> {
+    pub fn build(self) -> Result<StaticDefinition, SchemaError> {
+        self.build_with_context().map_err(|error| error.error)
+    }
+
+    pub(crate) fn build_with_context(mut self) -> Result<StaticDefinition, StageError> {
         let name = self.name.clone();
+
+        let declared_sources: HashSet<String> = self
+            .bootstrap
+            .source
+            .as_ref()
+            .map(|source| source.all_sources())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut bindings: Vec<_> = self.bootstrap.bind.iter().collect();
+        bindings.sort_by_key(|(argument, _)| *argument);
+        let mut bound_uris = HashMap::new();
+        for (arg, uri) in bindings {
+            let error = |msg| StageError {
+                path: Some(format!("bootstrap.bind.{arg}")),
+                error: SchemaError::Stage {
+                    name: name.clone(),
+                    msg,
+                },
+            };
+            if !declared_sources.contains(arg) {
+                return Err(error(format!(
+                    "bootstrap binding for argument {arg} to URI {uri} references an undeclared source"
+                )));
+            }
+            let parsed = crate::artifacts::uri::Uri::parse(uri).map_err(|err| {
+                error(format!(
+                    "bootstrap binding for argument {arg} has invalid URI {uri}: {err}"
+                ))
+            })?;
+            if parsed.scheme != "artifact" || parsed.path.is_empty() {
+                return Err(error(format!(
+                    "bootstrap binding for argument {arg} requires a nonempty artifact:// URI, got {uri}"
+                )));
+            }
+            if let Some(previous_arg) = bound_uris.insert(uri, arg) {
+                return Err(error(format!(
+                    "bootstrap binding for argument {arg} duplicates URI {uri} already bound by argument {previous_arg}"
+                )));
+            }
+        }
 
         // Validate land stage: must be an exec stage named "land".
         if let Some(ref land) = self.land {
@@ -500,17 +549,19 @@ impl DefinitionBuilder {
                         "land stage must be an exec stage, got {}",
                         land.stage_type()
                     ),
-                });
+                }
+                .into());
             }
             if land.name() != "land" {
                 return Err(SchemaError::Stage {
                     name: name.clone(),
                     msg: format!("land stage must be named 'land', got {:?}", land.name()),
-                });
+                }
+                .into());
             }
         }
 
-        // Run name-filling pass first (same as the YAML path).
+        // Run name-filling pass first (same as the JSON path).
         fill_builder_names(&mut self.stages)?;
 
         // Build the node list for validation, including land.
@@ -522,16 +573,14 @@ impl DefinitionBuilder {
         loader::check_duplicate_producers(&nodes, &self.bootstrap.cli_out)?;
         loader::check_unresolved_consumers_with_inputs(
             &nodes,
-            &self.bootstrap.launch_cmds,
+            &self.bootstrap.bind,
             &self.bootstrap.cli_out,
             &self.inherited_artifact_inputs,
         )?;
 
-        let path = self.prompt_dir.unwrap_or_else(|| PathBuf::from("."));
-
         let mut definition = StaticDefinition::new(
             self.name,
-            path,
+            self.path,
             self.default_model,
             self.bootstrap,
             self.stages,
@@ -567,7 +616,7 @@ impl StaticDefinition {
 /// Run the name-filling pass over a flat list of stages, recursing into
 /// composite bodies so every unnamed stage at every depth gets a name.
 ///
-/// Mirrors the YAML path: unnamed stages get auto-generated names based on
+/// Mirrors the JSON path: unnamed stages get auto-generated names based on
 /// their stage type, and duplicate explicit names are disambiguated with
 /// `-N` suffixes.
 pub(crate) fn fill_builder_names(stages: &mut [StageSpec]) -> Result<(), SchemaError> {
@@ -602,7 +651,6 @@ mod tests {
     use crate::builders::artifacts::{content, output};
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::builders::exec::ExecBuilder;
-    use serde_json::Value;
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
@@ -755,7 +803,9 @@ mod tests {
     #[test]
     fn definition_builder_with_bootstrap() {
         let bootstrap = BootstrapBuilder::new()
-            .launch_cmd("gremlins:bind_artifact(\"artifact://plan.md\", plan)")
+            .source("plan", &["filepath"], false)
+            .unwrap()
+            .bind("plan", "artifact://plan.md")
             .build();
 
         let def = DefinitionBuilder::new("demo", model("xai/grok-4"))
@@ -770,7 +820,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(def.bootstrap.launch_cmds.len(), 1);
+        assert_eq!(def.bootstrap.bind["plan"], "artifact://plan.md");
     }
 
     #[test]
@@ -799,12 +849,8 @@ mod tests {
             "expanded_json must be populated by the builder"
         );
 
-        // It must be an object with the sentinel.
+        // It must be a JSON object.
         let mapping = def.expanded_json.as_object().unwrap();
-        assert_eq!(
-            mapping.get("__gremlins_expanded__"),
-            Some(&Value::Bool(true))
-        );
 
         // It must contain the stages.
         let stages = mapping.get("stages").unwrap().as_array().unwrap();
@@ -916,7 +962,7 @@ mod tests {
     #[test]
     fn parallel_builder_disambiguates_duplicate_child_names() {
         // Name-filling runs before child-name validation, so duplicates
-        // are auto-disambiguated (matching the YAML path).
+        // are auto-disambiguated (matching the JSON path).
         let group = ParallelBuilder::new("group")
             .stage(ExecBuilder::new("shard").cmd("echo hi").build().unwrap())
             .stage(ExecBuilder::new("shard").cmd("echo hi").build().unwrap())

@@ -986,7 +986,8 @@ pub(crate) fn resolve_tui_model_spec(
 ///
 /// This is the shared spelling used by every model-profile resolution path
 /// ([`resolve_model_reference`], `default-model-by-stage` in [`Config::load`],
-/// and task-model inheritance in the YAML loader). The old `profile:<name>`
+/// and task-model inheritance in the Markdown `.gremlin.md` definition loader).
+/// The old `profile:<name>`
 /// spelling is intentionally not recognized here: it passes through
 /// resolution unchanged and fails normal client-specifier shape parsing.
 /// Only a provider token of `profile` (as in `profile/<name>`) reaches the
@@ -1132,11 +1133,6 @@ pub(crate) fn max_agent_turns() -> usize {
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(1000)
-}
-
-/// GREMLINS_REASONING_EFFORT override. None means use provider default.
-pub(crate) fn reasoning_effort() -> Option<String> {
-    std::env::var("GREMLINS_REASONING_EFFORT").ok()
 }
 
 /// Copilot API key: `GITHUB_COPILOT_API_KEY` then `COPILOT_API_KEY`.
@@ -1365,22 +1361,6 @@ pub fn resolve_project_overlay_dir(
     overlay_dir_for(overrides, project_root)
 }
 
-/// The overlay dir for `project_root`, with `explicit` honoured before
-/// `GREMLINS_OVERLAY_DIR`.
-///
-/// A caller that knows which overlay it means — `status` resolving a definition
-/// inside the project its state file names — passes it as `explicit`, so the
-/// process-wide export a running gremlin carries cannot redirect the lookup.
-/// Reading the choice rather than clearing the variable for the duration of a
-/// resolution keeps the environment from ever being observed half-swapped, and
-/// so needs no lock.
-pub(crate) fn overlay_dir_preferring(explicit: Option<&Path>, project_root: &Path) -> PathBuf {
-    match explicit {
-        Some(p) => p.to_path_buf(),
-        None => project_overlay_dir(project_root),
-    }
-}
-
 /// The configured overlay of `project_root`, ignoring `GREMLINS_OVERLAY_DIR`.
 ///
 /// The process-wide export a running gremlin carries must not redirect a
@@ -1424,13 +1404,6 @@ pub fn overlay_dirname() -> &'static str {
 pub fn project_overlay_dir(project_root: &Path) -> PathBuf {
     let overrides = get_global().map(|c| c.path_overrides().clone());
     resolve_project_overlay_dir(overrides.as_ref(), project_root)
-}
-
-/// Directories searched for stage-definition .yaml files (e.g. in
-/// ``stage-definitions:`` blocks).  Returns overlay ``stages/`` subdirectory.
-pub(crate) fn stage_definition_dirs() -> Vec<PathBuf> {
-    let overlay = resolve_project_overlay_dir(None, &project_root());
-    vec![overlay.join("stages")]
 }
 
 // ---------------------------------------------------------------------------

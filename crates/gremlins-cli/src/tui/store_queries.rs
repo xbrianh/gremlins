@@ -433,14 +433,16 @@ mod tests {
 
         let sandbox = Sandbox::new();
         gremlins::config::init_global().unwrap();
-        let path = sandbox._dir.path().join("history.json5");
+        let path = sandbox._dir.path().join("history.json");
         std::fs::write(
             &path,
-            r#"{default_model: "cmd/true", stages: [
-                {name: "work", type: "agent", options: {prompt: "Work"}}]}"#,
+            r#"{"default_model": "cmd/true", "stages": [
+                {"name": "work", "type": "agent", "prompt": ["Work"]}]}"#,
         )
         .unwrap();
-        let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
+        let definition =
+            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
+                .unwrap();
         let fixture = Gremlin::init(
             "watch-history",
             &path,
@@ -595,9 +597,11 @@ mod tests {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig, RunUsage};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fixture.json5");
-        std::fs::write(&path, r#"{ default_model: "cmd/true", stages: [] }"#).unwrap();
-        let definition = StaticDefinition::from_json5_file(&path, None, None).unwrap();
+        let path = dir.path().join("fixture.json");
+        std::fs::write(&path, r#"{"default_model": "cmd/true", "stages": []}"#).unwrap();
+        let definition =
+            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
+                .unwrap();
         let gremlin = Gremlin::init(
             "fixture",
             &path,

@@ -1793,7 +1793,7 @@ mod tests {
 
     /// Concurrent siblings share one depth level: N calls from the same parent
     /// must not exhaust the recursion bound between them.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn make_task_runner_concurrent_siblings_do_not_exhaust_depth() {
         let ctx = depth_test_ctx();
         let model = rig_core::driver::Model::new(
