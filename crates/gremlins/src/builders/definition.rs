@@ -29,7 +29,8 @@ use crate::stage_spec::node::StageSpec;
 /// use gremlins::builders::*;
 ///
 /// let bootstrap = BootstrapBuilder::new()
-///     .launch_cmd("gremlins:bind_artifact(\"artifact://plan.md\", plan)")
+///     .source("plan", &["filepath"], false)?
+///     .bind("plan", "artifact://plan.md")
 ///     .build();
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -38,6 +39,7 @@ pub struct BootstrapBuilder {
     launch_cmds: Vec<String>,
     cmds: Vec<String>,
     cli_out: HashMap<String, String>,
+    bind: HashMap<String, String>,
     env: String,
 }
 
@@ -83,6 +85,12 @@ impl BootstrapBuilder {
         self
     }
 
+    /// Bind a declared argument to an artifact URI.
+    pub fn bind(mut self, argument: impl Into<String>, uri: impl Into<String>) -> Self {
+        self.bind.insert(argument.into(), uri.into());
+        self
+    }
+
     /// Set the bootstrap environment script.
     pub fn env(mut self, env: impl Into<String>) -> Self {
         self.env = env.into();
@@ -125,6 +133,7 @@ impl BootstrapBuilder {
             launch_cmds: self.launch_cmds,
             cmds: self.cmds,
             cli_out: self.cli_out,
+            bind: self.bind,
             env: self.env,
         }
     }
@@ -490,6 +499,47 @@ impl DefinitionBuilder {
     pub(crate) fn build_with_context(mut self) -> Result<StaticDefinition, StageError> {
         let name = self.name.clone();
 
+        let declared_sources: HashSet<String> = self
+            .bootstrap
+            .source
+            .as_ref()
+            .map(|source| source.all_sources())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut bindings: Vec<_> = self.bootstrap.bind.iter().collect();
+        bindings.sort_by_key(|(argument, _)| *argument);
+        let mut bound_uris = HashMap::new();
+        for (arg, uri) in bindings {
+            let error = |msg| StageError {
+                path: Some(format!("bootstrap.bind.{arg}")),
+                error: SchemaError::Stage {
+                    name: name.clone(),
+                    msg,
+                },
+            };
+            if !declared_sources.contains(arg) {
+                return Err(error(format!(
+                    "bootstrap binding for argument {arg} to URI {uri} references an undeclared source"
+                )));
+            }
+            let parsed = crate::artifacts::uri::Uri::parse(uri).map_err(|err| {
+                error(format!(
+                    "bootstrap binding for argument {arg} has invalid URI {uri}: {err}"
+                ))
+            })?;
+            if parsed.scheme != "artifact" || parsed.path.is_empty() {
+                return Err(error(format!(
+                    "bootstrap binding for argument {arg} requires a nonempty artifact:// URI, got {uri}"
+                )));
+            }
+            if let Some(previous_arg) = bound_uris.insert(uri, arg) {
+                return Err(error(format!(
+                    "bootstrap binding for argument {arg} duplicates URI {uri} already bound by argument {previous_arg}"
+                )));
+            }
+        }
+
         // Validate land stage: must be an exec stage named "land".
         if let Some(ref land) = self.land {
             if land.stage_type() != "exec" {
@@ -523,7 +573,7 @@ impl DefinitionBuilder {
         loader::check_duplicate_producers(&nodes, &self.bootstrap.cli_out)?;
         loader::check_unresolved_consumers_with_inputs(
             &nodes,
-            &self.bootstrap.launch_cmds,
+            &self.bootstrap.bind,
             &self.bootstrap.cli_out,
             &self.inherited_artifact_inputs,
         )?;
@@ -753,7 +803,9 @@ mod tests {
     #[test]
     fn definition_builder_with_bootstrap() {
         let bootstrap = BootstrapBuilder::new()
-            .launch_cmd("gremlins:bind_artifact(\"artifact://plan.md\", plan)")
+            .source("plan", &["filepath"], false)
+            .unwrap()
+            .bind("plan", "artifact://plan.md")
             .build();
 
         let def = DefinitionBuilder::new("demo", model("xai/grok-4"))
@@ -768,7 +820,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(def.bootstrap.launch_cmds.len(), 1);
+        assert_eq!(def.bootstrap.bind["plan"], "artifact://plan.md");
     }
 
     #[test]

@@ -1161,6 +1161,9 @@ fn contextual_error(
 ) -> SchemaError {
     let StageError { path, error } = error;
     if let Some(path) = path {
+        if let Some(source) = sources.bindings.get(&path) {
+            return source.error(&path, &error.to_string());
+        }
         if let Some(source) = sources.stages.get(&path) {
             let message = match error {
                 SchemaError::Stage { msg, .. } => msg,

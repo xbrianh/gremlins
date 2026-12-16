@@ -447,6 +447,8 @@ keys include:
   `filepath, string`; `?` makes an argument optional, and a default also permits
   omission. `require-one-of[]` declares a comma-separated group in which at
   least one argument must be supplied.
+- `bind.<argument>`: bind a declared launch argument to an artifact, for example
+  `bind.plan: artifact://plan.md` after `arguments.plan: filepath?`.
 - `cli-out.<name>`: artifacts produced by bootstrap commands.
 - `disable-model-invocation: true`: hide the pipeline from agents' list without
   preventing people from launching it.
@@ -523,8 +525,9 @@ passes. See the reference for nested-loop binding and validation warnings.
 
 Root-only `# @bootstrap` and `# @land` blocks are optional, unnamed and unique.
 They are not stages. Bootstrap takes no config: launch arguments and outputs
-are declared in the header. It accepts `launch` fences, run once at launch to
-bind artifacts and check out the project; `cmds` fences, run in the worktree at
+are declared in the header, alongside `bind.<argument>` artifact bindings.
+It accepts shell-only `launch` fences, run once at launch to check out the
+project or perform other setup; `cmds` fences, run in the worktree at
 launch and again for each parallel child; and at most one `env` fence for exports. For
 example, this is a bootstrap block fragment:
 

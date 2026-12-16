@@ -1,24 +1,9 @@
-//! Worktree bootstrap: the shell commands and `gremlins:` DSL that run before
-//! a definition's stages.
+//! Worktree bootstrap, before a definition's stages:
 //!
-//! Every first-start launch has to prepare its checkout — a virtualenv, a
-//! dependency sync, an artifact bound from a CLI flag — before any stage can
-//! use it. [`run_definition_bootstrap`] is that preparation, in the order the
-//! Python executor ran it:
-//!
-//! 1. `bootstrap.cmds` — per-worktree setup, run in the worktree.
-//! 2. `bootstrap.launch_cmds` — launch-only commands. An entry that parses as
-//!    a `gremlins:` DSL call runs inline; everything else is a shell command,
-//!    `{var}`-substituted and joined with `&&`.
-//! 3. `bootstrap.cli_out` — artifact bindings computed at launch, registered
-//!    directly into the main registry via
-//!    [`crate::executor::state::StateStore::copy_into_registry`].
-//!
-//! The DSL exists so a launch can *bind* a source value into the registry —
-//! today only `gremlins:bind_artifact(uri, source_key)` — without shelling out
-//! and reaching back into the harness. Parsing lives in the shared schema
-//! module [`crate::schemas::bootstrap::command_parsing`]; the one handler here
-//! is the only thing that touches the registry.
+//! 1. `bootstrap.bind` — launch-only source-to-artifact bindings.
+//! 2. `bootstrap.launch_cmds` — launch-only, `{var}`-substituted shell commands.
+//! 3. `bootstrap.cmds` — per-worktree shell setup, including forks.
+//! 4. `bootstrap.cli_out` — launch-only registration of command outputs.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,9 +14,6 @@ use crate::core::text::{truncate, truncate_tail};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::BlobMode;
 use crate::executor::RunError;
-use crate::schemas::bootstrap::command_parsing::{
-    parse_bind_artifact_args, parse_gremlins_command,
-};
 use crate::schemas::bootstrap::substitute_bootstrap_vars;
 
 // ---------------------------------------------------------------------------
@@ -151,36 +133,6 @@ fn failure_detail(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// gremlins: DSL execution
-// ---------------------------------------------------------------------------
-
-/// Dispatch a parsed DSL call to its handler.
-///
-/// A match, not a table: there is one command, and a table would be a
-/// one-entry indirection. Adding a second means adding an arm here and a
-/// handler beside it.
-async fn run_dsl_command(
-    cmd_name: &str,
-    args: &[String],
-    gremlin: &mut Gremlin,
-) -> Result<(), RunError> {
-    match cmd_name {
-        "bind_artifact" => {
-            let (source_key, uri_str) =
-                parse_bind_artifact_args(args).map_err(|message| RunError::BootstrapFailed {
-                    exit_code: 1,
-                    stderr: message,
-                })?;
-            bind_artifact(&source_key, &uri_str, gremlin).await
-        }
-        unknown => Err(RunError::BootstrapFailed {
-            exit_code: 1,
-            stderr: format!("unknown gremlins: command {unknown:?}; known: bind_artifact"),
-        }),
-    }
-}
-
 /// Resolve a bootstrap source value and bind it as the artifact at `uri_str`.
 ///
 /// A value that is an already-existing absolute path — or, when relative,
@@ -190,7 +142,7 @@ async fn run_dsl_command(
 /// file in its own working directory, and that must not steal a mixed
 /// `filepath`/`string` inline value. An absent or empty source is an optional
 /// source with nothing to bind, so it is a no-op rather than an error.
-async fn bind_artifact(
+async fn bind_argument(
     source_key: &str,
     uri_str: &str,
     gremlin: &mut Gremlin,
@@ -239,7 +191,7 @@ pub async fn run_definition_bootstrap(
     gremlin: &mut Gremlin,
     skip_launch: bool,
 ) -> Result<(), RunError> {
-    // Snapshot the bootstrap block: the DSL step borrows `gremlin` mutably for
+    // Snapshot the bootstrap block: binding borrows `gremlin` mutably for
     // its registry, so the commands cannot stay borrowed from the definition.
     let bootstrap = gremlin.definition.bootstrap().clone();
     let cwd = gremlin.cwd();
@@ -249,8 +201,12 @@ pub async fn run_definition_bootstrap(
     // workspace checkout exists before per-workspace cmds run against it.
     // For a fork, launch_cmds already ran in the parent; only cmds need to
     // execute here.
-    if !skip_launch && !bootstrap.launch_cmds.is_empty() {
-        let msg = format!("running {} launch command(s)", bootstrap.launch_cmds.len());
+    if !skip_launch && (!bootstrap.launch_cmds.is_empty() || !bootstrap.bind.is_empty()) {
+        let msg = format!(
+            "running {} binding(s) and {} launch command(s)",
+            bootstrap.bind.len(),
+            bootstrap.launch_cmds.len()
+        );
         log::info!("{msg}");
 
         // Every declared source key gets a value, even an absent one, so an
@@ -274,22 +230,20 @@ pub async fn run_definition_bootstrap(
         }
 
         // Push the merged effective values back into stage_inputs so that
-        // DSL handlers (bind_artifact) see the same defaults as shell-command
+        // bindings see the same defaults as shell-command
         // substitution. CLI-provided values still take priority because
         // `values` started as a clone of `stage_inputs`.
         gremlin.stage_inputs = values.clone();
 
-        let mut shell_cmds: Vec<String> = Vec::new();
-        for command in &bootstrap.launch_cmds {
-            match parse_gremlins_command(command) {
-                Some((cmd_name, args)) => {
-                    let msg = format!("launch DSL: {}({})", cmd_name, args.join(", "));
-                    log::info!("{msg}");
-                    run_dsl_command(&cmd_name, &args, gremlin).await?;
-                }
-                None => shell_cmds.push(substitute_bootstrap_vars(command, &cwd, &values)),
-            }
+        for (source_key, uri) in &bootstrap.bind {
+            bind_argument(source_key, uri, gremlin).await?;
         }
+
+        let shell_cmds: Vec<String> = bootstrap
+            .launch_cmds
+            .iter()
+            .map(|command| substitute_bootstrap_vars(command, &cwd, &values))
+            .collect();
 
         if !shell_cmds.is_empty() {
             let log_writer = gremlin
@@ -434,12 +388,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_dsl_binds_a_source_file() {
+    async fn bind_copies_a_source_file() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("plan.md");
         std::fs::write(&source, "# plan\n").unwrap();
 
-        let bootstrap = launch_bootstrap(r#"gremlins:bind_artifact("artifact://plan.md", plan)"#);
+        let bootstrap = binding_bootstrap("plan", "artifact://plan.md");
         let (_sandbox, gremlin) =
             bootstrapped(bootstrap, &[("plan", &source.to_string_lossy())]).await;
 
@@ -448,7 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_dsl_does_not_bind_relative_inline_text_from_process_cwd() {
+    async fn bind_preserves_relative_inline_text_from_process_cwd() {
         let cwd = std::env::current_dir().unwrap();
         let cwd_file = tempfile::NamedTempFile::new_in(&cwd).unwrap();
         std::fs::write(cwd_file.path(), "same-named file in process cwd").unwrap();
@@ -464,17 +418,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_dsl_skips_an_absent_source() {
-        let bootstrap = launch_bootstrap(r#"gremlins:bind_artifact("artifact://plan.md", plan)"#);
+    async fn bind_skips_an_absent_source() {
+        let bootstrap = binding_bootstrap("plan", "artifact://plan.md");
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
         assert!(!gremlin.state.is_registered("artifact://plan.md").await);
-    }
-
-    #[tokio::test]
-    async fn unknown_dsl_command_fails() {
-        let error = bootstrap_error(launch_bootstrap("gremlins:nonsense(a, b)")).await;
-        assert!(error.to_string().contains("unknown gremlins: command"));
     }
 
     #[tokio::test]
@@ -568,8 +516,15 @@ mod tests {
         (sandbox, gremlin)
     }
 
+    fn binding_bootstrap(source: &str, uri: &str) -> Bootstrap {
+        Bootstrap {
+            bind: HashMap::from([(source.into(), uri.into())]),
+            ..Default::default()
+        }
+    }
+
     fn bind_note() -> Bootstrap {
-        launch_bootstrap(r#"gremlins:bind_artifact("artifact://note.txt", note)"#)
+        binding_bootstrap("note", "artifact://note.txt")
     }
 
     fn default_note_bootstrap() -> Bootstrap {
@@ -587,7 +542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launch_dsl_sees_default_when_input_is_absent() {
+    async fn bind_uses_default_when_input_is_absent() {
         // No stage_input for "note" — the default should be used.
         let (_sandbox, gremlin) = bootstrapped(default_note_bootstrap(), &[]).await;
 
@@ -596,7 +551,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_input_overrides_default_for_dsl() {
+    async fn cli_input_overrides_default_for_bind() {
         let (_sandbox, gremlin) =
             bootstrapped(default_note_bootstrap(), &[("note", "cli override")]).await;
 

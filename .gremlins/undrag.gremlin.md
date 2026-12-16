@@ -10,6 +10,9 @@ arguments.estimates-per-survey: string? = 5
 arguments.p: string?
 arguments.skip-maintainability: string?
 arguments.drag-config: filepath?
+bind.plan: artifact://plan.md
+bind.instructions: artifact://instructions.md
+bind.base_ref: artifact://base_ref
 cli-out.base_sha: artifact://base_sha
 cli-out.drag_config: artifact://drag_config.json
 ---
@@ -37,18 +40,6 @@ NOTE: the bootstrap source is named `drag-model` (not `model`) because
 `model` collides with gremlins' own global --model flag.
 
 # @bootstrap
-
-```launch
-gremlins:bind_artifact("artifact://plan.md", plan)
-```
-
-```launch
-gremlins:bind_artifact("artifact://instructions.md", instructions)
-```
-
-```launch
-gremlins:bind_artifact("artifact://base_ref", base_ref)
-```
 
 ```launch
 BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"

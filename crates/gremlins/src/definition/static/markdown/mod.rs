@@ -44,6 +44,7 @@ pub(super) enum PromptOrigin {
 #[derive(Default, Debug)]
 pub(super) struct Sources {
     pub stages: std::collections::HashMap<String, Source>,
+    pub bindings: std::collections::HashMap<String, Source>,
     pub prompts: std::collections::HashMap<String, Vec<PromptOrigin>>,
 }
 

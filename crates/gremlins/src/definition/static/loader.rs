@@ -1,9 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::artifacts::loop_refs::LOOP_REFERENCE_RE;
-use crate::schemas::bootstrap::command_parsing::{
-    parse_bind_artifact_args, parse_gremlins_command,
-};
 use crate::schemas::error::SchemaError;
 
 use super::error::StageError;
@@ -203,34 +200,25 @@ fn extract_artifact_uris(raw: &str) -> Vec<(String, bool)> {
 /// Validate that every artifact:// URI consumed via interpolation has been
 /// produced by a prior stage's outputs or by bootstrap.
 ///
-/// Bootstrap-produced URIs come from `launch_cmds` (parsed gremlins:bind_artifact
-/// calls) and `cli_out` values.
+/// Bootstrap-produced URIs come from `bind` and `cli_out` values.
 #[cfg(test)]
 pub(crate) fn check_unresolved_consumers(
     stages: &[StageNode],
-    launch_cmds: &[String],
+    bind: &HashMap<String, String>,
     cli_out: &HashMap<String, String>,
 ) -> Result<(), StageError> {
-    check_unresolved_consumers_with_inputs(stages, launch_cmds, cli_out, &[])
+    check_unresolved_consumers_with_inputs(stages, bind, cli_out, &[])
 }
 
 pub(crate) fn check_unresolved_consumers_with_inputs(
     stages: &[StageNode],
-    launch_cmds: &[String],
+    bind: &HashMap<String, String>,
     cli_out: &HashMap<String, String>,
     inherited_inputs: &[String],
 ) -> Result<(), StageError> {
     let mut produced: HashSet<String> = inherited_inputs.iter().cloned().collect();
 
-    for cmd in launch_cmds {
-        if let Some((name, args)) = parse_gremlins_command(cmd) {
-            if name == "bind_artifact" {
-                if let Ok((_, uri)) = parse_bind_artifact_args(&args) {
-                    produced.insert(uri);
-                }
-            }
-        }
-    }
+    produced.extend(bind.values().cloned());
 
     // cli_out values are artifact URIs
     for uri in cli_out.values() {
@@ -484,7 +472,7 @@ mod tests {
         let mut outer = stage_node("outer", "sequence");
         outer.is_loop = true;
         outer.body = vec![producer, inner];
-        check_unresolved_consumers(&[outer], &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&[outer], &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     // --- StageNode helpers ---
@@ -747,7 +735,7 @@ mod tests {
                 )]),
             ),
         ];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -760,7 +748,8 @@ mod tests {
                 r#"content("artifact://diff.txt")"#.to_string(),
             )]),
         )];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://diff.txt"),
@@ -779,22 +768,7 @@ mod tests {
                 r#"content("artifact://diff.txt")?"#.to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
-    }
-
-    #[test]
-    fn test_unresolved_launch_cmds_bind_artifact() {
-        let launch_cmds =
-            vec!["gremlins:bind_artifact(\"artifact://session/plan.md\", plan)".to_string()];
-        let stages = vec![stage_with_interp(
-            "consumer",
-            "agent",
-            HashMap::from([(
-                "plan".to_string(),
-                r#"content("artifact://session/plan.md")"#.to_string(),
-            )]),
-        )];
-        check_unresolved_consumers(&stages, &launch_cmds, &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -809,7 +783,8 @@ mod tests {
                 r#"content("artifact://base_sha")"#.to_string(),
             )]),
         )];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://base_sha"),
@@ -852,7 +827,8 @@ mod tests {
                 ],
             },
         ];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://c1-out.txt"),
@@ -903,7 +879,8 @@ mod tests {
                 },
             ],
         }];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("artifact://c1-out.txt"),
@@ -937,7 +914,7 @@ mod tests {
                 ),
             ],
         }];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -951,7 +928,7 @@ mod tests {
                 r#"content("artifact://plan.md")"#.to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &[], &cli_out).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &cli_out).unwrap();
     }
 
     #[test]
@@ -964,7 +941,7 @@ mod tests {
                 "artifact://instructions.md?".to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -1002,7 +979,7 @@ mod tests {
                 )]),
             ),
         ];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -1051,7 +1028,7 @@ mod tests {
                 )]),
             ),
         ];
-        check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -1064,7 +1041,8 @@ mod tests {
                 "artifact://instructions.md".to_string(),
             )]),
         )];
-        let err = check_unresolved_consumers(&stages, &[], &HashMap::new()).unwrap_err();
+        let err =
+            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
         assert!(err.to_string().contains("artifact://instructions.md"));
     }
 }

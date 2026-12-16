@@ -1730,7 +1730,7 @@ async fn prepare_launch(
 
     // Resolve `filepath`-typed bootstrap sources to absolute paths so the
     // daemon can bind them regardless of its own working directory. The
-    // precedence mirrors `gremlins::executor::bootstrap::bind_artifact`: the
+    // precedence mirrors `gremlins::executor::bootstrap::bind_argument`: the
     // invoking cwd wins, then `project_root`.
     let resolved_args = match &gremlin_def.bootstrap.source {
         Some(source) => {
@@ -1833,7 +1833,7 @@ async fn validate(
 /// Rewrite `--key value` args so that `filepath`-typed bootstrap sources carry
 /// absolute paths. Other args pass through verbatim, in order.
 ///
-/// Resolution precedence mirrors `gremlins::executor::bootstrap::bind_artifact`:
+/// Resolution precedence mirrors `gremlins::executor::bootstrap::bind_argument`:
 /// an already-absolute path is kept as-is; otherwise the value is rooted at
 /// `cwd` when that names an existing file, then at `project_root` when that
 /// names an existing file. Values that resolve to no existing file are left
@@ -1868,7 +1868,7 @@ fn resolve_filepath_args(
 }
 
 /// Resolve one `filepath` source value to an absolute path, mirroring
-/// `bind_artifact`'s cwd-first, then `project_root` precedence. A relative
+/// `bind_argument`'s cwd-first, then `project_root` precedence. A relative
 /// `project_root` is anchored to `cwd` before joining so the resulting path is
 /// absolute even when `GREMLINS_PROJECT_ROOT` (or an equivalent override) is
 /// relative.

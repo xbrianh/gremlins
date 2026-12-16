@@ -10,6 +10,7 @@ arguments.estimates-per-survey: string? = 5
 arguments.p: string?
 arguments.skip-maintainability: string?
 arguments.drag-config: filepath?
+bind.diff: artifact://diff.txt
 cli-out.target: artifact://target.txt
 cli-out.drag_model: artifact://drag_model.txt
 cli-out.instructions: artifact://instructions.txt
@@ -76,10 +77,6 @@ printf "%s" {drag-model} > "$GREMLINS_STATE_DIR/artifacts/drag_model.txt"
 
 ```launch
 printf "%s" {instructions} > "$GREMLINS_STATE_DIR/artifacts/instructions.txt"
-```
-
-```launch
-gremlins:bind_artifact("artifact://diff.txt", diff)
 ```
 
 ```launch

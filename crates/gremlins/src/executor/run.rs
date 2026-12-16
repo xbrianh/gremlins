@@ -593,7 +593,10 @@ impl Gremlin {
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
-            || (!is_fork && (!bootstrap.launch_cmds.is_empty() || !bootstrap.cli_out.is_empty()));
+            || (!is_fork
+                && (!bootstrap.bind.is_empty()
+                    || !bootstrap.launch_cmds.is_empty()
+                    || !bootstrap.cli_out.is_empty()));
         if self.workdir.is_some()
             && resume_from.is_none()
             && self.resume_cursor.is_none()

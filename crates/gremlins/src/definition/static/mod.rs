@@ -686,6 +686,10 @@ fn bootstrap_to_json(bootstrap: &Bootstrap) -> Value {
         m.insert("cli_out".to_string(), Value::Object(cli));
     }
 
+    if !bootstrap.bind.is_empty() {
+        m.insert("bind".to_string(), serde_json::json!(bootstrap.bind));
+    }
+
     if !bootstrap.env.is_empty() {
         m.insert("env".to_string(), Value::String(bootstrap.env.clone()));
     }

@@ -35,6 +35,7 @@ const HEADER: &[(&str, Type)] = &[
     ("arguments.*", Type::String),
     ("require-one-of[]", Type::String),
     ("cli-out.*", Type::String),
+    ("bind.*", Type::String),
 ];
 const RECIPE_HEADER: &[(&str, Type)] = &[
     ("metadata.*", Type::String),

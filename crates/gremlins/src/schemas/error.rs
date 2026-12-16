@@ -44,7 +44,7 @@ pub enum SchemaError {
     #[error("stage {stage}: key {key:?} declared in both outputs: and inputs: — a stage cannot both produce and consume the same key")]
     DuplicateStageKey { stage: String, key: String },
 
-    #[error("stage {stage}: artifact {uri:?} is consumed via interpolation but never produced by any prior stage's outputs, bootstrap bind_artifact, or cli_out")]
+    #[error("stage {stage}: artifact {uri:?} is consumed via interpolation but never produced by any prior stage's outputs, bootstrap bind, or cli_out")]
     UnresolvedArtifactConsumer { stage: String, uri: String },
 
     #[error("gremlin definition is missing 'default_model' — every definition must declare one")]

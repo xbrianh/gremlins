@@ -384,8 +384,8 @@ The store has two consumers with different needs:
 - **Exec stages** also use a checkout. They run shell commands and need
   filesystem access to artifacts. The checkout gives them a scoped directory
   containing only their declared inputs.
-- **Everything else** — bootstrap, `bind_artifact`, the `cli_out` binding
-  step — populates the main store directly. These are deterministic
+- **Everything else** — header `bind.<argument>` declarations, bootstrap,
+  and the `cli-out.<name>` registration step — populates the main store directly. These are deterministic
   mechanical operations, not agentic stages. There is no context to
   constrain.
 

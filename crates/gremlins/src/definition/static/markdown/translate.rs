@@ -56,6 +56,16 @@ pub(super) fn translate(
         prompts: HashMap::new(),
         references: Default::default(),
     };
+    let bindings = header
+        .iter()
+        .filter(|entry| entry.key.starts_with("bind."))
+        .map(|entry| {
+            (
+                format!("bootstrap.{}", entry.key),
+                translator.source(entry.line),
+            )
+        })
+        .collect();
     let mut root = translator.header(header)?;
     let mut stages = Vec::new();
     if document.blocks.is_empty() {
@@ -92,7 +102,10 @@ pub(super) fn translate(
     root.insert("stages".into(), Value::Array(stages));
     let mut root = Value::Object(root);
     translator.references.finalize(&mut root)?;
-    let mut sources = super::Sources::default();
+    let mut sources = super::Sources {
+        bindings,
+        ..Default::default()
+    };
     fn collect(stage: &mut Value, parent: &str, sources: &mut super::Sources) {
         let name = stage["name"].as_str().unwrap_or("land");
         let path = if parent.is_empty() {
@@ -279,6 +292,9 @@ impl Translator {
                         argument["default"] = json!(default);
                     }
                     put(&mut root, &["bootstrap", "source", &key[10..]], argument);
+                }
+                key if key.starts_with("bind.") => {
+                    put(&mut root, &["bootstrap", "bind", &key[5..]], entry.value)
                 }
                 key if key.starts_with("cli-out.") => {
                     put(&mut root, &["bootstrap", "cli_out", &key[8..]], entry.value)

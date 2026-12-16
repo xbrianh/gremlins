@@ -158,6 +158,7 @@ impl GremlinDefinition for ChatDefinition {
             cmds: Vec::new(),
             launch_cmds: Vec::new(),
             cli_out: std::collections::HashMap::new(),
+            bind: std::collections::HashMap::new(),
             env: String::new(),
             source: None,
         });

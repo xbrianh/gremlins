@@ -307,7 +307,7 @@ pub struct Gremlin {
     pub loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
-    /// Bootstrap's `bind_artifact` DSL reads from here: a source key that is
+    /// Bootstrap's argument bindings read from here: a source key that is
     /// absent or empty is an optional source with nothing to bind.
     pub stage_inputs: HashMap<String, String>,
     pub(crate) runtime_config: RuntimeConfig,
@@ -847,7 +847,7 @@ impl Gremlin {
             .then(|| PathBuf::from(&recorded_path))
             .map(|path| path.canonicalize().unwrap_or(path));
 
-        // `stage_inputs` is what bootstrap's `bind_artifact` resolves against;
+        // `stage_inputs` is what bootstrap's `bind_argument` resolves against;
         // an absent or null field is an empty map, exactly as the Python
         // `state_json.get("stage_inputs") or {}` read it.
         let stage_inputs: HashMap<String, String> = state_data

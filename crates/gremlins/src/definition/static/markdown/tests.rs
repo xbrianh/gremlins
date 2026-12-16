@@ -37,6 +37,7 @@ arguments.brief: filepath, string? = Write a report
 arguments.issue: string?
 require-one-of[]: brief, issue
 cli-out.report: artifact://report
+bind.brief: artifact://brief
 metadata.author: Tester
 ---
 # @bootstrap
@@ -120,6 +121,7 @@ printf clean
                     "require_one_of":[["brief","issue"]]
                 },
                 "cli_out":{"report":"artifact://report"},
+                "bind":{"brief":"artifact://brief"},
                 "launch_cmds":["printf launch"], "cmds":["printf bootstrap"],"env":"MODE=test"
             },
             "stages":[
@@ -150,6 +152,7 @@ printf clean
                 "require_one_of":[["brief","issue"]]
             },
             "cli_out":{"report":"artifact://report"},
+            "bind":{"brief":"artifact://brief"},
             "launch_cmds":["printf launch"], "cmds":["printf bootstrap"], "env":"MODE=test"
         })
     );
@@ -167,6 +170,33 @@ printf clean
         snapshot["stages"][2]["body"][0]["body"][1]["name"],
         "agent-3"
     );
+}
+
+#[test]
+fn markdown_bind_validation_reports_binding_location() {
+    let sandbox = Sandbox::new();
+    for (bindings, line, detail) in [
+        ("bind.missing: artifact://brief", 6, "missing"),
+        ("bind.brief: file://brief", 6, "file://brief"),
+        (
+            "bind.brief: artifact://shared\nbind.issue: artifact://shared",
+            7,
+            "artifact://shared",
+        ),
+    ] {
+        let source = format!(
+            "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\n{bindings}\n---\nDo the work.\n"
+        );
+        let (path, _) = write(&sandbox, &source);
+        let error = StaticDefinition::from_source_file(&path, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("{}:{line}:", path.display())),
+            "{error}"
+        );
+        assert!(error.contains(detail), "{error}");
+    }
 }
 
 #[test]

@@ -90,6 +90,7 @@ options.limit: {{options.limit | default(7)}}
 | `model`, `task-models.<task>` | Default model and per-task models, including profiles resolved at launch |
 | `arguments.<name>` | Launch flag `--<name>`: `string`, `filepath`, or `filepath, string`, then optional `?`, then optional `= default` |
 | `require-one-of[]` | Comma-separated argument group; at least one must be supplied |
+| `bind.<argument>` | Bind a declared launch argument to an artifact URI, for example `bind.plan: artifact://plan.md` |
 | `cli-out.<name>` | Artifact written by bootstrap commands and registered before stages run |
 
 An argument with a default may always be omitted. Scripts belong in blocks, not
@@ -223,13 +224,14 @@ if no stage in the enclosing loop produces an optional earlier-pass artifact.
 ## Bootstrap and land
 
 Bootstrap accepts repeatable `launch` and `cmds` fences and at most one `env`
-fence, with no config. Declare arguments and `cli-out` in the pipeline header.
-`launch` runs once, after argument values are available. `cmds` runs after it in
-the worktree, and again for each parallel child.
-`gremlins:bind_artifact("artifact://plan.md", plan)` binds a launch argument to
-an artifact. `cli-out` registers files produced by setup; it writes nothing by
-itself. The `env` script is sourced before stages. For example, this block
-fragment exports shared environment settings:
+fence, with no config. Declare arguments, `bind.<argument>` and `cli-out` in
+the pipeline header. Put bindings after the argument declarations, for example
+`arguments.plan: filepath?` followed by `bind.plan: artifact://plan.md`.
+`launch` fences contain only shell commands and run once, after argument values
+are available. `cmds` runs after them in the worktree, and again for each
+parallel child. `bind` binds launch arguments to artifacts; `cli-out` registers
+files produced by setup and writes nothing by itself. The `env` script is sourced
+before stages. For example, this block fragment exports shared environment settings:
 
 ````markdown
 # @bootstrap
