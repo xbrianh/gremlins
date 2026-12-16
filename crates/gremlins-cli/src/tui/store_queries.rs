@@ -1274,6 +1274,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn ls_and_info_display_active_nested_stage() {
+        let sandbox = Sandbox::new();
+        sandbox.run("gr-nested", "running", "2025-01-01", RunUsage::default());
+        let path = gremlins::config::state_root().join("gr-nested-0001/state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["cursor"] = serde_json::json!({
+            "name": "pipeline", "type": "sequence", "done": false,
+            "child": {
+                "name": "review", "type": "sequence", "done": false,
+                "child": {"name": "work", "type": "agent", "done": false}
+            }
+        });
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let target = Target::from_run("receipt-owner");
+        run(&sender, target.clone(), StoreQuery::List);
+        let ResultEvent::Output { lines, .. } = receive(&mut receiver).await else {
+            panic!("expected listing")
+        };
+        assert_eq!(lines[1].split_whitespace().nth(2), Some("work"));
+
+        run(
+            &sender,
+            target,
+            StoreQuery::Info {
+                id: "gr-nested".into(),
+            },
+        );
+        let ResultEvent::Output { lines, .. } = receive(&mut receiver).await else {
+            panic!("expected info")
+        };
+        let info: serde_json::Value = serde_json::from_str(&lines.join("\n")).unwrap();
+        assert_eq!(info["stage"], "work");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn info_reads_persisted_state_and_reports_missing_without_socket() {
         let sandbox = Sandbox::new();
         sandbox.run("gr-info", "done", "2025-01-01", RunUsage::default());

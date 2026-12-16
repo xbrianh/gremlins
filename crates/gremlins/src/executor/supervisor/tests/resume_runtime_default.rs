@@ -48,12 +48,18 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "run", "attempt": "original", "stage_inputs": {},
             "cursor": super::resume_context::initial_cursor(&dir, "run"),
+            "progress_history_complete": true,
             "metadata": { "acceptance": "keep" }
         })
         .as_object()
         .unwrap(),
     )
     .unwrap();
+    state::StateData::open(ID)
+        .unwrap()
+        .store_ref()
+        .cursor_enter(&[], super::resume_context::initial_cursor(&dir, "run"))
+        .unwrap();
     fs::write(dir.join("finished"), "original").unwrap();
     dir
 }

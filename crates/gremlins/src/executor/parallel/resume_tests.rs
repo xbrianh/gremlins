@@ -268,7 +268,7 @@ async fn regression(nested: bool) {
             );
         }
     }
-    assert!(finished.state.read_field("cursor").is_none());
+    assert_eq!(finished.state.read_field("cursor").unwrap()["done"], true);
 }
 
 #[tokio::test]

@@ -70,10 +70,12 @@ pub(crate) use self::session::handle_session_main;
 pub(crate) use self::chat::{
     create_chat_gremlin, handle_chat, resolve_chat_env, reusable_chat_gremlin_id,
 };
+#[cfg(test)]
+pub(crate) use self::ops::parallel_runtime_keys;
 #[allow(unused_imports)]
 pub(crate) use self::ops::resolve_filepath_source_values;
 #[allow(unused_imports)]
-pub(crate) use self::ops::{handle_chat_model, handle_compact, parallel_runtime_keys};
+pub(crate) use self::ops::{handle_chat_model, handle_compact};
 
 /// The in-flight chat turn for a connection, if any.
 #[allow(unused_imports)]

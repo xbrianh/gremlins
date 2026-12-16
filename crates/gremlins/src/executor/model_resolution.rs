@@ -93,7 +93,10 @@ pub(crate) fn resolve_model_spec(
     enclosing_model: Option<&ModelURI>,
 ) -> Result<ModelURI, RunError> {
     if let Some(selection) = &runtime_config.resolved_model_selection {
-        let path = state.read_str("model_stage_path");
+        let path = super::state::projection::string(super::state::projection::field(
+            state.state_tree(),
+            "model_stage_path",
+        ));
         let path = if path.is_empty() { stage.name() } else { &path };
         return ModelURI::parse(selection.model_for_stage(path))
             .map_err(|error| RunError::stage_failed(stage.name(), error));

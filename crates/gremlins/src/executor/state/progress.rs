@@ -74,7 +74,111 @@ fn frame_mut<'a>(state: &'a mut Map<String, Value>, path: &[String]) -> Option<&
     Some(frame)
 }
 
+/// History is an occurrence index, not a transition trace. Keep only the most
+/// recent structural position for each named path within its enclosing repeat
+/// occurrence. Publications remain ordered and immutable because rewinds need
+/// their production positions and bindings. In particular, retries and repeated
+/// cursor admission must not append identical full snapshots indefinitely.
+fn compact_cursor(cursor: &Value) -> Value {
+    let mut compact = Map::new();
+    for key in [
+        "name",
+        "type",
+        "iteration",
+        "child_index",
+        "done",
+        "cursor_run_id",
+    ] {
+        if let Some(value) = cursor.get(key) {
+            compact.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(child) = cursor.get("child") {
+        compact.insert("child".into(), compact_cursor(child));
+    }
+    if let Some(branches) = cursor.get("branches").and_then(Value::as_object) {
+        compact.insert(
+            "branches".into(),
+            branches
+                .iter()
+                .map(|(name, branch)| (name.clone(), compact_cursor(branch)))
+                .collect::<Map<_, _>>()
+                .into(),
+        );
+    }
+    compact.into()
+}
+
+fn occurrence_key(cursor: &Value) -> Vec<(String, Option<u64>)> {
+    let mut key = Vec::new();
+    let mut frame = cursor;
+    while let Some(name) = frame.get("name").and_then(Value::as_str) {
+        // The leaf's own iteration is deliberately excluded: its latest
+        // iteration supersedes earlier structural observations. Ancestor
+        // iterations remain significant when selecting a nested occurrence.
+        key.push((name.to_owned(), None));
+        let Some(child) = frame.get("child") else {
+            break;
+        };
+        key.last_mut().unwrap().1 = frame.get("iteration").and_then(Value::as_u64);
+        frame = child;
+    }
+    key
+}
+
+fn record_progress(
+    state_file: &std::path::Path,
+    state: &mut Map<String, Value>,
+    outputs: Map<String, Value>,
+) -> Result<(), StateError> {
+    let cursor = compact_cursor(state.get("cursor").unwrap_or(&Value::Null));
+    super::history::append(
+        state_file,
+        state,
+        &serde_json::json!({"cursor": cursor, "outputs": outputs}),
+    )
+}
+
+pub(super) fn apply_history_entry(
+    state: &mut Map<String, Value>,
+    entry: Value,
+) -> Result<(), StateError> {
+    let history = state
+        .entry("progress_history")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| StateError::Other("invalid progress history".into()))?;
+    let key = occurrence_key(&entry["cursor"]);
+    if entry["outputs"].as_object().is_some_and(Map::is_empty) {
+        history.retain(|previous| {
+            !previous
+                .get("outputs")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+                || occurrence_key(&previous["cursor"]) != key
+        });
+    }
+    history.push(entry);
+    Ok(())
+}
+
+fn stage_path(state: &Map<String, Value>) -> Option<Value> {
+    projection::borrowed_field(state, "model_stage_path")
+}
+
+fn update_stage_timestamp(state: &mut Map<String, Value>, previous: Option<Value>) {
+    if stage_path(state) != previous {
+        state.insert("stage_updated_at".into(), now_stamp().into());
+    }
+}
+
 fn complete_frame(state: &mut Map<String, Value>, path: &[String]) {
+    let previous = stage_path(state);
+    advance_frame(state, path);
+    update_stage_timestamp(state, previous);
+}
+
+fn advance_frame(state: &mut Map<String, Value>, path: &[String]) {
     let Some((last, parent_path)) = path.split_last() else {
         if let Some(frame) = frame_mut(state, &[]).and_then(Value::as_object_mut) {
             frame.insert("done".into(), Value::Bool(true));
@@ -109,6 +213,7 @@ pub(super) fn enter(
     let sf = store.state_file();
     let _lock = acquire_lock(&sf)?;
     let mut state = read_json_map(&sf)?;
+    let previous = stage_path(&state);
     if let Some((last, parent)) = path.split_last() {
         let parent = frame_mut(&mut state, parent)
             .and_then(Value::as_object_mut)
@@ -117,6 +222,8 @@ pub(super) fn enter(
     } else {
         state.insert("cursor".into(), frame);
     }
+    update_stage_timestamp(&mut state, previous);
+    record_progress(&sf, &mut state, Map::new())?;
     durable_replace(&sf, &serde_json::to_vec(&state)?)
 }
 
@@ -124,6 +231,7 @@ pub(super) fn complete(store: &FileSystemStateStore, path: &[String]) -> Result<
     let sf = store.state_file();
     let _lock = acquire_lock(&sf)?;
     let mut state = read_json_map(&sf)?;
+    record_progress(&sf, &mut state, Map::new())?;
     complete_frame(&mut state, path);
     durable_replace(&sf, &serde_json::to_vec(&state)?)
 }
@@ -303,9 +411,12 @@ fn publish_sync(
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| StateError::Other("invalid published output map".into()))?;
+    let mut history_outputs = Map::new();
     for (key, _, destination) in bindings {
+        history_outputs.insert(key.clone(), Value::String(destination.clone()));
         published.insert(key, Value::String(destination));
     }
+    record_progress(&sf, &mut state, history_outputs)?;
     complete_frame(&mut state, cursor_path);
     let bytes = serde_json::to_vec(&state)?;
     check_cancel(&cancellation)?;
@@ -328,6 +439,101 @@ mod tests {
         let store = FileSystemStateStore::from_path(root.to_owned());
         store.write_state(&Map::new()).unwrap();
         store
+    }
+
+    #[test]
+    fn cursor_stage_changes_persist_timestamps() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(temp.path());
+        enter(
+            &main,
+            &[],
+            json!({"name":"pipeline","type":"sequence","done":false}),
+        )
+        .unwrap();
+        assert!(!main.state_tree()["stage_updated_at"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+
+        let child_path = ["child".into()];
+        let child = json!({"name":"work","type":"exec","done":false});
+        let mut snapshot = main.state_tree();
+        snapshot.insert("stage_updated_at".into(), json!("previous"));
+        main.write_state(&snapshot).unwrap();
+        enter(&main, &child_path, child.clone()).unwrap();
+        let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
+        let timestamp = reopened.state_tree()["stage_updated_at"].clone();
+        assert_ne!(timestamp, "previous");
+        assert!(!timestamp.as_str().unwrap().is_empty());
+
+        let mut snapshot = main.state_tree();
+        snapshot.insert("stage_updated_at".into(), json!("unchanged"));
+        main.write_state(&snapshot).unwrap();
+        enter(&main, &child_path, child).unwrap();
+        assert_eq!(main.state_tree()["stage_updated_at"], "unchanged");
+        complete(&main, &child_path).unwrap();
+        assert_ne!(reopened.state_tree()["stage_updated_at"], "unchanged");
+
+        let mut snapshot = main.state_tree();
+        snapshot.insert("stage_updated_at".into(), json!("completed"));
+        main.write_state(&snapshot).unwrap();
+        complete(&main, &[]).unwrap();
+        assert_eq!(reopened.state_tree()["stage_updated_at"], "completed");
+    }
+
+    #[test]
+    fn history_retains_completed_nested_iteration_and_repeat_enters() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(temp.path());
+        let prior = json!({"cursor":{"name":"prior"},"outputs":{}});
+        let mut state = Map::new();
+        state.insert("progress_history".into(), json!([prior.clone()]));
+        main.write_state(&state).unwrap();
+        let root = json!({"name":"outer","type":"sequence","iteration":3,
+            "child_index":0,"scope":"outer~3","child":{
+                "name":"inner","type":"sequence","iteration":7,
+                "child_index":2,"scope":"outer~3/inner~7","done":false}});
+        enter(&main, &[], root.clone()).unwrap();
+        let mut updated = root["child"].clone();
+        updated["iteration"] = json!(8);
+        updated["scope"] = json!("outer~3/inner~8");
+        enter(&main, &["child".into()], updated.clone()).unwrap();
+        enter(&main, &["child".into()], updated).unwrap();
+        let before_complete = main.state_tree()["cursor"].clone();
+        complete(&main, &["child".into()]).unwrap();
+        complete(&main, &[]).unwrap();
+
+        let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
+        let snapshot = reopened.state_tree();
+        let history = snapshot["progress_history"].as_array().unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0], prior);
+        assert_eq!(history[1]["cursor"], compact_cursor(&before_complete));
+        assert_eq!(history[1]["cursor"]["child"]["iteration"], 8);
+        assert!(history[1]["cursor"]["child"].get("scope").is_none());
+        assert_eq!(history[2]["cursor"]["iteration"], 3);
+        assert!(history.iter().all(|entry| entry["outputs"] == json!({})));
+        assert_eq!(snapshot["cursor"]["done"], true);
+        assert!(snapshot["cursor"].get("child").is_none());
+    }
+
+    #[test]
+    fn repeated_admission_has_bounded_structural_history() {
+        let mut state = Map::new();
+        for iteration in 1..=1000 {
+            state.insert(
+                "cursor".into(),
+                json!({"name":"loop","type":"sequence",
+                "iteration":iteration,"child_index":0}),
+            );
+            let entry = json!({"cursor": state["cursor"], "outputs": {}});
+            apply_history_entry(&mut state, entry.clone()).unwrap();
+            apply_history_entry(&mut state, entry).unwrap();
+        }
+        let history = state["progress_history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["cursor"]["iteration"], 1000);
     }
 
     #[test]
@@ -374,6 +580,14 @@ mod tests {
         let snapshot = main.state_tree();
         assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
         assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 3);
+        let history = snapshot["progress_history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["outputs"], snapshot[OUTPUTS]);
+        assert_eq!(history[1]["cursor"]["branches"]["child"]["done"], false);
+        assert!(history[1]["outputs"].get("artifact://skipped").is_none());
+        assert!(history[1]["outputs"]
+            .get("artifact://child/skipped")
+            .is_none());
         assert_eq!(
             main.content("artifact://fresh", None).await.unwrap(),
             "fresh"
@@ -623,6 +837,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let publishing_cursor = main.state_tree()["cursor"].clone();
         main.publish_stage_outputs(&local, &["child".into()])
             .await
             .unwrap();
@@ -631,14 +846,30 @@ mod tests {
         assert_eq!(snapshot["cursor"]["iteration"], 2);
         assert!(snapshot["cursor"].get("child").is_none());
         assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 2);
+        let history = snapshot["progress_history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["cursor"], compact_cursor(&publishing_cursor));
+        assert_eq!(history[1]["outputs"], snapshot[OUTPUTS]);
+        for key in ["artifact://one", "artifact://two"] {
+            let destination = history[1]["outputs"][key].as_str().unwrap();
+            assert_eq!(destination, main.data_uri(key).await.unwrap());
+            assert_eq!(std::fs::read_to_string(destination).unwrap(), key);
+        }
         for key in ["artifact://one", "artifact://two"] {
             assert_eq!(main.content(key, None).await.unwrap(), key);
         }
         let reopened = FileSystemStateStore::from_path(main.root_dir().to_owned());
         assert_eq!(reopened.keys().await.len(), 2);
+        assert_eq!(reopened.state_tree(), snapshot);
         let empty = store(&temp.path().join("empty"));
         main.publish_stage_outputs(&empty, &[]).await.unwrap();
-        assert_eq!(main.state_tree()["cursor"]["done"], true);
+        let completed = main.state_tree();
+        assert_eq!(completed["cursor"]["done"], true);
+        assert_eq!(
+            completed["progress_history"][2]["cursor"],
+            compact_cursor(&snapshot["cursor"])
+        );
+        assert_eq!(completed["progress_history"][2]["outputs"], json!({}));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -226,17 +226,6 @@ async fn run_stage_scoped(
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
-    let saved_model_path = gremlin.state.read_str("model_stage_path");
-    let model_path = stage_key(
-        &gremlin.state.read_str("model_stage_prefix"),
-        &stage_key(&stage_usage_path, stage.name()),
-    );
-    gremlin.state.patch(
-        &[],
-        &[("model_stage_path".into(), Value::String(model_path))]
-            .into_iter()
-            .collect(),
-    );
 
     // Every dispatched stage gets boundaries, including stages omitted from display state.
     let (invocation, client) = match invocation {
@@ -264,17 +253,10 @@ async fn run_stage_scoped(
     emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
     emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
-    // Keep `state.stage` pointed at the enclosing composite so `ls`,
-    // `info`, and `/watch` show the human-readable stage name (not an
-    // internal execution key like `reviews/checks` or `1~reviews~1`).
-    // The leaf name goes into `sub_stage` for Ctrl+O classification.
     let is_leaf = matches!(
         stage,
         ExecutorStage::Agent { .. } | ExecutorStage::Exec { .. }
     );
-    if is_leaf {
-        gremlin.state.set_stage_path(stage.name(), None, sequences);
-    }
     if is_leaf {
         emit_corr_event(
             &invocation.corr_id(),
@@ -340,15 +322,6 @@ async fn run_stage_scoped(
         gremlin.resume_cursor = None;
         gremlin.state.store_ref().cursor_complete(&cursor_path)?;
     }
-    if display_stage.is_some() && is_leaf {
-        gremlin.state.finish_scoped_leaf();
-    }
-    gremlin.state.patch(
-        &[],
-        &[("model_stage_path".into(), Value::String(saved_model_path))]
-            .into_iter()
-            .collect(),
-    );
     if top_level {
         let line = match &result {
             Err(RunError::Bail { reason }) => Some(format!("bailed: {reason}")),
@@ -572,7 +545,6 @@ impl Gremlin {
 
     async fn run_announced_stage(&mut self, stage: &ExecutorStage) -> Result<(), RunError> {
         let corr = self.stage_corr_id(stage);
-        self.state.set_stage(stage.name(), None, "");
         emit_corr_event(
             &corr,
             EventKind::StageTransition {
@@ -1505,6 +1477,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.to_string(), expected);
+    }
+
+    #[tokio::test]
+    async fn resolved_selection_keeps_nonempty_cursor_path_when_leaf_differs() {
+        let (_sandbox, mut gremlin) = GremlinBuilder::new(vec![AgentBuilder::new("work")
+            .prompt("hi")
+            .build()
+            .unwrap()])
+        .model("cmd/default")
+        .random_id()
+        .build();
+        gremlin.runtime_config.resolved_model_selection =
+            Some(crate::definition::ResolvedModelSelection {
+                requested: "profile/replacement".into(),
+                default_model: "cmd/default".into(),
+                stage_models_exact: [
+                    ("pipeline/review".into(), "cmd/cursor".into()),
+                    ("work".into(), "cmd/bare".into()),
+                ]
+                .into(),
+                stage_models_prefix: Default::default(),
+                task_models: None,
+            });
+        gremlin
+            .state
+            .store_ref()
+            .cursor_enter(
+                &[],
+                serde_json::json!({
+                    "name": "pipeline", "type": "sequence", "done": false,
+                    "child": {"name": "review", "type": "agent", "done": false}
+                }),
+            )
+            .unwrap();
+        let stage = gremlin.definition.next_stage().await.unwrap();
+        let resolved = resolve_model_spec(
+            &stage,
+            &gremlin.runtime_config,
+            gremlin.state.store_ref(),
+            gremlin.definition.default_model(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.to_string(), "cmd/cursor");
     }
 
     #[tokio::test]

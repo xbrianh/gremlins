@@ -96,6 +96,9 @@ pub struct GremlinStatus {
 
 impl GremlinStatus {
     pub(crate) fn from_tree(id: &str, tree: &Map<String, Value>, state_dir: PathBuf) -> Self {
+        let mut projected = tree.clone();
+        state::projection::project(&mut projected);
+        let tree = &projected;
         let recorded = str_field(tree, "definition_path");
         let definition = Path::new(&recorded)
             .file_stem()
@@ -106,7 +109,11 @@ impl GremlinStatus {
         Self {
             id: id.to_owned(),
             status: persisted_status(tree, &state_dir),
-            stage: str_field(tree, "stage"),
+            stage: tree
+                .get("sub_stage")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| str_field(tree, "stage")),
             definition,
             project_root: str_field(tree, "project_root").into(),
             workdir: str_field(tree, "workdir").into(),

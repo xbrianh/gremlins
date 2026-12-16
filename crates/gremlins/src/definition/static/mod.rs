@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+#[cfg(test)]
 use std::collections::HashSet;
 
 use crate::clients::client::ModelURI;
@@ -285,11 +286,13 @@ impl StaticDefinition {
     }
 
     /// Whether `name` is a top-level stage in this definition.
+    #[cfg(test)]
     pub(crate) fn has_top_level_stage(&self, name: &str) -> bool {
         self.stages.iter().any(|stage| stage.name() == name)
     }
 
     /// Artifact keys produced by every top-level stage.
+    #[cfg(test)]
     pub(crate) fn artifact_keys_produced(&self) -> HashSet<String> {
         self.stages
             .iter()
@@ -300,6 +303,7 @@ impl StaticDefinition {
     /// Artifact keys produced by top-level stages before `target`.
     ///
     /// Returns an error when `target` is not a top-level stage.
+    #[cfg(test)]
     pub(crate) fn artifact_keys_produced_before(
         &self,
         target: &str,

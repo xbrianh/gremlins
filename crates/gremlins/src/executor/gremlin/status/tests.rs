@@ -482,7 +482,7 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     let old = create("gr-list", json!({"stage": "old"}));
     let latest = old.root_dir().with_file_name("gr-list-0002");
     std::fs::create_dir_all(&latest).unwrap();
-    std::fs::write(latest.join("state.json"), json!({"id": "gr-list", "status": "running", "stage": "new", "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string()).unwrap();
+    std::fs::write(latest.join("state.json"), json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string()).unwrap();
     let closed = create("gr-closed", json!({}));
     std::fs::write(closed.root_dir().join("closed"), "").unwrap();
     let empty = create("gr-empty", json!({}));
@@ -495,6 +495,49 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     assert_eq!(runs[0].view.status, "running");
     assert_eq!(runs[0].view.state_dir, latest);
     assert_eq!(runs[0].launch_cmd, "gremlins launch test");
+}
+
+#[test]
+fn listings_and_info_project_active_nested_cursor_without_writing_state() {
+    let _sandbox = Sandbox::new();
+    let id = "gr-nested-cursor-status";
+    let store = create(
+        id,
+        json!({
+            "stage": "stale-stage",
+            "sub_stage": "stale-sub-stage",
+            "definition_path": "/missing/pipeline.json5",
+            "cursor": {
+                "name": "pipeline", "type": "sequence", "done": false,
+                "child": {
+                    "name": "review", "type": "sequence", "done": false,
+                    "child": {"name": "work", "type": "agent", "done": false}
+                }
+            }
+        }),
+    );
+    let path = store.root_dir().join("state.json");
+    let before = std::fs::read(&path).unwrap();
+    let recorded: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(recorded["stage"], "stale-stage");
+    assert_eq!(recorded["sub_stage"], "stale-sub-stage");
+
+    for _ in 0..2 {
+        let runs = list_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].view.id, id);
+        assert_eq!(runs[0].view.status, "running");
+        assert_eq!(runs[0].view.stage, "work");
+        assert_eq!(runs[0].view.info_json()["stage"], "work");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let gremlin = Gremlin::from(id).unwrap();
+        let info = gremlin.status_view().info_json();
+        assert_eq!(info["status"], "running");
+        assert_eq!(info["stage"], "work");
+        assert!(gremlin.definition.is_stub());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 }
 
 #[test]
@@ -574,7 +617,7 @@ fn listing_does_not_read_bail_info() {
 
 #[test]
 fn live_forces_running_and_preserves_snapshot_and_bail() {
-    let tree = json!({"status": "done", "stage": "last", "pid": "legacy", "exit_code": 7, "ended_at": "end", "unrelated": {"large": true}});
+    let tree = json!({"status": "done", "stage": "stale", "cursor": {"name":"last","type":"exec","done":true}, "pid": "legacy", "exit_code": 7, "ended_at": "end", "unrelated": {"large": true}});
     let tree = tree.as_object().unwrap();
     let bail = json!({"detail": "live bail"}).as_object().unwrap().clone();
     let view = GremlinStatus::live("gr-live", tree, PathBuf::from("/state"), Some(bail.clone()));

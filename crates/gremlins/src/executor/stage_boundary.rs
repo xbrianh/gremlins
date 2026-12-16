@@ -292,7 +292,11 @@ mod tests {
         use std::sync::{mpsc, Arc, Barrier};
 
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("state.json"), r#"{"stage":"pipeline"}"#).unwrap();
+        std::fs::write(
+            dir.path().join("state.json"),
+            r#"{"cursor":{"name":"pipeline","type":"sequence","done":false}}"#,
+        )
+        .unwrap();
         let store = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
         let run = format!("concurrent-{}", super::super::state::token_hex(16));
         let barrier = Arc::new(Barrier::new(8));

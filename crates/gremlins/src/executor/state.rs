@@ -25,7 +25,9 @@ use crate::config;
 /// Shared execution cancellation used by transactional publication.
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
+mod history;
 pub(crate) mod progress;
+pub(crate) mod projection;
 #[cfg(test)]
 mod publication_tests;
 mod resume;
@@ -769,11 +771,18 @@ impl FileSystemStateStore {
         ephemeral: bool,
     ) -> Result<Self, StateError> {
         validate_gremlin_id_format(gremlin_id)?;
+        // Only creation can attest that tracking covers the entire attempt.
+        // Opening or resuming an older attempt must never add this seal.
+        let mut initial = initial.clone();
+        initial.insert("progress_history_complete".into(), Value::Bool(true));
+        initial
+            .entry("progress_history")
+            .or_insert_with(|| Value::Array(Vec::new()));
         if ephemeral {
             let temp = tempfile::TempDir::new().map_err(StateError::Io)?;
             let state_dir = temp.path().to_path_buf();
             std::fs::create_dir_all(state_dir.join("artifacts"))?;
-            write_state(&state_dir, initial)?;
+            write_state(&state_dir, &initial)?;
             Ok(FileSystemStateStore {
                 root: StateRoot::Temp(temp),
             })
@@ -781,7 +790,7 @@ impl FileSystemStateStore {
             let state_dir = attempt_dir_path(gremlin_id, 1);
             std::fs::create_dir_all(&state_dir)?;
             std::fs::create_dir_all(state_dir.join("artifacts"))?;
-            write_state(&state_dir, initial)?;
+            write_state(&state_dir, &initial)?;
             Ok(FileSystemStateStore {
                 root: StateRoot::Path(state_dir),
             })
@@ -1450,7 +1459,14 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn state_tree(&self) -> Map<String, Value> {
-        read_state_json(Some(&self.state_file()))
+        let path = self.state_file();
+        let mut state = read_state_json(Some(&path));
+        // Never expose an incomplete provenance array as complete to rewind.
+        if history::materialize(&path, &mut state).is_err() {
+            state.remove("progress_history_complete");
+            state.remove("progress_history");
+        }
+        state
     }
 
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError> {
@@ -1561,7 +1577,8 @@ impl StateStore for FileSystemStateStore {
 
     fn get_field(&self, name: &str) -> Option<Value> {
         let default = default_for(name)?;
-        let data = read_state_json(Some(&self.state_file()));
+        let mut data = read_state_json(Some(&self.state_file()));
+        projection::project(&mut data);
         Some(data.get(name).cloned().unwrap_or(default))
     }
 
@@ -1570,7 +1587,8 @@ impl StateStore for FileSystemStateStore {
         if !sf.exists() {
             return None;
         }
-        let data = read_state_json(Some(&sf));
+        let mut data = read_state_json(Some(&sf));
+        projection::project(&mut data);
         match data.get(field) {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.clone()),
@@ -1582,7 +1600,9 @@ impl StateStore for FileSystemStateStore {
         if !sf.exists() {
             return String::new();
         }
-        match read_state_json(Some(&sf)).get(field) {
+        let mut data = read_state_json(Some(&sf));
+        projection::project(&mut data);
+        match data.get(field) {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Number(n)) if n.as_f64() != Some(0.0) => n.to_string(),
             Some(Value::Bool(true)) => "True".into(),
@@ -1714,11 +1734,7 @@ impl StateStore for FileSystemStateStore {
         );
         fields.insert("ended_at".into(), Value::String(now_stamp()));
         fields.insert("exit_code".into(), Value::from(exit_code));
-        let mut delete = vec![ACTIVE_INVOCATIONS.into()];
-        if exit_code == 0 {
-            delete.push("cursor".into());
-        }
-        self.patch(&delete, &fields);
+        self.patch(&[ACTIVE_INVOCATIONS.into()], &fields);
         let _ = File::create(self.root.path().join(FINISHED_MARKER));
     }
 
@@ -1806,6 +1822,8 @@ impl StateStore for FileSystemStateStore {
                 .await?;
             let mut initial = Map::new();
             initial.insert("id".into(), Value::String(child_gremlin_id.to_string()));
+            initial.insert("progress_history_complete".into(), Value::Bool(true));
+            initial.insert("progress_history".into(), Value::Array(Vec::new()));
             child_store.write_state(&initial)?;
             Ok(Box::new(child_store))
         } else {
@@ -1826,6 +1844,8 @@ impl StateStore for FileSystemStateStore {
                 .await?;
             let mut initial = Map::new();
             initial.insert("id".into(), Value::String(child_gremlin_id.to_string()));
+            initial.insert("progress_history_complete".into(), Value::Bool(true));
+            initial.insert("progress_history".into(), Value::Array(Vec::new()));
             child_store.write_state(&initial)?;
             Ok(Box::new(child_store))
         }
@@ -2535,9 +2555,29 @@ impl StateData {
 
     // --- delegating reads ---
 
-    delegate!(pub store, fn get_field(&self, name: &str) -> Option<Value>);
-    delegate!(pub store, fn read_field(&self, field: &str) -> Option<Value>);
-    delegate!(pub store, fn read_str(&self, field: &str) -> String);
+    pub fn get_field(&self, name: &str) -> Option<Value> {
+        if projection::is_projected(name) {
+            projection::field(self.store.state_tree(), name).or_else(|| default_for(name))
+        } else {
+            self.store.get_field(name)
+        }
+    }
+
+    pub fn read_field(&self, field: &str) -> Option<Value> {
+        if projection::is_projected(field) {
+            projection::field(self.store.state_tree(), field)
+        } else {
+            self.store.read_field(field)
+        }
+    }
+
+    pub fn read_str(&self, field: &str) -> String {
+        if projection::is_projected(field) {
+            projection::string(self.read_field(field))
+        } else {
+            self.store.read_str(field)
+        }
+    }
     delegate!(pub store, fn stage_error(&self) -> Option<Map<String, Value>>);
     delegate!(pub store, fn stage_error_for_attempt(&self, attempt: &str) -> Result<Option<Map<String, Value>>, String>);
 
@@ -2615,52 +2655,6 @@ impl StateData {
             gremlin_id: Some("test".into()),
             store: Arc::new(FileSystemStateStore::from_path(state_dir.to_path_buf())),
         }
-    }
-
-    /// Set the gremlin's current stage identity for `ls`, `info`, and watch
-    /// history selection.
-    ///
-    /// `leaf_name` is the name of the active leaf stage (agent or exec).
-    /// `display_stage` is the human-readable enclosing composite name (or empty
-    /// for top-level stages).  When non-empty, `state.stage` is pinned to the
-    /// display name and `state.sub_stage` holds the leaf name.
-    pub fn set_stage(&self, leaf_name: &str, sub_stage: Option<&Value>, display_stage: &str) {
-        let sequences = if display_stage.is_empty() {
-            &[][..]
-        } else {
-            std::slice::from_ref(&display_stage)
-        };
-        self.set_stage_path(leaf_name, sub_stage, sequences);
-    }
-
-    /// Keep the enclosing sequence path in the same snapshot as the displayed
-    /// stage: sibling sequences can each contain a leaf with the same name.
-    pub(crate) fn set_stage_path(&self, leaf: &str, sub_stage: Option<&Value>, sequences: &[&str]) {
-        let stage = sequences.first().copied().unwrap_or(leaf);
-        if self.gremlin_id.as_deref().unwrap_or("").is_empty() || stage.is_empty() {
-            return;
-        }
-        let mut fields = Map::new();
-        fields.insert("stage".into(), Value::from(stage));
-        fields.insert("stage_updated_at".into(), Value::from(now_stamp()));
-        let mut delete = Vec::new();
-        if sequences.is_empty() {
-            delete.push("active_sequence".into());
-            if let Some(sub_stage) = sub_stage {
-                fields.insert("sub_stage".into(), sub_stage.clone());
-            } else {
-                delete.push("sub_stage".into());
-            }
-        } else {
-            fields.insert("active_sequence".into(), serde_json::json!(sequences));
-            fields.insert("sub_stage".into(), Value::from(leaf));
-        }
-        self.store.patch(&delete, &fields);
-    }
-
-    /// Expire a sequence's active path, leaving the last displayed stage and leaf intact.
-    pub(crate) fn finish_scoped_leaf(&self) {
-        self.store.patch(&["active_sequence".into()], &Map::new());
     }
 
     /// Delete the whole `parallel_attempts` map.
@@ -3212,7 +3206,9 @@ mod tests {
         let sf = state_dir.join("state.json");
         std::fs::write(
             &sf,
-            format!(r#"{{"id": "{gremlin_id}", "stage": "implement"}}"#),
+            format!(
+                r#"{{"id": "{gremlin_id}", "cursor": {{"name": "implement", "type": "agent", "done": false}}}}"#
+            ),
         )
         .unwrap();
         sf
@@ -3260,7 +3256,10 @@ mod tests {
             let d = StateData::open("gr-test").unwrap();
             assert_eq!(d.get_field("stage").unwrap(), "implement");
             let mut fields = Map::new();
-            fields.insert("stage".into(), Value::String("review".into()));
+            fields.insert(
+                "cursor".into(),
+                serde_json::json!({"name": "review", "type": "agent", "done": false}),
+            );
             d.patch(&[], &fields);
             assert_eq!(d.get_field("stage").unwrap(), "review");
             let _ = sf;
@@ -3309,52 +3308,6 @@ mod tests {
             assert_eq!(raw.get("id").unwrap(), "gr-test");
             assert!(!raw.contains_key("sub_stage"));
         });
-    }
-
-    #[test]
-    fn set_stage_writes_stamp_and_deletes_sub_stage() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.set_stage("implement", Some(&serde_json::json!({"k": 1})), "");
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("stage").unwrap(), "implement");
-            assert_eq!(raw.get("sub_stage").unwrap(), &serde_json::json!({"k": 1}));
-            let ts = raw.get("stage_updated_at").unwrap().as_str().unwrap();
-            assert!(ts.ends_with('Z'));
-            assert_eq!(ts.len(), 20);
-
-            d.set_stage("review-code", None, "");
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("stage").unwrap(), "review-code");
-            assert!(!raw.contains_key("sub_stage"));
-        });
-    }
-
-    #[test]
-    fn set_stage_parent_pins_stage_and_sub_stage() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.set_stage("github-review-pull-request", None, "reviews");
-            let raw = read_state_json(Some(&sf));
-            assert_eq!(raw.get("stage").unwrap(), "reviews");
-            assert_eq!(raw.get("sub_stage").unwrap(), "github-review-pull-request");
-        });
-    }
-
-    #[test]
-    fn finish_scoped_leaf_expires_path_without_changing_display() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = StateData::with_state_dir(dir.path());
-        state.set_stage_path("work", None, &["pipeline", "review"]);
-        let mut expected = state.state_tree();
-        assert_eq!(
-            expected.remove("active_sequence"),
-            Some(serde_json::json!(["pipeline", "review"]))
-        );
-        state.finish_scoped_leaf();
-        assert_eq!(state.state_tree(), expected);
     }
 
     #[test]
@@ -3668,7 +3621,7 @@ mod tests {
             std::fs::create_dir_all(&state_dir).unwrap();
             std::fs::write(
                 state_dir.join("state.json"),
-                r#"{"id": "existing", "stage": "done"}"#,
+                r#"{"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}"#,
             )
             .unwrap();
             let d = StateData::open("existing").unwrap();
@@ -4288,7 +4241,10 @@ mod tests {
                 rt.block_on(async {
                     let mut initial = Map::new();
                     initial.insert("id".into(), Value::String(id.into()));
-                    initial.insert("stage".into(), Value::String(initial_stage.into()));
+                    initial.insert(
+                        "cursor".into(),
+                        serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
+                    );
                     initial.insert("status".into(), Value::String("stopped".into()));
                     let store = FileSystemStateStore::create(id, &initial, false).unwrap();
 
@@ -4312,7 +4268,10 @@ mod tests {
 
                     let mut rewind = Map::new();
                     rewind.insert("id".into(), Value::String(id.into()));
-                    rewind.insert("stage".into(), Value::String(target_stage.into()));
+                    rewind.insert(
+                        "cursor".into(),
+                        serde_json::json!({"name": target_stage, "type": "agent", "done": false}),
+                    );
                     rewind.insert("status".into(), Value::Null);
                     if name == "preserved_keys" {
                         rewind.insert(
@@ -4384,6 +4343,7 @@ mod tests {
                 let mut initial = Map::new();
                 initial.insert("id".into(), Value::String("gr-definition".into()));
                 let store = FileSystemStateStore::create("gr-definition", &initial, false).unwrap();
+                let initial = store.state_tree();
                 let original = b"{\"name\":\"parent\"}";
                 let replacement = b"{\"name\":\"replacement\"}";
                 std::fs::write(store.root_dir().join("definition.json"), original).unwrap();
@@ -4466,6 +4426,7 @@ mod tests {
                 initial.insert("stage".into(), Value::String("build".into()));
                 initial.insert("status".into(), Value::String("stopped".into()));
                 let store = FileSystemStateStore::create(id, &initial, false).unwrap();
+                let initial = store.state_tree();
                 let original = b"{\"name\":\"parent\"}";
                 std::fs::write(store.root_dir().join("definition.json"), original).unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());

@@ -42,6 +42,127 @@ mod accounting_tests;
 #[path = "parallel/resume_tests.rs"]
 mod resume_tests;
 
+#[cfg(test)]
+#[path = "parallel/rewind_tests.rs"]
+mod rewind_tests;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RewindSeed {
+    cursor: serde_json::Value,
+    keys: Vec<String>,
+    source_snapshot: Option<RewindSource>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RewindSource {
+    attempt: std::path::PathBuf,
+    bindings: std::collections::BTreeMap<String, String>,
+    history: serde_json::Value,
+}
+
+fn rewind_seed(
+    frame: Option<&serde_json::Value>,
+    name: &str,
+) -> Result<Option<RewindSeed>, RunError> {
+    let Some(value) = frame.and_then(|frame| frame.get("rewind_seed")) else {
+        return Ok(None);
+    };
+    let invalid = || RunError::Message(format!("invalid rewind_seed for branch {name}"));
+    let seed: RewindSeed = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    if frame.is_some_and(|frame| {
+        frame.get("done").and_then(|v| v.as_bool()) != Some(false)
+            || frame.get("cursor_run_id").is_some()
+    }) || !seed.cursor.is_object()
+        || seed.cursor.get("name").and_then(|v| v.as_str()) != Some(name)
+        || seed.cursor.get("type").and_then(|v| v.as_str()).is_none()
+        || seed.cursor.get("done").and_then(|v| v.as_bool()) != Some(false)
+        || seed.source_snapshot.as_ref().is_some_and(|source| {
+            !source.attempt.is_absolute()
+                || !source.history.is_array()
+                || seed
+                    .keys
+                    .iter()
+                    .any(|key| !source.bindings.contains_key(key))
+                || source.bindings.len() != seed.keys.len()
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(Some(seed))
+}
+
+async fn seed_rewind_child(child: &mut Gremlin, seed: RewindSeed) -> Result<(), RunError> {
+    // Historical seeds carry exact immutable publication bindings, not a run ID
+    // whose latest attempt can change between planning and dispatch.
+    let retained = if seed.source_snapshot.is_none() {
+        let registered = child.state.keys().await;
+        let keys = if seed.keys.is_empty() {
+            registered
+        } else {
+            if let Some(key) = seed.keys.iter().find(|key| !registered.contains(key)) {
+                return Err(RunError::Message(format!(
+                    "rewind seed artifact is not registered: {key}"
+                )));
+            }
+            seed.keys.clone()
+        };
+        Some(
+            child
+                .state
+                .store_ref()
+                .checkout_registry(&keys)
+                .await
+                .map_err(|error| RunError::Message(error.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let expected = child.state.state_tree();
+    let mut fields = expected.clone();
+    fields.insert("cursor".into(), seed.cursor);
+    fields.remove("parallel_attempts");
+    fields.remove("published_outputs");
+    fields.insert(
+        "progress_history".into(),
+        seed.source_snapshot
+            .as_ref()
+            .map_or_else(|| serde_json::json!([]), |source| source.history.clone()),
+    );
+    fields.insert("progress_history_complete".into(), true.into());
+    // Fork the NEW child's attempt, never the historical source child's.
+    // This retains fresh identity/model/definition provenance and drops all
+    // inherited registry bindings before importing the selected source keys.
+    let forked = child
+        .state
+        .fork_to_stage_conditional(&expected, &[], &fields, None)
+        .await
+        .map_err(|error| RunError::Message(error.to_string()))?;
+    if let Some(retained) = retained {
+        forked
+            .join(
+                retained.store.as_ref(),
+                crate::executor::state::Collision::Error,
+                None,
+            )
+            .await
+            .map_err(|error| RunError::Message(error.to_string()))?;
+    }
+    if let Some(source) = seed.source_snapshot {
+        for (key, binding) in source.bindings {
+            let uri = crate::artifacts::uri::Uri::parse(&key)
+                .map_err(|error| RunError::Message(error.to_string()))?;
+            forked
+                .copy_into_registry(&uri, std::path::Path::new(&binding))
+                .await
+                .map_err(|error| RunError::Message(error.to_string()))?;
+        }
+    }
+    child.state.swap_store(forked);
+    Ok(())
+}
+
 use identity::{child_id, resolve_try};
 
 /// Build a human-readable failure reason for a child that exited non-zero.
@@ -165,6 +286,7 @@ pub(crate) async fn run_parallel(
             .and_then(|f| f.get("done"))
             .and_then(|v| v.as_bool())
             == Some(true);
+        let seed = rewind_seed(previous, name)?;
         let recorded = previous.and_then(|f| f.get("cursor_run_id"));
         let recorded = match recorded {
             Some(value) => Some(
@@ -187,7 +309,7 @@ pub(crate) async fn run_parallel(
         if completed && recorded.is_none() {
             done.insert(name.to_owned());
         } else {
-            pending.push_back((child, recorded, completed));
+            pending.push_back((child, recorded, completed, seed));
         }
     }
     let ordinal = resolve_try(
@@ -216,7 +338,7 @@ pub(crate) async fn run_parallel(
                 {
                     return Err(RunError::Message("parallel group cancelled".into()));
                 }
-                let Some((child, recorded, completed)) = pending.pop_front() else {
+                let Some((child, recorded, completed, seed)) = pending.pop_front() else {
                     break;
                 };
                 let child_name = child.first_stage_name().to_owned();
@@ -267,7 +389,7 @@ pub(crate) async fn run_parallel(
                         }
                         return Ok(child);
                     }
-                    let child = gremlin
+                    let mut child = gremlin
                         .fork_with_context(
                             &child_id,
                             gremlin.id.as_str(),
@@ -310,6 +432,13 @@ pub(crate) async fn run_parallel(
                         child.state.write_terminal_state(1);
                         cleanup_child_workspace(&child_name, Some(child)).await;
                         return Err(error);
+                    }
+                    if let Some(seed) = seed {
+                        if let Err(error) = seed_rewind_child(&mut child, seed).await {
+                            child.state.write_terminal_state(1);
+                            cleanup_child_workspace(&child_name, Some(child)).await;
+                            return Err(error);
+                        }
                     }
                     parent_store.cursor_enter(
                         &branch_path,
@@ -1189,16 +1318,22 @@ mod tests {
         // Use the real terminal snapshot, not a manufactured done cursor.
         assert!(child.is_finished());
         assert_eq!(child.exit_code(), Some(0));
-        assert!(child.state.read_field("cursor").is_none());
+        assert_eq!(child.state.read_field("cursor").unwrap()["done"], true);
         // Reconstruct the crash window after child completion but before fan-in.
         cursor["branches"]["writer"]["done"] = false.into();
         cursor["finalized"] = false.into();
         gremlin.state.store_ref().cursor_enter(&[], cursor).unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
-        assert_eq!(gremlin.state.state_tree(), published);
+        let mut recovered = gremlin.state.state_tree();
+        let mut published = published;
+        // Cursor recovery records structural history, but never republishes outputs.
+        recovered.remove("progress_history");
+        published.remove("progress_history");
+        assert_eq!(recovered, published);
+        let stable = gremlin.state.state_tree();
         run_group(&stage, &mut gremlin).await.unwrap();
-        assert_eq!(gremlin.state.state_tree(), published);
+        assert_eq!(gremlin.state.state_tree(), stable);
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
         let cursor = gremlin.state.read_field("cursor").unwrap();
         assert_eq!(cursor["branches"]["writer"]["done"], true);

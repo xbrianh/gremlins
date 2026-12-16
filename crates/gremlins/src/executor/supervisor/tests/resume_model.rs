@@ -56,12 +56,18 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "run", "attempt": "original", "model_override": "cmd/true",
             "cursor": super::resume_context::initial_cursor(&dir, "run"),
+            "progress_history_complete": true,
             "stage_inputs": {}, "metadata": { "acceptance": "keep" }
         })
         .as_object()
         .unwrap(),
     )
     .unwrap();
+    state::StateData::open(ID)
+        .unwrap()
+        .store_ref()
+        .cursor_enter(&[], super::resume_context::initial_cursor(&dir, "run"))
+        .unwrap();
     fs::write(dir.join("finished"), "original").unwrap();
     dir
 }
@@ -272,6 +278,11 @@ async fn unpinned_stage(worker: &mut Gremlin, concrete: &str) -> ExecutorStage {
 }
 
 fn resolved(worker: &Gremlin, stage: &ExecutorStage) -> String {
+    worker
+        .state
+        .store_ref()
+        .cursor_enter(&[], state::progress::cursor_frame(stage))
+        .unwrap();
     worker.resolve_client(stage, None).unwrap().to_string()
 }
 
@@ -786,4 +797,39 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     reopened.init_runtime(None).await.unwrap();
     assert_default_model(&reopened, REPLACEMENT);
     assert_inherited_diff(&reopened).await;
+}
+
+#[tokio::test]
+async fn ordinary_resume_cannot_certify_incomplete_publication_history_for_rewind() {
+    let (sandbox, dir) = seeded_attempt();
+    let mut recorded = read_json(dir.join("state.json"));
+    recorded
+        .as_object_mut()
+        .unwrap()
+        .remove("progress_history_complete");
+    write_json(dir.join("state.json"), &recorded);
+
+    let (registry, _shutdown) = spawn_test_actor().await;
+    resume_with(&registry, json!({"id": ID})).await;
+    let resumed = Gremlin::from(ID).unwrap();
+    assert_eq!(resumed.state.state_dir(), dir);
+    assert!(resumed
+        .state
+        .state_tree()
+        .get("progress_history_complete")
+        .is_none());
+    assert!(!resumed.state.state_tree()["progress_history"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let before = AttemptBytes::read(&dir);
+    let attempts = entries(&sandbox);
+    let response = rejected_response(&registry, &json!({"id": ID, "stage": "run"})).await;
+    assert!(response["message"]
+        .as_str()
+        .unwrap()
+        .contains("publication provenance"));
+    before.assert_unchanged(&dir);
+    assert_eq!(entries(&sandbox), attempts);
 }

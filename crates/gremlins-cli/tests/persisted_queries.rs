@@ -39,7 +39,8 @@ fn fixture(root: &Path, id: &str, extra: Value) -> PathBuf {
     let dir = root.join("state").join(format!("{id}-0001"));
     fs::create_dir_all(&dir).unwrap();
     let mut state = json!({
-        "id": id, "status": "done", "kind": "fixture", "stage": "produce",
+        "id": id, "status": "done", "kind": "fixture",
+        "cursor": {"name": "produce", "type": "exec", "done": true},
         "project_root": root, "started_at": "2026-01-01T00:00:00Z",
         "attempt": "0001", "exit_code": 0
     });

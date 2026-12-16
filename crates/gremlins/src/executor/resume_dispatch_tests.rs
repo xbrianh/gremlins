@@ -201,7 +201,10 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
     assert_eq!(resumed.run(None).await.unwrap(), 0);
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 1);
-    assert!(snapshot(&resumed.state.state_dir()).get("cursor").is_none());
+    let terminal = snapshot(&resumed.state.state_dir());
+    assert_eq!(terminal["cursor"]["name"], "second_root");
+    assert_eq!(terminal["cursor"]["done"], true);
+    assert_eq!(resumed.status_view().stage, "second_root");
 }
 
 #[tokio::test]

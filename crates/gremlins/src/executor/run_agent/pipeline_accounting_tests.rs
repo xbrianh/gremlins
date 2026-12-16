@@ -485,6 +485,14 @@ async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage(
             finish: Arc::new(Notify::new()),
         }),
     );
+    // This fixture starts a different definition, not an ordinary cursor resume.
+    let mut fresh_state = read_json(&path, "state.json");
+    fresh_state.as_object_mut().unwrap().remove("cursor");
+    std::fs::write(
+        path.join("state.json"),
+        serde_json::to_vec(&fresh_state).unwrap(),
+    )
+    .unwrap();
     let mut resumed = GremlinBuilder::new([accounting_pipeline("B", native_spec)])
         .id(&id)
         .model(native_spec)

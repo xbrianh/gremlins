@@ -71,7 +71,7 @@ These values are persisted to `state.json` and read by other writers (the fleet 
 
 ## State and bail bookkeeping
 
-`StateData::set_stage` writes stage info to `state.json` atomically via `StateData::patch`.
+Stage info in `state.json` is projected from the execution cursor rather than written through a separate stage setter.
 `StateData::write_bail_file` writes `bail_{attempt}.json` to the state dir. When a stage
 detects a recorded bail (via `StateData::read_bail_info`), it returns a bail error.
 Both helpers no-op when the state file is absent and never panic —

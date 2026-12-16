@@ -162,3 +162,5 @@ pub mod vars;
 #[cfg(test)]
 #[path = "test_harness_tests.rs"]
 pub(crate) mod test_harness;
+
+pub(crate) mod rewind;

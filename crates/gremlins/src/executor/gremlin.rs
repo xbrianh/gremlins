@@ -1327,6 +1327,10 @@ impl Gremlin {
             }
         }
 
+        // A fresh branch has its own complete publication timeline; inherited
+        // parent artifacts are its bootstrap inputs, not branch publications.
+        child.insert("progress_history_complete".into(), Value::Bool(true));
+        child.insert("progress_history".into(), Value::Array(Vec::new()));
         child.insert(
             "id".to_string(),
             Value::String(child_gremlin_id.to_string()),

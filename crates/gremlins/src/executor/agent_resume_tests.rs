@@ -122,6 +122,20 @@ impl Backend for InterruptBackend {
     }
 }
 
+fn pipeline_cursor(path: &str) -> serde_json::Value {
+    if path.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let mut names = path.rsplit('/');
+    let leaf = json!({"name": names.next().unwrap(), "type": "agent", "done": false});
+    names.fold(leaf, |child, name| {
+        json!({
+            "name": name, "type": "sequence", "done": false,
+            "child_index": 0, "iteration": 1, "child": child
+        })
+    })
+}
+
 async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     let stage_path = if scoped { "outer/inner/check" } else { "" };
     let spec = format!("anthropic/agent-resume-{save}-{scoped}-{stale}");
@@ -141,7 +155,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     let node = StaticDefinition::stub().convert_stage(stage);
     gremlin.state.patch(
         &[],
-        json!({"attempt": "review-old", "model_stage_path": scoped.then_some(stage_path)})
+        json!({"attempt": "review-old", "cursor": pipeline_cursor(stage_path)})
             .as_object()
             .unwrap(),
     );
@@ -201,7 +215,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         gremlin.loop_iter = scope.into();
         gremlin.state.patch(
             &[],
-            json!({"attempt": "review-new", "model_stage_path": path})
+            json!({"attempt": "review-new", "cursor": pipeline_cursor(if scoped { path } else { "" })})
                 .as_object()
                 .unwrap(),
         );
@@ -264,6 +278,6 @@ async fn fresh_unsaved_attempt_clears_old_history_before_ordinary_resume() {
 }
 
 #[tokio::test]
-async fn missing_model_stage_path_does_not_save_or_resume_pipeline_history() {
+async fn missing_cursor_does_not_save_or_resume_pipeline_history() {
     interrupted_pipeline_resume(true, false, false).await;
 }
