@@ -39,11 +39,6 @@ NOTE: the bootstrap source is named `drag-model` (not `model`) because
 # @bootstrap
 
 ```launch
-# Build the drag config JSON file. The `path` field is left unset
-# — detect-target sets it after the feature is implemented.
-# Written directly into artifacts/; GREMLINS_DRAG_CLI_CONFIG points
-# to the artifact path so agents and gremlins-drag pick it up.
-# ── stages ────────────────────────────────────────────────────────────
 gremlins:bind_artifact("artifact://plan.md", plan)
 ```
 
@@ -60,6 +55,10 @@ BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify 
 ```
 
 ```launch
+# Build the drag config JSON file. The `path` field is left unset
+# — detect-target sets it after the feature is implemented.
+# Written directly into artifacts/; GREMLINS_DRAG_CLI_CONFIG points
+# to the artifact path so agents and gremlins-drag pick it up.
 DRAG_CONFIG_SRC={drag-config} DRAG_MODEL={drag-model} DRAG_ESTIMATES={estimates-per-survey} DRAG_P={p} DRAG_SKIP_MAINT={skip-maintainability} drag-bootstrap-config "$GREMLINS_STATE_DIR/artifacts/drag_config.json"
 ```
 
