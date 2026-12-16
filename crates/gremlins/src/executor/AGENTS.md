@@ -63,9 +63,8 @@ below, not bus events or inferred status.
 
 `run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,
 `Exec` → `run_exec`, `Sequence` → `run_sequence`, `Parallel` →
-`run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) and
-`skip_if_exists` guards apply to agent, exec, parallel, and sequence stages.
-Dispatch admits once-only stages durably before work; resumed admitted stages
+`run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) is a sequence-level
+concern. Every stage kind can have a `skip_if_exists` guard. Dispatch admits once-only stages durably before work; resumed admitted stages
 continue without rechecking their guard. Repeating sequences check their guard
 before and after each pass.
 
