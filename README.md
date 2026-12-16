@@ -123,12 +123,12 @@ cargo build
 
 | Target | What it runs |
 |---|---|
-| `make test` | All workspace Rust tests + overlay script tests |
-| `make test-rust` | `cargo test -q --workspace` |
+| `make test` | All workspace Rust tests with all features + bats tests in `.gremlins/bin/tests/` |
+| `make test-rust` | `cargo test -q --workspace --all-features` |
 | `make test-overlay-tools` | `bats .gremlins/bin/tests/` |
 | `make fmt` | `cargo fmt --all` |
 | `make fmt-check` | `cargo fmt --all -- --check` |
-| `make clippy` | `cargo clippy --all-targets -- -D warnings -A deprecated` |
+| `make clippy` | `cargo clippy -q --workspace --all-targets --all-features -- -D warnings -A deprecated` |
 | `make check` | fmt-check + clippy + cargo check |
 
 Overlay script tests require [bats-core](https://github.com/bats-core/bats-core).
