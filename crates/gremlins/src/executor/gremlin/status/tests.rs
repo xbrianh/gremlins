@@ -279,12 +279,12 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
     for (index, (extra, finished, expected)) in [
         (json!({"pid": dead_pid}), false, "orphan"),
         (
-            json!({"pid": std::process::id(), "started_at": state::now_stamp()}),
+            json!({"pid": std::process::id(), "pid_recorded_at": state::now_stamp()}),
             false,
             "running",
         ),
         (
-            json!({"pid": std::process::id(), "started_at": "1970-01-01T00:00:00Z"}),
+            json!({"pid": std::process::id(), "pid_recorded_at": "1970-01-01T00:00:00Z"}),
             false,
             if cfg!(any(target_os = "linux", target_os = "macos")) {
                 "orphan"
@@ -302,7 +302,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
             "stopped",
         ),
         (
-            json!({"pid": std::process::id(), "started_at": "invalid"}),
+            json!({"pid": std::process::id(), "pid_recorded_at": "invalid"}),
             false,
             "running",
         ),

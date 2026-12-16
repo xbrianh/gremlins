@@ -483,6 +483,7 @@ pub(crate) fn create_chat_gremlin(
         "model": default_model.to_string(),
         "stage": "chat",
         "pid": std::process::id(),
+        "pid_recorded_at": state::now_stamp(),
         "attempt": "",
         "exit_code": null,
         "definition_path": "",

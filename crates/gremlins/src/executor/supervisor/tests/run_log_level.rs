@@ -233,6 +233,52 @@ async fn invalid_launch_log_level_has_no_side_effects() {
 }
 
 #[tokio::test]
+async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
+    let sandbox = Sandbox::new();
+    let gate = Gate::new(&sandbox);
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+
+    for rewind in [false, true] {
+        let (registry, _shutdown) = spawn_test_actor().await;
+        let id = gate.launch(&registry, None).await;
+        let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
+        assert_eq!(response["type"], "ok", "{response}");
+        let dir = Gremlin::from(id.as_str()).unwrap().state.state_dir();
+        let mut data = state_json(&id);
+        data["pid"] = json!(dead_pid);
+        data["started_at"] = json!("1970-01-01T00:00:00Z");
+        data["pid_recorded_at"] = json!("1970-01-01T00:00:00Z");
+        state::write_state(&dir, data.as_object().unwrap()).unwrap();
+
+        let (_sub, mut rx) = events::subscribe_run(&id);
+        let mut request = json!({"id": id});
+        if rewind {
+            request["stage"] = json!("gate");
+        }
+        let response = supervisor::handle_resume(&request, &registry).await;
+        assert_eq!(response["type"], "ok", "{response}");
+        ready(&mut rx, &id).await;
+
+        let persisted = Gremlin::from(id.as_str()).unwrap();
+        assert_eq!(persisted.status_view().status, "running");
+        assert!(persisted
+            .active_invocations()
+            .iter()
+            .any(|invocation| invocation.stage == "gate"));
+        let data = state_json(&id);
+        assert_eq!(data["pid"], std::process::id());
+        assert_eq!(data["started_at"], "1970-01-01T00:00:00Z");
+        let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
+        assert_eq!(response["type"], "ok", "{response}");
+    }
+}
+
+#[tokio::test]
 async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);

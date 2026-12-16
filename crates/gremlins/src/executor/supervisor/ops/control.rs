@@ -668,6 +668,7 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
     let current_attempt = snapshot_str(&expected_state, "attempt");
     running.extend(serde_json::json!({
         "status": "running", "ended_at": null, "exit_code": null,
+        "pid": std::process::id(), "pid_recorded_at": state::now_stamp(),
         "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, state::token_hex(2)),
     }).as_object().unwrap().clone());
     if let Some((model, _)) = &replacement {
@@ -698,7 +699,6 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         rewind_state.extend(running.clone());
         rewind_state.insert("stage".into(), Value::String(target.clone()));
 
-        rewind_state.insert("pid".into(), Value::Null);
         rewind_state.insert("exit_code".into(), Value::Null);
         rewind_state.insert("ended_at".into(), Value::Null);
         rewind_state.remove("parallel_attempts");

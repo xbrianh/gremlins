@@ -14,14 +14,14 @@ mod process;
 
 fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
     let status = str_field(tree, "status");
-    let started_at = str_field(tree, "started_at");
+    let pid_recorded_at = str_field(tree, "pid_recorded_at");
     let pid = tree.get("pid").and_then(Value::as_u64);
     if status == "running"
         && matches!(
             state_dir.join(state::FINISHED_MARKER).try_exists(),
             Ok(false)
         )
-        && pid.is_some_and(|pid| process::is_gone(pid, &started_at))
+        && pid.is_some_and(|pid| process::is_gone(pid, &pid_recorded_at))
     {
         "orphan".into()
     } else {

@@ -95,7 +95,7 @@ impl WorkDir {
 
 /// State keys that describe *this* run's live execution and must never leak
 /// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 14] = [
+pub(crate) const FORK_TRANSIENT: [&str; 15] = [
     "workdir",
     "parallel_attempts",
     "active_invocations",
@@ -109,6 +109,7 @@ pub(crate) const FORK_TRANSIENT: [&str; 14] = [
     "ended_at",
     "status",
     "pid",
+    "pid_recorded_at",
     "exit_code",
 ];
 
@@ -703,6 +704,10 @@ impl Gremlin {
         );
         initial.insert("stage".to_string(), Value::String("starting".to_string()));
         initial.insert("pid".to_string(), Value::from(std::process::id() as i64));
+        initial.insert(
+            "pid_recorded_at".to_string(),
+            Value::from(state::now_stamp()),
+        );
         initial.insert("stage_inputs".to_string(), Value::Object(inputs));
         if !initial.contains_key("attempt") {
             initial.insert("attempt".to_string(), Value::String(String::new()));
