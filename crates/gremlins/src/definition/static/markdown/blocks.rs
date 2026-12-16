@@ -14,7 +14,7 @@ const KINDS: &[&str] = &[
     "bootstrap",
     "land",
 ];
-const PAYLOADS: &[&str] = &[
+pub(super) const PAYLOADS: &[&str] = &[
     "config", "run", "prompt", "launch", "cmds", "env", "clean", "fork", "join",
 ];
 
@@ -39,7 +39,7 @@ impl Content {
         }
     }
 
-    fn blank(&self) -> bool {
+    pub(super) fn blank(&self) -> bool {
         matches!(self, Self::Text { text, .. } if text.trim().is_empty())
     }
 }
@@ -125,7 +125,7 @@ pub(super) fn parse(text: &str, start_line: usize, path: &Path) -> Result<Docume
         }
         if let Some((level, kind, name)) = marker(source, path, line, &stage)? {
             while stack.last().is_some_and(|block| block.level >= level) {
-                close_block(&mut document, &mut stack);
+                close_block(&mut document.blocks, &mut stack);
             }
             let parent_path = stage_path(&stack, &names);
             if level > 4 {
@@ -181,9 +181,34 @@ pub(super) fn parse(text: &str, start_line: usize, path: &Path) -> Result<Docume
         index += 1;
     }
     while !stack.is_empty() {
-        close_block(&mut document, &mut stack);
+        close_block(&mut document.blocks, &mut stack);
     }
     Ok(document)
+}
+
+pub(super) struct SiblingNames {
+    reserved: HashSet<String>,
+    taken: HashSet<String>,
+}
+
+impl SiblingNames {
+    pub(super) fn new(reserved: impl Iterator<Item = String>) -> Self {
+        Self {
+            reserved: reserved.collect(),
+            taken: HashSet::new(),
+        }
+    }
+
+    pub(super) fn allocate(&mut self, base: &str) -> String {
+        let mut name = base.to_owned();
+        let mut suffix = 2;
+        while self.taken.contains(&name) || (name != base && self.reserved.contains(&name)) {
+            name = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        self.taken.insert(name.clone());
+        name
+    }
 }
 
 fn marker_names(
@@ -191,10 +216,7 @@ fn marker_names(
     start_line: usize,
     path: &Path,
 ) -> Result<HashMap<usize, String>, SchemaError> {
-    let mut document = Document {
-        preamble: Vec::new(),
-        blocks: Vec::new(),
-    };
+    let mut blocks = Vec::new();
     let mut stack: Vec<Block> = Vec::new();
     let mut fence = None;
     let mut names = HashMap::new();
@@ -214,7 +236,7 @@ fn marker_names(
             continue;
         };
         while stack.last().is_some_and(|block| block.level >= level) {
-            close_block(&mut document, &mut stack);
+            close_block(&mut blocks, &mut stack);
         }
         let explicit_name = name.is_some();
         let name = name.unwrap_or_else(|| kind.clone());
@@ -229,10 +251,10 @@ fn marker_names(
         });
     }
     while !stack.is_empty() {
-        close_block(&mut document, &mut stack);
+        close_block(&mut blocks, &mut stack);
     }
-    validate_names(&document.blocks, path, "")?;
-    diagnostic_names(&document.blocks, &mut names);
+    validate_names(&blocks, path, "")?;
+    diagnostic_names(&blocks, &mut names);
     Ok(names)
 }
 
@@ -243,30 +265,23 @@ fn current_content<'a>(document: &'a mut Document, stack: &'a mut [Block]) -> &'
     }
 }
 
-fn close_block(document: &mut Document, stack: &mut Vec<Block>) {
+fn close_block(blocks: &mut Vec<Block>, stack: &mut Vec<Block>) {
     let block = stack.pop().expect("a block is open");
     match stack.last_mut() {
         Some(parent) => parent.children.push(block),
-        None => document.blocks.push(block),
+        None => blocks.push(block),
     }
 }
 
 fn diagnostic_names(blocks: &[Block], names: &mut HashMap<usize, String>) {
-    let reserved: HashSet<_> = blocks
-        .iter()
-        .filter(|block| block.explicit_name)
-        .map(|block| block.name.as_str())
-        .collect();
-    let mut taken = HashSet::new();
+    let mut siblings = SiblingNames::new(
+        blocks
+            .iter()
+            .filter(|block| block.explicit_name)
+            .map(|block| block.name.clone()),
+    );
     for block in blocks {
-        let mut name = block.name.clone();
-        let mut suffix = 2;
-        while taken.contains(&name) || (name != block.name && reserved.contains(name.as_str())) {
-            name = format!("{}-{suffix}", block.name);
-            suffix += 1;
-        }
-        taken.insert(name.clone());
-        names.insert(block.line, name);
+        names.insert(block.line, siblings.allocate(&block.name));
         diagnostic_names(&block.children, names);
     }
 }

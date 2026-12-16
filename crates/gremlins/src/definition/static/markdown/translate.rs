@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use super::blocks::{Block, Content, Document};
+use super::blocks::{Block, Content, Document, SiblingNames, PAYLOADS};
 use super::placeholders::{self, Context};
 use super::settings::{self, Setting};
 use crate::schemas::error::SchemaError;
@@ -24,18 +24,10 @@ pub(super) struct Translator {
     pub(super) references: super::loop_refs::References,
 }
 
-impl std::ops::Deref for Translator {
-    type Target = FileContext;
-
-    fn deref(&self) -> &FileContext {
-        &self.file
-    }
-}
-
-impl std::ops::DerefMut for Translator {
-    fn deref_mut(&mut self) -> &mut FileContext {
-        &mut self.file
-    }
+#[derive(Default)]
+struct Prompts {
+    texts: Vec<String>,
+    origins: Vec<super::PromptOrigin>,
 }
 
 pub(super) fn translate(
@@ -69,11 +61,10 @@ pub(super) fn translate(
     let mut root = translator.header(header)?;
     let mut stages = Vec::new();
     if document.blocks.is_empty() {
-        let prompt = prose(&document.preamble);
-        if prompt.trim().is_empty() {
+        let content: Vec<_> = document.preamble.iter().collect();
+        if prose(&content).trim().is_empty() {
             return Err(error(path, 1, "", "the body must not be empty"));
         }
-        let content: Vec<_> = document.preamble.iter().collect();
         let body = prompt_body(&content, path, "agent")?;
         let source = translator.source(1);
         stages.push(json!({"type":"agent", "name":"agent", "prompt":[body],
@@ -142,9 +133,9 @@ pub(super) fn translate(
 impl Translator {
     pub(super) fn source(&self, line: usize) -> super::Source {
         super::Source {
-            path: self.path.clone(),
+            path: self.file.path.clone(),
             line,
-            calls: self.references.calls.clone(),
+            calls: self.references.calls(),
         }
     }
 
@@ -155,59 +146,34 @@ impl Translator {
         line: usize,
         stage: &str,
     ) -> Result<String, SchemaError> {
-        match &self.context {
-            Some(context) => placeholders::text_with_location(text, context, commands)
-                .map_err(|(offset, message)| error(&self.path, line + offset, stage, &message)),
+        match &self.file.context {
+            Some(context) => placeholders::text_with_location(text, context, commands).map_err(
+                |(offset, message)| error(&self.file.path, line + offset, stage, &message),
+            ),
             None => Ok(text.to_owned()),
         }
     }
 
-    // Keep the assembled body unchanged, but retain each chunk's source lines.
-    // In particular, a removed config fence must not shift diagnostics below it.
-    fn prompt_payload(
-        &self,
-        content: &[&Content],
-        body: &str,
-        stage: &str,
-    ) -> Result<String, SchemaError> {
-        if let Some(Content::Fence { line, label, .. }) = content
-            .iter()
-            .copied()
-            .find(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"))
-        {
-            debug_assert_eq!(label, "prompt");
-            return self.payload(body, false, line + 1, stage);
-        }
-        let start = content
-            .iter()
-            .position(|node| !blank(node))
-            .unwrap_or(content.len());
-        let end = content
-            .iter()
-            .rposition(|node| !blank(node))
-            .map_or(start, |index| index + 1);
-        let mut lines = Vec::new();
-        for node in &content[start..end] {
-            let text = match node {
-                Content::Text { text, .. } => text,
-                Content::Fence { raw, .. } => raw,
-            };
-            lines.extend(
-                text.split('\n')
-                    .enumerate()
-                    .map(|(offset, _)| node.line() + offset),
-            );
-        }
-        match &self.context {
-            Some(context) => placeholders::text_with_location(body, context, false)
-                .map_err(|(offset, message)| error(&self.path, lines[offset], stage, &message)),
-            None => Ok(body.to_owned()),
+    fn prose_payload(&self, content: &[&Content], stage: &str) -> Result<String, SchemaError> {
+        let body = prose(content);
+        match &self.file.context {
+            Some(context) => placeholders::text_with_location(&body, context, false).map_err(
+                |(offset, message)| {
+                    error(
+                        &self.file.path,
+                        prose_line(content, offset),
+                        stage,
+                        &message,
+                    )
+                },
+            ),
+            None => Ok(body),
         }
     }
 
     pub(super) fn header(&self, entries: Vec<Setting>) -> Result<Map<String, Value>, SchemaError> {
         let file_name =
-            crate::core::discovery::markdown_definition_name(&self.path).unwrap_or_default();
+            crate::core::discovery::markdown_definition_name(&self.file.path).unwrap_or_default();
         let valid_name = |name: &str| {
             !name.is_empty()
                 && name.len() <= 64
@@ -219,7 +185,7 @@ impl Translator {
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         };
         if !valid_name(file_name) {
-            return Err(error(&self.path, 2, "", "file name must use lowercase letters, digits and single hyphens, at most 64 characters"));
+            return Err(error(&self.file.path, 2, "", "file name must use lowercase letters, digits and single hyphens, at most 64 characters"));
         }
         let mut root = Map::new();
         root.insert("name".into(), json!(file_name));
@@ -230,14 +196,14 @@ impl Translator {
             match entry.key.as_str() {
                 "name" => {
                     if !valid_name(text) || text != file_name {
-                        return Err(error(&self.path, entry.line, "", "name must match the file name and use lowercase letters, digits and single hyphens, at most 64 characters"));
+                        return Err(error(&self.file.path, entry.line, "", "name must match the file name and use lowercase letters, digits and single hyphens, at most 64 characters"));
                     }
                 }
                 "description" => {
                     description = true;
                     if text.chars().count() > 1024 {
                         return Err(error(
-                            &self.path,
+                            &self.file.path,
                             entry.line,
                             "",
                             "description exceeds 1,024 characters",
@@ -247,7 +213,7 @@ impl Translator {
                 "compatibility" => {
                     if text.chars().count() > 500 {
                         return Err(error(
-                            &self.path,
+                            &self.file.path,
                             entry.line,
                             "",
                             "compatibility exceeds 500 characters",
@@ -262,7 +228,7 @@ impl Translator {
                     let names: Vec<_> = text.split(',').map(str::trim).map(String::from).collect();
                     if names.iter().any(String::is_empty) {
                         return Err(error(
-                            &self.path,
+                            &self.file.path,
                             entry.line,
                             "",
                             "require-one-of needs argument names",
@@ -285,7 +251,7 @@ impl Translator {
                         && types != ["filepath"]
                         && types != ["filepath", "string"]
                     {
-                        return Err(error(&self.path, entry.line, "", "argument type must be string, filepath or filepath, string, optionally followed by ? and a default"));
+                        return Err(error(&self.file.path, entry.line, "", "argument type must be string, filepath or filepath, string, optionally followed by ? and a default"));
                     }
                     let mut argument = json!({"type":types, "optional":optional});
                     if let Some(default) = default {
@@ -306,7 +272,7 @@ impl Translator {
             }
         }
         if !description {
-            return Err(error(&self.path, 2, "", "description is required"));
+            return Err(error(&self.file.path, 2, "", "description is required"));
         }
         for (line, names) in &groups {
             for name in names {
@@ -317,7 +283,7 @@ impl Translator {
                     .is_none()
                 {
                     return Err(error(
-                        &self.path,
+                        &self.file.path,
                         *line,
                         "",
                         &format!("require-one-of names undeclared argument {name:?}"),
@@ -349,208 +315,234 @@ impl Translator {
             value.insert("__explicit_name".into(), json!(block.explicit_name));
         }
         let mut content: Vec<_> = block.content.iter().collect();
-        let mut prompts = Vec::new();
-        let mut origins = Vec::new();
-        let mut entered_loop = false;
-        if let Some(index) = content.iter().position(|node| !blank(node)) {
+        let config = content
+            .iter()
+            .position(|node| !node.blank())
+            .filter(|&index| {
+                matches!(content[index], Content::Fence { label, .. } if label == "config")
+            })
+            .map(|index| content.remove(index));
+        let prompts = match config {
+            Some(Content::Fence { text, line, .. }) => {
+                self.configure_block(&block.kind, text, line + 1, stage, &mut value)?
+            }
+            _ => Prompts::default(),
+        };
+        match block.kind.as_str() {
+            "agent" | "use" => self.collect_prompt(block, stage, &content, &mut value, prompts)?,
+            "sequence" | "parallel" => self.collect_children(block, stage, &content, &mut value)?,
+            _ => self.collect_payloads(block, stage, &content, &mut value)?,
+        }
+        self.references.leave_loop(&value);
+        Ok(Value::Object(value))
+    }
+
+    /// Apply a config fence to `value` and return the prompts it names.
+    fn configure_block(
+        &mut self,
+        kind: &str,
+        text: &str,
+        line: usize,
+        stage: &str,
+        value: &mut Map<String, Value>,
+    ) -> Result<Prompts, SchemaError> {
+        let entries = settings::parse_with_context(
+            text,
+            line,
+            kind,
+            &self.file.path,
+            stage,
+            self.file.context.as_ref(),
+        )?;
+        if kind == "sequence" {
+            if let Some(setting) = entries.iter().find(|entry| entry.key == "max-iterations") {
+                value.insert("max-iterations".into(), setting.value.clone());
+            }
+            self.references.enter_loop(value);
+        }
+        let mut prompts = Prompts::default();
+        for mut setting in entries {
+            self.bind_setting(&mut setting, stage)?;
+            if setting.key != "prompt-files[]" {
+                apply_setting(value, setting);
+                continue;
+            }
+            if let Some(literals) = setting
+                .value
+                .get("__literal_prompts")
+                .and_then(Value::as_array)
+            {
+                prompts.origins.extend(self.file.prompt_origins.clone());
+                prompts.texts.extend(
+                    literals
+                        .iter()
+                        .map(|value| value.as_str().unwrap().to_owned()),
+                );
+                continue;
+            }
+            let files = match &setting.value {
+                Value::Array(files) => files.as_slice(),
+                file => std::slice::from_ref(file),
+            };
+            for file in files {
+                let (text, origin) =
+                    self.prompt_file(file.as_str().unwrap(), setting.line, stage)?;
+                prompts.texts.push(text);
+                prompts.origins.push(origin);
+            }
+        }
+        Ok(prompts)
+    }
+
+    fn collect_prompt(
+        &self,
+        block: &Block,
+        stage: &str,
+        content: &[&Content],
+        value: &mut Map<String, Value>,
+        mut prompts: Prompts,
+    ) -> Result<(), SchemaError> {
+        let body = match prompt_fence(content, &self.file.path, stage)? {
+            Some((text, line)) => Some(self.payload(text, false, line, stage)?),
+            None if content.iter().all(|node| node.blank()) => None,
+            None => Some(self.prose_payload(content, stage)?),
+        };
+        if let Some(body) = body {
+            prompts.texts.push(body);
+            prompts
+                .origins
+                .push(super::PromptOrigin::Inline(self.source(block.line)));
+        }
+        if prompts.texts.is_empty() && block.kind == "agent" {
+            return Err(error(
+                &self.file.path,
+                block.line,
+                stage,
+                "agent needs at least one prompt entry",
+            ));
+        }
+        value.insert("__prompt_origins".into(), json!(prompts.origins));
+        value.insert("prompt".into(), json!(prompts.texts));
+        Ok(())
+    }
+
+    fn collect_children(
+        &mut self,
+        block: &Block,
+        stage: &str,
+        content: &[&Content],
+        value: &mut Map<String, Value>,
+    ) -> Result<(), SchemaError> {
+        let accepted: &[&str] = if block.kind == "parallel" {
+            &["fork", "join"]
+        } else {
+            &[]
+        };
+        self.documentation_refs(content, stage, accepted)?;
+        for node in content {
+            if let Content::Fence { label, text, .. } = node {
+                if accepted.contains(&label.as_str()) {
+                    append(
+                        value,
+                        &[label, "cmds"],
+                        self.payload(text, true, node.line() + 1, stage)?,
+                    );
+                }
+            }
+        }
+        if block.children.is_empty() {
+            return Err(error(
+                &self.file.path,
+                block.line,
+                stage,
+                "composite stage needs at least one child",
+            ));
+        }
+        let mut children = Vec::new();
+        for child in &block.children {
+            children.extend(self.expand(
+                child,
+                &format!("{stage}.{}", child.name),
+                block.kind == "parallel",
+            )?);
+        }
+        value.insert("body".into(), Value::Array(children));
+        Ok(())
+    }
+
+    fn collect_payloads(
+        &self,
+        block: &Block,
+        stage: &str,
+        content: &[&Content],
+        value: &mut Map<String, Value>,
+    ) -> Result<(), SchemaError> {
+        let kind = block.kind.as_str();
+        let accepted: &[&str] = match kind {
+            "exec" => &["run"],
+            "bootstrap" => &["launch", "cmds", "env"],
+            "land" => &["run", "clean"],
+            _ => unreachable!(),
+        };
+        let mut env_seen = false;
+        let mut runs = 0;
+        for node in content.iter().copied().filter(|node| !node.blank()) {
             if let Content::Fence {
                 label, text, line, ..
-            } = content[index]
+            } = node
             {
-                if label == "config" {
-                    let entries = settings::parse_with_context(
-                        text,
-                        line + 1,
-                        &block.kind,
-                        &self.path,
-                        stage,
-                        self.context.as_ref(),
-                    )?;
-                    if block.kind == "sequence" {
-                        if let Some(setting) =
-                            entries.iter().find(|entry| entry.key == "max-iterations")
-                        {
-                            value.insert("max-iterations".into(), setting.value.clone());
+                if accepted.contains(&label.as_str()) {
+                    if label == "env" {
+                        if env_seen {
+                            return Err(error(
+                                &self.file.path,
+                                *line,
+                                stage,
+                                "only one env fence is allowed",
+                            ));
                         }
-                        entered_loop = self.enter_loop(&mut value);
-                    }
-                    for mut setting in entries {
-                        self.bind_setting(&mut setting, stage)?;
-                        if setting.key == "prompt-files[]" {
-                            if let Some(literals) = setting
-                                .value
-                                .get("__literal_prompts")
-                                .and_then(Value::as_array)
-                            {
-                                origins.extend(self.file.prompt_origins.clone());
-                                prompts.extend(
-                                    literals
-                                        .iter()
-                                        .map(|value| value.as_str().unwrap().to_owned()),
-                                );
-                            } else if let Some(files) = setting.value.as_array() {
-                                for file in files {
-                                    let (text, origin) = self.prompt_file(
-                                        &Setting {
-                                            key: setting.key.clone(),
-                                            value: file.clone(),
-                                            line: setting.line,
-                                        },
-                                        stage,
-                                    )?;
-                                    prompts.push(text);
-                                    origins.push(origin);
-                                }
-                            } else {
-                                let (text, origin) = self.prompt_file(&setting, stage)?;
-                                prompts.push(text);
-                                origins.push(origin);
-                            }
-                        } else {
-                            apply_setting(&mut value, setting);
+                        env_seen = true;
+                        value.insert("env".into(), json!(text));
+                    } else {
+                        let keys: &[&str] = match (kind, label.as_str()) {
+                            ("exec", _) => &["options", "cmds"],
+                            ("land", "run") => &["land_cmds"],
+                            ("land", _) => &["clean_cmds"],
+                            (_, "launch") => &["launch_cmds"],
+                            _ => &["cmds"],
+                        };
+                        append(value, keys, self.payload(text, true, *line + 1, stage)?);
+                        if label == "run" {
+                            runs += 1;
                         }
                     }
-                    content.remove(index);
+                    continue;
                 }
             }
+            return Err(error(
+                &self.file.path,
+                node.line(),
+                stage,
+                &format!("{kind} accepts only {} fences", accepted.join(", ")),
+            ));
         }
-        let meaningful: Vec<_> = content
-            .iter()
-            .copied()
-            .filter(|node| !blank(node))
-            .collect();
-        match block.kind.as_str() {
-            "agent" | "use" => {
-                let body = prompt_body(&content, &self.path, stage)?;
-                let verbatim = meaningful
-                    .iter()
-                    .any(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"));
-                if !body.is_empty() || verbatim {
-                    prompts.push(self.prompt_payload(&content, &body, stage)?);
-                    origins.push(super::PromptOrigin::Inline(self.source(block.line)));
-                }
-                if prompts.is_empty() && block.kind == "agent" {
-                    return Err(error(
-                        &self.path,
-                        block.line,
-                        stage,
-                        "agent needs at least one prompt entry",
-                    ));
-                }
-                value.insert("__prompt_origins".into(), json!(origins));
-                value.insert("prompt".into(), json!(prompts));
-            }
-            "sequence" | "parallel" => {
-                let accepted: &[&str] = if block.kind == "parallel" {
-                    &["fork", "join"]
-                } else {
-                    &[]
-                };
-                self.documentation_refs(&content, stage, accepted)?;
-                for node in &meaningful {
-                    if let Content::Fence { label, text, .. } = node {
-                        if accepted.contains(&label.as_str()) {
-                            append(
-                                &mut value,
-                                &[label, "cmds"],
-                                self.payload(text, true, node.line() + 1, stage)?,
-                            );
-                        }
-                    }
-                }
-                if block.children.is_empty() {
-                    return Err(error(
-                        &self.path,
-                        block.line,
-                        stage,
-                        "composite stage needs at least one child",
-                    ));
-                }
-                let mut children = Vec::new();
-                for child in &block.children {
-                    children.extend(self.expand(
-                        child,
-                        &format!("{stage}.{}", child.name),
-                        block.kind == "parallel",
-                    )?);
-                }
-                value.insert("body".into(), Value::Array(children));
-            }
-            kind => {
-                let accepted: &[&str] = match kind {
-                    "exec" => &["run"],
-                    "bootstrap" => &["launch", "cmds", "env"],
-                    "land" => &["run", "clean"],
-                    _ => unreachable!(),
-                };
-                let mut env_seen = false;
-                let mut runs = 0;
-                for node in meaningful {
-                    if let Content::Fence {
-                        label, text, line, ..
-                    } = node
-                    {
-                        if accepted.contains(&label.as_str()) {
-                            if label == "env" {
-                                if env_seen {
-                                    return Err(error(
-                                        &self.path,
-                                        *line,
-                                        stage,
-                                        "only one env fence is allowed",
-                                    ));
-                                }
-                                env_seen = true;
-                                value.insert("env".into(), json!(text));
-                            } else {
-                                let keys: &[&str] = match (kind, label.as_str()) {
-                                    ("exec", _) => &["options", "cmds"],
-                                    ("land", "run") => &["land_cmds"],
-                                    ("land", _) => &["clean_cmds"],
-                                    (_, "launch") => &["launch_cmds"],
-                                    _ => &["cmds"],
-                                };
-                                append(
-                                    &mut value,
-                                    keys,
-                                    self.payload(text, true, *line + 1, stage)?,
-                                );
-                                if label == "run" {
-                                    runs += 1;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                    return Err(error(
-                        &self.path,
-                        node.line(),
-                        stage,
-                        &format!("{kind} accepts only {} fences", accepted.join(", ")),
-                    ));
-                }
-                if kind == "exec" && runs == 0 {
-                    return Err(error(
-                        &self.path,
-                        block.line,
-                        stage,
-                        "exec needs at least one run fence",
-                    ));
-                }
-            }
+        if kind == "exec" && runs == 0 {
+            return Err(error(
+                &self.file.path,
+                block.line,
+                stage,
+                "exec needs at least one run fence",
+            ));
         }
-        if entered_loop {
-            self.references.scope.pop();
-        }
-        Ok(Value::Object(value))
+        Ok(())
     }
 
     fn prompt_file(
         &mut self,
-        setting: &Setting,
+        name: &str,
+        line: usize,
         stage: &str,
     ) -> Result<(String, super::PromptOrigin), SchemaError> {
-        let name = setting.value.as_str().unwrap();
         let relative = Path::new(name);
         if relative.is_absolute()
             || relative
@@ -558,8 +550,8 @@ impl Translator {
                 .any(|component| matches!(component, Component::ParentDir))
         {
             return Err(error(
-                &self.path,
-                setting.line,
+                &self.file.path,
+                line,
                 stage,
                 "prompt-files paths must be relative and must not contain ..",
             ));
@@ -567,8 +559,8 @@ impl Translator {
         let candidate = self.overlay.join("prompts").join(relative);
         if !candidate.is_file() {
             return Err(error(
-                &self.path,
-                setting.line,
+                &self.file.path,
+                line,
                 stage,
                 &format!(
                     "prompt file {name:?} not found; searched {}",
@@ -578,8 +570,8 @@ impl Translator {
         }
         let candidate = candidate.canonicalize().map_err(|failure| {
             error(
-                &self.path,
-                setting.line,
+                &self.file.path,
+                line,
                 stage,
                 &format!("cannot resolve {}: {failure}", candidate.display()),
             )
@@ -589,8 +581,8 @@ impl Translator {
         }
         let text = std::fs::read_to_string(&candidate).map_err(|failure| {
             error(
-                &self.path,
-                setting.line,
+                &self.file.path,
+                line,
                 stage,
                 &format!("cannot read {}: {failure}", candidate.display()),
             )
@@ -616,14 +608,9 @@ impl Translator {
     ) -> Result<(), SchemaError> {
         for node in content {
             if let Content::Fence { line, label, .. } = node {
-                if [
-                    "config", "run", "prompt", "launch", "cmds", "env", "clean", "fork", "join",
-                ]
-                .contains(&label.as_str())
-                    && !accepted.contains(&label.as_str())
-                {
+                if PAYLOADS.contains(&label.as_str()) && !accepted.contains(&label.as_str()) {
                     return Err(error(
-                        &self.path,
+                        &self.file.path,
                         *line,
                         stage,
                         &format!("{label} fence is not accepted in documentation"),
@@ -638,59 +625,39 @@ impl Translator {
 pub(super) fn apply_setting(value: &mut Map<String, Value>, setting: Setting) {
     let list = setting.key.ends_with("[]");
     let key = setting.key.trim_end_matches("[]");
-    if let Some((group, entry)) = key.split_once('.') {
-        let keys: Vec<&str> = match group {
-            "inputs" | "outputs" => vec!["interpolation", group, entry],
-            _ => vec![group, entry],
-        };
-        if list {
-            append_value(value, &keys, setting.value);
-        } else {
-            put(value, &keys, setting.value);
+    let translated;
+    let keys: &[&str] = if let Some((group, entry)) = key.split_once('.') {
+        match group {
+            "inputs" | "outputs" => &["interpolation", group, entry],
+            _ => &[group, entry],
         }
     } else {
         match key {
             "idle-timeout" | "done-check" | "capture-events" | "timeout" => {
-                let keys = ["options", &key.replace('-', "_")];
-                if list {
-                    append_value(value, &keys, setting.value);
-                } else {
-                    put(value, &keys, setting.value);
-                }
+                translated = key.replace('-', "_");
+                &["options", &translated]
             }
             "max-concurrent" | "cancel-on-error" | "error-policy" | "skip-if-exists" => {
-                let translated = key.replace('-', "_");
-                if list {
-                    append_value(value, &[&translated], setting.value);
-                } else {
-                    value.insert(translated, setting.value);
-                }
+                translated = key.replace('-', "_");
+                &[translated.as_str()]
             }
-            _ => {
-                if list {
-                    append_value(value, &[key], setting.value);
-                } else {
-                    value.insert(setting.key, setting.value);
-                }
+            _ if !list => {
+                value.insert(setting.key, setting.value);
+                return;
             }
+            _ => &[key],
         }
+    };
+    if list {
+        append_value(value, keys, setting.value);
+    } else {
+        put(value, keys, setting.value);
     }
 }
 
 pub(super) fn put(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
-    if keys.len() == 1 {
-        mapping.insert(keys[0].into(), value);
-    } else {
-        put(
-            mapping
-                .entry(keys[0])
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .unwrap(),
-            &keys[1..],
-            value,
-        );
-    }
+    let (mapping, key) = destination(mapping, keys);
+    mapping.insert(key.into(), value);
 }
 
 fn append(mapping: &mut Map<String, Value>, keys: &[&str], text: String) {
@@ -698,27 +665,57 @@ fn append(mapping: &mut Map<String, Value>, keys: &[&str], text: String) {
 }
 
 fn append_value(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
-    if keys.len() == 1 {
-        mapping
-            .entry(keys[0])
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .unwrap()
-            .extend(match value {
-                Value::Array(items) => items,
-                scalar => vec![scalar],
-            });
-    } else {
-        append_value(
-            mapping
-                .entry(keys[0])
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .unwrap(),
-            &keys[1..],
-            value,
-        );
+    let (mapping, key) = destination(mapping, keys);
+    mapping
+        .entry(key)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap()
+        .extend(match value {
+            Value::Array(items) => items,
+            scalar => vec![scalar],
+        });
+}
+
+fn destination<'a, 'b>(
+    mut mapping: &'a mut Map<String, Value>,
+    keys: &'b [&'b str],
+) -> (&'a mut Map<String, Value>, &'b str) {
+    let (key, parents) = keys.split_last().unwrap();
+    for parent in parents {
+        mapping = mapping
+            .entry(*parent)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap();
     }
+    (mapping, key)
+}
+
+/// The text and first line of an exact prompt fence, which must stand alone.
+fn prompt_fence<'a>(
+    content: &[&'a Content],
+    path: &Path,
+    stage: &str,
+) -> Result<Option<(&'a str, usize)>, SchemaError> {
+    let fence = content.iter().find_map(|node| match node {
+        Content::Fence {
+            label, text, line, ..
+        } if label == "prompt" => Some((text.as_str(), *line)),
+        _ => None,
+    });
+    let Some((text, line)) = fence else {
+        return Ok(None);
+    };
+    if content.iter().filter(|node| !node.blank()).count() != 1 {
+        return Err(error(
+            path,
+            line,
+            stage,
+            "a prompt fence must be the only prompt body",
+        ));
+    }
+    Ok(Some((text, line + 1)))
 }
 
 pub(super) fn prompt_body(
@@ -726,64 +723,52 @@ pub(super) fn prompt_body(
     path: &Path,
     stage: &str,
 ) -> Result<String, SchemaError> {
-    let meaningful: Vec<_> = content
-        .iter()
-        .copied()
-        .filter(|node| !blank(node))
-        .collect();
-    if let Some(prompt) = meaningful
-        .iter()
-        .find(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"))
-    {
-        if meaningful.len() != 1 {
-            return Err(error(
-                path,
-                prompt.line(),
-                stage,
-                "a prompt fence must be the only prompt body",
-            ));
-        }
-        if let Content::Fence { text, .. } = prompt {
-            return Ok(text.clone());
-        }
-    }
-    Ok(prose_refs(content))
+    Ok(match prompt_fence(content, path, stage)? {
+        Some((text, _)) => text.to_owned(),
+        None => prose(content),
+    })
 }
 
-pub(super) fn blank(content: &Content) -> bool {
-    matches!(content, Content::Text { text, .. } if text.trim().is_empty())
-}
-
-fn prose(content: &[Content]) -> String {
-    prose_refs(&content.iter().collect::<Vec<_>>())
-}
-
-fn prose_refs(content: &[&Content]) -> String {
-    let start = content
-        .iter()
-        .position(|node| !blank(node))
-        .unwrap_or(content.len());
+/// Each chunk of prose with its first source line, without blank ends.
+fn prose_chunks<'a>(content: &[&'a Content]) -> Vec<(&'a str, usize)> {
+    let start = content.iter().take_while(|node| node.blank()).count();
     let end = content
         .iter()
-        .rposition(|node| !blank(node))
+        .rposition(|node| !node.blank())
         .map_or(start, |index| index + 1);
     content[start..end]
         .iter()
         .map(|node| match node {
-            Content::Text { text, .. } => text.as_str(),
-            Content::Fence { raw, .. } => raw.as_str(),
+            Content::Text { text, .. } => (text.as_str(), node.line()),
+            Content::Fence { raw, .. } => (raw.as_str(), node.line()),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
+}
+
+fn prose(content: &[&Content]) -> String {
+    let chunks: Vec<_> = prose_chunks(content)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    chunks.join("\n")
+}
+
+// Chunks need not be adjacent in the source: a config fence between them is removed.
+fn prose_line(content: &[&Content], offset: usize) -> usize {
+    prose_chunks(content)
+        .into_iter()
+        .flat_map(|(text, line)| line..line + text.split('\n').count())
+        .nth(offset)
+        .expect("the offset is inside the prose")
 }
 
 fn final_names(stages: &mut [Value]) {
-    let reserved: std::collections::HashSet<String> = stages
-        .iter()
-        .filter(|stage| stage["__explicit_name"].as_bool() == Some(true))
-        .filter_map(|stage| stage["name"].as_str().map(str::to_owned))
-        .collect();
-    let mut taken = std::collections::HashSet::new();
+    let mut names = SiblingNames::new(
+        stages
+            .iter()
+            .filter(|stage| stage["__explicit_name"].as_bool() == Some(true))
+            .filter_map(|stage| stage["name"].as_str().map(str::to_owned)),
+    );
     for stage in stages {
         let base = stage
             .get("name")
@@ -791,13 +776,7 @@ fn final_names(stages: &mut [Value]) {
             .or_else(|| stage.get("type").and_then(Value::as_str))
             .unwrap_or("stage")
             .to_owned();
-        let mut name = base.clone();
-        let mut suffix = 2;
-        while taken.contains(&name) || (name != base && reserved.contains(&name)) {
-            name = format!("{base}-{suffix}");
-            suffix += 1;
-        }
-        taken.insert(name.clone());
+        let name = names.allocate(&base);
         stage.as_object_mut().unwrap().remove("__explicit_name");
         stage["name"] = json!(name);
         if let Some(children) = stage.get_mut("body").and_then(Value::as_array_mut) {

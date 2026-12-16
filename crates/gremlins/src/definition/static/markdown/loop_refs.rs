@@ -1,5 +1,5 @@
 //! Lexical references survive recipe substitution as opaque, source-owned tokens.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -9,10 +9,10 @@ use crate::schemas::error::SchemaError;
 
 pub(super) struct References {
     marker: String,
-    pub scope: Vec<usize>,
+    scope: Vec<usize>,
     next_loop: usize,
     entries: Vec<Reference>,
-    pub calls: Vec<String>,
+    calls: Vec<String>,
 }
 
 impl Default for References {
@@ -81,23 +81,43 @@ impl Reference {
     }
 }
 
-impl Translator {
-    pub(super) fn enter_loop(&mut self, value: &mut serde_json::Map<String, Value>) -> bool {
+impl References {
+    pub(super) fn calls(&self) -> Vec<String> {
+        self.calls.clone()
+    }
+
+    pub(super) fn enter_call(&mut self, path: &Path, line: usize) {
+        self.calls
+            .push(format!(" (used from {}:{line})", path.display()));
+    }
+
+    pub(super) fn leave_call(&mut self) {
+        self.calls.pop();
+    }
+
+    pub(super) fn leave_loop(&mut self, value: &serde_json::Map<String, Value>) {
+        if value.contains_key("__lexical_loop") {
+            self.scope.pop();
+        }
+    }
+
+    pub(super) fn enter_loop(&mut self, value: &mut serde_json::Map<String, Value>) {
         if value
             .get("max-iterations")
             .and_then(Value::as_u64)
             .unwrap_or(1)
             <= 1
         {
-            return false;
+            return;
         }
-        self.references.next_loop += 1;
-        let id = self.references.next_loop;
-        self.references.scope.push(id);
+        self.next_loop += 1;
+        let id = self.next_loop;
+        self.scope.push(id);
         value.insert("__lexical_loop".into(), Value::from(id));
-        true
     }
+}
 
+impl Translator {
     pub(super) fn bind_setting(
         &mut self,
         setting: &mut Setting,
@@ -126,8 +146,9 @@ impl Translator {
             Value::String(text) => {
                 // A substituted reference retains its lexical owner, but diagnostics
                 // belong to the setting in which the option finally lands.
-                let path = self.path.clone();
+                let path = self.file.path.clone();
                 let references = &mut self.references;
+                let calls = &references.calls;
                 *text = rewrite(
                     text,
                     &references.marker,
@@ -137,7 +158,7 @@ impl Translator {
                         reference.path = path.clone();
                         reference.line = line;
                         reference.stage = stage.into();
-                        reference.calls = references.calls.clone();
+                        reference.calls = calls.clone();
                         let replacement = references.entries.len();
                         // Keep the source entry: another setting may forward it again.
                         references.entries.push(reference);
@@ -149,12 +170,12 @@ impl Translator {
                 while let Some(start) = rest.find("{loop_iter") {
                     result.push_str(&rest[..start]);
                     rest = &rest[start..];
-                    let end = rest
-                        .find('}')
-                        .ok_or_else(|| error(&self.path, line, stage, "unclosed loop reference"))?;
+                    let end = rest.find('}').ok_or_else(|| {
+                        error(&self.file.path, line, stage, "unclosed loop reference")
+                    })?;
                     let suffix = &rest[10..end];
-                    let (depth, offset) =
-                        parse(suffix).map_err(|message| error(&self.path, line, stage, message))?;
+                    let (depth, offset) = parse(suffix)
+                        .map_err(|message| error(&self.file.path, line, stage, message))?;
                     let id = self
                         .references
                         .scope
@@ -167,10 +188,10 @@ impl Translator {
                     self.references.entries.push(Reference {
                         loop_id: id,
                         offset,
-                        path: self.path.clone(),
+                        path: self.file.path.clone(),
                         line,
                         stage: stage.into(),
-                        calls: self.references.calls.clone(),
+                        calls: self.references.calls(),
                         original: rest[..=end].into(),
                     });
                     result.push_str(&format!("{}{index}}}", self.references.marker));

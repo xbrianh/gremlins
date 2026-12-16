@@ -111,13 +111,32 @@ pub(super) fn parse_with_context(
     stage: &str,
     ctx: Option<&Context>,
 ) -> Result<Vec<Setting>, SchemaError> {
+    parse_selected_with_context(
+        text.lines()
+            .enumerate()
+            .map(|(offset, source)| (start_line + offset, source)),
+        start_line,
+        kind,
+        path,
+        stage,
+        ctx,
+    )
+}
+
+pub(super) fn parse_selected_with_context<'a>(
+    lines: impl IntoIterator<Item = (usize, &'a str)>,
+    start_line: usize,
+    kind: &str,
+    path: &Path,
+    stage: &str,
+    ctx: Option<&Context>,
+) -> Result<Vec<Setting>, SchemaError> {
     let error = |line, msg: String| error(path, line, stage, &msg);
     let allowed = schema(kind)
         .ok_or_else(|| error(start_line, format!("unknown settings block kind '{kind}'")))?;
     let mut settings = Vec::new();
     let mut seen = HashMap::new();
-    for (offset, source) in text.lines().enumerate() {
-        let line = start_line + offset;
+    for (line, source) in lines {
         if source.trim().is_empty() || source.starts_with('#') {
             continue;
         }
