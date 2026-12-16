@@ -157,13 +157,18 @@ impl StateStore for MemoryStore {
         self.0.lock().unwrap().blobs.remove("finished");
         Ok(())
     }
-    fn clear_stage_error(&self, _: &str) {
-        // Bail bookkeeping is outside this publication-only backend.
+    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
+        let mut data = self.0.lock().unwrap();
+        if data.blobs.contains_key(name) {
+            return Ok(false);
+        }
+        data.blobs.insert(name.to_owned(), bytes.to_vec());
+        Ok(true)
     }
-    fn stage_error(&self) -> Option<Map<String, Value>> {
-        None
+    fn delete_blob(&self, name: &str) -> Result<(), StateError> {
+        self.0.lock().unwrap().blobs.remove(name);
+        Ok(())
     }
-    fn record_stage_error(&self, _: &str, _: &str) {}
     fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
     fn write_terminal_state(&self, _: i32) {}
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {

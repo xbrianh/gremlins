@@ -70,14 +70,13 @@ impl StateStore for CountingStore {
     }
     delegate!(inner, fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
-    delegate!(inner, fn clear_stage_error(&self, attempt: &str));
+    delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
+    delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
     delegate!(inner, fn read_str(&self, field: &str) -> String);
     delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
     delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    delegate!(inner, fn stage_error(&self) -> Option<Map<String, Value>>);
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
-    delegate!(inner, fn record_stage_error(&self, class: &str, detail: &str));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
