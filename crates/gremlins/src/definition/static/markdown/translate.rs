@@ -300,16 +300,7 @@ impl Translator {
                     put(&mut root, &["bootstrap", "cli_out", &key[8..]], entry.value)
                 }
                 key if key.starts_with("task-models.") => {
-                    let value = if crate::config::profile_name(text).is_some() {
-                        let settings = crate::config::global_config().map_err(|failure| {
-                            error(&self.path, entry.line, "", &failure.to_string())
-                        })?;
-                        json!(crate::config::resolve_model_reference(text, &settings)
-                            .map_err(|failure| error(&self.path, entry.line, "", &failure))?)
-                    } else {
-                        entry.value
-                    };
-                    put(&mut root, &["default_task_models", &key[12..]], value);
+                    put(&mut root, &["default_task_models", &key[12..]], entry.value);
                 }
                 _ => {}
             }

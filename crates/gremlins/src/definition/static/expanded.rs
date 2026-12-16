@@ -59,8 +59,7 @@ impl StaticDefinition {
                 path: path.display().to_string(),
             });
         }
-        let project_root = project_root_for(&path);
-        let overlay = config::overlay_dir_without_env(&project_root);
+        let overlay = overlay_for(&path);
         let (expanded, sources) = super::markdown::parse_with_sources(&path, &overlay)?;
         let settings = config::global_config()
             .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
@@ -1002,8 +1001,21 @@ fn land_from_json_builder(
 // Helper functions (moved from definition/static/mod.rs)
 // ---------------------------------------------------------------------------
 
-/// The project root: the parent of the nearest ancestor `.gremlins` directory,
-/// falling back to the definition's own directory.
+/// Honor a discovered custom overlay without redirecting unrelated project files.
+pub(super) fn overlay_for(path: &Path) -> PathBuf {
+    if let Some(overlay) = std::env::var("GREMLINS_OVERLAY_DIR")
+        .ok()
+        .map(PathBuf::from)
+    {
+        let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let overlay = overlay.canonicalize().unwrap_or(overlay);
+        if absolute.starts_with(&overlay) {
+            return overlay;
+        }
+    }
+    config::overlay_dir_without_env(&project_root_for(path))
+}
+
 pub(super) fn project_root_for(path: &Path) -> PathBuf {
     let mut current = path.parent();
     while let Some(directory) = current {
@@ -1046,21 +1058,12 @@ fn stages_from_json(root: &Map<String, Value>) -> Result<Vec<Value>, SchemaError
     }
 }
 
-/// Read `default_task_models` from the already-expanded JSON, or resolve
-/// the global `default-task-models` through profiles.
-///
-/// When the JSON already carries a `default_task_models` key (round-tripped
-/// from a previous expansion), values are treated as already-resolved
-/// `provider/model[?k=v]` strings and returned as-is.  Otherwise the global
-/// `default-task-models` map is read from settings.yaml and every value is
-/// resolved through the profile table so the expanded output only contains
-/// concrete model specs.
+/// Resolve authored task-model references with settings; snapshots already
+/// contain concrete specs and need no settings.
 fn json_default_task_models(
     root: &Map<String, Value>,
     settings: Option<&config::Config>,
 ) -> Result<Option<IndexMap<String, String>>, SchemaError> {
-    // If the expanded JSON already carries default_task_models, use them
-    // directly — they were resolved during a previous expansion.
     if let Some(raw) = root.get("default_task_models").filter(|v| !v.is_null()) {
         let map = raw.as_object().ok_or_else(|| {
             SchemaError::Generic("'default_task_models' must be a mapping".to_string())
@@ -1086,7 +1089,11 @@ fn json_default_task_models(
                         .join(", ")
                 )));
             }
-            validate_task_model_spec(value).map_err(|message| {
+            let value = match settings {
+                Some(settings) => resolve_model(value, settings).map_err(SchemaError::Generic)?,
+                None => value.to_owned(),
+            };
+            validate_task_model_spec(&value).map_err(|message| {
                 SchemaError::Generic(format!(
                     "invalid default_task_models entry {key:?} ({value:?}): {message}"
                 ))

@@ -219,22 +219,6 @@ impl Translator {
             )?
             .iter()
             .any(|entry| entry.value == true);
-            // Boundary artifacts are options only for flattened calls. Resolve the
-            // flatten flag before adding them, then check requirements before any
-            // other header setting can depend on those required values.
-            if flattened {
-                if let Some(interpolation) = call.get("interpolation") {
-                    for group in ["inputs", "outputs"] {
-                        if let Some(values) = interpolation.get(group).and_then(Value::as_object) {
-                            self.context
-                                .as_mut()
-                                .unwrap()
-                                .options
-                                .extend(values.clone());
-                        }
-                    }
-                }
-            }
             let requirements_text =
                 select(|key| matches!(key, "required-options[]" | "required-prompt"));
             let requirements = settings::parse_with_context(
@@ -288,6 +272,20 @@ impl Translator {
                         return Err(self.call_error(block, "missing required prompt"));
                     }
                     _ => {}
+                }
+            }
+            // Requirements apply to caller options, not boundary bindings.
+            if flattened {
+                if let Some(interpolation) = call.get("interpolation") {
+                    for group in ["outputs", "inputs"] {
+                        if let Some(values) = interpolation.get(group).and_then(Value::as_object) {
+                            self.context
+                                .as_mut()
+                                .unwrap()
+                                .options
+                                .extend(values.clone());
+                        }
+                    }
                 }
             }
             let rest_text = select(|key| {
@@ -358,14 +356,6 @@ impl Translator {
                 }
             }
         }
-        if !include && document.blocks.is_empty() {
-            return Err(error(
-                &self.path,
-                1,
-                "",
-                "recipe needs at least one stage block",
-            ));
-        }
         let mut stages = Vec::new();
         if include && document.blocks.is_empty() {
             let content = document.preamble.iter().collect::<Vec<_>>();
@@ -394,6 +384,14 @@ impl Translator {
             stages.extend(self.expand(&child, &child.name, false)?);
         }
         if !include {
+            if stages.is_empty() {
+                return Err(error(
+                    &self.path,
+                    1,
+                    "",
+                    "recipe needs at least one stage block",
+                ));
+            }
             if flattened {
                 if let Some(first) = stages.first_mut().and_then(Value::as_object_mut) {
                     if block.explicit_name {

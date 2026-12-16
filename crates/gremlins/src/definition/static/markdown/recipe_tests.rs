@@ -138,6 +138,48 @@ fn wrapped_recipe_applies_call_model_and_boundary_artifacts() {
 }
 
 #[test]
+fn recipe_without_stages_is_an_error() {
+    let project = Project::new();
+    project.write(
+        "empty.gremlin.md",
+        "---\n---\n# @bootstrap\n```launch\ntrue\n```\n",
+    );
+    project.write("stages/work.gremlin.md", "---\n---\n# @include empty\n");
+    let path = project.pipeline("# @use work\n```config\ninputs.source: artifact://source\n```\n");
+    let error = super::parse(&path, &project.overlay)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("recipe needs at least one stage block"),
+        "{error}"
+    );
+}
+
+#[test]
+fn flattened_boundary_bindings_become_options_after_requirements() {
+    let project = Project::new();
+    project.write("stages/work.gremlin.md", "---\nflatten-into-parent: true\nrequired-options[]: value\n---\n# @agent worker\n{{options.value}} {{options.output}}\n");
+    let bindings =
+        "inputs.value: input.txt\noutputs.value: output.txt\noutputs.output: report.txt\n";
+    let path = project.pipeline(&format!("# @use work\n```config\n{bindings}```\n"));
+    let error = super::parse(&path, &project.overlay)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("missing required option \"value\""),
+        "{error}"
+    );
+    let path = project.pipeline(&format!(
+        "# @use work\n```config\noptions.value: caller\n{bindings}```\n"
+    ));
+    let expanded = project.parse(&path);
+    assert_eq!(
+        expanded["stages"][0]["prompt"],
+        json!(["input.txt report.txt"])
+    );
+}
+
+#[test]
 fn recipe_requirements_and_generated_names_preserve_typed_settings() {
     let project = Project::new();
     project.write("stages/work.gremlin.md", "---\nrequired-options[]: {{options.required}}\nmax-iterations: {{options.limit}}\n---\n# @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");

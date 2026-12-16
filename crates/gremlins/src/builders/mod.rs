@@ -28,15 +28,12 @@
 /// Check for a runtime `{KEY}` reference, excluding shell `${KEY}` references.
 /// Runtime references accept either hyphens or underscores in key names.
 pub(crate) fn key_referenced_in_text(key: &str, text: &str) -> bool {
-    let mut targets = vec![format!("{{{key}}}")];
-    if key.contains('-') {
-        targets.push(format!("{{{}}}", key.replace('-', "_")));
-    } else if key.contains('_') {
-        targets.push(format!("{{{}}}", key.replace('_', "-")));
-    }
-    targets.iter().any(|target| {
-        text.match_indices(target)
-            .any(|(index, _)| index == 0 || text.as_bytes().get(index - 1) != Some(&b'$'))
+    use crate::interpolation::{is_shell_reference, resolve_key, VAR_SUB_RE};
+
+    let name = key.to_owned();
+    VAR_SUB_RE.captures_iter(text).any(|captures| {
+        !is_shell_reference(text, captures.get(0).unwrap().start())
+            && resolve_key(&captures[1], std::iter::once(&name)).is_some()
     })
 }
 
