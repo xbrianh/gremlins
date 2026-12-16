@@ -5,6 +5,9 @@ pub enum SchemaError {
     #[error("{0}")]
     Generic(String),
 
+    #[error("unknown key {key:?} in {location}")]
+    UnknownKey { key: String, location: String },
+
     #[error("include cycle detected: {0}")]
     IncludeCycle(String),
 

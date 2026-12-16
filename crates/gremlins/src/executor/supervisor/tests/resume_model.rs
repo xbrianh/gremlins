@@ -357,7 +357,6 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     // Reuse the same stages and mappings, but exercise default-less expanded JSON.
     let mut before: Value = serde_json::from_str(SOURCE).unwrap();
     before.as_object_mut().unwrap().remove("default_model");
-    before["extra"] = json!({"sentinel": ["keep", 42, null]});
     before["bootstrap"] = json!({"env": "exit 37"});
     before["stages"][0]["options"]["extra"] = json!("keep pinned options");
     let snapshot = serde_json::to_vec(&before).unwrap();

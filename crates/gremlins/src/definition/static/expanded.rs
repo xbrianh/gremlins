@@ -113,7 +113,7 @@ impl StaticDefinition {
             config_default_model,
             Some(&settings),
         )
-        .map_err(|error| error.error)
+        .map_err(json_stage_error)
     }
 
     /// Parse already-expanded JSON bytes directly — no file I/O, no
@@ -131,13 +131,24 @@ impl StaticDefinition {
             config_default_model,
             None,
         )
-        .map_err(|error| error.error)
+        .map_err(json_stage_error)
     }
 }
 
 // ---------------------------------------------------------------------------
 // Private: parse_expanded_json
 // ---------------------------------------------------------------------------
+
+/// Add stage context to unknown keys while preserving existing JSON errors.
+fn json_stage_error(error: StageError) -> SchemaError {
+    match (error.path, error.error) {
+        (Some(path), error @ SchemaError::UnknownKey { .. }) => SchemaError::Stage {
+            name: path,
+            msg: error.to_string(),
+        },
+        (_, error) => error,
+    }
+}
 
 /// Parse strict JSON bytes without changing the persisted object.
 pub(crate) fn parse_expanded_json(data: &[u8]) -> Result<Value, SchemaError> {
@@ -166,6 +177,22 @@ fn from_expanded_value(
             label: path.display().to_string(),
             got: format!("{expanded:?}"),
         })?;
+
+    json_known_keys(
+        root,
+        &[
+            "name",
+            "default_model",
+            "default_task_models",
+            "resolved_model_selection",
+            "launch_model_selection",
+            "inherited_artifact_inputs",
+            "bootstrap",
+            "stages",
+            "land",
+        ],
+        "root",
+    )?;
 
     let name = root
         .get("name")
@@ -342,6 +369,23 @@ fn stage_from_json(
     result.map_err(|error| error.in_stage(&name))
 }
 
+/// Reject unknown object keys without interpreting author-owned nested maps.
+fn json_known_keys(
+    mapping: &Map<String, Value>,
+    allowed: &[&str],
+    location: &str,
+) -> Result<(), SchemaError> {
+    for key in mapping.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(SchemaError::UnknownKey {
+                key: key.clone(),
+                location: location.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Read a JSON string key, returning `None` when absent or null.
 fn json_str(mapping: &Map<String, Value>, key: &str) -> Option<String> {
     mapping
@@ -369,9 +413,10 @@ fn json_interpolation_nested(
             match key.as_str() {
                 "inputs" | "outputs" => {}
                 other => {
-                    return Err(SchemaError::Generic(format!(
-                        "unknown key {other:?} in 'interpolation'; expected 'inputs' or 'outputs'"
-                    )));
+                    return Err(SchemaError::UnknownKey {
+                        key: other.to_owned(),
+                        location: "'interpolation'; expected 'inputs' or 'outputs'".to_owned(),
+                    });
                 }
             }
         }
@@ -594,6 +639,19 @@ fn agent_from_json(
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
 ) -> Result<StageSpec, SchemaError> {
+    json_known_keys(
+        mapping,
+        &[
+            "name",
+            "type",
+            "prompt",
+            "options",
+            "interpolation",
+            "model",
+            "task-models",
+        ],
+        "agent stage",
+    )?;
     let prompts = json_string_list(mapping, "prompt")?;
     let (interpolation_map, bind_map) = json_interpolation_nested(mapping)?;
     let options = json_options(mapping)?;
@@ -642,6 +700,18 @@ fn exec_from_json(
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
 ) -> Result<StageSpec, SchemaError> {
+    json_known_keys(
+        mapping,
+        &[
+            "name",
+            "type",
+            "options",
+            "interpolation",
+            "model",
+            "task-models",
+        ],
+        "exec stage",
+    )?;
     let (interpolation_map, bind_map) = json_interpolation_nested(mapping)?;
     let options = json_options(mapping)?;
     let model = json_model(mapping, settings)?;
@@ -674,6 +744,20 @@ fn sequence_from_json(
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
 ) -> Result<StageSpec, StageError> {
+    json_known_keys(
+        mapping,
+        &[
+            "name",
+            "type",
+            "max-iterations",
+            "interval",
+            "model",
+            "task-models",
+            "skip_if_exists",
+            "body",
+        ],
+        "sequence stage",
+    )?;
     let max_iterations = match mapping.get("max-iterations").filter(|v| !v.is_null()) {
         None => 1u32,
         Some(v) => {
@@ -735,6 +819,23 @@ fn parallel_from_json(
     settings: Option<&config::Config>,
     effective_profile: Option<&str>,
 ) -> Result<StageSpec, StageError> {
+    json_known_keys(
+        mapping,
+        &[
+            "name",
+            "type",
+            "max_concurrent",
+            "cancel_on_error",
+            "error_policy",
+            "model",
+            "task-models",
+            "skip_if_exists",
+            "fork",
+            "join",
+            "body",
+        ],
+        "parallel stage",
+    )?;
     let max_concurrent = match mapping.get("max_concurrent").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => {
@@ -818,6 +919,7 @@ fn json_fork_join(
     let fmap = raw
         .as_object()
         .ok_or_else(|| SchemaError::Generic(format!("'{key}' must be a mapping")))?;
+    json_known_keys(fmap, &["cmds"], key)?;
     let cmds = json_string_list(fmap, "cmds")?;
     Ok(Some(cmds))
 }
@@ -853,6 +955,19 @@ fn land_from_json_builder(
     mapping: &Map<String, Value>,
     settings: Option<&config::Config>,
 ) -> Result<(StageSpec, Vec<String>), SchemaError> {
+    json_known_keys(
+        mapping,
+        &[
+            "name",
+            "type",
+            "land_cmds",
+            "clean_cmds",
+            "options",
+            "interpolation",
+            "model",
+        ],
+        "land",
+    )?;
     let (interpolation_map, bind_map) = json_interpolation_nested(mapping)?;
     let options = json_options(mapping)?;
     let model = json_model(mapping, settings)?;
@@ -1094,6 +1209,69 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    #[test]
+    fn expanded_objects_reject_unknown_keys() {
+        use serde_json::json;
+
+        let definition = json!({
+            "name": "example", "default_model": "cmd/echo",
+            "bootstrap": {"source": {"plan": {"type": "filepath"}}},
+            "stages": [{"name": "outer", "type": "sequence", "body": [
+                {"name": "agent", "type": "agent", "prompt": ["hello"]},
+                {"name": "exec", "type": "exec", "options": {"cmds": ["true"]}},
+                {"name": "parallel", "type": "parallel", "body": [],
+                 "fork": {"cmds": ["true"]}, "join": {"cmds": ["true"]}}
+            ]}],
+            "land": {"land_cmds": ["true"]}
+        });
+        let cases = [
+            ("", "root", None),
+            ("/stages/0/body/0", "agent stage", Some("outer.agent")),
+            ("/stages/0/body/1", "exec stage", Some("outer.exec")),
+            ("/stages/0", "sequence stage", Some("outer")),
+            ("/stages/0/body/2", "parallel stage", Some("outer.parallel")),
+            ("/stages/0/body/2/fork", "fork", Some("outer.parallel")),
+            ("/stages/0/body/2/join", "join", Some("outer.parallel")),
+            ("/land", "land", Some("land")),
+            ("/bootstrap/source/plan", "bootstrap.source.plan", None),
+        ];
+        for (pointer, location, stage_path) in cases {
+            let mut value = definition.clone();
+            value
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("optoins".into(), json!({}));
+            let error =
+                from_expanded_value(value.clone(), Path::new("example.json"), None, None, None)
+                    .unwrap_err();
+            assert_eq!(error.path.as_deref(), stage_path, "{pointer}");
+            assert_eq!(
+                error.to_string(),
+                format!("unknown key \"optoins\" in {location}"),
+                "{pointer}"
+            );
+            let error = StaticDefinition::from_expanded_bytes(
+                &serde_json::to_vec(&value).unwrap(),
+                None,
+                None,
+            )
+            .unwrap_err();
+            let message = format!("unknown key \"optoins\" in {location}");
+            match stage_path {
+                Some(path) => {
+                    assert!(matches!(&error, SchemaError::Stage { name, .. } if name == path));
+                    assert_eq!(error.to_string(), format!("stage {path}: {message}"));
+                }
+                None => {
+                    assert!(matches!(&error, SchemaError::UnknownKey { .. }));
+                    assert_eq!(error.to_string(), message);
+                }
+            }
+        }
+    }
+
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
     }
@@ -1160,10 +1338,13 @@ model-profiles:
 "#;
 
     fn stage_name_fixture(stage_type: &str, name: &str) -> Value {
-        let child = serde_json::json!({"type": "exec", "name": "child", "cmds": ["true"]});
+        let child =
+            serde_json::json!({"type": "exec", "name": "child", "options": {"cmds": ["true"]}});
         match stage_type {
             "agent" => serde_json::json!({"type": "agent", "name": name, "prompt": ["hello\n"]}),
-            "exec" => serde_json::json!({"type": "exec", "name": name, "cmds": ["true"]}),
+            "exec" => {
+                serde_json::json!({"type": "exec", "name": name, "options": {"cmds": ["true"]}})
+            }
             "sequence" | "parallel" => {
                 serde_json::json!({"type": stage_type, "name": name, "body": [child]})
             }

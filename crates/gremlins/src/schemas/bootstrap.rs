@@ -94,6 +94,15 @@ impl InputSources {
                     msg: format!("expected a mapping, got {:?}", entry_val),
                 })?;
 
+            for field in entry_map.keys() {
+                if !["type", "optional", "default"].contains(&field.as_str()) {
+                    return Err(SchemaError::UnknownKey {
+                        key: field.clone(),
+                        location: format!("bootstrap.source.{key}"),
+                    });
+                }
+            }
+
             let type_raw = entry_map
                 .get("type")
                 .ok_or_else(|| SchemaError::InputSource {

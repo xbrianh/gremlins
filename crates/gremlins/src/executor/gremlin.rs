@@ -35,7 +35,6 @@ pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,8 +47,8 @@ use crate::clients::client::{Client, ModelURI};
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
+use crate::core::env_file;
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
-use crate::core::{discovery, env_file};
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
@@ -797,11 +796,10 @@ impl Gremlin {
     /// caller that only wants to read metadata, or to `clean` the run up,
     /// never pays for a definition parse, a client build, or a bootstrap `source`.
     ///
-    /// `from` is deliberately lenient about a missing or unloadable definition —
-    /// status checks must still work on a run whose definition has since been
-    /// deleted — but strict about the state directory itself. The definition is
-    /// loaded later, by [`Gremlin::init_runtime`], which is also where a
-    /// missing definition becomes a hard error.
+    /// `from` is deliberately lenient about a missing or unloadable snapshot —
+    /// status checks must still work — but strict about the state directory itself.
+    /// The definition is loaded later, by [`Gremlin::init_runtime`], where a
+    /// missing snapshot becomes a hard error.
     pub fn from(id: &str) -> Result<Gremlin, RunError> {
         let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
         let state_data = StateData::open(gremlin_id.as_str())?;
@@ -824,7 +822,6 @@ impl Gremlin {
             return Err(RunError::Message(format!("{detail} for {id:?}")));
         }
 
-        let kind = str_field(&raw, "kind");
         let project_root = {
             let from_state = str_field(&raw, "project_root");
             if from_state.is_empty() {
@@ -839,22 +836,10 @@ impl Gremlin {
         let workdir: Option<WorkDir> =
             (!workdir.is_empty()).then(|| WorkDir::Persistent(PathBuf::from(&workdir)));
 
-        // `definition_path` records the *source* path the run was launched
-        // from (or the kind-resolved path): the hermetic `definition.json`
-        // snapshot is loaded through the store by `init_runtime`, not read by
-        // filesystem path here. Prefer the exact recorded source path, and
-        // only resolve by kind when no path was recorded, so a same-named
-        // project definition added or changed since launch does not replace
-        // the path the run actually used.
+        // Runtime loading uses the run's snapshot, never a definition discovered
+        // by name. An explicit snapshot refresh still reads the recorded source path.
         let definition_path = (!recorded_path.is_empty())
             .then(|| PathBuf::from(&recorded_path))
-            .or_else(|| {
-                (!kind.is_empty())
-                    .then(|| resolve_definition_in_project(&kind, &project_root))
-                    .flatten()
-            })
-            // Canonicalise so a caller comparing the handle's path to a resolved
-            // one (the way `definition.path` is read) sees the same string.
             .map(|path| path.canonicalize().unwrap_or(path));
 
         // `stage_inputs` is what bootstrap's `bind_artifact` resolves against;
@@ -981,21 +966,6 @@ impl Gremlin {
             self.resume_cursor = resume_cursor;
             return Ok(());
         }
-        if resume_cursor.is_some()
-            && self.state.read_field("definition_revision").is_none()
-            && !self.state.exists("definition.json")
-        {
-            return Err(RunError::Message(
-                "resume requires a hermetic definition snapshot".into(),
-            ));
-        }
-        let Some(definition_path) = self.definition_path.clone() else {
-            return Err(RunError::Message(format!(
-                "gremlin {}: no definition path to load",
-                self.id
-            )));
-        };
-
         let native = self.native_definition.clone();
         let mut definition = if let Some(live) = &native {
             live.reload_keeping_native_checks(
@@ -1026,12 +996,10 @@ impl Gremlin {
             )
             .map_err(|error| RunError::Message(error.to_string()))?
         } else {
-            StaticDefinition::from_source_file(
-                &definition_path,
-                self.model_override.as_deref(),
-                self.runtime_config.default_model.as_deref(),
-            )
-            .map_err(|error| RunError::Message(error.to_string()))?
+            return Err(RunError::Message(format!(
+                "gremlin {}: definition snapshot is missing",
+                self.id
+            )));
         };
 
         if let Some(cursor) = &resume_cursor {
@@ -1042,24 +1010,10 @@ impl Gremlin {
         // Persist the loaded definition's path so `definition.path()` still
         // names the definition this run used, even when it was loaded from the
         // hermetic snapshot blob.
-        definition.path = definition_path.clone();
-        self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
-
-        // Preserve legacy snapshot fallback without publishing a new revision.
-        if native.is_none()
-            && self.state.read_field("definition_revision").is_none()
-            && !self.state.exists("definition.json")
-        {
-            let json_bytes = definition
-                .serialize()
-                .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
-            let mut blob = self
-                .state
-                .open_blob("definition.json", state::BlobMode::Write)
-                .map_err(|e| RunError::Message(format!("failed to snapshot definition: {e}")))?;
-            blob.write_all(&json_bytes)
-                .map_err(|e| RunError::Message(format!("failed to snapshot definition: {e}")))?;
+        if let Some(path) = &self.definition_path {
+            definition.path = path.clone();
         }
+        self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
 
         // An unusable client must not abort a run: the state directory, the
         // workspace and the artifacts all have to exist before any stage can
@@ -1875,20 +1829,6 @@ async fn register_stage_inputs(
     }
 }
 
-/// Resolve a definition kind against `project_root`, ignoring the process-wide
-/// overlay override.
-///
-/// Discovery threads the project root through its `base_dir` argument, but it
-/// would otherwise read `GREMLINS_OVERLAY_DIR` from the process environment,
-/// and a running gremlin exports that variable as its own overlay path. Naming
-/// the project's own overlay explicitly is what lets `status` look inside the
-/// project the state file names rather than the overlay of whoever asked —
-/// without the process-global env ever being cleared, and so without a lock.
-fn resolve_definition_in_project(kind: &str, project_root: &Path) -> Option<PathBuf> {
-    let overlay = config::overlay_dir_without_env(project_root);
-    discovery::resolve_definition_path_in(kind, Some(&overlay), project_root.to_path_buf()).ok()
-}
-
 /// A fork's identity field: the caller's value when non-empty, else the
 /// parent's.
 fn inherit(value: &str, parent: &Map<String, Value>, field: &str) -> String {
@@ -2690,28 +2630,6 @@ mod tests {
         assert_eq!(grouped["child_key"], "key");
     }
 
-    #[test]
-    fn resolve_definition_in_project_ignores_the_overlay_override() {
-        let mut env = EnvGuard::lock();
-        let project = tempfile::tempdir().unwrap();
-        let overlay = project.path().join(config::overlay_dirname());
-        std::fs::create_dir_all(&overlay).unwrap();
-        std::fs::write(
-            overlay.join("demo.gremlin.md"),
-            "---\ndescription: Demo\n---\nDo the work.\n",
-        )
-        .unwrap();
-
-        // A running gremlin exports its own overlay path; `open` still has to
-        // find the definition inside the project the state file names.
-        env.set("GREMLINS_OVERLAY_DIR", "/nonexistent/overlay");
-        let found = resolve_definition_in_project("demo", project.path());
-        let missing = resolve_definition_in_project("nope", project.path());
-
-        assert!(found.is_some_and(|path| path.ends_with("demo.gremlin.md")));
-        assert!(missing.is_none());
-    }
-
     // --- cleanup ---
 
     struct CleanupFixture {
@@ -2868,36 +2786,6 @@ mod tests {
         // project_root came from state.json, not from a walk.
         assert_eq!(gremlin.project_root, fx.project_root);
         assert_resumed_stage(&mut gremlin, true).await;
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn from_without_hermetic_snapshot_falls_back_to_kind() {
-        let fx = git_fixture!();
-
-        // Manually create a state directory without a definition.json so
-        // `from` falls back to resolving by kind.
-        let state_dir = fx.join("state/gr-noherm-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        let state = serde_json::json!({
-            "id": "gr-noherm",
-            "kind": "demo",
-            "project_root": fx.repo_path(),
-            "definition_path": fx.definition_path(),
-            "workdir": "",
-            "status": "running",
-            "pid": null,
-            "exit_code": null,
-            "model": "",
-            "attempt": "0001",
-        });
-        std::fs::write(state_dir.join("state.json"), state.to_string()).unwrap();
-
-        let mut gremlin = Gremlin::from("gr-noherm").unwrap();
-        init_stub(&mut gremlin).await;
-
-        assert_definition(&gremlin, "demo");
-        assert_done(&mut gremlin).await;
     }
 
     // --- clean_cmds execution ---

@@ -87,17 +87,7 @@ pub fn resolve_definition_name(
     name: &str,
     project_root: PathBuf,
 ) -> Result<PathBuf, DiscoveryError> {
-    resolve_definition_name_in(name, None, project_root)
-}
-
-/// [`resolve_definition_name`], with `overlay` chosen by an `explicit` override
-/// rather than read from the process environment.
-pub fn resolve_definition_name_in(
-    name: &str,
-    explicit_overlay: Option<&std::path::Path>,
-    project_root: PathBuf,
-) -> Result<PathBuf, DiscoveryError> {
-    let overlay = crate::config::overlay_dir_preferring(explicit_overlay, &project_root);
+    let overlay = project_overlay_dir(&project_root);
     for d in project_definition_dirs_in(overlay.clone(), &project_root) {
         if let Some(candidate) = named_definition(&d, name) {
             return Ok(candidate.canonicalize().unwrap_or(candidate));
@@ -126,16 +116,6 @@ pub fn resolve_definition_path(
     name_or_path: &str,
     base_dir: PathBuf,
 ) -> Result<PathBuf, DiscoveryError> {
-    resolve_definition_path_in(name_or_path, None, base_dir)
-}
-
-/// [`resolve_definition_path`], with `overlay` chosen by an `explicit` override
-/// rather than read from the process environment.
-pub fn resolve_definition_path_in(
-    name_or_path: &str,
-    explicit_overlay: Option<&std::path::Path>,
-    base_dir: PathBuf,
-) -> Result<PathBuf, DiscoveryError> {
     let candidate = PathBuf::from(name_or_path);
     let is_markdown = candidate
         .extension()
@@ -154,7 +134,7 @@ pub fn resolve_definition_path_in(
         return Ok(resolved);
     }
 
-    resolve_definition_name_in(name_or_path, explicit_overlay, base_dir)
+    resolve_definition_name(name_or_path, base_dir)
 }
 
 #[cfg(test)]
@@ -291,30 +271,6 @@ mod tests {
             resolve_definition_path(bundle.to_str().unwrap(), project.path().to_path_buf())
                 .unwrap();
         assert!(result.ends_with("bundle.json"));
-    }
-
-    #[test]
-    fn explicit_overlay_wins_over_the_env_override() {
-        let mut env = EnvGuard::lock();
-        let project = TempDir::new().unwrap();
-        let project_overlay = project.path().join(".gremlins");
-        fs::create_dir_all(&project_overlay).unwrap();
-        write_markdown(&project_overlay, "demo");
-
-        let explicit = project.path().join("elsewhere");
-        fs::create_dir_all(&explicit).unwrap();
-        write_markdown(&explicit, "demo");
-
-        // A running gremlin's export points at its own overlay; the caller
-        // that names one explicitly must still be believed.
-        env.set("GREMLINS_OVERLAY_DIR", project_overlay.as_path());
-        let found =
-            resolve_definition_path_in("demo", Some(&explicit), project.path().to_path_buf())
-                .unwrap();
-        assert!(
-            found.starts_with(explicit.canonicalize().unwrap()),
-            "{found:?}"
-        );
     }
 
     #[test]

@@ -1365,22 +1365,6 @@ pub fn resolve_project_overlay_dir(
     overlay_dir_for(overrides, project_root)
 }
 
-/// The overlay dir for `project_root`, with `explicit` honoured before
-/// `GREMLINS_OVERLAY_DIR`.
-///
-/// A caller that knows which overlay it means — `status` resolving a definition
-/// inside the project its state file names — passes it as `explicit`, so the
-/// process-wide export a running gremlin carries cannot redirect the lookup.
-/// Reading the choice rather than clearing the variable for the duration of a
-/// resolution keeps the environment from ever being observed half-swapped, and
-/// so needs no lock.
-pub(crate) fn overlay_dir_preferring(explicit: Option<&Path>, project_root: &Path) -> PathBuf {
-    match explicit {
-        Some(p) => p.to_path_buf(),
-        None => project_overlay_dir(project_root),
-    }
-}
-
 /// The configured overlay of `project_root`, ignoring `GREMLINS_OVERLAY_DIR`.
 ///
 /// The process-wide export a running gremlin carries must not redirect a
