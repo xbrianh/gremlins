@@ -14,6 +14,16 @@ fn write(sandbox: &Sandbox, source: &str) -> (PathBuf, PathBuf) {
     (path, overlay)
 }
 
+#[test]
+fn repository_markdown_pipelines_load() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for name in ["local", "gh", "qa", "undrag", "drag-optimizer"] {
+        let path = root.join(".gremlins").join(name).join("GREMLIN.md");
+        StaticDefinition::from_source_file(&path, Some("cmd/true"), None)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
+}
+
 const HEADER: &str = "---\ndescription: A working definition\nmodel: cmd/true\n---\n";
 
 #[test]

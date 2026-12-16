@@ -1,30 +1,32 @@
 ---
 description: Plans, implements, reviews and verifies a change in a separate worktree, then squash-merges it into the local checkout on landing. Use for a self-contained code change, described by instructions or an existing plan, that does not need a pull request.
 
+require-one-of[]: instructions, plan
 arguments.instructions: string?
 arguments.plan: filepath?
 arguments.base_ref: string?
-require-one-of[]: instructions, plan
 cli-out.base_sha: artifact://base_sha
 ---
+
 
 # @bootstrap
 
 ```launch
 gremlins:bind_artifact("artifact://plan.md", plan)
 ```
+
 ```launch
 gremlins:bind_artifact("artifact://instructions.md", instructions)
 ```
+
 ```launch
 gremlins:bind_artifact("artifact://base_ref", base_ref)
 ```
+
 ```launch
-BASE_REF={base_ref} &&
-SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") &&
-git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" &&
-echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
+BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
 ```
+
 ```env
 export GREMLINS_OPENAI_AGENTS_MAX_TURNS='1000'
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${GREMLINS_PROJECT_ROOT}/.cargo-gremlin-target}"
@@ -35,6 +37,7 @@ if [ -f "$THE_ENV" ]; then
 fi
 export PREFIX="${GREMLINS_STATE_DIR}/install"
 export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
+
 ```
 
 # @use plan
@@ -101,18 +104,23 @@ A git commit message has this structure:
 ```config
 inputs.message: artifact://commit_message.txt
 ```
+
 ```run
 WORKTREE_HEAD=$(git -C "$GREMLIN_WORKDIR" rev-parse HEAD)
 ```
+
 ```run
 git merge --squash "$WORKTREE_HEAD"
 ```
+
 ```run
 git diff --cached --quiet || git commit -F "{message}"
 ```
+
 ```clean
 git worktree remove --force "$GREMLIN_WORKDIR" || true
 ```
+
 ```clean
 git worktree prune
 ```
