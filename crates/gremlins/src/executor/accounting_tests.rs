@@ -942,7 +942,27 @@ macro_rules! unused_store_methods {
 
 #[async_trait::async_trait]
 impl StateStore for LegacyStore {
+    async fn publish_stage_outputs(
+        &self,
+        _local: &dyn StateStore,
+        _produced_keys: &[String],
+        _cursor_path: &[String],
+    ) -> Result<(), super::super::state::StateError> {
+        unreachable!("legacy recovery must not publish stage outputs")
+    }
+
+    async fn publish_branch_outputs(
+        &self,
+        _local: &dyn StateStore,
+        _branch_path: &[String],
+        _namespace: &str,
+    ) -> Result<(), super::super::state::StateError> {
+        unreachable!("legacy recovery must not publish branch outputs")
+    }
+
     unused_store_methods! {
+        fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), super::super::state::StateError>;
+        fn cursor_complete(&self, path: &[String]) -> Result<(), super::super::state::StateError>;
         fn state_tree(&self) -> serde_json::Map<String, Value>;
         fn write_state(&self, data: &serde_json::Map<String, Value>) -> Result<(), super::super::state::StateError>;
         fn open(&self, name: &str, mode: super::super::state::BlobMode) -> Result<Box<dyn super::super::state::StateBlob>, super::super::state::StateError>;

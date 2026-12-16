@@ -880,10 +880,34 @@ then longest matching stage prefix, then profile default. The new selection's
 task mappings replace the old mappings; unmapped task kinds inherit the effective
 stage model.
 
-Completed history is immutable. Ordinary resume keeps existing artifacts;
-`--stage <name>` forks from that top-level stage and reruns onward while preserving
-the parent run. A model replacement affects only remaining or rerun work, never
-rewrites completed history. Launch `--model` behavior is unchanged.
+Completed history is immutable. Ordinary resume continues from its execution
+cursor and keeps existing artifacts. `--stage <path>` creates a new attempt and
+reruns from that stage onward without changing the source attempt or its children.
+Paths are dot-separated and may cross sequences, repeats, and parallel branches:
+
+```sh
+gremlins resume <id> --stage implementation.review.fix
+gremlins resume <id> --stage checks.backend.unit --model profile/recovery
+```
+
+A composite target restarts that composite. A nested target uses the recorded
+iteration of each enclosing repeat (latest reached occurrence, or the first if
+never entered). Bootstrap inputs, previous iterations, and earlier producer
+outputs remain available; target and later outputs are excluded. The existing
+worktree policy is unchanged. Stage structure and model revision history come
+from the run's hermetic definition snapshot, not edited project definitions.
+A model replacement affects only remaining or rerun work and never rewrites
+completed history. Launch `--model` behavior is unchanged.
+
+Resume requires a run recorded with execution cursors; pre-cursor runs are not
+supported or migrated. Rewind additionally requires publication history recorded from attempt creation;
+ordinary resume cannot make an older, incompletely tracked attempt rewindable.
+`ls` and `info` report the nested position from the cursor, including after an
+ordinary resume; completed attempts retain their final cursor. A parallel parent
+reports the group position rather than choosing an arbitrary concurrent branch;
+inspect the child runs for their nested stage positions. Resume responses expose
+the dispatched root as `resume_from` and a dotted rewind request as
+`requested_stage`.
 
 **`gremlins ack <id>`** — Acknowledge the gremlin without re-running. Use this
 when the bailed condition is acceptable (e.g., the review found minor style

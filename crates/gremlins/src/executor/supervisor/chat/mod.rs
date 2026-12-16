@@ -541,5 +541,6 @@ pub(crate) fn create_chat_gremlin(
         discovered_skills: None,
         extra_sandbox_roots: Vec::new(),
         native_definition: None,
+        resume_cursor: None,
     })
 }

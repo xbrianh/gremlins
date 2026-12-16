@@ -1,14 +1,18 @@
 //! Lifecycle-mutating op handlers: launch, stop, resume, rm.
 //! Also session-scoped stop helpers and runtime artifact key helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::config;
-use crate::definition::{StageSpec, StaticDefinition};
+#[cfg(test)]
+use crate::definition::StageSpec;
+use crate::definition::StaticDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind, RunLogLevel};
 use crate::executor::gremlin::{Gremlin, GremlinConfig};
 use crate::executor::state;
@@ -398,6 +402,7 @@ fn load_definition_snapshot(
     })
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct ParallelRuntimeKeys {
     rerun_groups: HashSet<String>,
@@ -406,6 +411,7 @@ pub(crate) struct ParallelRuntimeKeys {
     kept_children: HashSet<String>,
 }
 
+#[cfg(test)]
 impl ParallelRuntimeKeys {
     pub(crate) fn is_rerun(&self, key: &str) -> bool {
         let Some(rest) = key.strip_prefix("artifact://") else {
@@ -429,6 +435,7 @@ impl ParallelRuntimeKeys {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parallel_runtime_keys(stages: &[StageSpec], target: &str) -> ParallelRuntimeKeys {
     let mut keys = ParallelRuntimeKeys::default();
     let mut found_target = false;
@@ -441,6 +448,7 @@ pub(crate) fn parallel_runtime_keys(stages: &[StageSpec], target: &str) -> Paral
     keys
 }
 
+#[cfg(test)]
 fn collect_parallel_runtime_keys(stage: &StageSpec, rerun: bool, keys: &mut ParallelRuntimeKeys) {
     match stage {
         StageSpec::Parallel { attrs, body, .. } => {
@@ -600,15 +608,6 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         ));
     }
 
-    if !resume_with_stage {
-        let stage = snapshot_str(&expected_state, "stage");
-        if stage.is_empty() || stage == "starting" {
-            return error_response(&format!(
-                "gremlin {id} has no recorded stage to resume from"
-            ));
-        }
-    }
-
     let replacement = if let Some(spec) = request.get("model") {
         let Some(spec) = spec.as_str() else {
             return error_response("model must be a string");
@@ -620,6 +619,25 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
     } else {
         None
     };
+
+    let definition = match &replacement {
+        Some((_, bytes)) => match StaticDefinition::from_expanded_bytes(bytes, None, None) {
+            Ok(definition) => definition,
+            Err(error) => return error_response(&format!("gremlin {id}: {error}")),
+        },
+        None => match load_definition_snapshot(&gremlin, &expected_state) {
+            Ok(definition) => definition,
+            Err(response) => return response,
+        },
+    };
+    // A rewind also resumes an existing execution, so validate its cursor before
+    // planning a replacement cursor or publishing any state.
+    let Some(cursor) = expected_state.get("cursor") else {
+        return error_response(&format!("gremlin {id}: no execution cursor to resume"));
+    };
+    if let Err(error) = crate::executor::run::validate_resume_cursor(&definition.stages, cursor) {
+        return error_response(&format!("gremlin {id}: {error}"));
+    }
 
     let mut running = serde_json::Map::new();
     let current_attempt = snapshot_str(&expected_state, "attempt");
@@ -634,39 +652,22 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
     }
 
     let resume_stage = if let Some(target) = requested_stage {
-        let definition = match &replacement {
-            Some((_, bytes)) => match StaticDefinition::from_expanded_bytes(bytes, None, None) {
-                Ok(d) => d,
-                Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-            },
-            None => match load_definition_snapshot(&gremlin, &expected_state) {
-                Ok(d) => d,
-                Err(resp) => return resp,
-            },
+        let plan = match crate::executor::rewind::plan(
+            gremlin.state.store_ref(),
+            &definition.stages,
+            &expected_state,
+            &target,
+        )
+        .await
+        {
+            Ok(plan) => plan,
+            Err(error) => return error_response(&format!("gremlin {id}: {error}")),
         };
-        if !definition.has_top_level_stage(&target) {
-            return error_response(&format!("gremlin {id}: unknown top-level stage {target:?}"));
-        }
-
-        let produced_before = match definition.artifact_keys_produced_before(&target) {
-            Ok(keys) => keys,
-            Err(e) => return error_response(&format!("gremlin {id}: {e}")),
-        };
-        let produced_all = definition.artifact_keys_produced();
-        let parallel_keys = parallel_runtime_keys(&definition.stages, &target);
-        let registered = gremlin.state.keys().await;
-        let mut preserve: HashSet<String> = produced_before;
-        for key in registered {
-            if produced_all.contains(&key) {
-                continue;
-            }
-            if parallel_keys.is_rerun(&key) {
-                continue;
-            }
-            preserve.insert(key);
-        }
-        let mut keys: Vec<String> = preserve.into_iter().collect();
-        keys.sort();
+        let root_stage = plan.cursor["name"]
+            .as_str()
+            .expect("planned root")
+            .to_owned();
+        let keys = plan.keys;
 
         let mut rewind_state = expected_state.clone();
         rewind_state.extend(running.clone());
@@ -676,6 +677,12 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         rewind_state.insert("exit_code".into(), Value::Null);
         rewind_state.insert("ended_at".into(), Value::Null);
         rewind_state.remove("parallel_attempts");
+        rewind_state.insert("cursor".into(), plan.cursor);
+        rewind_state.insert("progress_history".into(), plan.history);
+        // Publications in the old timeline are no longer reachable outputs.
+        rewind_state.remove("published_outputs");
+        // Keep historical structural positions and production provenance for
+        // subsequent rewinds; registry selection controls reachability.
 
         let fork_result = gremlin
             .state
@@ -693,9 +700,12 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         };
         gremlin.state.swap_store(forked);
 
-        target
+        root_stage
     } else {
-        let stage = snapshot_str(&expected_state, "stage");
+        let stage = expected_state["cursor"]["name"]
+            .as_str()
+            .expect("validated resume cursor")
+            .to_owned();
         let metadata = replacement
             .as_ref()
             .map(|(_, bytes)| {
@@ -729,16 +739,13 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
     let definition_name = snapshot_str(&expected_state, "kind");
 
     registry
-        .launch_run_detached(
-            gremlin,
-            &resume_stage,
-            Some(&resume_stage),
-            &definition_name,
-            true,
-        )
+        .launch_run_detached(gremlin, &resume_stage, None, &definition_name, true)
         .await;
 
-    ok_response(serde_json::json!({ "id": id, "resume_from": resume_stage }))
+    ok_response(serde_json::json!({
+        "id": id, "resume_from": resume_stage,
+        "requested_stage": request.get("stage").and_then(Value::as_str)
+    }))
 }
 
 // ---------------------------------------------------------------------------

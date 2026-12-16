@@ -508,7 +508,9 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
                 &output.path, committed,
                 "assessor saw the main registry path"
             );
-            assert_eq!(output.path.file_name(), committed.file_name());
+            assert!(output
+                .path
+                .ends_with(output.uri.trim_start_matches("artifact://")));
             assert!(missing.contains(output.path.to_str().unwrap()));
         }
     }

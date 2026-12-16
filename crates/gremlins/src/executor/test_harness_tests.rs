@@ -140,6 +140,7 @@ impl GremlinBuilder {
             discovered_skills: None,
             extra_sandbox_roots: vec![],
             native_definition: None,
+            resume_cursor: None,
             accounting: Default::default(),
         }
     }

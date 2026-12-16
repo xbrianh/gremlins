@@ -74,6 +74,7 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
             "id": ID, "kind": "dispatch", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "enclosing", "attempt": "original", "stage_inputs": {},
+            "cursor": super::resume_context::initial_cursor(&dir, "enclosing"),
             "enclosing_model": "openai/old-inherited",
             "enclosing_task_models": {"Scout": "openai/old-inherited-scout", "Implement": "openai/old-inherited-implement"}
         })
@@ -306,7 +307,7 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
     let (right, right_stream) = pending_request(&provider).await;
     assert_eq!(left["model"], selected, "{left}");
     assert_eq!(right["model"], selected, "{right}");
-    // Inspect snapshots while both workers are held; success cleans child state.
+    // Inspect snapshots while both workers are held.
     for branch in ["left", "right"] {
         let child = Gremlin::from(&format!("{ID}.enclosing.1.{branch}")).unwrap();
         assert_eq!(
@@ -333,6 +334,12 @@ async fn resume_parallel_children_actually_dispatch_with_replacement_selection()
     drained(&registry).await;
     assert_eq!(read_json(dir.join("state.json"))["status"], "done");
     for branch in ["left", "right"] {
-        assert!(Gremlin::from(&format!("{ID}.enclosing.1.{branch}")).is_err());
+        let child_id = format!("{ID}.enclosing.1.{branch}");
+        assert!(!registry.contains_run(&child_id).await);
+        // Cleanup preserves child state for forensics, marking it closed.
+        let child = Gremlin::from(&child_id).unwrap();
+        assert!(child.is_finished());
+        assert_eq!(child.exit_code(), Some(0));
+        assert!(child.state.state_dir().join("closed").exists());
     }
 }

@@ -39,8 +39,35 @@ macro_rules! delegate {
 
 #[async_trait::async_trait]
 impl StateStore for CountingStore {
+    async fn drain_writers(&self) {
+        self.inner.drain_writers().await;
+    }
+
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
+    delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
+    delegate!(inner, fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>);
+
+    async fn publish_stage_outputs(
+        &self,
+        local: &dyn StateStore,
+        produced_keys: &[String],
+        path: &[String],
+    ) -> Result<(), StateError> {
+        self.inner
+            .publish_stage_outputs(local, produced_keys, path)
+            .await
+    }
+    async fn publish_branch_outputs(
+        &self,
+        local: &dyn StateStore,
+        branch_path: &[String],
+        namespace: &str,
+    ) -> Result<(), StateError> {
+        self.inner
+            .publish_branch_outputs(local, branch_path, namespace)
+            .await
+    }
     delegate!(inner, fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
     delegate!(inner, fn clear_stage_error(&self, attempt: &str));

@@ -419,7 +419,8 @@ pub fn process_shell_result(
 pub async fn commit_exec(
     prepared: &ExecPrepared,
     local_state: &dyn StateStore,
-) -> Result<(), ExecError> {
+) -> Result<Vec<String>, ExecError> {
+    let mut produced_keys = Vec::new();
     for (key, uri_str, optional) in &prepared.output_uris {
         let path = &prepared.output_paths[key];
         let produced = tokio::fs::metadata(path).await.is_ok();
@@ -431,6 +432,7 @@ pub async fn commit_exec(
                     name: prepared.name.clone(),
                     detail: e.to_string(),
                 })?;
+            produced_keys.push(uri_str.clone());
         } else if !*optional {
             return Err(ExecError::MissingArtifact {
                 name: prepared.name.clone(),
@@ -438,7 +440,7 @@ pub async fn commit_exec(
             });
         }
     }
-    Ok(())
+    Ok(produced_keys)
 }
 
 #[cfg(test)]
@@ -549,7 +551,8 @@ mod tests {
         let fw = HashMap::new();
         let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
         fs::write(&prepared.output_paths["out"], "data").unwrap();
-        commit_exec(&prepared, &store).await.unwrap();
+        let produced = commit_exec(&prepared, &store).await.unwrap();
+        assert_eq!(produced, ["artifact://out.txt"]);
         assert!(store.is_registered("artifact://out.txt").await);
     }
 

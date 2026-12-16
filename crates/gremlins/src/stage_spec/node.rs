@@ -138,12 +138,14 @@ impl StageSpec {
     /// the executor resolves them at runtime (see `prepare_agent` /
     /// `prepare_exec`), and plain output keys become `artifact://` URIs.
     /// Composite (`sequence` / `parallel`) stages recurse into their children.
+    #[cfg(test)]
     pub(crate) fn produced_artifact_keys(&self) -> Vec<String> {
         let mut out = Vec::new();
         self.collect_produced_artifact_keys(&mut out);
         out
     }
 
+    #[cfg(test)]
     fn collect_produced_artifact_keys(&self, out: &mut Vec<String>) {
         let (outputs_map, name, options) = match self {
             StageSpec::Agent { stage, .. } => {

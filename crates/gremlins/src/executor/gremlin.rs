@@ -311,6 +311,10 @@ pub struct Gremlin {
     /// absent or empty is an optional source with nothing to bind.
     pub stage_inputs: HashMap<String, String>,
     pub(crate) runtime_config: RuntimeConfig,
+    /// Dispatch mirror of the durable cursor, loaded by `init_runtime` on ordinary
+    /// resume (or seeded by tests). Consumed when advancing to fresh children or
+    /// completing stages; retained on errors. The state store remains authoritative.
+    pub(crate) resume_cursor: Option<serde_json::Value>,
     /// Supervisor-owned cancel token. When set, the run loop passes it to the
     /// backend so `gremlins stop` cancels in-flight agent loops.
     pub(crate) cancel_token: Option<Arc<CancelToken>>,
@@ -773,6 +777,7 @@ impl Gremlin {
             extra_sandbox_roots: config.extra_sandbox_roots.clone(),
             native_definition: native_stage.map(|_| _definition.clone()),
             accounting: Default::default(),
+            resume_cursor: None,
         };
 
         // 5. Create an empty log file.
@@ -929,6 +934,7 @@ impl Gremlin {
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
             accounting: Default::default(),
+            resume_cursor: None,
         })
     }
 
@@ -947,6 +953,11 @@ impl Gremlin {
     /// transient bootstrap failure — starts the whole sequence over instead of
     /// finding a half-built runtime it believes is finished.
     pub async fn init_runtime(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
+        let resume_cursor = if resume_from.is_none() {
+            self.state.read_field("cursor")
+        } else {
+            None
+        };
         // Apply goto before checking is_stub — a resume must position the
         // cursor even when the definition is already loaded (e.g. test
         // helpers that pre-seed a real definition).
@@ -960,10 +971,23 @@ impl Gremlin {
                 .as_any_mut()
                 .and_then(|value| value.downcast_mut::<StaticDefinition>())
             {
+                if let Some(cursor) = &resume_cursor {
+                    super::run::validate_resume_cursor(&definition.stages, cursor)
+                        .map_err(RunError::Message)?;
+                }
                 self.runtime_config.resolved_model_selection =
                     definition.resolved_model_selection.clone();
             }
+            self.resume_cursor = resume_cursor;
             return Ok(());
+        }
+        if resume_cursor.is_some()
+            && self.state.read_field("definition_revision").is_none()
+            && !self.state.exists("definition.json")
+        {
+            return Err(RunError::Message(
+                "resume requires a hermetic definition snapshot".into(),
+            ));
         }
         let Some(definition_path) = self.definition_path.clone() else {
             return Err(RunError::Message(format!(
@@ -1010,6 +1034,11 @@ impl Gremlin {
             .map_err(|error| RunError::Message(error.to_string()))?
         };
 
+        if let Some(cursor) = &resume_cursor {
+            super::run::validate_resume_cursor(&definition.stages, cursor)
+                .map_err(RunError::Message)?;
+        }
+
         // Persist the loaded definition's path so `definition.path()` still
         // names the definition this run used, even when it was loaded from the
         // hermetic snapshot blob.
@@ -1043,12 +1072,14 @@ impl Gremlin {
             Client::parse("cmd/true").expect("'cmd/true' is always a valid model spec")
         });
 
-        register_stage_inputs(
-            self.state.store_ref(),
-            &definition.bootstrap,
-            &self.stage_inputs,
-        )
-        .await;
+        if resume_cursor.is_none() {
+            register_stage_inputs(
+                self.state.store_ref(),
+                &definition.bootstrap,
+                &self.stage_inputs,
+            )
+            .await;
+        }
 
         let state_dir = self.state.state_dir();
         let env = resolve_env(
@@ -1067,6 +1098,7 @@ impl Gremlin {
             definition.goto(name);
         }
         self.definition = Box::new(definition);
+        self.resume_cursor = resume_cursor;
         self.native_definition = None;
         self.client = client;
 
@@ -1295,6 +1327,10 @@ impl Gremlin {
             }
         }
 
+        // A fresh branch has its own complete publication timeline; inherited
+        // parent artifacts are its bootstrap inputs, not branch publications.
+        child.insert("progress_history_complete".into(), Value::Bool(true));
+        child.insert("progress_history".into(), Value::Array(Vec::new()));
         child.insert(
             "id".to_string(),
             Value::String(child_gremlin_id.to_string()),
@@ -1407,6 +1443,7 @@ impl Gremlin {
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             native_definition: None,
             accounting: Default::default(),
+            resume_cursor: None,
         })
     }
 

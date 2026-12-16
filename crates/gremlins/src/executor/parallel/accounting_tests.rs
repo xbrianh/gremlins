@@ -112,9 +112,15 @@ async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, Ex
 }
 
 async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
+    if gremlin.state.read_field("cursor").is_none() {
+        gremlin
+            .state
+            .store_ref()
+            .cursor_enter(&[], crate::executor::state::progress::cursor_frame(stage))?;
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        run_parallel(stage, gremlin, "", "", None, None),
+        run_parallel(stage, gremlin, "", &[], None, None),
     )
     .await
     .expect("parallel accounting stalled")
@@ -620,10 +626,10 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         !join_marker.exists(),
         "join must not run after accounting failure"
     );
-    let scope = stage_key(&gremlin.loop_iter, "group");
-    assert!(
-        !gremlin.state.is_registered(&done_uri(&scope, "a")).await,
-        "accounting must fail before marking the child merged"
+    assert_eq!(
+        gremlin.state.read_field("cursor").unwrap()["branches"]["a"]["done"],
+        false,
+        "parent accounting must flush before publishing the branch as done"
     );
     let state: Value = read_json(&path, "state.json");
     assert_ne!(

@@ -69,9 +69,12 @@ below, not bus events or inferred status.
 Client resolution lives in the narrow `model_resolution.rs::resolve_client_with_context`
 helper (using `resolve_model_spec`); `Gremlin::resolve_client` in `gremlin.rs`
 adapts the live executor to those inputs. A resolved model selection is the fast
-path, even for a pinned stage: it uses `model_stage_path` from state, falling
-back to the stage name when that path is empty. Without a resolved selection,
-the fallback order is:
+path, even for a pinned stage: it uses the cursor-derived `model_stage_path`
+projection, falling back to the stage name when that path is empty. Dispatch
+admits the cursor before resolving the pipeline client; it must not separately
+save, set, or restore model paths or display-stage fields. The cursor is the
+authority for these projections and pipeline history scope. Without a resolved
+selection, the fallback order is:
 
 1. Stage's own `model:`.
 2. Enclosing composite's explicit model.

@@ -26,9 +26,95 @@ use crate::executor::parallel::run_parallel;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state;
+use crate::executor::state::progress::{cursor_frame, sequence_cursor_path};
 use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
 use indexmap::IndexMap;
+
+pub(crate) fn validate_resume_cursor(
+    stages: &[crate::stage_spec::node::StageSpec],
+    cursor: &Value,
+) -> Result<(), String> {
+    let stage = stages
+        .iter()
+        .find(|stage| Some(stage.name()) == cursor["name"].as_str())
+        .ok_or("resume cursor names an unknown stage")?;
+    validate_frame(stage, cursor)
+}
+
+fn validate_frame(stage: &crate::stage_spec::node::StageSpec, frame: &Value) -> Result<(), String> {
+    use crate::stage_spec::node::StageSpec;
+    let kind = match stage {
+        StageSpec::Agent { .. } => "agent",
+        StageSpec::Exec { .. } => "exec",
+        StageSpec::Sequence { .. } => "sequence",
+        StageSpec::Parallel { .. } => "parallel",
+    };
+    if frame["name"].as_str() != Some(stage.name())
+        || frame["type"].as_str() != Some(kind)
+        || frame["done"].as_bool().is_none()
+    {
+        return Err("invalid or unrunnable resume cursor".into());
+    }
+    if frame["done"] == true && frame.get("child").is_some() {
+        return Err("completed cursor still has a pending child".into());
+    }
+    if let StageSpec::Sequence {
+        body,
+        max_iterations,
+        ..
+    } = stage
+    {
+        let iteration = frame["iteration"]
+            .as_u64()
+            .ok_or("invalid cursor iteration")?;
+        let index = frame["child_index"]
+            .as_u64()
+            .ok_or("invalid cursor child index")? as usize;
+        if iteration == 0 || iteration > u64::from((*max_iterations).max(1)) || index > body.len() {
+            return Err("resume cursor is outside sequence bounds".into());
+        }
+        if let Some(child) = frame.get("child") {
+            if child["done"] == true {
+                return Err("completed sequence child was not advanced".into());
+            }
+            validate_frame(
+                body.get(index)
+                    .ok_or("cursor child past sequence boundary")?,
+                child,
+            )?;
+        }
+    } else if frame.get("child").is_some() {
+        return Err("unexpected cursor child".into());
+    }
+    Ok(())
+}
+
+fn resume_frame(gremlin: &Gremlin, depth: usize) -> Option<&Value> {
+    let mut frame = gremlin.resume_cursor.as_ref()?;
+    for _ in 0..depth {
+        frame = frame.get("child")?;
+    }
+    Some(frame)
+}
+
+fn prepare_child_cursor(
+    gremlin: &mut Gremlin,
+    stage: &ExecutorStage,
+    depth: usize,
+    index: usize,
+    iteration: u32,
+) -> Result<(), RunError> {
+    if resume_frame(gremlin, depth).is_some_and(|frame| {
+        frame["child_index"].as_u64() == Some(index as u64)
+            && frame["iteration"].as_u64() == Some(u64::from(iteration))
+            && frame.get("child").is_some()
+    }) {
+        return Ok(());
+    }
+    gremlin.resume_cursor = None;
+    set_sequence_position(gremlin, stage, depth, index, iteration)
+}
 
 // ---------------------------------------------------------------------------
 // Scope bookkeeping
@@ -38,6 +124,24 @@ use indexmap::IndexMap;
 /// guards and stop conditions are spelled either way in the wild.
 async fn is_registered_uri(state: &dyn StateStore, key: &str) -> bool {
     state.is_registered(key).await || state.is_registered(&format!("artifact://{key}")).await
+}
+
+fn set_sequence_position(
+    gremlin: &Gremlin,
+    stage: &ExecutorStage,
+    depth: usize,
+    index: usize,
+    iteration: u32,
+) -> Result<(), RunError> {
+    let mut frame = cursor_frame(stage);
+    frame["child_index"] = index.into();
+    frame["iteration"] = iteration.into();
+    frame["admitted"] = true.into();
+    gremlin
+        .state
+        .store_ref()
+        .cursor_enter(&sequence_cursor_path(depth), frame)?;
+    Ok(())
 }
 
 /// Run one top-level stage.
@@ -99,6 +203,19 @@ async fn run_stage_scoped(
     enclosing_task_models: Option<&IndexMap<String, String>>,
     invocation: Option<(StageInvocation, Option<Result<AgentClient, RunError>>)>,
 ) -> Result<(), RunError> {
+    let cursor_path = sequence_cursor_path(sequences.len());
+    if resume_frame(gremlin, sequences.len()).is_some_and(|frame| frame["done"] == true) {
+        gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+        gremlin.resume_cursor = None;
+        return Ok(());
+    }
+    let resuming = resume_frame(gremlin, sequences.len()).is_some();
+    if !resuming {
+        gremlin
+            .state
+            .store_ref()
+            .cursor_enter(&cursor_path, cursor_frame(stage))?;
+    }
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
     let _ = gremlin.state.read_str("attempt");
@@ -109,17 +226,6 @@ async fn run_stage_scoped(
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
-    let saved_model_path = gremlin.state.read_str("model_stage_path");
-    let model_path = stage_key(
-        &gremlin.state.read_str("model_stage_prefix"),
-        &stage_key(&stage_usage_path, stage.name()),
-    );
-    gremlin.state.patch(
-        &[],
-        &[("model_stage_path".into(), Value::String(model_path))]
-            .into_iter()
-            .collect(),
-    );
 
     // Every dispatched stage gets boundaries, including stages omitted from display state.
     let (invocation, client) = match invocation {
@@ -147,17 +253,10 @@ async fn run_stage_scoped(
     emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
     emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
-    // Keep `state.stage` pointed at the enclosing composite so `ls`,
-    // `info`, and `/watch` show the human-readable stage name (not an
-    // internal execution key like `reviews/checks` or `1~reviews~1`).
-    // The leaf name goes into `sub_stage` for Ctrl+O classification.
     let is_leaf = matches!(
         stage,
         ExecutorStage::Agent { .. } | ExecutorStage::Exec { .. }
     );
-    if is_leaf {
-        gremlin.state.set_stage_path(stage.name(), None, sequences);
-    }
     if is_leaf {
         emit_corr_event(
             &invocation.corr_id(),
@@ -203,20 +302,26 @@ async fn run_stage_scoped(
             .await
         }
         ExecutorStage::Parallel { .. } => {
-            run_parallel(stage, gremlin, scope, &stage_usage_path, enc_model, enc_tm).await
+            run_parallel(
+                stage,
+                gremlin,
+                &stage_usage_path,
+                &cursor_path,
+                enc_model,
+                enc_tm,
+            )
+            .await
         }
         ExecutorStage::Done => Ok(()),
     };
 
-    if display_stage.is_some() && is_leaf {
-        gremlin.state.finish_scoped_leaf();
+    if result.is_ok() && (is_leaf || matches!(stage, ExecutorStage::Parallel { .. })) {
+        gremlin.resume_cursor = None;
     }
-    gremlin.state.patch(
-        &[],
-        &[("model_stage_path".into(), Value::String(saved_model_path))]
-            .into_iter()
-            .collect(),
-    );
+    if result.is_ok() && !is_leaf {
+        gremlin.resume_cursor = None;
+        gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+    }
     if top_level {
         let line = match &result {
             Err(RunError::Bail { reason }) => Some(format!("bailed: {reason}")),
@@ -269,10 +374,26 @@ async fn run_sequence(
     child_sequences.push(&seq.name);
     let max_iterations = seq.max_iterations.max(1);
     let skip_guard = &seq.skip_if_exists;
+    let saved_frame = resume_frame(gremlin, sequences.len()).cloned();
+    let start_iteration = saved_frame
+        .as_ref()
+        .and_then(|f| f["iteration"].as_u64())
+        .unwrap_or(1) as u32;
+    let start_child = saved_frame
+        .as_ref()
+        .and_then(|f| f["child_index"].as_u64())
+        .unwrap_or(0) as usize;
+
+    let admitted = saved_frame.as_ref().is_some_and(|frame| {
+        frame["admitted"] == true
+            || frame.get("child").is_some()
+            || frame["child_index"].as_u64().is_some_and(|index| index > 0)
+    });
 
     // Non-repeating: run children once.
     if max_iterations == 1 {
-        if !skip_guard.is_empty()
+        if !admitted
+            && !skip_guard.is_empty()
             && is_registered_uri(
                 gremlin.state.store_ref(),
                 &skip_guard.replace("{loop_iter}", &gremlin.loop_iter),
@@ -285,7 +406,11 @@ async fn run_sequence(
             );
             return Ok(());
         }
-        for child in &seq.stages {
+        if !admitted {
+            set_sequence_position(gremlin, node, sequences.len(), start_child, 1)?;
+        }
+        for (index, child) in seq.stages.iter().enumerate().skip(start_child) {
+            prepare_child_cursor(gremlin, node, sequences.len(), index, 1)?;
             Box::pin(run_stage_scoped(
                 child,
                 gremlin,
@@ -305,20 +430,13 @@ async fn run_sequence(
     let mut outcome: Result<(), RunError> = Ok(());
     let mut stopped = false;
 
-    for iteration in 1..=max_iterations {
-        let attempt = gremlin.state.read_str("attempt");
-        gremlin.loop_iter = {
-            let base = format!("{}~{}~{}", saved_loop_iter, seq.name, iteration);
-            if attempt.is_empty() {
-                base
-            } else {
-                format!("{}~{}", base, attempt)
-            }
-        };
+    for iteration in start_iteration..=max_iterations {
+        gremlin.loop_iter = format!("{}~{}~{}", saved_loop_iter, seq.name, iteration);
         let loop_iter = gremlin.loop_iter.clone();
 
         // Guard before body: skip/stops if artifact exists.
-        if !skip_guard.is_empty()
+        if !(admitted && iteration == start_iteration)
+            && !skip_guard.is_empty()
             && is_registered_uri(
                 gremlin.state.store_ref(),
                 &skip_guard.replace("{loop_iter}", &loop_iter),
@@ -341,12 +459,21 @@ async fn run_sequence(
             break;
         }
 
+        if !(admitted && iteration == start_iteration) {
+            set_sequence_position(gremlin, node, sequences.len(), 0, iteration)?;
+        }
         emit_corr_event(
             &invocation.corr_id(),
             EventKind::info(format!("iteration {iteration}/{max_iterations} starting")),
         );
 
-        for child in &seq.stages {
+        let first_child = if iteration == start_iteration {
+            start_child
+        } else {
+            0
+        };
+        for (index, child) in seq.stages.iter().enumerate().skip(first_child) {
+            prepare_child_cursor(gremlin, node, sequences.len(), index, iteration)?;
             if let Err(error) = Box::pin(run_stage_scoped(
                 child,
                 gremlin,
@@ -416,13 +543,8 @@ impl Gremlin {
         self.run_corr_id().with_stage(stage_path(&[], stage.name()))
     }
 
-    async fn run_announced_stage(
-        &mut self,
-        stage: &ExecutorStage,
-        is_fork: bool,
-    ) -> Result<(), RunError> {
+    async fn run_announced_stage(&mut self, stage: &ExecutorStage) -> Result<(), RunError> {
         let corr = self.stage_corr_id(stage);
-        self.state.set_stage(stage.name(), None, "");
         emit_corr_event(
             &corr,
             EventKind::StageTransition {
@@ -442,12 +564,7 @@ impl Gremlin {
         fields.insert("attempt".into(), Value::String(attempt.clone()));
         self.state.patch(&[], &fields);
 
-        let saved_loop_iter = self.loop_iter.clone();
-        if !is_fork {
-            self.loop_iter = format!("{}~{}", saved_loop_iter, attempt);
-        }
         let result = run_stage(stage, self).await;
-        self.loop_iter = saved_loop_iter;
 
         if let Err(RunError::Bail { reason }) = &result {
             emit_corr_event(
@@ -470,12 +587,22 @@ impl Gremlin {
         // command/exec stages and never starts a native accounting collector.
         self.state.store_handle().recover_native_accounting()?;
         self.init_runtime(resume_from).await?;
+        if let Some(cursor) = &self.resume_cursor {
+            let name = cursor["name"]
+                .as_str()
+                .ok_or_else(|| RunError::Message("invalid resume cursor".into()))?;
+            self.definition.goto(name);
+        }
 
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
             || (!is_fork && (!bootstrap.launch_cmds.is_empty() || !bootstrap.cli_out.is_empty()));
-        if self.workdir.is_some() && resume_from.is_none() && has_bootstrap {
+        if self.workdir.is_some()
+            && resume_from.is_none()
+            && self.resume_cursor.is_none()
+            && has_bootstrap
+        {
             if let Err(error) = run_definition_bootstrap(self, is_fork).await {
                 emit_corr_event(&self.run_corr_id(), EventKind::info("bootstrap failed"));
                 self.state.record_stage_error(
@@ -504,6 +631,7 @@ impl Gremlin {
             };
 
             if matches!(stage, ExecutorStage::Done) {
+                self.state.store_ref().cursor_complete(&[])?;
                 break;
             }
 
@@ -515,7 +643,7 @@ impl Gremlin {
                 }
             }
 
-            match self.run_announced_stage(&stage, is_fork).await {
+            match self.run_announced_stage(&stage).await {
                 Ok(()) => {}
                 Err(RunError::Bail { reason }) => {
                     self.state
@@ -1352,6 +1480,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolved_selection_keeps_nonempty_cursor_path_when_leaf_differs() {
+        let (_sandbox, mut gremlin) = GremlinBuilder::new(vec![AgentBuilder::new("work")
+            .prompt("hi")
+            .build()
+            .unwrap()])
+        .model("cmd/default")
+        .random_id()
+        .build();
+        gremlin.runtime_config.resolved_model_selection =
+            Some(crate::definition::ResolvedModelSelection {
+                requested: "profile/replacement".into(),
+                default_model: "cmd/default".into(),
+                stage_models_exact: [
+                    ("pipeline/review".into(), "cmd/cursor".into()),
+                    ("work".into(), "cmd/bare".into()),
+                ]
+                .into(),
+                stage_models_prefix: Default::default(),
+                task_models: None,
+            });
+        gremlin
+            .state
+            .store_ref()
+            .cursor_enter(
+                &[],
+                serde_json::json!({
+                    "name": "pipeline", "type": "sequence", "done": false,
+                    "child": {"name": "review", "type": "agent", "done": false}
+                }),
+            )
+            .unwrap();
+        let stage = gremlin.definition.next_stage().await.unwrap();
+        let resolved = resolve_model_spec(
+            &stage,
+            &gremlin.runtime_config,
+            gremlin.state.store_ref(),
+            gremlin.definition.default_model(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.to_string(), "cmd/cursor");
+    }
+
+    #[tokio::test]
     async fn resolved_replacement_overrides_all_old_pins() {
         for (name, expected) in [
             ("review-exact", "cmd/new-exact"),
@@ -1587,26 +1759,18 @@ mod tests {
                 .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id))
                 .collect::<Vec<_>>()
         );
-        for iteration in 1..=2 {
-            let loop_scope = format!("1~poll~{iteration}");
-            let enclosing_scope = format!("{loop_scope}~{}", gremlin.state.read_str("attempt"));
-            let scope = stage_key(&enclosing_scope, &stage_key(&loop_scope, "fanout"));
-            assert!(
-                gremlin
-                    .state
-                    .is_registered(&format!("artifact://{scope}/done/tick"))
-                    .await
-            );
-            if iteration == 2 {
-                assert_eq!(
-                    gremlin.state.read_field("parallel_tries").unwrap(),
-                    serde_json::json!({"poll/fanout": {
-                        "scope": scope, "ordinal": 2, "group": "fanout",
-                        "attempt": gremlin.state.read_str("attempt").split("-resume-").next().unwrap()
-                    }})
-                );
-            }
-        }
+        let cursor = gremlin.state.read_field("cursor").unwrap();
+        assert_eq!(cursor["name"], "poll");
+        assert_eq!(cursor["type"], "sequence");
+        assert_eq!(cursor["iteration"], 2);
+        assert_eq!(cursor["done"], true);
+        assert!(cursor.get("child").is_none());
+        assert_eq!(
+            gremlin.state.read_field("parallel_tries").unwrap(),
+            serde_json::json!({"poll/fanout": {
+                "scope": "child", "ordinal": 2, "group": "fanout"
+            }})
+        );
     }
 
     fn parallel_child_starts(
@@ -1792,11 +1956,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_resume_reuses_attempt_so_parallel_done_markers_are_stable() {
-        // A parallel group with one successful child and one failing child.
-        // On the first run the group fails (ErrorPolicy::Any). On resume, the
-        // successful child must be skipped because its done marker persisted
-        // under the original (now-reused) attempt scope.
+    async fn run_resume_preserves_parallel_cursor_progress_and_child_identity() {
+        // Completed branches are skipped and unfinished branches retain their
+        // child identity on resume, independently of the stage attempt.
         let stages = [parallel([exec("good", "true"), exec("bad", "false")])];
         let (_sandbox, mut gremlin) = stage_fixture(stages);
         let state_dir = gremlin.state.state_dir().to_path_buf();
@@ -1825,19 +1987,25 @@ mod tests {
         );
         assert_eq!(state_after["status"], "stopped");
 
-        // Verify the successful child "good" is marked done.
-        let scope = stage_key("1", "group");
+        let cursor = &state_after["cursor"];
+        assert_eq!(cursor["name"], "group");
+        assert_eq!(cursor["type"], "parallel");
+        assert_eq!(cursor["done"], false);
+        assert_eq!(cursor["ordinal"], 1);
+        let branches = &cursor["branches"];
+        assert_eq!(branches.as_object().unwrap().len(), 2);
+        assert_eq!(branches["good"]["done"], true);
+        assert_eq!(
+            branches["good"]["cursor_run_id"],
+            format!("{}.group.1.good", gremlin.id)
+        );
+        assert_eq!(branches["bad"]["done"], false);
+        assert_eq!(branches["bad"]["cursor_run_id"], bad_id);
         assert_eq!(
             state_after["parallel_tries"],
             serde_json::json!({"group": {
-                "scope": scope, "ordinal": 1, "group": "group",
-                "attempt": first_attempt.split("-resume-").next().unwrap()
+                "scope": "", "ordinal": 1, "group": "group"
             }})
-        );
-        let good_done_uri = format!("artifact://{scope}/done/good");
-        assert!(
-            gremlin.state.is_registered(&good_done_uri).await,
-            "good child should be marked done at {good_done_uri}"
         );
 
         // Reset terminal state for resume.
@@ -1854,8 +2022,8 @@ mod tests {
             &Map::from_iter([("status".into(), Value::from("running"))]),
         );
 
-        // Resume: attempt is reused so "good" is skipped.
-        assert_stage_failed(gremlin.run(Some("group")).await, "bad");
+        // Resume the same structural occurrence: only "bad" runs again.
+        assert_stage_failed(gremlin.run(None).await, "bad");
         let events = drain_events(&mut event_rx);
         assert_eq!(
             parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
@@ -1874,37 +2042,35 @@ mod tests {
             "attempt was regenerated on resume: {first_attempt} vs {second_attempt}"
         );
 
-        // Good child's done marker must survive resume.
-        assert!(
-            gremlin.state.is_registered(&good_done_uri).await,
-            "good child done marker should survive resume at {good_done_uri}"
-        );
+        assert_eq!(state_final["cursor"], state_after["cursor"]);
 
-        // Start a fresh stage attempt without changing the top-level marker scope.
+        // A fresh attempt still resumes the same structural occurrence.
         gremlin.state.patch(
             &[],
             &[("attempt".into(), serde_json::json!(""))]
                 .into_iter()
                 .collect(),
         );
-        assert_stage_failed(gremlin.run(Some("group")).await, "bad");
+        assert_stage_failed(gremlin.run(None).await, "bad");
         let events = drain_events(&mut event_rx);
-        let fresh_bad_id = format!("{}.group.2.bad", gremlin.id);
+        let fresh_bad_id = bad_id;
         assert_eq!(
             parallel_child_starts(&events, gremlin.id.as_str(), "bad"),
             vec![fresh_bad_id.clone()]
         );
         assert!(parallel_child_starts(&events, gremlin.id.as_str(), "good").is_empty());
-        assert_ne!(
+        assert_eq!(
             StateData::open(&fresh_bad_id).unwrap().state_dir(),
             bad_state_dir
         );
-        let fresh = gremlin.state.read_field("parallel_tries").unwrap();
         assert_eq!(
-            fresh["group"]["scope"],
-            state_after["parallel_tries"]["group"]["scope"]
+            gremlin.state.read_field("cursor").unwrap(),
+            state_after["cursor"]
         );
-        assert_eq!(fresh["group"]["ordinal"], 2);
+        assert_eq!(
+            gremlin.state.read_field("parallel_tries").unwrap(),
+            state_after["parallel_tries"]
+        );
     }
 
     #[tokio::test]

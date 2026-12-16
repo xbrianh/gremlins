@@ -6,7 +6,8 @@ pub fn persist_run(id: &str, status: &str, date: &str, usage: RunUsage) {
     let dir = crate::config::state_root().join(format!("{id}-0001"));
     std::fs::create_dir_all(&dir).unwrap();
     let state = serde_json::json!({
-        "id": id, "status": status, "stage": "finish", "started_at": date,
+        "id": id, "status": status, "started_at": date,
+        "cursor": {"name": "finish", "type": "exec", "done": status == "done"},
         "pid": 2147483647u64, "project_root": "/tmp/项目", "attempt": "0001",
         "definition_path": "definition.json",
         "token_usage": {

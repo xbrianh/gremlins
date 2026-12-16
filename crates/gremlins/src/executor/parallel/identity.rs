@@ -6,11 +6,6 @@ use serde::Serialize;
 use crate::executor::state::StateStore;
 use crate::executor::RunError;
 
-/// The registry URI marking `child_name` as done under `scope`.
-pub(super) fn done_uri(scope: &str, child_name: &str) -> String {
-    format!("artifact://{scope}/done/{child_name}")
-}
-
 /// Build a descendant identity from structural ancestry and a persisted try.
 pub(super) fn child_id(parent: &str, group_name: &str, ordinal: u64, child: &str) -> String {
     format!("{parent}{HIERARCHY_SEPARATOR}{group_name}{HIERARCHY_SEPARATOR}{ordinal}{HIERARCHY_SEPARATOR}{child}")
@@ -20,44 +15,41 @@ pub(super) fn child_id(parent: &str, group_name: &str, ordinal: u64, child: &str
 #[derive(Serialize)]
 struct ParallelTry<'a> {
     scope: &'a str,
-    attempt: &'a str,
     group: &'a str,
     ordinal: u64,
 }
 
-/// Strip trailing generated `-resume-<4 hex>` suffixes (possibly stacked),
-/// leaving user-chosen names that merely contain `-resume-` intact.
-fn base_attempt(mut attempt: &str) -> &str {
-    const SUFFIX: usize = "-resume-".len() + 4;
-    while attempt.len() >= SUFFIX {
-        let (head, tail) = attempt.split_at(attempt.len() - SUFFIX);
-        match tail.strip_prefix("-resume-") {
-            Some(hex) if hex.bytes().all(|b| b.is_ascii_hexdigit()) => attempt = head,
-            _ => break,
-        }
-    }
-    attempt
-}
-
+/// Reuse the current structural occurrence's ordinal, or allocate a new one.
 pub(super) fn resolve_try(
     state: &dyn StateStore,
     usage_scope: &str,
-    scope: &str,
+    cursor_path: &[String],
     group: &str,
 ) -> Result<u64, RunError> {
-    let attempt = state.read_str("attempt");
-    let attempt = base_attempt(&attempt);
-    let tries = state.read_field("parallel_tries");
-    let previous = tries.as_ref().and_then(|v| v.get(usage_scope));
-    // Read projections, not whole typed records: legacy/partial entries can
-    // still supply a reusable ordinal or contribute to the group maximum.
-    let resumed_ordinal = previous
-        .filter(|value| {
-            value.get("scope").and_then(|v| v.as_str()) == Some(scope)
-                && value.get("attempt").and_then(|v| v.as_str()) == Some(attempt)
+    let cursor = state.read_field("cursor");
+    let mut frame = cursor_path
+        .iter()
+        .fold(cursor.as_ref(), |frame, key| frame?.get(key))
+        .filter(|frame| {
+            frame.get("type").and_then(|value| value.as_str()) == Some("parallel")
+                && frame.get("name").and_then(|value| value.as_str()) == Some(group)
+                && frame.get("branches").is_some_and(|value| value.is_object())
         })
-        .and_then(|value| value.get("ordinal"))
-        .and_then(|value| value.as_u64());
+        .cloned()
+        .ok_or_else(|| {
+            RunError::Message(format!(
+                "missing or invalid parallel cursor frame for {group}"
+            ))
+        })?;
+    let resumed_ordinal = frame
+        .get("ordinal")
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                RunError::Message(format!("invalid parallel cursor ordinal for {group}"))
+            })
+        })
+        .transpose()?;
+    let tries = state.read_field("parallel_tries");
     // IDs contain group names, so allocate across all structural paths.
     let ordinal = match resumed_ordinal {
         Some(ordinal) => ordinal,
@@ -73,9 +65,11 @@ pub(super) fn resolve_try(
             .checked_add(1)
             .ok_or_else(|| RunError::Message("parallel try ordinal exhausted".into()))?,
     };
+    frame["ordinal"] = ordinal.into();
+    state.cursor_enter(cursor_path, frame)?;
+    let scope = cursor_path.join("/");
     let record = ParallelTry {
-        scope,
-        attempt,
+        scope: &scope,
         group,
         ordinal,
     };
@@ -108,26 +102,101 @@ mod tests {
     }
 
     #[test]
-    fn base_attempt_strips_only_generated_resume_suffixes() {
+    fn structural_ordinal_is_reused_and_frame_fields_are_preserved() {
+        use crate::executor::state::FileSystemStateStore;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = FileSystemStateStore::from_path(dir.path().to_owned());
+        let frame = json!({
+            "type": "parallel", "name": "group", "ordinal": 7,
+            "done": false, "branches": {"branch": {"done": true}}, "custom": 42
+        });
+        state
+            .write_state(
+                &json!({
+                    "cursor": {"type": "sequence", "child": frame},
+                    "parallel_tries": {"old": {"group": "group", "ordinal": 20}}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        let path = vec!["child".to_owned()];
+
+        assert_eq!(resolve_try(&state, "new-scope", &path, "group").unwrap(), 7);
+        assert_eq!(state.read_field("cursor").unwrap()["child"], frame);
         assert_eq!(
-            base_attempt("fanout-resume-check-11111111"),
-            "fanout-resume-check-11111111"
-        );
-        assert_ne!(
-            base_attempt("fanout-resume-check-11111111"),
-            base_attempt("fanout-resume-check-22222222")
+            state.read_field("parallel_tries").unwrap()["new-scope"],
+            json!({"scope": "child", "group": "group", "ordinal": 7})
         );
         assert_eq!(
-            base_attempt("fanout-resume-check-11111111-resume-ab12-resume-CD34"),
-            "fanout-resume-check-11111111"
+            resolve_try(&state, "another-scope", &path, "group").unwrap(),
+            7
         );
-        assert_eq!(
-            base_attempt("group-abcd-resume-12345"),
-            "group-abcd-resume-12345"
-        );
-        assert_eq!(
-            base_attempt("group-abcd-resume-zz12"),
-            "group-abcd-resume-zz12"
-        );
+    }
+
+    #[test]
+    fn missing_or_malformed_frame_is_rejected_without_mutation() {
+        use crate::executor::state::FileSystemStateStore;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = FileSystemStateStore::from_path(dir.path().to_owned());
+        for snapshot in [
+            json!({}),
+            json!({"cursor": null}),
+            json!({"cursor": {}}),
+            json!({"cursor": {"type": "exec", "name": "group", "branches": {}}}),
+            json!({"cursor": {"type": "parallel", "name": "group", "branches": []}}),
+            json!({"cursor": {"type": "parallel", "name": "group", "branches": {}, "ordinal": -1}}),
+            json!({"cursor": {"type": "parallel", "name": "group", "branches": {}, "ordinal": "1"}}),
+            json!({"cursor": {"type": "parallel", "name": "group", "branches": {}, "ordinal": null}}),
+        ] {
+            state.write_state(snapshot.as_object().unwrap()).unwrap();
+            assert!(resolve_try(&state, "scope", &[], "group").is_err());
+            assert_eq!(state.state_tree(), *snapshot.as_object().unwrap());
+        }
+    }
+
+    #[test]
+    fn new_occurrence_allocates_from_group_maximum_not_accounting_scope() {
+        use crate::executor::state::FileSystemStateStore;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = FileSystemStateStore::from_path(dir.path().to_owned());
+        state
+            .write_state(
+                &json!({
+                    "cursor": {"type": "parallel", "name": "group", "done": false, "branches": {}},
+                    "parallel_tries": {
+                    "same-scope": {"group": "group", "ordinal": 3},
+                    "legacy": {"group": "group", "ordinal": 8},
+                    "invalid": {"group": "group", "ordinal": "99"},
+                    "other": {"group": "other", "ordinal": 100}
+                }})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+
+        assert_eq!(resolve_try(&state, "same-scope", &[], "group").unwrap(), 9);
+        let frame = state.read_field("cursor").unwrap();
+        assert_eq!(frame["type"], "parallel");
+        assert_eq!(frame["name"], "group");
+        assert_eq!(frame["branches"], json!({}));
+        assert_eq!(frame["ordinal"], 9);
+
+        // A later occurrence has a fresh frame, even at the same path and scope.
+        state
+            .cursor_enter(
+                &[],
+                json!({"type": "parallel", "name": "group", "branches": {}}),
+            )
+            .unwrap();
+        assert_eq!(resolve_try(&state, "same-scope", &[], "group").unwrap(), 10);
     }
 }

@@ -134,8 +134,13 @@ pub(super) fn publish_definition(
     let original_state = fs::read_to_string(dir.join("state.json")).map_err(|e| e.to_string())?;
     let mut state: Map<String, Value> =
         serde_json::from_str(&original_state).map_err(|e| e.to_string())?;
-    if expected.is_some_and(|expected| expected != &state) {
-        return Err("resume conflict: state changed since planning".into());
+    if let Some(expected) = expected {
+        let mut current = state.clone();
+        super::history::materialize(&dir.join("state.json"), &mut current)
+            .map_err(|error| error.to_string())?;
+        if expected != &current {
+            return Err("resume conflict: state changed since planning".into());
+        }
     }
     let old_definition = match fs::read(dir.join("definition.json")) {
         Ok(bytes) => Some(bytes),
