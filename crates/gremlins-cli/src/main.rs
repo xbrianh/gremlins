@@ -1719,7 +1719,7 @@ async fn prepare_launch(
     let default_model = config::global_config()
         .ok()
         .and_then(|c| c.default_model().map(String::from));
-    let gremlin_def = StaticDefinition::from_json5_file(
+    let gremlin_def = StaticDefinition::from_source_file(
         &definition_path,
         model_override.as_deref(),
         default_model.as_deref(),

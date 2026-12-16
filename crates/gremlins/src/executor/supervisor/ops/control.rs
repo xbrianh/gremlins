@@ -122,7 +122,7 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         .get("model")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let gremlin_def = match StaticDefinition::from_json5_file(
+    let gremlin_def = match StaticDefinition::from_source_file(
         &definition_path,
         model_override,
         default_model.as_deref(),
@@ -140,17 +140,15 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         return error_response(&e);
     }
 
-    let definition_name = definition_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("gremlin");
+    let definition_name = crate::core::discovery::definition_display_name(&definition_path)
+        .unwrap_or_else(|| "gremlin".to_owned());
 
     let ephemeral = request
         .get("ephemeral")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let gremlin = match Gremlin::init(
-        definition_name,
+        &definition_name,
         &definition_path,
         &gremlin_def,
         &resolved_stage_inputs,
@@ -169,7 +167,7 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         .map(|arg| shell_escape(&arg))
         .collect::<Vec<_>>()
         .join(" ");
-    launch_initialized(registry, gremlin, definition_name, launch_cmd, log_level).await
+    launch_initialized(registry, gremlin, &definition_name, launch_cmd, log_level).await
 }
 
 async fn launch_initialized(

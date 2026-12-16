@@ -55,6 +55,36 @@ const LEGACY_STAGE_MODEL_KEYS: [(&str, &str); 2] =
 // ---------------------------------------------------------------------------
 
 impl StaticDefinition {
+    /// Load a JSON5 definition or a directory-based `GREMLIN.md` definition.
+    /// Both formats use the same builders and settings-based model resolution.
+    pub fn from_source_file(
+        path: &Path,
+        model_override: Option<&str>,
+        config_default_model: Option<&str>,
+    ) -> Result<Self, SchemaError> {
+        if path.file_name().is_none_or(|name| name != "GREMLIN.md") {
+            return Self::from_json5_file(path, model_override, config_default_model);
+        }
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if !path.is_file() {
+            return Err(SchemaError::DefinitionFileNotFound {
+                path: path.display().to_string(),
+            });
+        }
+        let project_root = project_root_for(&path);
+        let overlay = config::project_overlay_dir(&project_root);
+        let expanded = super::markdown::parse(&path, &overlay)?;
+        let settings = config::global_config()
+            .map_err(|e| SchemaError::Generic(format!("failed to load settings.yaml: {e}")))?;
+        from_expanded_value(
+            expanded,
+            &path,
+            model_override,
+            config_default_model,
+            Some(&settings),
+        )
+    }
+
     /// Load a definition from a JSON5 file, expanding includes, stage-definitions,
     /// and prompts. `model_override` is the CLI `--model` value; consulted only
     /// when the JSON5 declares none.
@@ -160,7 +190,11 @@ fn from_expanded_value(
         .get("name")
         .and_then(Value::as_str)
         .map(String::from)
-        .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(String::from))
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(String::from)
+        })
         .unwrap_or_default();
 
     let raw_json_default_model = default_model_from_json(root)?;

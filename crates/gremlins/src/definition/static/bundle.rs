@@ -22,7 +22,14 @@ use crate::schemas::error::SchemaError;
 pub fn bundle_definition(yaml_path: &Path) -> Result<serde_json::Value, SchemaError> {
     let project_root = project_root_for(yaml_path);
     let overlay_dir = config::project_overlay_dir(&project_root);
-    let expanded = expand::parse_definition_file(yaml_path, &project_root, &overlay_dir)?;
+    let expanded = if yaml_path
+        .file_name()
+        .is_some_and(|name| name == "GREMLIN.md")
+    {
+        super::markdown::parse(yaml_path, &overlay_dir)?
+    } else {
+        expand::parse_definition_file(yaml_path, &project_root, &overlay_dir)?
+    };
 
     let mut mapping = match expanded {
         serde_json::Value::Object(m) => m,

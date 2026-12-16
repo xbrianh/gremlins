@@ -1026,7 +1026,7 @@ impl Gremlin {
             )
             .map_err(|error| RunError::Message(error.to_string()))?
         } else {
-            StaticDefinition::from_json5_file(
+            StaticDefinition::from_source_file(
                 &definition_path,
                 self.model_override.as_deref(),
                 self.runtime_config.default_model.as_deref(),

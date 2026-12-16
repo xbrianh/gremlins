@@ -176,12 +176,7 @@ pub(crate) struct RunRegistry {
 pub(crate) fn definition_name_from_tree(tree: &Map<String, Value>) -> String {
     tree.get("definition_path")
         .and_then(|v| v.as_str())
-        .and_then(|s| {
-            std::path::Path::new(s)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(String::from)
-        })
+        .and_then(|s| crate::core::discovery::definition_display_name(std::path::Path::new(s)))
         .unwrap_or_else(|| str_field(tree, "kind"))
 }
 

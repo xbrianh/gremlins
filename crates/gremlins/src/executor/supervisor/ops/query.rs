@@ -304,7 +304,7 @@ pub(crate) async fn handle_snapshot(request: &Value, registry: &Arc<RunRegistry>
         .ok()
         .and_then(|c| c.default_model().map(String::from));
 
-    let definition = match StaticDefinition::from_json5_file(
+    let definition = match StaticDefinition::from_source_file(
         &definition_path,
         gremlin.model_override.as_deref(),
         default_model.as_deref(),

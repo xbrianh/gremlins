@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod error;
 pub use error::DiscoveryError;
@@ -26,28 +26,44 @@ fn project_definition_dirs_in(overlay: PathBuf, project_root: &std::path::Path) 
     dirs
 }
 
+/// The name shown for a definition, including directory-based Markdown definitions.
+pub(crate) fn definition_display_name(path: &Path) -> Option<String> {
+    let name = if path.file_name().is_some_and(|name| name == "GREMLIN.md") {
+        path.parent()?.file_name()?
+    } else {
+        path.file_stem()?
+    };
+    name.to_str().map(String::from)
+}
+
+fn definition_candidates(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json5"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn named_definition(dir: &Path, name: &str) -> Option<PathBuf> {
+    let path = dir.join(format!("{name}.json5"));
+    path.exists().then_some(path)
+}
+
 pub fn list_definitions(project_root: PathBuf) -> Vec<(String, PathBuf)> {
     let mut results: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for local_dir in project_definition_dirs(&project_root) {
-        if !local_dir.exists() {
-            continue;
-        }
-        if let Ok(entries) = std::fs::read_dir(&local_dir) {
-            let mut json5s: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|ext| ext == "json5"))
-                .collect();
-            json5s.sort();
-            for p in json5s {
-                let stem = p.file_stem().and_then(|s| s.to_str()).map(String::from);
-                if let Some(stem) = stem {
-                    if seen.insert(stem.clone()) {
-                        let resolved = p.canonicalize().unwrap_or(p);
-                        results.push((stem, resolved));
-                    }
+        for path in definition_candidates(&local_dir) {
+            if let Some(name) = definition_display_name(&path) {
+                if seen.insert(name.clone()) {
+                    let resolved = path.canonicalize().unwrap_or(path);
+                    results.push((name, resolved));
                 }
             }
         }
@@ -72,8 +88,7 @@ pub fn resolve_definition_name_in(
 ) -> Result<PathBuf, DiscoveryError> {
     let overlay = crate::config::overlay_dir_preferring(explicit_overlay, &project_root);
     for d in project_definition_dirs_in(overlay.clone(), &project_root) {
-        let candidate = d.join(format!("{}.json5", name));
-        if candidate.exists() {
+        if let Some(candidate) = named_definition(&d, name) {
             return Ok(candidate.canonicalize().unwrap_or(candidate));
         }
     }
@@ -84,18 +99,12 @@ pub fn resolve_definition_name_in(
 
     let mut names: Vec<String> = Vec::new();
     for d in project_definition_dirs_in(overlay, &project_root) {
-        if d.exists() {
-            if let Ok(entries) = std::fs::read_dir(&d) {
-                let mut stems: Vec<String> = entries
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|ext| ext == "json5"))
-                    .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-                    .collect();
-                stems.sort();
-                names.extend(stems);
-            }
-        }
+        let mut local_names: Vec<String> = definition_candidates(&d)
+            .iter()
+            .filter_map(|path| definition_display_name(path))
+            .collect();
+        local_names.sort();
+        names.extend(local_names);
     }
     // Include stages/ names in error listing.
     if let Ok(entries) = std::fs::read_dir(&stages_dir) {
@@ -138,11 +147,30 @@ pub fn resolve_definition_path_in(
     {
         return Err(DiscoveryError::LegacyYaml { path: candidate });
     }
-    if candidate.extension().is_some_and(|ext| ext == "json5") || candidate.components().count() > 1
+    let is_markdown = candidate
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+    if is_markdown
+        && candidate
+            .file_name()
+            .is_none_or(|name| name != "GREMLIN.md")
     {
-        let resolved = candidate
-            .canonicalize()
-            .unwrap_or_else(|_| candidate.clone());
+        return Err(DiscoveryError::File { path: candidate });
+    }
+    if candidate.extension().is_some_and(|ext| ext == "json5")
+        || is_markdown
+        || candidate.components().count() > 1
+    {
+        let candidate = if candidate.is_dir() {
+            let markdown = candidate.join("GREMLIN.md");
+            if !markdown.is_file() {
+                return Err(DiscoveryError::MarkdownDirectory { path: candidate });
+            }
+            markdown
+        } else {
+            candidate
+        };
+        let resolved = candidate.canonicalize().unwrap_or(candidate);
         if !resolved.exists() {
             return Err(DiscoveryError::File { path: resolved });
         }
@@ -152,8 +180,7 @@ pub fn resolve_definition_path_in(
     let overlay = crate::config::overlay_dir_preferring(explicit_overlay, &base_dir);
     let definition_dirs = project_definition_dirs_in(overlay.clone(), &base_dir);
     for d in &definition_dirs {
-        let project_scoped = d.join(format!("{}.json5", name_or_path));
-        if project_scoped.exists() {
+        if let Some(project_scoped) = named_definition(d, name_or_path) {
             return Ok(project_scoped.canonicalize().unwrap_or(project_scoped));
         }
     }
@@ -194,6 +221,35 @@ mod tests {
         let overlay = project.path().join(".gremlins");
         fs::create_dir_all(&overlay).unwrap();
         (env, project)
+    }
+
+    fn write_markdown(overlay: &Path, name: &str) -> PathBuf {
+        let dir = overlay.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("GREMLIN.md");
+        fs::write(&path, "# Definition").unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn display_names_use_markdown_parent_or_file_stem() {
+        assert_eq!(
+            definition_display_name(Path::new("overlay/demo/GREMLIN.md")),
+            Some("demo".into())
+        );
+    }
+
+    #[test]
+    fn explicit_markdown_paths_and_directories() {
+        let (_env, project) = setup_dirs();
+        let markdown = write_markdown(project.path(), "demo");
+        for path in [&markdown, markdown.parent().unwrap()] {
+            assert_eq!(
+                resolve_definition_path(path.to_str().unwrap(), project.path().to_path_buf())
+                    .unwrap(),
+                markdown
+            );
+        }
     }
 
     #[test]

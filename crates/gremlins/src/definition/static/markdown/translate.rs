@@ -1,0 +1,581 @@
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use super::blocks::{Block, Content, Document};
+use super::settings::{self, Setting};
+use crate::schemas::error::SchemaError;
+
+pub(super) use super::settings::error;
+
+struct Translator<'a> {
+    path: &'a Path,
+    directory: &'a Path,
+    overlay: &'a Path,
+    prompts: HashMap<PathBuf, String>,
+}
+
+pub(super) fn translate(
+    path: &Path,
+    absolute: &Path,
+    overlay: &Path,
+    header: Vec<Setting>,
+    document: Document,
+) -> Result<Value, SchemaError> {
+    let directory = absolute.parent().expect("canonical file has a parent");
+    let mut translator = Translator {
+        path,
+        directory,
+        overlay,
+        prompts: HashMap::new(),
+    };
+    let mut root = translator.header(header)?;
+    let mut stages = Vec::new();
+    if document.blocks.is_empty() {
+        let prompt = prose(&document.preamble);
+        if prompt.trim().is_empty() {
+            return Err(error(path, 1, "", "the body must not be empty"));
+        }
+        let content: Vec<_> = document.preamble.iter().collect();
+        let body = prompt_body(&content, path, "agent")?;
+        stages
+            .push(json!({"type":"agent", "name":"agent", "prompt":[translator.substitute(&body)]}));
+    } else {
+        translator.documentation(&document.preamble, "", &[])?;
+        for block in document.blocks {
+            match block.kind.as_str() {
+                "bootstrap" => {
+                    let value = translator.block(&block, "bootstrap")?;
+                    let bootstrap = root
+                        .entry("bootstrap")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .unwrap();
+                    bootstrap.extend(value.as_object().unwrap().clone());
+                }
+                "land" => {
+                    root.insert("land".into(), translator.block(&block, "land")?);
+                }
+                _ => stages.push(translator.block(&block, &block.name)?),
+            }
+        }
+    }
+    root.insert("stages".into(), Value::Array(stages));
+    root.insert("__gremlins_expanded__".into(), Value::Bool(true));
+    Ok(Value::Object(root))
+}
+
+impl Translator<'_> {
+    fn header(&self, entries: Vec<Setting>) -> Result<Map<String, Value>, SchemaError> {
+        let dirname = self
+            .directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let valid_name = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 64
+                && !name.starts_with('-')
+                && !name.ends_with('-')
+                && !name.contains("--")
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        };
+        if !valid_name(dirname) {
+            return Err(error(self.path, 2, "", "directory name must use lowercase letters, digits and single hyphens, at most 64 characters"));
+        }
+        let mut root = Map::new();
+        root.insert("name".into(), json!(dirname));
+        let mut description = false;
+        let mut groups = Vec::new();
+        for entry in entries {
+            let text = entry.value.as_str().unwrap_or_default();
+            match entry.key.as_str() {
+                "name" => {
+                    if !valid_name(text) || text != dirname {
+                        return Err(error(self.path, entry.line, "", "name must match the directory name and use lowercase letters, digits and single hyphens, at most 64 characters"));
+                    }
+                }
+                "description" => {
+                    description = true;
+                    if text.chars().count() > 1024 {
+                        return Err(error(
+                            self.path,
+                            entry.line,
+                            "",
+                            "description exceeds 1,024 characters",
+                        ));
+                    }
+                }
+                "compatibility" => {
+                    if text.chars().count() > 500 {
+                        return Err(error(
+                            self.path,
+                            entry.line,
+                            "",
+                            "compatibility exceeds 500 characters",
+                        ));
+                    }
+                }
+                "license" | "disable-model-invocation" => {}
+                "model" => {
+                    root.insert("default_model".into(), entry.value);
+                }
+                "require-one-of[]" => {
+                    let names: Vec<_> = text.split(',').map(str::trim).map(String::from).collect();
+                    if names.iter().any(String::is_empty) {
+                        return Err(error(
+                            self.path,
+                            entry.line,
+                            "",
+                            "require-one-of needs argument names",
+                        ));
+                    }
+                    groups.push((entry.line, names));
+                }
+                key if key.starts_with("arguments.") => {
+                    let (declaration, default) = text
+                        .split_once(" = ")
+                        .map_or((text, None), |(kind, default)| (kind, Some(default)));
+                    let optional = declaration.ends_with('?') || default.is_some();
+                    let types: Vec<_> = declaration
+                        .strip_suffix('?')
+                        .unwrap_or(declaration)
+                        .split(',')
+                        .map(str::trim)
+                        .collect();
+                    if types != ["string"]
+                        && types != ["filepath"]
+                        && types != ["filepath", "string"]
+                    {
+                        return Err(error(self.path, entry.line, "", "argument type must be string, filepath or filepath, string, optionally followed by ? and a default"));
+                    }
+                    let mut argument = json!({"type":types, "optional":optional});
+                    if let Some(default) = default {
+                        argument["default"] = json!(default);
+                    }
+                    put(&mut root, &["bootstrap", "source", &key[10..]], argument);
+                }
+                key if key.starts_with("cli-out.") => {
+                    put(&mut root, &["bootstrap", "cli_out", &key[8..]], entry.value)
+                }
+                key if key.starts_with("task-models.") => {
+                    let value = if crate::config::profile_name(text).is_some() {
+                        let settings = crate::config::global_config().map_err(|failure| {
+                            error(self.path, entry.line, "", &failure.to_string())
+                        })?;
+                        json!(crate::config::resolve_model_reference(text, &settings)
+                            .map_err(|failure| error(self.path, entry.line, "", &failure))?)
+                    } else {
+                        entry.value
+                    };
+                    put(&mut root, &["default_task_models", &key[12..]], value);
+                }
+                _ => {}
+            }
+        }
+        if !description {
+            return Err(error(self.path, 2, "", "description is required"));
+        }
+        for (line, names) in &groups {
+            for name in names {
+                if root
+                    .get("bootstrap")
+                    .and_then(|value| value.get("source"))
+                    .and_then(|value| value.get(name))
+                    .is_none()
+                {
+                    return Err(error(
+                        self.path,
+                        *line,
+                        "",
+                        &format!("require-one-of names undeclared argument {name:?}"),
+                    ));
+                }
+            }
+        }
+        if !groups.is_empty() {
+            put(
+                &mut root,
+                &["bootstrap", "source", "require_one_of"],
+                json!(groups
+                    .into_iter()
+                    .map(|(_, names)| names)
+                    .collect::<Vec<_>>()),
+            );
+        }
+        Ok(root)
+    }
+
+    fn block(&mut self, block: &Block, stage: &str) -> Result<Value, SchemaError> {
+        let mut value = Map::new();
+        if !matches!(block.kind.as_str(), "bootstrap" | "land") {
+            value.insert("type".into(), json!(block.kind));
+            value.insert("name".into(), json!(block.name));
+        }
+        let mut content: Vec<_> = block.content.iter().collect();
+        let mut prompts = Vec::new();
+        if let Some(index) = content.iter().position(|node| !blank(node)) {
+            if let Content::Fence {
+                label, text, line, ..
+            } = content[index]
+            {
+                if label == "config" {
+                    for setting in settings::parse(text, line + 1, &block.kind, self.path, stage)? {
+                        if setting.key == "prompt-files[]" {
+                            prompts.push(self.prompt_file(&setting, stage)?);
+                        } else {
+                            apply_setting(&mut value, setting);
+                        }
+                    }
+                    content.remove(index);
+                }
+            }
+        }
+        let meaningful: Vec<_> = content
+            .iter()
+            .copied()
+            .filter(|node| !blank(node))
+            .collect();
+        match block.kind.as_str() {
+            "agent" => {
+                let body = prompt_body(&content, self.path, stage)?;
+                let verbatim = meaningful
+                    .iter()
+                    .any(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"));
+                if !body.is_empty() || verbatim {
+                    prompts.push(self.substitute(&body));
+                }
+                if prompts.is_empty() {
+                    return Err(error(
+                        self.path,
+                        block.line,
+                        stage,
+                        "agent needs at least one prompt entry",
+                    ));
+                }
+                value.insert("prompt".into(), json!(prompts));
+            }
+            "sequence" | "parallel" => {
+                let accepted: &[&str] = if block.kind == "parallel" {
+                    &["fork", "join"]
+                } else {
+                    &[]
+                };
+                self.documentation_refs(&content, stage, accepted)?;
+                for node in &meaningful {
+                    if let Content::Fence { label, text, .. } = node {
+                        if accepted.contains(&label.as_str()) {
+                            append(&mut value, &[label, "cmds"], self.substitute(text));
+                        }
+                    }
+                }
+                if block.children.is_empty() {
+                    return Err(error(
+                        self.path,
+                        block.line,
+                        stage,
+                        "composite stage needs at least one child",
+                    ));
+                }
+                let mut children = Vec::new();
+                for child in &block.children {
+                    children.push(self.block(child, &format!("{stage}.{}", child.name))?);
+                }
+                value.insert("body".into(), Value::Array(children));
+            }
+            kind => {
+                let accepted: &[&str] = match kind {
+                    "exec" => &["run"],
+                    "bootstrap" => &["launch", "cmds", "env"],
+                    "land" => &["run", "clean"],
+                    _ => unreachable!(),
+                };
+                let mut env_seen = false;
+                let mut runs = 0;
+                for node in meaningful {
+                    if let Content::Fence {
+                        label, text, line, ..
+                    } = node
+                    {
+                        if accepted.contains(&label.as_str()) {
+                            if label == "env" {
+                                if env_seen {
+                                    return Err(error(
+                                        self.path,
+                                        *line,
+                                        stage,
+                                        "only one env fence is allowed",
+                                    ));
+                                }
+                                env_seen = true;
+                                value.insert("env".into(), json!(text));
+                            } else {
+                                let keys: &[&str] = match (kind, label.as_str()) {
+                                    ("exec", _) => &["options", "cmds"],
+                                    ("land", "run") => &["land_cmds"],
+                                    ("land", _) => &["clean_cmds"],
+                                    (_, "launch") => &["launch_cmds"],
+                                    _ => &["cmds"],
+                                };
+                                append(&mut value, keys, self.substitute(text));
+                                if label == "run" {
+                                    runs += 1;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    return Err(error(
+                        self.path,
+                        node.line(),
+                        stage,
+                        &format!("{kind} accepts only {} fences", accepted.join(", ")),
+                    ));
+                }
+                if kind == "exec" && runs == 0 {
+                    return Err(error(
+                        self.path,
+                        block.line,
+                        stage,
+                        "exec needs at least one run fence",
+                    ));
+                }
+            }
+        }
+        Ok(Value::Object(value))
+    }
+
+    fn substitute(&self, text: &str) -> String {
+        text.replace("${GREMLIN_DIR}", &self.directory.to_string_lossy())
+    }
+
+    fn prompt_file(&mut self, setting: &Setting, stage: &str) -> Result<String, SchemaError> {
+        let name = setting.value.as_str().unwrap();
+        let relative = Path::new(name);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(error(
+                self.path,
+                setting.line,
+                stage,
+                "prompt-files paths must be relative and must not contain ..",
+            ));
+        }
+        let directories = [self.directory.to_path_buf(), self.overlay.join("prompts")];
+        for directory in &directories {
+            let candidate = directory.join(relative);
+            if candidate.is_file() {
+                let candidate = candidate.canonicalize().map_err(|failure| {
+                    error(
+                        self.path,
+                        setting.line,
+                        stage,
+                        &format!("cannot resolve {}: {failure}", candidate.display()),
+                    )
+                })?;
+                if let Some(text) = self.prompts.get(&candidate) {
+                    return Ok(text.clone());
+                }
+                let text = std::fs::read_to_string(&candidate).map_err(|failure| {
+                    error(
+                        self.path,
+                        setting.line,
+                        stage,
+                        &format!("cannot read {}: {failure}", candidate.display()),
+                    )
+                })?;
+                self.prompts.insert(candidate, text.clone());
+                return Ok(text);
+            }
+        }
+        Err(error(
+            self.path,
+            setting.line,
+            stage,
+            &format!(
+                "prompt file {name:?} not found; searched {}",
+                directories
+                    .iter()
+                    .map(|directory| directory.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ))
+    }
+
+    fn documentation(
+        &self,
+        content: &[Content],
+        stage: &str,
+        accepted: &[&str],
+    ) -> Result<(), SchemaError> {
+        self.documentation_refs(&content.iter().collect::<Vec<_>>(), stage, accepted)
+    }
+
+    fn documentation_refs(
+        &self,
+        content: &[&Content],
+        stage: &str,
+        accepted: &[&str],
+    ) -> Result<(), SchemaError> {
+        for node in content {
+            if let Content::Fence { line, label, .. } = node {
+                if [
+                    "config", "run", "prompt", "launch", "cmds", "env", "clean", "fork", "join",
+                ]
+                .contains(&label.as_str())
+                    && !accepted.contains(&label.as_str())
+                {
+                    return Err(error(
+                        self.path,
+                        *line,
+                        stage,
+                        &format!("{label} fence is not accepted in documentation"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn apply_setting(value: &mut Map<String, Value>, setting: Setting) {
+    let list = setting.key.ends_with("[]");
+    let key = setting.key.trim_end_matches("[]");
+    if let Some((group, entry)) = key.split_once('.') {
+        let keys: Vec<&str> = match group {
+            "inputs" | "outputs" => vec!["interpolation", group, entry],
+            _ => vec![group, entry],
+        };
+        if list {
+            append_value(value, &keys, setting.value);
+        } else {
+            put(value, &keys, setting.value);
+        }
+    } else {
+        match key {
+            "idle-timeout" | "done-check" | "capture-events" | "timeout" => {
+                let keys = ["options", &key.replace('-', "_")];
+                if list {
+                    append_value(value, &keys, setting.value);
+                } else {
+                    put(value, &keys, setting.value);
+                }
+            }
+            "max-concurrent" | "cancel-on-error" | "error-policy" | "skip-if-exists" => {
+                let translated = key.replace('-', "_");
+                if list {
+                    append_value(value, &[&translated], setting.value);
+                } else {
+                    value.insert(translated, setting.value);
+                }
+            }
+            _ => {
+                if list {
+                    append_value(value, &[key], setting.value);
+                } else {
+                    value.insert(setting.key, setting.value);
+                }
+            }
+        }
+    }
+}
+
+fn put(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
+    if keys.len() == 1 {
+        mapping.insert(keys[0].into(), value);
+    } else {
+        put(
+            mapping
+                .entry(keys[0])
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap(),
+            &keys[1..],
+            value,
+        );
+    }
+}
+
+fn append(mapping: &mut Map<String, Value>, keys: &[&str], text: String) {
+    append_value(mapping, keys, json!(text));
+}
+
+fn append_value(mapping: &mut Map<String, Value>, keys: &[&str], value: Value) {
+    if keys.len() == 1 {
+        mapping
+            .entry(keys[0])
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap()
+            .push(value);
+    } else {
+        append_value(
+            mapping
+                .entry(keys[0])
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap(),
+            &keys[1..],
+            value,
+        );
+    }
+}
+
+fn prompt_body(content: &[&Content], path: &Path, stage: &str) -> Result<String, SchemaError> {
+    let meaningful: Vec<_> = content
+        .iter()
+        .copied()
+        .filter(|node| !blank(node))
+        .collect();
+    if let Some(prompt) = meaningful
+        .iter()
+        .find(|node| matches!(node, Content::Fence { label, .. } if label == "prompt"))
+    {
+        if meaningful.len() != 1 {
+            return Err(error(
+                path,
+                prompt.line(),
+                stage,
+                "a prompt fence must be the only prompt body",
+            ));
+        }
+        if let Content::Fence { text, .. } = prompt {
+            return Ok(text.clone());
+        }
+    }
+    Ok(prose_refs(content))
+}
+
+fn blank(content: &Content) -> bool {
+    matches!(content, Content::Text { text, .. } if text.trim().is_empty())
+}
+
+fn prose(content: &[Content]) -> String {
+    prose_refs(&content.iter().collect::<Vec<_>>())
+}
+
+fn prose_refs(content: &[&Content]) -> String {
+    let start = content
+        .iter()
+        .position(|node| !blank(node))
+        .unwrap_or(content.len());
+    let end = content
+        .iter()
+        .rposition(|node| !blank(node))
+        .map_or(start, |index| index + 1);
+    content[start..end]
+        .iter()
+        .map(|node| match node {
+            Content::Text { text, .. } => text.as_str(),
+            Content::Fence { raw, .. } => raw.as_str(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
