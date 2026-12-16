@@ -119,6 +119,34 @@ fn retained_history(stages: &[StageSpec], state: &Map<String, Value>, cursor: &V
     )
 }
 
+fn target_conversation(state: &Map<String, Value>, mut cursor: &Value) -> Option<String> {
+    let mut scope = state
+        .get("parallel_loop_iter")
+        .and_then(Value::as_str)
+        .unwrap_or("1")
+        .to_owned();
+    let mut path = state
+        .get("model_stage_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    loop {
+        let name = cursor["name"].as_str()?;
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(name);
+        match cursor["type"].as_str()? {
+            "agent" => return Some(super::run_agent::pipeline_conversation_uri(&scope, &path)),
+            "sequence" => {
+                scope = format!("{scope}~{name}~{}", cursor["iteration"].as_u64()?);
+                cursor = cursor.get("child")?;
+            }
+            _ => return None,
+        }
+    }
+}
+
 async fn retained_keys(
     store: &dyn StateStore,
     stages: &[StageSpec],
@@ -145,9 +173,12 @@ async fn retained_keys(
             }
         }
     }
+    let reset = target_conversation(state, cursor);
     let mut result: Vec<_> = registered
         .into_iter()
-        // Unrecorded bindings are bootstrap inputs, regardless of their names.
+        // Rewinds start the targeted agent fresh; ordinary recovery keeps its history.
+        .filter(|key| Some(key) != reset.as_ref())
+        // Other unrecorded bindings are bootstrap inputs, regardless of their names.
         .filter(|key| !known.contains(key) || keep.contains(key))
         .collect();
     result.sort();
@@ -532,6 +563,42 @@ mod tests {
         }
         assert!(!keys.contains(&"artifact://target".into()));
         assert!(!keys.contains(&"artifact://overwritten".into()));
+    }
+
+    #[tokio::test]
+    async fn rewind_excludes_only_target_agent_checkpoint_from_fork() {
+        use super::super::run_agent::pipeline_conversation_uri;
+        use crate::artifacts::uri::Uri;
+        use crate::builders::agent::AgentBuilder;
+        use crate::executor::test_harness::GremlinBuilder;
+
+        let agent = AgentBuilder::new("check").prompt("check").build().unwrap();
+        let stages = vec![sequence("outer", vec![agent])];
+        let (_sandbox, gremlin) = GremlinBuilder::new(stages.clone()).build();
+        let state = json!({
+            "cursor": {"name":"outer", "type":"sequence", "done":true, "iteration":1,"child_index":0},
+            "progress_history":[], "progress_history_complete":true,
+            "model_stage_prefix":"fan", "parallel_loop_iter":"1~parent~2"
+        });
+        let target = pipeline_conversation_uri("1~parent~2~outer~1", "fan/outer/check");
+        let other = pipeline_conversation_uri("1~parent~1~outer~1", "fan/outer/check");
+        for uri in [&target, &other] {
+            gremlin
+                .state
+                .write_into_registry(&Uri::parse(uri).unwrap(), "original checkpoint")
+                .await
+                .unwrap();
+        }
+        let store = gremlin.state.store_ref();
+        let rewind = plan(store, &stages, state.as_object().unwrap(), "outer.check")
+            .await
+            .unwrap();
+        assert!(!rewind.keys.contains(&target));
+        assert!(rewind.keys.contains(&other));
+        assert_eq!(
+            store.content(&target, None).await.unwrap(),
+            "original checkpoint"
+        );
     }
 
     #[tokio::test]

@@ -239,10 +239,11 @@ pub(super) fn complete(store: &FileSystemStateStore, path: &[String]) -> Result<
 pub(super) async fn publish(
     store: &FileSystemStateStore,
     local: &dyn StateStore,
+    keys: &[String],
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
 ) -> Result<(), StateError> {
-    publish_outputs(store, local, cursor_path, cancellation, None).await
+    publish_outputs(store, local, keys, cursor_path, cancellation, None).await
 }
 
 pub(super) async fn publish_branch(
@@ -261,12 +262,21 @@ pub(super) async fn publish_branch(
     {
         return Ok(());
     }
-    publish_outputs(store, local, branch_path, None, Some(namespace.to_owned())).await
+    publish_outputs(
+        store,
+        local,
+        &local.keys().await,
+        branch_path,
+        None,
+        Some(namespace.to_owned()),
+    )
+    .await
 }
 
 async fn publish_outputs(
     store: &FileSystemStateStore,
     local: &dyn StateStore,
+    keys: &[String],
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
     namespace: Option<String>,
@@ -274,35 +284,41 @@ async fn publish_outputs(
     // Resolve sources before taking locks. The checkout remains alive until this
     // operation returns; its files are private and cannot change concurrently.
     let mut outputs = Vec::new();
-    for key in local.keys().await {
+    for key in keys {
         // A scoped checkout enumerates permitted keys, including optional
         // outputs that were never produced. Only bindings are publishable.
-        if !local.is_registered(&key).await {
+        if namespace.is_some() && !local.is_registered(key).await {
             continue;
         }
         let source = local
-            .data_uri(&key)
+            .data_uri(key)
             .await
             .map_err(|e| StateError::Other(e.to_string()))?;
-        outputs.push((key, source));
+        outputs.push((key.clone(), source));
     }
 
     let root = store.root_dir().to_owned();
     let cursor_path = cursor_path.to_vec();
-    tokio::task::spawn_blocking(move || {
-        publish_sync(
-            &FileSystemStateStore::from_path(root),
-            outputs,
-            &cursor_path,
-            cancellation,
-            namespace,
-        )
-    })
-    .await
-    .map_err(|error| StateError::Other(error.to_string()))?
+    store
+        .writers
+        .run(move |lease| {
+            publish_sync(
+                lease,
+                &FileSystemStateStore::from_path(root),
+                outputs,
+                &cursor_path,
+                cancellation,
+                namespace,
+            )
+        })
+        .await
 }
 
-fn check_cancel(cancellation: &Option<CancellationToken>) -> Result<(), StateError> {
+fn check_cancel(
+    lease: &WriterLease,
+    cancellation: &Option<CancellationToken>,
+) -> Result<(), StateError> {
+    check_writer(lease)?;
     if cancellation
         .as_ref()
         .is_some_and(|token| token.is_cancelled())
@@ -313,13 +329,14 @@ fn check_cancel(cancellation: &Option<CancellationToken>) -> Result<(), StateErr
 }
 
 fn publish_sync(
+    lease: &WriterLease,
     store: &FileSystemStateStore,
     outputs: Vec<(String, String)>,
     cursor_path: &[String],
     cancellation: Option<CancellationToken>,
     namespace: Option<String>,
 ) -> Result<(), StateError> {
-    check_cancel(&cancellation)?;
+    check_cancel(lease, &cancellation)?;
     std::fs::create_dir_all(store.artifact_dir())?;
     // Private, uniquely named files are never overwritten. Ordinary failures remove
     // this directory. Abrupt process termination can leave unreachable publication
@@ -329,7 +346,7 @@ fn publish_sync(
         .tempdir_in(store.artifact_dir())?;
     let mut staged = Vec::new();
     for (index, (key, source)) in outputs.into_iter().enumerate() {
-        check_cancel(&cancellation)?;
+        check_cancel(lease, &cancellation)?;
         let destination = if is_file_artifact(&source) {
             let path = staging.path().join(index.to_string());
             std::fs::copy(&source, &path)?;
@@ -342,7 +359,7 @@ fn publish_sync(
     }
     File::open(staging.path())?.sync_all()?;
     File::open(store.artifact_dir())?.sync_all()?;
-    check_cancel(&cancellation)?;
+    check_cancel(lease, &cancellation)?;
 
     // Copy and sync even potentially colliding outputs before locking. This may
     // waste staging I/O (or report a source error before discovering a collision),
@@ -364,7 +381,7 @@ fn publish_sync(
     {
         return Ok(());
     }
-    check_cancel(&cancellation)?;
+    check_cancel(lease, &cancellation)?;
     let mut registry: HashMap<String, String> = match std::fs::read(&rp) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
@@ -419,7 +436,7 @@ fn publish_sync(
     record_progress(&sf, &mut state, history_outputs)?;
     complete_frame(&mut state, cursor_path);
     let bytes = serde_json::to_vec(&state)?;
-    check_cancel(&cancellation)?;
+    check_cancel(lease, &cancellation)?;
     let result = durable_replace(&sf, &bytes);
     // A directory fsync can fail after the snapshot rename. Retain any files
     // already reachable from that snapshot, even when reporting the error.
@@ -642,7 +659,9 @@ mod tests {
             let lock = acquire_lock(&main.registry_path()).unwrap();
             let root = main.root_dir().to_owned();
             let worker = std::thread::spawn(move || {
+                let (lease, _owner) = tokio::sync::oneshot::channel();
                 publish_sync(
+                    &lease,
                     &FileSystemStateStore::from_path(root),
                     vec![(
                         "artifact://key".into(),
@@ -729,6 +748,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_registry_write_is_drained_without_committing() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(temp.path());
+        let lock = acquire_lock(&main.registry_path()).unwrap();
+        let mut write = Box::pin(main.commit("artifact://key", "https://output"));
+        assert!(futures::poll!(&mut write).is_pending());
+        let mut drain = Box::pin(main.drain_writers());
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(write);
+        drop(lock);
+        drain.await;
+        assert!(!main.is_registered("artifact://key").await);
+    }
+
+    #[tokio::test]
     async fn cancelled_empty_publication_preserves_cursor_after_lock_wait() {
         let temp = tempfile::tempdir().unwrap();
         let main = Arc::new(store(&temp.path().join("main")));
@@ -742,7 +776,7 @@ mod tests {
             let main = main.clone();
             let cancellation = cancellation.clone();
             tokio::spawn(async move {
-                main.publish_stage_outputs_cancellable(&local, &[], Some(cancellation))
+                main.publish_stage_outputs_cancellable(&local, &[], &[], Some(cancellation))
                     .await
             })
         };
@@ -770,7 +804,10 @@ mod tests {
             .await
             .unwrap();
         let before = main.state_tree();
-        assert!(main.publish_stage_outputs(&local, &[]).await.is_err());
+        assert!(main
+            .publish_stage_outputs(&local, &local.keys().await, &[])
+            .await
+            .is_err());
         assert_eq!(main.state_tree(), before);
         assert_eq!(std::fs::read_dir(main.artifact_dir()).unwrap().count(), 0);
     }
@@ -794,9 +831,34 @@ mod tests {
             .await
             .unwrap();
         let before = main.state_tree();
-        assert!(main.publish_stage_outputs(&local, &[]).await.is_err());
+        assert!(main
+            .publish_stage_outputs(&local, &local.keys().await, &[])
+            .await
+            .is_err());
         assert!(!main.is_registered("artifact://fresh").await);
         assert_eq!(main.state_tree(), before);
+    }
+
+    #[tokio::test]
+    async fn input_only_checkout_advances_without_republishing_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = store(&temp.path().join("main"));
+        let input = "artifact://plan.md";
+        let original = main
+            .write_into_registry(&Uri::parse(input).unwrap(), "plan")
+            .await
+            .unwrap();
+        main.cursor_enter(&[], json!({"name":"read", "type":"exec", "done":false}))
+            .unwrap();
+        let checkout = main.checkout_registry(&[input.into()]).await.unwrap();
+        assert_eq!(checkout.store.content(input, None).await.unwrap(), "plan");
+        main.publish_stage_outputs(checkout.store.as_ref(), &[], &[])
+            .await
+            .unwrap();
+        let snapshot = main.state_tree();
+        assert_eq!(snapshot["cursor"]["done"], true);
+        assert_eq!(snapshot[OUTPUTS], json!({}));
+        assert_eq!(main.data_uri(input).await.unwrap(), original);
     }
 
     #[tokio::test]
@@ -812,7 +874,7 @@ mod tests {
             .write_into_registry(&Uri::parse(&keys[0]).unwrap(), "output")
             .await
             .unwrap();
-        main.publish_stage_outputs(checkout.store.as_ref(), &[])
+        main.publish_stage_outputs(checkout.store.as_ref(), &keys[..1], &[])
             .await
             .unwrap();
         assert_eq!(main.content(&keys[0], None).await.unwrap(), "output");
@@ -838,7 +900,7 @@ mod tests {
                 .unwrap();
         }
         let publishing_cursor = main.state_tree()["cursor"].clone();
-        main.publish_stage_outputs(&local, &["child".into()])
+        main.publish_stage_outputs(&local, &local.keys().await, &["child".into()])
             .await
             .unwrap();
         let snapshot = main.state_tree();
@@ -862,7 +924,7 @@ mod tests {
         assert_eq!(reopened.keys().await.len(), 2);
         assert_eq!(reopened.state_tree(), snapshot);
         let empty = store(&temp.path().join("empty"));
-        main.publish_stage_outputs(&empty, &[]).await.unwrap();
+        main.publish_stage_outputs(&empty, &[], &[]).await.unwrap();
         let completed = main.state_tree();
         assert_eq!(completed["cursor"]["done"], true);
         assert_eq!(
@@ -892,9 +954,13 @@ mod tests {
                 .unwrap();
             let main = main.clone();
             tasks.push(tokio::spawn(async move {
-                main.publish_stage_outputs(&local, &["branches".into(), name.into()])
-                    .await
-                    .unwrap();
+                main.publish_stage_outputs(
+                    &local,
+                    &local.keys().await,
+                    &["branches".into(), name.into()],
+                )
+                .await
+                .unwrap();
             }));
         }
         for task in tasks {

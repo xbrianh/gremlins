@@ -208,6 +208,26 @@ async fn regression(nested: bool) {
     }
     std::fs::write(root.join("release"), "go").unwrap();
     resumed.definition_path = Some(resumed.state.state_dir().join("definition.json"));
+    let selection = crate::definition::ResolvedModelSelection {
+        requested: "replacement".into(),
+        default_model: "cmd/true".into(),
+        stage_models_exact: [(
+            "outer/rounds/fanout/slow/inner/leaf".into(),
+            "cmd/false".into(),
+        )]
+        .into(),
+        stage_models_prefix: Default::default(),
+        task_models: Some([("Scout".into(), "cmd/false".into())].into()),
+    };
+    let completed_id = format!("{id}.fanout.2.done");
+    let revision = |id: &str| {
+        Gremlin::from(id)
+            .unwrap()
+            .state
+            .read_str("definition_revision")
+    };
+    let completed_revision = revision(&completed_id);
+    propagate_selection(&mut resumed, &selection).unwrap();
     resumed.init_runtime(None).await.unwrap();
     resumed.state.clear_finished().unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
@@ -221,6 +241,26 @@ async fn regression(nested: bool) {
     .unwrap();
     until(|| Gremlin::from(&id).unwrap().exit_code() == Some(0)).await;
     let finished = Gremlin::from(&id).unwrap();
+    assert_eq!(revision(&completed_id), completed_revision);
+    let descendant = if nested {
+        format!("{slow_id}.inner.1.leaf")
+    } else {
+        format!("{id}.fanout.2.queued")
+    };
+    for run_id in [&slow_id, &descendant] {
+        let child = Gremlin::from(run_id).unwrap();
+        let snapshot: Value = serde_json::from_reader(
+            child
+                .state
+                .open_blob("definition.json", BlobMode::Read)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot["resolved_model_selection"],
+            serde_json::json!(selection)
+        );
+    }
     assert_eq!(finished.exit_code(), Some(0));
     for (name, expected) in [
         ("before", 1),
@@ -279,4 +319,46 @@ async fn round_two_nested_fanout_resumes_only_pending_leaf() {
 #[tokio::test]
 async fn round_two_bounded_fanout_resumes_pending_and_unstarted_branches() {
     regression(false).await;
+}
+
+#[tokio::test]
+async fn admitted_child_retries_bootstrap_in_original_workspace() {
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path();
+    let group = ParallelBuilder::new("group")
+        .stage(counted(root, "leaf"))
+        .build()
+        .unwrap();
+    let (_sandbox, mut parent) = GremlinBuilder::new([group])
+        .bootstrap(crate::schemas::bootstrap::Bootstrap {
+            cmds: vec![format!(
+                "echo run >> '{0}/bootstrap'; test -f '{0}/release'",
+                root.display()
+            )],
+            ..Default::default()
+        })
+        .build();
+    let stage = parent.definition.next_stage().await.unwrap();
+    parent
+        .state
+        .store_ref()
+        .cursor_enter(&[], crate::executor::state::progress::cursor_frame(&stage))
+        .unwrap();
+    assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
+        .await
+        .is_err());
+    let branch = parent.state.read_field("cursor").unwrap()["branches"]["leaf"].clone();
+    let child = Gremlin::from(branch["cursor_run_id"].as_str().unwrap()).unwrap();
+    assert!(child.state.read_field("cursor").is_none());
+    assert_eq!(count(root, "leaf"), 0);
+    std::fs::write(root.join("release"), "go").unwrap();
+    run_parallel(&stage, &mut parent, "", &[], None, None)
+        .await
+        .unwrap();
+    assert_eq!(count(root, "bootstrap"), 2);
+    assert_eq!(count(root, "leaf"), 1);
+    assert_eq!(
+        Gremlin::from(child.id.as_str()).unwrap().state.state_dir(),
+        child.state.state_dir()
+    );
 }

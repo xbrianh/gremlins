@@ -71,6 +71,7 @@ impl StateStore for MemoryStore {
     async fn publish_stage_outputs(
         &self,
         _local: &dyn StateStore,
+        _produced_keys: &[String],
         _cursor_path: &[String],
     ) -> Result<(), StateError> {
         unreachable!("resume publication tests do not execute stages")

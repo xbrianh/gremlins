@@ -449,6 +449,7 @@ impl RunRegistry {
                 );
             }
         }
+        handle.store.drain_writers().await;
         close_run_log(&mut handle, id).await;
         handle.store.write_terminal_state(1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
@@ -652,6 +653,7 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
+        handle.store.drain_writers().await;
         close_run_log(handle, &id).await;
         handle.store.write_terminal_state(result);
         let handle = runs.remove(&id).expect("completed run remains registered");
@@ -1101,6 +1103,91 @@ mod accounting_barrier_tests {
         assert_eq!(state.borrow().status, "stopped");
     }
 
+    #[tokio::test]
+    async fn stop_drains_aborted_branch_publication_before_finished_marker() {
+        let sandbox = crate::test_support::Sandbox::new();
+        let gremlin = super::super::chat::create_chat_gremlin(
+            "marker-blocking-branch",
+            &crate::model_uri::ModelURI::parse("cmd/true").unwrap(),
+            "helpful",
+            sandbox.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let id = gremlin.id.to_string();
+        let root = gremlin.state.state_dir();
+        let store = gremlin.state.store_handle();
+        store
+            .cursor_enter(&[], serde_json::json!({"type":"branch","done":false}))
+            .unwrap();
+        let lock = crate::executor::state::acquire_lock(&root.join("registry.json")).unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let cancel = crate::clients::CancelToken::new();
+        let _gremlin = registry
+            .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
+            .await;
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let local = crate::executor::state::FileSystemStateStore::create(
+                    "local",
+                    &Map::new(),
+                    true,
+                )
+                .unwrap();
+                local
+                    .commit("artifact://out", "https://output")
+                    .await
+                    .unwrap();
+                store
+                    .publish_branch_outputs(&local, &[], "branch")
+                    .await
+                    .unwrap();
+            })
+        };
+        registry.runs.write().await.get_mut(&id).unwrap().task = Some(task);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !std::fs::read_dir(root.join("artifacts"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("publication-"))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let stopping = registry.stop_run(&id);
+        tokio::pin!(stopping);
+        assert!(futures::poll!(&mut stopping).is_pending());
+        assert!(cancel.is_cancelled());
+        // Cancellation during staging can finish immediately. If the worker
+        // already reached flock, stop must wait until it can unwind.
+        let stopped =
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut stopping).await;
+        if stopped.is_err() {
+            assert!(!root.join("finished").exists());
+        }
+        // Check cleanup while the lock is still held if stop finished early.
+        let has_staging = || {
+            std::fs::read_dir(root.join("artifacts"))
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("publication-"))
+        };
+        if stopped.is_ok() {
+            assert!(!has_staging());
+        }
+        drop(lock);
+        if stopped.is_err() {
+            stopping.await.unwrap();
+        }
+        assert!(root.join("finished").exists());
+        assert_eq!(store.state_tree()["cursor"]["done"], false);
+        assert!(!store.is_registered("artifact://branch/out").await);
+        assert!(!has_staging());
+    }
     #[tokio::test]
     async fn stop_joins_producer_before_publishing_terminal() {
         let _sandbox = crate::test_support::Sandbox::new();

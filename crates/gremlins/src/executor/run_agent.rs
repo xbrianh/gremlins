@@ -41,9 +41,16 @@ use rig_core::completion::Message;
 // Agent
 // ---------------------------------------------------------------------------
 
-fn pipeline_conversation_uri(loop_iter: &str, stage_path: &str) -> String {
+pub(super) fn pipeline_conversation_uri(loop_iter: &str, stage_path: &str) -> String {
     let key = serde_json::to_vec(&(loop_iter, stage_path)).expect("string tuple serializes");
-    let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    // Preserve existing recoverable checkpoint names; hash only names that
+    // would exceed the filesystem component limit (including `.json`).
+    let key: String = if key.len() <= (255 - ".json".len()) / 2 {
+        key.iter().map(|byte| format!("{byte:02x}")).collect()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("sha256-{:x}", Sha256::digest(key))
+    };
     format!("artifact://agent-conversation/{key}.json")
 }
 
@@ -640,7 +647,7 @@ pub(crate) async fn run_agent_with_client(
                 format!("agent exited with status {}", completed.exit_code),
             ));
         }
-        commit_agent(&prepared, local_registry.as_ref())
+        let produced_keys = commit_agent(&prepared, local_registry.as_ref())
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
 
@@ -657,6 +664,7 @@ pub(crate) async fn run_agent_with_client(
             .store_ref()
             .publish_stage_outputs_cancellable(
                 local_registry.as_ref(),
+                &produced_keys,
                 &crate::executor::state::progress::primitive_cursor_path(gremlin.state.store_ref()),
                 gremlin.cancel_token.clone(),
             )

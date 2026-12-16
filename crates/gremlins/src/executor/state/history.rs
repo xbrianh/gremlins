@@ -43,6 +43,11 @@ pub(super) fn append(
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn materialize(
     state_file: &Path,
     state: &mut Map<String, Value>,
@@ -50,6 +55,8 @@ pub(super) fn materialize(
     let Some(committed) = state.remove(CHECKPOINT) else {
         return Ok(());
     };
+    #[cfg(test)]
+    REPLAYS.set(REPLAYS.get() + 1);
     let committed = committed
         .as_u64()
         .ok_or_else(|| StateError::Other("invalid progress history checkpoint".into()))?;

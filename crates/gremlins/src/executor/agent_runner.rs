@@ -279,7 +279,8 @@ pub async fn prepare_agent(
 pub async fn commit_agent(
     prepared: &AgentPrepared,
     local_state: &dyn StateStore,
-) -> Result<(), AgentError> {
+) -> Result<Vec<String>, AgentError> {
+    let mut produced_keys = Vec::new();
     for (key, uri_str, optional) in &prepared.output_uris {
         let path = &prepared.output_paths[key];
         let produced = tokio::fs::metadata(path).await.is_ok();
@@ -291,6 +292,7 @@ pub async fn commit_agent(
                     name: prepared.name.clone(),
                     detail: e.to_string(),
                 })?;
+            produced_keys.push(uri_str.clone());
         } else if !*optional {
             return Err(AgentError::MissingArtifact {
                 name: prepared.name.clone(),
@@ -298,7 +300,7 @@ pub async fn commit_agent(
             });
         }
     }
-    Ok(())
+    Ok(produced_keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -825,7 +827,8 @@ mod tests {
             .await
             .unwrap();
         std::fs::write(&prepared.output_paths["a"], "content").unwrap();
-        commit_agent(&prepared, &store).await.unwrap();
+        let produced = commit_agent(&prepared, &store).await.unwrap();
+        assert_eq!(produced, ["artifact://a.md"]);
         assert!(store.is_registered("artifact://a.md").await);
         assert!(!store.is_registered("artifact://b.md").await);
     }

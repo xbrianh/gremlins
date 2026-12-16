@@ -216,10 +216,18 @@ pub struct Checkout {
 /// Implemented by [`FileSystemStateStore`] (the real filesystem-backed store).
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync + Debug {
+    /// Wait for blocking writes whose calling tasks may already have been aborted.
+    async fn drain_writers(&self) {}
+
     // --- state.json ---
 
     /// Lock-free snapshot of the full state tree.
     fn state_tree(&self) -> Map<String, Value>;
+
+    /// Snapshot for current-state reads, without replaying journaled provenance.
+    fn checkpoint_tree(&self) -> Map<String, Value> {
+        self.state_tree()
+    }
 
     /// Write `data` as `state.json` into the store's directory.
     fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
@@ -230,10 +238,11 @@ pub trait StateStore: Send + Sync + Debug {
     /// Complete a frame and advance its enclosing sequence position.
     fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>;
 
-    /// Publish a primitive's private registry and progress in one durable snapshot.
+    /// Publish a primitive's produced bindings and progress in one durable snapshot.
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,
+        produced_keys: &[String],
         cursor_path: &[String],
     ) -> Result<(), StateError>;
 
@@ -250,6 +259,7 @@ pub trait StateStore: Send + Sync + Debug {
     async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,
+        produced_keys: &[String],
         cursor_path: &[String],
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError> {
@@ -259,7 +269,8 @@ pub trait StateStore: Send + Sync + Debug {
         {
             return Err(StateError::Other("stage publication cancelled".into()));
         }
-        self.publish_stage_outputs(local, cursor_path).await
+        self.publish_stage_outputs(local, produced_keys, cursor_path)
+            .await
     }
 
     /// Merge resume fields under the state lock, optionally replacing the definition.
@@ -750,8 +761,41 @@ impl std::fmt::Debug for StateRoot {
 // FileSystemStateStore — filesystem-backed implementation
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Default)]
+struct BlockingWriters(Arc<tokio::sync::RwLock<()>>);
+
+type WriterLease = tokio::sync::oneshot::Sender<()>;
+
+fn check_writer(lease: &WriterLease) -> Result<(), StateError> {
+    if lease.is_closed() {
+        return Err(StateError::Other("state write cancelled".into()));
+    }
+    Ok(())
+}
+
+impl BlockingWriters {
+    async fn run<R: Send + 'static>(
+        &self,
+        write: impl FnOnce(&WriterLease) -> Result<R, StateError> + Send + 'static,
+    ) -> Result<R, StateError> {
+        // Register before spawning, including jobs still queued on the blocking pool.
+        let permit = self.0.clone().read_owned().await;
+        let (lease, owner) = tokio::sync::oneshot::channel();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            check_writer(&lease)?;
+            write(&lease)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?;
+        drop(owner);
+        result
+    }
+}
+
 #[derive(Debug)]
 pub struct FileSystemStateStore {
+    writers: BlockingWriters,
     root: StateRoot,
 }
 
@@ -784,6 +828,7 @@ impl FileSystemStateStore {
             std::fs::create_dir_all(state_dir.join("artifacts"))?;
             write_state(&state_dir, &initial)?;
             Ok(FileSystemStateStore {
+                writers: Default::default(),
                 root: StateRoot::Temp(temp),
             })
         } else {
@@ -792,6 +837,7 @@ impl FileSystemStateStore {
             std::fs::create_dir_all(state_dir.join("artifacts"))?;
             write_state(&state_dir, &initial)?;
             Ok(FileSystemStateStore {
+                writers: Default::default(),
                 root: StateRoot::Path(state_dir),
             })
         }
@@ -805,6 +851,7 @@ impl FileSystemStateStore {
         validate_gremlin_id_format(gremlin_id)?;
         let state_dir = latest_attempt_dir(gremlin_id)?;
         Ok(FileSystemStateStore {
+            writers: Default::default(),
             root: StateRoot::Path(state_dir),
         })
     }
@@ -813,6 +860,7 @@ impl FileSystemStateStore {
     /// state directory path, e.g. the CLI).
     pub fn from_path(state_dir: PathBuf) -> Self {
         FileSystemStateStore {
+            writers: Default::default(),
             root: StateRoot::Path(state_dir),
         }
     }
@@ -872,7 +920,7 @@ impl FileSystemStateStore {
                 HashMap::new()
             }
         };
-        progress::merge_outputs(&self.state_tree(), &mut registry);
+        progress::merge_outputs(&self.checkpoint_tree(), &mut registry);
         registry
     }
 
@@ -889,14 +937,16 @@ impl FileSystemStateStore {
     {
         let rp = self.registry_path();
         let state_file = self.state_file();
-        Ok(
-            tokio::task::spawn_blocking(move || -> Result<R, StateError> {
+        Ok(self
+            .writers
+            .run(move |lease| -> Result<R, StateError> {
                 if let Some(parent) = rp.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 // Match publication's lock order; no awaits while holding locks.
                 let _lock = acquire_lock(&rp)?;
                 let _state_lock = acquire_lock(&state_file)?;
+                check_writer(lease)?;
                 let mut data = match std::fs::read_to_string(&rp) {
                     Ok(content) => serde_json::from_str::<HashMap<String, String>>(&content)
                         .unwrap_or_else(|error| {
@@ -919,6 +969,7 @@ impl FileSystemStateStore {
                     .iter()
                     .map(|(key, value)| (key.clone(), Value::String(value.clone())))
                     .collect();
+                check_writer(lease)?;
                 durable_replace(&rp, &serde_json::to_vec(&data_map)?)?;
                 if let Some(outputs) = state
                     .get_mut("published_outputs")
@@ -937,8 +988,7 @@ impl FileSystemStateStore {
                 }
                 Ok(result)
             })
-            .await??,
-        )
+            .await?)
     }
 
     // --- artifact methods (inherent, also exposed via trait) ---
@@ -1107,7 +1157,7 @@ impl FileSystemStateStore {
             }
             Err(e) => Err(e),
         }?;
-        progress::merge_outputs(&self.state_tree(), &mut registry);
+        progress::merge_outputs(&self.checkpoint_tree(), &mut registry);
         Ok(registry)
     }
 
@@ -1251,6 +1301,7 @@ impl FileSystemStateStore {
         let artifact_dir = temp_dir.path().join("artifacts");
         tokio::fs::create_dir_all(&artifact_dir).await?;
         let new_store = FileSystemStateStore {
+            writers: self.writers.clone(),
             root: StateRoot::Path(temp_dir.path().to_path_buf()),
         };
         let mut allowed = HashSet::new();
@@ -1423,6 +1474,10 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
+    async fn drain_writers(&self) {
+        drop(self.writers.0.write().await);
+    }
+
     async fn publish_branch_outputs(
         &self,
         local: &dyn StateStore,
@@ -1443,19 +1498,25 @@ impl StateStore for FileSystemStateStore {
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,
+        produced_keys: &[String],
         cursor_path: &[String],
     ) -> Result<(), StateError> {
-        self.publish_stage_outputs_cancellable(local, cursor_path, None)
+        self.publish_stage_outputs_cancellable(local, produced_keys, cursor_path, None)
             .await
     }
 
     async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,
+        produced_keys: &[String],
         cursor_path: &[String],
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError> {
-        progress::publish(self, local, cursor_path, cancellation).await
+        progress::publish(self, local, produced_keys, cursor_path, cancellation).await
+    }
+
+    fn checkpoint_tree(&self) -> Map<String, Value> {
+        read_state_json(Some(&self.state_file()))
     }
 
     fn state_tree(&self) -> Map<String, Value> {
@@ -1815,7 +1876,8 @@ impl StateStore for FileSystemStateStore {
             if parent_ad.is_dir() {
                 copy_dir_sync(&parent_ad, &child_ad)?;
             }
-            let child_store = FileSystemStateStore {
+            let mut child_store = FileSystemStateStore {
+                writers: self.writers.clone(),
                 root: StateRoot::Temp(child_temp),
             };
             self.seed_fork_registry(&child_store, &child_ad, &parent_ad, false)
@@ -1825,6 +1887,7 @@ impl StateStore for FileSystemStateStore {
             initial.insert("progress_history_complete".into(), Value::Bool(true));
             initial.insert("progress_history".into(), Value::Array(Vec::new()));
             child_store.write_state(&initial)?;
+            child_store.writers = Default::default();
             Ok(Box::new(child_store))
         } else {
             let child_dir = attempt_dir_path(child_gremlin_id, 1);
@@ -1837,7 +1900,8 @@ impl StateStore for FileSystemStateStore {
             // Build the store directly: state.json is not written until after
             // the registry is seeded, so `open` (which requires a recorded id)
             // cannot resolve the directory yet.
-            let child_store = FileSystemStateStore {
+            let mut child_store = FileSystemStateStore {
+                writers: self.writers.clone(),
                 root: StateRoot::Path(child_dir),
             };
             self.seed_fork_registry(&child_store, &child_ad, &parent_ad, true)
@@ -1847,6 +1911,7 @@ impl StateStore for FileSystemStateStore {
             initial.insert("progress_history_complete".into(), Value::Bool(true));
             initial.insert("progress_history".into(), Value::Array(Vec::new()));
             child_store.write_state(&initial)?;
+            child_store.writers = Default::default();
             Ok(Box::new(child_store))
         }
     }
@@ -1971,6 +2036,7 @@ impl StateStore for FileSystemStateStore {
         let child_ad = tmp_dir.join("artifacts");
         tokio::fs::create_dir_all(&child_ad).await?;
         let child_store = FileSystemStateStore {
+            writers: self.writers.clone(),
             root: StateRoot::Path(tmp_dir.clone()),
         };
 
@@ -2085,6 +2151,7 @@ impl StateStore for FileSystemStateStore {
         tokio::fs::rename(&tmp_dir, &child_dir).await?;
 
         Ok(Box::new(FileSystemStateStore {
+            writers: Default::default(),
             root: StateRoot::Path(child_dir),
         }))
     }
@@ -2285,6 +2352,10 @@ impl Debug for ScopedFileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for ScopedFileSystemStateStore {
+    async fn drain_writers(&self) {
+        self.inner.drain_writers().await;
+    }
+
     // --- state methods: delegate to inner ---
 
     delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
@@ -2292,9 +2363,12 @@ impl StateStore for ScopedFileSystemStateStore {
     async fn publish_stage_outputs(
         &self,
         local: &dyn StateStore,
+        produced_keys: &[String],
         cursor_path: &[String],
     ) -> Result<(), StateError> {
-        self.inner.publish_stage_outputs(local, cursor_path).await
+        self.inner
+            .publish_stage_outputs(local, produced_keys, cursor_path)
+            .await
     }
     async fn publish_branch_outputs(
         &self,
@@ -2309,13 +2383,15 @@ impl StateStore for ScopedFileSystemStateStore {
     async fn publish_stage_outputs_cancellable(
         &self,
         local: &dyn StateStore,
+        produced_keys: &[String],
         cursor_path: &[String],
         cancellation: Option<CancellationToken>,
     ) -> Result<(), StateError> {
         self.inner
-            .publish_stage_outputs_cancellable(local, cursor_path, cancellation)
+            .publish_stage_outputs_cancellable(local, produced_keys, cursor_path, cancellation)
             .await
     }
+    delegate!(inner, fn checkpoint_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
     delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn publish_resume(&self, fields: &Map<String, Value>, definition: Option<&[u8]>) -> Result<(), String>);
@@ -2557,7 +2633,7 @@ impl StateData {
 
     pub fn get_field(&self, name: &str) -> Option<Value> {
         if projection::is_projected(name) {
-            projection::field(self.store.state_tree(), name).or_else(|| default_for(name))
+            projection::field(self.store.checkpoint_tree(), name).or_else(|| default_for(name))
         } else {
             self.store.get_field(name)
         }
@@ -2565,7 +2641,7 @@ impl StateData {
 
     pub fn read_field(&self, field: &str) -> Option<Value> {
         if projection::is_projected(field) {
-            projection::field(self.store.state_tree(), field)
+            projection::field(self.store.checkpoint_tree(), field)
         } else {
             self.store.read_field(field)
         }
@@ -3768,6 +3844,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routine_reads_skip_history_replay() {
+        let (tmp, _) = setup_registry();
+        let store = FileSystemStateStore::from_path(tmp.path().to_owned());
+        let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
+        let mut state = serde_json::json!({
+            "cursor":{"name":"current"},
+            "published_outputs":{"artifact://out":"binding"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        history::append(&store.state_file(), &mut state, &entry).unwrap();
+        store.write_state(&state).unwrap();
+
+        let before = history::REPLAYS.get();
+        assert_eq!(
+            store.read_registry_json().await["artifact://out"],
+            "binding"
+        );
+        assert_eq!(
+            store.read_registry_strict().await.unwrap()["artifact://out"],
+            "binding"
+        );
+        let data = StateData::from_store(None, Box::new(store));
+        assert_eq!(data.get_field("stage"), Some("current".into()));
+        assert_eq!(data.read_field("stage"), Some("current".into()));
+        assert_eq!(data.read_str("model_stage_path"), "current");
+        assert_eq!(history::REPLAYS.get(), before);
+        assert_eq!(
+            data.state_tree()["progress_history"],
+            serde_json::json!([entry])
+        );
+        assert_eq!(history::REPLAYS.get(), before + 1);
+    }
+
+    #[tokio::test]
     async fn missing_artifacts_uses_only_registered_files_without_writes() {
         let (tmp, artifacts) = setup_registry();
         let store = FileSystemStateStore::from_path(tmp.path().to_owned());
@@ -4590,6 +4702,7 @@ mod tests {
             async fn publish_stage_outputs(
                 &self,
                 _local: &dyn StateStore,
+                _produced_keys: &[String],
                 _cursor_path: &[String],
             ) -> Result<(), StateError> {
                 unreachable!("checkout stub does not execute stages")

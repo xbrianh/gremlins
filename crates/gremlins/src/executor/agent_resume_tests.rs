@@ -44,6 +44,29 @@ async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
 }
 
 #[tokio::test]
+async fn long_structural_paths_can_save_and_reload_checkpoints() {
+    let store = FileSystemStateStore::create("gr-agent-long", &Default::default(), true).unwrap();
+    let name = "a".repeat(40);
+    let path = format!("{name}/{name}/{name}");
+    let uri = pipeline_conversation_uri("1", &path);
+    store
+        .write_into_registry(
+            &Uri::parse(&uri).unwrap(),
+            &serde_json::to_string(&vec![Message::user("saved")]).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        pipeline_history(&store, &pipeline_conversation_uri("1", &path))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(uri, pipeline_conversation_uri("2", &path));
+    assert_ne!(uri, pipeline_conversation_uri("1", &(path + "b")));
+}
+
+#[tokio::test]
 async fn unsaved_agent_execution_starts_without_history() {
     let store =
         FileSystemStateStore::create("gr-agent-unsaved", &Default::default(), true).unwrap();

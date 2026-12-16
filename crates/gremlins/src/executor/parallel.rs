@@ -163,6 +163,60 @@ async fn seed_rewind_child(child: &mut Gremlin, seed: RewindSeed) -> Result<(), 
     Ok(())
 }
 
+// Before a fresh child's first stage, bootstrap is still pending. A stage
+// cursor here would incorrectly skip bootstrap on both launch and recovery.
+fn awaiting_first_stage(child: &Gremlin) -> bool {
+    let state = child.state.state_tree();
+    state.get("parallel_admitted") == Some(&serde_json::Value::Bool(true))
+        && state.get("progress_history_complete") == Some(&serde_json::Value::Bool(true))
+        && state
+            .get("progress_history")
+            .and_then(|v| v.as_array())
+            .is_some_and(Vec::is_empty)
+}
+
+fn propagate_selection(
+    child: &mut Gremlin,
+    selection: &crate::definition::ResolvedModelSelection,
+) -> Result<(), RunError> {
+    use std::io::Read;
+    let expected = child.state.state_tree();
+    let mut bytes = Vec::new();
+    child
+        .state
+        .open_blob("definition.json", BlobMode::Read)?
+        .read_to_end(&mut bytes)?;
+    let mut snapshot = crate::definition::r#static::yaml::parse_expanded_json(&bytes)
+        .map_err(|e| RunError::Message(e.to_string()))?;
+    let root = snapshot
+        .as_object_mut()
+        .ok_or_else(|| RunError::Message("invalid child definition snapshot".into()))?;
+    let resolved = serde_json::json!(selection);
+    if root.get("resolved_model_selection") == Some(&resolved) {
+        return Ok(());
+    }
+    root.insert("resolved_model_selection".into(), resolved);
+    root.insert(
+        "default_model".into(),
+        selection.default_model.clone().into(),
+    );
+    let bytes = serde_json::to_vec(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
+    crate::definition::StaticDefinition::from_expanded_bytes(&bytes, None, None)
+        .map_err(|e| RunError::Message(e.to_string()))?;
+    let fields = serde_json::json!({"model":selection.default_model,"model_override":selection.default_model,"model_selection_profile":null});
+    child
+        .state
+        .publish_resume_conditional(
+            &expected,
+            fields.as_object().unwrap(),
+            Some(&bytes),
+            &Default::default(),
+        )
+        .map_err(RunError::Message)?;
+    child.model_override = Some(selection.default_model.clone());
+    Ok(())
+}
+
 use identity::{child_id, resolve_try};
 
 /// Build a human-readable failure reason for a child that exited non-zero.
@@ -354,10 +408,26 @@ pub(crate) async fn run_parallel(
                         if completed || (child.is_finished() && child.exit_code() == Some(0)) {
                             return Ok(child);
                         }
-                        if child.state.read_field("cursor").is_none() {
+                        if child
+                            .state
+                            .store_ref()
+                            .recover_resume()
+                            .map_err(RunError::Message)?
+                        {
+                            child = Gremlin::from(&child_id)?;
+                        }
+                        let cursor = child.state.read_field("cursor");
+                        if cursor.is_none() && !awaiting_first_stage(&child) {
                             return Err(RunError::Message(format!(
                                 "child {child_id} has no resume cursor"
                             )));
+                        }
+                        if cursor.as_ref().is_none_or(|f| f["done"] != true) {
+                            if let Some(selection) =
+                                &gremlin.runtime_config.resolved_model_selection
+                            {
+                                propagate_selection(&mut child, selection)?;
+                            }
                         }
                         child.runtime_config.registry = Some(registry.clone());
                         // Fork snapshots need no external source path, but runtime
@@ -403,21 +473,6 @@ pub(crate) async fn run_parallel(
                         .await?;
                     let prefix =
                         stage_key(&gremlin.state.read_str("model_stage_prefix"), &usage_scope);
-                    child.state.patch(
-                        &[],
-                        &[
-                            (
-                                "model_stage_prefix".into(),
-                                serde_json::Value::String(prefix),
-                            ),
-                            (
-                                "parallel_loop_iter".into(),
-                                serde_json::Value::String(child.loop_iter.clone()),
-                            ),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    );
                     if let Err(error) = gremlin
                         .run_fork_cmds(
                             &child_id,
@@ -433,6 +488,16 @@ pub(crate) async fn run_parallel(
                         cleanup_child_workspace(&child_name, Some(child)).await;
                         return Err(error);
                     }
+                    let admission = serde_json::json!({
+                        "parallel_admitted": seed.is_none(),
+                        "model_stage_prefix": prefix,
+                        "parallel_loop_iter": child.loop_iter,
+                    });
+                    child
+                        .state
+                        .store_ref()
+                        .publish_resume(admission.as_object().unwrap(), None)
+                        .map_err(RunError::Message)?;
                     if let Some(seed) = seed {
                         if let Err(error) = seed_rewind_child(&mut child, seed).await {
                             child.state.write_terminal_state(1);

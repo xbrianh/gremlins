@@ -945,6 +945,7 @@ impl StateStore for LegacyStore {
     async fn publish_stage_outputs(
         &self,
         _local: &dyn StateStore,
+        _produced_keys: &[String],
         _cursor_path: &[String],
     ) -> Result<(), super::super::state::StateError> {
         unreachable!("legacy recovery must not publish stage outputs")

@@ -101,7 +101,7 @@ pub(crate) async fn run_exec(
         return Err(RunError::Cancelled);
     }
 
-    commit_exec(&prepared, local_registry.as_ref())
+    let produced_keys = commit_exec(&prepared, local_registry.as_ref())
         .await
         .map_err(|error| exec_commit_err(error, &prepared.name))?;
 
@@ -118,6 +118,7 @@ pub(crate) async fn run_exec(
         .store_ref()
         .publish_stage_outputs_cancellable(
             local_registry.as_ref(),
+            &produced_keys,
             &crate::executor::state::progress::primitive_cursor_path(gremlin.state.store_ref()),
             gremlin.cancel_token.clone(),
         )
