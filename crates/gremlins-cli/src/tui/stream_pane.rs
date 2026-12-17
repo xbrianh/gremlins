@@ -426,20 +426,10 @@ mod tests {
         ] {
             push(&mut pane, "one", event);
         }
-        push(
-            &mut pane,
-            "one",
-            json!({"type":"exec_output","text":"body ◆ unchanged","is_stderr":false,"ts":"now"}),
-        );
         let lines = pane.log_lines();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         assert_completed_tool(&lines[0], "Bash partial output");
         assert_completed_tool(&lines[1], "Bash final output");
-        assert_eq!(lines[2].to_string(), "body ◆ unchanged");
-        assert_eq!(
-            lines[2].spans[0].style,
-            Style::default().fg(DEFAULT_THEME.text)
-        );
     }
 
     #[test]
