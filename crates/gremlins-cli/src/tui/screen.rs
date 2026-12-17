@@ -3174,15 +3174,19 @@ mod tests {
             let combined = format!("{history}\n{visible}");
             let actual: Vec<_> = combined
                 .split_whitespace()
+                .map(|token| token.strip_prefix("**").unwrap_or(token))
                 .filter(|token| token.starts_with("word"))
                 .collect();
             assert_eq!(actual, expected, "{stage}:\n{combined}");
         };
         let mut words = Vec::new();
+        let mut answer = String::from("**");
+        live_area.push_response("**");
         for i in 0..100 {
             let word = format!("word{i:03}");
             let chunk = format!("{word} ");
             words.push(word);
+            answer.push_str(&chunk);
             live_area.push_response(&chunk);
             compose(&mut live_area, &app, None).unwrap();
         }
@@ -3207,25 +3211,23 @@ mod tests {
 
         for i in 100..110 {
             let word = format!("word{i:03}");
-            live_area.push_response(&format!("{word} "));
+            let chunk = if i == 100 {
+                format!("{word}** ")
+            } else {
+                format!("{word} ")
+            };
+            answer.push_str(&chunk);
+            live_area.push_response(&chunk);
             words.push(word);
             compose(&mut live_area, &app, None).unwrap();
             assert_words(&live_area, &words, "continued streaming");
         }
 
         words.push("word110".to_string());
-        live_area.reconcile_response(&words.join(" "));
+        answer.push_str("word110");
+        live_area.reconcile_response(&answer);
         compose(&mut live_area, &app, None).unwrap();
         assert_words(&live_area, &words, "authoritative full-text reconciliation");
-
-        // Widen rather than truncate the backend's existing history rows.
-        live_area.backend.resize(48, 8);
-        live_area.cols = 48;
-        live_area.curr = Buffer::empty(Rect::new(0, 0, 48, 8));
-        live_area.prev = Buffer::empty(Rect::new(0, 0, 48, 8));
-        live_area.invalidate();
-        compose(&mut live_area, &app, None).unwrap();
-        assert_words(&live_area, &words, "width change with intact words");
 
         live_area.push_reasoning_text("thinking\n");
         live_area.flush_reasoning();

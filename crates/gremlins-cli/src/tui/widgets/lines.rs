@@ -162,10 +162,10 @@ pub(super) fn strip_ansi(text: &str) -> String {
 /// line alignment are retained. Width zero or a zero row budget consumes nothing.
 ///
 /// The byte count addresses the concatenation of `Span::styled_graphemes`
-/// symbols (not terminal cells or raw input bytes). It includes wrap-discarded
-/// whitespace and overwide symbols before the suffix, so it can be reused after
-/// a width change with [`skip_rendered_prefix`]. Control-containing graphemes
-/// filtered by ratatui are not part of this rendered-text coordinate system.
+/// symbols (not terminal cells or raw input bytes). It counts displayed bytes
+/// up to the first retained grapheme after wrap-boundary whitespace is discarded,
+/// including discarded whitespace and overwide symbols before the suffix.
+/// Control-containing graphemes filtered by ratatui are not counted.
 /// Request fewer than the total rows to retain an uncommitted final row.
 pub(super) fn split_wrapped_line(
     line: &Line<'static>,
@@ -193,29 +193,6 @@ pub(super) fn split_wrapped_line(
         .collect();
     let suffix = symbols_to_line(line, &symbols, boundary..symbols.len());
     (prefix, suffix, consumed)
-}
-
-/// Remove a width-independent rendered-text byte prefix during a rebuild.
-///
-/// `bytes` should be a count returned by [`split_wrapped_line`] (or a sum of
-/// such counts on successive suffixes). A count inside a grapheme skips that
-/// entire grapheme, never slicing UTF-8 or a wide symbol; counts past the end
-/// return an empty styled line. Ratatui-filtered control graphemes are omitted.
-pub(super) fn skip_rendered_prefix(line: &Line<'static>, bytes: usize) -> Line<'static> {
-    let symbols = rendered_symbols(line);
-    let mut consumed = 0;
-    let start = symbols
-        .iter()
-        .position(|symbol| {
-            if consumed >= bytes {
-                true
-            } else {
-                consumed += symbol.text.len();
-                false
-            }
-        })
-        .unwrap_or(symbols.len());
-    symbols_to_line(line, &symbols, start..symbols.len())
 }
 
 struct RenderedSymbol<'a> {

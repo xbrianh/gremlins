@@ -489,26 +489,6 @@ fn take_overflow_drains_wrapped_head_lines_unconditionally() {
 }
 
 #[test]
-fn take_overflow_splits_a_tall_streaming_response_without_replaying_it() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.push_response("abcdefghijklmnopqrstuvwxyz");
-    LiveAreaWidget::finalize(&mut transcript, 10);
-
-    let overflow = transcript.take_overflow(1, 10, &input_ctx("", 0));
-    let text: String = overflow.iter().map(|line| line.to_string()).collect();
-    assert_eq!(text, "abcdefghijklmnopqr");
-    assert!(transcript
-        .take_overflow(1, 10, &input_ctx("", 0))
-        .is_empty());
-
-    transcript.push_response("!");
-    LiveAreaWidget::finalize(&mut transcript, 10);
-    assert!(transcript
-        .take_overflow(1, 10, &input_ctx("", 0))
-        .is_empty());
-}
-
-#[test]
 fn streaming_response_accumulates_across_frames() {
     let mut transcript = TranscriptWidget::new();
     transcript.submit_prompt("hi".to_string());
