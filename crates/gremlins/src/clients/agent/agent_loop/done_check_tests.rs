@@ -239,9 +239,14 @@ async fn always_retry_budget_zero_accepts_immediately_with_one_warning() {
 
 #[tokio::test]
 async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
+    use crate::events::{subscribe_run, LogLevel};
+    use crate::test_support::drain_events;
     use rig_core::completion::message::AssistantContent;
 
-    let mut fixture = LoopFixture::new();
+    let run_id = format!("saved-answer-{}", uuid::Uuid::new_v4());
+    let _debug = super::stream_log_tests::DebugRun::new(&run_id);
+    let (_subscription, mut rx) = subscribe_run(&run_id);
+    let mut fixture = LoopFixture::new().identified(&run_id);
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
     let mut definition = ChatDefinition::new(
         "chat".into(),
@@ -269,6 +274,26 @@ async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
     assert_eq!(run.exit_code, 0);
     assert_eq!(run.text_result.as_deref(), Some(answer));
     assert_eq!(run.summary.as_deref(), Some(summary));
+    let diagnostics: Vec<_> = drain_events(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event.kind() {
+            EventKind::LogLine { level, line } if line.starts_with("stream") => {
+                Some((*level, line.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for (turn, (level, line)) in diagnostics.iter().enumerate() {
+        assert_eq!(*level, LogLevel::Debug);
+        assert!(line.starts_with(&format!("stream: turn={turn} ")), "{line}");
+    }
+    assert!(diagnostics[0]
+        .1
+        .contains(&format!(" text_len={} ", answer.chars().count())));
+    assert!(diagnostics[0].1.contains(" tool_calls=[] "));
+    assert!(diagnostics[1].1.contains(" text_len=0 "));
+    assert!(diagnostics[1].1.contains(" tool_calls=[Done] "));
     fixture.assert_request_count(2, "saved answer satisfies the generated chat check");
     fixture.assert_request_text(1, "Your previous answer is saved. Do not repeat it.");
 

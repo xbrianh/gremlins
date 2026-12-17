@@ -213,16 +213,20 @@ impl LoopState {
         self.saved_answer = None;
     }
 
+    pub(super) fn confirms_saved_answer(&self, text: &str, calls: &[ToolCall]) -> bool {
+        self.saved_answer.is_some()
+            && text.trim().is_empty()
+            && calls.len() == 1
+            && tools::is_completion(calls[0].function.name.as_str())
+    }
+
     pub(super) fn take_confirmable_answer(
         &mut self,
         text: &str,
         calls: &[ToolCall],
     ) -> Option<String> {
-        self.saved_answer.take().filter(|_| {
-            text.trim().is_empty()
-                && calls.len() == 1
-                && tools::is_completion(calls[0].function.name.as_str())
-        })
+        let eligible = self.confirms_saved_answer(text, calls);
+        self.saved_answer.take().filter(|_| eligible)
     }
 
     fn hook_emit(&self, level: crate::events::LogLevel, msg: &str) {

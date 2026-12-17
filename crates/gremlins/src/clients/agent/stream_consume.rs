@@ -115,8 +115,14 @@ pub(super) async fn consume_stream_events(
             }
             Ok(None) => {
                 let partial = response.partial();
-                let diagnostics =
-                    stream_diagnostics(state.turn_num, &text, &reasoning, &tool_calls, &partial);
+                let diagnostics = stream_diagnostics(
+                    state.turn_num,
+                    &text,
+                    &reasoning,
+                    &tool_calls,
+                    &partial,
+                    state.confirms_saved_answer(&text, &tool_calls),
+                );
                 diagnostics.report(
                     &partial.raw,
                     || state.hook_debug_enabled(),

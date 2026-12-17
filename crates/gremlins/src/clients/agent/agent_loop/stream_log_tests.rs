@@ -8,10 +8,10 @@ use crate::events::{
 use crate::test_support::drain_events;
 use rig_core::test_utils::MockStreamEvent;
 
-struct DebugRun(String);
+pub(super) struct DebugRun(String);
 
 impl DebugRun {
-    fn new(run: &str) -> Self {
+    pub(super) fn new(run: &str) -> Self {
         set_run_log_level(run, RunLogLevel::Debug);
         Self(run.to_owned())
     }
