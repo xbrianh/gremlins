@@ -84,7 +84,9 @@ mod query_tests {
         let persisted = GremlinView::from(id).unwrap().status_view();
         assert_eq!(persisted.status, "succeeded");
         assert_eq!(persisted.exit_code(), Some(0));
-        registry.handle_run_finished(id.to_owned(), 0, false).await;
+        registry
+            .handle_run_finished(id.to_owned(), 0, false, false)
+            .await;
         let resolved = state_view_for_id(id, &registry).await.unwrap();
         assert_eq!(resolved.status, "done");
     }
@@ -119,7 +121,9 @@ mod query_tests {
             state::contracts::StateStore::state_tree(&store)["status"],
             "running"
         );
-        registry.handle_run_finished(id.to_owned(), 0, false).await;
+        registry
+            .handle_run_finished(id.to_owned(), 0, false, false)
+            .await;
     }
 }
 

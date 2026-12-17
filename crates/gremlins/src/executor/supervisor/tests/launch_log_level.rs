@@ -38,12 +38,13 @@ async fn launch_rejects_failed_options_write_before_registration() {
     let lock = dir.join("state.json.lock");
     std::fs::remove_file(&lock).unwrap();
     std::fs::create_dir(lock).unwrap();
-    let response = launch_initialized(
+    let response = launch_initialized_with_outcome(
         &registry,
         gremlin,
         "test",
         "test".into(),
         Some(RunLogLevel::Debug),
+        None,
     )
     .await;
     assert_eq!(response["type"], "error", "{response}");

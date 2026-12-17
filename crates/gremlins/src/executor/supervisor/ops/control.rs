@@ -215,25 +215,6 @@ async fn handle_launch_inner(
     .await
 }
 
-#[cfg(test)]
-async fn launch_initialized(
-    registry: &Arc<RunRegistry>,
-    gremlin: Gremlin,
-    definition_name: &str,
-    launch_cmd: String,
-    log_level: Option<RunLogLevel>,
-) -> Value {
-    launch_initialized_with_outcome(
-        registry,
-        gremlin,
-        definition_name,
-        launch_cmd,
-        log_level,
-        None,
-    )
-    .await
-}
-
 async fn launch_initialized_with_outcome(
     registry: &Arc<RunRegistry>,
     gremlin: Gremlin,

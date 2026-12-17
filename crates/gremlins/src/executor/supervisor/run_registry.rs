@@ -684,18 +684,7 @@ impl RunRegistry {
 
     /// Drain logs and persist terminal state before removing the run, then
     /// publish completion and check idle shutdown.
-    #[cfg(test)]
     pub(super) async fn handle_run_finished(
-        self: &Arc<Self>,
-        id: String,
-        result: i32,
-        notify_shutdown: bool,
-    ) {
-        self.handle_run_finished_inner(id, result, notify_shutdown, false)
-            .await;
-    }
-
-    async fn handle_run_finished_inner(
         self: &Arc<Self>,
         id: String,
         result: i32,
@@ -877,7 +866,7 @@ fn spawn_run_task(
             }
             if !aborted.load(Ordering::Relaxed) {
                 registry
-                    .handle_run_finished_inner(id, result, notify_shutdown, run_bailed)
+                    .handle_run_finished(id, result, notify_shutdown, run_bailed)
                     .await;
             }
         });
@@ -1068,7 +1057,7 @@ mod lifecycle_event_tests {
                 .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
                 .await;
             registry
-                .handle_run_finished(id.clone(), result, false)
+                .handle_run_finished(id.clone(), result, false, false)
                 .await;
 
             drop(subscription);
