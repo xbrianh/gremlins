@@ -1011,17 +1011,20 @@ impl TranscriptWidget {
             }
         }
         // Once older FIFO lines have drained, commit complete wrapped rows
-        // of a tall final line. The newest (possibly incomplete) row stays live.
-        if fifo_rows > 0 && inner > 0 && self.scrollable.len() == 1 {
+        // of a tall final response line. The newest (possibly incomplete) row stays live.
+        if fifo_rows > 0
+            && inner > 0
+            && self.scrollable.len() == 1
+            && self.response_start == Some(0)
+            && !self.response_gap
+        {
             let line = &self.scrollable.visible_lines()[0];
             let prefix_rows = line_wrapped_height(line, inner).saturating_sub(fifo_rows as usize);
             if prefix_rows > 0 {
                 let (prefix, tail, bytes) = split_wrapped_line(line, inner, prefix_rows);
                 self.scrollable.remove(0);
                 self.scrollable.push(tail);
-                if self.response_start == Some(0) && !self.response_gap {
-                    self.response.add_drained_prefix(bytes);
-                }
+                self.response.add_drained_prefix(bytes);
                 overflow_lines.extend(prefix);
             }
         }
