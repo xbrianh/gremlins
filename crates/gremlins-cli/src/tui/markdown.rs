@@ -192,16 +192,16 @@ impl MappedLine {
     }
 }
 
-/// Span assembly carries compact byte runs alongside the styled payload.
+/// Span assembly optionally carries source runs for response reflow.
 #[derive(Default)]
-struct Assembly {
+struct Assembly<const MAPPED: bool> {
     spans: Vec<Span<'static>>,
     runs: Vec<SourceRun>,
     len: usize,
     anchor: usize,
 }
 
-impl Assembly {
+impl<const MAPPED: bool> Assembly<MAPPED> {
     fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
@@ -209,6 +209,10 @@ impl Assembly {
         self.spans.iter()
     }
     fn push(&mut self, span: Span<'static>) {
+        if !MAPPED {
+            self.spans.push(span);
+            return;
+        }
         let len = span.content.len();
         let offset = self
             .runs
@@ -225,12 +229,16 @@ impl Assembly {
         self.spans.push(span);
     }
     fn pop(&mut self) {
+        if !MAPPED {
+            self.spans.pop();
+            return;
+        }
         if let Some(span) = self.spans.pop() {
             self.len -= span.content.len();
             self.runs.retain(|r| r.bytes.start < self.len);
         }
     }
-    fn append(&mut self, other: Assembly) {
+    fn append(&mut self, other: Self) {
         self.runs.extend(other.runs.into_iter().map(|mut r| {
             r.bytes = r.bytes.start + self.len..r.bytes.end + self.len;
             r
@@ -267,6 +275,10 @@ impl Assembly {
             .collect()
     }
     fn payload(&mut self, span: Span<'static>, source: Range<usize>, markdown: &str) {
+        if !MAPPED {
+            self.spans.push(span);
+            return;
+        }
         let text = span.content.as_ref();
         let raw = &markdown[source.clone()];
         if let Some(at) = raw.find(text) {
@@ -334,7 +346,7 @@ const OPTIONS: Options = Options::ENABLE_TABLES
 /// `rule_width` is the display width available for thematic breaks.
 /// Callers pass the transcript's content width (usually `width - 1` for
 /// the one-cell margin).
-#[cfg(test)]
+#[allow(dead_code)] // Available to callers that do not preserve prompt newlines.
 pub fn render(markdown: &str, base: Style, rule_width: u16) -> Vec<Line<'static>> {
     render_with(markdown, base, rule_width, false)
 }
@@ -362,23 +374,23 @@ fn render_with(
     rule_width: u16,
     soft_break_hard: bool,
 ) -> Vec<Line<'static>> {
-    render_mapped(markdown, base, rule_width, soft_break_hard)
+    render_lines::<false>(markdown, base, rule_width, soft_break_hard)
         .into_iter()
         .map(|mapped| mapped.line)
         .collect()
 }
 
 pub(super) fn render_response(markdown: &str, base: Style, rule_width: u16) -> Vec<MappedLine> {
-    render_mapped(markdown, base, rule_width, false)
+    render_lines::<true>(markdown, base, rule_width, false)
 }
 
-fn render_mapped(
+fn render_lines<const MAPPED: bool>(
     markdown: &str,
     base: Style,
     rule_width: u16,
     soft_break_hard: bool,
 ) -> Vec<MappedLine> {
-    let mut renderer = Renderer {
+    let mut renderer = Renderer::<MAPPED> {
         markdown,
         source: 0..0,
         base,
@@ -399,7 +411,7 @@ fn render_mapped(
     renderer.lines
 }
 
-struct Renderer<'a> {
+struct Renderer<'a, const MAPPED: bool> {
     markdown: &'a str,
     source: Range<usize>,
     base: Style,
@@ -410,16 +422,16 @@ struct Renderer<'a> {
     soft_break_hard: bool,
     lines: Vec<MappedLine>,
     /// Spans accumulated for the current logical line.
-    current: Assembly,
+    current: Assembly<MAPPED>,
     /// Stack of active inline styles (innermost last).
     style_stack: Vec<Style>,
     /// Stack of list item prefixes (bullet/number), innermost last.
     list_stack: Vec<ListItem>,
     /// Active table column state.
-    table: Option<TableState>,
+    table: Option<TableState<MAPPED>>,
     /// Active code-block buffering state (language + raw text), if inside
     /// a code block.
-    code_block: Option<CodeBlock>,
+    code_block: Option<CodeBlock<MAPPED>>,
     /// Depth of nested blockquotes (drives the `║ ` line prefix).
     quote_depth: usize,
     /// The level of the heading currently being accumulated, if any.
@@ -439,7 +451,7 @@ enum BlockKind {
 }
 
 /// State for a code block currently being buffered.
-struct CodeBlock {
+struct CodeBlock<const MAPPED: bool> {
     /// Fenced blocks get a gutter; indented blocks keep their plain look.
     is_fenced: bool,
     /// The fenced language identifier, if any. `None` for indented blocks
@@ -447,7 +459,7 @@ struct CodeBlock {
     language: Option<String>,
     /// Raw text chunks accumulated while inside the block.
     text: String,
-    payload: Assembly,
+    payload: Assembly<MAPPED>,
 }
 
 /// State for the current list nesting level.
@@ -463,24 +475,30 @@ struct ListItem {
 }
 
 /// State for rendering a table.
-struct TableState {
+struct TableState<const MAPPED: bool> {
     /// Column alignments.
     alignments: Vec<Alignment>,
     /// Buffered rows (each cell is a styled span list).
-    rows: Vec<Vec<Assembly>>,
+    rows: Vec<Vec<Assembly<MAPPED>>>,
     /// Cells accumulated for the row currently being parsed.
-    current_row: Vec<Assembly>,
+    current_row: Vec<Assembly<MAPPED>>,
     /// Whether the table has a header row (i.e. a `|---|` separator).
     has_header: bool,
 }
 
-impl Renderer<'_> {
+impl<const MAPPED: bool> Renderer<'_, MAPPED> {
     fn run(&mut self, markdown: &str) {
         let parser = Parser::new_ext(markdown, OPTIONS);
-        for (event, source) in parser.into_offset_iter() {
-            self.current.anchor = source.start;
-            self.source = source;
-            self.handle(event);
+        if MAPPED {
+            for (event, source) in parser.into_offset_iter() {
+                self.current.anchor = source.start;
+                self.source = source;
+                self.handle(event);
+            }
+        } else {
+            for event in parser {
+                self.handle(event);
+            }
         }
     }
 
@@ -765,7 +783,7 @@ impl Renderer<'_> {
     fn rule(&mut self) {
         self.blank_line_before_block(BlockKind::Other);
         self.flush_line();
-        let mut rule = Assembly {
+        let mut rule = Assembly::<MAPPED> {
             anchor: self.source.start,
             ..Assembly::default()
         };
@@ -825,7 +843,7 @@ impl Renderer<'_> {
             _ => return,
         };
         let style = self.heading_style(level);
-        let mut spans = Assembly {
+        let mut spans = Assembly::<MAPPED> {
             anchor: self
                 .current
                 .runs
@@ -887,8 +905,11 @@ impl Renderer<'_> {
             _ => false,
         };
         if insert {
-            self.lines
-                .push(MappedLine::literal(Line::from(""), self.source.start));
+            self.lines.push(if MAPPED {
+                MappedLine::literal(Line::from(""), self.source.start)
+            } else {
+                Assembly::<MAPPED>::default().mapped()
+            });
         }
         self.last_block = Some(current);
     }
@@ -917,16 +938,18 @@ impl Renderer<'_> {
     fn code_block_text(&mut self, text: &str) {
         if let Some(block) = &mut self.code_block {
             block.text.push_str(text);
-            block.payload.payload(
-                Span::raw(text.to_string()),
-                self.source.clone(),
-                self.markdown,
-            );
+            if MAPPED {
+                block.payload.payload(
+                    Span::raw(text.to_string()),
+                    self.source.clone(),
+                    self.markdown,
+                );
+            }
         }
     }
 
     /// Flush a completed code block into styled lines.
-    fn flush_code_block(&mut self, block: Option<CodeBlock>) {
+    fn flush_code_block(&mut self, block: Option<CodeBlock<MAPPED>>) {
         let Some(block) = block else {
             return;
         };
@@ -963,7 +986,7 @@ impl Renderer<'_> {
                 },
                 |r| r.source.start,
             );
-            let mut spans = Assembly {
+            let mut spans = Assembly::<MAPPED> {
                 anchor,
                 ..Assembly::default()
             };
@@ -984,7 +1007,7 @@ impl Renderer<'_> {
                 len: line.len(),
                 anchor,
             });
-            if spans.runs.is_empty() {
+            if MAPPED && spans.runs.is_empty() {
                 spans.runs.push(SourceRun {
                     bytes: 0..0,
                     source: anchor..anchor,
@@ -1030,7 +1053,7 @@ impl Renderer<'_> {
         for (ri, row) in table.rows.into_iter().enumerate() {
             let is_header = table.has_header && ri == 0;
             let row_len = row.len();
-            let mut spans = Assembly::default();
+            let mut spans = Assembly::<MAPPED>::default();
             for (i, mut cell) in row.into_iter().enumerate() {
                 spans.anchor = cell
                     .runs
