@@ -684,32 +684,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
             .any(|cells| cells == ["1,000", "36", "5", "26%", "-", "4", "$0.2500"]),
         "{rows:?}"
     );
-    let mut ls_rows = vec![crate::ls_row(listing)];
-    assert_eq!(
-        &ls_rows[0][6..],
-        ["1,000", "36", "5", "26%", "-", "4", "$0.2500"]
-    );
-    let ls = crate::display::render_table(
-        &crate::LIST_HEADERS,
-        &mut ls_rows,
-        None,
-        crate::display::FinalColumn::Verbatim,
-    )
-    .collect::<Vec<_>>();
-    assert!(ls[0].contains("NEW"), "{ls:?}");
-    assert!(ls[0].contains("TURNS"), "{ls:?}");
-    for (header, value) in [
-        ("TOKENS IN", "1,000"),
-        ("TOKENS OUT", "36"),
-        ("REASONING", "5"),
-        ("Cached input %", "26%"),
-        ("NEW", "-"),
-        ("TURNS", "4"),
-        ("COST", "$0.2500"),
-    ] {
-        let column = ls[0].find(header).unwrap();
-        assert_eq!(&ls[1][column..column + value.len()], value, "{ls:?}");
-    }
+    let ls = crate::ls_row(listing, chrono::Utc::now());
+    assert_eq!(&ls[6..13], ["-", "36", "5", "26%", "1k", "4", "$0.2500"]);
 }
 
 #[test]

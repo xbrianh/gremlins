@@ -243,54 +243,101 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
         root.path(),
         "gr-local-fixture",
         json!({
+            "started_at": "2026-01-01T10:00:00Z",
+            "ended_at": "2026-01-01T10:01:34Z",
             "metadata": {"cli": {"launch_cmd": "gremlins launch fixture"}},
-            "token_usage": {"prompt_tokens": 123, "completion_tokens": 45, "reasoning_tokens": 6, "cached_input_tokens": 0, "cache_creation_input_tokens": 7, "turns": 8},
+            "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3},
             "total_cost_usd": 1.25
         }),
     );
     fixture(
         root.path(),
         "gr-other-fixture",
-        json!({"project_root": other}),
+        json!({"project_root": other, "started_at": "2026-01-01T09:00:00Z"}),
+    );
+    fixture(
+        root.path(),
+        "gr-missing-writes",
+        json!({
+            "started_at": "2026-01-01T11:00:00Z",
+            "token_usage": {"prompt_tokens": 60000, "cached_input_tokens": 40000}
+        }),
+    );
+    fixture(
+        root.path(),
+        "gr-zero-fixture",
+        json!({
+            "started_at": "2026-01-01T08:00:00Z",
+            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0},
+            "total_cost_usd": 0.0
+        }),
     );
     let closed = fixture(root.path(), "gr-closed-fixture", json!({}));
     fs::write(closed.join("closed"), "").unwrap();
     let all = success(cli(root.path(), &["ls"]));
-    let header = all.lines().next().unwrap();
-    for column in [
-        "ID",
-        "STATUS",
-        "STAGE",
-        "DATE",
-        "PROJECT",
-        "LAUNCH",
-        "TOKENS IN",
-        "TOKENS OUT",
-        "REASONING",
-        "Cached input %",
-        "NEW",
-        "TURNS",
-        "COST",
-    ] {
-        assert!(header.contains(column), "missing {column}: {header}");
+    fn cells(line: &str) -> Vec<&str> {
+        line.split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .collect()
     }
-    assert!(all.contains("gr-local-fixture"));
-    assert!(all.contains("gr-other-fixture"));
+    assert_eq!(
+        cells(all.lines().next().unwrap()),
+        [
+            "ID", "STATUS", "STAGE", "DATE", "PROJECT", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻", "$",
+            "LAUNCH"
+        ]
+    );
+    let rows: Vec<_> = all.lines().skip(1).map(cells).collect();
+    assert_eq!(
+        rows.iter().map(|row| row[0]).collect::<Vec<_>>(),
+        [
+            "gr-zero-fixture",
+            "gr-other-fixture",
+            "gr-local-fixture",
+            "gr-missing-writes"
+        ]
+    );
+    assert_eq!(rows[1][4], "other");
     assert!(!all.contains("gr-closed-fixture"));
     let here = success(cli(root.path(), &["ls", "--here"]));
     assert!(!here.contains("gr-other-fixture"));
     assert!(!here.contains("gr-closed-fixture"));
-    let row = here
-        .lines()
-        .find(|line| line.contains("gr-local-fixture"))
-        .unwrap();
-    assert!(row.contains("gremlins launch fixture"), "{row}");
-    for cell in ["123", "45", "6", "7", "8", "$1.2500"] {
-        assert!(
-            row.split_whitespace().any(|part| part == cell),
-            "missing {cell}: {row}"
-        );
-    }
+    let rows: Vec<_> = here.lines().skip(1).map(cells).collect();
+    assert_eq!(
+        rows.iter().map(|row| row[0]).collect::<Vec<_>>(),
+        ["gr-zero-fixture", "gr-local-fixture", "gr-missing-writes"]
+    );
+    let project = root.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        rows[1],
+        [
+            "gr-local-fixture",
+            "done",
+            "produce",
+            "2026-01-01T10:00:00Z",
+            project,
+            "1m34s",
+            "10k",
+            "2k",
+            "500",
+            "67%",
+            "60k",
+            "3",
+            "$1.2500",
+            "gremlins launch fixture"
+        ]
+    );
+    assert_eq!(rows[0][4], project);
+    assert_eq!(
+        &rows[0][5..13],
+        ["-", "0", "0", "0", "-", "0", "0", "$0.0000"]
+    );
+    assert_eq!(rows[2][4], project);
+    assert_eq!(
+        &rows[2][5..13],
+        ["-", "-", "-", "-", "67%", "60k", "-", "-"]
+    );
 }
 
 #[test]

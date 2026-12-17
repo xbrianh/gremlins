@@ -4,7 +4,6 @@
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub(crate) const LAUNCH_COL: usize = 5;
 pub(crate) const COL_GAP: usize = 2;
 
 #[derive(Clone, Copy)]
@@ -21,7 +20,9 @@ pub(crate) fn render_table<'a>(
     final_column: FinalColumn,
 ) -> impl Iterator<Item = String> + 'a {
     let mut widths = compute_display_widths(headers, rows);
-    clamp_launch_column(&mut widths, rows, LAUNCH_COL, COL_GAP, term_width);
+    if headers.last() == Some(&"LAUNCH") {
+        clamp_launch_column(&mut widths, rows, headers.len() - 1, COL_GAP, term_width);
+    }
     let gap = " ".repeat(COL_GAP);
     let last = widths.len().saturating_sub(1);
     let render_row = move |cells: Vec<&str>| {
@@ -29,10 +30,17 @@ pub(crate) fn render_table<'a>(
             .iter()
             .enumerate()
             .map(|(i, cell)| {
-                if i == last && matches!(final_column, FinalColumn::Verbatim) {
+                let width = widths.get(i).copied().unwrap_or(0);
+                if matches!(
+                    headers.get(i).copied(),
+                    Some("◷" | "↑" | "↓" | "∴" | "%" | "Σ↑" | "↻" | "$")
+                ) {
+                    let padding = width.saturating_sub(UnicodeWidthStr::width(*cell));
+                    format!("{}{cell}", " ".repeat(padding))
+                } else if i == last && matches!(final_column, FinalColumn::Verbatim) {
                     (*cell).to_owned()
                 } else {
-                    pad_to_display_width(cell, widths.get(i).copied().unwrap_or(0))
+                    pad_to_display_width(cell, width)
                 }
             })
             .collect::<Vec<_>>()
@@ -180,12 +188,7 @@ pub(crate) fn clamp_launch_column(
     let without_launch = total.saturating_sub(widths[launch_col]);
     let available = term_cols.saturating_sub(without_launch);
 
-    // Respect the soft floor when there is room; shrink further when the
-    // terminal is too narrow. When even a single-cell ellipsis won't fit,
-    // empty the column entirely so the table never wraps.
     if available >= ELLIPSIS_DISPLAY_WIDTH {
-        // Soft floor: use full available width (never force min_launch_width
-        // to exceed terminal constraints).
         let launch_display = available;
 
         let mut max_display = 0usize;
@@ -229,14 +232,34 @@ mod tests {
 
     #[test]
     fn renderer_aligns_unicode_and_pads_final_column() {
+        let headers = ["ID", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻", "$", "END"];
         let mut rows = vec![
-            vec!["界".into(), "x".into()],
-            vec!["a".into(), "long".into()],
+            ["界", "1", "22", "3", "44", "5", "66", "7", "界", "x"]
+                .map(String::from)
+                .to_vec(),
+            ["a", "222", "3", "444", "5", "666", "7", "888", "1", "long"]
+                .map(String::from)
+                .to_vec(),
         ];
         assert_eq!(
-            render_table(&["ID", "END"], &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
-            vec!["ID  END ", "界  x   ", "a   long"]
+            render_table(&headers, &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
+            vec![
+                ["ID", "  ◷", " ↑", "  ↓", " ∴", "  %", "Σ↑", "  ↻", " $", "END "].join("  "),
+                ["界", "  1", "22", "  3", "44", "  5", "66", "  7", "界", "x   "].join("  "),
+                ["a ", "222", " 3", "444", " 5", "666", " 7", "888", " 1", "long"].join("  "),
+            ]
         );
+    }
+
+    #[test]
+    fn renderer_right_aligns_final_metric_for_both_padding_policies() {
+        for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
+            let mut rows = vec![vec!["1".into()], vec!["222".into()]];
+            assert_eq!(
+                render_table(&["$"], &mut rows, None, policy).collect::<Vec<_>>(),
+                vec!["  $", "  1", "222"]
+            );
+        }
     }
 
     #[test]
@@ -249,38 +272,71 @@ mod tests {
 
     #[test]
     fn renderer_clamps_launch_and_preserves_other_columns() {
-        let headers = ["A", "B", "C", "D", "E", "LAUNCH", "Z"];
-        let mut rows = vec![vec![
-            "a".into(),
-            "b".into(),
-            "c".into(),
-            "d".into(),
-            "e".into(),
-            "abcdefghi".into(),
-            "z".into(),
-        ]];
-        assert_eq!(
-            render_table(&headers, &mut rows, Some(25), FinalColumn::Pad).collect::<Vec<_>>(),
-            vec!["A  B  C  D  E  LAUNCH   Z", "a  b  c  d  e  abcdef…  z"]
-        );
-        assert_eq!(rows[0][LAUNCH_COL], "abcdef…");
+        let headers = ["ID", "↑", "$", "LAUNCH"];
+        for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
+            let mut rows = vec![
+                ["界", "1", "222", "界界界界界界 --flag"]
+                    .map(String::from)
+                    .to_vec(),
+                ["a", "333", "4", "short"].map(String::from).to_vec(),
+            ];
+            let lines = render_table(&headers, &mut rows, Some(21), policy).collect::<Vec<_>>();
+            let suffix = if matches!(policy, FinalColumn::Pad) {
+                "  "
+            } else {
+                ""
+            };
+            assert_eq!(
+                lines,
+                vec![
+                    format!(
+                        "ID    ↑    $  LAUNCH{pad}",
+                        pad = if matches!(policy, FinalColumn::Pad) {
+                            " "
+                        } else {
+                            ""
+                        }
+                    ),
+                    "界    1  222  界界界…".to_owned(),
+                    format!("a   333    4  short{suffix}"),
+                ]
+            );
+            assert!(lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 21));
+            assert_eq!(rows[0][3], "界界界…");
+            assert_eq!(&rows[0][..3], &["界", "1", "222"]);
+        }
     }
 
     #[test]
     fn renderer_does_not_clamp_without_terminal_width() {
-        let headers = ["A", "B", "C", "D", "E", "LAUNCH"];
-        let mut rows = vec![vec![
-            "a".into(),
-            "b".into(),
-            "c".into(),
-            "d".into(),
-            "e".into(),
-            "abcdefghi".into(),
-        ]];
-        assert_eq!(
-            render_table(&headers, &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
-            vec!["A  B  C  D  E  LAUNCH   ", "a  b  c  d  e  abcdefghi"]
-        );
+        let headers = ["ID", "↑", "$", "LAUNCH"];
+        for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
+            let mut rows = vec![
+                ["界", "1", "222", "界界界界界界 --flag"]
+                    .map(String::from)
+                    .to_vec(),
+                ["a", "333", "4", "short"].map(String::from).to_vec(),
+            ];
+            let original = rows.clone();
+            let pad = matches!(policy, FinalColumn::Pad);
+            assert_eq!(
+                render_table(&headers, &mut rows, None, policy).collect::<Vec<_>>(),
+                vec![
+                    format!(
+                        "ID    ↑    $  LAUNCH{}",
+                        if pad { " ".repeat(13) } else { String::new() }
+                    ),
+                    "界    1  222  界界界界界界 --flag".to_owned(),
+                    format!(
+                        "a   333    4  short{}",
+                        if pad { " ".repeat(14) } else { String::new() }
+                    ),
+                ]
+            );
+            assert_eq!(rows, original);
+        }
     }
 
     // ── pad_to_display_width ──
@@ -326,39 +382,18 @@ mod tests {
     #[test]
     fn min_launch_from_definition_prefixes() {
         let rows = vec![
-            vec![
-                "a".into(),
-                "b".into(),
-                "c".into(),
-                "d".into(),
-                "e".into(),
-                "short-name --flag".into(),
-            ],
-            vec![
-                "a".into(),
-                "b".into(),
-                "c".into(),
-                "d".into(),
-                "e".into(),
-                "very-long-definition-name --verbose --flag value".into(),
-            ],
+            vec!["short-name --flag".into()],
+            vec!["very-long-definition-name --verbose --flag value".into()],
         ];
-        let min = compute_min_launch_width_from_rows(&rows, 5);
+        let min = compute_min_launch_width_from_rows(&rows, 0);
         // "very-long-definition-name" = 25 + 1 ellipsis = 26
         assert_eq!(min, Some(26));
     }
 
     #[test]
     fn min_launch_returns_none_for_empty_launch_col() {
-        let rows = vec![vec![
-            "a".into(),
-            "b".into(),
-            "c".into(),
-            "d".into(),
-            "e".into(),
-            "".into(),
-        ]];
-        assert_eq!(compute_min_launch_width_from_rows(&rows, 5), None);
+        let rows = vec![vec![String::new()]];
+        assert_eq!(compute_min_launch_width_from_rows(&rows, 0), None);
     }
 
     // ── truncate_to_width ──
@@ -408,92 +443,35 @@ mod tests {
     // ── clamp_launch_column ──
 
     #[test]
-    fn clamp_soft_floor_falls_below_min() {
-        // Other columns alone consume nearly all of the terminal.
-        let mut widths = vec![4, 6, 5, 4, 7, 60, 10];
-        let mut rows = vec![vec![
-            "id1".into(),
-            "done".into(),
-            "chat".into(),
-            "date".into(),
-            "/p".into(),
-            "some-launch-command --flag".into(),
-            "1,000".into(),
-        ]];
-        // Total = 96 + 12 gap = 108. At 50 cols, without_launch = 48.
-        // Available = 50 - 48 = 2 < min_launch_width=15.
-        // Soft floor: use available (2) instead of forcing 15.
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, Some(50));
-
-        let launch = &rows[0][5];
-        let launch_dw = UnicodeWidthStr::width(launch.as_str());
-        // Should be at most 2 (just the ellipsis or empty).
-        assert!(
-            launch_dw <= 2,
-            "launch should be ≤ 2 cells when terminal is tight: {launch}"
-        );
-        assert_eq!(widths[5], launch_dw);
+    fn clamp_uses_remaining_width() {
+        let mut widths = vec![4, 25];
+        let mut rows = vec![vec!["id1".into(), "some-launch-command --flag".into()]];
+        clamp_launch_column(&mut widths, &mut rows, 1, COL_GAP, Some(8));
+        assert_eq!(rows[0][1], "s…");
+        assert_eq!(widths, vec![4, 2]);
     }
 
     #[test]
     fn clamp_empties_column_when_no_room() {
-        let mut widths = vec![4, 6, 5, 4, 7, 60, 10];
-        let mut rows = vec![vec![
-            "id1".into(),
-            "done".into(),
-            "chat".into(),
-            "date".into(),
-            "/p".into(),
-            "launch".into(),
-            "1,000".into(),
-        ]];
-        // 108 total > 48 cols → without_launch = 48. Available = 0.
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, Some(48));
-
-        assert!(
-            rows[0][5].is_empty(),
-            "launch should be empty: {:?}",
-            rows[0][5]
-        );
-        assert_eq!(widths[5], 0);
+        let mut widths = vec![4, 6];
+        let mut rows = vec![vec!["id1".into(), "launch".into()]];
+        clamp_launch_column(&mut widths, &mut rows, 1, COL_GAP, Some(6));
+        assert!(rows[0][1].is_empty());
+        assert_eq!(widths[1], 0);
     }
 
     #[test]
     fn clamp_with_wide_chars_in_launch() {
-        // Seven 界 chars: 7 × 2 = 14 display cells. LAUNCH col says width 20.
-        let mut widths = vec![4, 6, 5, 4, 7, 20, 10];
-        let s: String = std::iter::repeat_n('界', 10).collect();
-        let mut rows = vec![vec![
-            "id1".into(),
-            "done".into(),
-            "chat".into(),
-            "date".into(),
-            "/p".into(),
-            s,
-            "1,000".into(),
-        ]];
-        // Total: 4+6+5+4+7+20+10=56 + gaps 12 = 68. Fits in 80, no clamp.
-        let before = widths.clone();
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, Some(80));
-        assert_eq!(widths, before); // no change — already fits
+        let mut widths = vec![4, 20];
+        let mut rows = vec![vec!["id1".into(), "界".repeat(10)]];
+        let original = rows.clone();
+        clamp_launch_column(&mut widths, &mut rows, 1, COL_GAP, Some(26));
+        assert_eq!(widths, vec![4, 20]);
+        assert_eq!(rows, original);
 
-        // Now force a clamp to 58 cols. Total=68, without_launch=48, available=10.
-        // launch_display=10 (since 10 < min_launch_width=15, soft floor uses 10).
-        clamp_launch_column(&mut widths, &mut rows, 5, 2, Some(58));
-        let launch = &rows[0][5];
-        let launch_dw = UnicodeWidthStr::width(launch.as_str());
-        assert!(
-            launch_dw <= 10,
-            "truncated wide-char launch too wide: {launch} (width {launch_dw})"
-        );
-        // widths[5] must be a display width (not a char count).
-        assert_eq!(widths[5], launch_dw);
-        // Padding to widths[5] with pad_to_display_width should be a no-op.
-        assert_eq!(
-            pad_to_display_width(launch, widths[5]),
-            launch.clone(),
-            "pad_to_display_width should be no-op when cell fills column width"
-        );
+        clamp_launch_column(&mut widths, &mut rows, 1, COL_GAP, Some(16));
+        assert_eq!(rows[0][1], "界界界界…");
+        assert_eq!(widths, vec![4, 9]);
     }
 
     #[test]

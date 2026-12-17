@@ -15,7 +15,10 @@ use super::{
     stage_tree::{RowKey, RowScopes},
 };
 
-use crate::{display, presentation::Usage};
+use crate::{
+    display,
+    presentation::{self, Usage},
+};
 
 #[derive(Debug)]
 pub(super) enum ResultEvent {
@@ -360,7 +363,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
     }
 }
 
-/// Typed counterpart of the transcript's legacy JSON /ls formatter.
+/// Render typed store listings for the transcript.
 pub(super) fn format_listings(runs: &[RunListing]) -> Vec<String> {
     format_listings_with_width(runs, transcript_width())
 }
@@ -379,34 +382,20 @@ fn transcript_width() -> Option<usize> {
 
 /// `width` is the usable transcript width, excluding its one-cell margin.
 fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<String> {
-    let headers = [
-        "ID",
-        "STATUS",
-        "STAGE",
-        "DATE",
-        "PROJECT",
-        "LAUNCH",
-        "TOKENS IN",
-        "TOKENS OUT",
-        "REASONING",
-        "CACHE",
-        "COST",
-    ];
+    let headers = presentation::LIST_HEADERS;
+    let now = chrono::Utc::now();
     let mut rows: Vec<Vec<String>> = runs
         .iter()
         .map(|run| {
             let view = &run.view;
             let usage = Usage::from(view.usage);
-            let mut row = vec![
-                view.id.clone(),
-                view.status.clone(),
-                view.stage.clone(),
-                view.started_at.clone(),
+            presentation::listing_row(
+                view,
                 view.project_root.to_string_lossy().into_owned(),
                 run.launch_cmd.clone(),
-            ];
-            row.extend(usage.summary_cells(usage.prompt_tokens));
-            row
+                &usage,
+                now,
+            )
         })
         .collect();
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
@@ -967,66 +956,6 @@ mod tests {
         }
     }
 
-    // ── typed listing formatting ──
-
-    #[test]
-    fn format_listings_usage_cases() {
-        let cases = [
-            (
-                "format_listings_shows_token_cost_columns",
-                serde_json::json!({"id":"gr-1", "status":"running", "stage":"build",
-                    "launch":"gremlins run", "prompt_tokens":1000, "completion_tokens":500,
-                    "reasoning_tokens":200, "cached_input_tokens":400, "cost_usd":0.0123}),
-                vec!["TOKENS IN", "TOKENS OUT", "REASONING", "CACHE", "COST"],
-                vec!["1,000", "500", "40%", "$0.0123"],
-                false,
-            ),
-            (
-                "format_listings_renders_dashes_for_missing_token_fields",
-                serde_json::json!({"id":"gr-2", "status":"done", "stage":"", "launch":""}),
-                vec![],
-                vec![],
-                true,
-            ),
-            (
-                "format_listings_handles_zero_prompt_tokens",
-                serde_json::json!({"id":"gr-3", "status":"running", "stage":"chat", "launch":"",
-                    "prompt_tokens":0, "completion_tokens":10, "cached_input_tokens":0}),
-                vec![],
-                vec!["-", "0"],
-                false,
-            ),
-        ];
-        for (case, mut entry, headers, cells, missing) in cases {
-            entry["started_at"] = "2025-01-01T00:00:00Z".into();
-            entry["project"] = "/p".into();
-            let lines =
-                super::format_listings(&listing_fixture(&serde_json::json!({"gremlins":[entry]})));
-            assert!(
-                lines.len() >= 2,
-                "{case}: expected at least header + one row"
-            );
-            for header in headers {
-                assert!(
-                    lines[0].contains(header),
-                    "{case}: missing {header}: {}",
-                    lines[0]
-                );
-            }
-            let row = &lines[1];
-            for cell in cells {
-                assert!(row.contains(cell), "{case}: missing {cell}: {row}");
-            }
-            if missing {
-                let dash_count = row.matches('-').count();
-                assert!(
-                    dash_count >= 5,
-                    "{case}: expected at least 5 dashes, got {dash_count}: {row}"
-                );
-            }
-        }
-    }
-
     #[test]
     fn panicking_reads_return_useful_errors() {
         for context in ["listing runs", "/ls", "/info"] {
@@ -1176,7 +1105,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn ls_matches_legacy_columns_rows_and_order() {
+    async fn ls_renders_shared_columns_usage_duration_and_date_order() {
         let sandbox = Sandbox::new();
         sandbox.run("gr-new", "done", "2025-02-01", RunUsage::default());
         sandbox.run(
@@ -1184,29 +1113,63 @@ mod tests {
             "done",
             "2025-01-01",
             RunUsage {
-                prompt_tokens: Some(12345),
-                completion_tokens: Some(0),
-                reasoning_tokens: Some(7),
-                cached_input_tokens: Some(6000),
+                prompt_tokens: Some(60000),
+                completion_tokens: Some(2000),
+                reasoning_tokens: Some(500),
+                cached_input_tokens: Some(40000),
+                cache_creation_input_tokens: Some(10000),
+                turns: Some(3),
+                cost_usd: Some(1.25),
                 ..Default::default()
             },
         );
+        sandbox.run(
+            "gr-zero",
+            "done",
+            "2025-03-01",
+            RunUsage {
+                prompt_tokens: Some(0),
+                completion_tokens: Some(10),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(0),
+                reasoning_tokens: Some(0),
+                turns: Some(0),
+                cost_usd: Some(0.0),
+                ..Default::default()
+            },
+        );
+        sandbox.run(
+            "gr-missing-writes",
+            "done",
+            "2025-04-01",
+            RunUsage {
+                prompt_tokens: Some(42000),
+                ..Default::default()
+            },
+        );
+        for (id, ended, cost) in [
+            ("gr-old", Some("2025-01-01T01:02:00Z"), Some(1.25)),
+            ("gr-new", None, None),
+            ("gr-zero", None, Some(0.0)),
+            ("gr-missing-writes", None, None),
+        ] {
+            let path = gremlins::config::state_root().join(format!("{id}-0001/state.json"));
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if let Some(ended) = ended {
+                state["started_at"] = "2025-01-01T00:00:00Z".into();
+                state["ended_at"] = ended.into();
+            }
+            state["total_cost_usd"] = serde_json::json!(cost);
+            std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
         let mut runs = list_runs();
         runs.reverse(); // Formatting, not discovery, must impose date order.
         let headers = [
-            "ID",
-            "STATUS",
-            "STAGE",
-            "DATE",
-            "PROJECT",
+            "ID", "STATUS", "STAGE", "DATE", "PROJECT", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻", "$",
             "LAUNCH",
-            "TOKENS IN",
-            "TOKENS OUT",
-            "REASONING",
-            "CACHE",
-            "COST",
         ];
-        // Equivalent legacy /ls cells, independent of store serialization.
+        // Expected cells are independent of the shared row builder.
         let mut rows: Vec<Vec<String>> = vec![
             vec![
                 "gr-new",
@@ -1214,45 +1177,90 @@ mod tests {
                 "finish",
                 "2025-02-01",
                 "/tmp/项目",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
                 "gremlins launch a-very-long-definition.json --model test",
-                "-",
-                "-",
-                "-",
-                "-",
-                "$0.1250",
             ],
             vec![
                 "gr-old",
                 "done",
                 "finish",
-                "2025-01-01",
+                "2025-01-01T00:00:00Z",
                 "/tmp/项目",
+                "1h02m",
+                "10k",
+                "2k",
+                "500",
+                "67%",
+                "60k",
+                "3",
+                "$1.2500",
                 "gremlins launch a-very-long-definition.json --model test",
-                "12,345",
+            ],
+            vec![
+                "gr-zero",
+                "done",
+                "finish",
+                "2025-03-01",
+                "/tmp/项目",
+                "-",
                 "0",
-                "7",
-                "49%",
-                "$0.1250",
+                "10",
+                "0",
+                "-",
+                "0",
+                "0",
+                "$0.0000",
+                "gremlins launch a-very-long-definition.json --model test",
+            ],
+            vec![
+                "gr-missing-writes",
+                "done",
+                "finish",
+                "2025-04-01",
+                "/tmp/项目",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "42k",
+                "-",
+                "-",
+                "gremlins launch a-very-long-definition.json --model test",
             ],
         ]
         .into_iter()
         .map(|row| row.into_iter().map(str::to_owned).collect())
         .collect();
+        let now = chrono::Utc::now();
+        for run in &runs {
+            let view = &run.view;
+            let actual = presentation::listing_row(
+                view,
+                view.project_root.to_string_lossy().into_owned(),
+                run.launch_cmd.clone(),
+                &Usage::from(view.usage),
+                now,
+            );
+            let expected = rows.iter().find(|row| row[0] == actual[0]).unwrap();
+            assert_eq!(&actual, expected);
+        }
         rows.sort_by(|a, b| a[3].cmp(&b[3]));
         let expected_for_width = |width| {
-            let mut rows = rows.clone();
-            let mut widths = display::compute_display_widths(&headers, &rows);
-            display::clamp_launch_column(&mut widths, &mut rows, 5, 2, width);
-            std::iter::once(headers.map(str::to_owned).to_vec())
-                .chain(rows)
-                .map(|row| {
-                    row.iter()
-                        .enumerate()
-                        .map(|(i, cell)| display::pad_to_display_width(cell, widths[i]))
-                        .collect::<Vec<_>>()
-                        .join("  ")
-                })
-                .collect::<Vec<String>>()
+            display::render_table(
+                &headers,
+                &mut rows.clone(),
+                width,
+                display::FinalColumn::Pad,
+            )
+            .collect::<Vec<String>>()
         };
         let expected = expected_for_width(None);
         assert_eq!(format_listings_with_width(&runs, None), expected);
@@ -1260,7 +1268,8 @@ mod tests {
         assert_eq!(format_listings_with_width(&runs, Some(130)), narrow);
         assert_ne!(narrow, expected, "narrow width must truncate LAUNCH");
         assert!(expected[1].starts_with("gr-old"));
-        assert!(expected[1].contains("12,345"));
+        assert!(expected[1].contains("60k"));
+        assert!(narrow.iter().skip(1).all(|row| row.contains("/tmp/项目")));
         assert_eq!(format_listings(&[]).len(), 1);
         assert!(format_listings(&[])[0].starts_with("ID"));
         let (sender, mut receiver) = mpsc::unbounded_channel();
