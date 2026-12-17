@@ -4609,8 +4609,8 @@ mod tests {
             .position(|l| l.contains("▍» hi"))
             .expect("prompt row present");
         assert!(
-            lines[prompt_idx + 1].contains("answer"),
-            "answer should sit directly below the prompt.\nBuffer:\n{visible}"
+            lines[prompt_idx + 1].trim().is_empty() && lines[prompt_idx + 2].contains("answer"),
+            "only the prompt/prose boundary should separate them.\nBuffer:\n{visible}"
         );
         assert!(
             !visible.contains("reasoning"),

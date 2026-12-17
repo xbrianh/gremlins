@@ -66,6 +66,10 @@ pub struct TranscriptWidget {
     turn_start: Option<usize>,
     /// FIFO index where the response region starts.
     response_start: Option<usize>,
+    /// Whether the FIFO insertion boundary ends in a compact completed-call block.
+    compact_tools: bool,
+    /// The response's synthetic boundary row, included in its drain accounting.
+    response_gap: bool,
     /// FIFO index where the rendered prompt ends (one past the last prompt
     /// line). When the response boundary has been clamped by overflow this
     /// stays behind as a lower bound so tool lines can never be inserted
@@ -100,6 +104,8 @@ impl TranscriptWidget {
             response: ResponseStream::default(),
             turn_start: None,
             response_start: None,
+            compact_tools: false,
+            response_gap: false,
             prompt_end: 0,
             separator_index: None,
             last_width: 40,
@@ -299,6 +305,8 @@ impl TranscriptWidget {
     }
 
     fn clear_tool_state(&mut self) {
+        self.compact_tools = false;
+        self.response_gap = false;
         self.clear_live_tools();
         self.committed_tool_ids.clear();
         self.pending_tool_calls.clear();
@@ -467,7 +475,8 @@ impl TranscriptWidget {
     fn commit_tool_stream_block(&mut self, stream: StreamingWidget) {
         let stream = stream.with_title_styler(completed_tool_title);
         let block = self.commit_stream_block(stream);
-        self.insert_tool_lines(block);
+        let compact = block.len() == 1;
+        self.insert_block(block, compact);
     }
 
     /// Create a title-only [`StreamingWidget`] for a tool that produced no
@@ -492,6 +501,8 @@ impl TranscriptWidget {
         self.response.take_for_seal();
         self.response_start = Some(self.scrollable.len());
         self.response.reset_drained_lines();
+        self.response_gap = false;
+        self.compact_tools = false;
     }
 
     /// Commit the reasoning stream's title line as the final FIFO line of
@@ -507,12 +518,33 @@ impl TranscriptWidget {
             return;
         };
         self.invalidate_desired_cache();
+        if self.boundary_needs_gap(self.scrollable.len(), Some(&title)) {
+            self.scrollable.push(Line::default());
+        }
         self.scrollable.push(title);
     }
 
-    /// Insert tool lines above the streaming response region, even when an
-    /// observed execution has no operator prompt or pinned turn boundary.
-    fn insert_tool_lines(&mut self, lines: Vec<Line<'static>>) {
+    /// Keep system notices outside the replaceable response region.
+    fn insert_system_lines(&mut self, lines: Vec<Line<'static>>) {
+        self.invalidate_desired_cache();
+        let index = self
+            .response_start
+            .unwrap_or(self.scrollable.len())
+            .max(self.prompt_end);
+        let count = lines.len();
+        for (offset, line) in lines.into_iter().enumerate() {
+            self.scrollable.insert(index + offset, line);
+        }
+        self.response_start = Some(index + count);
+    }
+
+    fn boundary_needs_gap(&self, index: usize, first: Option<&Line<'static>>) -> bool {
+        index > 0
+            && !line_is_blank(&self.scrollable.visible_lines()[index - 1])
+            && first.is_some_and(|line| !line_is_blank(line))
+    }
+
+    fn insert_block(&mut self, mut lines: Vec<Line<'static>>, compact: bool) {
         if lines.is_empty() {
             return;
         }
@@ -521,12 +553,17 @@ impl TranscriptWidget {
             .response_start
             .unwrap_or(self.scrollable.len())
             .max(self.prompt_end);
+        if !(compact && self.compact_tools) && self.boundary_needs_gap(idx, lines.first()) {
+            lines.insert(0, Line::default());
+        }
+        self.compact_tools = compact;
         let mut inserted = 0usize;
         for line in lines {
             self.scrollable.insert(idx + inserted, line);
             inserted += 1;
         }
         self.response_start = Some(idx + inserted);
+        self.response.mark_dirty();
     }
 
     /// Append a system message. When a turn is active, the message is
@@ -573,7 +610,7 @@ impl TranscriptWidget {
             }
             // Observed streams can have a response without an operator prompt.
             // Keep system notices outside the region replaced by response rebuilds.
-            None if self.response_start.is_some() => self.insert_tool_lines(block),
+            None if self.response_start.is_some() => self.insert_system_lines(block),
             None => {
                 if !self.scrollable.is_empty() {
                     self.scrollable.push(Line::from(""));
@@ -587,8 +624,8 @@ impl TranscriptWidget {
     }
 
     /// Insert a tool-call line into the active turn, directly above the
-    /// streaming response region. Tool lines stack contiguously (no blank-line
-    /// padding) and must survive response rebuilds and reconciliations, so
+    /// streaming response region. Adjacent title-only calls share a compact
+    /// block and must survive response rebuilds and reconciliations, so
     /// they are inserted at the response-boundary marker, clamped to be no
     /// earlier than the end of the rendered prompt, and that marker is
     /// advanced past the inserted line.
@@ -601,7 +638,7 @@ impl TranscriptWidget {
         let line = completed_tool_line(name);
         self.invalidate_desired_cache();
         match self.turn_start {
-            Some(_) => self.insert_tool_lines(vec![line]),
+            Some(_) => self.insert_block(vec![line], true),
             None => {
                 self.push_styled_line(line);
             }
@@ -647,6 +684,8 @@ impl TranscriptWidget {
         self.prompt_end = self.scrollable.len();
         self.separator_index = sep_index;
         self.response_start = None;
+        self.compact_tools = false;
+        self.response_gap = false;
         self.response.reset();
     }
 
@@ -768,7 +807,7 @@ impl TranscriptWidget {
         // retained response instead of replacing it, but skip the leading
         // lines already committed to scrollback by overflow.
         let style = Style::default().fg(DEFAULT_THEME.text);
-        let lines = if self.response.is_literal() {
+        let mut lines: Vec<Line<'static>> = if self.response.is_literal() {
             // Every restored newline terminates a record, not an extra row.
             // Unlike `lines()`, splitting on '\n' also preserves literal CRs.
             self.response
@@ -783,6 +822,13 @@ impl TranscriptWidget {
                 self.last_width.saturating_sub(1),
             )
         };
+        if self.response.drained_lines() == 0 {
+            self.response_gap =
+                !self.response.is_literal() && self.boundary_needs_gap(start, lines.first());
+        }
+        if self.response_gap && !lines.is_empty() {
+            lines.insert(0, Line::default());
+        }
         for line in lines.into_iter().skip(self.response.drained_lines()) {
             self.scrollable.push(line);
         }
@@ -821,6 +867,31 @@ impl TranscriptWidget {
         let inner = width.saturating_sub(1);
         let fifo = self.fifo_desired_height(inner);
         fifo.saturating_add(self.tools_desired_height(inner, ctx))
+            .saturating_add(self.live_gap_count())
+    }
+
+    /// Live gaps are layout, not FIFO content: removing a call removes its gap.
+    fn live_gap_count(&self) -> u16 {
+        if self.tools.is_empty() {
+            return 0;
+        }
+        let boundary = self
+            .scrollable
+            .visible_lines()
+            .last()
+            .is_some_and(|line| !line_is_blank(line));
+        (self.tools.len().saturating_sub(1) + usize::from(boundary)).min(u16::MAX as usize) as u16
+    }
+
+    /// Reserve content before decoration, retaining the FIFO floor and all
+    /// visible tool titles before spending any rows on layout gaps.
+    fn tool_layout(&self, height: u16, width: u16, ctx: &RenderContext) -> (u16, u16) {
+        let content = self.tools_desired_height(width, ctx);
+        let fifo = self.fifo_desired_height(width);
+        let gaps = self
+            .live_gap_count()
+            .min(height.saturating_sub(fifo.saturating_add(content)));
+        (content.min(height.saturating_sub(1)), gaps)
     }
 
     fn tools_desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
@@ -836,8 +907,8 @@ impl TranscriptWidget {
     }
 
     /// Drain the head of the transcript FIFO that does not fit in
-    /// `available_rows`. Live tool streams are allocated first with a flat
-    /// sum of their desired heights, then the FIFO is drained
+    /// `available_rows`. Live tool content is allocated first; boundary gaps
+    /// use only spare rows. Then the FIFO is drained
     /// unconditionally: an in-progress turn overflows into terminal
     /// scrollback exactly like completed history. Tool output is never
     /// returned as overflow. The tool budget is capped at one row below
@@ -850,15 +921,10 @@ impl TranscriptWidget {
     ) -> Vec<Line<'static>> {
         self.invalidate_desired_cache();
         let inner = width.saturating_sub(1);
-        let tool_budget = available_rows.saturating_sub(1);
-        let tool_rows = self
-            .tools
-            .values()
-            .fold(0u16, |acc, stream| {
-                acc.saturating_add(stream.desired_height(inner, ctx))
-            })
-            .min(tool_budget);
-        let fifo_rows = available_rows.saturating_sub(tool_rows);
+        let (tool_rows, gaps) = self.tool_layout(available_rows, inner, ctx);
+        let fifo_rows = available_rows
+            .saturating_sub(tool_rows)
+            .saturating_sub(gaps);
         let (_overflow_rows, overflow_lines): (_, Vec<_>) =
             split_overflow(&self.scrollable, fifo_rows, inner);
         if overflow_lines.is_empty() {
@@ -873,6 +939,7 @@ impl TranscriptWidget {
         self.response
             .add_drained_lines(drained.saturating_sub(response_start_old));
         self.scrollable.drain_head(drained);
+        self.invalidate_desired_cache();
         if let Some(t) = &mut self.turn_start {
             *t = t.saturating_sub(drained);
         }
@@ -897,6 +964,10 @@ impl Default for TranscriptWidget {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn line_is_blank(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|span| span.content.trim().is_empty())
 }
 
 /// Whether a line is the turn separator rule (a single span of rule glyphs).
@@ -1035,9 +1106,8 @@ impl LiveAreaWidget for TranscriptWidget {
         }
 
         // Keep at least one FIFO row so the prompt is never hidden mid-turn.
-        let tool_budget = area.height.saturating_sub(1);
-        let tool_rows = self.tools_desired_height(width, ctx).min(tool_budget);
-        let fifo_budget = area.height.saturating_sub(tool_rows);
+        let (tool_rows, mut gaps) = self.tool_layout(area.height, width, ctx);
+        let fifo_budget = area.height.saturating_sub(tool_rows).saturating_sub(gaps);
 
         let lines = self.scrollable.visible_lines();
         let fifo_h = if lines.is_empty() || fifo_budget == 0 {
@@ -1051,9 +1121,15 @@ impl LiveAreaWidget for TranscriptWidget {
         }
 
         let mut y = inner.y + fifo_h;
-        let mut remaining_rows = area.height.saturating_sub(fifo_h);
+        let mut remaining_rows = tool_rows;
         let mut remaining_title_rows = self.tools_min_height(width, ctx);
+        let mut needs_gap = lines.last().is_some_and(|line| !line_is_blank(line));
         for stream in self.tools.values_mut() {
+            if needs_gap && gaps > 0 {
+                y += 1;
+                gaps -= 1;
+            }
+            needs_gap = true;
             remaining_title_rows =
                 remaining_title_rows.saturating_sub(stream.min_height(width, ctx));
             let stream_rows = stream
