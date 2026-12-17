@@ -133,6 +133,9 @@ pub enum EventKind {
     StreamChunk { text: String },
     #[serde(rename = "reasoning_chunk")]
     ReasoningChunk { text: String },
+    /// Live tool lifetime/output. An empty chunk announces invocation start
+    /// after acquiring an execution permit; queued or refused calls do not start.
+    /// Later chunks carry output, and ToolResult signals individual completion.
     #[serde(rename = "tool_output_chunk")]
     ToolOutputChunk {
         id: String,

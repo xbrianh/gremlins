@@ -149,7 +149,9 @@ fn spawn_log_writer(
                 result = log_rx.recv() => {
                     match result {
                         Recv::Event(dispatch) => {
-                            if dispatch.kind().is_usage() {
+                            if dispatch.kind().is_usage()
+                                || matches!(dispatch.kind(), EventKind::ToolOutputChunk { text, .. } if text.is_empty())
+                            {
                                 continue;
                             }
                             let Some(record) = crate::log_record::LogRecord::for_run(&dispatch, &run_id) else {

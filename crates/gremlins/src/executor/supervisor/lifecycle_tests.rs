@@ -114,6 +114,12 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             id: "call".into(),
             name: "tool".into(),
             call: "tool()".into(),
+            text: String::new(),
+        },
+        ToolOutputChunk {
+            id: "call".into(),
+            name: "tool".into(),
+            call: "tool()".into(),
             text: "output".into(),
         },
         ToolResult {
@@ -171,6 +177,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         .into_iter()
         .map(|event| {
             let persisted = match &event {
+                ToolOutputChunk { text, .. } if text.is_empty() => false,
                 RunStarted { .. }
                 | RunCompleted { .. }
                 | RunFailed { .. }
@@ -228,7 +235,12 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         .unwrap();
     let writer = spawn_log_writer(rx, store.clone(), id.clone());
     let fixtures = event_fixtures();
-    let expected_count = fixtures.iter().filter(|(_, persisted)| *persisted).count() + 2;
+    let mut persistence_flags = fixtures
+        .iter()
+        .map(|(_, persisted)| *persisted)
+        .chain([true, true])
+        .collect::<Vec<_>>()
+        .into_iter();
     for (event, _) in fixtures {
         emit_corr_event_with_context(
             &corr,
@@ -262,10 +274,11 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         if event.corr_id().run() != Some(id.as_str()) {
             descendants += 1;
         }
-        if LogRecord::for_run(&event, &id).is_some() && !event.kind().is_usage() {
+        if persistence_flags.next().expect("unexpected dispatch") {
             expected.push(event);
         }
     }
+    assert!(persistence_flags.next().is_none(), "missing dispatches");
     let mut content = String::new();
     store
         .open(
@@ -280,7 +293,6 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         .lines()
         .map(|line| LogRecord::decode(line).unwrap())
         .collect();
-    assert_eq!(records.len(), expected_count);
     assert_eq!(records.len(), expected.len());
     let mut previous_seq = 0;
     for (record, dispatch) in records.iter().zip(&expected) {

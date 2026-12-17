@@ -33,9 +33,11 @@ LoopState::run_agent_loop_core
   ├─ LoopState::pause_interrupted_turn    // accept commands after recording partial history
   └─ LoopState::execute_tools             // batch tool execution
       ├─ collect_tool_jobs                 // validate + build ToolJob list
-      ├─ dispatch_tool_jobs                // concurrent execute with cancel
-      └─ emit_tool_results                 // history + prompt roll-forward
+      ├─ dispatch_tool_jobs                // live starts/results with cancel
+      └─ record_tool_results               // ordered history + prompt roll-forward
 ```
+
+Dispatch publishes an empty `ToolOutputChunk` after each admitted call acquires a permit, then one `ToolResult` on its individual completion. Queued and over-cap calls never announce a start. Cancellation or execution retirement interrupts execution and event delivery. Outcomes remain in request order for full-fidelity history and accounting; live completion order does not change durable recording.
 
 After each tool batch, `turn_flow.rs` functions handle turn resolution:
 - `handle_done_decision` — inspect tool calls for a `Done` signal

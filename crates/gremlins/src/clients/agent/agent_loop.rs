@@ -40,8 +40,8 @@ pub(crate) use super::run_context::{LoopOpts, RunContext};
 //     │   └─ consume_stream_events            // stream output, interrupt, or retry
 //     └─ LoopState::execute_tools            // batch tool execution
 //         ├─ collect_tool_jobs                // validate + build ToolJob list
-//         ├─ dispatch_tool_jobs               // concurrent execute with cancel
-//         └─ emit_tool_results                // history + prompt roll-forward
+//         ├─ dispatch_tool_jobs               // live starts/results with cancel
+//         └─ record_tool_results              // ordered history + prompt roll-forward
 //
 // Supporting types: ToolJob, StreamTurnOutcome,
 // LoopOpts, InteractiveSession, TurnFlow, etc.
@@ -401,14 +401,13 @@ impl LoopState {
         // Phase 1: collect + validate tool calls into owned jobs.
         let jobs = self.collect_tool_jobs(tool_calls, prefix);
 
-        // Phase 2: finish the batch before incorporating queued input.
+        // Phase 2: publish each start/completion live; collect in request order.
         let outcomes = self
             .dispatch_tool_jobs(&jobs, tool_ctx, prefix, cancel)
             .await?;
 
-        // Phase 3: emit results, extend history, roll the prompt forward.
-        self.emit_tool_results(jobs, outcomes, tool_ctx, prefix, cancel)
-            .await?;
+        // Phase 3: fold the ordered batch before incorporating queued input.
+        self.record_tool_results(jobs, outcomes, prefix);
 
         Ok(())
     }
@@ -449,9 +448,9 @@ impl LoopState {
         jobs
     }
 
-    /// Execute a batch of tool jobs concurrently, capped by a semaphore so
-    /// excess calls queue rather than being rejected (preserving result
-    /// order). Cancellation and execution retirement interrupt the batch.
+    /// Execute concurrently behind a semaphore, publishing each admitted start
+    /// and individual completion. `join_all` retains request order for history.
+    /// Cancellation and execution retirement interrupt execution and delivery.
     /// Ordinary input waits for results: replaying a batch can repeat side effects.
     ///
     /// The fan-out cap is *not* re-checked here: it is a hard rejection
@@ -471,16 +470,27 @@ impl LoopState {
         // Borrow self.conv as &dyn Conversation so concurrent async blocks
         // can seed child task loops without needing a mutable borrow.
         let conv: &dyn Conversation = &*self.conv;
+        let route = &self.route;
         let exec_fut = join_all(jobs.iter().map(|j| {
             let ctx = &ctx;
             let sem = sem.clone();
             async move {
-                if let Some(msg) = &j.over_cap {
+                let outcome = if let Some(msg) = &j.over_cap {
                     ToolOutcome::text(msg.clone())
                 } else {
                     let _permit = sem.acquire_owned().await;
+                    ctx.emit_output(&j.id, &j.name, &j.call, "").await;
                     tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, conv).await
-                }
+                };
+                route
+                    .emit_started(EventKind::ToolResult {
+                        id: format!("{}{}", ctx.id_prefix, j.id),
+                        name: j.name.clone(),
+                        call: j.call.clone(),
+                        output: trunc(&outcome.output, tools::display_truncation(&j.name)),
+                    })
+                    .await;
+                outcome
             }
         }));
 
@@ -508,17 +518,14 @@ impl LoopState {
         Ok(outcomes)
     }
 
-    /// Emit tool results in request order, publish ToolResult events,
-    /// extend history, and roll the prompt forward.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn emit_tool_results(
+    /// Fold full tool results into history in request order, independent of
+    /// live completion order, and roll the prompt forward.
+    pub(super) fn record_tool_results(
         &mut self,
         jobs: Vec<ToolJob>,
         outcomes: Vec<ToolOutcome>,
-        tool_ctx: &AgentLoopRuntime,
         prefix: &str,
-        cancel: &CancelToken,
-    ) -> Result<(), ClientError> {
+    ) {
         // Jobs and results are 1:1 and in request order; `job_count` stands in
         // for `tool_calls.len()` when bumping the turn counter below.
         let job_count = jobs.len();
@@ -528,23 +535,6 @@ impl LoopState {
             if self.event_payload_id.is_empty() {
                 self.hook_log(&format!("{prefix}result: {}", trunc(&output, 200)));
             }
-            // Emit tool result via direct bus call.
-            // Per-tool preview budget (Read uses a larger preview).
-            let display = trunc(&output, tools::display_truncation(&job.name));
-            let delivery = self.route.emit_started(EventKind::ToolResult {
-                id: format!("{}{}", tool_ctx.id_prefix, job.id),
-                name: job.name.clone(),
-                call: job.call.clone(),
-                output: display,
-            });
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    return Err(cancelled_error());
-                }
-                _ = delivery => {}
-            }
-
             result_msgs.push(Message::tool_result(
                 CallId::from_wire(job.id.clone()),
                 ToolName::new(job.name.clone()).expect("tool name must not be empty"),
@@ -556,7 +546,6 @@ impl LoopState {
         // the assistant tool_calls message.
         self.conv.finish_turn(result_msgs);
         self.remaining_turns -= 1;
-        Ok(())
     }
 
     /// A step granted mid-stream runs once before stopping here again.
@@ -1711,68 +1700,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emit_tool_results_publishes_even_when_pre_cancelled() {
-        let run_id = "pre-cancelled-tool-result";
-        let (_subscription, mut rx) = subscribe_run(run_id);
-        let (_chat_subscription, _chat_rx) = crate::events::subscribe_run_backpressured(run_id, 1);
-        let route = EventRoute::new(CorrId::new().with_run(run_id), EventContext::default());
-        // Fill chat delivery without draining it. Cancellation must not wait
-        // for this subscriber, nor skip publication to the lossless bus.
-        route
-            .emit_async(EventKind::StreamChunk {
-                text: "full".into(),
-            })
-            .await;
-        let mut state = LoopState::new(
-            None,
-            "hi",
-            Box::new(ConversationStub::new("hi")),
-            0,
-            0,
-            false,
-            InteractiveSession::unattached(),
-            1,
-            false,
-            run_id,
-            route,
-        );
-        let mut tool_ctx = test_tool_ctx();
-        tool_ctx.id_prefix = "child.".into();
-        let cancel = CancelToken::new();
-        cancel.cancel();
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            state.emit_tool_results(
-                vec![ToolJob {
-                    id: "call_0".into(),
-                    name: "Bash".into(),
-                    args: "{\"command\":\"echo hello\"}".into(),
-                    call: "Bash(command=\"echo hello\")".into(),
-                    over_cap: None,
-                }],
-                vec![ToolOutcome::text("hello")],
-                &tool_ctx,
-                "",
-                &cancel,
-            ),
-        )
-        .await
-        .expect("cancelled tool results must not block on full chat delivery");
-        assert!(matches!(result, Err(ClientError::Cancelled)));
-        let events = drain_kinds(&mut rx);
-        assert!(
-            events.iter().any(|event| matches!(event,
-                EventKind::ToolResult { id, name, call, output }
-                    if id == "child.call_0"
-                        && name == "Bash"
-                        && call == "Bash(command=\"echo hello\")"
-                        && output == "hello"
-            )),
-            "pre-cancellation must not suppress the completed tool result"
-        );
-    }
-
-    #[tokio::test]
     async fn cancel_token_wakes_all_waiters() {
         let token = CancelToken::new();
         let handles: Vec<_> = (0..16)
@@ -2548,35 +2475,104 @@ mod tests {
     async fn loop_concurrent_multi_tool_in_one_turn() {
         let mut fixture = LoopFixture::new().identified("loop_concurrent_multi_tool_in_one_turn");
         let (_sub, mut bus_rx) = subscribe_run("loop_concurrent_multi_tool_in_one_turn");
+        let release = fixture.path.join("release");
+        let command = format!(
+            "while [ ! -f '{}' ]; do sleep 0.01; done; printf alpha",
+            release.display()
+        );
         let calls = [
-            read_call("c1", fixture.file("a.txt", "alpha")),
+            bash_call("c1", &command),
             read_call("c2", fixture.file("b.txt", "beta")),
         ];
-        let result = fixture.finish_tools("read both", calls, "both read").await;
+        fixture.script([scripted_turn(calls), finished_turn("done", "both read")]);
+        let handle = fixture.spawn("read both");
+        let mut events = Vec::new();
+        within(
+            5,
+            "silent tool must start and its sibling must finish",
+            async {
+                loop {
+                    let crate::events::Recv::Event(event) = bus_rx.recv().await else {
+                        panic!("live subscription closed or lagged");
+                    };
+                    let event = event.into_kind();
+                    let second_finished =
+                        matches!(&event, EventKind::ToolResult { id, .. } if id == "c2");
+                    events.push(event);
+                    if second_finished {
+                        break;
+                    }
+                }
+            },
+        )
+        .await;
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::ToolOutputChunk {
+                    id,
+                    name,
+                    call,
+                    text,
+                } if text.is_empty() => Some((id.as_str(), name.as_str(), call.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                (
+                    "c1",
+                    "Bash",
+                    format_tool_call_parts("Bash", &serde_json::json!({"command": command}))
+                        .as_str()
+                ),
+                (
+                    "c2",
+                    "Read",
+                    format_tool_call_parts(
+                        "Read",
+                        &serde_json::json!({"file_path": fixture.path.join("b.txt")})
+                    )
+                    .as_str()
+                ),
+            ]
+        );
+        assert_eq!(tool_results(&events).len(), 1);
+        assert_eq!(tool_results(&events)[0].0, "c2");
+        std::fs::write(&release, "").unwrap();
+        let result = within(5, "released tool must finish", handle)
+            .await
+            .unwrap()
+            .unwrap();
         assert_text(&result, "both read");
-        let events = drain_kinds(&mut bus_rx);
-        assert_equals(
-            tool_results(&events).iter().map(|result| result.0),
-            ["c1", "c2"],
+        events.extend(drain_kinds(&mut bus_rx));
+        let results = tool_results(&events);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.iter().filter(|result| result.0 == "c1").count(), 1);
+        assert_contains(
+            results.iter().find(|result| result.0 == "c1").unwrap().2,
+            "alpha",
         );
-        assert_equals(
-            tool_results(&events).iter().map(|result| result.1),
-            ["Read", "Read"],
+        assert_contains(
+            results.iter().find(|result| result.0 == "c2").unwrap().2,
+            "beta",
         );
+        let requests = fixture.model.requests();
+        let history = super::super::scripted::request_tool_results(&requests[1]);
+        assert_eq!(history.len(), 2);
+        assert_contains(&history[0], "alpha");
+        assert_contains(&history[1], "beta");
         assert_turn_calls(
             &events,
             &[
-                format_tool_call_parts(
-                    "Read",
-                    &serde_json::json!({"file_path": fixture.path.join("a.txt")}),
-                ),
+                format_tool_call_parts("Bash", &serde_json::json!({"command": command})),
                 format_tool_call_parts(
                     "Read",
                     &serde_json::json!({"file_path": fixture.path.join("b.txt")}),
                 ),
             ],
         );
-        assert_result_contents(&events, &["alpha", "beta"]);
     }
 
     #[tokio::test]
@@ -2592,16 +2588,17 @@ mod tests {
         let result = fixture.finish_tools("mix", calls, "done").await;
         assert_text(&result, "done");
         let events = drain_kinds(&mut bus_rx);
-        assert_equals(
-            tool_results(&events).iter().map(|result| result.1),
-            ["Read", "Write", "Bash"],
-        );
-        assert_result_contents(&events, &["before", "OK", "[exit 1]"]);
-        assert_eq!(tool_results(&events)[1].2, "OK");
-        assert_equals(
-            tool_results(&events).iter().map(|result| result.0),
-            ["r1", "w1", "b1"],
-        );
+        let results = tool_results(&events);
+        assert_eq!(results.len(), 3);
+        for (id, name, output) in [
+            ("r1", "Read", "before"),
+            ("w1", "Write", "OK"),
+            ("b1", "Bash", "[exit 1]"),
+        ] {
+            let result = results.iter().find(|result| result.0 == id).unwrap();
+            assert_eq!(result.1, name);
+            assert_contains(result.2, output);
+        }
         assert_turn_calls(
             &events,
             &[
@@ -2629,14 +2626,6 @@ mod tests {
             })
             .expect("missing tool-call turn completion");
         assert_eq!(calls, expected);
-    }
-
-    fn assert_result_contents(events: &[EventKind], expected: &[&str]) {
-        let results = tool_results(events);
-        assert_eq!(results.len(), expected.len());
-        for (result, text) in results.iter().zip(expected) {
-            assert_contains(result.2, text);
-        }
     }
 
     #[tokio::test]
@@ -3378,7 +3367,9 @@ mod tests {
 
         // The child's live Bash output must reach the parent stream, carrying
         // the task-chain prefix rather than the raw provider id.
-        let child_chunk_id = first_matching!(events, EventKind::ToolOutputChunk { id, .. } => id, "missing child output");
+        let child_chunk_id = first_matching!(events,
+            EventKind::ToolOutputChunk { id, name, text, .. } if name == "Bash" && !text.is_empty() => id,
+            "missing child output");
         assert_ne!(child_chunk_id, "call_0");
         assert!(child_chunk_id.ends_with(".call_0"), "{child_chunk_id}");
 
