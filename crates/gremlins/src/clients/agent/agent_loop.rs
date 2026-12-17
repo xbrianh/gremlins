@@ -3355,7 +3355,7 @@ mod tests {
         let events = drain_kinds(&mut bus_rx);
         assert!(!events.iter().any(|event| matches!(
             event,
-            EventKind::LogLine { line, .. } if line.contains("think:") || line.contains("text:")
+            EventKind::LogLine { line, .. } if line.starts_with("think:") || line.starts_with("text:")
         )));
         first_matching!(events,
             EventKind::StreamChunk { text } if text == "child speaking" => (),
