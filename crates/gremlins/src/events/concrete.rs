@@ -32,6 +32,22 @@ impl EventRoute {
     pub(crate) async fn emit_async(&self, kind: EventKind) {
         emit_corr_event_async_with_context(&self.corr_id, self.context.clone(), kind).await;
     }
+
+    /// Publish immediately; the returned future only waits for blocked delivery.
+    pub(crate) fn emit_started(
+        &self,
+        kind: EventKind,
+    ) -> impl std::future::Future<Output = ()> + '_ {
+        use futures::FutureExt;
+
+        let mut delivery = Box::pin(self.emit_async(kind));
+        let complete = delivery.as_mut().now_or_never().is_some();
+        async move {
+            if !complete {
+                delivery.await;
+            }
+        }
+    }
 }
 
 /// Initialize the process-wide bus without starting any background tasks.

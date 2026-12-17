@@ -45,21 +45,16 @@ pub(crate) fn format_tool_call(tc: &ToolCall) -> String {
 /// This is the single formatting routine shared by the FIFO tool-event path
 /// and the live-output forwarder so both always render the same string.
 ///
-/// What a title shows is a property of the tool, so both the primary detail and
-/// the decision to append secondaries come from the handler registry rather
-/// than from a name table here.
+/// Primary details and full, ordered secondary arguments come from the handler
+/// registry rather than from a name table here.
 pub(crate) fn format_tool_call_parts(name: &str, args: &serde_json::Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(detail) = super::tools::title_detail(name, args) {
         parts.push(detail);
+    } else if let Some((key, value)) = key_arg(args) {
+        parts.push(format!("{key}={:?}", trunc(value, 200)));
     }
-    if super::tools::title_uses_secondaries(name) {
-        parts.extend(super::tools::secondary_args(
-            name,
-            args,
-            Some(TITLE_VALUE_CAP),
-        ));
-    }
+    parts.extend(super::tools::secondary_args(name, args));
 
     if parts.is_empty() {
         name.to_string()
@@ -106,55 +101,14 @@ pub(crate) fn assistant_tool_message(
     Message::Assistant(msg)
 }
 
-pub(crate) fn key_arg(args: &serde_json::Value) -> String {
-    if let Some(obj) = args.as_object() {
-        for k in ["file_path", "command", "pattern", "summary", "url", "kind"] {
-            if let Some(v) = obj.get(k).and_then(|v| v.as_str()) {
-                if !v.is_empty() {
-                    return v.to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-/// Upper bound for long string values in TUI tool-call titles.
-///
-/// Log lines apply their own 200-char budget in `enrich_log_line`, so this cap
-/// is a display-only concern for the comparatively narrow tool-slot titles.
-const TITLE_VALUE_CAP: usize = 120;
-
-/// Enrich the log line with secondary arguments beyond what `key_arg` returns.
-///
-/// `key_arg` picks a single primary key; this function appends any additional
-/// parameters that help operators understand the tool invocation at a glance.
-pub(crate) fn enrich_log_line(name: &str, args: &serde_json::Value) -> String {
-    let primary = key_arg(args);
-    let extras = super::tools::secondary_args(name, args, None);
-
-    if extras.is_empty() {
-        return primary;
-    }
-
-    let suffix = extras.join(" ");
-
-    const CAP: usize = 200;
-    const SPACE: usize = 1;
-    const QUOTE_OVERHEAD: usize = 2; // opening and closing " from :?
-    const TRUNC_MARKER: usize = 3; // "..." appended by trunc() when it cuts
-
-    let suffix_len = suffix.len();
-
-    if suffix_len + SPACE + QUOTE_OVERHEAD >= CAP {
-        // The suffix alone fills the budget — render it behind a quoted "..."
-        // placeholder and truncate so the whole line still fits within CAP.
-        let max_suffix = CAP.saturating_sub(QUOTE_OVERHEAD + TRUNC_MARKER + SPACE + TRUNC_MARKER);
-        let suffix = trunc(&suffix, max_suffix);
-        return format!("\"...\" {}", suffix);
-    }
-
-    let max_primary = CAP - suffix_len - SPACE - QUOTE_OVERHEAD - TRUNC_MARKER;
-    let primary = trunc(&primary, max_primary);
-    format!("{primary:?} {suffix}")
+pub(crate) fn key_arg(args: &serde_json::Value) -> Option<(&'static str, &str)> {
+    let obj = args.as_object()?;
+    ["file_path", "command", "pattern", "summary", "url", "kind"]
+        .into_iter()
+        .find_map(|key| {
+            obj.get(key)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+                .map(|value| (key, value))
+        })
 }

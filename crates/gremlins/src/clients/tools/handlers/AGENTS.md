@@ -42,14 +42,23 @@ Most trait methods keep their defaults. Here's what each handler overrides:
 | `DoneTool` | `completion`, `title_detail`, `invoke` |
 | `EditTool` | `title_detail`, `sandbox_check`, `repair_args`, `invoke` |
 | `GlobTool` | `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
-| `GrepTool` | `title_detail`, `title_uses_secondaries`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
+| `GrepTool` | `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
 | `LandscapeTool` | `title_detail`, `sandbox_check`, `output_cap`, `invoke` |
 | `MischiefTool` | `skills_gated`, `invoke` |
-| `ReadTool` | `title_detail`, `title_uses_secondaries`, `secondary_args`, `display_truncation`, `sandbox_check`, `output_cap`, `invoke` |
+| `ReadTool` | `title_detail`, `secondary_args`, `display_truncation`, `sandbox_check`, `output_cap`, `invoke` |
 | `LoadSkillTool` | `skills_gated`, `invoke` |
 | `TaskTool` | `title_detail`, `max_per_message`, `invoke` |
 | `WebSearchTool` | `skills_gated`, `title_detail`, `secondary_args`, `output_cap`, `invoke` |
 | `WriteTool` | `title_detail`, `sandbox_check`, `invoke` |
+
+## Presentation
+
+`title_detail` supplies the primary `key=value` detail. `secondary_args`
+supplies full, ordered secondary args. Together they form the shared call
+string used by titles, logs, and tool-event matching. String values are always
+fully debug quoted; handlers do not apply per-string secondary truncation. `str_detail`, `push_str_arg`, and
+`push_u64_arg` in `registry.rs` provide the shared formatting helpers.
+Done's primary summary detail is truncated to 200 characters.
 
 ## Key invariants
 

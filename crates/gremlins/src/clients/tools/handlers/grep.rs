@@ -19,15 +19,11 @@ impl ToolHandler for GrepTool {
         str_detail(args, "pattern")
     }
 
-    fn title_uses_secondaries(&self) -> bool {
-        true
-    }
-
-    fn secondary_args(&self, args: &serde_json::Value, string_cap: Option<usize>) -> Vec<String> {
+    fn secondary_args(&self, args: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
         push_u64_arg(&mut out, args, "max_matches");
-        push_str_arg(&mut out, args, "glob", string_cap);
-        push_str_arg(&mut out, args, "path", string_cap);
+        push_str_arg(&mut out, args, "glob");
+        push_str_arg(&mut out, args, "path");
         push_u64_arg(&mut out, args, "context_before");
         push_u64_arg(&mut out, args, "context_after");
         out

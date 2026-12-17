@@ -12,7 +12,7 @@ from individual tool implementations (in `handlers/`).
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and crate-internal re-exports. Centralizes the public surface the agent loop and executor consume. |
-| `defaults.rs` | Global `ToolRegistry` singleton (`OnceLock`), plus forwarding helpers (`max_per_message`, `display_truncation`, `is_completion`, `title_detail`, `title_uses_secondaries`, `secondary_args`) that look up a tool by name and delegate to its trait method. |
+| `defaults.rs` | Global `ToolRegistry` singleton (`OnceLock`), plus forwarding helpers (`max_per_message`, `display_truncation`, `is_completion`, `title_detail`, `secondary_args`) that look up a tool by name and delegate to its trait method. |
 | `definitions.rs` | Produces model-facing `ToolDefinition` JSON schemas from `ToolSpec` tables. Handles tool filtering, skills-gated omission, and the `{TASK_MAX_PER_TURN}` / `{MAX_CONCURRENT_TOOLS}` placeholder substitution. |
 | `dispatch.rs` | The main tool-call pipeline: `invoke_with_conversation` is the single entry point. Sequence: skills-gated gate → tool-filter gate → JSON parse → handler auto-repair → schema validation → sandbox check → handler invoke → output cap. |
 | `registry.rs` | `ToolHandler` trait (the interface every handler implements) and `ToolRegistry` (name→handler map). Also contains presentation helpers (`str_detail`, `push_u64_arg`, `push_str_arg`) shared by handlers and the agent loop. |
@@ -65,7 +65,10 @@ tool-specific logic out of the dispatch layer:
 - `sandbox_check` — per-tool path containment
 - `output_cap` / `output_marker` — output truncation policy
 - `completion` — whether this tool ends the turn (only Done)
-- `title_detail` / `title_uses_secondaries` / `secondary_args` — TUI presentation
+- `title_detail` / `secondary_args` — parts of the shared call string:
+  primary detail plus full, ordered secondary `key=value` args. String values
+  are debug quoted without per-string truncation. Done's primary summary
+  detail is truncated to 200 characters.
 - `skills_gated` — skills-availability rejection gate
 - `repair_args` — pre-validation argument repair (only Edit)
 
@@ -123,7 +126,7 @@ compatibility with the old hand-written schema.
 | Change sandbox enforcement | `sandbox.rs` — `bash_check`, `check_path_tokens`, `check_tool` |
 | Change argument validation | `schema.rs::validate_tool_args` and `tool_specs.rs` field tables |
 | Change model-facing tool schemas | `definitions.rs::tool_parameters` and `tool_specs.rs::TOOL_SPECS` |
-| Change per-tool presentation (TUI titles, labels) | The `title_detail`, `title_uses_secondaries`, `secondary_args` methods on each handler |
+| Change per-tool presentation (TUI titles, labels) | The `title_detail` and `secondary_args` methods on each handler |
 | Understand the runtime context available to handlers | `runtime.rs::AgentLoopRuntime` |
 | Understand the ToolHandler contract | `registry.rs::ToolHandler` trait |
 | Find tests | `tests.rs` (integration), plus per-handler test modules in `edit.rs`, `grep.rs`, `landscape.rs` |

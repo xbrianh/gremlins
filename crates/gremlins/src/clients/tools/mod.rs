@@ -12,7 +12,6 @@ pub(crate) mod util;
 // Re-exports for crate-internal consumers that use `tools::`-prefixed paths.
 pub(crate) use defaults::{
     display_truncation, is_completion, max_per_message, secondary_args, title_detail,
-    title_uses_secondaries,
 };
 pub(crate) use definitions::tool_definitions;
 pub(crate) use dispatch::invoke_with_conversation;

@@ -15,9 +15,9 @@ impl ToolHandler for GlobTool {
         str_detail(args, "pattern")
     }
 
-    fn secondary_args(&self, args: &serde_json::Value, string_cap: Option<usize>) -> Vec<String> {
+    fn secondary_args(&self, args: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
-        push_str_arg(&mut out, args, "path", string_cap);
+        push_str_arg(&mut out, args, "path");
         out
     }
 

@@ -18,7 +18,7 @@ use super::usage_fold::RequestFold;
 use crate::clients::cancel::{default_classify, is_retryable, CancelToken};
 use crate::clients::conversation::{Conversation, TurnScriptError};
 use crate::clients::error::ClientError;
-use crate::clients::format::{enrich_log_line, format_tool_call_parts, trunc};
+use crate::clients::format::{format_tool_call_parts, trunc};
 #[cfg(test)]
 use crate::clients::path_context::PathContext;
 use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
@@ -426,20 +426,15 @@ impl LoopState {
         for tc in tool_calls {
             let args_json =
                 serde_json::to_string(&tc.function.arguments).unwrap_or_else(|_| "{}".into());
-            let tool_msg = format!(
-                "tool: {} {}",
-                tc.function.name,
-                trunc(
-                    &enrich_log_line(&tc.function.name, &tc.function.arguments_value()),
-                    200
-                )
-            );
-            self.hook_log(&format!("{prefix}{tool_msg}"));
+            let call = format_tool_call_parts(&tc.function.name, &tc.function.arguments_value());
+            if self.event_payload_id.is_empty() {
+                self.hook_log(&format!("{prefix}tool: {call}"));
+            }
             jobs.push(ToolJob {
                 id: tc.id.to_string(),
                 name: tc.function.name.to_string(),
                 args: args_json,
-                call: format_tool_call_parts(&tc.function.name, &tc.function.arguments_value()),
+                call,
                 over_cap: tools::max_per_message(tc.function.name.as_str()).and_then(|cap| {
                     task_count += 1;
                     (task_count > cap).then(|| {
@@ -530,22 +525,24 @@ impl LoopState {
         let mut result_msgs = Vec::new();
         for (job, outcome) in jobs.into_iter().zip(outcomes) {
             let output = outcome.output;
-            let result_msg = format!("result: {}", trunc(&output, 200));
-            self.hook_log(&format!("{prefix}{result_msg}"));
+            if self.event_payload_id.is_empty() {
+                self.hook_log(&format!("{prefix}result: {}", trunc(&output, 200)));
+            }
             // Emit tool result via direct bus call.
             // Per-tool preview budget (Read uses a larger preview).
             let display = trunc(&output, tools::display_truncation(&job.name));
+            let delivery = self.route.emit_started(EventKind::ToolResult {
+                id: format!("{}{}", tool_ctx.id_prefix, job.id),
+                name: job.name.clone(),
+                call: job.call.clone(),
+                output: display,
+            });
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     return Err(cancelled_error());
                 }
-                _ = self.route.emit_async(EventKind::ToolResult {
-                    id: format!("{}{}", tool_ctx.id_prefix, job.id),
-                    name: job.name.clone(),
-                    call: job.call.clone(),
-                    output: display,
-                }) => {}
+                _ = delivery => {}
             }
 
             result_msgs.push(Message::tool_result(
@@ -1565,9 +1562,12 @@ mod tests {
     #[test]
     fn key_arg_picks_known_fields() {
         for (key, value) in [("file_path", "/tmp/x.py"), ("command", "echo hi")] {
-            assert_eq!(key_arg(&serde_json::json!({key: value})), value);
+            assert_eq!(
+                key_arg(&serde_json::json!({key: value})),
+                Some((key, value))
+            );
         }
-        assert_eq!(key_arg(&serde_json::json!({})), "");
+        assert_eq!(key_arg(&serde_json::json!({})), None);
     }
 
     use serde_json::{json, Value};
@@ -1588,19 +1588,9 @@ mod tests {
         format_tool_call_parts(tool, &formatting_args(tool, extras))
     }
 
-    fn formatted_log(tool: &str, extras: serde_json::Value) -> String {
-        enrich_log_line(tool, &formatting_args(tool, extras))
-    }
-
     fn assert_title(extras: serde_json::Value, expected: &str) {
         let tool = expected.split('(').next().unwrap();
         assert_eq!(formatted_title(tool, extras), expected);
-    }
-
-    fn assert_substrings(text: &str, cases: &[(&str, bool)]) {
-        for &(needle, present) in cases {
-            assert_eq!(text.contains(needle), present, "{needle:?} in {text}");
-        }
     }
 
     fn grep_with_secondaries(context_after: usize, format: fn(&str, Value) -> String) -> String {
@@ -1614,13 +1604,6 @@ mod tests {
             assert!(text.contains(needle), "{needle:?} in {text}");
         }
         text
-    }
-
-    fn capped_log(tool: &str, extras: serde_json::Value, cases: &[(&str, bool)]) -> String {
-        let line = formatted_log(tool, extras);
-        assert_substrings(&line, cases);
-        assert!(line.len() <= 200, "exceeds 200-char cap: {line}");
-        line
     }
 
     #[test]
@@ -1657,15 +1640,6 @@ mod tests {
     }
 
     #[test]
-    fn format_tool_call_parts_long_grep_glob_truncated() {
-        let long_glob = format!("*{}.rs", "x".repeat(300));
-        let title = formatted_title("Grep", json!({"glob": &long_glob}));
-        assert!(title.starts_with("Grep(pattern=\"fn run\""), "{title}");
-        // The glob value must be truncated; the full 300+ chars won't appear.
-        assert_substrings(&title, &[("glob=\"", true), (&long_glob, false)]);
-    }
-
-    #[test]
     fn format_tool_call_parts_uses_file_path_key() {
         for tool in ["Read", "Write", "Edit"] {
             assert_title(json!({}), &format!("{tool}(file_path=\"src/main.rs\")"));
@@ -1683,88 +1657,44 @@ mod tests {
         ] {
             assert_title(args, expected);
         }
-        // Long Done summary is truncated.
-        let long = formatted_title("Done", serde_json::json!({"summary": "x".repeat(300)}));
-        assert!(long.len() < 200, "long summary must be truncated: {long}");
-        assert!(long.starts_with("Done(summary=\""));
-    }
-
-    #[test]
-    fn format_tool_call_parts_no_vestigial_web_fetch() {
-        // WebFetch no longer exists; unrecognized tools get bare name.
-        assert_title(serde_json::json!({"url": "https://x.com"}), "WebFetch");
-    }
-
-    #[test]
-    fn enrich_log_line_secondary_args() {
-        let read = |offset, limit| json!({"file_path": "foo.rs", "offset": offset, "limit": limit});
-        let bash = |timeout| json!({"command": "make test", "timeout": timeout});
-        let cases: [(_, _, &[(&str, bool)]); 6] = [
-            (
-                "Read",
-                read(100, 50),
-                &[("offset=100", true), ("limit=50", true)],
-            ),
-            ("Read", read(0, 0), &[("offset", false), ("limit", false)]),
-            (
-                "Bash",
-                bash(60),
-                &[("timeout=60", true), ("\"make test\"", true)],
-            ),
-            ("Bash", bash(0), &[("timeout", false), ("\"", false)]),
-            ("Glob", json!({"path": "src/"}), &[("path=\"src/\"", true)]),
-            ("Glob", json!({}), &[("path=", false)]),
-        ];
-        for (tool, args, expected) in cases {
-            assert_substrings(&formatted_log(tool, args), expected);
+        for (length, expected_summary) in [
+            (150, "x".repeat(150)),
+            (300, format!("{}...", "x".repeat(200))),
+        ] {
+            assert_title(
+                json!({"summary": "x".repeat(length)}),
+                &format!("Done(summary={expected_summary:?})"),
+            );
         }
-        let line = grep_with_secondaries(0, formatted_log);
-        assert_substrings(&line, &[("context_after", false)]);
     }
 
     #[test]
-    fn enrich_log_line_truncates_long_primary_before_extras() {
-        // A very long Bash command should be truncated so timeout fits.
-        let long_cmd = "echo ".repeat(50).trim().to_string();
-        capped_log(
-            "Bash",
-            json!({"command": long_cmd, "timeout": 30}),
-            &[("timeout=30", true), ("...\"", true)],
-        );
-    }
-
-    /// Fix 2 regression: a Grep whose secondary args alone exceed the cap must
-    /// truncate the suffix and still fit the final 200-char log line, keeping
-    /// the leading context values visible instead of losing them to the outer
-    /// `trunc(..., 200)`.
-    #[test]
-    fn enrich_log_line_suffix_exceeds_cap() {
-        let line = capped_log(
-            "Grep",
-            json!({"max_matches": 50, "glob": format!("*{}.rs", "x".repeat(300)),
-                "path": "crates/gremlins/src/clients", "context_before": 2, "context_after": 2}),
-            &[("max_matches=50", true), ("context_after=2", false)],
-        );
-        assert!(
-            line.starts_with("\"...\" "),
-            "expected quoted placeholder: {line}"
-        );
-    }
-
-    fn assert_untruncated_secondary(tool: &str, key: &str, value: String, primary: &str) {
-        let line = capped_log(tool, json!({key: value}), &[]);
-        assert_eq!(line, format!("{primary:?} {key}={value:?}"));
-    }
-
-    #[test]
-    fn enrich_log_line_keeps_long_grep_glob_untruncated() {
-        // Values exceeding the title cap still fit the whole-line log budget.
-        assert_untruncated_secondary("Grep", "glob", "y".repeat(150), "fn run");
-    }
-
-    #[test]
-    fn enrich_log_line_keeps_long_glob_path_untruncated() {
-        assert_untruncated_secondary("Glob", "path", "z".repeat(150), "**/*.rs");
+    fn format_tool_call_parts_exact_formatting() {
+        let long_glob = "y".repeat(150);
+        for (args, expected) in [
+            (
+                json!({"command": "make test", "timeout": 60}),
+                "Bash(command=\"make test\", timeout=60)".to_string(),
+            ),
+            (
+                json!({"path": "src/"}),
+                "Glob(pattern=\"**/*.rs\", path=\"src/\")".to_string(),
+            ),
+            (
+                json!({"url": "https://x.com", "timeout": 60}),
+                "WebSearch(url=\"https://x.com\", timeout=60)".to_string(),
+            ),
+            (
+                json!({"glob": &long_glob}),
+                format!("Grep(pattern=\"fn run\", glob={long_glob:?})"),
+            ),
+            (
+                json!({"url": "https://x.com"}),
+                "UnknownTool(url=\"https://x.com\")".to_string(),
+            ),
+        ] {
+            assert_title(args, &expected);
+        }
     }
 
     #[test]
@@ -1772,9 +1702,74 @@ mod tests {
         // summary is lower priority than file_path, command, pattern.
         let summary = json!({"summary": "Completed task"});
         let file = json!({"file_path": "/tmp/x", "summary": "ignored"});
-        for (args, expected) in [(summary, "Completed task"), (file, "/tmp/x")] {
+        for (args, expected) in [
+            (summary, Some(("summary", "Completed task"))),
+            (file, Some(("file_path", "/tmp/x"))),
+        ] {
             assert_eq!(key_arg(&args), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn emit_tool_results_publishes_even_when_pre_cancelled() {
+        let run_id = "pre-cancelled-tool-result";
+        let (_subscription, mut rx) = subscribe_run(run_id);
+        let (_chat_subscription, _chat_rx) = crate::events::subscribe_run_backpressured(run_id, 1);
+        let route = EventRoute::new(CorrId::new().with_run(run_id), EventContext::default());
+        // Fill chat delivery without draining it. Cancellation must not wait
+        // for this subscriber, nor skip publication to the lossless bus.
+        route
+            .emit_async(EventKind::StreamChunk {
+                text: "full".into(),
+            })
+            .await;
+        let mut state = LoopState::new(
+            None,
+            "hi",
+            Box::new(ConversationStub::new("hi")),
+            0,
+            0,
+            false,
+            InteractiveSession::unattached(),
+            1,
+            false,
+            run_id,
+            route,
+        );
+        let mut tool_ctx = test_tool_ctx();
+        tool_ctx.id_prefix = "child.".into();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            state.emit_tool_results(
+                vec![ToolJob {
+                    id: "call_0".into(),
+                    name: "Bash".into(),
+                    args: "{\"command\":\"echo hello\"}".into(),
+                    call: "Bash(command=\"echo hello\")".into(),
+                    over_cap: None,
+                }],
+                vec![ToolOutcome::text("hello")],
+                &tool_ctx,
+                "",
+                &cancel,
+            ),
+        )
+        .await
+        .expect("cancelled tool results must not block on full chat delivery");
+        assert!(matches!(result, Err(ClientError::Cancelled)));
+        let events = drain_kinds(&mut rx);
+        assert!(
+            events.iter().any(|event| matches!(event,
+                EventKind::ToolResult { id, name, call, output }
+                    if id == "child.call_0"
+                        && name == "Bash"
+                        && call == "Bash(command=\"echo hello\")"
+                        && output == "hello"
+            )),
+            "pre-cancellation must not suppress the completed tool result"
+        );
     }
 
     #[tokio::test]
@@ -3356,6 +3351,10 @@ mod tests {
         assert_no_dump_files(&fixture.path);
 
         let events = drain_kinds(&mut bus_rx);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            EventKind::LogLine { line, .. } if line.starts_with("think:") || line.starts_with("text:")
+        )));
         first_matching!(events,
             EventKind::StreamChunk { text } if text == "child speaking" => (),
             "child prose must use ordinary stream events");
@@ -3366,21 +3365,16 @@ mod tests {
             EventKind::TurnComplete { text, .. } if text == "child speaking" => (),
             "child turn must use ordinary completion events");
 
-        let lines = events
-            .iter()
-            .filter_map(|event| match event {
-                EventKind::LogLine { line, .. } => Some(line.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.starts_with("think:") && !line.starts_with("text:")),
-            "reasoning and prose belong only in their structured stream events"
-        );
-        assert!(lines.iter().any(|line| line.starts_with("tool: Bash")));
-        assert!(lines.iter().any(|line| line.starts_with("result:")));
+        first_matching!(events,
+            EventKind::TurnComplete { tool_calls, .. }
+                if tool_calls.iter().any(|call| call == "Bash(command=\"echo hello-from-child\")") => (),
+            "child Bash call must use a structured completion event");
+        first_matching!(events,
+            EventKind::ToolResult { name, call, output, .. }
+                if name == "Bash"
+                    && call == "Bash(command=\"echo hello-from-child\")"
+                    && output.contains("hello-from-child") => (),
+            "child Bash result must use a structured tool event");
 
         // The child's live Bash output must reach the parent stream, carrying
         // the task-chain prefix rather than the raw provider id.
@@ -3413,16 +3407,17 @@ mod tests {
         assert_no_done_event(&mut rx);
     }
 
-    /// Fix 1 regression: a solo `Done` never flows through the normal
-    /// tool-execution path, so the completion handler must itself emit the
-    /// `tool: Done <summary>` log line and record the Done action-ledger entry
-    /// in the returned history. Both are asserted here at the loop level.
+    /// A solo `Done` bypasses normal tool execution but must still publish
+    /// its structured completion event and record the action-ledger entry.
     #[tokio::test]
-    async fn loop_done_emits_log_and_ledger() {
+    async fn loop_done_emits_event_and_ledger() {
         let (_subscription, mut rx) = subscribe_run("done_test");
         let run = run_history_loop("done_test", Box::new(ConversationStub::new("hi"))).await;
-        let logs = drain_bus_log(&mut rx).join("\n");
-        assert_contains(logs, "tool: Done implemented the fix");
+        let events = drain_kinds(&mut rx);
+        first_matching!(events,
+            EventKind::TurnComplete { tool_calls, .. }
+                if tool_calls == &["Done(summary=\"implemented the fix\")"] => (),
+            "Done must publish its call as a structured completion event");
         assert_done_ledger(&run, "Done implemented the fix");
     }
 
