@@ -1502,6 +1502,20 @@ mod tests {
     }
 
     #[test]
+    fn deletion_before_first_record_ends_follow_once() {
+        in_sandbox("deletion_before_first_record_ends_follow_once", || {
+            let dir = gremlins::config::state_root().join("gr-deleted-0001");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("state.json"), r#"{"id":"gr-deleted"}"#).unwrap();
+            let (mut follow, _) = LogFollow::start("gr-deleted", None, Format::Text, None).unwrap();
+            assert_eq!(follow.tick(), Tick::default());
+            fs::remove_dir_all(dir).unwrap();
+            assert!(matches!(follow.tick().end, Some(End::Error(_))));
+            assert_eq!(follow.tick(), Tick::default());
+        });
+    }
+
+    #[test]
     fn read_error_ends_follow_once() {
         in_sandbox("read_error_ends_follow_once", || {
             let error_dir = gremlins::config::state_root().join("gr-follow-error-0001");

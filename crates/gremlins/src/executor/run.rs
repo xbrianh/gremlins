@@ -720,7 +720,9 @@ impl Gremlin {
         }
         let close_result = if !self.is_daemon_run {
             self.state.store_ref().drain_writers().await;
-            match &self.run_log {
+            // A resumed run must not reuse the collector bound to this log.
+            self.accounting = Default::default();
+            match self.run_log.take() {
                 Some(log) => log.close().await,
                 None => Ok(()),
             }

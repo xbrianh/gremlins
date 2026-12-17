@@ -651,6 +651,9 @@ pub async fn run_shell_async(
     }
     drop(stdout);
     drop(stderr);
+    // Inherited pipes can outlive the drain deadline without reaching EOF.
+    emit_shell_tail(&mut stdout_line, false, &line_tx);
+    emit_shell_tail(&mut stderr_line, true, &line_tx);
     if let Some(publishing) = publication {
         stream_writer = Some(publishing.await);
     }
@@ -2569,7 +2572,9 @@ mod tests {
         let writer = store.append_stream("stream.log").await.unwrap();
         // The background child inherits both pipes after its parent exits.
         // Record its late attempt independently of the now-closed stdout pipe.
-        let cmd = "printf 'partial-out\\n'; printf 'partial-err\\n' >&2; (sleep 6; touch late-attempt; echo late-output; echo late-error >&2) &";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Exit before the instrumented script prints its newline-terminated footer.
+        let cmd = "printf 'partial-out'; printf 'partial-err' >&2; (sleep 6; touch late-attempt; echo late-output; echo late-error >&2) & exit 0";
         let started = Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(9),
@@ -2581,21 +2586,36 @@ mod tests {
                 &HashMap::new(),
                 None,
                 Some(writer),
-                None,
+                Some(tx),
             ),
         )
         .await
         .expect("pipe drain did not finish")
         .unwrap();
         assert_eq!(result.rc, 0);
-        assert!(result.output.contains("partial-out\n"));
+        assert!(result.output.ends_with("partial-outpartial-err"));
+        let mut tails = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if event.text.starts_with("partial-") {
+                tails.push((event.is_stderr, event.text));
+            }
+        }
+        tails.sort();
+        assert_eq!(
+            tails,
+            [
+                (false, "partial-out".to_string()),
+                (true, "partial-err".to_string())
+            ]
+        );
         assert_eq!(result.stderr, "partial-err");
         assert!(started.elapsed() >= Duration::from_secs(5));
         assert!(!dir.path().join("late-attempt").exists());
         store.drain_writers().await;
         let before = stream_text(&store);
-        assert!(before.contains("partial-out\n"));
-        assert!(before.contains("partial-err\n"));
+        let output = before.replace(cmd, "");
+        assert!(output.contains("partial-out"));
+        assert!(output.contains("partial-err"));
         assert!(before.ends_with("s) ---\n"));
         assert!(before.contains("--- exit: 0 (duration:"));
         let mut reopened = store.append_stream("stream.log").await.unwrap();

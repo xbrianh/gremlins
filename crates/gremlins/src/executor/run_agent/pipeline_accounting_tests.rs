@@ -369,6 +369,32 @@ fn assert_command_journal(
 }
 
 #[tokio::test]
+async fn standalone_resume_on_same_instance_appends_usage_for_both_invocations() {
+    use crate::executor::accounting_test_support::{records, usage_rows};
+
+    let spec = "cmd/pipeline-accounting-standalone-resume";
+    install_test_backend(
+        &ModelURI::parse(spec).unwrap().to_string(),
+        Arc::new(CommandBackend {
+            fail: false,
+            invocation: Mutex::new(None),
+        }),
+    );
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", spec)])
+        .model(spec)
+        .build();
+    let path = gremlin.state.state_dir();
+
+    assert_eq!(gremlin.run(None).await.unwrap(), 0);
+    assert_eq!(gremlin.run(Some("pipeline")).await.unwrap(), 0);
+
+    let journal = records(&path);
+    assert_eq!(journal.len(), 2);
+    assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
+    assert_eq!(usage_rows(&path).len(), 2);
+}
+
+#[tokio::test]
 async fn command_pipeline_persists_invocation_aggregate_on_success_and_failure() {
     for fail in [false, true] {
         let spec = if fail {

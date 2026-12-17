@@ -432,7 +432,15 @@ impl Gremlin {
     /// Open the run log (append-only, newline-terminated lines) for reading.
     /// Returns `NotFound` if the run has not logged yet.
     pub fn open_log(&self) -> Result<StreamReader, StateError> {
-        StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB)
+        match StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB) {
+            Err(StateError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !self.state.store_ref().exists("state.json") =>
+            {
+                Err(StateError::Other("run state no longer exists".into()))
+            }
+            result => result,
+        }
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,
@@ -979,6 +987,7 @@ mod tests {
             None,
             dir.path().to_path_buf(),
         );
+        gremlin.state.write_state(&Map::new()).unwrap();
         assert!(matches!(gremlin.open_log(), Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound));
         let mut writer = gremlin
@@ -1001,7 +1010,6 @@ mod tests {
         assert_eq!(text, "third\n");
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
-        gremlin.state.write_state(&Map::new()).unwrap();
         assert!(!gremlin.is_finished());
         assert_eq!(gremlin.exit_code(), None);
         gremlin.state.write_terminal_state(17);
