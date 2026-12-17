@@ -3,26 +3,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use serde::{Deserialize, Serialize};
-
 use crate::events::{
     CorrId, DispatchEvent, EventKind, ModelCallUsage, Recv, Subscriber, UsageStats,
 };
 
-use super::state::{StateError, StateStore};
+use super::state::contracts::{StateError, StateStore};
 
 mod ledger;
 pub use ledger::UsageLedger;
 
-pub use crate::events::UsageRecordKind;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageRecord {
-    pub kind: UsageRecordKind,
-    #[serde(with = "corr_serde")]
-    pub corr_id: CorrId,
-    pub usage: ModelCallUsage,
-}
+pub use crate::usage_record::{UsageRecord, UsageRecordKind};
 
 impl ModelCallUsage {
     /// Build a stage aggregate without inventing absent token counters.
@@ -67,23 +57,6 @@ impl ModelCallUsage {
             raw: serde_json::Value::Null,
             usage: usage.clone(),
         })
-    }
-}
-
-mod corr_serde {
-    use super::*;
-    pub(super) fn serialize<S: serde::Serializer>(
-        corr: &CorrId,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&corr.to_string())
-    }
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<CorrId, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
     }
 }
 

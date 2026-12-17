@@ -18,7 +18,8 @@ semantics. Keep those seams intact.
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | `Gremlin` handle. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
-| `state.rs` | `state.json` I/O, flock-guarded atomic updates, `StateData`, and the artifact registry. `StateStore` is the unified storage seam; `FileSystemStateStore` is the real implementation. |
+| `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `RunState` channels, applies `ErrorPolicy`, merges artifacts, and cleans up children. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
@@ -162,7 +163,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 |---|---|
 | Change the run loop / stage sequencing | `run.rs::Gremlin::run`, `run_stage_scoped`, `run_sequence` |
 | Change model selection | `model_resolution.rs::resolve_model_spec` |
-| Add or change storage/registry behavior | `state.rs::StateStore` trait + `FileSystemStateStore` |
+| Add or change storage/registry behavior | `state/contracts.rs::StateStore` trait + `state/filesystem.rs`, `state/artifacts.rs` |
 | Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
 | Understand forking | `gremlin.rs::Gremlin::fork`, `parallel.rs::run_parallel` |

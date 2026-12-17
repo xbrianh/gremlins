@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use thiserror::Error;
 
-use crate::executor::state::{MissingArtifact, StateStore};
+use crate::executor::state::contracts::{ArtifactRead, MissingArtifact};
 use crate::executor::vars;
 
 use super::loop_refs::replace_loop_references;
@@ -64,7 +64,7 @@ pub enum ResolveError {
 }
 
 pub async fn resolve_interpolation_map(
-    artifacts: &(impl StateStore + ?Sized),
+    artifacts: &(impl ArtifactRead + ?Sized),
     interpolation_map: &HashMap<String, String>,
     loop_iter: &str,
 ) -> Result<HashMap<String, String>, ResolveError> {
@@ -161,7 +161,7 @@ pub async fn resolve_interpolation_map(
 /// Resolve content interpolation and collect artifact checkout keys from
 /// an outputs map and interpolation map. Shared by agent and exec paths.
 pub(crate) async fn collect_checkout_keys(
-    store: &dyn StateStore,
+    store: &(impl ArtifactRead + ?Sized),
     interpolation_map: &HashMap<String, String>,
     outputs_map: &HashMap<String, String>,
     options: &HashMap<String, serde_json::Value>,

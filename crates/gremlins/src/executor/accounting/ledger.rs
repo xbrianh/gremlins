@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::events::{CorrId, ModelCallUsage};
 use crate::usage::RunUsage;
+use crate::usage_record::UsageRecord;
 
-use super::{add, counters, UsageRecord};
+use super::{add, counters};
 
 /// Immutable native accounting snapshot, independent of derived usage projections.
 #[derive(Debug, Clone)]

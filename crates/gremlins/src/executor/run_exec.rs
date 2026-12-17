@@ -14,7 +14,7 @@ use crate::executor::exec_runner::{
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
-use crate::executor::state::Checkout;
+use crate::executor::state::contracts::Checkout;
 use crate::executor::RunError;
 
 // ---------------------------------------------------------------------------

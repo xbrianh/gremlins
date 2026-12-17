@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::{
-    acquire_lock, durable_replace, read_json_map, StateError, RUN_LOG_BLOB, TOKEN_USAGE_JSONL,
-};
+use super::durable::{acquire_lock, durable_replace, read_json_map};
+use super::{StateError, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use crate::executor::accounting::{add, counters, projection_path, UsageLedger, UsageRecord};
 use crate::usage::RunUsage;
 

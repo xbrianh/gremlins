@@ -22,6 +22,7 @@ pub mod skills;
 pub mod stage_spec;
 pub(crate) mod task_kind;
 pub mod usage;
+pub mod usage_record;
 
 /// Build version shared by CLI and daemon.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{acquire_lock, resume_write_failure};
+use super::durable::{acquire_lock, resume_write_failure};
 
 const JOURNAL: &str = ".resume-model-recovery.json";
 const PUBLICATION_ID: &str = "resume_publication_id";

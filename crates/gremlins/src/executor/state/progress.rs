@@ -1,6 +1,11 @@
 //! Durable execution progress and output publication share one state snapshot.
-use super::*;
+use super::durable::{acquire_lock, durable_replace, read_json_map};
+use super::filesystem::{check_writer, is_file_artifact, FileSystemStateStore, WriterLease};
+use super::{now_stamp, projection, CancellationToken, DuplicateArtifact, StateError, StateStore};
 use crate::definition::ExecutorStage;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs::File;
 
 /// Durable structural frame used to reconstruct ordinary resume dispatch.
 pub(crate) fn cursor_frame(stage: &ExecutorStage) -> Value {
@@ -449,7 +454,10 @@ fn publish_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::uri::Uri;
     use serde_json::json;
+    use std::path::Path;
+    use std::sync::Arc;
 
     fn store(root: &Path) -> FileSystemStateStore {
         std::fs::create_dir_all(root).unwrap();
