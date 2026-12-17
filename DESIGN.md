@@ -48,7 +48,7 @@ A multi-stage call directly under parallel is kept together as one sequence
 child named for the recipe. A call-site skip guard requires exactly one
 expanded stage; whole-call guards belong on an explicit sequence. Recipe
 headers accept only `name`, `description`, `metadata.*`, `required-prompt`, and
-`required-options[]`, not `model`, `task-models`, or sequence controls. Call-site
+`required-options[]`. Call-site
 `model` and `task-models` are independent defaults, each applied only when an
 expanded top-level stage does not already set that field. Sequence controls
 belong on stages. Expanded snapshots freeze the resulting tree for resume.

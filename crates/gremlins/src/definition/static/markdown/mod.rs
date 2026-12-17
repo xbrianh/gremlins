@@ -86,9 +86,8 @@ pub fn summarize_definition(path: &Path) -> Result<DefinitionSummary, SchemaErro
     let (value, _) = translate::translate(&path, &absolute, &overlay, header, body)?;
     summary.stages = value["stages"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|stage| stage["name"].as_str().map(String::from))
         .collect();
     Ok(summary)

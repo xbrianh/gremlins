@@ -76,7 +76,7 @@ snapshot() {
         mkdir "$scratch/no-hooks" || exit 1
         # `-c` layers on top of any inherited GIT_CONFIG_* settings.
         # A split index would write `sharedindex.*` files into the real Git
-        # directory, so consolidate the private copy into one self-contained
+        # directory, so flatten the private copy into one self-contained
         # file and keep Git from splitting it again.
         git_private=(git -c core.hooksPath="$scratch/no-hooks" -c core.splitIndex=false)
         "${git_private[@]}" update-index --no-split-index || exit 1

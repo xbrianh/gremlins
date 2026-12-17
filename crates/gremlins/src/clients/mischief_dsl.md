@@ -254,16 +254,12 @@ during cleanup, including removal and cleanup after successful CLI landing.
 Recipes always contain a stage tree and cannot contain bootstrap or land.
 Artifact bindings belong on stages.
 
-Only the following keys are accepted in recipe headers; `model` and
-`task-models` are not accepted.
-
 | Recipe header key | Meaning |
 |---|---|
 | `name`, `description`, `metadata.*` | As for pipelines, but description is optional |
 | `required-options[]`, `required-prompt` | Caller requirements checked at the call site |
 
-Recipes insert their stages directly, preserving stage names. Recipe headers
-contain no sequence controls: put `max-iterations`, `interval` and
+Recipes insert their stages directly, preserving stage names. Put `max-iterations`, `interval` and
 `skip-if-exists` on an explicit sequence when they must govern the whole call.
 A call-site skip guard requires exactly one expanded stage and replaces that stage's guard.
 Call-site `model` and `task-models` are independent defaults: each applies to

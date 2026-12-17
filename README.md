@@ -568,8 +568,7 @@ the heading must name it. `required-options[]` and `required-prompt` declare
 caller requirements. Expansion inserts the recipe's stages directly, preserving
 their names. To give the call a named scope, loop, or whole-call skip guard,
 write an explicit sequence around it. Recipe headers accept only `name`,
-`description`, `metadata.*`, `required-prompt`, and `required-options[]`, not
-`model`, `task-models`, or sequence settings. A call-site `skip-if-exists`
+`description`, `metadata.*`, `required-prompt`, and `required-options[]`. A call-site `skip-if-exists`
 requires exactly one expanded stage and replaces that stage's guard. Call-site `model`
 and `task-models` are independent defaults: each applies to every expanded
 top-level stage that does not already set that field. Under parallel, a
