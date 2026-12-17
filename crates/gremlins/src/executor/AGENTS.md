@@ -18,6 +18,10 @@ semantics. Keep those seams intact.
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | `Gremlin` handle. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
+| `gremlin/launch.rs` | Launch validation, ID reservation, workspace creation, initial state, and definition snapshot. |
+| `gremlin/runtime.rs` | Deferred resume position, definition loading, client/environment resolution, and runtime installation. |
+| `gremlin/fork.rs` | Child identity, model/client selection, inherited state, and definition snapshot. |
+| `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
@@ -166,8 +170,8 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 | Add or change storage/registry behavior | `state/contracts.rs::StateStore` trait + `state/filesystem.rs`, `state/artifacts.rs` |
 | Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
-| Understand forking | `gremlin.rs::Gremlin::fork`, `parallel.rs::run_parallel` |
-| Change parallel error policy / merging | `parallel.rs` — `run_parallel`, `merge_child_artifacts` |
+| Understand forking | `gremlin/fork.rs`, `parallel.rs::run_parallel` |
+| Change parallel error policy / merging | `parallel.rs` — `apply_error_policy`, `publish_child_outputs` |
 | Add a supervisor op | `supervisor/ops/` — `control.rs` (launch/stop/resume/rm), `model.rs` (model/chat_model/compact), `query.rs` (ls/status/info/artifact/snapshot). Wire new ops through `dispatch_op` in `supervisor/mod.rs`. |
 | Add or change live stage display / input | `stage_boundary.rs` (boundary producer), `supervisor/attachment.rs` (live-only passive watch), and `supervisor/input.rs` (separate exact execution input) |
 | Add or change agent stage execution / conversation I/O | `run_agent.rs` + `agent_runner.rs` |
