@@ -87,11 +87,11 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
     apply_watch_frame(
         &mut app,
         &mut live,
-        &json!({"type":"lagged","dropped":42}),
+        &json!({"type":"lagged","message":"display fell behind"}),
         7,
         &Some(7),
     );
-    assert!(rendered(&app, &mut live).contains("stream discontinuity"));
+    assert!(rendered(&app, &mut live).contains("[lagged: display fell behind]"));
     move_watch_cursor(&mut app, 1);
     let after = rendered(&app, &mut live);
     assert!(!after.contains("publish output outside cursor"), "{after}");

@@ -91,7 +91,7 @@ async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
     assert_eq!(
         outbox.pop_for_send(),
         Some(json!({"type":"lagged", "id":"run",
-            "message":"watch output overflow: frames were dropped"}))
+            "message":"display fell behind; some live events were not shown (the run is not affected)"}))
     );
     assert_eq!(outbox.pop_for_send(), Some(terminal));
     assert!(outbox.is_empty());
@@ -162,7 +162,10 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     }
     let gap = next(&mut rx).await;
     assert_eq!(gap["type"], "lagged");
-    assert!(gap["message"].as_str().unwrap().contains("overflow"));
+    assert_eq!(
+        gap["message"],
+        "display fell behind; some live events were not shown (the run is not affected)"
+    );
     settle().await;
     assert!(rx.try_recv().is_err());
     tx.send(frame(257)).await.unwrap();

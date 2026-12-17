@@ -159,15 +159,13 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
 ) -> io::Result<()> {
     if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
         if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
-            if message == crate::daemon_client::chat::DISCONTINUITY_NOTICE {
-                let target = Target::from_run(run_id.clone());
-                if target != app.session_chat_target() || app.session_recreating {
-                    return Ok(());
-                }
-                live_area.with_target_transcript(&target, |transcript, _| {
-                    transcript.push_transcript_line(format!("⚠ {message}"));
-                });
+            let target = Target::from_run(run_id.clone());
+            if target != app.session_chat_target() || app.session_recreating {
+                return Ok(());
             }
+            live_area.with_target_transcript(&target, |transcript, _| {
+                transcript.push_transcript_line(format!("⚠ {message}"));
+            });
         }
         return Ok(());
     }

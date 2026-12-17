@@ -141,18 +141,6 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
     let session_chat = app.session_chat_target();
-    if turn.is_none() {
-        if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
-            if message != crate::daemon_client::chat::DISCONTINUITY_NOTICE {
-                return Ok(());
-            }
-            live_area.with_target_transcript(&session_chat, |transcript, _| {
-                transcript.push_transcript_line(format!("⚠ {message}"));
-            });
-            return Ok(());
-        }
-    }
-
     // Filter turn-scoped events, including task progress, before touching the transcript.
     let expected = app.conversations.session_chat_turn();
     if !turn
