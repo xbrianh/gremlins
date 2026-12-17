@@ -1693,6 +1693,19 @@ struct PreparedLaunch {
     model_override: Option<String>,
 }
 
+enum PreparationError {
+    InvalidInvocation(String),
+    Operational(String),
+}
+
+impl std::fmt::Display for PreparationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInvocation(message) | Self::Operational(message) => f.write_str(message),
+        }
+    }
+}
+
 impl PreparedLaunch {
     fn into_options(self, ephemeral: bool, log_level: Option<String>) -> LaunchOptions {
         LaunchOptions {
@@ -1712,25 +1725,27 @@ async fn prepare_launch(
     definition: &str,
     mut raw_args: Vec<String>,
     cli_model: Option<String>,
-) -> Result<PreparedLaunch, String> {
+) -> Result<PreparedLaunch, PreparationError> {
+    use PreparationError::{InvalidInvocation, Operational};
     // `--model` is a reserved launch option, but the free-form bootstrap-arg
     // list is a trailing var-arg, so clap captures `--model` there once any
     // bootstrap input has been seen. Pull it back out before bootstrap
     // parsing so `gremlins launch demo --goal text --model cmd/true` works.
-    let model_override = extract_model_override(&mut raw_args, cli_model)?;
+    let model_override =
+        extract_model_override(&mut raw_args, cli_model).map_err(InvalidInvocation)?;
     let model_override_str = model_override.clone();
 
     // Parse --key value pairs up front so malformed trailing args fail fast,
     // before any config or definition resolution.
-    parse_stage_inputs(&raw_args)?;
+    parse_stage_inputs(&raw_args).map_err(InvalidInvocation)?;
 
     // Bootstrap the global config so path resolvers work.
-    config::init_global().map_err(|e| e.to_string())?;
+    config::init_global().map_err(|e| Operational(e.to_string()))?;
 
     // Resolve the definition to a definition path.
     let project_root = config::project_root();
     let definition_path = discovery::resolve_definition_path(definition, project_root.clone())
-        .map_err(|e| format!("definition not found: {e}"))?;
+        .map_err(|e| InvalidInvocation(format!("definition not found: {e}")))?;
 
     // Load the definition just enough to validate --key args against
     // bootstrap.source.
@@ -1742,7 +1757,7 @@ async fn prepare_launch(
         model_override.as_deref(),
         default_model.as_deref(),
     )
-    .map_err(|e| format!("invalid definition: {e}"))?;
+    .map_err(|e| InvalidInvocation(format!("invalid definition: {e}")))?;
 
     // Resolve `filepath`-typed bootstrap sources to absolute paths so the
     // daemon can bind them regardless of its own working directory. The
@@ -1750,7 +1765,8 @@ async fn prepare_launch(
     // invoking cwd wins, then `project_root`.
     let resolved_args = match &gremlin_def.bootstrap.source {
         Some(source) => {
-            let cwd = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
+            let cwd = std::env::current_dir()
+                .map_err(|e| Operational(format!("current directory: {e}")))?;
             resolve_filepath_args(&raw_args, source, &project_root, &cwd)
         }
         None => raw_args.to_vec(),
@@ -1758,26 +1774,27 @@ async fn prepare_launch(
 
     // Parse --key value pairs from the (possibly rewritten) free-form args,
     // so validation sees the same absolute paths sent to the daemon.
-    let stage_inputs = parse_stage_inputs(&resolved_args)?;
+    let stage_inputs = parse_stage_inputs(&resolved_args).map_err(InvalidInvocation)?;
 
     match &gremlin_def.bootstrap.source {
         Some(source) => {
             let declared: Vec<String> = source.all_sources();
             for key in stage_inputs.keys() {
                 if !declared.iter().any(|d| d == key) {
-                    return Err(format!(
+                    return Err(InvalidInvocation(format!(
                         "unknown input {key:?} — definition declares sources: {}",
                         declared.join(", ")
-                    ));
+                    )));
                 }
             }
-            bootstrap::validate_source_values(source, &stage_inputs).map_err(|e| format!("{e}"))?;
+            bootstrap::validate_source_values(source, &stage_inputs)
+                .map_err(|e| InvalidInvocation(format!("{e}")))?;
         }
         None => {
             if !stage_inputs.is_empty() {
-                return Err(
+                return Err(InvalidInvocation(
                     "definition declares no bootstrap.source — no --key args allowed".to_string(),
-                );
+                ));
             }
         }
     }
@@ -1800,16 +1817,20 @@ async fn launch_wait(
     log_level: Option<String>,
 ) -> i32 {
     let prepared = async {
-        let log_level = extract_log_level(&mut args, log_level)?;
+        let log_level =
+            extract_log_level(&mut args, log_level).map_err(PreparationError::InvalidInvocation)?;
         let prepared = prepare_launch(definition, args, model).await?;
-        Ok::<_, String>((prepared, log_level))
+        Ok::<_, PreparationError>((prepared, log_level))
     }
     .await;
     let (prepared, log_level) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("gremlins: {error}");
-            return 2;
+            return match error {
+                PreparationError::InvalidInvocation(_) => 2,
+                PreparationError::Operational(_) => 5,
+            };
         }
     };
     let result = daemon_client::launch_wait(prepared.into_options(ephemeral, log_level)).await;
@@ -1831,7 +1852,9 @@ async fn launch(
 ) -> Result<(), String> {
     let mut raw_args = raw_args;
     let log_level = extract_log_level(&mut raw_args, cli_log_level)?;
-    let prepared = prepare_launch(definition, raw_args, cli_model).await?;
+    let prepared = prepare_launch(definition, raw_args, cli_model)
+        .await
+        .map_err(|error| error.to_string())?;
 
     // Send launch request to executor.
     let response = executor_request(SessionRequest::LaunchWithOptions(
@@ -1851,7 +1874,9 @@ async fn validate(
     raw_args: Vec<String>,
     cli_model: Option<String>,
 ) -> Result<(), String> {
-    let prepared = prepare_launch(definition, raw_args, cli_model).await?;
+    let prepared = prepare_launch(definition, raw_args, cli_model)
+        .await
+        .map_err(|error| error.to_string())?;
     {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
