@@ -29,6 +29,7 @@ mod artifacts;
 mod durable;
 mod fields;
 mod filesystem;
+mod streams;
 pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
 pub(crate) use durable::attempt_dir_path;
@@ -440,7 +441,7 @@ pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
 mod tests {
     use super::contracts::{
         BlobMode, Checkout, Collision, MissingArtifact, StateBlob, StateError, StateStore,
-        ACTIVE_INVOCATIONS,
+        StreamChunk, StreamWriter, ACTIVE_INVOCATIONS,
     };
     use super::fields::{as_i64, patch_map};
     use super::*;
@@ -1992,6 +1993,16 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl StateStore for StubStore {
+            async fn append_stream(&self, _: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+                Err(StateError::Other("unsupported".into()))
+            }
+            fn read_stream(
+                &self,
+                _: &str,
+                _: std::ops::Range<u64>,
+            ) -> Result<StreamChunk, StateError> {
+                Err(StateError::Other("unsupported".into()))
+            }
             fn cursor_enter(&self, _path: &[String], _frame: Value) -> Result<(), StateError> {
                 unreachable!("checkout stub does not execute stages")
             }

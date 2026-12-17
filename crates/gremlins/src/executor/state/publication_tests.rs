@@ -1,11 +1,13 @@
 use super::fields::patch_map;
 use super::*;
 use crate::executor::state::contracts::{
-    BlobMode, MissingArtifact, StateBlob, StateError, StateStore,
+    BlobMode, MissingArtifact, StateBlob, StateError, StateStore, StreamChunk, StreamWriter,
 };
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
+#[path = "stream_tests.rs"]
+mod stream_tests;
 use std::io::{Cursor, Read};
 use std::sync::{Barrier, Mutex};
 
@@ -13,10 +15,47 @@ use std::sync::{Barrier, Mutex};
 struct MemoryData {
     state: Map<String, Value>,
     blobs: HashMap<String, Vec<u8>>,
+    stream_writers: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct MemoryStore(Arc<Mutex<MemoryData>>);
+
+struct MemoryStreamWriter {
+    store: Arc<Mutex<MemoryData>>,
+    name: String,
+    pending: Vec<u8>,
+}
+
+impl Drop for MemoryStreamWriter {
+    fn drop(&mut self) {
+        self.store.lock().unwrap().stream_writers.remove(&self.name);
+    }
+}
+
+#[async_trait::async_trait]
+impl StreamWriter for MemoryStreamWriter {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        self.pending.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), StateError> {
+        let pending = std::mem::take(&mut self.pending);
+        self.store
+            .lock()
+            .unwrap()
+            .blobs
+            .entry(self.name.clone())
+            .or_default()
+            .extend_from_slice(&pending);
+        Ok(())
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<(), StateError> {
+        self.flush().await
+    }
+}
 
 impl MemoryStore {
     fn publish(
@@ -122,6 +161,44 @@ impl StateStore for MemoryStore {
             .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
         Ok(Box::new(Cursor::new(bytes)))
     }
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+        super::filesystem::validate_blob_name(name)?;
+        let mut data = self.0.lock().unwrap();
+        if !data.stream_writers.insert(name.to_owned()) {
+            return Err(StateError::Other("stream already has a live writer".into()));
+        }
+        data.blobs.entry(name.to_owned()).or_default();
+        Ok(Box::new(MemoryStreamWriter {
+            store: self.0.clone(),
+            name: name.to_owned(),
+            pending: Vec::new(),
+        }))
+    }
+
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        super::filesystem::validate_blob_name(name)?;
+        let data = self.0.lock().unwrap();
+        let bytes = data
+            .blobs
+            .get(name)
+            .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+        let len = bytes.len() as u64;
+        let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+        let end = usize::try_from(range.end)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let bytes = if start < end {
+            bytes[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(StreamChunk { len, bytes })
+    }
+
     fn exists(&self, name: &str) -> bool {
         self.0.lock().unwrap().blobs.contains_key(name)
     }

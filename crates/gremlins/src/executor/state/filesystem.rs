@@ -2,7 +2,7 @@
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
     BlobMode, CancellationToken, Checkout, Collision, MissingArtifact, StateBlob, StateError,
-    StateStore,
+    StateStore, StreamChunk, StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::rand_hex;
@@ -117,8 +117,8 @@ impl BlockingWriters {
         let (lease, owner) = tokio::sync::oneshot::channel();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            check_writer(&lease)?;
-            write(&lease)
+            // Drop the job's captures before releasing the drain permit.
+            check_writer(&lease).and_then(move |()| write(&lease))
         })
         .await
         .map_err(|error| StateError::Other(error.to_string()))?;
@@ -225,6 +225,29 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+        validate_blob_name(name)?;
+        let path = self.root.path().join(name);
+        let writers = self.writers.clone();
+        let writer = self
+            .writers
+            .run(move |lease| {
+                check_writer(lease)?;
+                super::streams::AppendWriter::new(path, writers)
+            })
+            .await?;
+        Ok(Box::new(writer))
+    }
+
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        validate_blob_name(name)?;
+        super::streams::read(self.root.path().join(name), range)
+    }
+
     async fn drain_writers(&self) {
         drop(self.writers.0.write().await);
     }

@@ -968,6 +968,20 @@ macro_rules! unused_store_methods {
 
 #[async_trait::async_trait]
 impl StateStore for LegacyStore {
+    async fn append_stream(
+        &self,
+        _: &str,
+    ) -> Result<Box<dyn crate::executor::state::contracts::StreamWriter>, StateError> {
+        Err(StateError::Other("unsupported".into()))
+    }
+    fn read_stream(
+        &self,
+        _: &str,
+        _: std::ops::Range<u64>,
+    ) -> Result<crate::executor::state::contracts::StreamChunk, StateError> {
+        Err(StateError::Other("unsupported".into()))
+    }
+
     async fn publish_stage_outputs(
         &self,
         _local: &dyn StateStore,

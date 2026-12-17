@@ -42,6 +42,20 @@ macro_rules! delegate {
 
 #[async_trait::async_trait]
 impl StateStore for CountingStore {
+    async fn append_stream(
+        &self,
+        name: &str,
+    ) -> Result<Box<dyn crate::executor::state::contracts::StreamWriter>, StateError> {
+        self.inner.append_stream(name).await
+    }
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<crate::executor::state::contracts::StreamChunk, StateError> {
+        self.inner.read_stream(name, range)
+    }
+
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -107,6 +108,26 @@ pub enum BlobMode {
     Append,
 }
 
+/// A stream only grows and has one writer at a time. `write` may only buffer;
+/// `flush` returns once all bytes written so far are visible to readers. `close`
+/// flushes, then gives up the stream. Dropping keeps flushed bytes and gives up
+/// the stream when any in-progress flush ends. After a write or flush fails,
+/// every later call on that writer fails.
+#[async_trait::async_trait]
+pub trait StreamWriter: Send {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError>;
+    async fn flush(&mut self) -> Result<(), StateError>;
+    async fn close(self: Box<Self>) -> Result<(), StateError>;
+}
+
+/// A bounded byte range. Offsets are byte offsets, not character positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamChunk {
+    pub bytes: Vec<u8>,
+    /// Full visible stream length, independent of the requested range.
+    pub len: u64,
+}
+
 /// Name of the append-only JSONL file that records per-stage token usage.
 pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 
@@ -165,6 +186,15 @@ pub struct Checkout {
 pub trait StateStore: Send + Sync + Debug {
     /// Wait for blocking writes whose calling tasks may already have been aborted.
     async fn drain_writers(&self) {}
+
+    /// Open at the end, creating the stream if missing. Reopening is normal.
+    /// Opening a stream with a live writer is an error.
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError>;
+
+    /// Block to read the bytes currently visible in a half-open range and the
+    /// full visible stream length. Missing streams return an Io error of kind
+    /// NotFound. Ranges past EOF and empty ranges return empty bytes.
+    fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
 
     // --- state.json ---
 

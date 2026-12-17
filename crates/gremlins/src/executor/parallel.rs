@@ -804,9 +804,10 @@ async fn run_join_commands(
             let blob_name = format!("command_logs/join-{safe_name}.log");
             let log_writer = gremlin
                 .state
-                .open_blob(&blob_name, BlobMode::Append)
-                .ok()
-                .map(|b| b as Box<dyn std::io::Write + Send>);
+                .store_ref()
+                .append_stream(&blob_name)
+                .await
+                .ok();
 
             let mut env: HashMap<String, String> = gremlin.env.clone();
             env.insert("GREMLIN_WORKDIR".to_string(), parent_workdir.clone());

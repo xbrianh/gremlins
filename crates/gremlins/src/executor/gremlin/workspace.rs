@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::{system_env, Gremlin};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
-use crate::executor::state::{self, contracts::BlobMode};
+use crate::executor::state;
 use crate::executor::{vars, RunError};
 
 impl Gremlin {
@@ -146,11 +146,7 @@ impl Gremlin {
         let log_name = format!("fork-{child_key}");
         let safe_name = sanitize_log_filename(child_key);
         let blob_name = format!("command_logs/fork-{safe_name}.log");
-        let log_writer = self
-            .state
-            .open_blob(&blob_name, BlobMode::Append)
-            .ok()
-            .map(|b| b as Box<dyn std::io::Write + Send>);
+        let log_writer = self.state.store_ref().append_stream(&blob_name).await.ok();
         let result = run_logged_commands(
             &log_name,
             &substituted_cmds,
@@ -344,9 +340,10 @@ impl Gremlin {
         let log_name = "clean";
         let log_writer = self
             .state
-            .open_blob("command_logs/clean.log", state::contracts::BlobMode::Append)
-            .ok()
-            .map(|b| b as Box<dyn std::io::Write + Send>);
+            .store_ref()
+            .append_stream("command_logs/clean.log")
+            .await
+            .ok();
         let result = run_logged_commands(
             log_name,
             substituted,

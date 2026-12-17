@@ -375,6 +375,25 @@ checks, and file copy) through a single trait. There is no separate
 "localized" companion trait — the filesystem-scoped operations are part of
 `StateStore` itself.
 
+Append-only command logs use `StateStore::append_stream(name).await`, which
+returns an owned `StreamWriter`, rather than a synchronous blob writer.
+`write` buffers bytes; `flush` publishes them for `read_stream(name, start..end)`
+byte-range reads, and `close` flushes and releases the writer. Dropping a writer
+keeps flushed bytes and releases the stream after any in-progress flush ends.
+A stream only grows and has one live writer; reopening continues at its end.
+Reads block and return the requested visible bytes plus the full visible length;
+a missing stream is a NotFound I/O error, and a range beyond EOF is empty.
+Filesystem writers hold a nonblocking exclusive flock on the actual log file,
+and every append is tracked by the store's blocking-writer drain.
+
+Exec, bootstrap, fork, clean, and parallel join commands retain their
+`command_logs/` names and treat failure to open a log as nonfatal.
+`run_logged_commands` owns one stream for the header, live output, and footer,
+flushes output as it arrives, then awaits close before returning. This makes
+partial output readable while a command is still running and preserves append
+order across repeated invocations. Runs drain in-flight store writers before
+publishing terminal completion; they must not detach log-writing tasks.
+
 **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
 
 The store has two consumers with different needs:

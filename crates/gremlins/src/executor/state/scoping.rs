@@ -1,6 +1,7 @@
 //! Key-restricted filesystem checkout wrapper.
 use super::contracts::{
     BlobMode, CancellationToken, Checkout, MissingArtifact, StateBlob, StateError, StateStore,
+    StreamChunk, StreamWriter,
 };
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -109,6 +110,17 @@ impl Debug for ScopedFileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for ScopedFileSystemStateStore {
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+        self.inner.append_stream(name).await
+    }
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        self.inner.read_stream(name, range)
+    }
+
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }
