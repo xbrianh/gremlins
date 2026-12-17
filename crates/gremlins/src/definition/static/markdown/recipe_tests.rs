@@ -417,6 +417,28 @@ fn declared_recipe_options_apply_defaults_and_validate_calls() {
 }
 
 #[test]
+fn ordinary_fences_in_agent_and_use_prompts_expand_recipe_options() {
+    let project = Project::new();
+    project.write(
+        "stages/inner.gremlin.md",
+        "---\n---\n# @agent worker\n```config\nprompt-files[]: {{prompt}}\n```\n",
+    );
+    let path = project.pipeline("# @use work\n```config\noptions.language: Rust\n```\n");
+    for marker in ["@agent worker", "@use inner"] {
+        let example = "```json\n{\"language\": \"{{options.language}}\"}\n```";
+        project.write(
+            "stages/work.gremlin.md",
+            &format!("---\noptions.language: string\n---\n# {marker}\n{example}\n"),
+        );
+        assert_eq!(
+            project.parse(&path)["stages"][0]["prompt"],
+            json!(["```json\n{\"language\": \"Rust\"}\n```"]),
+            "{marker}"
+        );
+    }
+}
+
+#[test]
 fn recipe_option_usage_reports_placeholder_and_declaration_lines() {
     for (recipe, line, message) in [
         (
@@ -427,6 +449,11 @@ fn recipe_option_usage_reports_placeholder_and_declaration_lines() {
         (
             "---\n---\n# @agent work\nRead {{options.typo}}.\n",
             4,
+            "undeclared option 'typo'",
+        ),
+        (
+            "---\n---\n# @agent work\n```json\n{\"language\": \"{{options.typo}}\"}\n```\n",
+            5,
             "undeclared option 'typo'",
         ),
         (

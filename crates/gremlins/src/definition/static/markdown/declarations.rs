@@ -121,14 +121,14 @@ fn check_blocks(
     used: &mut BTreeSet<String>,
 ) -> Result<(), SchemaError> {
     for block in blocks {
+        let has_prompt = matches!(block.kind.as_str(), "agent" | "use");
         for node in &block.content {
             let (text, start, config) = match node {
-                Content::Text { text, line } if matches!(block.kind.as_str(), "agent" | "use") => {
-                    (text, *line, false)
-                }
+                Content::Text { text, line } if has_prompt => (text, *line, false),
                 Content::Fence {
                     text, line, label, ..
                 } if PAYLOADS.contains(&label.as_str()) => (text, line + 1, label == "config"),
+                Content::Fence { raw, line, .. } if has_prompt => (raw, *line, false),
                 _ => continue,
             };
             for (offset, text) in text.lines().enumerate() {

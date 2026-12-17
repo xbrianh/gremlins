@@ -262,6 +262,7 @@ pub async fn run_definition_bootstrap(
             }
             let name = name.strip_suffix('?').unwrap_or(name);
             let value = path.to_string_lossy().into_owned();
+            values.insert(name.to_owned(), value.clone());
             values.insert(name.replace('-', "_"), value.clone());
             values.insert(name.replace('_', "-"), value);
         }
@@ -498,6 +499,24 @@ mod tests {
         );
         assert_artifact(&gremlin, "artifact://nested/pr.txt", "123").await;
         assert!(!gremlin.state.is_registered("artifact://report.txt").await);
+    }
+
+    #[tokio::test]
+    async fn mixed_style_output_resolves_authored_name_and_both_aliases() {
+        let uri = "artifact://notes.txt";
+        let bootstrap = Bootstrap {
+            outputs: HashMap::from([("review-notes_v2".into(), uri.into())]),
+            launch_cmds: strings(&[
+                "printf A > {review-notes_v2}",
+                "printf B >> {review_notes_v2}",
+                "printf C >> {review-notes-v2}",
+            ]),
+            ..Default::default()
+        };
+        let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
+
+        assert!(gremlin.state.is_registered(uri).await);
+        assert_artifact(&gremlin, uri, "ABC").await;
     }
 
     #[tokio::test]
