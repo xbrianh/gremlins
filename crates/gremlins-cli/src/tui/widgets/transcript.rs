@@ -1051,19 +1051,20 @@ impl LiveAreaWidget for TranscriptWidget {
         }
 
         let mut y = inner.y + fifo_h;
+        let mut remaining_rows = area.height.saturating_sub(fifo_h);
+        let mut remaining_title_rows = self.tools_min_height(width, ctx);
         for stream in self.tools.values_mut() {
-            if y >= inner.y + area.height {
-                break;
+            remaining_title_rows =
+                remaining_title_rows.saturating_sub(stream.min_height(width, ctx));
+            let stream_rows = stream
+                .desired_height(width, ctx)
+                .min(remaining_rows.saturating_sub(remaining_title_rows));
+            if stream_rows > 0 {
+                let tool_area = Rect::new(inner.x, y, width, stream_rows);
+                LiveAreaWidget::render(stream, tool_area, buf, ctx);
+                y += stream_rows;
+                remaining_rows = remaining_rows.saturating_sub(stream_rows);
             }
-            let stream_rows = stream.desired_height(width, ctx);
-            if stream_rows == 0 {
-                continue;
-            }
-            let remaining = area.height.saturating_sub(y.saturating_sub(inner.y));
-            let stream_rows = stream_rows.min(remaining);
-            let tool_area = Rect::new(inner.x, y, width, stream_rows);
-            LiveAreaWidget::render(stream, tool_area, buf, ctx);
-            y += stream_rows;
         }
     }
 }

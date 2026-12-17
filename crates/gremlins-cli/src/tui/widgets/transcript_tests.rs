@@ -1386,39 +1386,62 @@ fn non_streaming_tool_seals_accumulated_text_before_inserting_block() {
 #[test]
 fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
     let ctx = input_ctx("", 0);
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    // Two live tools whose combined desired height exceeds the area.
-    // No response — the prompt alone must survive the FIFO floor.
-    for i in 0..8 {
-        transcript.push_tool_output_chunk("t1", "Bash(command=\"one\")", &format!("one {i}\n"));
-        transcript.push_tool_output_chunk("t2", "Bash(command=\"two\")", &format!("two {i}\n"));
+    let calls = ["Bash(command=\"one\")", "Bash(command=\"two\")"];
+    for cols in [40, 16] {
+        // Each viewport starts fresh because rendering trims the live body tail.
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("hi".to_string());
+        transcript.push_tool_output_chunk("t1", calls[0], "");
+        transcript.push_tool_output_chunk("t2", calls[1], "");
+        for i in 0..5 {
+            transcript.push_tool_output_chunk("t1", calls[0], &format!("one {i}\n"));
+        }
+        LiveAreaWidget::finalize(&mut transcript, cols);
+
+        let area = Rect::new(0, 0, cols, 7);
+        let mut buf = Buffer::empty(area);
+        LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+        let visible = rendered_rows(&buf, cols, 7);
+        assert_eq!(
+            visible.iter().filter(|row| row.contains("▍» hi")).count(),
+            1,
+            "prompt must survive once: {visible:?}"
+        );
+        // Joining rows checks the complete titles even when they wrap.
+        let text: String = visible
+            .iter()
+            .flat_map(|row| row.chars().filter(|c| !c.is_whitespace()))
+            .collect();
+        for title in calls {
+            assert_eq!(text.matches(&format!("◆{title}")).count(), 1, "{visible:?}");
+            if cols == 40 {
+                assert_eq!(visible.iter().filter(|row| row.contains(title)).count(), 1);
+            } else {
+                assert!(
+                    !visible.iter().any(|row| row.contains(title)),
+                    "{visible:?}"
+                );
+            }
+        }
+        if cols == 40 {
+            assert!(
+                visible.iter().any(|row| row.contains("one 4")),
+                "{visible:?}"
+            );
+            assert!(
+                !visible.iter().any(|row| row.contains("one 0")),
+                "{visible:?}"
+            );
+        }
+
+        // Even with only six rows, the sole FIFO prompt must not be drained.
+        let overflow = transcript.take_overflow(6, cols, &ctx);
+        let overflow_texts: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
+        assert!(
+            overflow_texts.is_empty(),
+            "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
+        );
     }
-    LiveAreaWidget::finalize(&mut transcript, 40);
-
-    // Render into a 10-row area — tools would want 6+6=12 rows, but
-    // the 1-row FIFO floor leaves at most 9 for tools.
-    let cols: u16 = 40;
-    let rows: u16 = 10;
-    let area = Rect::new(0, 0, cols, rows);
-    let mut buf = Buffer::empty(area);
-    LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
-
-    let visible = rendered_rows(&buf, cols, rows);
-    // The prompt must survive — at least one FIFO row.
-    assert!(
-        visible.iter().any(|r| r.contains("▍» hi")),
-        "prompt must survive: {visible:?}"
-    );
-
-    // Take overflow from a 6-row space: tools want 12 but capped at 5
-    // (6-1), FIFO gets 1, prompt is the only FIFO line and stays.
-    let overflow = transcript.take_overflow(6, cols, &ctx);
-    let overflow_texts: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
-    assert!(
-        overflow_texts.is_empty(),
-        "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
-    );
 }
 
 #[test]
