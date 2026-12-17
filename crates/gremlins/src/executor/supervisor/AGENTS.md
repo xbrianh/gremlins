@@ -19,7 +19,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | (event bus) | `gremlins-magic-bus` supplies generic `Bus<P>` primitives. `gremlins::events` owns `EventKind`, the global `Bus<EventKind>`, `init_bus`, subscription helpers, emitters, and usage stats. |
 | `connection.rs` | Supervisor-local `SharedWriter` socket writes and closure-based `ConnectionGuard` connection accounting. |
 | `rpc.rs` | `ReplyWriter`: request-local reply correlation over `connection.rs`'s `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
-| `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task`, `spawn_log_writer`, and `reap_client_for`. |
+| `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task` and `reap_client_for`; setup installs the shared `executor/run_log.rs::RunLog`. |
 | `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
 | `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
@@ -54,13 +54,41 @@ Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- An owned log writer for persisted log completion
+- A cloneable `RunLog` handle for persisted log completion
 - An `InteractiveHandle` for observation and exact execution inbox lookup
 - The gremlin's `StateStore`
-- A bus `Subscriber<EventKind>` for the lossless log writer
+
+The `RunLog` worker owns the lossless bus subscription and lazily opens the sole
+run log append stream for a nonempty batch. It batches queued durable appends
+and nonusage display records; usage bus events are skipped. Display-only batches
+flush; batches containing `durable_append` bytes sync once before acknowledging
+all append callers with the batch result.
+
+Batch errors are nonsticky: the writer is dropped and the next nonempty batch
+retries opening, without replaying the failed batch. The worker warns once per
+failure streak, resetting suppression after a successful nonempty batch. Close
+reports final stream close errors, not earlier batch errors.
+
+`executor/accounting.rs::AccountingCollector` owns the lazily loaded
+`NativeJournal`. It validates and prepares usage, sends accepted bytes through
+`durable_append`, projects usage, and emits committed totals. Its flush barrier
+drains queued usage and checkpoints the journal. Only collector accounting
+failures remain sticky at later barriers; errors invalidate the cached journal
+so subsequent work reloads persisted state.
+
+Close is clone-safe: the first caller stops admission and queues close after
+admitted appends; all callers await the same worker completion. The worker
+unsubscribes, drains queued display events, closes the stream, then completes.
+Join this completion during normal, stop, and kill cleanup; terminal and
+finished-marker ordering remain unchanged.
+
+Before appending to an unterminated log, `RunLog` preserves the tail and writes
+`!\n`. This invalidates the torn record instead of letting a bare newline commit
+valid but unterminated JSON. The seal shares the batch's flush or sync; it is
+not synced separately.
 
 `RunRegistry::handle_run_finished` removes the entry, publishes the terminal
-`RunState`, emits the terminal bus event, and releases the log subscription.
+`RunState`, emits the terminal bus event, and closes the shared run log.
 If a stop already removed the entry, completion is a no-op; stop paths own
 that terminal publication and cleanup.
 

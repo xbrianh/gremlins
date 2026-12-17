@@ -54,13 +54,8 @@ pub(crate) mod projection;
 mod publication_tests;
 mod resume;
 mod revision;
-mod usage_journal;
+pub(crate) mod usage_journal;
 pub(super) mod usage_projection;
-#[cfg(test)]
-use usage_journal::persist_native_accounting;
-pub(crate) use usage_journal::read_usage_records;
-#[cfg(test)]
-use usage_journal::{cleanup_accounting_temps, NativeJournal};
 
 // ---------------------------------------------------------------------------
 // StateData — the public handle that owns identity + store
@@ -1086,35 +1081,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn append_then_read_jsonl_roundtrip() {
-        with_sandbox(None, |sandbox| {
-            let _sf = seed(sandbox, "gr-jl");
-            let d = StateData::open("gr-jl").unwrap();
-            // Write two JSONL lines via Append
-            {
-                let mut blob = d.open_blob("token_usage.jsonl", BlobMode::Append).unwrap();
-                use std::io::Write;
-                let _ = writeln!(blob, "{{\"stage\":\"a\",\"prompt_tokens\":10}}");
-                let _ = writeln!(blob, "{{\"stage\":\"b\",\"completion_tokens\":20}}");
-            }
-            // Read back via Read
-            {
-                let mut blob = d.open_blob("token_usage.jsonl", BlobMode::Read).unwrap();
-                let mut body = String::new();
-                blob.read_to_string(&mut body).unwrap();
-                let lines: Vec<&str> = body.lines().collect();
-                assert_eq!(lines.len(), 2);
-                let v0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-                assert_eq!(v0["stage"], "a");
-                assert_eq!(v0["prompt_tokens"], 10);
-                let v1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-                assert_eq!(v1["stage"], "b");
-                assert_eq!(v1["completion_tokens"], 20);
-            }
-        });
-    }
-
     // -----------------------------------------------------------------------
     // Registry tests (adapted from registry.rs)
     // -----------------------------------------------------------------------
@@ -2083,6 +2049,19 @@ mod tests {
             fn accumulate_token_usage(&self, _usage: &HashMap<String, i64>) {
                 unimplemented!()
             }
+            fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
+                unimplemented!()
+            }
+            fn write_usage_projections(
+                &self,
+                _checkpoint: Option<&[u8]>,
+                _jsonl: &[u8],
+                _token_usage: Value,
+                _cost: Option<f64>,
+                _revision: u64,
+            ) -> Result<crate::usage::RunUsage, StateError> {
+                unimplemented!()
+            }
             fn write_terminal_state(&self, _exit_code: i32) {
                 unimplemented!()
             }
@@ -2204,12 +2183,15 @@ mod native_storage_tests {
         let dir = tempfile::tempdir().unwrap();
         let unrelated = dir.path().join("notes.0123456789abcdef01234567.tmp");
         std::fs::write(&unrelated, "keep").unwrap();
-        cleanup_accounting_temps(dir.path()).unwrap();
+        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
+        FileSystemStateStore::from_path(dir.path().to_path_buf())
+            .write_usage_projections(None, b"", serde_json::json!({}), None, 0)
+            .unwrap();
         assert!(unrelated.exists());
     }
 
-    #[test]
-    fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
+    #[tokio::test]
+    async fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state.json");
         std::fs::write(&state, b"{\"cmd\":\"keep\"}").unwrap();
@@ -2223,15 +2205,19 @@ mod native_storage_tests {
         }
         let unrelated = dir.path().join("state.manual.tmp");
         std::fs::write(&unrelated, b"keep").unwrap();
-        persist_native_accounting(&state, None, None).unwrap();
+        usage_journal::recover(std::sync::Arc::new(FileSystemStateStore::from_path(
+            dir.path().to_path_buf(),
+        )))
+        .await
+        .unwrap();
         assert!(unrelated.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
-        let checkpoint: NativeJournal = serde_json::from_slice(
+        let checkpoint: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(checkpoint.log_offset, 0);
-        assert!(checkpoint.records.is_empty());
+        assert_eq!(checkpoint["log_offset"], 0);
+        assert_eq!(checkpoint["records"], serde_json::json!([]));
     }
 
     #[test]

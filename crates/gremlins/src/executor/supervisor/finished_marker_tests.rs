@@ -95,7 +95,8 @@ impl StateStore for CountingStore {
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
-    delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
+    delegate!(inner, fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>);
+    delegate!(inner, fn write_usage_projections(&self, checkpoint: Option<&[u8]>, jsonl: &[u8], token_usage: Value, cost: Option<f64>, revision: u64) -> Result<crate::usage::RunUsage, StateError>);
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
     fn write_terminal_state(&self, exit_code: i32) {
@@ -203,7 +204,7 @@ impl GremlinDefinition for WritingDefinition {
             }
             tokio::task::yield_now().await;
         }
-        let mut blob = self.store.open("final", BlobMode::Append).unwrap();
+        let mut blob = self.store.open("final", BlobMode::Write).unwrap();
         blob.write_all(b"complete").unwrap();
         blob.flush().unwrap();
         Ok(ExecutorStage::Done)

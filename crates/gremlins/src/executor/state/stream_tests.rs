@@ -27,6 +27,12 @@ async fn stream_contract_for_filesystem_and_memory() {
         }
         assert!(store.append_stream(name).await.is_err());
         writer.write(b"second\n").await.unwrap();
+        writer.sync().await.unwrap();
+        assert_eq!(
+            store.read_stream(name, 0..100).unwrap().bytes,
+            b"first line\nsecond\n"
+        );
+        writer.sync().await.unwrap();
         writer.close().await.unwrap();
 
         let mut writer = store.append_stream(name).await.unwrap();

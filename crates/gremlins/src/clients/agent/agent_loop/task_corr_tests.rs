@@ -21,7 +21,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
         let mut gremlin = crate::executor::test_harness::GremlinBuilder::new([])
             .id(&run)
             .at(dir.path().to_owned(), None, dir.path().to_owned());
-        let (_interactive, writer, log_subscription) =
+        let (_interactive, writer) =
             crate::executor::supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
         let (_sub, mut events) = crate::events::subscribe_run(&run);
         crate::events::set_run_log_level(&run, RunLogLevel::Off);
@@ -90,10 +90,10 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
         assert!(
             matches!(event.kind(), EventKind::TaskFinished { outcome } if *outcome == expected)
         );
-        drop(log_subscription);
         tokio::time::timeout(Duration::from_secs(5), writer.close())
             .await
-            .expect("run log writer must drain and terminate");
+            .expect("run log writer must drain and terminate")
+            .expect("run log must close successfully");
         let records: Vec<_> = std::fs::read_to_string(dir.path().join("log"))
             .unwrap()
             .lines()

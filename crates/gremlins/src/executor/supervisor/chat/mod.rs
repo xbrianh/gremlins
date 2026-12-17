@@ -353,16 +353,15 @@ pub(super) async fn resolve_chat_handle(
 /// A permanent cancel ends a task but leaves the gremlin parked (the turn's
 /// terminal path re-inserts it before the loop breaks). Re-driving it under the
 /// same id keeps its run-map entry owned and avoids an orphan. Returns `None`
-/// when no gremlin is parked for `id` (the caller then builds a fresh one).
+/// when no gremlin is parked or its run was removed (the caller builds fresh).
 async fn spawn_resumed_chat_gremlin(
     id: &str,
     session_task: &SessionTaskHandle,
     registry: &Arc<RunRegistry>,
 ) -> Option<ChatGremlinHandle> {
     let gremlin = session_task.take_gremlin(id).await?;
-    // `spawn_chat_gremlin` re-registers the gremlin (overwriting the stale
-    // run-map entry) and stores a fresh handle on the session.
-    spawn_chat_gremlin(gremlin, Arc::clone(registry), session_task.clone()).await
+    // Re-check under the registry lock: stop may have won since resolve's check.
+    turn::spawn_redriven_chat_gremlin(gremlin, Arc::clone(registry), session_task.clone()).await
 }
 
 /// Reserve an id, build a fresh chat gremlin, and spawn its persistent task.
@@ -537,6 +536,7 @@ pub(crate) fn create_chat_gremlin(
         is_daemon_run: false,
         execution_inputs: Default::default(),
         accounting: Arc::new(std::sync::OnceLock::new()),
+        run_log: None,
         clean_cmds: Vec::new(),
         enclosing_task_models: None,
         enclosing_model: None,

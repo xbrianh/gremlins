@@ -2639,6 +2639,10 @@ mod tests {
             Ok(())
         }
 
+        async fn sync(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+            self.flush().await
+        }
+
         async fn close(
             self: Box<Self>,
         ) -> Result<(), crate::executor::state::contracts::StateError> {

@@ -7,12 +7,11 @@ use super::contracts::{
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::rand_hex;
 use super::durable::{
-    acquire_lock, attempt_dir_path, copy_dir_sync, latest_attempt_dir, locked_update,
-    read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
+    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, latest_attempt_dir,
+    locked_update, read_json_map, read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 use super::fields::{as_i64, default_for, now_stamp, patch_map};
-use super::usage_journal::persist_native_accounting;
 use super::{history, progress, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
@@ -21,6 +20,26 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+fn cleanup_accounting_temps(root: &Path) -> Result<(), StateError> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let owned = ["state.", "usage_checkpoint.", "token_usage."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        let random = name.rsplit('.').nth(1).unwrap_or_default();
+        if owned
+            && name.ends_with(".tmp")
+            && random.len() == 24
+            && random.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
 
 pub fn resolve_state_file(gremlin_id: Option<&str>) -> Option<PathBuf> {
     let id = gremlin_id.filter(|s| !s.is_empty())?;
@@ -378,14 +397,8 @@ impl StateStore for FileSystemStateStore {
             BlobMode::Read => {
                 opts.read(true);
             }
-            BlobMode::ReadWrite => {
-                opts.read(true).write(true).create(false);
-            }
             BlobMode::Write => {
                 opts.write(true).create(true).truncate(true);
-            }
-            BlobMode::Append => {
-                opts.append(true).create(true);
             }
         }
         let file = opts.open(&path)?;
@@ -500,27 +513,47 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
-    fn validate_native_accounting(&self) -> Result<(), StateError> {
-        Ok(())
+    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
+        match std::fs::read(
+            self.root
+                .path()
+                .join(super::usage_journal::USAGE_CHECKPOINT),
+        ) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
-        use std::io::Write;
-        let _lock = acquire_lock(&self.state_file())?;
-        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
-        Ok(())
-    }
-
-    fn recover_native_accounting(&self) -> Result<(), StateError> {
-        persist_native_accounting(&self.state_file(), None, None).map(|_| ())
-    }
-
-    fn native_accounting_event(
+    fn write_usage_projections(
         &self,
-        record: &crate::usage_record::UsageRecord,
-        line: &[u8],
+        checkpoint: Option<&[u8]>,
+        jsonl: &[u8],
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
-        persist_native_accounting(&self.state_file(), Some(record), Some(line))
+        let sf = self.state_file();
+        let _lock = acquire_lock(&sf)?;
+        let mut state = read_json_map(&sf)?;
+        let root = self.root.path();
+        cleanup_accounting_temps(root)?;
+        if let Some(bytes) = checkpoint {
+            durable_replace(&root.join(super::usage_journal::USAGE_CHECKPOINT), bytes)?;
+        }
+        durable_replace(&root.join(TOKEN_USAGE_JSONL), jsonl)?;
+        state.insert("token_usage".into(), token_usage);
+        match cost {
+            Some(cost) => {
+                state.insert("total_cost_usd".into(), serde_json::to_value(cost)?);
+            }
+            None => {
+                state.remove("total_cost_usd");
+            }
+        }
+        state.insert("usage_revision".into(), Value::from(revision));
+        durable_replace(&sf, &serde_json::to_vec(&state)?)?;
+        Ok(crate::usage::RunUsage::from_tree(&state))
     }
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>) {

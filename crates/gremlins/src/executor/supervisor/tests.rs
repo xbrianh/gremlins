@@ -960,7 +960,7 @@ fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         crate::executor::state::attempt_dir_path("chat-persist", 1)
     );
     {
-        let mut log = gremlin.state.open_blob("log", BlobMode::Append).unwrap();
+        let mut log = gremlin.state.open_blob("log", BlobMode::Write).unwrap();
         log.write_all(b"persisted log\n").unwrap();
     }
     std::fs::write(dir.join("artifacts/turn.json"), b"conversation").unwrap();

@@ -52,6 +52,10 @@ impl StreamWriter for MemoryStreamWriter {
         Ok(())
     }
 
+    async fn sync(&mut self) -> Result<(), StateError> {
+        self.flush().await
+    }
+
     async fn close(mut self: Box<Self>) -> Result<(), StateError> {
         self.flush().await
     }
@@ -241,6 +245,44 @@ impl StateStore for MemoryStore {
     fn delete_blob(&self, name: &str) -> Result<(), StateError> {
         self.0.lock().unwrap().blobs.remove(name);
         Ok(())
+    }
+    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .blobs
+            .get("usage_checkpoint.json")
+            .cloned())
+    }
+    fn write_usage_projections(
+        &self,
+        checkpoint: Option<&[u8]>,
+        jsonl: &[u8],
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
+    ) -> Result<crate::usage::RunUsage, StateError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(bytes) = checkpoint {
+            data.blobs
+                .insert("usage_checkpoint.json".into(), bytes.to_vec());
+        }
+        data.blobs
+            .insert(super::contracts::TOKEN_USAGE_JSONL.into(), jsonl.to_vec());
+        data.state.insert("token_usage".into(), token_usage);
+        match cost {
+            Some(cost) => {
+                data.state
+                    .insert("total_cost_usd".into(), serde_json::to_value(cost)?);
+            }
+            None => {
+                data.state.remove("total_cost_usd");
+            }
+        }
+        data.state
+            .insert("usage_revision".into(), Value::from(revision));
+        Ok(crate::usage::RunUsage::from_tree(&data.state))
     }
     fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
     fn write_terminal_state(&self, _: i32) {}

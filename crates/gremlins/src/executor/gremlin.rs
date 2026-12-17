@@ -353,6 +353,7 @@ pub struct Gremlin {
     pub(crate) native_definition: Option<StaticDefinition>,
     /// Shared with the supervisor so abort cannot drop queued native usage.
     pub(crate) accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
+    pub(crate) run_log: Option<super::run_log::RunLog>,
 }
 
 impl Gremlin {
@@ -375,7 +376,8 @@ impl Gremlin {
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
     pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        super::state::read_usage_records(&self.state.state_dir()).map(UsageLedger::new)
+        super::state::usage_journal::NativeJournal::snapshot(self.state.store_ref())
+            .map(|journal| UsageLedger::new(journal.into_records()))
     }
 
     /// Read active stage invocations without initializing the runtime.
@@ -467,16 +469,30 @@ impl Gremlin {
         )
     }
 
+    pub(crate) fn ensure_run_log(&mut self) -> super::run_log::RunLog {
+        self.run_log
+            .get_or_insert_with(|| {
+                super::run_log::RunLog::start(
+                    self.state.store_handle(),
+                    self.id.as_str().to_owned(),
+                    None,
+                )
+            })
+            .clone()
+    }
+
     pub(crate) fn ensure_accounting(
-        &self,
+        &mut self,
     ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::contracts::StateError>
     {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
         }
+        let log = self.ensure_run_log();
         let collector = super::accounting::AccountingCollector::start(
             self.id.as_str(),
             self.state.store_handle(),
+            log,
         )?;
         let _ = self.accounting.set(collector.clone());
         Ok(collector)
@@ -676,6 +692,7 @@ impl Gremlin {
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
             accounting: Default::default(),
+            run_log: None,
             resume_cursor: None,
         })
     }

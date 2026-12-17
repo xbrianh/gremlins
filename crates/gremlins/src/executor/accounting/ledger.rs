@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
-
 use crate::events::{CorrId, ModelCallUsage};
 use crate::usage::RunUsage;
 use crate::usage_record::UsageRecord;
+
+use std::collections::BTreeMap;
 
 use crate::executor::state::usage_projection::{add, counters};
 
@@ -56,13 +56,16 @@ impl UsageLedger {
     fn sum_matching(&self, matches: impl Fn(&CorrId) -> bool) -> RunUsage {
         let mut totals = BTreeMap::new();
         let mut cost = None;
-        for record in &self.records {
-            if !matches(&record.corr_id) {
-                continue;
-            }
-            // Construction validates all records and the full, nonnegative sum.
-            let values = counters(record).expect("validated ledger counters");
-            add(&mut totals, values).expect("validated ledger totals");
+        for record in self
+            .records
+            .iter()
+            .filter(|record| matches(&record.corr_id))
+        {
+            add(
+                &mut totals,
+                counters(record).expect("validated ledger counters"),
+            )
+            .expect("validated ledger totals");
             if let Some(value) = record.usage.cost_usd {
                 cost = Some(cost.unwrap_or(0.0) + value);
             }

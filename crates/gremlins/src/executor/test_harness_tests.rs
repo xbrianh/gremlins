@@ -142,6 +142,7 @@ impl GremlinBuilder {
             native_definition: None,
             resume_cursor: None,
             accounting: Default::default(),
+            run_log: None,
         }
     }
 }

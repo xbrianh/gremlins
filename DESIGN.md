@@ -1111,7 +1111,9 @@ These are the architectural rules that govern every bus interaction:
 
 4. **All daemon events and logs, at every level, go through the bus.**
    Files such as a run's log and `executor.log` are bus subscribers, not
-   producer-side sinks. Messages belonging to no gremlin use `d:<subsystem>`;
+   producer-side sinks. Run accounting records reach the same single-owner
+   `RunLog` stream through acknowledged durable appends, not a second bus write.
+   Messages belonging to no gremlin use `d:<subsystem>`;
    `executor.log` receives only `d:` daemon-root records, while run logs receive only `r:` events; run-root records are excluded from `executor.log` at every level.
    The CLI/TUI is an explicit exception: its `env_logger` writes to stderr
    (redirected to `tui.log` in the TUI), without installing daemon subscribers.
@@ -1228,11 +1230,40 @@ A producer uses either its captured `EventRoute` or the `log` facade, not both
 for the same record. Existing run log emitters use `info`, except run errors,
 which use `error`.
 
-The run owns a `LogWriter` bus
-subscriber that appends stamped, newline-terminated lines to an ordinary blob,
-identified internally by crate-private `RUN_LOG_BLOB`. `LogRelay` still adds
-child prefixes, and the debug subscriber remains an independent consumer.
-The store has no log-specific API.
+The run owns a cloneable `RunLog` (`executor/run_log.rs`). Its worker lazily
+opens and solely owns the `RUN_LOG_BLOB` append stream when a nonempty batch
+arrives. It batches queued durable appends and nonusage bus display events as
+stamped, newline-terminated records. Display-only batches flush for live readers;
+batches containing durable appends sync once, then acknowledge all their callers
+with the batch result. Usage bus events are skipped: accounting supplies accepted
+records through `durable_append`, avoiding duplicate persistence.
+
+Batch errors are nonsticky: the worker drops the writer and retries opening on
+the next nonempty batch, without replaying the failed batch. It warns once per
+failure streak, resetting warning suppression after a successful nonempty batch.
+A failed batch's durable callers receive that error; close reports final stream
+close failure, not earlier batch errors.
+
+`AccountingCollector` (`executor/accounting.rs`) owns the lazily loaded
+`NativeJournal`, separate from the log worker. It validates and prepares usage
+records, sends accepted bytes through `durable_append`, then projects usage and
+emits committed totals. Its flush barrier drains queued events and checkpoints
+the journal. Only the collector retains the first accounting failure as sticky
+for later barriers; it invalidates its cached journal on failure so subsequent
+work reloads persisted state.
+
+Close is shared and clone-safe: the first caller stops append admission and
+queues shutdown after admitted appends; every caller awaits the same worker
+completion. The worker unsubscribes, drains queued bus events, closes the
+stream, and reports completion. Joining this completion before terminal
+publication preserves the existing shutdown and finished-marker ordering.
+
+On open, an existing unterminated tail is preserved, not truncated. Before
+new records, the worker writes `!\n` to invalidate that tail for recovery.
+The seal shares the batch's flush or sync; it is not synced separately.
+A bare newline could incorrectly commit valid but unterminated JSON usage.
+`LogRelay` still adds child prefixes, and the debug subscriber remains an
+independent consumer. The store has no log-specific API.
 
 Clients construct one `Gremlin::from(id)` per follow and use its typed
 `open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
@@ -1266,7 +1297,7 @@ Global wiring lives in `gremlins::events`
   `LogLine` → `log` forwarder: subscriber output must not feed the logger again.
 - Daemon startup installs the bus logger and wires lossless daemon-root file
   subscribers when the root is available. Those subscribers write daemon files
-  such as `executor.log`; per-run `LogWriter` subscribers remain separate.
+  such as `executor.log`; per-run `RunLog` workers remain separate.
   Bootstrap buffering and CLI/TUI logging follow the exceptions in §9.1.
 - `subscribe_run_backpressured(id, bound)` — a bounded per-run subscription
   for internal consumers, not the viewer-watch forwarding contract.

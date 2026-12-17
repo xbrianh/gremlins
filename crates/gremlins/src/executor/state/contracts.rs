@@ -99,24 +99,23 @@ impl std::io::Seek for GremlinBlobReader {
 pub enum BlobMode {
     /// Open an existing file for reading only. Fails if absent.
     Read,
-    /// Open an existing file for reading and writing. Fails if absent.
-    #[allow(dead_code)]
-    ReadWrite,
     /// Create or truncate for writing.
     Write,
-    /// Create or append.
-    Append,
 }
 
 /// A stream only grows and has one writer at a time. `write` may only buffer;
 /// `flush` returns once all bytes written so far are visible to readers. `close`
-/// flushes, then gives up the stream. Dropping keeps flushed bytes and gives up
-/// the stream when any in-progress flush ends. After a write or flush fails,
-/// every later call on that writer fails.
+/// flushes, then gives up the stream. `sync` flushes and makes all prior bytes
+/// durable across power failure (including the directory entry on first sync).
+/// Memory stores treat `sync` as `flush`. Neither `flush` nor `close` promises
+/// durability. Dropping keeps flushed bytes and gives up the stream when any
+/// in-progress flush or sync ends. After a write, flush, or sync fails, every
+/// later call on that writer fails.
 #[async_trait::async_trait]
 pub trait StreamWriter: Send {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError>;
     async fn flush(&mut self) -> Result<(), StateError>;
+    async fn sync(&mut self) -> Result<(), StateError>;
     async fn close(self: Box<Self>) -> Result<(), StateError>;
 }
 
@@ -365,35 +364,18 @@ pub trait StateStore: Send + Sync + Debug {
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
 
-    /// Reject unsupported explicit native execution before dispatch.
-    fn validate_native_accounting(&self) -> Result<(), StateError> {
-        Err(StateError::Other(
-            "native accounting unsupported by this store".into(),
-        ))
-    }
+    /// Read the usage checkpoint, returning None only when it is absent.
+    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;
 
-    /// Recovery is harmless for legacy/custom stores with no native journal.
-    fn recover_native_accounting(&self) -> Result<(), StateError> {
-        Ok(())
-    }
-
-    /// Persist the originating dispatch line and return the projected usage under lock.
-    fn native_accounting_event(
+    /// Serialize projection writes with state mutations, checkpoint first when supplied.
+    fn write_usage_projections(
         &self,
-        _record: &crate::usage_record::UsageRecord,
-        _line: &[u8],
-    ) -> Result<crate::usage::RunUsage, StateError> {
-        Err(StateError::Other(
-            "native accounting event persistence unsupported by this store".into(),
-        ))
-    }
-
-    /// Append one pre-serialized stage row, serialized with native projections.
-    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
-        use std::io::Write;
-        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
-        Ok(())
-    }
+        checkpoint: Option<&[u8]>,
+        jsonl: &[u8],
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
+    ) -> Result<crate::usage::RunUsage, StateError>;
 
     /// Create the `finished` marker and patch terminal fields.
     fn write_terminal_state(&self, exit_code: i32);

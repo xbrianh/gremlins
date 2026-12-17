@@ -455,11 +455,9 @@ pub(crate) async fn run_agent_with_client(
     } else {
         Vec::new()
     };
-    let accounting = crate::executor::accounting::AccountingCollector::start(
-        gremlin.id.as_str(),
-        gremlin.state.store_handle(),
-    )
-    .map_err(|error| stage_failed(&agent.name, error))?;
+    let accounting = gremlin
+        .ensure_accounting()
+        .map_err(|error| stage_failed(&agent.name, error))?;
     let params = RunParams {
         defer_done: is_chat || is_native,
         event_model: None,
@@ -743,12 +741,8 @@ mod tests {
     async fn cmd_usage_missing_execution_fails_at_barrier_without_panicking() {
         use crate::clients::protocol::UsageStats;
 
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let collector = crate::executor::accounting::AccountingCollector::start(
-            gremlin.id.as_str(),
-            gremlin.state.store_handle(),
-        )
-        .unwrap();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
+        let collector = gremlin.ensure_accounting().unwrap();
         publish_cmd_aggregate(
             &Ok(crate::clients::protocol::CompletedRun {
                 exit_code: 0,
@@ -776,7 +770,11 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("x:"));
-        assert!(!gremlin.state.state_dir().join("log").exists());
+        assert!(!gremlin
+            .state
+            .state_dir()
+            .join(crate::executor::state::contracts::RUN_LOG_BLOB)
+            .exists());
     }
 
     #[tokio::test]
@@ -786,14 +784,10 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         {
-            let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+            let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
             let path = gremlin.state.state_dir();
             let invocation = StageInvocation::enter(gremlin.id.as_str(), "outer.command", "agent");
-            let collector = crate::executor::accounting::AccountingCollector::start(
-                gremlin.id.as_str(),
-                gremlin.state.store_handle(),
-            )
-            .unwrap();
+            let collector = gremlin.ensure_accounting().unwrap();
             let expected_corr = crate::events::CorrId::new().with_run(gremlin.id.as_str());
             let commits = Arc::new(AtomicUsize::new(0));
             let observed = commits.clone();

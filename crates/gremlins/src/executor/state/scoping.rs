@@ -180,10 +180,8 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn try_patch(&self, delete: &[String], fields: &Map<String, Value>) -> Result<(), StateError>);
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
-    delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
-    delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
-    delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
-    delegate!(inner, fn native_accounting_event(&self, record: &crate::usage_record::UsageRecord, line: &[u8]) -> Result<crate::usage::RunUsage, StateError>);
+    delegate!(inner, fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>);
+    delegate!(inner, fn write_usage_projections(&self, checkpoint: Option<&[u8]>, jsonl: &[u8], token_usage: Value, cost: Option<f64>, revision: u64) -> Result<crate::usage::RunUsage, StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
 
     // --- artifact methods: check key, then delegate ---

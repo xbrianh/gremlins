@@ -1,5 +1,7 @@
 use super::*;
+use crate::events::Recv;
 use state::contracts::StateStore;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
@@ -233,7 +235,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     let (observer, mut observed) = init_bus()
         .subscribe(SubscriberRegistration::lossless(run_corr))
         .unwrap();
-    let writer = spawn_log_writer(rx, store.clone(), id.clone());
+    let writer = RunLog::start(store.clone(), id.clone(), Some((sub, rx)));
     let fixtures = event_fixtures();
     let mut persistence_flags = fixtures
         .iter()
@@ -265,8 +267,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
             text: "descendant stream".into(),
         },
     );
-    drop(sub);
-    writer.close().await;
+    writer.close().await.unwrap();
     drop(observer);
     let mut expected = Vec::new();
     let mut descendants = 0;
@@ -345,8 +346,8 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
         let (sub, rx) = init_bus()
             .subscribe(SubscriberRegistration::lossless(CorrId::new().with_run(id)))
             .unwrap();
-        let writer = spawn_log_writer(rx, store.clone(), id.clone());
-        writers.push((sub, writer, store));
+        let writer = RunLog::start(store.clone(), id.clone(), Some((sub, rx)));
+        writers.push((writer, store));
     }
 
     for (level, id) in ids.iter().enumerate() {
@@ -377,9 +378,8 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
     }
 
     let mut stores = Vec::new();
-    for (sub, writer, store) in writers {
-        drop(sub);
-        writer.close().await;
+    for (writer, store) in writers {
+        writer.close().await.unwrap();
         stores.push(store);
     }
     drop(observer);
@@ -424,8 +424,8 @@ async fn log_writer_close_drains_and_joins() {
             CorrId::new().with_run(&id),
         ))
         .unwrap();
-    let writer = spawn_log_writer(rx, store.clone(), id.clone());
-    let finished = writer.task.abort_handle();
+    let writer = RunLog::start(store.clone(), id.clone(), Some((sub, rx)));
+    let clone = writer.clone();
     for n in 0..100 {
         emit_corr_event(
             &CorrId::new().with_run(&id),
@@ -435,9 +435,8 @@ async fn log_writer_close_drains_and_joins() {
             },
         );
     }
-    drop(sub);
-    writer.close().await;
-    assert!(finished.is_finished());
+    writer.close().await.unwrap();
+    clone.close().await.unwrap();
     use std::io::Read;
     let mut content = String::new();
     store

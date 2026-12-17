@@ -19,16 +19,16 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::accounting::AccountingCollector;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
+use crate::executor::run_log::RunLog;
 use crate::executor::state;
 use crate::executor::str_field;
 
 use super::lifecycle::reap_client_for;
-use super::lifecycle::LogWriter;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
 #[cfg(test)]
 use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
-use crate::events::{emit_corr_event, CorrId, EventKind, Subscriber};
+use crate::events::{emit_corr_event, CorrId, EventKind};
 
 fn persisted_chat_ids(root: &std::path::Path) -> std::io::Result<HashSet<String>> {
     let mut ids = HashSet::new();
@@ -73,12 +73,8 @@ pub(crate) struct RunHandle {
     /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
     pub store: Arc<dyn state::contracts::StateStore + Send + Sync>,
-    /// Owns the log writer so finish and stop paths can drain and join it.
-    pub log_writer: Option<LogWriter>,
-    /// Bus subscriber for the run's lossless log-writer subscription.
-    /// Held so finish and stop paths can unregister it, preventing the run's
-    /// log task, blocking writer, and state store from living until daemon exit.
-    pub log_sub: Option<Subscriber<EventKind>>,
+    /// Owns the run log and subscriber so finish and stop paths can drain them.
+    pub run_log: Option<RunLog>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -503,8 +499,7 @@ impl RunRegistry {
             common.interactive,
             common.store,
             common.accounting,
-            common.log_writer,
-            common.log_sub,
+            common.run_log,
             initial,
         )
         .await;
@@ -558,8 +553,7 @@ impl RunRegistry {
                 common.interactive,
                 common.store,
                 common.accounting,
-                common.log_writer,
-                common.log_sub,
+                common.run_log,
                 initial,
             )
             .await;
@@ -579,7 +573,20 @@ impl RunRegistry {
         }
     }
 
-    /// Register a chat gremlin's run-map entry without spawning a task.
+    /// Re-drive only a still-registered chat, preserving its run-owned resources.
+    pub(crate) async fn redrive_chat_gremlin(
+        &self,
+        id: String,
+        gremlin: Gremlin,
+        cancel: Arc<CancelToken>,
+    ) -> Option<Gremlin> {
+        let mut runs = self.runs.write().await;
+        let handle = runs.get_mut(&id)?;
+        handle.cancel = cancel;
+        Some(gremlin)
+    }
+
+    /// Register a fresh chat.
     pub(crate) async fn register_chat_gremlin(
         self: &Arc<Self>,
         id: String,
@@ -587,17 +594,9 @@ impl RunRegistry {
         cancel: Arc<CancelToken>,
     ) -> Gremlin {
         let corr_id = CorrId::new().with_run(&id);
-        let common = launch_common(self, &mut gremlin);
-
-        let old = self.runs.write().await.remove(&id);
-        if let Some(mut old) = old {
-            old.log_sub = None;
-            if let Some(writer) = old.log_writer.take() {
-                writer.close().await;
-            }
-        }
         {
             let mut runs = self.runs.write().await;
+            let common = launch_common(self, &mut gremlin);
             insert_run_entry_inner(
                 &mut runs,
                 id.clone(),
@@ -607,8 +606,7 @@ impl RunRegistry {
                 common.interactive,
                 common.store,
                 common.accounting,
-                common.log_writer,
-                common.log_sub,
+                common.run_log,
                 RunState {
                     id: id.clone(),
                     status: "running".to_string(),
@@ -706,8 +704,7 @@ impl RunRegistry {
         interactive: InteractiveHandle,
         store: StoreHandle,
         accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-        log_writer: Option<LogWriter>,
-        log_sub: Option<Subscriber<EventKind>>,
+        run_log: Option<RunLog>,
         initial_state: RunState,
     ) -> watch::Receiver<RunState> {
         let mut runs = self.runs.write().await;
@@ -720,8 +717,7 @@ impl RunRegistry {
             interactive,
             store,
             accounting,
-            log_writer,
-            log_sub,
+            run_log,
             initial_state,
         )
     }
@@ -735,14 +731,14 @@ struct LaunchCommon {
     interactive: InteractiveHandle,
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    log_writer: Option<LogWriter>,
-    log_sub: Option<Subscriber<EventKind>>,
+    run_log: Option<RunLog>,
 }
 
 async fn close_run_log(handle: &mut RunHandle, id: &str) {
-    handle.log_sub = None;
-    if let Some(writer) = handle.log_writer.take() {
-        writer.close().await;
+    if let Some(run_log) = handle.run_log.take() {
+        if let Err(error) = run_log.close().await {
+            log::error!("failed to close run log for {id}: {error}");
+        }
     }
     crate::events::remove_run_log_level(id);
 }
@@ -762,7 +758,7 @@ fn apply_persisted_log_level(gremlin: &Gremlin) {
 fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCommon {
     apply_persisted_log_level(gremlin);
     gremlin.runtime_config.registry = Some(Arc::clone(registry));
-    let (interactive, log_writer, log_sub) = setup_gremlin_channels(gremlin);
+    let (interactive, run_log) = setup_gremlin_channels(gremlin);
     let store = gremlin.state.store_handle();
     let accounting = Arc::clone(&gremlin.accounting);
     let cancel = gremlin.cancel_token.clone();
@@ -773,8 +769,7 @@ fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCo
         interactive,
         store,
         accounting,
-        log_writer: Some(log_writer),
-        log_sub: Some(log_sub),
+        run_log: Some(run_log),
     }
 }
 
@@ -837,8 +832,7 @@ fn insert_run_entry_inner(
     interactive: InteractiveHandle,
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
-    log_writer: Option<LogWriter>,
-    log_sub: Option<Subscriber<EventKind>>,
+    run_log: Option<RunLog>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
     let (state_tx, state_rx) = watch::channel(initial_state);
@@ -853,8 +847,7 @@ fn insert_run_entry_inner(
             store,
             accounting,
             producer_done: Vec::new(),
-            log_writer,
-            log_sub,
+            run_log,
         },
     );
     state_rx

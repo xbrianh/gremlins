@@ -30,6 +30,8 @@ pub(super) struct AppendWriter {
     pending: Vec<u8>,
     flushing: Option<Flush>,
     poisoned: bool,
+    directory: PathBuf,
+    directory_synced: bool,
     #[cfg(test)]
     hook: Option<WriteHook>,
 }
@@ -42,7 +44,7 @@ impl AppendWriter {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)?;
+            .open(&path)?;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -53,6 +55,8 @@ impl AppendWriter {
             pending: Vec::new(),
             flushing: None,
             poisoned: false,
+            directory: path.parent().unwrap().to_path_buf(),
+            directory_synced: false,
             #[cfg(test)]
             hook: None,
         })
@@ -118,6 +122,28 @@ impl StreamWriter for AppendWriter {
         self.flushing = None;
         self.poisoned = result.is_err();
         result
+    }
+
+    async fn sync(&mut self) -> Result<(), StateError> {
+        self.flush().await?;
+        let file = self.file.clone();
+        let directory = (!self.directory_synced).then(|| self.directory.clone());
+        let writers = self.writers.clone();
+        self.flushing = Some(Box::pin(async move {
+            writers
+                .run(move |lease| {
+                    check_writer(lease)?;
+                    crate::core::durable::sync(&file.0)?;
+                    if let Some(directory) = directory {
+                        crate::core::durable::sync(&std::fs::File::open(directory)?)?;
+                    }
+                    Ok(())
+                })
+                .await
+        }));
+        self.flush().await?;
+        self.directory_synced = true;
+        Ok(())
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), StateError> {

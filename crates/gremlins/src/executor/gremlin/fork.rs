@@ -127,6 +127,7 @@ impl Gremlin {
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             native_definition: None,
             accounting: Default::default(),
+            run_log: None,
             resume_cursor: None,
         })
     }

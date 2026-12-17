@@ -98,6 +98,7 @@ impl Gremlin {
             extra_sandbox_roots: config.extra_sandbox_roots.clone(),
             native_definition: has_native_stage.then(|| _definition.clone()),
             accounting: Default::default(),
+            run_log: None,
             resume_cursor: None,
         };
 
