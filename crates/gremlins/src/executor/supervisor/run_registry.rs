@@ -19,6 +19,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::accounting::AccountingCollector;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
+use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
 use crate::executor::state;
 use crate::executor::str_field;
@@ -74,13 +75,11 @@ pub(crate) enum LaunchOutcome {
 }
 
 impl LaunchOutcome {
-    fn completed(result: i32, run_bailed: bool) -> Self {
-        if run_bailed {
-            Self::Bail
-        } else if result == 0 {
-            Self::Success
-        } else {
-            Self::Failure
+    fn completed(completion: RunCompletion) -> Self {
+        match completion {
+            RunCompletion::Bail => Self::Bail,
+            RunCompletion::Exit(0) => Self::Success,
+            RunCompletion::Exit(_) => Self::Failure,
         }
     }
 }
@@ -687,10 +686,10 @@ impl RunRegistry {
     pub(super) async fn handle_run_finished(
         self: &Arc<Self>,
         id: String,
-        result: i32,
+        completion: RunCompletion,
         notify_shutdown: bool,
-        run_bailed: bool,
     ) {
+        let result = completion.exit_code();
         let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
         let Some(handle) = runs.get_mut(&id) else {
@@ -702,7 +701,7 @@ impl RunRegistry {
         // Observers must not resume a run while its completion writes are pending.
         handle.store.drain_writers().await;
         close_run_log(handle, &id).await;
-        let outcome = LaunchOutcome::completed(result, run_bailed);
+        let outcome = LaunchOutcome::completed(completion);
         handle.store.write_terminal_state(result);
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(outcome);
@@ -860,13 +859,12 @@ fn spawn_run_task(
         Box::pin(async move {
             let _ = go_rx.await;
             let (result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
-            let run_bailed = gremlin.run_bailed;
             if let Some(tx) = gremlin_tx {
                 let _ = tx.send(gremlin);
             }
             if !aborted.load(Ordering::Relaxed) {
                 registry
-                    .handle_run_finished(id, result, notify_shutdown, run_bailed)
+                    .handle_run_finished(id, result, notify_shutdown)
                     .await;
             }
         });
@@ -1057,7 +1055,7 @@ mod lifecycle_event_tests {
                 .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
                 .await;
             registry
-                .handle_run_finished(id.clone(), result, false, false)
+                .handle_run_finished(id.clone(), RunCompletion::Exit(result), false)
                 .await;
 
             drop(subscription);

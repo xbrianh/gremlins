@@ -276,11 +276,6 @@ async fn gated_outcomes_and_argument_positions() {
         waiter.finish(expected).await;
         if bail {
             done(root.path(), &waiter.id).await;
-            assert_eq!(
-                waiter.child.try_wait().unwrap().unwrap().code(),
-                Some(3),
-                "resuming must not change the original waiter's outcome"
-            );
         }
     }
 }

@@ -133,7 +133,6 @@ impl GremlinBuilder {
             cancel_token: None,
             interactive_sessions: None,
             is_daemon_run: false,
-            run_bailed: false,
             execution_inputs: Default::default(),
             clean_cmds: vec![],
             enclosing_task_models: None,

@@ -1309,7 +1309,11 @@ mod retirement_tests {
             .register_chat_gremlin(id.clone(), gremlin, CancelToken::new())
             .await;
         registry
-            .handle_run_finished(id.clone(), 0, false, false)
+            .handle_run_finished(
+                id.clone(),
+                crate::executor::run::RunCompletion::Exit(0),
+                false,
+            )
             .await;
         let finished = gremlin.state.state_tree();
         complete_chat_retirement(

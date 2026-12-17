@@ -59,6 +59,35 @@ pub(crate) enum SessionEvent {
         result: Result<Value, String>,
     },
 }
+pub(crate) struct LaunchOptions {
+    pub(crate) definition: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) project_root: String,
+    pub(crate) ephemeral: bool,
+    pub(crate) model: Option<String>,
+    pub(crate) log_level: Option<String>,
+}
+
+impl LaunchOptions {
+    fn request(self, wait: bool) -> Value {
+        let mut request = json!({
+            "op": "launch",
+            "definition": self.definition,
+            "args": self.args,
+            "project_root": self.project_root,
+            "ephemeral": self.ephemeral,
+            "model": self.model,
+        });
+        if let Some(log_level) = self.log_level {
+            request["log_level"] = json!(log_level);
+        }
+        if wait {
+            request["wait"] = json!(true);
+        }
+        request
+    }
+}
+
 pub(crate) enum SessionRequest {
     Version,
     LogLevel {
@@ -90,14 +119,7 @@ pub(crate) enum SessionRequest {
         uri: String,
         content: String,
     },
-    LaunchWithOptions {
-        definition: String,
-        args: Vec<String>,
-        project_root: String,
-        ephemeral: bool,
-        model: Option<String>,
-        log_level: Option<String>,
-    },
+    LaunchWithOptions(LaunchOptions),
     Model,
     SetModel {
         model: String,
@@ -487,20 +509,7 @@ impl DaemonSession {
                 true,
                 json!({"op":"artifact","id":id,"artifact":uri,"put":content}),
             ),
-            SessionRequest::LaunchWithOptions {
-                definition,
-                args,
-                project_root,
-                ephemeral,
-                model,
-                log_level,
-            } => {
-                let mut request = json!({"op":"launch","definition":definition,"args":args,"project_root":project_root,"ephemeral":ephemeral,"model":model});
-                if let Some(log_level) = log_level {
-                    request["log_level"] = json!(log_level);
-                }
-                (true, request)
-            }
+            SessionRequest::LaunchWithOptions(options) => (true, options.request(false)),
             SessionRequest::ClearModel => (true, json!({"op":"model","clear":true})),
             SessionRequest::Remove { id, purge } => {
                 (true, json!({"op":"rm","id":id,"purge":purge}))
@@ -738,7 +747,7 @@ async fn forward_subscription_frames(
     }
 }
 
-fn check(response: &Value) -> Result<(), String> {
+pub(crate) fn check(response: &Value) -> Result<(), String> {
     if response["type"] == "error" {
         Err(response["message"]
             .as_str()

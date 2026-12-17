@@ -24,6 +24,7 @@ use gremlins::schemas::bootstrap;
 use serde_json::{json, Value};
 
 mod daemon_client;
+use daemon_client::{check as check_error, LaunchOptions};
 // Must precede `mod daemon_logging;` (textual macro scope). The integration
 // test defines a no-op twin so these unit tests run only in this binary.
 #[cfg(test)]
@@ -575,18 +576,6 @@ async fn serve_daemon(lock_fd: i32) -> Result<(), String> {
     // CLI can observe partial logs or start a new daemon mid-write.
     drop(_log_writer);
     drop(_lock);
-    Ok(())
-}
-
-/// Check if a response is an error.
-fn check_error(response: &Value) -> Result<(), String> {
-    if response.get("type").and_then(|v| v.as_str()) == Some("error") {
-        let msg = response
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        return Err(msg.to_string());
-    }
     Ok(())
 }
 
@@ -1704,6 +1693,19 @@ struct PreparedLaunch {
     model_override: Option<String>,
 }
 
+impl PreparedLaunch {
+    fn into_options(self, ephemeral: bool, log_level: Option<String>) -> LaunchOptions {
+        LaunchOptions {
+            definition: self.definition,
+            args: self.resolved_args,
+            project_root: self.project_root.to_string_lossy().into_owned(),
+            ephemeral,
+            model: self.model_override,
+            log_level,
+        }
+    }
+}
+
 /// Parse, resolve, and validate a definition and its bootstrap inputs.
 /// Returns everything needed to either launch or validate-only.
 async fn prepare_launch(
@@ -1810,18 +1812,7 @@ async fn launch_wait(
             return 2;
         }
     };
-    let mut request = json!({
-        "op": "launch", "wait": true,
-        "definition": prepared.definition,
-        "args": prepared.resolved_args,
-        "project_root": prepared.project_root,
-        "ephemeral": ephemeral,
-        "model": prepared.model_override,
-    });
-    if let Some(level) = log_level {
-        request["log_level"] = json!(level);
-    }
-    let result = daemon_client::launch_wait(request).await;
+    let result = daemon_client::launch_wait(prepared.into_options(ephemeral, log_level)).await;
     match result {
         Ok(code) => code,
         Err(error) => {
@@ -1843,14 +1834,9 @@ async fn launch(
     let prepared = prepare_launch(definition, raw_args, cli_model).await?;
 
     // Send launch request to executor.
-    let response = executor_request(SessionRequest::LaunchWithOptions {
-        definition: prepared.definition,
-        args: prepared.resolved_args,
-        project_root: prepared.project_root.to_string_lossy().into_owned(),
-        ephemeral,
-        model: prepared.model_override,
-        log_level,
-    })
+    let response = executor_request(SessionRequest::LaunchWithOptions(
+        prepared.into_options(ephemeral, log_level),
+    ))
     .await?;
 
     check_error(&response)?;

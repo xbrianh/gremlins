@@ -1,18 +1,14 @@
 //! A launch-scoped receipt, independent of display subscriptions and run ownership.
-use gremlins::executor::socket;
-use serde_json::Value;
+use super::{check, transport, LaunchOptions};
 use std::io::Write;
-use tokio::io::BufReader;
 
-pub(crate) async fn launch_wait(request: Value) -> Result<i32, String> {
-    let mut stream = super::transport::bootstrap::connect(true).await?;
-    super::transport::bootstrap::check_version(&mut stream).await?;
-    socket::write_json_line(&mut stream, &request).await?;
-    let mut reader = BufReader::new(stream);
-    let ack = socket::read_json_line(&mut reader)
+pub(crate) async fn launch_wait(options: LaunchOptions) -> Result<i32, String> {
+    let mut reader = transport::open_dedicated(options.request(true)).await?;
+    let ack = reader
+        .next_frame()
         .await?
         .ok_or("executor disconnected before launch acknowledgement")?;
-    crate::check_error(&ack)?;
+    check(&ack)?;
     let id = ack["id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -26,7 +22,7 @@ pub(crate) async fn launch_wait(request: Value) -> Result<i32, String> {
     }
     tokio::select! {
         _ = interrupt.recv() => Ok(130),
-        frame = socket::read_json_line(&mut reader) => {
+        frame = reader.next_frame() => {
             let frame = frame?.ok_or("executor disconnected without a confirmed outcome")?;
             if frame["type"] != "launch_outcome" || frame["id"] != id {
                 return Err("invalid launch outcome receipt".into());

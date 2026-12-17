@@ -75,33 +75,17 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
     handle_launch_inner(request, registry, None).await
 }
 
-/// Dedicated launch protocol: acknowledgement, then the retained first outcome.
-/// Losing the client drops only the receiver, never the executor task.
-pub(crate) async fn handle_launch_wait<R: tokio::io::AsyncBufRead + Unpin>(
+/// Register the first-attempt receipt before launching, even for immediate exits.
+pub(crate) async fn handle_launch_wait(
     request: &Value,
     registry: &Arc<RunRegistry>,
-    mut reader: R,
-    writer: &super::super::rpc::ReplyWriter,
+) -> (
+    Value,
+    tokio::sync::oneshot::Receiver<super::super::run_registry::LaunchOutcome>,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let ack = handle_launch_inner(request, registry, Some(tx)).await;
-    if writer.write_json_line(&ack).await.is_err() || ack["type"] != "ok" {
-        return;
-    }
-    let id = ack["id"].clone();
-    tokio::select! {
-        outcome = rx => {
-            // A dropped sender is not confirmation of any outcome.
-            if let Ok(outcome) = outcome {
-                let _ = writer.write_json_line(&serde_json::json!({
-                    "type": "launch_outcome", "id": id, "outcome": outcome,
-                })).await;
-            }
-        }
-        _ = async {
-            while let Ok(Some(_)) = crate::executor::socket::read_json_line(&mut reader).await {}
-        } => {}
-    }
+    (ack, rx)
 }
 
 async fn handle_launch_inner(

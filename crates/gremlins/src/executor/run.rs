@@ -545,6 +545,22 @@ async fn run_sequence(
 // The run loop
 // ---------------------------------------------------------------------------
 
+/// The semantic completion of one execution attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunCompletion {
+    Exit(i32),
+    Bail,
+}
+
+impl RunCompletion {
+    pub(crate) fn exit_code(self) -> i32 {
+        match self {
+            Self::Exit(code) => code,
+            Self::Bail => 1,
+        }
+    }
+}
+
 impl Gremlin {
     /// Construct a fresh run-only correlation envelope for the current scope.
     fn run_corr_id(&self) -> CorrId {
@@ -592,16 +608,29 @@ impl Gremlin {
     /// Drive every stage to the end, returning the exit code.
     /// `resume_from` names a stage to resume from (None = fresh start).
     pub async fn run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
+        let (outcome, finish_result) = self.drive_run(resume_from).await?;
+        Self::complete_run(outcome, finish_result).map(RunCompletion::exit_code)
+    }
+
+    /// Execute and finalize once, retaining both results for the caller's policy.
+    pub(crate) async fn drive_run(
+        &mut self,
+        resume_from: Option<&str>,
+    ) -> Result<(Result<RunCompletion, RunError>, Result<(), RunError>), RunError> {
         self.prepare_run(resume_from).await?;
         let outcome = self.execute_run(resume_from).await;
-        if matches!(outcome, Ok(0)) {
+        if matches!(outcome, Ok(RunCompletion::Exit(0))) {
             self.state.store_ref().cursor_complete(&[])?;
         }
-        self.complete_run(outcome).await
+        let exit_code = outcome
+            .as_ref()
+            .map(|result| result.exit_code())
+            .unwrap_or(1);
+        let finish_result = self.finish(exit_code).await;
+        Ok((outcome, finish_result))
     }
 
     async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
-        self.run_bailed = false;
         self.ensure_run_log();
         self.state
             .store_ref()
@@ -620,7 +649,7 @@ impl Gremlin {
         Ok(())
     }
 
-    async fn execute_run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
+    async fn execute_run(&mut self, resume_from: Option<&str>) -> Result<RunCompletion, RunError> {
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
@@ -639,7 +668,7 @@ impl Gremlin {
                     "other",
                     &truncate(&format!("bootstrap failed: {error}"), 200),
                 );
-                return Ok(1);
+                return Ok(RunCompletion::Exit(1));
             }
         }
 
@@ -656,23 +685,22 @@ impl Gremlin {
             };
 
             if matches!(stage, ExecutorStage::Done) {
-                return Ok(0);
+                return Ok(RunCompletion::Exit(0));
             }
 
             if let Some(ref ct) = self.cancel_token {
                 if ct.is_cancelled() {
                     emit_corr_event(&self.run_corr_id(), EventKind::info("cancelled"));
-                    return Ok(-1);
+                    return Ok(RunCompletion::Exit(-1));
                 }
             }
 
             match self.run_announced_stage(&stage).await {
                 Ok(()) => {}
                 Err(RunError::Bail { reason }) => {
-                    self.run_bailed = true;
                     self.state
                         .record_stage_error("other", &truncate(&reason, 200));
-                    return Ok(1);
+                    return Ok(RunCompletion::Bail);
                 }
                 Err(error) => {
                     self.state.record_stage_error(
@@ -685,12 +713,10 @@ impl Gremlin {
         }
     }
 
-    async fn complete_run(&mut self, outcome: Result<i32, RunError>) -> Result<i32, RunError> {
-        let exit_code = outcome.as_ref().copied().unwrap_or(1);
-        let finish_result = self.finish(exit_code).await;
-        if finish_result.is_err() {
-            self.run_bailed = false;
-        }
+    pub(crate) fn complete_run(
+        outcome: Result<RunCompletion, RunError>,
+        finish_result: Result<(), RunError>,
+    ) -> Result<RunCompletion, RunError> {
         // Keep stage attribution when finish repeats the same sticky duplicate error.
         if let (Err(stage_error), Err(finish_error)) = (&outcome, &finish_result) {
             if stage_error.accounting_conflict_request_id().is_some()
