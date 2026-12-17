@@ -680,8 +680,8 @@ impl TranscriptWidget {
         // (which belongs to the *previous* turn) may still overflow.
         let start = self.scrollable.len();
         // The prompt prefix (▍ + » ) adds 3 cells; subtract those plus
-        // the transcript's 1-cell outer margin so thematic breaks and
-        // fenced-code borders never exceed the inner content width.
+        // the transcript's 1-cell outer margin so thematic breaks never
+        // exceed the inner content width.
         for line in render_prompt(&prompt, self.last_width.saturating_sub(4)) {
             self.scrollable.push(line);
         }
@@ -1032,7 +1032,7 @@ fn is_separator_rule(line: &Line<'static>) -> bool {
 
 /// Render a prompt as markdown with a two-tone `» ` chevron on the first
 /// line and continuation lines indented. `rule_width` is the content width
-/// used to size any thematic breaks or fenced-code borders in the prompt.
+/// used to size any thematic breaks in the prompt.
 fn render_prompt(prompt: &str, rule_width: u16) -> Vec<Line<'static>> {
     let marker_style = Style::default()
         .fg(DEFAULT_THEME.prompt_marker)
