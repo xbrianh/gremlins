@@ -569,15 +569,15 @@ fn finalize_rebuilds_dirty_response_before_measuring() {
     // Finalize rebuilds the dirty response into the FIFO before
     // measurement/overflow.
     LiveAreaWidget::finalize(&mut transcript, 10);
-    let _ = transcript.take_overflow(2, 10, &input_ctx("", 0));
-    let text: Vec<String> = transcript
-        .scrollable
-        .visible_lines()
+    let overflow = transcript.take_overflow(2, 10, &input_ctx("", 0));
+    let text = overflow
         .iter()
-        .map(|l| l.to_string())
-        .collect();
+        .chain(transcript.scrollable.visible_lines())
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        text.iter().any(|l| l.contains("longer response")),
+        text.contains("longer response"),
         "dirty response must be rebuilt before overflow split: {text:?}"
     );
 }

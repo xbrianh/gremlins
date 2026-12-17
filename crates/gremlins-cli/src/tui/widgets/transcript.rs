@@ -837,6 +837,14 @@ impl TranscriptWidget {
         let mut retained = lines
             .into_iter()
             .skip(self.response.drained_lines())
+            .enumerate()
+            .map(|(index, line)| {
+                if index == 0 {
+                    skip_rendered_prefix(&line, self.response.drained_prefix())
+                } else {
+                    line
+                }
+            })
             .peekable();
         self.response_gap = !self.response.is_literal()
             && !self.response_gap_drained
@@ -969,12 +977,8 @@ impl TranscriptWidget {
         let fifo_rows = available_rows
             .saturating_sub(tool_rows)
             .saturating_sub(gaps);
-        let (_overflow_rows, overflow_lines): (_, Vec<_>) =
+        let (_overflow_rows, mut overflow_lines): (_, Vec<_>) =
             split_overflow(&self.scrollable, fifo_rows, inner);
-        if overflow_lines.is_empty() {
-            return Vec::new();
-        }
-
         let drained = overflow_lines.len();
         // Count the drained lines that belonged to the response region so a
         // later rebuild skips them instead of emitting them to scrollback a
@@ -1004,6 +1008,21 @@ impl TranscriptWidget {
                 self.separator_index = None;
             } else {
                 *s -= drained;
+            }
+        }
+        // Once older FIFO lines have drained, commit complete wrapped rows
+        // of a tall final line. The newest (possibly incomplete) row stays live.
+        if fifo_rows > 0 && inner > 0 && self.scrollable.len() == 1 {
+            let line = &self.scrollable.visible_lines()[0];
+            let prefix_rows = line_wrapped_height(line, inner).saturating_sub(fifo_rows as usize);
+            if prefix_rows > 0 {
+                let (prefix, tail, bytes) = split_wrapped_line(line, inner, prefix_rows);
+                self.scrollable.remove(0);
+                self.scrollable.push(tail);
+                if self.response_start == Some(0) && !self.response_gap {
+                    self.response.add_drained_prefix(bytes);
+                }
+                overflow_lines.extend(prefix);
             }
         }
         overflow_lines

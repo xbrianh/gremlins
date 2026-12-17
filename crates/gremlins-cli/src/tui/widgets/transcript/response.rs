@@ -5,6 +5,8 @@ pub(super) struct ResponseStream {
     literal: bool,
     /// Rendered response content already emitted to scrollback; excludes layout gaps.
     drained_lines: usize,
+    /// Rendered-text bytes committed within the first retained logical line.
+    drained_prefix: usize,
 }
 
 impl ResponseStream {
@@ -28,6 +30,14 @@ impl ResponseStream {
         self.drained_lines
     }
 
+    pub(super) fn drained_prefix(&self) -> usize {
+        self.drained_prefix
+    }
+
+    pub(super) fn add_drained_prefix(&mut self, bytes: usize) {
+        self.drained_prefix += bytes;
+    }
+
     pub(super) fn mark_clean(&mut self) {
         self.dirty = false;
     }
@@ -38,10 +48,14 @@ impl ResponseStream {
 
     pub(super) fn add_drained_lines(&mut self, lines: usize) {
         self.drained_lines += lines;
+        if lines > 0 {
+            self.drained_prefix = 0;
+        }
     }
 
     pub(super) fn reset_drained_lines(&mut self) {
         self.drained_lines = 0;
+        self.drained_prefix = 0;
     }
 
     pub(super) fn set_literal(&mut self) {
@@ -64,9 +78,6 @@ impl ResponseStream {
         let suffix = unstreamed_suffix(&self.accumulator, text);
         if suffix.is_empty() {
             return false;
-        }
-        if !self.is_empty() {
-            self.reset_drained_lines();
         }
         self.accumulator.push_str(suffix);
         self.mark_dirty();
@@ -169,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_reconcile_resets_drained_except_on_empty_accumulator() {
+    fn authoritative_suffix_preserves_committed_progress() {
         let mut stream = ResponseStream::default();
         stream.set_literal();
         stream.add_drained_lines(4);
@@ -178,7 +189,7 @@ mod tests {
         stream.mark_clean();
         assert!(stream.reconcile("partial complete"));
         assert_eq!(stream.text(), "partial complete");
-        assert_eq!(stream.drained_lines(), 0);
+        assert_eq!(stream.drained_lines(), 4);
         assert!(stream.is_dirty());
         assert!(stream.is_literal());
     }
