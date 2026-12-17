@@ -69,12 +69,17 @@ mod tests {
     fn chat_system_prompt_requires_an_answer_before_done() {
         let prompt = chat_system_prompt();
         for sentence in [
+            "End each turn with a tool call. Text alone does not finish the turn.",
+            "If work remains, call the next work tool.",
+            "When the assignment is complete, give the answer as ordinary assistant text and immediately call `Done` once as the sole tool in that turn.",
             "The operator sees only ordinary assistant text as the answer.",
             "Tool arguments, including `Done.summary`, are not shown as the answer.",
             "Write the complete answer as ordinary assistant text before calling `Done`.",
             "If you inspected the project, state what you found and the evidence for it.",
             "A progress update, private reasoning, or a description of what you did is not an answer.",
-            "Then call `Done` in the same response, as the only tool call, only when the request is finished, not between steps.",
+            "Call `Done` only when the request is finished, not between steps.",
+            "If work remains, keep working rather than calling `Done` with a progress update.",
+            "When explicitly told your previous answer is saved, do not repeat it; confirm completion with Done alone.",
             "`Done.summary` is a short internal completion label of under about 15 words.",
             "It must not repeat, quote, or paraphrase the answer.",
             "Good: Assistant text:",

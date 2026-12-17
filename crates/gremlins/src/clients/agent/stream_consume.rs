@@ -87,6 +87,9 @@ pub(super) async fn consume_stream_events(
         };
         match item {
             Err(_) => {
+                if first_token.is_some() {
+                    state.discard_saved_answer();
+                }
                 if state.timeout_retries < timeout_retry_backoff.len() {
                     let wait = timeout_retry_backoff[state.timeout_retries];
                     state.timeout_retries += 1;
@@ -124,6 +127,9 @@ pub(super) async fn consume_stream_events(
                 break partial.usage;
             }
             Ok(Some(Err(e))) => {
+                if first_token.is_some() {
+                    state.discard_saved_answer();
+                }
                 if state.turn_retries < turn_retry_backoff.len()
                     && crate::clients::cancel::is_retryable(&e, opts.classify_error)
                 {

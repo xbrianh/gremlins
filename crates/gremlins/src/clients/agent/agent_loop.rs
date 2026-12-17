@@ -90,6 +90,7 @@ pub(super) struct LoopState {
     pub(super) remaining_turns: usize,
     pub(super) reminder_budget: usize,
     pub(super) completion_nudge_budget: usize,
+    saved_answer: Option<String>,
     pub(super) single_turn: bool,
     /// Structured event payload id, independent of `route.corr_id` routing.
     /// A nonempty value also enables live output.
@@ -197,10 +198,31 @@ impl LoopState {
             remaining_turns: max_turns,
             reminder_budget,
             completion_nudge_budget,
+            saved_answer: None,
             single_turn,
             event_payload_id: event_payload_id.to_string(),
             route,
         }
+    }
+
+    pub(super) fn save_nudged_answer(&mut self, text: &str) {
+        self.saved_answer = Some(text.to_owned());
+    }
+
+    pub(super) fn discard_saved_answer(&mut self) {
+        self.saved_answer = None;
+    }
+
+    pub(super) fn take_confirmable_answer(
+        &mut self,
+        text: &str,
+        calls: &[ToolCall],
+    ) -> Option<String> {
+        self.saved_answer.take().filter(|_| {
+            text.trim().is_empty()
+                && calls.len() == 1
+                && tools::is_completion(calls[0].function.name.as_str())
+        })
     }
 
     fn hook_emit(&self, level: crate::events::LogLevel, msg: &str) {
@@ -568,6 +590,7 @@ impl LoopState {
     ) -> Result<InteractiveBoundary, ClientError> {
         // Preserve a step granted while incorporating interrupted input.
         if self.interactive.input_pending() || self.interactive.inbox_paused() {
+            self.discard_saved_answer();
             let step = std::mem::take(&mut self.pending_inbox_step);
             self.pending_inbox_step = inbox_boundary(
                 cancel,
@@ -1123,6 +1146,7 @@ pub(crate) async fn run_agent_loop_core(
                 text,
                 reasoning_items,
             } => {
+                state.discard_saved_answer();
                 state.hook_log(&format!("agent_loop: paused mid-stream (label={prefix})"));
                 state.hook_log(&format!(
                     "{prefix}pause: entering interactive mode (mid-stream)"
@@ -2701,19 +2725,42 @@ mod tests {
 
     #[tokio::test]
     async fn completion_nudge_then_done() {
-        let mut fixture = LoopFixture::new().identified("completion_nudge_then_done");
-        let (_sub, mut bus_rx) = subscribe_run("completion_nudge_then_done");
-        fixture.nudge_budget(1);
-        let turns = [
-            text_turn("thinking..."),
-            reply_turn("all done", "completed task"),
-        ];
-        let result = fixture.run("do it", turns).await;
-        assert_text(&result, "all done");
-        assert_eq!(fixture.model.requests().len(), 2);
-        let events = drain_kinds(&mut bus_rx);
-        assert!(events.iter().any(|event| matches!(event, EventKind::LogLine { line, .. } if line.starts_with("empty turn — nudging agent"))));
-        fixture.assert_request_text(1, "same turn that calls Done");
+        for (name, answers, fresh, expected) in [
+            ("saved", vec!["Original answer"], "", "Original answer"),
+            ("fresh", vec!["Original answer"], "New answer", "New answer"),
+            (
+                "newest",
+                vec!["Original answer", "Revised answer"],
+                "",
+                "Revised answer",
+            ),
+        ] {
+            let id = format!("completion_nudge_then_done_{name}");
+            let mut fixture = LoopFixture::new().identified(&id);
+            let (_sub, mut bus_rx) = subscribe_run(&id);
+            fixture.nudge_budget(answers.len());
+            let mut turns: Vec<_> = answers.iter().map(|answer| text_turn(answer)).collect();
+            turns.push(reply_turn(fresh, "completed task"));
+            let result = fixture.run("do it", turns).await;
+            assert_text(&result, expected);
+            assert_eq!(result.summary.as_deref(), Some("completed task"));
+            fixture.assert_request_count(answers.len() + 1, name);
+            for index in 1..=answers.len() {
+                fixture
+                    .assert_request_text(index, "Your previous answer is saved. Do not repeat it.");
+                fixture.assert_request_text(
+                    index,
+                    "Any text you write now replaces the saved answer.",
+                );
+            }
+            let events = drain_kinds(&mut bus_rx);
+            assert_eq!(events.iter().filter(|event| matches!(event,
+                EventKind::LogLine { line, .. } if line.starts_with("text without tool call — nudging agent (remaining_budget=")
+            )).count(), answers.len());
+            assert!(events.iter().any(|event| matches!(event,
+                EventKind::Done { text, summary } if text == expected && summary == "completed task"
+            )));
+        }
     }
 
     #[tokio::test]
@@ -2898,6 +2945,38 @@ mod tests {
             "only the outer Done is assessed",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn nested_task_returns_saved_handoff() {
+        let mut fixture = LoopFixture::new();
+        fixture.nudge_budget(1);
+        let child = named_mock(
+            "scout",
+            [
+                text_turn("The parser handles both input formats; both parser tests pass."),
+                finished_turn("child-done", "Parser work completed"),
+            ],
+        );
+        fixture.task_models(task_selector(
+            crate::task_kind::TaskKind::Scout,
+            &child,
+            None,
+            None,
+        ));
+        fixture.script_task("inspect the parser");
+        fixture.finish("delegate").await;
+        assert_eq!(child.requests().len(), 2);
+        let requests = fixture.model.requests();
+        assert_eq!(requests.len(), 2);
+        let results = request_tool_results(&requests[1]);
+        assert!(results
+            .iter()
+            .any(|text| text
+                .contains("The parser handles both input formats; both parser tests pass.")));
+        assert!(results
+            .iter()
+            .all(|text| !text.contains("Parser work completed")));
     }
 
     use crate::clients::backend::Backend;

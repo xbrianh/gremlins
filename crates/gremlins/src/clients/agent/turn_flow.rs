@@ -87,6 +87,7 @@ fn completed_run(
 fn assessment_transcript(
     state: &LoopState,
     turn: &CompletedTurn,
+    saved_answer: Option<&str>,
 ) -> Vec<crate::stage_spec::done_check::DoneMessage> {
     use crate::stage_spec::done_check::{DoneMessage, DoneRole, DoneToolCall, DoneToolResult};
     use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
@@ -95,7 +96,7 @@ fn assessment_transcript(
     let mut messages = state.transcript.clone();
     messages.extend(state.conv.messages_from(state.transcript_start));
     messages.push(crate::clients::format::assistant_tool_message(
-        &turn.text,
+        saved_answer.unwrap_or(&turn.text),
         &turn.reasoning_items,
         &turn.tool_calls,
         true,
@@ -182,6 +183,9 @@ pub(super) async fn handle_done_decision(
         .iter()
         .find(|tc| tools::is_completion(tc.function.name.as_str()));
 
+    let saved_answer = state.take_confirmable_answer(text, tool_calls);
+    let answer = saved_answer.as_deref().unwrap_or(text);
+
     match done_call {
         Some(_) if tool_calls.len() != 1 => {
             let mut results = Vec::with_capacity(tool_calls.len());
@@ -229,7 +233,7 @@ pub(super) async fn handle_done_decision(
                 state.hook_log(&format!("{prefix}tool: {call}"));
             }
             if let (false, Some(done)) = (nested, done) {
-                let transcript = assessment_transcript(state, turn);
+                let transcript = assessment_transcript(state, turn, saved_answer.as_deref());
                 match assess(done, tool_ctx.cwd.as_deref(), &done_summary, &transcript, cancel).await? {
                     Assessment::Accept => {}
                     Assessment::Retry(reminder) if state.reminder_budget > 0 => {
@@ -259,10 +263,10 @@ pub(super) async fn handle_done_decision(
                 }
             }
 
-            let result_text = if text.trim().is_empty() && !done_summary.is_empty() {
+            let result_text = if answer.trim().is_empty() && !done_summary.is_empty() {
                 done_summary.clone()
             } else {
-                text.to_string()
+                answer.to_string()
             };
             let usage = state.usage.local();
             if !nested {
@@ -296,7 +300,11 @@ pub(super) async fn handle_done_decision(
                     .conv
                     .finalize(state.turn_num, text, reasoning_items, Some(done_tc));
             return Ok(DoneDecision::Accepted(Box::new(completed_run(
-                Some(artifact.final_text),
+                Some(if saved_answer.is_some() {
+                    result_text
+                } else {
+                    artifact.final_text
+                }),
                 Some(done_summary),
                 usage,
                 Some(state.conv.clone_box()),
@@ -337,7 +345,7 @@ pub(super) async fn handle_empty_turn(
         return Ok(EmptyTurnAction::ContinueLoop);
     }
 
-    if text.is_empty() && !reasoning.is_empty() && !state.single_turn {
+    if text.trim().is_empty() && !reasoning.is_empty() && !state.single_turn {
         log::debug!("reasoning-only turn: turn={} — continuing", state.turn_num);
         state
             .conv
@@ -354,7 +362,7 @@ pub(super) async fn handle_empty_turn(
         state.completion_nudge_budget,
     );
 
-    if text.is_empty()
+    if text.trim().is_empty()
         && reasoning.is_empty()
         && !state.single_turn
         && state.completion_nudge_budget > 0
@@ -379,7 +387,7 @@ pub(super) async fn handle_empty_turn(
                         done,
                         cwd,
                         "",
-                        || assessment_transcript(state, turn),
+                        || assessment_transcript(state, turn, None),
                         &signal,
                     ),
                 )
@@ -401,16 +409,14 @@ pub(super) async fn handle_empty_turn(
         }
     }
 
-    if !text.is_empty() && state.completion_nudge_budget > 0 {
+    if !text.trim().is_empty() && state.completion_nudge_budget > 0 {
         state.completion_nudge_budget -= 1;
         state.hook_log(&format!(
-            "empty turn — nudging agent (remaining_budget={})",
+            "text without tool call — nudging agent (remaining_budget={})",
             state.completion_nudge_budget,
         ));
-        let nudge_msg = "You wrote text but made no tool call. If the request is unfinished, \
-             continue the work now. If it is finished, write the complete answer again as ordinary \
-             assistant text in the same turn that calls Done. Text from earlier turns is not shown \
-             to the user.";
+        state.save_nudged_answer(text);
+        let nudge_msg = "Your previous answer is saved. Do not repeat it. If it completes the assignment, call Done now as your only tool, with just a short internal summary. Any text you write now replaces the saved answer. Otherwise, call the next tool needed to continue the work, and write a new final answer when you finish.";
         state
             .conv
             .record_turn(text, reasoning_items, &[], input_tokens, None);
