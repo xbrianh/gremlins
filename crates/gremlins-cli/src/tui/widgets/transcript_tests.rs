@@ -829,12 +829,10 @@ fn transcript_render_orders_fifo_then_live_tools() {
     *expected.last_mut().unwrap() = "◇ bash two".into();
     expected.extend(["".into(), "◈ turn 1 stats".into()]);
     assert_eq!(finished, expected);
-    assert_ne!(finished.last().unwrap(), "");
     assert_eq!(
         resized, expected_live,
         "resize must preserve every row exactly once"
     );
-    assert_ne!(resized.last().unwrap(), "", "no trailing separator");
 }
 
 // ── embedded live tool slot ─────────────────────────────────
@@ -1463,6 +1461,21 @@ fn non_streaming_tool_seals_accumulated_text_before_inserting_block() {
         pre < read && read < post,
         "pre-tool text must appear before the ◇ Read block: {text:?}"
     );
+}
+
+#[test]
+fn silent_live_tool_renders_in_one_row_with_empty_fifo() {
+    let ctx = input_ctx("", 0);
+    let mut transcript = TranscriptWidget::new();
+    transcript.push_tool_output_chunk("t1", "Bash(command=\"one\")", "");
+
+    let area = Rect::new(0, 0, 40, 1);
+    assert!(LiveAreaWidget::take_overflow(&mut transcript, 1, 40, &ctx).is_empty());
+
+    let mut buf = Buffer::empty(area);
+    LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+    let rows = rendered_rows(&buf, 40, 1);
+    assert_eq!(rows[0].trim(), "◆ Bash(command=\"one\")");
 }
 
 #[test]

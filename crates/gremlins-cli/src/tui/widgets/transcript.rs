@@ -891,7 +891,7 @@ impl TranscriptWidget {
         let gaps = self
             .live_gap_count()
             .min(height.saturating_sub(fifo.saturating_add(content)));
-        (content.min(height.saturating_sub(1)), gaps)
+        (content.min(height.saturating_sub(fifo.min(1))), gaps)
     }
 
     fn tools_desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
@@ -911,8 +911,8 @@ impl TranscriptWidget {
     /// use only spare rows. Then the FIFO is drained
     /// unconditionally: an in-progress turn overflows into terminal
     /// scrollback exactly like completed history. Tool output is never
-    /// returned as overflow. The tool budget is capped at one row below
-    /// `available_rows` to guarantee at least one FIFO row survives.
+    /// returned as overflow. When the FIFO is nonempty, the tool budget is
+    /// capped at one row below `available_rows` so a FIFO row can survive.
     pub fn take_overflow(
         &mut self,
         available_rows: u16,
