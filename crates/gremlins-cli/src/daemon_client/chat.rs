@@ -13,8 +13,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub(crate) const DISCONTINUITY_NOTICE: &str =
-    "session_chat display history discontinuity: output may be missing";
 pub(crate) const RETIRED: &str = "session_chat watch belongs to a retired session";
 
 pub(crate) struct ChatWatch {
@@ -310,7 +308,7 @@ pub(crate) fn forward_frame(frame: Value, run: &str) -> Option<ChatEvent> {
         return Some((
             EventKind::SystemWarning {
                 turn: None,
-                message: DISCONTINUITY_NOTICE.into(),
+                message: frame["message"].as_str()?.to_owned(),
             },
             None,
             Some(ChatRoute::Discontinuity {
@@ -431,11 +429,21 @@ mod tests {
 
     #[test]
     fn discontinuities_forward_without_execution_identity() {
-        for kind in ["lagged", "reconnected"] {
-            let (event, turn, route, context) = forward_frame(json!({"type":kind}), "run").unwrap();
+        for (kind, expected) in [
+            (
+                "lagged",
+                "display fell behind; some live events were not shown (the run is not affected)",
+            ),
+            (
+                "reconnected",
+                "watch reconnected; live events during the outage were not shown",
+            ),
+        ] {
+            let (event, turn, route, context) =
+                forward_frame(json!({"type":kind, "message":expected}), "run").unwrap();
             assert!(context.is_none());
             assert!(
-                matches!(event, EventKind::SystemWarning { turn: None, message } if message == DISCONTINUITY_NOTICE)
+                matches!(event, EventKind::SystemWarning { turn: None, message } if message == expected)
             );
             assert!(turn.is_none());
             assert!(matches!(route, Some(ChatRoute::Discontinuity { run_id }) if run_id == "run"));

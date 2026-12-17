@@ -173,7 +173,7 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
 
 #[test]
 fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
-    for (active, routed) in [(false, false), (true, false), (false, true)] {
+    for active in [false, true] {
         let mut app = App::new();
         app.set_chat_run_id("retired".into());
         app.set_chat_run_id("current".into());
@@ -188,43 +188,33 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
         let status = app.conversation_status(&target);
         screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
         identity_draft(&mut app, "other draft", 2);
-        for id in if routed {
-            vec!["retired", "current"]
-        } else {
-            vec!["current"]
-        } {
+        for id in ["retired", "current"] {
             let event = EventKind::SystemWarning {
-                message: crate::daemon_client::chat::DISCONTINUITY_NOTICE.into(),
+                message: "display gap warning".into(),
                 turn: None,
             };
-            if routed {
-                crate::tui::apply_routed_chat_event(
-                    &mut app,
-                    &mut live,
-                    &mut SessionChatInterrupt::default(),
-                    event,
-                    None,
-                    Some(crate::daemon_client::ChatRoute::Discontinuity { run_id: id.into() }),
-                    None,
-                )
-                .unwrap();
-            } else {
-                identity_event(&mut app, &mut live, event, None);
-            }
+            crate::tui::apply_routed_chat_event(
+                &mut app,
+                &mut live,
+                &mut SessionChatInterrupt::default(),
+                event,
+                None,
+                Some(crate::daemon_client::ChatRoute::Discontinuity { run_id: id.into() }),
+                None,
+            )
+            .unwrap();
             assert_eq!(app.selected_target, identity_target("other"));
             assert_eq!(app.input.text(), "other draft");
             assert_eq!(app.input_cursor, 2);
-            if routed && id == "retired" {
+            if id == "retired" {
                 screen_app::select_conversation(&mut live, &mut app, target.clone());
-                assert!(!identity_rendered(&app, &mut live)
-                    .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+                assert!(!identity_rendered(&app, &mut live).contains("display gap warning"));
                 screen_app::select_conversation(&mut live, &mut app, identity_target("other"));
                 assert_eq!(app.selected_target, identity_target("other"));
                 assert_eq!(app.input.text(), "other draft");
                 assert_eq!(app.input_cursor, 2);
             }
-            assert!(!identity_rendered(&app, &mut live)
-                .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+            assert!(!identity_rendered(&app, &mut live).contains("display gap warning"));
             assert_eq!(
                 app.conversations.session_chat_turn(),
                 active.then_some("current")
@@ -233,11 +223,10 @@ fn turnless_gaps_preserve_parked_state_and_reject_retired_routes() {
             assert_eq!(live.target_has_current_turn(&target), active);
         }
         screen_app::select_conversation(&mut live, &mut app, identity_target("retired"));
-        assert!(!identity_rendered(&app, &mut live)
-            .contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+        assert!(!identity_rendered(&app, &mut live).contains("display gap warning"));
         screen_app::select_conversation(&mut live, &mut app, target);
         let text = identity_rendered(&app, &mut live);
-        assert!(text.contains(crate::daemon_client::chat::DISCONTINUITY_NOTICE));
+        assert!(text.contains("display gap warning"));
         if active {
             assert!(app.active_request);
             assert!(text.contains("current response"));

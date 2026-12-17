@@ -121,7 +121,10 @@ impl Outbox {
             frame
         };
         if !self.gap_pending {
-            self.push_notice("lagged", "watch output overflow: frames were dropped");
+            self.push_notice(
+                "lagged",
+                "display fell behind; some live events were not shown (the run is not affected)",
+            );
             self.gap_pending = true;
         }
         if terminal {

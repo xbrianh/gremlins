@@ -155,14 +155,7 @@ impl StreamPane {
             }
             StreamFrame::Notice(kind) => {
                 self.select_stream_invocation(None);
-                let text = if kind == "lagged" {
-                    format!(
-                        "[stream discontinuity: skipped {} events]",
-                        obj["skipped"].as_u64().unwrap_or(0)
-                    )
-                } else {
-                    format!("[{kind}: {}]", obj["message"].as_str().unwrap_or(""))
-                };
+                let text = format!("[{kind}: {}]", obj["message"].as_str().unwrap_or(""));
                 self.push_entry(StreamEntry::new(StreamKind::Notice, text));
             }
             StreamFrame::Other => return,

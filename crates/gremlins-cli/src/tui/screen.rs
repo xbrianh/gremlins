@@ -4155,7 +4155,9 @@ mod tests {
             test_stream_record(serde_json::json!({"type":"stream_chunk","text":"before"}))
                 .to_string(),
         );
-        live.push_watch_line(serde_json::json!({"type":"lagged","skipped":7}).to_string());
+        live.push_watch_line(
+            serde_json::json!({"type":"lagged","message":"display fell behind"}).to_string(),
+        );
         live.push_watch_line(
             test_stream_record(serde_json::json!({"type":"stream_chunk","text":"after"}))
                 .to_string(),
@@ -4167,7 +4169,7 @@ mod tests {
         compose(&mut live, &app, None).unwrap();
         let rendered = dump_buffer(live.backend().buffer());
         assert!(
-            rendered.contains("stream discontinuity: skipped 7 events"),
+            rendered.contains("[lagged: display fell behind]"),
             "{rendered}"
         );
     }
@@ -5337,8 +5339,6 @@ mod tests {
             assert_eq!(retained.kind, StreamKind::Notice);
             if matches!(kind, "error" | "transport_error") {
                 assert_eq!(retained.text, "connection changed");
-            } else if kind == "lagged" {
-                assert_eq!(retained.text, "[stream discontinuity: skipped 0 events]");
             } else {
                 assert_eq!(retained.text, format!("[{kind}: connection changed]"));
             }

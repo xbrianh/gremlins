@@ -97,7 +97,7 @@ reissuing `/log` selects the latest attempt after a resume.
 
 Session creation reserves a nonempty `chat_run_id`, distinct from `session_id`. Install it before waiting for a run snapshot or `TurnStarted`. Authoritative enqueue acknowledgments can migrate that identity before display events arrive, without stealing selection from another conversation.
 
-The session rejects retired identity acknowledgments before publishing them; the TUI installs their nonempty turn identity without tracking session generations. Turn-tagged events must match the active turn before mutating execution ownership, transcript, or completion state. A turnless display-discontinuity warning is allowed without changing active-turn state.
+The session rejects retired identity acknowledgments before publishing them; the TUI installs their nonempty turn identity without tracking session generations. Turn-tagged events must match the active turn before mutating execution ownership, transcript, or completion state. A display gap is recognized by `ChatRoute::Discontinuity` and leaves active-turn state unchanged.
 
 Reset is allowed only on the session-chat aggregate, not an invocation of that run, and only when recreation is not already pending. Retire old turn state, clear its UI state, and block submissions while replacement is pending. A late successful reset installs the new reservation but selects it only if the old session-chat target is still selected. Errors belong to the old target, never the currently selected conversation.
 

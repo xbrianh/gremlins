@@ -80,7 +80,12 @@ async fn forward_watch(
             Ok(terminal)
         }
         Recv::Lagged(skipped) => {
-            let frame = serde_json::json!({"type": "lagged", "skipped": skipped});
+            log::warn!("watch {filter}: display fell behind; {skipped} live events were not shown");
+            let frame = serde_json::json!({
+                "type": "lagged",
+                "skipped": skipped,
+                "message": format!("display fell behind; {skipped} live events were not shown (the run is not affected)"),
+            });
             writer.write_json_line(&frame).await?;
             Ok(false)
         }

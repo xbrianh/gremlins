@@ -172,7 +172,7 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
     f.chunk(&reader, "reserved", "one").await;
     for kind in ["lagged", "reconnected"] {
         reader
-            .send(json!({"type":kind, "run_id":"other", "turn":"stale"}))
+            .send(json!({"type":kind, "message":"live events were not shown", "run_id":"other", "turn":"stale"}))
             .await
             .unwrap();
         assert!(matches!(f.event().await,
