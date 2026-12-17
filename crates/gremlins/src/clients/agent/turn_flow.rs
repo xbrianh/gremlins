@@ -96,13 +96,13 @@ fn assessment_transcript(
     let mut messages = state.transcript.clone();
     messages.extend(state.conv.messages_from(state.transcript_start));
     messages.push(crate::clients::format::assistant_tool_message(
-        &turn.text,
+        saved_answer.unwrap_or(&turn.text),
         &turn.reasoning_items,
         &turn.tool_calls,
         true,
         None,
     ));
-    let mut transcript: Vec<_> = messages
+    messages
         .into_iter()
         .filter_map(|message| {
             let mut result = DoneMessage {
@@ -156,20 +156,7 @@ fn assessment_transcript(
             }
             Some(result)
         })
-        .collect();
-    if let Some(answer) = saved_answer {
-        // Transfer the saved answer to Done rather than counting it twice.
-        if let Some(previous) = transcript
-            .iter_mut()
-            .rev()
-            .skip(1)
-            .find(|message| message.role == DoneRole::Assistant && message.text == answer)
-        {
-            previous.text.clear();
-        }
-        transcript.last_mut().unwrap().text = answer.to_owned();
-    }
-    transcript
+        .collect()
 }
 
 /// Inspect the assistant's tool calls for a Done signal and act on it.
@@ -196,11 +183,7 @@ pub(super) async fn handle_done_decision(
         .iter()
         .find(|tc| tools::is_completion(tc.function.name.as_str()));
 
-    // Eligibility belongs only to this response to the saved-answer nudge.
-    let saved_answer = state
-        .saved_answer
-        .take()
-        .filter(|_| text.trim().is_empty() && tool_calls.len() == 1 && done_call.is_some());
+    let saved_answer = state.take_confirmable_answer(text, tool_calls);
     let answer = saved_answer.as_deref().unwrap_or(text);
 
     match done_call {
@@ -432,7 +415,7 @@ pub(super) async fn handle_empty_turn(
             "text without tool call — nudging agent (remaining_budget={})",
             state.completion_nudge_budget,
         ));
-        state.saved_answer = Some(text.clone());
+        state.save_nudged_answer(text);
         let nudge_msg = "Your previous answer is saved. Do not repeat it. If it completes the assignment, call Done now as your only tool, with just a short internal summary. Any text you write now replaces the saved answer. Otherwise, call the next tool needed to continue the work, and write a new final answer when you finish.";
         state
             .conv

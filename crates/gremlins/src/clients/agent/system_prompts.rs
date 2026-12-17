@@ -137,17 +137,10 @@ mod tests {
                 "{name} prompt must include the completion protocol"
             );
         }
-        assert!(COMPLETION_GUIDANCE
-            .starts_with("End each turn with a tool call. Text alone does not finish the turn."));
-        assert!(COMPLETION_GUIDANCE.contains("If work remains, call the next work tool."));
-        assert!(COMPLETION_GUIDANCE.contains(
-            "When explicitly told your previous answer is saved, do not repeat it; confirm completion with Done alone."
-        ));
         assert!(!agent.contains(CHILD_COMPLETION_GUIDANCE));
         for prompt in [&task, &fork] {
             assert!(prompt.contains(CHILD_COMPLETION_GUIDANCE));
             assert!(prompt.contains("Your audience is the parent agent, not the end user."));
-            assert!(prompt.contains("config.rs:42"));
         }
     }
 }

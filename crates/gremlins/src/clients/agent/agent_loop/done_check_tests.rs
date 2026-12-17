@@ -129,14 +129,24 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
                 .iter()
                 .filter(|message| message.text == format!("answer {index}"))
                 .count(),
-            1,
-            "each answer survives compaction exactly once",
+            if index == 9 { 2 } else { 1 },
+            "drafts survive compaction, and Done also exposes the saved answer",
         );
     }
     assert!(transcript.iter().all(|message| {
         !message.text.contains("old prompt") && !message.text.contains("old answer")
     }));
-    assert_eq!(transcript.last().unwrap().tool_calls[0].name, "Done");
+    let assistants: Vec<_> = transcript
+        .iter()
+        .filter(|message| message.role == DoneRole::Assistant)
+        .collect();
+    let draft = assistants[assistants.len() - 2];
+    let completion = assistants.last().unwrap();
+    assert_eq!(draft.text, "answer 9");
+    assert!(draft.tool_calls.is_empty());
+    assert_eq!(completion.text, draft.text);
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].name, "Done");
 }
 
 async fn always_retry_accepts_after_budget(budget: usize, id: &str) {

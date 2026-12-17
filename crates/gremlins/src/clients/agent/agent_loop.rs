@@ -90,7 +90,7 @@ pub(super) struct LoopState {
     pub(super) remaining_turns: usize,
     pub(super) reminder_budget: usize,
     pub(super) completion_nudge_budget: usize,
-    pub(super) saved_answer: Option<String>,
+    saved_answer: Option<String>,
     pub(super) single_turn: bool,
     /// Structured event payload id, independent of `route.corr_id` routing.
     /// A nonempty value also enables live output.
@@ -203,6 +203,26 @@ impl LoopState {
             event_payload_id: event_payload_id.to_string(),
             route,
         }
+    }
+
+    pub(super) fn save_nudged_answer(&mut self, text: &str) {
+        self.saved_answer = Some(text.to_owned());
+    }
+
+    pub(super) fn discard_saved_answer(&mut self) {
+        self.saved_answer = None;
+    }
+
+    pub(super) fn take_confirmable_answer(
+        &mut self,
+        text: &str,
+        calls: &[ToolCall],
+    ) -> Option<String> {
+        self.saved_answer.take().filter(|_| {
+            text.trim().is_empty()
+                && calls.len() == 1
+                && tools::is_completion(calls[0].function.name.as_str())
+        })
     }
 
     fn hook_emit(&self, level: crate::events::LogLevel, msg: &str) {
@@ -570,7 +590,7 @@ impl LoopState {
     ) -> Result<InteractiveBoundary, ClientError> {
         // Preserve a step granted while incorporating interrupted input.
         if self.interactive.input_pending() || self.interactive.inbox_paused() {
-            self.saved_answer = None;
+            self.discard_saved_answer();
             let step = std::mem::take(&mut self.pending_inbox_step);
             self.pending_inbox_step = inbox_boundary(
                 cancel,
@@ -1126,7 +1146,7 @@ pub(crate) async fn run_agent_loop_core(
                 text,
                 reasoning_items,
             } => {
-                state.saved_answer = None;
+                state.discard_saved_answer();
                 state.hook_log(&format!("agent_loop: paused mid-stream (label={prefix})"));
                 state.hook_log(&format!(
                     "{prefix}pause: entering interactive mode (mid-stream)"
