@@ -382,7 +382,6 @@ fn transcript_width() -> Option<usize> {
 
 /// `width` is the usable transcript width, excluding its one-cell margin.
 fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<String> {
-    let headers = presentation::LIST_HEADERS;
     let now = chrono::Utc::now();
     let mut rows: Vec<Vec<String>> = runs
         .iter()
@@ -399,7 +398,13 @@ fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<
         })
         .collect();
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
-    display::render_table(&headers, &mut rows, width, display::FinalColumn::Pad).collect()
+    display::render_table(
+        &presentation::LIST_COLUMNS,
+        &mut rows,
+        width,
+        display::FinalColumn::Pad,
+    )
+    .collect()
 }
 
 #[cfg(test)]
@@ -1165,111 +1170,22 @@ mod tests {
         }
         let mut runs = list_runs();
         runs.reverse(); // Formatting, not discovery, must impose date order.
-        let headers = [
-            "ID", "STATUS", "STAGE", "DATE", "PROJECT", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻", "$",
-            "LAUNCH",
+        let expected = [
+            "ID                 STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH                                                  ",
+            "gr-old             done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  10k  2k  500  67%  60k  3  $1.2500  gremlins launch a-very-long-definition.json --model test",
+            "gr-new             done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-very-long-definition.json --model test",
+            "gr-zero            done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-very-long-definition.json --model test",
+            "gr-missing-writes  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-very-long-definition.json --model test",
         ];
-        // Expected cells are independent of the shared row builder.
-        let mut rows: Vec<Vec<String>> = vec![
-            vec![
-                "gr-new",
-                "done",
-                "finish",
-                "2025-02-01",
-                "/tmp/项目",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "gremlins launch a-very-long-definition.json --model test",
-            ],
-            vec![
-                "gr-old",
-                "done",
-                "finish",
-                "2025-01-01T00:00:00Z",
-                "/tmp/项目",
-                "1h02m",
-                "10k",
-                "2k",
-                "500",
-                "67%",
-                "60k",
-                "3",
-                "$1.2500",
-                "gremlins launch a-very-long-definition.json --model test",
-            ],
-            vec![
-                "gr-zero",
-                "done",
-                "finish",
-                "2025-03-01",
-                "/tmp/项目",
-                "-",
-                "0",
-                "10",
-                "0",
-                "-",
-                "0",
-                "0",
-                "$0.0000",
-                "gremlins launch a-very-long-definition.json --model test",
-            ],
-            vec![
-                "gr-missing-writes",
-                "done",
-                "finish",
-                "2025-04-01",
-                "/tmp/项目",
-                "-",
-                "-",
-                "-",
-                "-",
-                "-",
-                "42k",
-                "-",
-                "-",
-                "gremlins launch a-very-long-definition.json --model test",
-            ],
-        ]
-        .into_iter()
-        .map(|row| row.into_iter().map(str::to_owned).collect())
-        .collect();
-        let now = chrono::Utc::now();
-        for run in &runs {
-            let view = &run.view;
-            let actual = presentation::listing_row(
-                view,
-                view.project_root.to_string_lossy().into_owned(),
-                run.launch_cmd.clone(),
-                &Usage::from(view.usage),
-                now,
-            );
-            let expected = rows.iter().find(|row| row[0] == actual[0]).unwrap();
-            assert_eq!(&actual, expected);
-        }
-        rows.sort_by(|a, b| a[3].cmp(&b[3]));
-        let expected_for_width = |width| {
-            display::render_table(
-                &headers,
-                &mut rows.clone(),
-                width,
-                display::FinalColumn::Pad,
-            )
-            .collect::<Vec<String>>()
-        };
-        let expected = expected_for_width(None);
         assert_eq!(format_listings_with_width(&runs, None), expected);
-        let narrow = expected_for_width(Some(130));
+        let narrow = [
+            "ID                 STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH             ",
+            "gr-old             done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  10k  2k  500  67%  60k  3  $1.2500  gremlins launch a-…",
+            "gr-new             done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-…",
+            "gr-zero            done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-…",
+            "gr-missing-writes  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-…",
+        ];
         assert_eq!(format_listings_with_width(&runs, Some(130)), narrow);
-        assert_ne!(narrow, expected, "narrow width must truncate LAUNCH");
-        assert!(expected[1].starts_with("gr-old"));
-        assert!(expected[1].contains("60k"));
-        assert!(narrow.iter().skip(1).all(|row| row.contains("/tmp/项目")));
         assert_eq!(format_listings(&[]).len(), 1);
         assert!(format_listings(&[])[0].starts_with("ID"));
         let (sender, mut receiver) = mpsc::unbounded_channel();

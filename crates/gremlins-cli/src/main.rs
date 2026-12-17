@@ -580,7 +580,7 @@ fn check_error(response: &Value) -> Result<(), String> {
 // ls & status
 // ---------------------------------------------------------------------------
 
-use presentation::LIST_HEADERS;
+use presentation::LIST_COLUMNS;
 
 async fn ls(here: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
@@ -589,7 +589,6 @@ async fn ls(here: bool) -> Result<(), String> {
         .map(|path| path.canonicalize().unwrap_or(path))
         .unwrap_or_else(|_| PathBuf::from("."));
 
-    let headers = LIST_HEADERS;
     let now = chrono::Utc::now();
     let mut rows: Vec<Vec<String>> = Vec::new();
 
@@ -619,7 +618,7 @@ async fn ls(here: bool) -> Result<(), String> {
     }
 
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
-    print_table(&headers, &mut rows);
+    print_table(&LIST_COLUMNS, &mut rows);
     Ok(())
 }
 
@@ -1650,7 +1649,7 @@ async fn bundle(definition: &str) -> Result<(), String> {
 // print_table
 // ---------------------------------------------------------------------------
 
-fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
+fn print_table(columns: &[display::ColumnSpec], rows: &mut [Vec<String>]) {
     // When stdout is a terminal, fit the LAUNCH column within the terminal
     // width so the table never wraps.
     let term_width = if std::io::stdout().is_terminal() {
@@ -1660,7 +1659,7 @@ fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
     } else {
         None
     };
-    for line in display::render_table(headers, rows, term_width, display::FinalColumn::Verbatim) {
+    for line in display::render_table(columns, rows, term_width, display::FinalColumn::Verbatim) {
         println!("{line}");
     }
 }

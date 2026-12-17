@@ -12,16 +12,32 @@ pub(crate) enum FinalColumn {
     Verbatim,
 }
 
-/// Compute widths and clamp LAUNCH once, then render one line at a time.
+#[derive(Clone, Copy)]
+pub(crate) enum ColumnSpec {
+    Left(&'static str),
+    Right(&'static str),
+    ClampedLeft(&'static str),
+}
+
+impl ColumnSpec {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Left(label) | Self::Right(label) | Self::ClampedLeft(label) => label,
+        }
+    }
+}
+
+/// Compute widths and clamp the marked final column, then render one line at a time.
 pub(crate) fn render_table<'a>(
-    headers: &'a [&'a str],
+    columns: &'a [ColumnSpec],
     rows: &'a mut [Vec<String>],
     term_width: Option<usize>,
     final_column: FinalColumn,
 ) -> impl Iterator<Item = String> + 'a {
-    let mut widths = compute_display_widths(headers, rows);
-    if headers.last() == Some(&"LAUNCH") {
-        clamp_launch_column(&mut widths, rows, headers.len() - 1, COL_GAP, term_width);
+    let headers: Vec<_> = columns.iter().map(|column| column.label()).collect();
+    let mut widths = compute_display_widths(&headers, rows);
+    if matches!(columns.last(), Some(ColumnSpec::ClampedLeft(_))) {
+        clamp_launch_column(&mut widths, rows, columns.len() - 1, COL_GAP, term_width);
     }
     let gap = " ".repeat(COL_GAP);
     let last = widths.len().saturating_sub(1);
@@ -31,10 +47,7 @@ pub(crate) fn render_table<'a>(
             .enumerate()
             .map(|(i, cell)| {
                 let width = widths.get(i).copied().unwrap_or(0);
-                if matches!(
-                    headers.get(i).copied(),
-                    Some("◷" | "↑" | "↓" | "∴" | "%" | "Σ↑" | "↻" | "$")
-                ) {
+                if matches!(columns.get(i), Some(ColumnSpec::Right(_))) {
                     let padding = width.saturating_sub(UnicodeWidthStr::width(*cell));
                     format!("{}{cell}", " ".repeat(padding))
                 } else if i == last && matches!(final_column, FinalColumn::Verbatim) {
@@ -46,7 +59,7 @@ pub(crate) fn render_table<'a>(
             .collect::<Vec<_>>()
             .join(&gap)
     };
-    std::iter::once(headers.to_vec())
+    std::iter::once(headers)
         .chain(
             rows.iter()
                 .map(|row| row.iter().map(String::as_str).collect()),
@@ -214,6 +227,7 @@ pub(crate) fn clamp_launch_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ColumnSpec::{ClampedLeft, Left, Right};
 
     #[test]
     fn renderer_preserves_verbatim_final_cells_and_empty_cell_separator() {
@@ -222,7 +236,12 @@ mod tests {
             vec!["a".into(), String::new()],
             vec!["b".into(), "long".into()],
         ];
-        let mut lines = render_table(&["ID", "END "], &mut rows, None, FinalColumn::Verbatim);
+        let mut lines = render_table(
+            &[Left("ID"), Left("END ")],
+            &mut rows,
+            None,
+            FinalColumn::Verbatim,
+        );
         assert_eq!(lines.next().as_deref(), Some("ID  END "));
         assert_eq!(lines.next().as_deref(), Some("界  x \t"));
         assert_eq!(lines.next().as_deref(), Some("a   "));
@@ -232,7 +251,18 @@ mod tests {
 
     #[test]
     fn renderer_aligns_unicode_and_pads_final_column() {
-        let headers = ["ID", "◷", "↑", "↓", "∴", "%", "Σ↑", "↻", "$", "END"];
+        let columns = [
+            Left("ID"),
+            Right("◷"),
+            Right("↑"),
+            Right("↓"),
+            Right("∴"),
+            Right("%"),
+            Right("Σ↑"),
+            Right("↻"),
+            Right("$"),
+            Left("END"),
+        ];
         let mut rows = vec![
             ["界", "1", "22", "3", "44", "5", "66", "7", "界", "x"]
                 .map(String::from)
@@ -242,7 +272,7 @@ mod tests {
                 .to_vec(),
         ];
         assert_eq!(
-            render_table(&headers, &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
+            render_table(&columns, &mut rows, None, FinalColumn::Pad).collect::<Vec<_>>(),
             vec![
                 ["ID", "  ◷", " ↑", "  ↓", " ∴", "  %", "Σ↑", "  ↻", " $", "END "].join("  "),
                 ["界", "  1", "22", "  3", "44", "  5", "66", "  7", "界", "x   "].join("  "),
@@ -254,14 +284,20 @@ mod tests {
     #[test]
     fn renderer_renders_headers_without_rows() {
         assert_eq!(
-            render_table(&["ID", "END"], &mut [], Some(80), FinalColumn::Pad).collect::<Vec<_>>(),
+            render_table(
+                &[Left("ID"), Left("END")],
+                &mut [],
+                Some(80),
+                FinalColumn::Pad
+            )
+            .collect::<Vec<_>>(),
             vec!["ID  END"]
         );
     }
 
     #[test]
     fn renderer_clamps_launch_and_preserves_other_columns() {
-        let headers = ["ID", "↑", "$", "LAUNCH"];
+        let columns = [Left("ID"), Right("↑"), Right("$"), ClampedLeft("LAUNCH")];
         for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
             let mut rows = vec![
                 ["界", "1", "222", "界界界界界界 --flag"]
@@ -269,7 +305,7 @@ mod tests {
                     .to_vec(),
                 ["a", "333", "4", "short"].map(String::from).to_vec(),
             ];
-            let lines = render_table(&headers, &mut rows, Some(21), policy).collect::<Vec<_>>();
+            let lines = render_table(&columns, &mut rows, Some(21), policy).collect::<Vec<_>>();
             let suffix = if matches!(policy, FinalColumn::Pad) {
                 "  "
             } else {
@@ -300,7 +336,7 @@ mod tests {
 
     #[test]
     fn renderer_does_not_clamp_without_terminal_width() {
-        let headers = ["ID", "↑", "$", "LAUNCH"];
+        let columns = [Left("ID"), Right("↑"), Right("$"), ClampedLeft("LAUNCH")];
         for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
             let mut rows = vec![
                 ["界", "1", "222", "界界界界界界 --flag"]
@@ -311,7 +347,7 @@ mod tests {
             let original = rows.clone();
             let pad = matches!(policy, FinalColumn::Pad);
             assert_eq!(
-                render_table(&headers, &mut rows, None, policy).collect::<Vec<_>>(),
+                render_table(&columns, &mut rows, None, policy).collect::<Vec<_>>(),
                 vec![
                     format!(
                         "ID    ↑    $  LAUNCH{}",
