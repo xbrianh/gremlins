@@ -774,7 +774,7 @@ impl<B: Backend> LiveArea<B> {
         self.transcript_mut().apply_task_event(corr, context, event)
     }
 
-    /// Commit the finished tool stream (or a single `◆` event line for a
+    /// Commit the finished tool stream (or a single `◇` event line for a
     /// non-streaming tool) into the transcript's permanent tool segment.
     #[allow(dead_code)]
     pub fn commit_tool_result(&mut self, id: &str, call: &str) {
@@ -793,7 +793,7 @@ impl<B: Backend> LiveArea<B> {
         self.transcript_mut().clear_tool_output();
     }
 
-    /// Record a tool call with a bare `◆` name line. Production routing
+    /// Record a tool call with a bare `◇` name line. Production routing
     /// uses `commit_tool_result`; this direct insertion path exists for
     /// tests and future non-streaming callers.
     #[cfg(test)]
@@ -3926,7 +3926,7 @@ mod tests {
                 .iter()
                 .map(|event| test_stream_record(serde_json::to_value(event).unwrap()).to_string())
                 .collect(),
-                vec!["◆ Bash partial output", "◆ Bash final output"],
+                vec!["◇ Bash partial output", "◇ Bash final output"],
                 vec!["second line", "tool_output_chunk"],
                 None,
             ),
@@ -4668,7 +4668,7 @@ mod tests {
             "reasoning body must be cleared, not committed.\nCombined:\n{combined}"
         );
         let prompt = combined.find("▍» hi").expect("prompt present");
-        let tool = combined.find("◆ Done").expect("tool present");
+        let tool = combined.find("◇ Done").expect("tool present");
         let summary = combined
             .find("final summary line")
             .expect("summary present");

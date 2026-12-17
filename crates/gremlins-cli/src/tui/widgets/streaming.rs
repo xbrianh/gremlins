@@ -41,13 +41,12 @@ pub struct StreamingWidget {
     /// Prefix rendered before the title row (e.g. the `◆ ` tool chrome).
     title_prefix: String,
     /// Whether the title row is committed even when the body is empty. Tool
-    /// streams keep their `◆` call title at commit time; the reasoning
+    /// streams keep their call title at commit time; the reasoning
     /// stream keeps the live stats title so no-body turns persist a line to
     /// scrollback.
     pub(super) retain_title_when_empty: bool,
-    /// Whether the title row is rendered live while the body is empty. Only
-    /// the reasoning stats title opts into this; tool streams still collapse
-    /// until commit so an idle tool call never allocates screen space.
+    /// Whether the title reserves live rows even without body output.
+    /// Tool calls and reasoning stats both remain visible while silent.
     render_title_when_empty: bool,
     /// Left margin, in cells, reserved before both the title row and the
     /// body gutter (e.g. the one-cell chat inset so a top-level stream aligns
@@ -121,8 +120,7 @@ impl StreamingWidget {
     /// Render the title row live even when the stream body is empty.
     ///
     /// This is separate from [`retain_title_when_empty`](Self::retain_title_when_empty):
-    /// a stream may commit an empty-body title (e.g. a tool call's `◆` line)
-    /// without allocating live rows while it is idle.
+    /// live visibility and retention at commit are independent policies.
     pub fn render_title_when_empty(mut self) -> Self {
         self.render_title_when_empty = true;
         self
@@ -202,14 +200,15 @@ impl StreamingWidget {
 
     /// The configured live tool-output stream: four-cell body gutter, no
     /// bullet glyph, a `◆ `-prefixed title row, and a retained commit tail.
-    /// The `◆` title commits even when the body is empty. Text is
-    /// ANSI-stripped.
+    /// The title reserves wrapped rows immediately, even without output.
+    /// Completed tool blocks restyle the retained title. Text is ANSI-stripped.
     pub fn tool(row_cap: u16) -> Self {
         Self::new(tool_stream_line, row_cap, 10)
             .with_title_prefix(&format!("{} ", glyph::DIAMOND))
             .with_body_indent(4)
             .retain_tail()
             .retain_title_when_empty()
+            .render_title_when_empty()
     }
 
     /// Width available to the title row: the outer width minus the left

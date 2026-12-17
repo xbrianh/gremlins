@@ -30,7 +30,7 @@ pub use input_bar::InputBarWidget;
 pub(crate) use layout::layout_widgets;
 #[allow(unused_imports)]
 pub(crate) use layout::WidgetLayout;
-pub(crate) use lines::render_wrapped_tail;
+pub(crate) use lines::{completed_tool_line, render_wrapped_tail};
 pub use streaming::StreamingWidget;
 pub use transcript::TranscriptWidget;
 

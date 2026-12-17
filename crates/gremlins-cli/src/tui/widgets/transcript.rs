@@ -117,13 +117,13 @@ impl TranscriptWidget {
     ///
     /// On first chunk for a new tool, the response accumulator is sealed
     /// into the FIFO so model text that arrived before this tool call
-    /// appears before the tool's `◆` line in the final transcript.
+    /// appears before the tool's `◇` line in the final transcript.
     pub fn push_tool_output_chunk(&mut self, id: &str, call: &str, text: &str) {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
         // Seal the response accumulator on first chunk so text that
-        // arrived before this tool call appears before the tool's ◆ line.
+        // arrived before this tool call appears before the tool's ◇ line.
         if !self.tools.contains_key(id) {
             self.seal_response();
         }
@@ -131,12 +131,16 @@ impl TranscriptWidget {
             .tools
             .entry(id.to_string())
             .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
-        if !call.is_empty() {
+        if let Some(row) = self.task_rows.get(id) {
+            stream.set_title(&row.title());
+        } else if !call.is_empty() {
             stream.set_title(call);
         }
         stream.push_text(text);
-        self.tool_calls_by_id
-            .insert(id.to_string(), call.to_string());
+        if !call.is_empty() {
+            self.tool_calls_by_id
+                .insert(id.to_string(), call.to_string());
+        }
     }
 
     /// Consume task-scoped events, including events deliberately dropped.
@@ -168,9 +172,10 @@ impl TranscriptWidget {
         }
         let row = self.task_rows.entry(key.clone()).or_default();
         row.apply(context, event);
-        let stream = self.tools.entry(key.clone()).or_insert_with(|| {
-            StreamingWidget::tool(Self::STREAM_MAX_ROWS).render_title_when_empty()
-        });
+        let stream = self
+            .tools
+            .entry(key.clone())
+            .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
         stream.set_title(&row.title());
         if let EventKind::StreamChunk { text } | EventKind::ReasoningChunk { text } = event {
             stream.push_text(text);
@@ -231,7 +236,7 @@ impl TranscriptWidget {
     /// Commit a finished tool call into the transcript's permanent tool
     /// segment. Every tool — streaming or not — creates (or reuses) a
     /// [`StreamingWidget`] and commits via [`commit_tool_stream_block`]
-    /// so the `◆` title-plus-tail block is uniform. Non-streaming tools
+    /// so the muted `◇` title-plus-tail block is uniform. Non-streaming tools
     /// with an empty body commit a title-only block. Each tool commits at
     /// most once, even if a completion event is repeated.
     pub fn commit_tool_result(&mut self, id: &str, call: &str) {
@@ -252,7 +257,7 @@ impl TranscriptWidget {
             stream
         } else if !call.is_empty() {
             // Non-streaming tool: seal the accumulator so text that
-            // arrived before this tool call appears before the ◆ block.
+            // arrived before this tool call appears before the ◇ block.
             self.seal_response();
             Self::title_only_tool(call)
         } else {
@@ -342,7 +347,7 @@ impl TranscriptWidget {
     }
 
     /// Build a committed tool-stream block: flush the trailing partial,
-    /// prepend the stream's own title row (matching the live header exactly),
+    /// prepend the stream's configured title row,
     /// then append the retained tail capped at the shared stream row count.
     /// Tool streams commit their title even when the body is empty; every
     /// other stream collapses entirely when empty so it never emits a stray
@@ -460,6 +465,7 @@ impl TranscriptWidget {
     /// Commit a finished tool stream as title + retained tail above the
     /// streaming response region.
     fn commit_tool_stream_block(&mut self, stream: StreamingWidget) {
+        let stream = stream.with_title_styler(completed_tool_title);
         let block = self.commit_stream_block(stream);
         self.insert_tool_lines(block);
     }
@@ -592,7 +598,7 @@ impl TranscriptWidget {
     /// Insert a single bare tool-call line into the active turn.
     #[cfg(test)]
     pub fn push_tool_line(&mut self, name: &str) {
-        let line = tool_chrome_line(&format!("{} ", glyph::DIAMOND), name);
+        let line = completed_tool_line(name);
         self.invalidate_desired_cache();
         match self.turn_start {
             Some(_) => self.insert_tool_lines(vec![line]),
@@ -1045,19 +1051,20 @@ impl LiveAreaWidget for TranscriptWidget {
         }
 
         let mut y = inner.y + fifo_h;
+        let mut remaining_rows = area.height.saturating_sub(fifo_h);
+        let mut remaining_title_rows = self.tools_min_height(width, ctx);
         for stream in self.tools.values_mut() {
-            if y >= inner.y + area.height {
-                break;
+            remaining_title_rows =
+                remaining_title_rows.saturating_sub(stream.min_height(width, ctx));
+            let stream_rows = stream
+                .desired_height(width, ctx)
+                .min(remaining_rows.saturating_sub(remaining_title_rows));
+            if stream_rows > 0 {
+                let tool_area = Rect::new(inner.x, y, width, stream_rows);
+                LiveAreaWidget::render(stream, tool_area, buf, ctx);
+                y += stream_rows;
+                remaining_rows = remaining_rows.saturating_sub(stream_rows);
             }
-            let stream_rows = stream.desired_height(width, ctx);
-            if stream_rows == 0 {
-                continue;
-            }
-            let remaining = area.height.saturating_sub(y.saturating_sub(inner.y));
-            let stream_rows = stream_rows.min(remaining);
-            let tool_area = Rect::new(inner.x, y, width, stream_rows);
-            LiveAreaWidget::render(stream, tool_area, buf, ctx);
-            y += stream_rows;
         }
     }
 }

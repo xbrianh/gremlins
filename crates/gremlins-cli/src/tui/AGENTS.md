@@ -112,9 +112,11 @@ Reset is allowed only on the session-chat aggregate, not an invocation of that r
 - The shared layout pipeline is `finalize → measure → allocate → drain overflow → paint`. Width travels down and desired height travels up. Type erasure is per-frame, not long-lived widget ownership.
 - Chat layout is transcript, reasoning band, input bar, info bar. Only the transcript FIFO produces scrollback overflow. Input and info bars stay pinned.
 - Prompt, response, system, and committed tool blocks share one styled FIFO. Model text is sealed before a new tool appears, preserving arrival order.
-- Live tool output is display-only, tail-anchored, capped, and ANSI-stripped. All tools use the same commit path, including title-only tools. Committed tools retain a short tail; live output never independently enters scrollback.
+- Live tool titles reserve wrapped rows immediately, even without output: chrome gold `◆ ` and upright theme text. Routed call IDs own independent slots; Task progress updates that same title with stats. Live output is display-only, tail-anchored, capped, and ANSI-stripped.
+- All tools use the same completed commit path, including title-only tools: subtle grey `◇ ` and subtle italic titles, retaining a short body tail. Live styling never enters the FIFO or scrollback; finishing one call leaves active siblings unchanged.
 - Reasoning is a separate bottom band above input. Finishing a turn commits its title, not its body, then clears live reasoning/tool state.
 - Watch uses `Screen::Runs` / `RunsView` with an optional inline stream. It occludes the composer and never commits watch content to chat scrollback. The info bar still identifies the selected conversation, not the highlighted row.
+- Historical Watch tool previews and `turn_complete` call titles use `widgets::completed_tool_line`: a subtle grey `◇ ` prefix and a subtle italic title. Previews still show only the first output line; turn titles retain the full call text. Tool bodies and non-tool status glyphs are unchanged.
 
 ## Extending the TUI
 

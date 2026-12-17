@@ -272,7 +272,7 @@ fn finish_turn_keeps_tool_lines_in_transcript_between_prompt_and_response() {
         .map(|l| l.to_string())
         .collect();
     // Tool line sits between the prompt and the response, in order.
-    assert_eq!(transcript_text, vec!["▍» hi", "◆ Done", "answer"]);
+    assert_eq!(transcript_text, vec!["▍» hi", "◇ Done", "answer"]);
     assert!(!transcript_text.contains(&"thinking".to_string()));
 
     let reasoning_text: Vec<String> = reasoning
@@ -335,13 +335,13 @@ fn tool_line_cases() {
         if clamp {
             assert_eq!(
                 text,
-                vec!["▍» hi", "◆ grep"],
+                vec!["▍» hi", "◇ grep"],
                 "{name}: tool must not precede FIFO prompt"
             );
         } else if overflow {
             drained.extend(text);
             let prompt = drained.iter().position(|l| l == "▍» hi").unwrap();
-            let tool = drained.iter().position(|l| l == "◆ grep").unwrap();
+            let tool = drained.iter().position(|l| l == "◇ grep").unwrap();
             let response = drained.iter().position(|l| l == "resp").unwrap();
             assert!(tool > prompt, "{name}: tool precedes prompt: {drained:?}");
             assert!(
@@ -349,13 +349,13 @@ fn tool_line_cases() {
                 "{name}: tool must precede streaming response: {drained:?}"
             );
         } else {
-            assert!(text.contains(&"◆ grep".to_string()), "{name}: {text:?}");
+            assert!(text.contains(&"◇ grep".to_string()), "{name}: {text:?}");
             assert!(
                 text.iter().any(|l| l.contains("streamed complete")),
                 "{name}: {text:?}"
             );
             assert_eq!(text[0], "▍» hi", "{name}");
-            assert_eq!(text[1], "◆ grep", "{name}");
+            assert_eq!(text[1], "◇ grep", "{name}");
         }
     }
 }
@@ -629,7 +629,7 @@ fn reconcile_response_after_tool_cases() {
             assert_eq!(text.matches(before).count(), 1, "{name}: {text}");
             assert_eq!(text.matches(after).count(), 1, "{name}: {text}");
             let tool = text
-                .find("◆ Bash")
+                .find("◇ Bash")
                 .unwrap_or_else(|| panic!("{name}: missing tool: {text}"));
             assert!(text.find(before).unwrap() < tool, "{name}: {text}");
             assert!(tool < text.find(after).unwrap(), "{name}: {text}");
@@ -644,10 +644,10 @@ fn committed_stream_tail_indents_wrapped_body_rows_and_title_starts_at_column_ze
 
     let mut tool = StreamingWidget::tool(10).with_title("TITLE");
     tool.push_text("abcdefghijklmnopqrstuvwxyz\n");
-    let block = transcript.commit_stream_block(tool);
+    transcript.commit_tool_stream_block(tool);
 
-    let rows = full_rendered_rows(&block, 10);
-    assert_eq!(rows[0].trim_end(), "◆ TITLE", "{rows:?}");
+    let rows = transcript_rows(&transcript);
+    assert_eq!(rows[0].trim_end(), "◇ TITLE", "{rows:?}");
     assert_eq!(rows[1].trim_end(), "    abcdef", "{rows:?}");
     assert_eq!(rows[2].trim_end(), "    ghijkl", "{rows:?}");
     assert_eq!(rows[3].trim_end(), "    mnopqr", "{rows:?}");
@@ -661,11 +661,11 @@ fn committed_empty_tool_stream_keeps_call_title() {
     transcript.last_width = 20;
 
     let tool = StreamingWidget::tool(10).with_title("grep foo");
-    let block = transcript.commit_stream_block(tool);
+    transcript.commit_tool_stream_block(tool);
 
-    let rows = full_rendered_rows(&block, 20);
+    let rows = transcript_rows(&transcript);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].trim_end(), "◆ grep foo", "{rows:?}");
+    assert_eq!(rows[0].trim_end(), "◇ grep foo", "{rows:?}");
 }
 
 // Kept separate from reasoning_commit_cases: this exercises live height,
@@ -748,7 +748,7 @@ fn transcript_render_orders_fifo_then_live_tools() {
     let cols = 40;
     LiveAreaWidget::finalize(&mut transcript, cols);
 
-    // After finalize: FIFO = [▍» hi, ◆ grep, answer], live tool = [◆ bash, stdout line].
+    // After finalize: FIFO = [▍» hi, ◇ grep, answer], live tool = [◆ bash, stdout line].
     // The FIFO renders top-anchored, then live tools below.
     // Five rows: 3 for FIFO + 2 for tool.
     let area = Rect::new(0, 0, cols, 5);
@@ -757,7 +757,7 @@ fn transcript_render_orders_fifo_then_live_tools() {
     let rows = rendered_rows(&buf, cols, area.height);
 
     let prompt_row = rows.iter().position(|r| r.contains("▍» hi")).unwrap();
-    let tool_event_row = rows.iter().position(|r| r.contains("◆ grep")).unwrap();
+    let tool_event_row = rows.iter().position(|r| r.contains("◇ grep")).unwrap();
     let response_row = rows.iter().position(|r| r.contains("answer")).unwrap();
     let tool_output_row = rows.iter().position(|r| r.contains("stdout line")).unwrap();
 
@@ -776,6 +776,94 @@ fn transcript_render_orders_fifo_then_live_tools() {
 }
 
 // ── embedded live tool slot ─────────────────────────────────
+
+#[test]
+fn same_name_tools_keep_identity_and_live_completed_styles_across_resize() {
+    use crate::tui::theme::DEFAULT_THEME;
+    use ratatui::style::Modifier;
+
+    let ctx = input_ctx("", 0);
+    let mut transcript = TranscriptWidget::new();
+    transcript.submit_prompt("hi".into());
+    let calls = ["Bash(command=one)", "Bash(command=two)"];
+    for _ in 0..2 {
+        transcript.push_tool_output_chunk("c1", calls[0], "");
+        transcript.push_tool_output_chunk("c2", calls[1], "");
+    }
+    transcript.push_tool_output_chunk("c1", calls[0], "output\n");
+
+    for completed in [false, true] {
+        if completed {
+            transcript.reconcile_tool_result("c1", calls[0], "output\n");
+        }
+        for width in [60, 28] {
+            LiveAreaWidget::finalize(&mut transcript, width);
+            let area = Rect::new(0, 0, width, 12);
+            let mut buf = Buffer::empty(area);
+            transcript.render(area, &mut buf, &ctx);
+            let rows = rendered_rows(&buf, width, 12);
+            for (index, title) in calls.iter().enumerate() {
+                let done = completed && index == 0;
+                let glyph = if done { "◇" } else { "◆" };
+                let row = rows.iter().position(|row| row.contains(title)).unwrap();
+                assert!(rows[row].contains(glyph), "{rows:?}");
+                assert_eq!(rows.iter().filter(|row| row.contains(title)).count(), 1);
+                let glyph_x = rows[row]
+                    .chars()
+                    .position(|c| c.to_string() == glyph)
+                    .unwrap() as u16;
+                assert_eq!(
+                    buf[(glyph_x, row as u16)].fg,
+                    if done {
+                        DEFAULT_THEME.subtle
+                    } else {
+                        DEFAULT_THEME.chrome
+                    }
+                );
+                for x in glyph_x + 2..glyph_x + 2 + title.len() as u16 {
+                    let cell = &buf[(x, row as u16)];
+                    assert_eq!(
+                        cell.fg,
+                        if done {
+                            DEFAULT_THEME.subtle
+                        } else {
+                            DEFAULT_THEME.text
+                        }
+                    );
+                    assert_eq!(cell.modifier.contains(Modifier::ITALIC), done);
+                    assert!(!cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+    }
+
+    transcript.reconcile_tool_result("c2", calls[1], "");
+    for _ in 0..2 {
+        for (id, title) in [("c1", calls[0]), ("c2", calls[1])] {
+            transcript.push_tool_output_chunk(id, title, "late");
+            transcript.reconcile_tool_result(id, title, "duplicate");
+        }
+    }
+    transcript.reconcile_tool_calls(&calls.map(String::from));
+    transcript.finish_turn();
+    assert!(transcript.tools.is_empty());
+    assert_eq!(
+        transcript_rows(&transcript),
+        vec![
+            "▍» hi",
+            "◇ Bash(command=one)",
+            "    output",
+            "◇ Bash(command=two)"
+        ]
+    );
+    for line in transcript.scrollable.visible_lines() {
+        if line.to_string().starts_with("◇ ") {
+            assert_eq!(line.spans[0].style.fg, Some(DEFAULT_THEME.subtle));
+            assert_eq!(line.spans[1].style.fg, Some(DEFAULT_THEME.subtle));
+            assert!(line.spans[1].style.add_modifier.contains(Modifier::ITALIC));
+        }
+    }
+}
 
 #[test]
 fn tool_slot_cases() {
@@ -874,7 +962,7 @@ fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() 
             lines,
             vec![
                 "before",
-                "◆ Bash(run)",
+                "◇ Bash(run)",
                 "    two",
                 "    three",
                 "    four",
@@ -896,7 +984,7 @@ fn empty_authoritative_tool_result_preserves_chunk_history() {
     let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(
         lines,
-        vec!["◆ Bash(run)", "    retained partial", "◆ Read(file)"]
+        vec!["◇ Bash(run)", "    retained partial", "◇ Read(file)"]
     );
 }
 
@@ -912,7 +1000,7 @@ fn autonomous_tool_commit_preserves_response_order_and_later_turn_boundary() {
     transcript.finish_turn();
 
     let lines: Vec<String> = transcript_rows(&transcript);
-    assert_eq!(lines, vec!["before", "◆ Bash(run)", "    output", "after"]);
+    assert_eq!(lines, vec!["before", "◇ Bash(run)", "    output", "after"]);
     transcript.submit_prompt("later correction".into());
     transcript.clear_current_turn();
     assert_eq!(transcript_rows(&transcript), lines);
@@ -928,7 +1016,7 @@ fn autonomous_pending_tools_reconcile_without_prompt() {
     let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(
         lines,
-        vec!["◆ Bash(run)", "    retained output", "◆ Read(file)"]
+        vec!["◇ Bash(run)", "    retained output", "◇ Read(file)"]
     );
     assert!(transcript.tools.is_empty());
 }
@@ -963,14 +1051,14 @@ fn stream_commit_tail_cases() {
         let text = transcript_rows(&transcript);
         assert_eq!(
             text.iter()
-                .filter(|l| *l == "◆ Bash(command=\"run\")")
+                .filter(|l| *l == "◇ Bash(command=\"run\")")
                 .count(),
             1,
             "{name}: exactly one title: {text:?}"
         );
         let title = text
             .iter()
-            .position(|l| l == "◆ Bash(command=\"run\")")
+            .position(|l| l == "◇ Bash(command=\"run\")")
             .unwrap();
         let answer = text.iter().position(|l| l == "answer").unwrap();
         assert_eq!(text[0], "▍» hi", "{name}");
@@ -1017,14 +1105,14 @@ fn dropped_tool_result_is_reconciled_at_finish_turn() {
         .collect();
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Bash(command=\"run\")")
+            .filter(|l| *l == "◇ Bash(command=\"run\")")
             .count(),
         1,
         "{text:?}"
     );
     let title = text
         .iter()
-        .position(|l| l == "◆ Bash(command=\"run\")")
+        .position(|l| l == "◇ Bash(command=\"run\")")
         .unwrap();
     assert_eq!(text[title + 1], "    line 3");
     assert!(text.contains(&"    line 7".to_string()), "{text:?}");
@@ -1051,7 +1139,7 @@ fn turn_complete_after_commit_does_not_duplicate_tool() {
         .collect();
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Grep(pattern=\"fn main\")")
+            .filter(|l| *l == "◇ Grep(pattern=\"fn main\")")
             .count(),
         1,
         "{text:?}"
@@ -1085,21 +1173,21 @@ fn later_turn_complete_merges_pending_calls() {
         .collect();
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Grep(pattern=\"fn main\")")
+            .filter(|l| *l == "◇ Grep(pattern=\"fn main\")")
             .count(),
         1,
         "{text:?}"
     );
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Bash(command=\"one\")")
+            .filter(|l| *l == "◇ Bash(command=\"one\")")
             .count(),
         1,
         "{text:?}"
     );
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Glob(pattern=\"*.rs\")")
+            .filter(|l| *l == "◇ Glob(pattern=\"*.rs\")")
             .count(),
         1,
         "{text:?}"
@@ -1214,7 +1302,7 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
         text,
         vec![
             "▍» hi".to_string(),
-            "◆ grep".to_string(),
+            "◇ grep".to_string(),
             "answer".to_string(),
             "◈ turn 1 stats".to_string(),
         ]
@@ -1243,7 +1331,7 @@ fn all_tools_commit_uniformly_including_read_and_edit() {
         .collect();
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Grep(pattern=\"fn main\")")
+            .filter(|l| *l == "◇ Grep(pattern=\"fn main\")")
             .count(),
         1,
         "{text:?}"
@@ -1251,14 +1339,14 @@ fn all_tools_commit_uniformly_including_read_and_edit() {
     // Read is no longer filtered — all tools participate uniformly.
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Read(file_path=\"x\")")
+            .filter(|l| *l == "◇ Read(file_path=\"x\")")
             .count(),
         1,
         "Read must now appear in the transcript: {text:?}"
     );
     assert_eq!(
         text.iter()
-            .filter(|l| *l == "◆ Edit(file_path=\"y\")")
+            .filter(|l| *l == "◇ Edit(file_path=\"y\")")
             .count(),
         1,
         "Edit must now appear in the transcript: {text:?}"
@@ -1286,51 +1374,74 @@ fn non_streaming_tool_seals_accumulated_text_before_inserting_block() {
     let pre = text.iter().position(|l| l.contains("pre-tool")).unwrap();
     let read = text
         .iter()
-        .position(|l| l == "◆ Read(file_path=\"x\")")
+        .position(|l| l == "◇ Read(file_path=\"x\")")
         .unwrap();
     let post = text.iter().position(|l| l.contains("post-tool")).unwrap();
     assert!(
         pre < read && read < post,
-        "pre-tool text must appear before the ◆ Read block: {text:?}"
+        "pre-tool text must appear before the ◇ Read block: {text:?}"
     );
 }
 
 #[test]
 fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
     let ctx = input_ctx("", 0);
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("hi".to_string());
-    // Two live tools whose combined desired height exceeds the area.
-    // No response — the prompt alone must survive the FIFO floor.
-    for i in 0..8 {
-        transcript.push_tool_output_chunk("t1", "Bash(command=\"one\")", &format!("one {i}\n"));
-        transcript.push_tool_output_chunk("t2", "Bash(command=\"two\")", &format!("two {i}\n"));
+    let calls = ["Bash(command=\"one\")", "Bash(command=\"two\")"];
+    for cols in [40, 16] {
+        // Each viewport starts fresh because rendering trims the live body tail.
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("hi".to_string());
+        transcript.push_tool_output_chunk("t1", calls[0], "");
+        transcript.push_tool_output_chunk("t2", calls[1], "");
+        for i in 0..5 {
+            transcript.push_tool_output_chunk("t1", calls[0], &format!("one {i}\n"));
+        }
+        LiveAreaWidget::finalize(&mut transcript, cols);
+
+        let area = Rect::new(0, 0, cols, 7);
+        let mut buf = Buffer::empty(area);
+        LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+        let visible = rendered_rows(&buf, cols, 7);
+        assert_eq!(
+            visible.iter().filter(|row| row.contains("▍» hi")).count(),
+            1,
+            "prompt must survive once: {visible:?}"
+        );
+        // Joining rows checks the complete titles even when they wrap.
+        let text: String = visible
+            .iter()
+            .flat_map(|row| row.chars().filter(|c| !c.is_whitespace()))
+            .collect();
+        for title in calls {
+            assert_eq!(text.matches(&format!("◆{title}")).count(), 1, "{visible:?}");
+            if cols == 40 {
+                assert_eq!(visible.iter().filter(|row| row.contains(title)).count(), 1);
+            } else {
+                assert!(
+                    !visible.iter().any(|row| row.contains(title)),
+                    "{visible:?}"
+                );
+            }
+        }
+        if cols == 40 {
+            assert!(
+                visible.iter().any(|row| row.contains("one 4")),
+                "{visible:?}"
+            );
+            assert!(
+                !visible.iter().any(|row| row.contains("one 0")),
+                "{visible:?}"
+            );
+        }
+
+        // Even with only six rows, the sole FIFO prompt must not be drained.
+        let overflow = transcript.take_overflow(6, cols, &ctx);
+        let overflow_texts: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
+        assert!(
+            overflow_texts.is_empty(),
+            "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
+        );
     }
-    LiveAreaWidget::finalize(&mut transcript, 40);
-
-    // Render into a 10-row area — tools would want 6+6=12 rows, but
-    // the 1-row FIFO floor leaves at most 9 for tools.
-    let cols: u16 = 40;
-    let rows: u16 = 10;
-    let area = Rect::new(0, 0, cols, rows);
-    let mut buf = Buffer::empty(area);
-    LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
-
-    let visible = rendered_rows(&buf, cols, rows);
-    // The prompt must survive — at least one FIFO row.
-    assert!(
-        visible.iter().any(|r| r.contains("▍» hi")),
-        "prompt must survive: {visible:?}"
-    );
-
-    // Take overflow from a 6-row space: tools want 12 but capped at 5
-    // (6-1), FIFO gets 1, prompt is the only FIFO line and stays.
-    let overflow = transcript.take_overflow(6, cols, &ctx);
-    let overflow_texts: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
-    assert!(
-        overflow_texts.is_empty(),
-        "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
-    );
 }
 
 #[test]
@@ -1358,11 +1469,11 @@ fn concurrent_stream_commits_are_separate_blocks_in_result_order() {
         .collect();
     let two = text
         .iter()
-        .position(|l| l == "◆ Bash(command=\"two\")")
+        .position(|l| l == "◇ Bash(command=\"two\")")
         .unwrap();
     let one = text
         .iter()
-        .position(|l| l == "◆ Bash(command=\"one\")")
+        .position(|l| l == "◇ Bash(command=\"one\")")
         .unwrap();
     assert!(
         two < one,
