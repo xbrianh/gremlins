@@ -87,7 +87,7 @@ fn completed_run(
 fn assessment_transcript(
     state: &LoopState,
     turn: &CompletedTurn,
-    answer: &str,
+    saved_answer: Option<&str>,
 ) -> Vec<crate::stage_spec::done_check::DoneMessage> {
     use crate::stage_spec::done_check::{DoneMessage, DoneRole, DoneToolCall, DoneToolResult};
     use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
@@ -96,13 +96,13 @@ fn assessment_transcript(
     let mut messages = state.transcript.clone();
     messages.extend(state.conv.messages_from(state.transcript_start));
     messages.push(crate::clients::format::assistant_tool_message(
-        answer,
+        &turn.text,
         &turn.reasoning_items,
         &turn.tool_calls,
         true,
         None,
     ));
-    messages
+    let mut transcript: Vec<_> = messages
         .into_iter()
         .filter_map(|message| {
             let mut result = DoneMessage {
@@ -156,7 +156,20 @@ fn assessment_transcript(
             }
             Some(result)
         })
-        .collect()
+        .collect();
+    if let Some(answer) = saved_answer {
+        // Transfer the saved answer to Done rather than counting it twice.
+        if let Some(previous) = transcript
+            .iter_mut()
+            .rev()
+            .skip(1)
+            .find(|message| message.role == DoneRole::Assistant && message.text == answer)
+        {
+            previous.text.clear();
+        }
+        transcript.last_mut().unwrap().text = answer.to_owned();
+    }
+    transcript
 }
 
 /// Inspect the assistant's tool calls for a Done signal and act on it.
@@ -237,7 +250,7 @@ pub(super) async fn handle_done_decision(
                 state.hook_log(&format!("{prefix}tool: {call}"));
             }
             if let (false, Some(done)) = (nested, done) {
-                let transcript = assessment_transcript(state, turn, answer);
+                let transcript = assessment_transcript(state, turn, saved_answer.as_deref());
                 match assess(done, tool_ctx.cwd.as_deref(), &done_summary, &transcript, cancel).await? {
                     Assessment::Accept => {}
                     Assessment::Retry(reminder) if state.reminder_budget > 0 => {
@@ -391,7 +404,7 @@ pub(super) async fn handle_empty_turn(
                         done,
                         cwd,
                         "",
-                        || assessment_transcript(state, turn, text),
+                        || assessment_transcript(state, turn, None),
                         &signal,
                     ),
                 )
