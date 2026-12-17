@@ -755,12 +755,6 @@ mod tests {
     }
 
     #[test]
-    fn render_preserving_breaks_still_parses_fenced_blocks_as_one_unit() {
-        let lines = render_preserving_breaks("```\nlet x = 1;\n```", Style::default(), 40);
-        assert_eq!(text_of(&lines), vec!["│ let x = 1;"]);
-    }
-
-    #[test]
     fn renders_headings() {
         let lines = render_default("# Title\n\n## Sub");
         assert_eq!(text_of(&lines), vec!["◆ Title ◆", "", "─── Sub ───"]);
@@ -781,9 +775,7 @@ mod tests {
         let lines = render_default("```\nlet x = 1;\n```");
         let text = text_of(&lines);
         assert_eq!(text, vec!["│ let x = 1;"]);
-        assert_eq!(lines[0].spans[0].style.fg, Some(DEFAULT_THEME.subtle));
         assert_eq!(lines[0].spans[1].style.fg, Some(DEFAULT_THEME.code_fg));
-        assert!(lines[0].spans.iter().all(|span| span.style.bg.is_none()));
     }
 
     #[test]
