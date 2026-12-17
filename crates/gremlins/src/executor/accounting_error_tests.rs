@@ -1,4 +1,4 @@
-use super::{state::StateError, RunError};
+use super::{state::contracts::StateError, RunError};
 use std::sync::Arc;
 
 fn conflict(request_id: &str) -> StateError {

@@ -6,20 +6,23 @@ arguments.instructions: string?
 arguments.plan: filepath, string?
 arguments.base_ref: string?
 bind.plan: artifact://plan.md
-bind.instructions: artifact://instructions.txt
-cli-out.base_sha: artifact://base_sha
-cli-out.base_ref: artifact://base_ref
+bind.instructions: artifact://instructions.md
 ---
 
 
 # @bootstrap
 
-```launch
-BASE_REF={base_ref}; if [ -z "$BASE_REF" ]; then BASE_REF=$(git -C "$GREMLINS_PROJECT_ROOT" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed "s|^refs/remotes/origin/||"); [ -z "$BASE_REF" ] && BASE_REF="main"; fi; printf "%s" "$BASE_REF" > "$GREMLINS_STATE_DIR/artifacts/base_ref"
+```config
+outputs.base_sha: artifact://base_sha
+outputs.resolved_base_ref: artifact://base_ref
 ```
 
 ```launch
-SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
+BASE_REF={base_ref}; if [ -z "$BASE_REF" ]; then BASE_REF=$(git -C "$GREMLINS_PROJECT_ROOT" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed "s|^refs/remotes/origin/||"); [ -z "$BASE_REF" ] && BASE_REF="main"; fi; printf "%s" "$BASE_REF" > {resolved_base_ref}
+```
+
+```launch
+SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > {base_sha}
 ```
 
 ```env
@@ -34,11 +37,10 @@ export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 
 ```
 
-# @use plan
+# @use plan-gh
 
 ```config
 # placeholders: plan, base_ref, instructions
-definition: plan-gh
 prompt-files[]: style_guide.md
 ```
 
@@ -97,7 +99,7 @@ Omit constraints that are already obvious from the code or project conventions.
 How to know the work is done, in behavioral terms. The project already has `make test` and `make check`; describe what correctness looks like:
 
 - What behavior should hold when the work is done
-- Whether new tests are needed and what invariants they should assert
+- Any new promise the system makes that deserves a permanent test. Often there is none.
 - Any non-obvious verification step that `make test` won't catch
 
 Don't list test files or test commands — describe what "correct" means, not how to run the suite.
@@ -119,23 +121,11 @@ options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: make -j8 test
 ```
 
-# @use open-pr
+# @use github-open-pr
 
-```config
-definition: github-open-pr
-```
+# @use github-request-copilot-review
 
-# @use request-copilot-review
-
-```config
-definition: github-request-copilot-review
-```
-
-# @use wait-for-copilot
-
-```config
-definition: github-wait-copilot
-```
+# @use github-wait-copilot
 
 # @exec gather-github-review-content
 
@@ -148,35 +138,52 @@ outputs.github_review_content: artifact://github-review-content.md
 gh_gather_review_content "{pr}" > "{github_review_content}"
 ```
 
-# @agent github-address-pull-request-reviews
+# @exec prepare-github-findings
 
 ```config
-inputs.pr: content("artifact://pr-url.txt")
-inputs.content: content("artifact://github-review-content.md")
-outputs.review_summary: artifact://review-summary.md
-prompt-files[]: style_guide.md
-prompt-files[]: dev-env-howto.md
-prompt-files[]: github_address_pull_request_reviews.md
+inputs.base_sha: content("artifact://base_sha")
+inputs.plan: artifact://plan.md
+outputs.github_plan: artifact://github/plan.md
+outputs.github_diff: artifact://github/diff.txt
 ```
 
-# @use verify-github-review-fixes
+```run
+cp "{plan}" "{github_plan}"
+```
+
+```run
+git diff {base_sha}...HEAD > "{github_diff}"
+```
+
+# @use address-findings
 
 ```config
-definition: check-and-fix
+options.artifact_ns: github/
+options.findings: artifact://github-review-content.md
+```
+
+# @use check-and-fix
+
+```config
+options.artifact_ns: github/
 options.cmds[]: make -j8 check
 options.cmds[]: make -j8 test
 ```
 
-# @use push-review-fixes
+# @use github-push-to-pr-branch
+
+# @agent github-reply-to-reviews
 
 ```config
-definition: github-push-to-pr-branch
+inputs.pr: content("artifact://pr-url.txt")
+inputs.content: content("artifact://github-review-content.md")
+inputs.decisions: content("artifact://github/address/decisions.md")
+prompt-files[]: github_reply_to_reviews.md
 ```
 
-# @use wait-for-ci
+# @use github-wait-ci
 
 ```config
-definition: github-wait-ci
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 ```

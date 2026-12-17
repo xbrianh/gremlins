@@ -3,10 +3,8 @@ description: Checks, tests, reviews and fixes a range of commits that already ex
 
 arguments.target-ref: string?
 arguments.base-ref: string?
-cli-out.base_ref: artifact://base_ref
-cli-out.target_ref: artifact://target_ref
-cli-out.base_sha: artifact://base_sha
-cli-out.target_sha: artifact://target_sha
+arguments.instructions: string?
+bind.instructions: artifact://instructions.md
 ---
 
 QA a range of commits already present in the repository — there is no
@@ -17,11 +15,14 @@ Usage:
   gremlins launch qa
   gremlins launch qa --target-ref feature-branch --base-ref main
   gremlins launch qa --target-ref <sha> --base-ref <sha>
+  gremlins launch qa --instructions "Do not support old formats."
 
 Parameters (launch-time):
   target-ref  (optional)  tip of the commit range under QA (default: HEAD)
   base-ref    (optional)  base of the commit range under QA
                           (default: the repo's default branch)
+  instructions  (optional)  guidance for the reviewers and the agents that
+                            make fixes
 
 The commits under QA are `git diff <base-ref>..<target-ref>`. The worktree
 is checked out at `target-ref`; the diff and structural report are computed
@@ -31,6 +32,11 @@ commit message. `gremlins land` then squash-merges the worktree (and any
 QA fixes) back into the main branch.
 
 # @bootstrap
+
+```config
+outputs.base_sha: artifact://base_sha
+outputs.target_sha: artifact://target_sha
+```
 
 ```launch
 set -euo pipefail
@@ -44,10 +50,8 @@ fi
 TARGET_SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "$TARGET_REF")
 BASE_SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "$BASE_REF")
 git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$TARGET_SHA"
-printf "%s" "$BASE_REF" > "$GREMLINS_STATE_DIR/artifacts/base_ref"
-printf "%s" "$TARGET_REF" > "$GREMLINS_STATE_DIR/artifacts/target_ref"
-printf "%s" "$BASE_SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
-printf "%s" "$TARGET_SHA" > "$GREMLINS_STATE_DIR/artifacts/target_sha"
+printf "%s" "$BASE_SHA" > {base_sha}
+printf "%s" "$TARGET_SHA" > {target_sha}
 ```
 
 ```env
@@ -66,7 +70,6 @@ export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 # @exec verify-chunk-format
 
 ```config
-# ── verify the chunk: format, then check + test with fix loop ─────
 timeout: 300
 ```
 
@@ -103,20 +106,16 @@ timeout: 900
 (make -j8 check && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
-## @sequence fix
+## @agent fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-
-### @agent
-
-```config
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
+inputs.instructions: content("artifact://instructions.md")?
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 prompt-files[]: verify_fix.md
+prompt-files[]: run_instructions.md
 ```
 
 # @exec verify-chunk-commit
@@ -132,7 +131,7 @@ git diff --cached --quiet || git commit -m "fix checks"
 # @exec compute-diff
 
 ```config
-# ── compute the diff of the whole range (plus any QA fixes) ───────
+# compute the diff of the whole range (plus any QA fixes)
 inputs.base_sha: content("artifact://base_sha")
 outputs.diff: artifact://diff.txt
 ```
@@ -143,7 +142,7 @@ git diff {base_sha}..HEAD > "{diff}"
 
 # @parallel reviews
 
-── parallel reviews: two semantic + one structural ───────────────
+Two semantic reviews, one review of the tests and one structural review.
 
 ```fork
 git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
@@ -153,16 +152,33 @@ git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
 
 ```config
 inputs.diff: content("artifact://diff.txt")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://review-one.md
+prompt-files[]: style_guide.md
 prompt-files[]: qa_review.md
+prompt-files[]: run_instructions.md
 ```
 
 ## @agent review-two
 
 ```config
 inputs.diff: content("artifact://diff.txt")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://review-two.md
+prompt-files[]: style_guide.md
 prompt-files[]: qa_review.md
+prompt-files[]: run_instructions.md
+```
+
+## @agent test-good
+
+```config
+inputs.diff: artifact://diff.txt
+inputs.instructions: content("artifact://instructions.md")?
+outputs.filepath: artifact://test-good-review.md
+prompt-files[]: style_guide.md
+prompt-files[]: test-good.md
+prompt-files[]: run_instructions.md
 ```
 
 ## @sequence complexity-review
@@ -183,12 +199,14 @@ timeout: 300
 cargo_modules_report "{base_sha}" "artifact://complexity-report.md" "{report}" "{tree}" "{dot}" "{adjacency}" "--two-dot"
 ```
 
-### @agent review
+### @agent complexity-review
 
 ```config
 inputs.diff: content("artifact://diff.txt")
 inputs.report: content("artifact://complexity-report.md")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://complexity-review.md
+prompt-files[]: run_instructions.md
 ```
 
 # Structural complexity review
@@ -296,55 +314,34 @@ this change.
 **Write findings to `{filepath}`. Do not run build, test, lint, format,
 or cargo-modules commands. Reading relevant source files is allowed.**
 
-# @agent address
+# @exec collect-reviews
 
 ```config
-# ── address review feedback ───────────────────────────────────────
-inputs.diff: content("artifact://diff.txt")
-inputs.review_one: content("artifact://review-one.md")
-inputs.review_two: content("artifact://review-two.md")
-inputs.complexity_review: content("artifact://complexity-review.md")
-outputs.address_summary: artifact://address-summary.md
-prompt-files[]: style_guide.md
-prompt-files[]: dev-env-howto.md
+inputs.review_one: artifact://review-one.md
+inputs.review_two: artifact://review-two.md
+inputs.test_good_review: artifact://test-good-review.md
+inputs.complexity_review: artifact://complexity-review.md
+outputs.findings: artifact://findings.md
 ```
 
-Address the following issues raised by the reviewers.
+```run
+{
+  printf '# Code review one\n\n' && cat "{review_one}"
+  printf '\n\n# Code review two\n\n' && cat "{review_two}"
+  printf '\n\n# Test review\n\n' && cat "{test_good_review}"
+  printf '\n\n# Structural complexity review\n\n' && cat "{complexity_review}"
+} > "{findings}"
+```
 
-Do not worry too much about linting or comprehensive verification - automated quality assurance will catch it all later.
+# @use address-findings
 
-## The diff under QA
-
-<diff>
-{diff}
-</diff>
-
-## Code review one
-
-<review>
-{review_one}
-</review>
-
-## Code review two
-
-<review>
-{review_two}
-</review>
-
-## Structural complexity review
-
-<review>
-{complexity_review}
-</review>
-
-## Summary
-
-After addressing the findings, write a concise summary of every fix made to `{address_summary}`. Include the file, line, issue category, and what was changed for each fix.
+```config
+options.findings: artifact://findings.md
+```
 
 # @exec verify-address-format
 
 ```config
-# ── verify the address fixes ──────────────────────────────────────
 timeout: 300
 ```
 
@@ -381,20 +378,16 @@ timeout: 900
 (make -j8 check && make -j8 test) > "{verify_log}" 2>&1; rc=$?; printf '%d' "$rc" > "{exec_exit_code}"; if [ "$rc" -eq 0 ]; then printf 'done' > "{done}"; fi; true
 ```
 
-## @sequence fix
+## @agent fix
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-```
-
-
-### @agent
-
-```config
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
+inputs.instructions: content("artifact://instructions.md")?
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 prompt-files[]: verify_fix.md
+prompt-files[]: run_instructions.md
 ```
 
 # @exec verify-address-commit
@@ -410,9 +403,8 @@ git diff --cached --quiet || git commit -m "fix checks"
 # @agent commit-message
 
 ```config
-# ── commit message for the squash land ────────────────────────────
 inputs.diff: content("artifact://diff.txt")
-inputs.address_summary: content("artifact://address-summary.md")
+inputs.decisions: content("artifact://address/decisions.md")
 outputs.commit_message: artifact://commit_message.txt
 ```
 
@@ -430,9 +422,11 @@ context, but the commit message must center on what the QA pass fixed.
 
 ## QA fixes applied
 
-<summary>
-{address_summary}
-</summary>
+Each finding from the reviewers, and whether it was fixed or declined.
+
+<decisions>
+{decisions}
+</decisions>
 
 ## Output
 
@@ -446,7 +440,7 @@ A git commit message has this structure:
 - A blank line.
 - A body: a few short paragraphs summarizing the categories and nature of
   fixes applied during QA. Write fresh prose — do not paste the diff or the
-  summary verbatim.
+  decisions verbatim.
 
 # @land
 

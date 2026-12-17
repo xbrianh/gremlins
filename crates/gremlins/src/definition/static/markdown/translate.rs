@@ -21,6 +21,7 @@ pub(super) struct Translator {
     pub(super) overlay: PathBuf,
     pub(super) stack: Vec<PathBuf>,
     prompts: HashMap<PathBuf, String>,
+    bindings: HashMap<String, super::Source>,
     pub(super) references: super::loop_refs::References,
 }
 
@@ -46,9 +47,10 @@ pub(super) fn translate(
         overlay: overlay.to_path_buf(),
         stack: vec![absolute.to_path_buf()],
         prompts: HashMap::new(),
+        bindings: HashMap::new(),
         references: Default::default(),
     };
-    let bindings = header
+    translator.bindings = header
         .iter()
         .filter(|entry| entry.key.starts_with("bind."))
         .map(|entry| {
@@ -94,7 +96,7 @@ pub(super) fn translate(
     let mut root = Value::Object(root);
     translator.references.finalize(&mut root)?;
     let mut sources = super::Sources {
-        bindings,
+        bindings: translator.bindings,
         ..Default::default()
     };
     fn collect(stage: &mut Value, parent: &str, sources: &mut super::Sources) {
@@ -262,9 +264,6 @@ impl Translator {
                 key if key.starts_with("bind.") => {
                     put(&mut root, &["bootstrap", "bind", &key[5..]], entry.value)
                 }
-                key if key.starts_with("cli-out.") => {
-                    put(&mut root, &["bootstrap", "cli_out", &key[8..]], entry.value)
-                }
                 key if key.starts_with("task-models.") => {
                     put(&mut root, &["default_task_models", &key[12..]], entry.value);
                 }
@@ -362,6 +361,15 @@ impl Translator {
         }
         let mut prompts = Prompts::default();
         for mut setting in entries {
+            if kind == "bootstrap" {
+                let name = setting.key.strip_prefix("outputs.").unwrap();
+                self.bindings.insert(
+                    format!("bootstrap.outputs.{name}"),
+                    self.source(setting.line),
+                );
+                put(value, &["outputs", name], setting.value);
+                continue;
+            }
             self.bind_setting(&mut setting, stage)?;
             if setting.key != "prompt-files[]" {
                 apply_setting(value, setting);

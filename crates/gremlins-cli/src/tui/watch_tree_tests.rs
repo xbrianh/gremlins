@@ -166,7 +166,11 @@ async fn store_results() {
     let dir = root.join("gr-tree-0001");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("state.json"), json!({"id":"gr-tree"}).to_string()).unwrap();
-    fs::write(dir.join("definition.json"), definition_bytes()).unwrap();
+    gremlins::executor::state::contracts::StateStore::initialize_definition(
+        &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
+        &definition_bytes(),
+    )
+    .unwrap();
     let saved = Gremlin::from("gr-tree")
         .unwrap()
         .definition_snapshot()
@@ -245,7 +249,14 @@ async fn store_results() {
             }
         }
     }
-    fs::write(dir.join("definition.json"), b"corrupt definition").unwrap();
+    let state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
+    let revision = &state["definition_revision"];
+    fs::write(
+        dir.join("definition-revisions")
+            .join(format!("{}.json", revision.as_str().unwrap())),
+        b"corrupt definition",
+    )
+    .unwrap();
     let error = Gremlin::from("gr-tree")
         .unwrap()
         .definition_snapshot()

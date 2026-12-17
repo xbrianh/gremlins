@@ -3,7 +3,7 @@
 //! 1. `bootstrap.bind` — launch-only source-to-artifact bindings.
 //! 2. `bootstrap.launch_cmds` — launch-only, `{var}`-substituted shell commands.
 //! 3. `bootstrap.cmds` — per-worktree shell setup, including forks.
-//! 4. `bootstrap.cli_out` — launch-only registration of command outputs.
+//! 4. `bootstrap.outputs` — launch-only registration of command outputs.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,7 +12,7 @@ use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, ProcError};
 use crate::core::text::{truncate, truncate_tail};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::BlobMode;
+use crate::executor::state::contracts::BlobMode;
 use crate::executor::RunError;
 use crate::schemas::bootstrap::substitute_bootstrap_vars;
 
@@ -201,7 +201,11 @@ pub async fn run_definition_bootstrap(
     // workspace checkout exists before per-workspace cmds run against it.
     // For a fork, launch_cmds already ran in the parent; only cmds need to
     // execute here.
-    if !skip_launch && (!bootstrap.launch_cmds.is_empty() || !bootstrap.bind.is_empty()) {
+    if !skip_launch
+        && (!bootstrap.launch_cmds.is_empty()
+            || !bootstrap.bind.is_empty()
+            || !bootstrap.outputs.is_empty())
+    {
         let msg = format!(
             "running {} binding(s) and {} launch command(s)",
             bootstrap.bind.len(),
@@ -239,6 +243,30 @@ pub async fn run_definition_bootstrap(
             bind_argument(source_key, uri, gremlin).await?;
         }
 
+        // Output paths are launch-only bindings, not argument values. Prepare
+        // their directories before any launch command can write to them.
+        for (name, uri_str) in &bootstrap.outputs {
+            let failed = |error: String| RunError::BootstrapFailed {
+                exit_code: 1,
+                stderr: format!("bootstrap output {name:?}: {error}"),
+            };
+            let uri = Uri::parse(uri_str).map_err(|error| failed(error.to_string()))?;
+            let path = gremlin
+                .state
+                .path_for_uri(&uri)
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            let path = std::path::absolute(path).map_err(|error| failed(error.to_string()))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
+            }
+            let name = name.strip_suffix('?').unwrap_or(name);
+            let value = path.to_string_lossy().into_owned();
+            values.insert(name.to_owned(), value.clone());
+            values.insert(name.replace('-', "_"), value.clone());
+            values.insert(name.replace('_', "-"), value);
+        }
+
         let shell_cmds: Vec<String> = bootstrap
             .launch_cmds
             .iter()
@@ -264,41 +292,54 @@ pub async fn run_definition_bootstrap(
         run_bootstrap(&bootstrap.cmds, &cwd, &env, log_writer).await?;
     }
 
-    if !skip_launch && !bootstrap.cli_out.is_empty() {
-        let msg = format!("running {} cli_out binding(s)", bootstrap.cli_out.len());
+    if !skip_launch && !bootstrap.outputs.is_empty() {
+        let msg = format!(
+            "registering {} bootstrap output(s)",
+            bootstrap.outputs.len()
+        );
         log::info!("{msg}");
-        run_cli_out(gremlin, &bootstrap.cli_out).await?;
+        run_outputs(gremlin, &bootstrap.outputs).await?;
     }
 
     Ok(())
 }
 
-/// Bind `cli_out`'s artifacts directly into the main registry.
+/// Register bootstrap outputs directly in the main registry.
 ///
-/// `cli_out` stands outside the pipeline stage model — it is a mechanical
+/// Output registration stands outside the pipeline stage model — it is a mechanical
 /// binding step that registers files already written by bootstrap commands.
 /// The file already lives at the path resolved by `path_for_uri`, so we commit
 /// the binding directly rather than copying the file onto itself.
-async fn run_cli_out(
+async fn run_outputs(
     gremlin: &mut Gremlin,
-    cli_out: &HashMap<String, String>,
+    outputs: &HashMap<String, String>,
 ) -> Result<(), RunError> {
-    let failed = |error: String| RunError::BootstrapFailed {
-        exit_code: 1,
-        stderr: error,
-    };
-
-    for uri_str in cli_out.values() {
+    for (name, uri_str) in outputs {
+        let failed = |error: String| RunError::BootstrapFailed {
+            exit_code: 1,
+            stderr: format!("bootstrap output {name:?}: {error}"),
+        };
         let uri = Uri::parse(uri_str).map_err(|e| failed(e.to_string()))?;
         let path = gremlin
             .state
             .path_for_uri(&uri)
             .await
             .map_err(|e| failed(e.to_string()))?;
-        if !Path::new(&path).exists() {
-            return Err(failed(format!(
-                "cli_out: artifact {uri_str:?} not found at {path}"
-            )));
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(failed(format!(
+                    "artifact {uri_str:?} at {path} is not a file"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && name.ends_with('?') => {
+                continue;
+            }
+            Err(error) => {
+                return Err(failed(format!(
+                    "cannot inspect artifact {uri_str:?} at {path}: {error}"
+                )));
+            }
         }
         gremlin
             .state
@@ -436,21 +477,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_out_registers_artifacts() {
+    async fn outputs_registers_artifacts() {
         let bootstrap = Bootstrap {
-            cli_out: HashMap::from([("pr".to_string(), "artifact://pr.txt".to_string())]),
+            launch_cmds: strings(&["printf '123' > {pr_number}"]),
+            outputs: HashMap::from([
+                (
+                    "pr-number".to_string(),
+                    "artifact://nested/pr.txt".to_string(),
+                ),
+                ("report?".to_string(), "artifact://report.txt".to_string()),
+            ]),
             ..Default::default()
         };
-        let (_sandbox, mut gremlin) = bootstrap_fixture(bootstrap, &[]);
+        let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        // run_cli_out verifies the bound file exists, so stage the output first.
-        let uri = Uri::parse("artifact://pr.txt").unwrap();
-        let path = gremlin.state.path_for_uri(&uri).await.unwrap();
-        std::fs::write(&path, "123").unwrap();
+        assert!(
+            gremlin
+                .state
+                .is_registered("artifact://nested/pr.txt")
+                .await
+        );
+        assert_artifact(&gremlin, "artifact://nested/pr.txt", "123").await;
+        assert!(!gremlin.state.is_registered("artifact://report.txt").await);
+    }
 
-        run_definition_bootstrap(&mut gremlin, false).await.unwrap();
+    #[tokio::test]
+    async fn mixed_style_output_resolves_authored_name_and_both_aliases() {
+        let uri = "artifact://notes.txt";
+        let bootstrap = Bootstrap {
+            outputs: HashMap::from([("review-notes_v2".into(), uri.into())]),
+            launch_cmds: strings(&[
+                "printf A > {review-notes_v2}",
+                "printf B >> {review_notes_v2}",
+                "printf C >> {review-notes-v2}",
+            ]),
+            ..Default::default()
+        };
+        let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(gremlin.state.is_registered("artifact://pr.txt").await);
+        assert!(gremlin.state.is_registered(uri).await);
+        assert_artifact(&gremlin, uri, "ABC").await;
     }
 
     #[tokio::test]

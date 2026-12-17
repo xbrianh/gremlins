@@ -271,7 +271,14 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
         .stage(counted(root, "child"))
         .build()
         .unwrap()];
-    let mut fresh = reopen(&gremlin, stages.clone(), root);
+    let mut entered = reopen(&gremlin, stages.clone(), root);
+    let stage = next(&mut entered).await;
+    entered
+        .state
+        .store_ref()
+        .cursor_enter(&[], cursor_frame(&stage))
+        .unwrap();
+    let mut fresh = reopen(&entered, stages.clone(), root);
     let stage = next(&mut fresh).await;
     run_stage(&stage, &mut fresh).await.unwrap();
     assert_eq!(count(root, "child"), 0);
@@ -284,7 +291,7 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
             &[],
             json!({
                 "name":"guarded", "type":"sequence", "done":false,
-                "iteration":1, "child_index":0,
+                "iteration":1, "child_index":0, "admitted":true,
                 "child":{"name":"child", "type":"exec", "done":false}
             }),
         )
@@ -296,7 +303,8 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     assert_eq!(snapshot(&resumed.state.state_dir())["cursor"]["done"], true);
 }
 
-async fn guard_at_fresh_cursor_frame_skips_but_pending_child_continues(iterations: u32) {
+#[tokio::test]
+async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     let (sandbox, seed) = GremlinBuilder::new([]).build();
     let root = sandbox.path();
     seed.state
@@ -307,7 +315,7 @@ async fn guard_at_fresh_cursor_frame_skips_but_pending_child_continues(iteration
         .await
         .unwrap();
     let stages = vec![SequenceBuilder::new("guarded")
-        .max_iterations(iterations)
+        .max_iterations(3)
         .skip_if_exists("artifact://guard.txt")
         .stage(counted(root, "child"))
         .build()
@@ -328,6 +336,7 @@ async fn guard_at_fresh_cursor_frame_skips_but_pending_child_continues(iteration
     assert_eq!(snapshot(&resumed.state.state_dir())["cursor"]["done"], true);
 
     let mut pending = frame;
+    pending["admitted"] = true.into();
     pending["child"] = json!({"name":"child", "type":"exec", "done":false});
     validate_resume_cursor(&stages, &pending).unwrap();
     resumed
@@ -344,13 +353,36 @@ async fn guard_at_fresh_cursor_frame_skips_but_pending_child_continues(iteration
 }
 
 #[tokio::test]
-async fn single_sequence_fresh_cursor_frame_still_checks_guard() {
-    guard_at_fresh_cursor_frame_skips_but_pending_child_continues(1).await;
-}
-
-#[tokio::test]
-async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
-    guard_at_fresh_cursor_frame_skips_but_pending_child_continues(3).await;
+async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
+    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let root = sandbox.path();
+    let stages = vec![ExecBuilder::new("guarded")
+        .skip_if_exists("artifact://guard.txt")
+        .cmd(format!(
+            "echo run >> '{}'; test -f '{}'",
+            root.join("runs").display(),
+            root.join("release").display()
+        ))
+        .build()
+        .unwrap()];
+    let mut first = reopen(&seed, stages.clone(), root);
+    let stage = next(&mut first).await;
+    assert!(run_stage(&stage, &mut first).await.is_err());
+    assert_eq!(count(root, "runs"), 1);
+    first
+        .state
+        .write_into_registry(
+            &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
+            "present",
+        )
+        .await
+        .unwrap();
+    std::fs::write(root.join("release"), "").unwrap();
+    let mut resumed = reopen(&first, stages, root);
+    let stage = next(&mut resumed).await;
+    run_stage(&stage, &mut resumed).await.unwrap();
+    assert_eq!(count(root, "runs"), 2);
+    assert_eq!(snapshot(&resumed.state.state_dir())["cursor"]["done"], true);
 }
 
 #[test]
@@ -396,6 +428,53 @@ fn invalid_resume_cursors_are_rejected_before_dispatch() {
         .unwrap()
         .remove("iteration");
     assert!(validate_resume_cursor(&stages, &missing_iteration).is_err());
+}
+
+#[tokio::test]
+async fn rewind_into_guarded_parallel_branch_reaches_target() {
+    use crate::builders::composite::ParallelBuilder;
+    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let root = sandbox.path();
+    let stages = vec![ParallelBuilder::new("group")
+        .skip_if_exists("artifact://guard.txt")
+        .stage(counted(root, "target"))
+        .build()
+        .unwrap()];
+    seed.state
+        .write_into_registry(
+            &crate::artifacts::uri::Uri::parse("artifact://guard.txt").unwrap(),
+            "present",
+        )
+        .await
+        .unwrap();
+    let state = json!({"cursor":{"name":"group", "type":"parallel", "done":false,
+        "branches":{}}, "progress_history_complete":true, "progress_history":[]});
+    let fresh = super::rewind::plan(
+        seed.state.store_ref(),
+        &stages,
+        state.as_object().unwrap(),
+        "group",
+    )
+    .await
+    .unwrap();
+    assert_ne!(fresh.cursor["admitted"], true);
+    let rewind = super::rewind::plan(
+        seed.state.store_ref(),
+        &stages,
+        state.as_object().unwrap(),
+        "group.target",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rewind.cursor["admitted"], true);
+    seed.state
+        .store_ref()
+        .cursor_enter(&[], rewind.cursor)
+        .unwrap();
+    let mut resumed = reopen(&seed, stages, root);
+    let stage = next(&mut resumed).await;
+    run_stage(&stage, &mut resumed).await.unwrap();
+    assert_eq!(count(root, "target"), 1);
 }
 
 #[tokio::test]

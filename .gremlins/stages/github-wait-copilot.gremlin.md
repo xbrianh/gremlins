@@ -1,4 +1,6 @@
 ---
+options.max_iterations: integer = 20
+options.interval: number = 60
 
 ---
 
@@ -6,17 +8,13 @@ Status file is only written when Copilot posts a non-PENDING review.
 The loop polls until that happens (or max_iterations exhausted).
 Only use in definition positions where HEAD does not move between poll iterations.
 
-# @use
-
-```config
-definition: github-discover-repo
-```
+# @use github-discover-repo
 
 # @sequence github-wait-copilot
 
 ```config
-max-iterations: {{options.max_iterations | default(20)}}
-interval: {{options.interval | default(60)}}
+max-iterations: {{options.max_iterations}}
+interval: {{options.interval}}
 skip-if-exists: artifact://{loop_iter}/status
 ```
 

@@ -1,5 +1,5 @@
 use super::*;
-use state::StateStore;
+use state::contracts::StateStore;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
@@ -268,7 +268,10 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     }
     let mut content = String::new();
     store
-        .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+        .open(
+            state::contracts::RUN_LOG_BLOB,
+            state::contracts::BlobMode::Read,
+        )
         .unwrap()
         .read_to_string(&mut content)
         .unwrap();
@@ -377,7 +380,10 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
     for (level, store) in stores.iter().enumerate() {
         let mut content = String::new();
         store
-            .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+            .open(
+                state::contracts::RUN_LOG_BLOB,
+                state::contracts::BlobMode::Read,
+            )
             .unwrap()
             .read_to_string(&mut content)
             .unwrap();
@@ -423,7 +429,10 @@ async fn log_writer_close_drains_and_joins() {
     use std::io::Read;
     let mut content = String::new();
     store
-        .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+        .open(
+            state::contracts::RUN_LOG_BLOB,
+            state::contracts::BlobMode::Read,
+        )
         .unwrap()
         .read_to_string(&mut content)
         .unwrap();

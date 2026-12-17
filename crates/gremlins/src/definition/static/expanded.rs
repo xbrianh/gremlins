@@ -642,6 +642,7 @@ fn agent_from_json(
         mapping,
         &[
             "name",
+            "skip_if_exists",
             "type",
             "prompt",
             "options",
@@ -665,7 +666,7 @@ fn agent_from_json(
     let model = json_model(mapping, settings)?;
     let task_models = json_task_models(mapping, settings, effective_profile)?;
 
-    let mut builder = AgentBuilder::new(name);
+    let mut builder = AgentBuilder::new(name).skip_if_exists(json_skip_if_exists(mapping));
     for p in prompts {
         builder = builder.prompt(p);
     }
@@ -703,6 +704,7 @@ fn exec_from_json(
         mapping,
         &[
             "name",
+            "skip_if_exists",
             "type",
             "options",
             "interpolation",
@@ -716,7 +718,7 @@ fn exec_from_json(
     let model = json_model(mapping, settings)?;
     let task_models = json_task_models(mapping, settings, effective_profile)?;
 
-    let mut builder = ExecBuilder::new(name);
+    let mut builder = ExecBuilder::new(name).skip_if_exists(json_skip_if_exists(mapping));
     for (k, v) in interpolation_map {
         builder = builder.interpolate(k, InterpolationValue(v));
     }
@@ -1549,6 +1551,7 @@ model-profiles:
     #[test]
     fn agent_to_json_round_trip() {
         let stage = AgentBuilder::new("plan")
+            .skip_if_exists("artifact://plan.md")
             .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
             .prompt("write the plan using {input} to {plan}")
             .interpolate(
@@ -1614,6 +1617,7 @@ model-profiles:
     #[test]
     fn exec_to_json_round_trip() {
         let stage = ExecBuilder::new("run")
+            .skip_if_exists("artifact://exec-done")
             .cmd("echo {input} > {out}")
             .interpolate(
                 "input",

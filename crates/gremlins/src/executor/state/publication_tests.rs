@@ -1,4 +1,8 @@
+use super::fields::patch_map;
 use super::*;
+use crate::executor::state::contracts::{
+    BlobMode, MissingArtifact, StateBlob, StateError, StateStore,
+};
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
@@ -28,16 +32,8 @@ impl MemoryStore {
             return Err("resume conflict: state changed since planning".into());
         }
         let mut next = data.state.clone();
-        // Import the legacy snapshot against parent provenance before applying
-        // the successor's attempt/model fields. Bytes remain entirely opaque.
-        if !next.contains_key("definition_revision") {
-            if let Some(bytes) = data.blobs.get("definition.json").cloned() {
-                let metadata = revision::prepare(&next, &bytes, &Map::new());
-                let id = secure_token_hex(16).map_err(|e| e.to_string())?;
-                data.blobs
-                    .insert(format!("definition-revisions/{id}.json"), bytes);
-                revision::append(&mut next, id, &metadata)?;
-            }
+        if !next.contains_key("definition_revision") && data.blobs.contains_key("definition.json") {
+            return Err("saved definition has no committed revision".into());
         }
         next.extend(fields.clone());
         if let Some(bytes) = definition {
@@ -363,7 +359,7 @@ fn publication_contract_for_filesystem_and_memory() {
 }
 
 #[test]
-fn legacy_import_and_snapshot_metadata_contract_for_filesystem_and_memory() {
+fn snapshot_metadata_contract_for_filesystem_and_memory() {
     let legacy = b" \n{\"default_model\":\"cmd/parent\"} \n";
     let selection = serde_json::json!({
         "requested": "profile/snapshot", "model": "cmd/resolved"
@@ -388,18 +384,13 @@ fn legacy_import_and_snapshot_metadata_contract_for_filesystem_and_memory() {
                 serde_json::to_vec(&initial).unwrap(),
             )
             .unwrap();
-            std::fs::write(dir.path().join("definition.json"), legacy).unwrap();
             Box::new(FileSystemStateStore::from_path(dir.path().to_path_buf()))
         } else {
             memory.write_state(&initial).unwrap();
-            memory
-                .0
-                .lock()
-                .unwrap()
-                .blobs
-                .insert("definition.json".into(), legacy.to_vec());
             Box::new(memory)
         };
+        store.initialize_definition(legacy).unwrap();
+        let initial = store.state_tree();
         let fields = serde_json::json!({
             "attempt": 2, "model_override": "profile/child"
         })
@@ -480,6 +471,7 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
                 let mut child_fields = expected.clone();
                 child_fields.insert("attempt".into(), Value::from(2));
                 if rewind_first {
+                    std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
                     let child = store
                         .fork_to_stage_conditional(&expected, &[], &child_fields, Some(b"B"))
                         .await
@@ -528,55 +520,6 @@ fn ordinary_and_rewind_publications_conflict_in_both_orders() {
 }
 
 #[test]
-fn first_legacy_rewind_archives_parent_provenance_without_mutation() {
-    crate::test_support::with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let id = "publication-legacy-provenance";
-            let initial =
-                serde_json::json!({"id": id, "attempt": 1, "model_override": "profile/parent"});
-            let store =
-                FileSystemStateStore::create(id, initial.as_object().unwrap(), false).unwrap();
-            let parent_definition = br#"{"default_model":"cmd/parent"}"#;
-            std::fs::write(store.root.path().join("definition.json"), parent_definition).unwrap();
-            let expected = store.state_tree();
-            let mut fields = expected.clone();
-            fields.insert("attempt".into(), Value::from(2));
-            fields.insert("model_override".into(), Value::from("profile/child"));
-            let child = store
-                .fork_to_stage_conditional(
-                    &expected,
-                    &[],
-                    &fields,
-                    Some(br#"{"default_model":"cmd/child"}"#),
-                )
-                .await
-                .unwrap();
-            assert_eq!(store.state_tree(), expected);
-            assert_eq!(
-                std::fs::read(store.root.path().join("definition.json")).unwrap(),
-                parent_definition
-            );
-            assert!(!store.root.path().join("definition-revisions").exists());
-            let state = child.state_tree();
-            let history = state["definition_history"].as_array().unwrap();
-            assert_eq!(history.len(), 2);
-            assert_eq!(history[0]["attempt"], 1);
-            assert_eq!(history[0]["requested_selection"], "profile/parent");
-            assert_eq!(history[0]["predecessor"], Value::Null);
-            assert_eq!(history[1]["attempt"], 2);
-            assert_eq!(history[1]["requested_selection"], "profile/child");
-            assert_eq!(history[1]["predecessor"], history[0]["id"]);
-            assert_eq!(
-                child
-                    .read_definition_revision(history[0]["id"].as_str().unwrap())
-                    .unwrap(),
-                parent_definition
-            );
-        });
-    });
-}
-
-#[test]
 fn filesystem_stage_fork_rejects_stale_plans() {
     crate::test_support::with_sandbox(None, |_| {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -603,6 +546,62 @@ fn filesystem_stage_fork_rejects_stale_plans() {
                 .fork_to_stage_conditional(&changed, &[], &changed, None)
                 .await;
             assert!(result.unwrap_err().to_string().contains("conflict"));
+        });
+    });
+}
+
+#[test]
+fn alias_only_resume_and_fork_require_a_committed_predecessor() {
+    crate::test_support::with_sandbox(None, |_| {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let fields = serde_json::json!({"id": "gr-uncommitted", "attempt": 1})
+                .as_object()
+                .unwrap()
+                .clone();
+            let store = FileSystemStateStore::create("gr-uncommitted", &fields, false).unwrap();
+            std::fs::write(store.root_dir().join("definition.json"), b"uncommitted").unwrap();
+            let expected = store.state_tree();
+            let state_before = std::fs::read(store.state_file()).unwrap();
+            let entries = || {
+                std::fs::read_dir(store.root_dir().parent().unwrap())
+                    .unwrap()
+                    .count()
+            };
+            let before = entries();
+            for replacement in [None, Some(b"replacement".as_slice())] {
+                assert!(store
+                    .publish_resume_conditional(&expected, &Map::new(), replacement, &Map::new())
+                    .is_err());
+                assert!(store
+                    .fork_to_stage_conditional(&expected, &[], &expected, replacement)
+                    .await
+                    .is_err());
+                assert_eq!(entries(), before);
+                assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
+                assert_eq!(
+                    std::fs::read(store.root_dir().join("definition.json")).unwrap(),
+                    b"uncommitted"
+                );
+            }
+            std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
+            store.initialize_definition(b"committed").unwrap();
+            for revision in [
+                Value::Null,
+                Value::from(42),
+                Value::from("missing"),
+                Value::from(""),
+            ] {
+                let mut invalid = store.state_tree();
+                invalid.insert("definition_revision".into(), revision);
+                store.write_state(&invalid).unwrap();
+                let state_before = std::fs::read(store.state_file()).unwrap();
+                assert!(store
+                    .fork_to_stage_conditional(&invalid, &[], &invalid, Some(b"replacement"))
+                    .await
+                    .is_err());
+                assert_eq!(entries(), before);
+                assert_eq!(std::fs::read(store.state_file()).unwrap(), state_before);
+            }
         });
     });
 }

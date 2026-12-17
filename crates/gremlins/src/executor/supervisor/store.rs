@@ -15,7 +15,7 @@ use super::run_registry::RunRegistry;
 pub(crate) async fn resolve_store_for_id(
     id: &str,
     registry: &Arc<RunRegistry>,
-) -> Result<Arc<dyn state::StateStore + Send + Sync>, Value> {
+) -> Result<Arc<dyn state::contracts::StateStore + Send + Sync>, Value> {
     if let Some(store) = registry.get_run_store(id).await {
         return Ok(store);
     }
@@ -53,7 +53,8 @@ pub(super) async fn read_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::{FileSystemStateStore, StateStore};
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::FileSystemStateStore;
     use crate::test_support::Sandbox;
     use serde_json::json;
 

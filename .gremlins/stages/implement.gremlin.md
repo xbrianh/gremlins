@@ -1,14 +1,14 @@
 ---
-flatten-into-parent: true
+options.artifact_ns: string = ""
 required-prompt: true
 ---
 
 # @exec select-implementation-plan
 
 ```config
-inputs.original: artifact://{{options.artifact_ns | default("")}}plan.md
-inputs.retry: content("artifact://{loop_iter - 1}/retry-plan.md")?
-outputs.selected: artifact://{loop_iter}/implementation-plan.md
+inputs.original: artifact://{{options.artifact_ns}}plan.md
+inputs.retry: content("artifact://{{options.artifact_ns}}{loop_iter - 1}/retry-plan.md")?
+outputs.selected: artifact://{{options.artifact_ns}}{loop_iter}/implementation-plan.md
 ```
 
 ```run
@@ -20,7 +20,7 @@ if [ -n "{retry}" ]; then printf "%s\n" "{retry}" > "{selected}"; else cp "{orig
 ```config
 # Records the tree before each attempt; `{loop_iter}` keeps judge
 # retries distinct, the namespace keeps nested callers distinct.
-outputs.baseline: artifact://{{options.artifact_ns | default("")}}{loop_iter}/implement-baseline
+outputs.baseline: artifact://{{options.artifact_ns}}{loop_iter}/implement-baseline
 ```
 
 ```run
@@ -30,8 +30,8 @@ tree_snapshot capture > "{baseline}"
 # @agent implement
 
 ```config
-inputs.plan: content("artifact://{loop_iter}/implementation-plan.md")
-inputs.baseline: content("artifact://{{options.artifact_ns | default("")}}{loop_iter}/implement-baseline")
+inputs.plan: content("artifact://{{options.artifact_ns}}{loop_iter}/implementation-plan.md")
+inputs.baseline: content("artifact://{{options.artifact_ns}}{loop_iter}/implement-baseline")
 done-check: tree_snapshot check "{baseline}"
 idle-timeout: 600
 capture-events: true

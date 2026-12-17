@@ -1,18 +1,12 @@
 ---
-flatten-into-parent: true
 required-prompt: true
 ---
 
-# @sequence plan
+# @agent plan
 
 ```config
 skip-if-exists: artifact://plan.md
-```
-
-## @agent
-
-```config
-inputs.instructions: artifact://instructions.txt?
+inputs.instructions: artifact://instructions.md?
 inputs.base_ref: content("artifact://base_ref")
 outputs.plan: artifact://plan.md
 idle-timeout: 600
@@ -30,15 +24,10 @@ outputs.plan_issue_number?: artifact://plan-issue-number.txt
 gh_resolve_plan_source "{plan}" "{plan_issue_number}"
 ```
 
-# @sequence publish-as-issue
+# @exec publish-as-issue
 
 ```config
 skip-if-exists: artifact://plan-issue-number.txt
-```
-
-## @exec
-
-```config
 inputs.plan: artifact://plan.md
 outputs.plan_issue_number: artifact://plan-issue-number.txt
 ```

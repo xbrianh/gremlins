@@ -14,7 +14,7 @@ use crate::executor::exec_runner::{
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
-use crate::executor::state::Checkout;
+use crate::executor::state::contracts::Checkout;
 use crate::executor::RunError;
 
 // ---------------------------------------------------------------------------
@@ -32,6 +32,7 @@ pub(crate) async fn run_exec(
         stage: exec,
         model: _stage_model,
         task_models: _task_models,
+        ..
     } = node
     else {
         unreachable!("run_exec is only called for exec stages")

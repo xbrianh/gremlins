@@ -942,7 +942,7 @@ fn create_chat_gremlin_seeds_environment() {
 #[test]
 fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
     use crate::executor::gremlin::Gremlin;
-    use crate::executor::state::BlobMode;
+    use crate::executor::state::contracts::BlobMode;
     use std::io::Write;
 
     let sandbox = Sandbox::new();

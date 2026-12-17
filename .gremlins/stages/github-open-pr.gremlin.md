@@ -32,15 +32,10 @@ outputs.diff_summary: artifact://diff-summary.txt
 git_diff_summary "{base_ref_to_open_pr}" > "{diff_summary}"
 ```
 
-# @sequence compose-pr
+# @agent compose-pr
 
 ```config
 skip-if-exists: artifact://pr-title.txt
-```
-
-## @agent
-
-```config
 inputs.base_ref_to_open_pr: content("artifact://pr-base-ref.txt")
 inputs.plan_issue_number: content("artifact://plan-issue-number.txt")
 inputs.plan: content("artifact://plan.md")?

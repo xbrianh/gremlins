@@ -1,7 +1,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::*;
-use crate::executor::state::StateStore;
+use crate::executor::state::contracts::StateStore;
 use crate::test_support::Sandbox;
 use serde_json::json;
 use std::fs;
@@ -30,8 +30,7 @@ async fn snapshot_publishes_active_revision_and_preserves_history_and_terminal_s
             .unwrap(),
         )
         .unwrap();
-    // Start with a legacy alias; the first snapshot must archive it unchanged.
-    fs::write(dir.join("definition.json"), &bytes).unwrap();
+    store.initialize_definition(&bytes).unwrap();
     fs::write(dir.join("finished"), "terminal").unwrap();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(RunRegistry::new(tx));

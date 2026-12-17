@@ -1,7 +1,9 @@
 use super::super::state::FileSystemStateStore;
 use super::*;
 use crate::events::emit_corr_event;
+use crate::executor::state::usage_projection::{counters, projection_path};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn seed(initial: Value) -> (tempfile::TempDir, FileSystemStateStore) {
@@ -56,7 +58,7 @@ trait AccountingEventFixture: StateStore {
     fn account_event(
         &self,
         entry: &UsageRecord,
-    ) -> Result<super::super::gremlin::RunUsage, super::super::state::StateError> {
+    ) -> Result<super::super::gremlin::RunUsage, super::super::state::contracts::StateError> {
         self.native_accounting_event(entry, &log_line(entry))
     }
 }
@@ -99,7 +101,12 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
     let tail = record("run", "three", "tail", 100);
     let tail_line = log_line(&tail);
     bytes.extend(&tail_line[..tail_line.len() - 1]);
-    std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), &bytes).unwrap();
+    std::fs::write(
+        dir.path()
+            .join(super::super::state::contracts::RUN_LOG_BLOB),
+        &bytes,
+    )
+    .unwrap();
     // The distinct pre-offset record is absent from the checkpoint: replaying from zero
     // would incorrectly add 1000 tokens, even with request deduplication.
     let mut checkpoint = read_json(dir.path(), "usage_checkpoint.json");
@@ -124,7 +131,8 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
     assert!(gremlin.definition.is_stub());
     assert_eq!(ledger_files(dir.path()), before);
     std::fs::write(
-        dir.path().join(super::super::state::RUN_LOG_BLOB),
+        dir.path()
+            .join(super::super::state::contracts::RUN_LOG_BLOB),
         [bytes, b"\n".to_vec()].concat(),
     )
     .unwrap();
@@ -152,7 +160,12 @@ fn usage_ledger_prefix_union_and_native_counter_semantics() {
         .into_iter()
         .flat_map(log_line)
         .collect();
-    std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), bytes).unwrap();
+    std::fs::write(
+        dir.path()
+            .join(super::super::state::contracts::RUN_LOG_BLOB),
+        bytes,
+    )
+    .unwrap();
     let ledger = ledger_gremlin(dir.path()).usage_ledger().unwrap();
     let prefix = CorrId::new().with_run("run").with_stage("inspect");
     let total = ledger.totals(&[prefix.clone(), first.corr_id.clone(), prefix]);
@@ -288,7 +301,9 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
     assert_eq!(duplicate.revision(), duplicate_revision);
     assert_eq!(duplicate.totals(std::slice::from_ref(&run)), total);
 
-    let log_path = dir.path().join(super::super::state::RUN_LOG_BLOB);
+    let log_path = dir
+        .path()
+        .join(super::super::state::contracts::RUN_LOG_BLOB);
     let mut bytes = std::fs::read(&log_path).unwrap();
     let tail = log_line(&record("run", "tail", "torn-request", 100));
     bytes.extend_from_slice(&tail[..tail.len() - 1]);
@@ -324,7 +339,9 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
     assert_eq!(expected.cached_input_tokens, Some(1));
     assert_eq!(expected.cache_creation_input_tokens, Some(4));
     assert_eq!(expected.cost_usd, Some(0.125));
-    let log_path = dir.path().join(super::super::state::RUN_LOG_BLOB);
+    let log_path = dir
+        .path()
+        .join(super::super::state::contracts::RUN_LOG_BLOB);
     let log = std::fs::read(&log_path).unwrap();
     std::fs::remove_file(&log_path).unwrap();
     assert_eq!(
@@ -384,7 +401,12 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
             }
             "malformed" => {
                 log.extend(b"{\"event\":{\"type\":\"model_call_usage\"}}\n");
-                std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), log).unwrap();
+                std::fs::write(
+                    dir.path()
+                        .join(super::super::state::contracts::RUN_LOG_BLOB),
+                    log,
+                )
+                .unwrap();
             }
             _ => {
                 let second = record(
@@ -397,10 +419,14 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
                     },
                     if case == "conflict" { 8 } else { u64::MAX },
                 );
-                std::fs::write(dir.path().join(super::super::state::RUN_LOG_BLOB), {
-                    log.extend(log_line(&second));
-                    log
-                })
+                std::fs::write(
+                    dir.path()
+                        .join(super::super::state::contracts::RUN_LOG_BLOB),
+                    {
+                        log.extend(log_line(&second));
+                        log
+                    },
+                )
                 .unwrap();
             }
         }
@@ -489,7 +515,7 @@ fn cost_overflow_preserves_accepted_accounting_and_recovery() {
     second.usage.cost_usd = Some(1e308);
     let error = store.account_event(&second).unwrap_err();
     assert!(
-        matches!(error, super::super::state::StateError::Other(ref message)
+        matches!(error, super::super::state::contracts::StateError::Other(ref message)
         if message == "native usage cost overflow")
     );
     assert_eq!(read_json(dir.path(), "state.json"), state);
@@ -947,7 +973,7 @@ impl StateStore for LegacyStore {
         _local: &dyn StateStore,
         _produced_keys: &[String],
         _cursor_path: &[String],
-    ) -> Result<(), super::super::state::StateError> {
+    ) -> Result<(), super::super::state::contracts::StateError> {
         unreachable!("legacy recovery must not publish stage outputs")
     }
 
@@ -956,19 +982,19 @@ impl StateStore for LegacyStore {
         _local: &dyn StateStore,
         _branch_path: &[String],
         _namespace: &str,
-    ) -> Result<(), super::super::state::StateError> {
+    ) -> Result<(), super::super::state::contracts::StateError> {
         unreachable!("legacy recovery must not publish branch outputs")
     }
 
     unused_store_methods! {
-        fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), super::super::state::StateError>;
-        fn cursor_complete(&self, path: &[String]) -> Result<(), super::super::state::StateError>;
+        fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), super::super::state::contracts::StateError>;
+        fn cursor_complete(&self, path: &[String]) -> Result<(), super::super::state::contracts::StateError>;
         fn state_tree(&self) -> serde_json::Map<String, Value>;
-        fn write_state(&self, data: &serde_json::Map<String, Value>) -> Result<(), super::super::state::StateError>;
-        fn open(&self, name: &str, mode: super::super::state::BlobMode) -> Result<Box<dyn super::super::state::StateBlob>, super::super::state::StateError>;
+        fn write_state(&self, data: &serde_json::Map<String, Value>) -> Result<(), super::super::state::contracts::StateError>;
+        fn open(&self, name: &str, mode: super::super::state::contracts::BlobMode) -> Result<Box<dyn super::super::state::contracts::StateBlob>, super::super::state::contracts::StateError>;
         fn exists(&self, name: &str) -> bool;
-        fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, super::super::state::StateError>;
-        fn delete_blob(&self, name: &str) -> Result<(), super::super::state::StateError>;
+        fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, super::super::state::contracts::StateError>;
+        fn delete_blob(&self, name: &str) -> Result<(), super::super::state::contracts::StateError>;
         fn read_str(&self, field: &str) -> String;
         fn read_field(&self, field: &str) -> Option<Value>;
         fn get_field(&self, field: &str) -> Option<Value>;
@@ -979,7 +1005,10 @@ impl StateStore for LegacyStore {
         fn as_any(&self) -> Option<&dyn std::any::Any>;
     }
 
-    async fn data_uri(&self, _: &str) -> Result<String, super::super::state::MissingArtifact> {
+    async fn data_uri(
+        &self,
+        _: &str,
+    ) -> Result<String, super::super::state::contracts::MissingArtifact> {
         unreachable!()
     }
     async fn content(

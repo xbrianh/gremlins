@@ -36,11 +36,13 @@ model: cmd/true
 arguments.brief: filepath, string? = Write a report
 arguments.issue: string?
 require-one-of[]: brief, issue
-cli-out.report: artifact://report
 bind.brief: artifact://brief
 metadata.author: Tester
 ---
 # @bootstrap
+```config
+outputs.report: artifact://report
+```
 ```launch
 printf launch
 ```
@@ -52,19 +54,18 @@ MODE=test
 ```
 # @agent plan
 ```config
+skip-if-exists: artifact://plan-done
 inputs.brief: {brief}
 outputs.report?: artifact://report
 idle-timeout: 30
 done-check: ready
 capture-events: true
-options.temperature: 0.5
-options.flag: "false"
 ```
 Plan {brief} carefully into {report}.
 # @exec build
 ```config
+skip-if-exists: artifact://build-done
 timeout: 15
-options.retries: 2
 ```
 ```run
 printf first
@@ -80,6 +81,7 @@ skip-if-exists: artifact://done
 ```
 ## @parallel workers
 ```config
+skip-if-exists: artifact://workers-done
 max-concurrent: 2
 cancel-on-error: true
 error-policy: all
@@ -120,17 +122,17 @@ printf clean
                     "issue":{"type":["string"],"optional":true},
                     "require_one_of":[["brief","issue"]]
                 },
-                "cli_out":{"report":"artifact://report"},
+                "outputs":{"report":"artifact://report"},
                 "bind":{"brief":"artifact://brief"},
                 "launch_cmds":["printf launch"], "cmds":["printf bootstrap"],"env":"MODE=test"
             },
             "stages":[
-                {"type":"agent","name":"plan","prompt":["Plan {brief} carefully into {report}."],
+                {"type":"agent","name":"plan","skip_if_exists":"artifact://plan-done","prompt":["Plan {brief} carefully into {report}."],
                  "interpolation":{"inputs":{"brief":"{brief}"},"outputs":{"report?":"artifact://report"}},
-                 "options":{"idle_timeout":30,"done_check":"ready","capture_events":true,"temperature":0.5,"flag":"false"}},
-                {"type":"exec","name":"build","options":{"timeout":15,"retries":2,"cmds":["printf first","printf second"]}},
+                 "options":{"idle_timeout":30,"done_check":"ready","capture_events":true}},
+                {"type":"exec","name":"build","skip_if_exists":"artifact://build-done","options":{"timeout":15,"cmds":["printf first","printf second"]}},
                 {"type":"sequence","name":"workflow","max-iterations":3,"interval":0.25,"skip_if_exists":"artifact://done",
-                 "body":[{"type":"parallel","name":"workers","max_concurrent":2,"cancel_on_error":true,"error_policy":"all",
+                 "body":[{"type":"parallel","name":"workers","skip_if_exists":"artifact://workers-done","max_concurrent":2,"cancel_on_error":true,"error_policy":"all",
                           "fork":{"cmds":["printf fork"]},"join":{"cmds":["printf join"]},
                           "body":[{"type":"agent","name":"agent","prompt":["First worker."]},
                                   {"type":"agent","name":"agent-3","prompt":["Second worker."]},
@@ -151,11 +153,18 @@ printf clean
                 "issue": {"type":"string","optional":true},
                 "require_one_of":[["brief","issue"]]
             },
-            "cli_out":{"report":"artifact://report"},
+            "outputs":{"report":"artifact://report"},
             "bind":{"brief":"artifact://brief"},
             "launch_cmds":["printf launch"], "cmds":["printf bootstrap"], "env":"MODE=test"
         })
     );
+    for (stage, guard) in [
+        (&snapshot["stages"][0], "artifact://plan-done"),
+        (&snapshot["stages"][1], "artifact://build-done"),
+        (&snapshot["stages"][2]["body"][0], "artifact://workers-done"),
+    ] {
+        assert_eq!(stage["skip_if_exists"], guard);
+    }
     assert_eq!(snapshot["stages"][2]["max-iterations"], 3);
     assert_eq!(snapshot["land"]["land_cmds"], json!(["printf land"]));
     assert_eq!(
@@ -176,16 +185,21 @@ printf clean
 fn markdown_bind_validation_reports_binding_location() {
     let sandbox = Sandbox::new();
     for (bindings, line, detail) in [
-        ("bind.missing: artifact://brief", 6, "missing"),
-        ("bind.brief: file://brief", 6, "file://brief"),
+        ("bind.missing: artifact://brief\n---\nDo the work.", 7, "missing"),
+        ("bind.brief: file://brief\n---\nDo the work.", 7, "file://brief"),
         (
-            "bind.brief: artifact://shared\nbind.issue: artifact://shared",
-            7,
+            "bind.brief: artifact://shared\nbind.issue: artifact://shared\n---\nDo the work.",
+            8,
             "artifact://shared",
+        ),
+        (
+            "---\n# @bootstrap\n```config\noutputs.review-notes?: artifact://notes\n```\n# @agent\nDo the work.",
+            10,
+            "review-notes?",
         ),
     ] {
         let source = format!(
-            "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\n{bindings}\n---\nDo the work.\n"
+            "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\narguments.review_notes: string?\n{bindings}\n"
         );
         let (path, _) = write(&sandbox, &source);
         let error = StaticDefinition::from_source_file(&path, None, None)

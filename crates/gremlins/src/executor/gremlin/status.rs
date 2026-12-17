@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use crate::usage::RunUsage;
 
 use crate::executor::{
-    state::{self, ACTIVE_INVOCATIONS},
+    state::{self, contracts::ACTIVE_INVOCATIONS},
     str_field,
 };
 
@@ -18,7 +18,9 @@ fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
     let pid = tree.get("pid").and_then(Value::as_u64);
     if status == "running"
         && matches!(
-            state_dir.join(state::FINISHED_MARKER).try_exists(),
+            state_dir
+                .join(state::contracts::FINISHED_MARKER)
+                .try_exists(),
             Ok(false)
         )
         && pid.is_some_and(|pid| process::is_gone(pid, &pid_recorded_at))

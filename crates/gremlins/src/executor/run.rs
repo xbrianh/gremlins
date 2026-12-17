@@ -26,8 +26,8 @@ use crate::executor::parallel::run_parallel;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state;
+use crate::executor::state::contracts::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::state::progress::{cursor_frame, sequence_cursor_path};
-use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
 use indexmap::IndexMap;
 
@@ -261,6 +261,36 @@ async fn run_stage_scoped(
     emit_corr_event(&invocation.corr_id(), EventKind::info("starting"));
     emit_corr_event(&invocation.corr_id(), EventKind::info("entering"));
 
+    let runs_once = !matches!(stage, ExecutorStage::Sequence(seq) if seq.max_iterations > 1);
+    if runs_once && !stage.skip_if_exists().is_empty() {
+        let mut frame = resume_frame(gremlin, sequences.len())
+            .cloned()
+            .unwrap_or_else(|| cursor_frame(stage));
+        let admitted = frame["admitted"] == true;
+        if !admitted {
+            if skip_guard_exists(
+                gremlin.state.store_ref(),
+                stage.skip_if_exists(),
+                &gremlin.loop_iter,
+            )
+            .await
+            {
+                emit_corr_event(
+                    &invocation.corr_id(),
+                    EventKind::info("skipped (artifact exists)"),
+                );
+                gremlin.state.store_ref().cursor_complete(&cursor_path)?;
+                gremlin.resume_cursor = None;
+                return Ok(());
+            }
+            frame["admitted"] = true.into();
+            gremlin
+                .state
+                .store_ref()
+                .cursor_enter(&cursor_path, frame)?;
+        }
+    }
+
     let is_leaf = matches!(
         stage,
         ExecutorStage::Agent { .. } | ExecutorStage::Exec { .. }
@@ -392,27 +422,13 @@ async fn run_sequence(
         .and_then(|f| f["child_index"].as_u64())
         .unwrap_or(0) as usize;
 
-    let admitted = saved_frame.as_ref().is_some_and(|frame| {
-        frame["admitted"] == true
-            || frame.get("child").is_some()
-            || frame["child_index"].as_u64().is_some_and(|index| index > 0)
-    });
+    let admitted = saved_frame
+        .as_ref()
+        .is_some_and(|frame| frame["admitted"] == true);
 
-    // Non-repeating: run children once.
+    // Non-repeating: run children once. Preparing each child persists the parent
+    // position and admission before dispatch, including on unguarded sequences.
     if max_iterations == 1 {
-        if !admitted
-            && !skip_guard.is_empty()
-            && skip_guard_exists(gremlin.state.store_ref(), skip_guard, &gremlin.loop_iter).await
-        {
-            emit_corr_event(
-                &invocation.corr_id(),
-                EventKind::info("skipped (artifact exists)"),
-            );
-            return Ok(());
-        }
-        if !admitted {
-            set_sequence_position(gremlin, node, sequences.len(), start_child, 1)?;
-        }
         for (index, child) in seq.stages.iter().enumerate().skip(start_child) {
             prepare_child_cursor(gremlin, node, sequences.len(), index, 1)?;
             Box::pin(run_stage_scoped(
@@ -596,7 +612,7 @@ impl Gremlin {
             || (!is_fork
                 && (!bootstrap.bind.is_empty()
                     || !bootstrap.launch_cmds.is_empty()
-                    || !bootstrap.cli_out.is_empty()));
+                    || !bootstrap.outputs.is_empty()));
         if self.workdir.is_some()
             && resume_from.is_none()
             && self.resume_cursor.is_none()
@@ -1763,11 +1779,11 @@ mod tests {
         gremlin.definition =
             Box::new(StaticDefinition::from_source_file(&path, None, None).unwrap());
         gremlin.definition_path = Some(path);
-        std::fs::write(
-            gremlin.state.state_dir().join("definition.json"),
-            gremlin.definition.serialize().unwrap(),
-        )
-        .unwrap();
+        gremlin
+            .state
+            .store_ref()
+            .initialize_definition(&gremlin.definition.serialize().unwrap())
+            .unwrap();
         (sandbox, gremlin)
     }
 
@@ -1804,8 +1820,7 @@ mod tests {
     #[tokio::test]
     async fn markdown_caller_namespace_crosses_two_recipes_and_parallel_snapshot() {
         let forward = r#"---
-flatten-into-parent: true
-required-options[]: ns
+options.ns: string
 ---
 # @use worker
 ```config
@@ -1813,8 +1828,7 @@ options.ns: {{options.ns}}
 ```
 "#;
         let worker = r#"---
-flatten-into-parent: true
-required-options[]: ns
+options.ns: string
 ---
 # @sequence inner
 ```config
@@ -1870,9 +1884,8 @@ outputs.seed: artifact://drag/{loop_iter}/seed
 ```run
 printf '%s' "{seed}" > {seed}
 ```
-## @use inner
+## @use forward
 ```config
-definition: forward
 options.ns: drag/{loop_iter}/
 ```
 ## @exec after

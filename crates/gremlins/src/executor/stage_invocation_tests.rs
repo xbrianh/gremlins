@@ -45,7 +45,7 @@ const STREAMS: [&str; 2] = ["OUT_MARKER", "ERR_MARKER"];
 const TURN: &str = "chat-0001";
 const READY: &str = "artifact://ready";
 type Event = DispatchEvent<EventKind>;
-type Store = Arc<dyn state::StateStore + Send + Sync>;
+type Store = Arc<dyn state::contracts::StateStore + Send + Sync>;
 type RunResult = Result<(), super::RunError>;
 type Task = tokio::task::JoinHandle<(Gremlin, RunResult)>;
 fn single<'a>(events: &[&'a Event]) -> &'a Event {
@@ -233,7 +233,7 @@ enum Outcome {
     Cancel,
 }
 use Outcome::*;
-fn active_invocations(store: &dyn state::StateStore) -> Map<String, Value> {
+fn active_invocations(store: &dyn state::contracts::StateStore) -> Map<String, Value> {
     let value = store
         .read_field("active_invocations")
         .expect("invocation bookkeeping must be persisted");
@@ -530,7 +530,6 @@ async fn skipped_sequence_closes_itself_without_dispatching_its_leaf() {
 }
 #[tokio::test]
 async fn running_sequence_skips_guarded_leaf_but_dispatches_its_sibling() {
-    // Leaves have no skip guard; the smallest supported guard is a sequence.
     let stages = [guarded("guarded", "skipped"), exec("sibling", "true")];
     let mut fx = Fixture::with_ready(sequence(OUTER, stages)).await;
     let [mut skipped, mut sibling] = fx.subscriptions(["outer.guarded.skipped", "outer.sibling"]);

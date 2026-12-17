@@ -166,7 +166,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
 fn register_compaction_route(
     gremlin: &crate::executor::gremlin::Gremlin,
     native: bool,
-) -> Result<CorrId, crate::executor::state::StateError> {
+) -> Result<CorrId, crate::executor::state::contracts::StateError> {
     let stage_run_id = uuid::Uuid::new_v4().to_string();
     if native {
         gremlin.ensure_accounting()?;

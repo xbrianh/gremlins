@@ -67,12 +67,14 @@ pub enum ExecutorStage {
     /// Run an agent stage.
     Agent {
         stage: Agent,
+        skip_if_exists: String,
         model: Option<ModelURI>,
         task_models: Option<IndexMap<String, String>>,
     },
     /// Run an exec stage.
     Exec {
         stage: Exec,
+        skip_if_exists: String,
         model: Option<ModelURI>,
         task_models: Option<IndexMap<String, String>>,
     },
@@ -141,11 +143,10 @@ impl ExecutorStage {
     }
 
     /// The artifact guard that makes the stage a conditional producer.
-    /// Only [`ExecutorStage::Sequence`] and [`ExecutorStage::Parallel`]
-    /// carry guards; leaf stages always return an empty string.
     pub fn skip_if_exists(&self) -> &str {
         match self {
-            ExecutorStage::Agent { .. } | ExecutorStage::Exec { .. } => "",
+            ExecutorStage::Agent { skip_if_exists, .. }
+            | ExecutorStage::Exec { skip_if_exists, .. } => skip_if_exists,
             ExecutorStage::Sequence(seq) => &seq.skip_if_exists,
             ExecutorStage::Parallel { skip_if_exists, .. } => skip_if_exists,
             ExecutorStage::Done => "",

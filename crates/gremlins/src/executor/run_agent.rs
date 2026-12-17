@@ -31,7 +31,7 @@ use crate::executor::chat_conversation::{
     persist_compacted_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::Checkout;
+use crate::executor::state::contracts::Checkout;
 use crate::executor::{stage_failed, RunError};
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
@@ -55,7 +55,7 @@ pub(super) fn pipeline_conversation_uri(loop_iter: &str, stage_path: &str) -> St
 }
 
 async fn pipeline_history(
-    store: &dyn crate::executor::state::StateStore,
+    store: &dyn crate::executor::state::contracts::StateStore,
     uri: &str,
 ) -> Result<Option<Vec<Message>>, RunError> {
     match store.content(uri, None).await {
@@ -67,7 +67,7 @@ async fn pipeline_history(
         }
         Err(error)
             if error
-                .downcast_ref::<crate::executor::state::MissingArtifact>()
+                .downcast_ref::<crate::executor::state::contracts::MissingArtifact>()
                 .is_some() =>
         {
             Ok(None)
@@ -141,6 +141,7 @@ pub(crate) async fn run_agent_with_client(
         stage: agent,
         model: _stage_model,
         task_models: stage_task_models,
+        ..
     } = node
     else {
         unreachable!("run_agent is only called for agent stages")
@@ -343,7 +344,7 @@ pub(crate) async fn run_agent_with_client(
                 ))
             })?),
             Err(e)
-                if e.downcast_ref::<crate::executor::state::MissingArtifact>()
+                if e.downcast_ref::<crate::executor::state::contracts::MissingArtifact>()
                     .is_some() => {}
             Err(e) => {
                 return Err(RunError::Message(format!(

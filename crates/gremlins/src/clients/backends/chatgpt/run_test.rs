@@ -318,7 +318,7 @@ fn result_text(request: &CapturedHttpRequest, call_id: &str) -> String {
 // from the assessor (which must not have run yet) or the rejection message.
 struct WriteAfterReminder {
     http: SequencedHttpClient,
-    state: std::sync::Weak<dyn crate::executor::state::StateStore + Send + Sync>,
+    state: std::sync::Weak<dyn crate::executor::state::contracts::StateStore + Send + Sync>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     main_state_dir: PathBuf,
 }
@@ -686,12 +686,16 @@ fn callers_resolve_baseline_producer_and_consumer_to_one_key() {
     let fx = implement_project();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.gremlins");
     let overlay = fx.repo_path().join(".gremlins");
-    // (definition, namespaces of its implement-and-qa invocations)
-    let callers: [(&str, &[&str]); 4] = [
-        ("local", &[""]),
-        ("gh", &[""]),
-        ("drag-optimizer", &["drag/"]),
-        ("undrag", &["", "drag/"]),
+    // (definition, namespaces of its judged-implementation calls)
+    let callers: [(&str, &[&str]); 5] = [
+        ("local", &["", "address/"]),
+        ("gh", &["", "address/", "github/address/"]),
+        ("drag-optimizer", &["drag/", "drag/address/"]),
+        ("qa", &["address/"]),
+        (
+            "undrag",
+            &["", "address/", "drag/", "drag/address/"],
+        ),
     ];
     for (name, namespaces) in &callers {
         let path = overlay.join(format!("{name}.gremlin.md"));

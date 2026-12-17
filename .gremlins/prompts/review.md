@@ -26,7 +26,7 @@ Write findings as markdown to `{filepath}` using this structure:
 
 ```
 ### `path/to/file.py`, line <N>
-**Category**: Correctness | Security | Performance | Readability | Testing
+**Category**: Correctness | Security | Performance | Readability
 **Issue**: One sentence describing exactly what is wrong.
 **Fix**: One sentence describing what to change.
 ```
@@ -34,6 +34,8 @@ Write findings as markdown to `{filepath}` using this structure:
 - `line` is the line number in the **new version** of the file (the `+` side of the diff)
 - Every finding must cite a specific file and line — no file-level or vague findings
 - If there are no issues worth noting, say so explicitly with an empty findings list
+
+Another reviewer judges the tests, so don't report on them. If you doubt the code is correct, describe the input and the wrong result you expect. Don't ask for a test to settle the doubt.
 
 End with a 2–4 sentence overall summary.
 

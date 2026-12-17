@@ -6,6 +6,7 @@ use crate::config;
 use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
+use crate::executor::state::contracts::StateStore as _;
 use crate::executor::supervisor::handle_resume;
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -40,6 +41,14 @@ model-profiles:
       'pin*': openai/replacement-prefix
 "#;
 
+fn selected_path(dir: &Path) -> PathBuf {
+    let state = state::FileSystemStateStore::from_path(dir.to_path_buf()).state_tree();
+    dir.join("definition-revisions").join(format!(
+        "{}.json",
+        state["definition_revision"].as_str().unwrap()
+    ))
+}
+
 fn seed(sandbox: &Sandbox) -> PathBuf {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
@@ -63,6 +72,12 @@ fn seed(sandbox: &Sandbox) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
+    let alias = dir.join("definition.json");
+    let bytes = fs::read(&alias).unwrap();
+    fs::remove_file(&alias).unwrap();
+    state::FileSystemStateStore::from_path(dir.clone())
+        .initialize_definition(&bytes)
+        .unwrap();
     state::StateData::open(ID)
         .unwrap()
         .store_ref()
@@ -362,6 +377,7 @@ async fn assert_expanded_json_resume_before_runtime_failure(stage: Option<&str>)
     let snapshot = serde_json::to_vec(&before).unwrap();
     StaticDefinition::from_expanded_bytes(&snapshot, Some("cmd/true"), None)
         .expect("old override must make the default-less baked snapshot valid");
+    fs::write(selected_path(&parent), &snapshot).unwrap();
     fs::write(parent.join("definition.json"), &snapshot).unwrap();
     patch(&parent, |data| data["model"] = json!("cmd/true"));
     corrupt_source(&sandbox);
@@ -523,8 +539,8 @@ async fn resume_model_missing_or_corrupt_snapshot_never_launches_or_forks() {
         Some(b"{stages: false}".as_slice()),
     ] {
         match bytes {
-            Some(bytes) => fs::write(dir.join("definition.json"), bytes).unwrap(),
-            None => fs::remove_file(dir.join("definition.json")).unwrap(),
+            Some(bytes) => fs::write(selected_path(&dir), bytes).unwrap(),
+            None => fs::remove_file(selected_path(&dir)).unwrap(),
         }
         reject_models(&sandbox, &dir, "cmd/echo new", None).await;
     }
@@ -535,7 +551,7 @@ async fn flagless_stage_resume_keeps_defaultless_snapshot_validation() {
     let (sandbox, dir) = seeded_attempt();
     let mut snapshot = definition(&dir);
     snapshot.as_object_mut().unwrap().remove("default_model");
-    write_json(dir.join("definition.json"), &snapshot);
+    write_json(selected_path(&dir), &snapshot);
     // A persisted override must not change the legacy stage-validation path.
     let request = json!({"id": ID, "stage": "run"});
     reject_attempt(&sandbox, &dir, request, None).await;

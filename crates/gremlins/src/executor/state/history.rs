@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::StateError;
+use super::contracts::StateError;
 
 const CHECKPOINT: &str = "progress_history_bytes";
 const JOURNAL: &str = "progress-history.jsonl";

@@ -1,0 +1,628 @@
+//! Storage contracts shared by executor state backends.
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Map, Value};
+
+use crate::artifacts::uri::Uri;
+
+/// Shared execution cancellation used by transactional publication.
+pub type CancellationToken = Arc<crate::clients::CancelToken>;
+
+/// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+pub(crate) const FINISHED_MARKER: &str = "finished";
+pub(crate) const RUN_LOG_BLOB: &str = "log";
+pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
+
+// ---------------------------------------------------------------------------
+// Error types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Other(String),
+    #[error("conflicting duplicate native usage request: {request_id}")]
+    AccountingConflict { request_id: String },
+    #[error(transparent)]
+    Shared(std::sync::Arc<StateError>),
+}
+
+impl StateError {
+    pub(crate) fn accounting_conflict_request_id(&self) -> Option<&str> {
+        match self {
+            Self::AccountingConflict { request_id } => Some(request_id),
+            Self::Shared(error) => error.accounting_conflict_request_id(),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("artifact not bound: {key:?}")]
+pub struct MissingArtifact {
+    pub key: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("duplicate artifact: {key:?} already bound to {existing:?}, cannot rebind to {incoming:?}")]
+pub struct DuplicateArtifact {
+    pub key: String,
+    pub existing: String,
+    pub incoming: String,
+}
+
+/// Controls behaviour when a key being merged is already registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Collision {
+    /// Return a [`DuplicateArtifact`] error.
+    Error,
+    /// Skip the key silently.
+    Ignore,
+}
+
+// ---------------------------------------------------------------------------
+// StateBlob / BlobMode
+// ---------------------------------------------------------------------------
+
+/// A general handle for named state-directory files.
+pub trait StateBlob: std::io::Read + std::io::Write + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> StateBlob for T {}
+
+/// An owned, read-only handle to a generic state blob.
+///
+/// Dropping the reader closes the underlying handle.
+pub struct GremlinBlobReader(pub(crate) Box<dyn StateBlob>);
+
+impl std::io::Read for GremlinBlobReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Seek for GremlinBlobReader {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+/// How to open a named blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobMode {
+    /// Open an existing file for reading only. Fails if absent.
+    Read,
+    /// Open an existing file for reading and writing. Fails if absent.
+    #[allow(dead_code)]
+    ReadWrite,
+    /// Create or truncate for writing.
+    Write,
+    /// Create or append.
+    Append,
+}
+
+/// Name of the append-only JSONL file that records per-stage token usage.
+pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
+
+// ---------------------------------------------------------------------------
+// Checkout
+// ---------------------------------------------------------------------------
+
+/// Read-only artifact access for interpolation and other lookup consumers.
+#[async_trait::async_trait]
+pub trait ArtifactRead: Send + Sync {
+    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
+    async fn content(
+        &self,
+        uri: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>>;
+    async fn is_registered(&self, key: &str) -> bool;
+}
+
+#[async_trait::async_trait]
+impl<T: StateStore + ?Sized> ArtifactRead for T {
+    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
+        StateStore::data_uri(self, key).await
+    }
+    async fn content(
+        &self,
+        uri: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        StateStore::content(self, uri, json_path).await
+    }
+    async fn is_registered(&self, key: &str) -> bool {
+        StateStore::is_registered(self, key).await
+    }
+}
+
+/// The result of localizing a registry subset via [`StateStore::checkout_registry`].
+///
+/// The `store` field is the scoped store that only allows access to the
+/// checked-out keys, and `artifact_dir` is where that scoped store writes its
+/// artifacts on disk.
+#[derive(Debug)]
+pub struct Checkout {
+    pub store: Box<dyn StateStore>,
+    pub artifact_dir: PathBuf,
+}
+
+// ---------------------------------------------------------------------------
+// StateStore trait — the unified storage backend seam
+// ---------------------------------------------------------------------------
+
+/// The set of operations that the executor runtime requires from a storage
+/// backend: state.json reads/writes, blob I/O, and artifact registry
+/// operations.
+#[async_trait::async_trait]
+pub trait StateStore: Send + Sync + Debug {
+    /// Wait for blocking writes whose calling tasks may already have been aborted.
+    async fn drain_writers(&self) {}
+
+    // --- state.json ---
+
+    /// Lock-free snapshot of the full state tree.
+    fn state_tree(&self) -> Map<String, Value>;
+
+    /// Snapshot for current-state reads, without replaying journaled provenance.
+    fn checkpoint_tree(&self) -> Map<String, Value> {
+        self.state_tree()
+    }
+
+    /// Write `data` as `state.json` into the store's directory.
+    fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
+
+    /// Replace one cursor frame without overwriting independent branches.
+    fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>;
+
+    /// Complete a frame and advance its enclosing sequence position.
+    fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>;
+
+    /// Publish a primitive's produced bindings and progress in one durable snapshot.
+    async fn publish_stage_outputs(
+        &self,
+        local: &dyn StateStore,
+        produced_keys: &[String],
+        cursor_path: &[String],
+    ) -> Result<(), StateError>;
+
+    /// Publish a branch's namespaced outputs and completion in one durable snapshot.
+    /// Existing bindings are preserved, including unprefixed join aliases.
+    async fn publish_branch_outputs(
+        &self,
+        local: &dyn StateStore,
+        branch_path: &[String],
+        namespace: &str,
+    ) -> Result<(), StateError>;
+
+    /// Cancellable publication, compatible with existing backend implementations.
+    async fn publish_stage_outputs_cancellable(
+        &self,
+        local: &dyn StateStore,
+        produced_keys: &[String],
+        cursor_path: &[String],
+        cancellation: Option<CancellationToken>,
+    ) -> Result<(), StateError> {
+        if cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(StateError::Other("stage publication cancelled".into()));
+        }
+        self.publish_stage_outputs(local, produced_keys, cursor_path)
+            .await
+    }
+
+    /// Merge resume fields under the state lock, optionally replacing the definition.
+    /// Backends must explicitly opt in to transactional resume publication.
+    fn publish_resume(
+        &self,
+        _fields: &Map<String, Value>,
+        _definition: Option<&[u8]>,
+    ) -> Result<(), String> {
+        Err("resume publication is unsupported by this state store".into())
+    }
+
+    /// Compare the entire planned state under the publication lock before writing.
+    /// Backends must not implement this as a separate read followed by a write.
+    /// Success includes durable terminal-marker invalidation before dispatch.
+    /// Errors after commit must identify that publication committed and requires recovery.
+    fn publish_resume_conditional(
+        &self,
+        _expected: &Map<String, Value>,
+        _fields: &Map<String, Value>,
+        _definition: Option<&[u8]>,
+        _metadata: &Map<String, Value>,
+    ) -> Result<(), String> {
+        Err("conditional resume publication is unsupported by this state store".into())
+    }
+
+    /// Replace a terminal run's active definition conditionally, preserving terminal markers.
+    fn publish_snapshot_conditional(
+        &self,
+        _expected: &Map<String, Value>,
+        _definition: &[u8],
+    ) -> Result<(), String> {
+        Err("conditional snapshot publication is unsupported by this state store".into())
+    }
+
+    /// Publish the launch snapshot and its initial immutable revision.
+    fn initialize_definition(&self, _definition: &[u8]) -> Result<(), String> {
+        Err("definition initialization is unsupported by this state store".into())
+    }
+
+    /// Read an immutable definition snapshot without consulting source files.
+    fn read_definition_revision(&self, id: &str) -> Result<Vec<u8>, String> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("invalid definition revision ID".into());
+        }
+        let mut blob = self
+            .open(&format!("definition-revisions/{id}.json"), BlobMode::Read)
+            .map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut blob, &mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// Remove the terminal marker through the selected backend.
+    fn clear_finished(&self) -> Result<(), String> {
+        Err("terminal marker cleanup is unsupported by this state store".into())
+    }
+
+    /// Restore an interrupted resume. Returns whether a recovery journal existed.
+    fn recover_resume(&self) -> Result<bool, String> {
+        Err("resume recovery is unsupported by this state store".into())
+    }
+
+    /// Open a named blob in the state directory. Creates parent directories
+    /// as needed. The returned handle supports Read + Write + Seek.
+    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>;
+
+    /// Check whether a named blob exists without creating it.
+    fn exists(&self, name: &str) -> bool;
+
+    /// Publish a complete blob without replacing an existing winner.
+    /// Returns true if created, false if the name already exists.
+    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
+
+    /// Delete a blob. A missing blob is already deleted.
+    fn delete_blob(&self, name: &str) -> Result<(), StateError>;
+
+    // --- reads ---
+
+    /// Lock-free snapshot read. Falsy values read as `""`.
+    fn read_str(&self, field: &str) -> String;
+
+    /// Present, non-null value — `None` when absent or null.
+    fn read_field(&self, field: &str) -> Option<Value>;
+
+    /// Value with fallback to its default.
+    fn get_field(&self, field: &str) -> Option<Value>;
+
+    // --- writes ---
+
+    fn patch(&self, delete: &[String], fields: &Map<String, Value>);
+
+    /// Merge fields under the state lock, reporting read and write failures.
+    fn try_patch(
+        &self,
+        _delete: &[String],
+        _fields: &Map<String, Value>,
+    ) -> Result<(), StateError> {
+        Err(StateError::Other(
+            "fallible patch unsupported by this store".into(),
+        ))
+    }
+
+    /// Atomically update one map entry, preserving sibling entries and empty objects.
+    /// Inserts replace missing or malformed maps; removals leave them untouched.
+    /// Backends must serialize the entire update with other state mutations.
+    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
+
+    /// Record a child attempt without replacing sibling attempts.
+    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
+        if !attempt.is_empty() {
+            self.patch_map_entry("parallel_attempts", child_key, Some(Value::from(attempt)));
+        }
+    }
+
+    fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
+
+    /// Reject unsupported explicit native execution before dispatch.
+    fn validate_native_accounting(&self) -> Result<(), StateError> {
+        Err(StateError::Other(
+            "native accounting unsupported by this store".into(),
+        ))
+    }
+
+    /// Recovery is harmless for legacy/custom stores with no native journal.
+    fn recover_native_accounting(&self) -> Result<(), StateError> {
+        Ok(())
+    }
+
+    /// Persist the originating dispatch line and return the projected usage under lock.
+    fn native_accounting_event(
+        &self,
+        _record: &crate::usage_record::UsageRecord,
+        _line: &[u8],
+    ) -> Result<crate::usage::RunUsage, StateError> {
+        Err(StateError::Other(
+            "native accounting event persistence unsupported by this store".into(),
+        ))
+    }
+
+    /// Append one pre-serialized stage row, serialized with native projections.
+    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
+        use std::io::Write;
+        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
+        Ok(())
+    }
+
+    /// Create the `finished` marker and patch terminal fields.
+    fn write_terminal_state(&self, exit_code: i32);
+
+    // --- artifact registry ---
+
+    /// Return the data URI (storage path or external URI) bound to `key`.
+    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
+
+    /// Read the content of the artifact identified by `uri_str`,
+    /// optionally extracting a JSON path segment.
+    async fn content(
+        &self,
+        uri_str: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>>;
+
+    /// Whether `key` is currently registered.
+    async fn is_registered(&self, key: &str) -> bool;
+
+    /// Compute the canonical filesystem path for `uri` without touching the registry.
+    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
+
+    /// Bind `key` to `path` and persist.
+    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Write `content` to the path for `uri`, then commit.
+    async fn write_into_registry(
+        &self,
+        uri: &Uri,
+        content: &str,
+    ) -> Result<String, Box<dyn std::error::Error>>;
+
+    /// Copy a filesystem file into the registry under `uri`.
+    async fn copy_into_registry(
+        &self,
+        uri: &Uri,
+        source: &Path,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let content = tokio::fs::read_to_string(source).await?;
+        self.write_into_registry(uri, &content).await
+    }
+
+    /// All artifact URIs currently registered.
+    async fn keys(&self) -> Vec<String>;
+
+    /// The subset of `uris` with no registered regular file behind them, in
+    /// request order. Read-only; I/O and registry errors are reported, never
+    /// folded into "missing".
+    async fn missing_artifacts(
+        &self,
+        _uris: &[String],
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Err("artifact existence queries are unsupported by this store".into())
+    }
+
+    /// Merge every artifact from `other` into `self`.
+    ///
+    /// When `key_prefix` is set, each key from `other` is registered under
+    /// both `artifact://{prefix}/{bare}` and its original key (if different).
+    /// `collision` controls what happens when a destination key is already
+    /// registered. Returns the number of keys merged.
+    async fn join(
+        &self,
+        other: &(dyn StateStore + Sync),
+        collision: Collision,
+        key_prefix: Option<&str>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        join_state_via_content(self, other, collision, key_prefix).await
+    }
+
+    /// Fork this store for a child gremlin.
+    ///
+    /// Creates the child's state directory, copies parent artifacts,
+    /// copies parent registry bindings, writes initial `state.json`
+    /// (with `id` stamped), and returns a `StateStore` pointed at the child.
+    async fn fork(
+        &self,
+        child_gremlin_id: &str,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
+
+    /// Fork this store into a new attempt directory under the same gremlin id.
+    ///
+    /// `keys` are the artifact keys to preserve (stage outputs before the
+    /// resume point plus bootstrap artifacts). `rewind_state` is the rewound
+    /// `state.json` for the new attempt. Backends that do not support resuming
+    /// into a new attempt return [`std::io::ErrorKind::Unsupported`].
+    async fn fork_to_stage(
+        &self,
+        keys: &[String],
+        rewind_state: &Map<String, Value>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        let _ = (keys, rewind_state);
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "fork_to_stage not supported for this store type",
+        )))
+    }
+
+    /// Fork into a new attempt, optionally replacing its definition snapshot.
+    /// Existing backends retain their flagless behavior; replacement requires
+    /// explicit backend support.
+    async fn fork_to_stage_with_definition(
+        &self,
+        keys: &[String],
+        rewind_state: &Map<String, Value>,
+        definition: Option<&[u8]>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        if definition.is_some() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "definition replacement not supported for this store type",
+            )));
+        }
+        self.fork_to_stage(keys, rewind_state).await
+    }
+
+    /// Atomically reject stale source state before publishing a new attempt.
+    async fn fork_to_stage_conditional(
+        &self,
+        _expected: &Map<String, Value>,
+        _keys: &[String],
+        _rewind_state: &Map<String, Value>,
+        _definition: Option<&[u8]>,
+    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+        Err("conditional stage fork is unsupported by this state store".into())
+    }
+
+    /// Produce a localized (filesystem-scoped) store containing only the
+    /// given subset of keys. The returned store lives in a separate
+    /// directory so that unscoped artifacts cannot be discovered by
+    /// sniffing the filesystem.
+    async fn checkout_registry(
+        &self,
+        keys: &[String],
+    ) -> Result<Checkout, Box<dyn std::error::Error>> {
+        let _ = keys;
+        Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "checkout not supported for this store type",
+        )))
+    }
+
+    /// Enable downcast to concrete store types (for optimisation paths).
+    /// Default returns `None` — backends that support downcasting override this.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
+    /// Remove the store's private state directory. Best-effort: a failed
+    /// removal logs a warning and never aborts teardown.
+    ///
+    /// Defaults to a no-op so backends without a removable directory (or
+    /// whose directory is owned elsewhere) are unaffected.
+    fn clean(&self) {
+        // Default no-op.
+    }
+
+    // --- locality ---
+
+    /// Opaque, human-readable description of the store's state location.
+    /// Not a path — callers must not parse this into a path and perform I/O.
+    fn state_uri_display(&self) -> String {
+        String::new()
+    }
+
+    /// Opaque, human-readable description of the store's artifact location.
+    /// Not a path — callers must not parse this into a path and perform I/O.
+    fn artifact_uri_display(&self) -> String {
+        String::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// join_state_via_content — content-based merge fallback
+// ---------------------------------------------------------------------------
+
+/// Content-based merge implementation used by the default
+/// [`StateStore::join`] and as a fallback by backends that
+/// cannot do a direct file-copy optimisation.
+pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
+    dest: &D,
+    src: &(dyn StateStore + Sync),
+    collision: Collision,
+    key_prefix: Option<&str>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut merged = 0usize;
+    for key in src.keys().await {
+        let data_uri = src.data_uri(&key).await.unwrap_or_default();
+        if data_uri.is_empty() {
+            continue;
+        }
+
+        // Snapshot content from the source before we compute destination
+        // keys or check collisions.
+        let content = src.content(&key, None).await.unwrap_or_default();
+
+        let bare = key.strip_prefix("artifact://").unwrap_or(&key);
+        let dest_key = if let Some(prefix) = key_prefix {
+            format!("artifact://{}/{}", prefix, bare)
+        } else {
+            key.clone()
+        };
+
+        // Check for collisions on the primary destination key.
+        if dest.is_registered(&dest_key).await {
+            match collision {
+                Collision::Error => {
+                    let existing = dest.data_uri(&dest_key).await.unwrap_or_default();
+                    return Err(Box::new(DuplicateArtifact {
+                        key: dest_key,
+                        existing,
+                        incoming: data_uri,
+                    }));
+                }
+                Collision::Ignore => continue,
+            }
+        }
+
+        // When a prefix is in use, also check collisions on the
+        // original (un-prefixed) key before committing anything.
+        if key_prefix.is_some() && key != dest_key && dest.is_registered(&key).await {
+            match collision {
+                Collision::Error => {
+                    let existing = dest.data_uri(&key).await.unwrap_or_default();
+                    return Err(Box::new(DuplicateArtifact {
+                        key,
+                        existing,
+                        incoming: data_uri,
+                    }));
+                }
+                Collision::Ignore => {
+                    // Fall through — skip the alias below.
+                }
+            }
+        }
+
+        let dest_uri = Uri::parse(&dest_key).map_err(|e| {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid destination URI {dest_key:?}: {e}"),
+            ))
+        })?;
+        let _new_path = dest.write_into_registry(&dest_uri, &content).await?;
+        merged += 1;
+
+        // Also register under the original (un-prefixed) key so
+        // downstream stages can reference child artifacts by their
+        // bound URI.
+        if key_prefix.is_some() && key != dest_key && !dest.is_registered(&key).await {
+            let alias_uri = Uri::parse(&key).map_err(|e| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid alias URI {key:?}: {e}"),
+                ))
+            })?;
+            dest.write_into_registry(&alias_uri, &content).await?;
+            merged += 1;
+        }
+    }
+    Ok(merged)
+}

@@ -34,12 +34,16 @@ A gremlin is a sequence of **stages** executed by a thin orchestrator. The
 sequence is described in a Markdown gremlin definition (`.gremlin.md`), such as
 `.gremlins/local.gremlin.md` or `.gremlins/gh.gremlin.md`. Reusable stage
 definitions live under `.gremlins/stages/`, for example
-`.gremlins/stages/implement.gremlin.md`. Settings and provider configuration
+`.gremlins/stages/judged-implementation.gremlin.md`. Settings and provider configuration
 remain YAML (`settings.yaml` and `providers.yaml`).
 
 Markdown fits because prompts and commands make up most of a definition:
 readers can write them without quoting or escaping, while headings expose the
 stage structure.
+
+Reusable recipes in `.gremlins/stages/` provide compile-time composition:
+`# @use name` inserts their stages in place. Recipe headers declare typed
+options. See `crates/gremlins/src/clients/mischief_dsl.md` for the full rules.
 
 A typical definition looks like this:
 
@@ -66,8 +70,8 @@ Each stage is one of two kinds:
   backend provider (`openai`, `xai`, `openrouter`, `cmd`). They receive a prompt
   assembled from definition-declared prompt files, run to completion, and produce
   an artifact on disk (a markdown file, a commit, a PR comment). Examples:
-  `plan`, `implement`, `review-code`, `address-code`,
-  `github-review-pull-request`, `github-address-pull-request-reviews`. Most
+  `plan`, `implement`, `judge`, `review-one`, `address-plan`,
+  `github-reply-to-reviews`. Most
   agentic stages invoke the model exactly once; the two self-healing stages
   described in §2.2 are the exception.
 
@@ -208,8 +212,7 @@ marker outlives the error.
 
 A bail error is returned when a structured bail condition is detected (e.g.,
 when calling `StateData::stage_error` in stages that follow
-soft-failure points like `github-address-pull-request-reviews` and
-`github-review-pull-request`, or in the self-healing stages (§2.2) after
+soft-failure points like `github-reply-to-reviews`, or in the self-healing stages (§2.2) after
 each fixer agent runs). This allows a stage to halt cleanly when an agent
 has already bailed via the `BAIL:` marker without the stage having to
 inspect agent output.
@@ -385,7 +388,9 @@ The store has two consumers with different needs:
   filesystem access to artifacts. The checkout gives them a scoped directory
   containing only their declared inputs.
 - **Everything else** — header `bind.<argument>` declarations, bootstrap,
-  and the `cli-out.<name>` registration step — populates the main store directly. These are deterministic
+  and bootstrap `outputs.<name>` registration — populates the main store directly.
+  Outputs are declared in the bootstrap block's `config` fence and registered
+  after its commands, only where launch commands run. These are deterministic
   mechanical operations, not agentic stages. There is no context to
   constrain.
 
@@ -660,7 +665,7 @@ Before reaching for session caching we would:
    diffs.
 2. Trim that stage's prompt or split it. Prompt size is the cheapest
    variable to move.
-3. Drop non-critical stages to a smaller model. `github-address-pull-request-reviews` and the
+3. Drop non-critical stages to a smaller model. `github-reply-to-reviews` and the
    chain-step `handoff` agent are good candidates; they're constrained
    tasks that don't need Sonnet's headroom.
 4. Only then consider structural changes to context flow.

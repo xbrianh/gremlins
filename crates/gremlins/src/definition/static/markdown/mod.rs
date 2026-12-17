@@ -1,5 +1,6 @@
 //! Line-based Markdown definitions, parsed into source nodes before translation.
 mod blocks;
+mod declarations;
 pub(super) mod diagnostics;
 #[cfg(test)]
 mod diagnostics_tests;

@@ -43,7 +43,10 @@ async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<Grem
     Ok(gremlin.status_view())
 }
 
-fn live_state_dir(store: &Arc<dyn state::StateStore + Send + Sync>, id: &str) -> PathBuf {
+fn live_state_dir(
+    store: &Arc<dyn state::contracts::StateStore + Send + Sync>,
+    id: &str,
+) -> PathBuf {
     store
         .as_any()
         .and_then(|a| a.downcast_ref::<FileSystemStateStore>())
@@ -112,7 +115,10 @@ mod query_tests {
             .await;
         let response = handle_status(&request, &registry).await;
         assert_eq!(response["status"], "running");
-        assert_eq!(state::StateStore::state_tree(&store)["status"], "running");
+        assert_eq!(
+            state::contracts::StateStore::state_tree(&store)["status"],
+            "running"
+        );
         registry.handle_run_finished(id.to_owned(), 0, false).await;
     }
 }

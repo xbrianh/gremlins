@@ -1,7 +1,7 @@
 use super::line_follower::LineFollower;
 use gremlins::{
     events::CorrId,
-    executor::{gremlin::Gremlin, state::StateError},
+    executor::{gremlin::Gremlin, state::contracts::StateError},
     log_record::LogRecord,
     GremlinBlobReader,
 };

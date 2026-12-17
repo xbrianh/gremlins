@@ -67,7 +67,8 @@ fn stage_aggregate_sanitizes_cost_without_inventing_tokens() {
 async fn real_command_stream_json_cost_only_and_plain_text_without_usage() {
     use crate::clients::backends::cmd::CmdBackend;
     use crate::executor::accounting_test_support::{records, usage_rows};
-    use crate::executor::state::{FileSystemStateStore, StateStore};
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::FileSystemStateStore;
 
     for stream_json in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -443,7 +444,8 @@ async fn command_pipeline_persists_invocation_aggregate_on_success_and_failure()
 async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage() {
     use crate::executor::accounting::UsageRecordKind;
     use crate::executor::accounting_test_support::{read_json, records, usage_rows};
-    use crate::executor::state::{FileSystemStateStore, StateStore};
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::FileSystemStateStore;
 
     let cmd_spec = "cmd/pipeline-accounting-recovery";
     let backend = Arc::new(CommandBackend {

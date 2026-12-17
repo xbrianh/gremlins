@@ -10,7 +10,7 @@ pub mod definition;
 pub mod events;
 pub mod executor;
 pub(crate) mod interpolation;
-pub use executor::state::GremlinBlobReader;
+pub use executor::state::contracts::GremlinBlobReader;
 pub use gremlins_landscape as landscape;
 pub use gremlins_magic_bus as magic_bus;
 pub mod log_record;
@@ -22,6 +22,7 @@ pub mod skills;
 pub mod stage_spec;
 pub(crate) mod task_kind;
 pub mod usage;
+pub mod usage_record;
 
 /// Build version shared by CLI and daemon.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

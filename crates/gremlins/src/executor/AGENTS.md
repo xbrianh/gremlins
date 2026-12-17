@@ -18,7 +18,8 @@ semantics. Keep those seams intact.
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | `Gremlin` handle. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`from`/`fork` constructors. Also `GremlinConfig` (ephemeral vs persistent backing) and `init_runtime` — the single place deferred runtime setup happens. |
-| `state.rs` | `state.json` I/O, flock-guarded atomic updates, `StateData`, and the artifact registry. `StateStore` is the unified storage seam; `FileSystemStateStore` is the real implementation. |
+| `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `RunState` channels, applies `ErrorPolicy`, merges artifacts, and cleans up children. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
@@ -30,7 +31,7 @@ semantics. Keep those seams intact.
 | `stage_boundary.rs` | `StageInvocation` guard: assigns exact invocation identity, emits a starting `StageBoundary` before content, and closes it on drop (including cancellation). `stage_type` is descriptive, not input authority. |
 | `socket.rs` | Unix-domain socket + daemon lock helpers. Lives in `executor::socket`. The socket lives at `$state_root/executor.sock`. |
 | `exec_runner.rs` | Exec leaf execution: `prepare_exec`, `run_shell`, and `commit_exec`. Owns `ExecPrepared` and `ExecError`. |
-| `bootstrap.rs` | Worktree bootstrap: `bootstrap.bind` source bindings, `bootstrap.launch_cmds`, per-worktree `bootstrap.cmds`, and `bootstrap.cli_out`. |
+| `bootstrap.rs` | Worktree bootstrap: `bootstrap.bind` source bindings, `bootstrap.launch_cmds`, per-worktree `bootstrap.cmds`, and launch-only `bootstrap.outputs` registration. |
 | `vars.rs` | `{var}` substitution. `substitute_vars` is the shared resolver used by bootstrap, exec, and agent paths; `substitute_vars_to_env` exports to environment. |
 
 ## Architecture
@@ -63,8 +64,10 @@ below, not bus events or inferred status.
 
 `run.rs::run_stage_scoped` is the dispatcher: `Agent` → `run_agent`,
 `Exec` → `run_exec`, `Sequence` → `run_sequence`, `Parallel` →
-`run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) and
-`skip_if_exists` guards are sequence-level concerns, not leaf concerns.
+`run_parallel`, `Done` → no-op. Scope (`a/b`, `loop~2`) is a sequence-level
+concern. Every stage kind can have a `skip_if_exists` guard. Dispatch admits once-only stages durably before work; resumed admitted stages
+continue without rechecking their guard. Repeating sequences check their guard
+before and after each pass.
 
 Client resolution lives in the narrow `model_resolution.rs::resolve_client_with_context`
 helper (using `resolve_model_spec`); `Gremlin::resolve_client` in `gremlin.rs`
@@ -160,7 +163,7 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
 |---|---|
 | Change the run loop / stage sequencing | `run.rs::Gremlin::run`, `run_stage_scoped`, `run_sequence` |
 | Change model selection | `model_resolution.rs::resolve_model_spec` |
-| Add or change storage/registry behavior | `state.rs::StateStore` trait + `FileSystemStateStore` |
+| Add or change storage/registry behavior | `state/contracts.rs::StateStore` trait + `state/filesystem.rs`, `state/artifacts.rs` |
 | Understand state fields/defaults | `state.rs::default_for`, `field_names`, `StateData` |
 | Change environment assembly | `gremlin.rs::resolve_env`, `system_env`, `framework_subs` |
 | Understand forking | `gremlin.rs::Gremlin::fork`, `parallel.rs::run_parallel` |

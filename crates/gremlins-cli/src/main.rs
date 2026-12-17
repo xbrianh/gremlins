@@ -1533,11 +1533,8 @@ fn read_land_definition_bytes(
             DefinitionReadError::Revision(detail) => {
                 format!("failed to read definition revision: {detail}")
             }
-            DefinitionReadError::Open(detail) => {
-                format!("definition snapshot not found: {detail}")
-            }
-            DefinitionReadError::Read(detail) => {
-                format!("failed to read definition snapshot: {detail}")
+            DefinitionReadError::MissingRevision => {
+                "saved definition has no committed revision".to_owned()
             }
         };
         format!("gremlin {id}: {error}")
@@ -2402,7 +2399,8 @@ mod tests {
 
     #[test]
     fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
-        use gremlins::executor::state::{FileSystemStateStore, StateStore};
+        use gremlins::executor::state::contracts::StateStore;
+        use gremlins::executor::state::FileSystemStateStore;
 
         let _sandbox = LandSandbox::new();
         let store = FileSystemStateStore::create(
@@ -2695,12 +2693,8 @@ mod tests {
                 "failed to read definition revision: revision detail",
             ),
             (
-                DefinitionReadError::Open("open detail".into()),
-                "definition snapshot not found: open detail",
-            ),
-            (
-                DefinitionReadError::Read("read detail".into()),
-                "failed to read definition snapshot: read detail",
+                DefinitionReadError::MissingRevision,
+                "saved definition has no committed revision",
             ),
         ] {
             let error = match read_land_definition_bytes(Err(error), "land-test", None) {

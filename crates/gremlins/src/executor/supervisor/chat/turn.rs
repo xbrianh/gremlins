@@ -41,7 +41,7 @@ use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
-use crate::executor::state::ACTIVE_INVOCATIONS;
+use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
 use super::super::run_registry::RunRegistry;

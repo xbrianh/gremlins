@@ -52,10 +52,10 @@ use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
-use crate::executor::state::{
-    self, BlobMode, GremlinBlobReader, StateData, StateError, StateStore, FINISHED_MARKER,
-    RUN_LOG_BLOB,
+use crate::executor::state::contracts::{
+    BlobMode, GremlinBlobReader, StateError, StateStore, FINISHED_MARKER, RUN_LOG_BLOB,
 };
+use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -371,7 +371,7 @@ impl Gremlin {
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
     pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        super::state::read_usage_ledger(&self.state.state_dir())
+        super::state::read_usage_records(&self.state.state_dir()).map(UsageLedger::new)
     }
 
     /// Read active stage invocations without initializing the runtime.
@@ -465,7 +465,8 @@ impl Gremlin {
 
     pub(crate) fn ensure_accounting(
         &self,
-    ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::StateError> {
+    ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::contracts::StateError>
+    {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
         }
@@ -477,7 +478,7 @@ impl Gremlin {
         Ok(collector)
     }
 
-    pub(crate) async fn flush_accounting(&self) -> Result<(), super::state::StateError> {
+    pub(crate) async fn flush_accounting(&self) -> Result<(), super::state::contracts::StateError> {
         if let Some(collector) = self.accounting.get() {
             collector.flush().await?;
         }
@@ -787,7 +788,7 @@ impl Gremlin {
         // 5. Create an empty log file.
         gremlin
             .state
-            .open_blob(RUN_LOG_BLOB, state::BlobMode::Write)
+            .open_blob(RUN_LOG_BLOB, state::contracts::BlobMode::Write)
             .map_err(|e| RunError::Message(format!("failed to create log: {e}")))?;
 
         Ok(gremlin)
@@ -812,7 +813,7 @@ impl Gremlin {
         if raw.is_empty() {
             let blob = state_data
                 .store_ref()
-                .open("state.json", state::BlobMode::Read)
+                .open("state.json", state::contracts::BlobMode::Read)
                 .map_err(|error| {
                     RunError::Message(format!("failed to read run state for {id:?}: {error}"))
                 })?;
@@ -989,15 +990,13 @@ impl Gremlin {
                 self.runtime_config.default_model.as_deref(),
             )
             .map_err(|error| RunError::Message(error.to_string()))?
-        } else if self.state.read_field("definition_revision").is_some()
-            || self.state.exists("definition.json")
-        {
+        } else if self.state.read_field("definition_revision").is_some() {
             // Read the hermetic snapshot through the store's name-validated
             // blob path, then parse the already-expanded bytes directly.
             let bytes = {
                 let mut blob = self
                     .state
-                    .open_blob("definition.json", state::BlobMode::Read)
+                    .open_blob("definition.json", state::contracts::BlobMode::Read)
                     .map_err(|error| RunError::Message(error.to_string()))?;
                 let mut bytes = Vec::new();
                 use std::io::Read;
@@ -1115,9 +1114,7 @@ impl Gremlin {
     /// keeps the handle's previous (stub) definition and decides whether to
     /// continue teardown without clean commands.
     pub fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
-        if self.state.read_field("definition_revision").is_none()
-            && !self.state.exists("definition.json")
-        {
+        if self.state.read_field("definition_revision").is_none() {
             return Err(RunError::Message(format!(
                 "gremlin {}: definition snapshot not found",
                 self.id
@@ -1127,7 +1124,7 @@ impl Gremlin {
         let bytes = {
             let mut blob = self
                 .state
-                .open_blob("definition.json", state::BlobMode::Read)
+                .open_blob("definition.json", state::contracts::BlobMode::Read)
                 .map_err(|error| RunError::Message(error.to_string()))?;
             let mut bytes = Vec::new();
             use std::io::Read;
@@ -1358,6 +1355,11 @@ impl Gremlin {
         );
 
         let child_state = StateData::from_store(Some(child_id.to_string()), forked_store);
+        for field in ["definition_revision", "definition_history"] {
+            if let Some(value) = child_state.read_field(field) {
+                child.insert(field.into(), value);
+            }
+        }
         child_state
             .write_state(&child)
             .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
@@ -1381,7 +1383,7 @@ impl Gremlin {
                 .map_err(RunError::Message)?;
         }
         child_state
-            .open_blob(RUN_LOG_BLOB, state::BlobMode::Write)
+            .open_blob(RUN_LOG_BLOB, state::contracts::BlobMode::Write)
             .map_err(|e| RunError::Message(format!("failed to create child log: {e}")))?;
 
         log::debug!(
@@ -1598,7 +1600,10 @@ impl Gremlin {
     pub async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = self.state.open_blob("closed", state::BlobMode::Write) {
+        if let Err(error) = self
+            .state
+            .open_blob("closed", state::contracts::BlobMode::Write)
+        {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 
@@ -1707,7 +1712,7 @@ impl Gremlin {
         let log_name = "clean";
         let log_writer = self
             .state
-            .open_blob("command_logs/clean.log", state::BlobMode::Append)
+            .open_blob("command_logs/clean.log", state::contracts::BlobMode::Append)
             .ok()
             .map(|b| b as Box<dyn std::io::Write + Send>);
         let result = run_logged_commands(
@@ -2060,7 +2065,7 @@ mod tests {
             (id == "gr-invalid-state").then(|| {
                 Ok(
                     Box::new(FileSystemStateStore::from_path(backend_dir.clone()))
-                        as Box<dyn state::StateStore + Send + Sync>,
+                        as Box<dyn state::contracts::StateStore + Send + Sync>,
                 )
             })
         });
@@ -2782,6 +2787,13 @@ mod tests {
                 serde_json::to_string_pretty(&state).unwrap(),
             )
             .unwrap();
+            let alias = self.state_dir.join("definition.json");
+            if let Ok(bytes) = std::fs::read(&alias) {
+                std::fs::remove_file(&alias).unwrap();
+                FileSystemStateStore::from_path(self.state_dir.clone())
+                    .initialize_definition(&bytes)
+                    .unwrap();
+            }
         }
 
         fn hermetic(id: &str, body: &str) -> Self {

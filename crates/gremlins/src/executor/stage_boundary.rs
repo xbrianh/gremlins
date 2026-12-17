@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::events::{emit_corr_event_with_context, CorrId, EventContext, EventKind};
 
-use super::state::{StateStore, ACTIVE_INVOCATIONS};
+use super::state::contracts::{StateStore, ACTIVE_INVOCATIONS};
 use crate::definition::ExecutorStage;
 
 /// Artifact/accounting key: `{scope}/{name}` or just `name` at top level.
@@ -173,6 +173,7 @@ mod tests {
             },
             model: None,
             task_models: None,
+            skip_if_exists: String::new(),
         }
     }
 
@@ -288,7 +289,8 @@ mod tests {
 
     #[test]
     fn persistent_guards_coexist_and_drop_independently_across_threads() {
-        use super::super::state::{FileSystemStateStore, StateStore};
+        use super::super::state::contracts::StateStore;
+        use super::super::state::FileSystemStateStore;
         use std::sync::{mpsc, Arc, Barrier};
 
         let dir = tempfile::tempdir().unwrap();

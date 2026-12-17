@@ -10,7 +10,6 @@ const KINDS: &[&str] = &[
     "sequence",
     "parallel",
     "use",
-    "include",
     "bootstrap",
     "land",
 ];
@@ -277,11 +276,16 @@ fn diagnostic_names(blocks: &[Block], names: &mut HashMap<usize, String>) {
     let mut siblings = SiblingNames::new(
         blocks
             .iter()
-            .filter(|block| block.explicit_name)
+            .filter(|block| block.kind != "use" && block.explicit_name)
             .map(|block| block.name.clone()),
     );
     for block in blocks {
-        names.insert(block.line, siblings.allocate(&block.name));
+        let name = if block.kind == "use" {
+            block.name.clone()
+        } else {
+            siblings.allocate(&block.name)
+        };
+        names.insert(block.line, name);
         diagnostic_names(&block.children, names);
     }
 }
@@ -367,6 +371,14 @@ fn marker(
             &format!("invalid stage heading; did you mean '@{closest}'?"),
         ));
     }
+    if kind == "use" && words.len() != 2 {
+        return Err(error(
+            path,
+            number,
+            stage,
+            "@use requires a recipe name in its heading",
+        ));
+    }
     Ok(Some((
         level,
         kind.to_owned(),
@@ -412,14 +424,6 @@ fn validate_fence(
             "a config fence must be first in its block",
         ));
     }
-    if label == "config" && kind == "bootstrap" {
-        return Err(error(
-            path,
-            *line,
-            stage,
-            "bootstrap does not accept a config fence",
-        ));
-    }
     if label == "config" && stage.is_empty() {
         return Err(error(
             path,
@@ -452,7 +456,7 @@ fn validate_fence(
 fn validate_names(blocks: &[Block], path: &Path, parent: &str) -> Result<(), SchemaError> {
     let mut reserved = HashSet::new();
     let mut special = HashSet::new();
-    for block in blocks.iter() {
+    for block in blocks.iter().filter(|block| block.kind != "use") {
         let duplicate = if matches!(block.kind.as_str(), "bootstrap" | "land") {
             !special.insert(block.kind.clone())
         } else {
@@ -495,8 +499,8 @@ mod tests {
     }
 
     #[test]
-    fn use_prompt_fences_and_include_blocks_are_allowed() {
-        let source = "# @use recipe\n```prompt\nmodel: literal prompt\n```\n# @include pipeline\n";
+    fn named_use_prompt_fences_are_allowed() {
+        let source = "# @use recipe\n```prompt\nmodel: literal prompt\n```\n";
         let document = parse(source, 1, Path::new("sample.gremlin.md")).unwrap();
         assert_eq!(document.blocks[0].kind, "use");
         assert!(document.blocks[0].explicit_name);
@@ -505,7 +509,7 @@ mod tests {
             Content::Fence { label, text, .. }
                 if label == "prompt" && text == "model: literal prompt"
         ));
-        assert_eq!(document.blocks[1].kind, "include");
+        assert_eq!(document.blocks[0].name, "recipe");
     }
 
     #[test]

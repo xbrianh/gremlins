@@ -1,6 +1,7 @@
 //! Publication-boundary coverage using the directoryless backend.
 //! Included as a child of `publication_tests` so its backend stays test-private.
 use super::*;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
 use serde_json::json;
 

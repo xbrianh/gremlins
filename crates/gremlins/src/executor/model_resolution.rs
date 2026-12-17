@@ -5,8 +5,7 @@ use crate::clients::client::{Client, ModelURI};
 use crate::definition::ExecutorStage;
 use crate::executor::agent_runner::{agent_prepare_err, prepare_agent, AgentPrepared};
 use crate::executor::gremlin::{Gremlin, RuntimeConfig};
-use crate::executor::state::Checkout;
-use crate::executor::state::StateStore;
+use crate::executor::state::contracts::{Checkout, StateStore};
 use crate::executor::RunError;
 
 pub(crate) struct AgentClient {

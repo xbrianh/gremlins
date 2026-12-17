@@ -2,7 +2,7 @@
 
 use crate::artifacts::uri::Uri;
 use crate::clients::compaction::ResolvedRequestContext;
-use crate::executor::state::StateStore;
+use crate::executor::state::contracts::{MissingArtifact, StateStore};
 use rig_core::completion::Message;
 
 /// Deserialize a legacy message array or a context-bearing conversation envelope.
@@ -113,10 +113,7 @@ pub(crate) async fn read_chat_conversation_with_context(
                     break;
                 }
             },
-            Err(e)
-                if e.downcast_ref::<crate::executor::state::MissingArtifact>()
-                    .is_some() =>
-            {
+            Err(e) if e.downcast_ref::<MissingArtifact>().is_some() => {
                 break;
             }
             Err(_) => continue,

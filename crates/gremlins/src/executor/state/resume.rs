@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{acquire_lock, resume_write_failure};
+use super::durable::{acquire_lock, resume_write_failure};
 
 const JOURNAL: &str = ".resume-model-recovery.json";
 const PUBLICATION_ID: &str = "resume_publication_id";
@@ -147,10 +147,26 @@ pub(super) fn publish_definition(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("failed to read predecessor definition: {error}")),
     };
-    if state.get("definition_revision").is_none() {
-        if let Some(bytes) = old_definition.as_deref() {
-            append_revision(dir, &mut state, bytes, &Map::new())?;
+    match state.get("definition_revision") {
+        Some(Value::String(revision)) => {
+            if revision.is_empty()
+                || !revision
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err("invalid definition revision ID".into());
+            }
+            fs::read(
+                dir.join("definition-revisions")
+                    .join(format!("{revision}.json")),
+            )
+            .map_err(|error| error.to_string())?;
         }
+        Some(_) => return Err("invalid definition_revision: expected a string".into()),
+        None if old_definition.is_some() => {
+            return Err("saved definition has no committed revision".into());
+        }
+        None => {}
     }
     state.extend(fields.clone());
     if let Some(bytes) = definition {
@@ -384,21 +400,24 @@ pub(super) fn recover_unlocked(dir: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::{set_resume_write_failure, FileSystemStateStore, StateStore};
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::{set_resume_write_failure, FileSystemStateStore};
     use serde_json::json;
 
     fn seed(dir: &Path) -> FileSystemStateStore {
         fs::write(dir.join("state.json"), r#"{"status":"paused","cost":7}"#).unwrap();
-        fs::write(dir.join("definition.json"), r#"{"model":"old"}"#).unwrap();
-        FileSystemStateStore::from_path(dir.to_path_buf())
+        let store = FileSystemStateStore::from_path(dir.to_path_buf());
+        store.initialize_definition(br#"{"model":"old"}"#).unwrap();
+        store
     }
 
     #[test]
-    fn revisions_archive_exact_legacy_bytes_and_link_selection() {
+    fn revisions_archive_exact_bytes_and_link_selection() {
         let dir = tempfile::tempdir().unwrap();
-        let store = seed(dir.path());
+        fs::write(dir.path().join("state.json"), b"{}").unwrap();
+        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         let legacy = b"{ \"model\" : \"old\" }\n";
-        fs::write(dir.path().join("definition.json"), legacy).unwrap();
+        store.initialize_definition(legacy).unwrap();
         let expected = store.state_tree();
         let metadata = json!({"requested_selection":{"model":"new"},"resolved_selection":{"model":"provider/new"}});
         store
@@ -590,7 +609,12 @@ mod tests {
         assert!(error.contains("predecessor definition"));
         assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), original);
         assert!(!dir.path().join(JOURNAL).exists());
-        assert!(!dir.path().join("definition-revisions").exists());
+        assert_eq!(
+            fs::read_dir(dir.path().join("definition-revisions"))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -660,7 +684,8 @@ mod tests {
 
     #[test]
     fn readers_see_matching_definition_at_publication_boundaries() {
-        use crate::executor::state::{BlobMode, StateData};
+        use crate::executor::state::contracts::BlobMode;
+        use crate::executor::state::StateData;
         use std::io::Read;
 
         let dir = tempfile::tempdir().unwrap();
@@ -682,7 +707,7 @@ mod tests {
                 );
                 if boundary == "before-commit" {
                     assert_eq!(state["status"], "paused");
-                    assert!(state.get("definition_revision").is_none());
+                    assert!(state["definition_revision"].is_string());
                     assert_eq!(bytes, br#"{"model":"old"}"#);
                 } else {
                     assert_eq!(state["status"], "running");

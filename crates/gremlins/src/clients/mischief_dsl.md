@@ -60,11 +60,10 @@ The header and `config` fences use the same flat settings syntax:
 
 ```text
 # Whole-line comment.
-timeout: 300
 inputs.brief: artifact://brief.md
 outputs.report?: artifact://report.md
 prompt-files[]: style_guide.md
-options.limit: {{options.limit | default(7)}}
+idle-timeout: 900
 ```
 
 - One `key: value` per line, split at the first colon followed by a space.
@@ -73,9 +72,8 @@ options.limit: {{options.limit | default(7)}}
   `key[]` line. Do not repeat scalar keys or mix scalar and list forms.
 - Settings cannot be indented, lack a key, or have an empty value. Values are
   trimmed but need no quoting or escaping, including colons and shell text.
-- Types follow the key. `options` recognizes booleans and decimal numbers,
-  otherwise strings. A whole valid JSON string literal is always a string;
-  use `""` for empty text or `"false"` for text rather than a boolean.
+- Types follow the key; recipe call options follow their declarations. JSON
+  string literals are decoded for string settings; use `""` for empty text.
   Types are checked after recipe substitution.
 - Harness keys are hyphenated, with no aliases. Author-chosen bindings,
   arguments and options can use either naming style.
@@ -91,7 +89,6 @@ options.limit: {{options.limit | default(7)}}
 | `arguments.<name>` | Launch flag `--<name>`: `string`, `filepath`, or `filepath, string`, then optional `?`, then optional `= default` |
 | `require-one-of[]` | Comma-separated argument group; at least one must be supplied |
 | `bind.<argument>` | Bind a declared launch argument to an artifact URI, for example `bind.plan: artifact://plan.md` |
-| `cli-out.<name>` | Artifact written by bootstrap commands and registered before stages run |
 
 An argument with a default may always be omitted. Scripts belong in blocks, not
 the header. Description, invocation visibility, license, compatibility and
@@ -102,7 +99,8 @@ recipe-only keys in pipelines, are errors.
 
 An unindented ATX heading `# @kind name` opens a block outside fences. Kinds are
 lowercase; names are single words without dots. Names are optional except on
-`include`. Two authored siblings cannot have the same name.
+`use`, where the name selects the recipe. Two authored stage siblings cannot
+have the same name.
 
 | Kind | Meaning |
 |---|---|
@@ -110,22 +108,22 @@ lowercase; names are single words without dots. Names are optional except on
 | `exec` | Shell stage; commands are `run` fences |
 | `sequence` | Ordered children, optionally repeated |
 | `parallel` | Concurrent children, with optional `fork` and `join` fences before children |
-| `use` | Recipe call: `# @use check` selects recipe `check`; use `definition` to select a different recipe or name an otherwise unnamed call |
-| `include` | Splice the named pipeline's stages; no config or body; multiple included stages under parallel become one sequence |
+| `use` | Recipe call: `# @use check` selects recipe `check` and inserts its stages |
 | `bootstrap`, `land` | Root-only, unnamed, unique setup/landing blocks, not executable stages |
 
 Root blocks are level 1, children exactly one level deeper than their composite
 parent. Leaves cannot have children, and a parallel stage cannot directly contain
 another parallel stage. Maximum depth is four; put deeper structure
-in a recipe, whose tree restarts at level 1. `use` resolves only recipes and
-`include` only pipelines; neither falls back to a kind or the other registry.
+in a recipe, whose tree restarts at level 1. `use` resolves only recipes,
+never pipelines or built-in stage kinds.
 
-After expansion, an unnamed stage takes its kind as its name. A wrapped recipe
-uses the call name, or recipe name if unnamed. A flattened recipe's first stage
-uses the call name if supplied; other stages keep their recipe names. Remaining
-sibling collisions gain `-2`, `-3`, etc., in declaration order. Snapshot names
-are frozen for resume. Name important stages so inserting unnamed siblings does
-not change their paths in later runs.
+After expansion, an unnamed stage takes its kind as its name. Recipe stages
+keep their authored names; the call does not rename the first stage. Remaining
+sibling collisions gain `-2`, `-3`, etc., in declaration order. A multi-stage
+recipe called directly under parallel becomes one sequence child named after
+the recipe. Elsewhere expansion adds no wrapper. Write an explicit sequence
+for a named scope or whole-call control settings. Snapshot names are frozen
+for resume. Name important stages to keep paths stable in later runs.
 
 Mistyped markers are errors, including indented `@` headings, unknown or
 capitalized kinds, names with spaces, and headings that lose `@` but still look
@@ -141,21 +139,19 @@ a config key. There are no special inputs, outputs or options headings.
 
 | Key | Allowed on | Meaning |
 |---|---|---|
-| `definition` | `use` | Recipe name; required if call heading is unnamed |
 | `prompt-files[]` | `agent`, `use` | Ordered files relative to `.gremlins/prompts/` |
 | `model`, `task-models.<task>` | stages, `use` | Model overrides; land accepts `model` only |
-| `inputs.<name>`, `outputs.<name>` | `agent`, `exec`, `use`, `land` | Named bindings |
-| `options.<name>` | `agent`, `exec`, `use` | Recipe arguments on calls, `{name}` text elsewhere; lists use `[]` |
+| `inputs.<name>`, `outputs.<name>` | `agent`, `exec`, `land` | Named bindings |
+| `options.<name>` | `use` | Recipe arguments typed by the recipe declarations; lists use `[]` |
 | `idle-timeout`, `done-check`, `capture-events` | `agent` | Idle seconds, completion-check command, event capture |
 | `timeout` | `exec`, `land` | Timeout seconds |
 | `max-iterations`, `interval` | `sequence` | Pass limit (default 1), delay seconds |
-| `skip-if-exists` | `sequence`, wrapped `use` | Skip the entire sequence if this artifact URI already exists |
+| `skip-if-exists` | `agent`, `exec`, `sequence`, `parallel`, single-expanded-stage `use` | Skip the stage if this artifact URI already exists; repeating sequences check before and after each pass |
 | `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
 
-Built-in settings are direct keys, not `options.timeout` or
-`options.idle_timeout`. Unknown config keys are errors. Builder-only `landscape`
-is not exposed because it does not survive snapshots. Put a skip guard around
-non-sequence stages by wrapping them in a sequence.
+Built-in settings such as `timeout` and `idle-timeout` are direct keys.
+Unknown config keys are errors. Builder-only `landscape`
+is not exposed because it does not survive snapshots.
 
 Documentation can live before the first marker, under composite markers after
 config, in whole-line settings comments, or in shell comments. It never reaches
@@ -204,8 +200,9 @@ Join commands have an empty substitution map: no artifact or input placeholders.
 
 Declare an optional output with a key such as `outputs.report?`; values are
 artifact URIs, possibly templated. Required outputs must be written. Bindings
-and options substitute as `{name}` in prompts/commands; runtime normalizes
-hyphens and underscores in binding tokens. Unresolved inline-body tokens are
+substitute as `{name}` in prompts/commands; runtime normalizes hyphens and
+underscores in binding tokens. Rust-built definitions and expanded JSON also
+substitute their options as `{name}`. Unresolved inline-body tokens are
 errors; unresolved tokens in prompt files warn because files may contain
 literal API paths such as `{owner}`. `${name}` is never a binding token.
 
@@ -223,18 +220,41 @@ if no stage in the enclosing loop produces an optional earlier-pass artifact.
 
 ## Bootstrap and land
 
-Bootstrap accepts repeatable `launch` and `cmds` fences and at most one `env`
-fence, with no config. Declare arguments, `bind.<argument>` and `cli-out` in
-the pipeline header. Put bindings after the argument declarations, for example
-`arguments.plan: filepath?` followed by `bind.plan: artifact://plan.md`.
-`launch` fences contain only shell commands and run once, after argument values
-are available. `cmds` runs after them in the worktree, and again for each
-parallel child. `bind` binds launch arguments to artifacts; `cli-out` registers
-files produced by setup and writes nothing by itself. The `env` script is sourced
-before stages. For example, this block fragment exports shared environment settings:
+Bootstrap accepts a `config` fence containing only
+`outputs.<name>: <artifact URI>`, repeatable `launch` and `cmds` fences, and at
+most one `env` fence. Declare arguments, `require-one-of[]` and
+`bind.<argument>` in the pipeline header. Put bindings after the argument
+declarations, for example `arguments.plan: filepath?` followed by
+`bind.plan: artifact://plan.md`.
+
+`bind` binds launch arguments to artifacts before `launch`. `launch` fences
+contain only shell commands and run once, after argument values are available.
+In those commands, `{name}` for a declared output is its absolute file path,
+shell-quoted like an argument value; do not put quotes around the token. The
+parent directory exists before commands run. Hyphens and underscores in names
+are equivalent. An output cannot share a declared argument's name under that
+normalization; the definition fails to load if it does.
+
+`cmds` runs after `launch` in the worktree, and again for each parallel child.
+Outputs are registered after both, only where `launch` runs, not in parallel
+children. A missing required output fails bootstrap with an error naming it.
+Use `outputs.report?: artifact://report.txt` for an optional output: its token
+is `{report}`, without `?`, and it remains unregistered if no file is written.
+Output declarations do not write files. Neither `cmds` nor `env` receives
+argument or output-token substitution. The `env` script is sourced before
+stages. For example:
 
 ````markdown
 # @bootstrap
+
+```config
+outputs.base_sha: artifact://base_sha
+outputs.report?: artifact://report.txt
+```
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
+```
 
 ```env
 export CARGO_INCREMENTAL=0
@@ -253,21 +273,53 @@ during cleanup, including removal and cleanup after successful CLI landing.
 ## Reusable stages and substitution
 
 Recipes always contain a stage tree and cannot contain bootstrap or land.
-Bindings belong on stages or the call, not in the recipe header.
+Artifact bindings belong on stages.
 
 | Recipe header key | Meaning |
 |---|---|
-| `name`, `description`, `metadata.<key>` | As for pipelines, but description is optional |
-| `required-options[]`, `required-prompt` | Caller requirements checked at the call site |
-| `flatten-into-parent` | Insert stages directly, rather than wrapping in a sequence |
-| `model`, `task-models.<task>`, `max-iterations`, `interval`, `skip-if-exists` | Wrapper settings; invalid when flattening |
+| `name`, `description`, `metadata.*` | As for pipelines, but description is optional |
+| `required-prompt` | `true` requires a caller prompt |
+| `options.<name>: <type>` | Required scalar option |
+| `options.<name>: <type> = <default>` | Scalar option with a literal default |
+| `options.<name>[]: <type>` | Required list of the declared type |
 
-Without flattening, even a single-stage recipe becomes a sequence. Call-site
-model, task models and skip guard override wrapper settings. When flattened,
-call-site model/task models apply only to the first stage, and call-site
-inputs/outputs are available as `{{options.<name>}}`.
+Recipes insert their stages directly, preserving stage names. Put `max-iterations`, `interval` and
+`skip-if-exists` on an explicit sequence when they must govern the whole call.
+A call-site skip guard requires exactly one expanded stage and replaces that stage's guard.
+Call-site `model` and `task-models` are independent defaults: each applies to
+an expanded top-level stage only if that stage does not already set that field.
+An explicit stage `task-models` map takes precedence as a whole, not per entry.
+Multi-stage calls directly under parallel stay together as one sequence child
+named for the recipe. A single-stage call inserts that stage unchanged.
+Call-site `options.*` supply recipe substitutions; `prompt-files[]` and the
+prompt body supply the entries forwarded by `{{prompt}}`.
 
-`{{options.x}}`, optionally `{{options.x | default(7)}}`, substitutes only in
+Recipe headers are literal: `{{…}}` is not substituted in them. Declare every
+option, using `string`, `integer`, `number` or `boolean`. A declaration without a
+default is required; lists cannot have defaults. Defaults are literal values of
+the declared type. JSON string literals are decoded, including `""` for empty
+text. Defaults must not contain `{{` or `{loop_iter`.
+
+```text
+options.artifact_ns: string = ""
+options.limit: integer = 7
+options.interval: number = 60
+options.cmds[]: string
+```
+
+Call literals are read as the declared type, so `options.count: 5` is text for a
+`string` and numeric for an `integer`. A whole-value placeholder forwards its
+typed value; integers are accepted for `number`. Lists must use `[]`, and
+scalars must not. Missing optional options receive their defaults.
+
+`gremlins validate` reports invalid declarations at their line. Undeclared,
+missing required and mistyped call options fail at the call's file and line,
+naming the option and listing all declared options. An undeclared option
+placeholder fails at its line. A declaration unused by recipe settings,
+commands or prompt bodies fails at the declaration's line; forwarding it to
+another recipe counts as a use.
+
+`{{options.x}}` (with optional spaces inside the braces) substitutes only in
 recipe-authored config, commands and inline bodies (including verbatim bodies).
 Prompt files are never substituted; inserted values are never scanned again.
 In pipelines `{{…}}` remains literal. Moving prompt-file text into a recipe body
@@ -290,7 +342,7 @@ Complete recipe `.gremlins/stages/review-with-focus.gremlin.md`:
 ````markdown
 ---
 description: Reviews a change with the caller's focus and instructions.
-required-options[]: focus
+options.focus: string
 required-prompt: true
 ---
 

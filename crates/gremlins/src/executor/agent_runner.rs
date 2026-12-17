@@ -9,7 +9,7 @@ use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
 use crate::definition::Agent;
-use crate::executor::state::StateStore;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::vars;
 use crate::executor::RunError;
 

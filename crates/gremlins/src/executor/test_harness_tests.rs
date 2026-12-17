@@ -150,7 +150,7 @@ pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
     let mut reader = gremlin
         .state
         .store_ref()
-        .open("token_usage.jsonl", state::BlobMode::Read)
+        .open("token_usage.jsonl", state::contracts::BlobMode::Read)
         .unwrap();
     let mut text = String::new();
     std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
