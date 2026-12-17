@@ -115,7 +115,7 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
             ]
         })
         .collect();
-    turns.push(finished_turn("done", "finished"));
+    turns.push(reply_turn("Final answer", "finished"));
     let run = fixture.run("current prompt", turns).await;
     assert_eq!(run.exit_code, 0);
     assert!(!compactions.lock().unwrap().is_empty(), "must compact");
@@ -225,6 +225,78 @@ async fn always_retry_budget_one_accepts_second_done_with_one_warning() {
 #[tokio::test]
 async fn always_retry_budget_zero_accepts_immediately_with_one_warning() {
     always_retry_accepts_after_budget(0, "always-retry-budget-zero").await;
+}
+
+#[tokio::test]
+async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
+    use rig_core::completion::message::AssistantContent;
+
+    let mut fixture = LoopFixture::new();
+    let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
+    let mut definition = ChatDefinition::new(
+        "chat".into(),
+        fixture.path.clone(),
+        model.clone(),
+        "system".into(),
+    );
+    definition.set_pending("hello", &model, "system", None);
+    let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
+        panic!("expected generated chat agent");
+    };
+    fixture.assess(1, assessment(stage.done_check.expect("chat answer check")));
+    fixture.nudge_budget(1);
+    let answer = "The original complete answer";
+    let summary = "Saved answer delivered";
+    let run = fixture
+        .run(
+            &stage.prompts[0],
+            [
+                scripted_turn([MockStreamEvent::text(answer)]),
+                finished_turn("saved-answer-done", summary),
+            ],
+        )
+        .await;
+    assert_eq!(run.exit_code, 0);
+    assert_eq!(run.text_result.as_deref(), Some(answer));
+    assert_eq!(run.summary.as_deref(), Some(summary));
+    fixture.assert_request_count(2, "saved answer satisfies the generated chat check");
+    fixture.assert_request_text(1, "Your previous answer is saved. Do not repeat it.");
+
+    let messages = run
+        .conversation
+        .as_ref()
+        .expect("finalized conversation")
+        .messages();
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistants.len(), 2);
+    let texts: Vec<_> = assistants
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.iter().filter(|text| **text == answer).count(), 1);
+    assert!(matches!(
+        assistants[0].content.as_slice(),
+        [AssistantContent::Text(text)] if text.text == answer
+    ));
+    assert!(
+        matches!(
+            assistants[1].content.as_slice(),
+            [AssistantContent::ToolCall(call)]
+                if call.function.name == "Done"
+                    && call.function.arguments.get("summary") == Some(&serde_json::json!(summary))
+        ),
+        "the actual completing turn must contain only Done, without answer text"
+    );
 }
 
 #[tokio::test]
