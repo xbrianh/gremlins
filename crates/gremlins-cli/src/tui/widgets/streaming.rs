@@ -404,17 +404,63 @@ impl StreamingWidget {
     /// remaining live tail minus the wrapped rows already scrolled off.
     /// Logical lines are measured at the body width (outer width minus the
     /// reserved body gutter).
+    #[allow(dead_code)] // Keep uncapped measurement available to callers.
     pub fn desired_rows(&self, width: u16) -> u16 {
+        self.normalize_scroll(self.body_width(width));
+        self.measured_rows(width)
+    }
+
+    fn measured_rows(&self, width: u16) -> u16 {
         let body_width = self.body_width(width);
         if self.is_empty() || body_width == 0 {
             return 0;
         }
-        self.normalize_scroll(body_width);
         let rendered = self.rendered_lines();
         let total = wrapped_height(&rendered, body_width);
         total
-            .saturating_sub(self.scrolled.get())
+            .saturating_sub(self.projected_scroll(body_width))
             .min(u16::MAX as usize) as u16
+    }
+
+    fn projected_scroll(&self, width: u16) -> usize {
+        let last = self.last_width.get();
+        if last == 0 || last == width || self.scrolled.get() == 0 {
+            return self.scrolled.get();
+        }
+        self.rendered_lines().first().map_or(0, |head| {
+            Self::reanchor_scrolled(head, self.scrolled.get(), last, width)
+        })
+    }
+
+    /// Inspect the displayed tail without trimming or re-anchoring live state.
+    pub(super) fn displayed_tail_is_blank(
+        &self,
+        width: u16,
+        height: u16,
+        ctx: &RenderContext,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return true;
+        }
+        let title_rows = self.title_rows(width, ctx).min(height);
+        let body_rows = height.saturating_sub(title_rows);
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        if body_rows > 0 {
+            let body_width = self.body_width(width);
+            let visible = self.measured_rows(width).min(body_rows);
+            if body_width > 0 && visible == body_rows {
+                let body_area = Rect::new(self.left_margin + self.body_indent, 0, body_width, 1);
+                render_scrolled_tail(&self.rendered_lines(), body_area, &mut buf, body_width, 1);
+            }
+        } else if let Some(title) = self.title_line() {
+            let title_width = self.title_width(width);
+            if title_width > 0 {
+                let title_area = Rect::new(self.left_margin, 0, title_width, 1);
+                render_scrolled_tail(&[title], title_area, &mut buf, title_width, 1);
+            }
+        }
+        (0..width).all(|x| buf[(x, 0)].symbol().chars().all(char::is_whitespace))
     }
 
     /// Completed lines plus the trailing partial, in render order.
@@ -518,7 +564,7 @@ impl LiveAreaWidget for StreamingWidget {
         let stream_rows = if self.is_empty() || self.body_width(width) == 0 {
             0
         } else {
-            self.desired_rows(width).min(self.row_cap)
+            self.measured_rows(width).min(self.row_cap)
         };
         title_rows.saturating_add(stream_rows)
     }

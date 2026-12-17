@@ -272,7 +272,7 @@ fn finish_turn_keeps_tool_lines_in_transcript_between_prompt_and_response() {
         .map(|l| l.to_string())
         .collect();
     // Tool line sits between the prompt and the response, in order.
-    assert_eq!(transcript_text, vec!["▍» hi", "◇ Done", "answer"]);
+    assert_eq!(transcript_text, vec!["▍» hi", "", "◇ Done", "", "answer"]);
     assert!(!transcript_text.contains(&"thinking".to_string()));
 
     let reasoning_text: Vec<String> = reasoning
@@ -335,7 +335,7 @@ fn tool_line_cases() {
         if clamp {
             assert_eq!(
                 text,
-                vec!["▍» hi", "◇ grep"],
+                vec!["▍» hi", "", "◇ grep"],
                 "{name}: tool must not precede FIFO prompt"
             );
         } else if overflow {
@@ -355,7 +355,8 @@ fn tool_line_cases() {
                 "{name}: {text:?}"
             );
             assert_eq!(text[0], "▍» hi", "{name}");
-            assert_eq!(text[1], "◇ grep", "{name}");
+            assert_eq!(text[1], "", "{name}");
+            assert_eq!(text[2], "◇ grep", "{name}");
         }
     }
 }
@@ -482,7 +483,8 @@ fn take_overflow_drains_wrapped_head_lines_unconditionally() {
         vec![
             "abcdefghijklmnopqrstuvwxyz".to_string(),
             motif::glint_rule(9).to_string(),
-            "▍» hi".to_string()
+            "▍» hi".to_string(),
+            "".to_string()
         ]
     );
     assert_eq!(text, vec!["resp"]);
@@ -710,7 +712,9 @@ fn empty_reasoning_stats_title_renders_live_and_exposes_title() {
         text,
         vec![
             "▍» hi".to_string(),
+            "".to_string(),
             "answer".to_string(),
+            "".to_string(),
             "◈ turn 1 stats".to_string(),
         ]
     );
@@ -741,38 +745,193 @@ fn transcript_render_orders_fifo_then_live_tools() {
     let ctx = input_ctx("", 0);
     let mut transcript = TranscriptWidget::new();
     transcript.submit_prompt("hi".to_string());
-    transcript.push_tool_line("grep");
-    transcript.push_tool_output_chunk("b1", "bash", "stdout line\n");
+    transcript.commit_tool_result("g1", "grep");
+    transcript.commit_tool_result("r1", "read");
     transcript.push_response("answer");
+    transcript.push_tool_output_chunk("b1", "bash one", "");
+    transcript.push_tool_output_chunk("b2", "bash two", "");
 
-    let cols = 40;
-    LiveAreaWidget::finalize(&mut transcript, cols);
-
-    // After finalize: FIFO = [▍» hi, ◇ grep, answer], live tool = [◆ bash, stdout line].
-    // The FIFO renders top-anchored, then live tools below.
-    // Five rows: 3 for FIFO + 2 for tool.
-    let area = Rect::new(0, 0, cols, 5);
-    let mut buf = Buffer::empty(area);
-    LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
-    let rows = rendered_rows(&buf, cols, area.height);
-
-    let prompt_row = rows.iter().position(|r| r.contains("▍» hi")).unwrap();
-    let tool_event_row = rows.iter().position(|r| r.contains("◇ grep")).unwrap();
-    let response_row = rows.iter().position(|r| r.contains("answer")).unwrap();
-    let tool_output_row = rows.iter().position(|r| r.contains("stdout line")).unwrap();
-
-    assert!(
-        prompt_row < tool_event_row,
-        "prompt must render above tool-call events: {rows:?}"
+    let render = |transcript: &mut TranscriptWidget, cols, height| {
+        LiveAreaWidget::finalize(transcript, cols);
+        let area = Rect::new(0, 0, cols, height);
+        let mut buf = Buffer::empty(area);
+        LiveAreaWidget::render(transcript, area, &mut buf, &ctx);
+        rendered_rows(&buf, cols, height)
+            .into_iter()
+            .map(|row| row.strip_prefix(' ').unwrap_or(&row).trim_end().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        render(&mut transcript, 40, 10),
+        vec![
+            "▍» hi",
+            "",
+            "◇ grep",
+            "◇ read",
+            "",
+            "answer",
+            "",
+            "◆ bash one",
+            "",
+            "◆ bash two",
+        ]
     );
-    assert!(
-        tool_event_row < response_row,
-        "tool-call events must render above the response: {rows:?}"
+
+    transcript.reconcile_tool_result("b1", "bash one", "stdout line\n");
+    let expected = vec![
+        "▍» hi",
+        "",
+        "◇ grep",
+        "◇ read",
+        "",
+        "answer",
+        "",
+        "◇ bash one",
+        "    stdout line",
+        "",
+        "◆ bash two",
+    ];
+    assert_eq!(render(&mut transcript, 40, 11), expected);
+
+    LiveAreaWidget::finalize(&mut transcript, 24);
+    let mut combined: Vec<String> = transcript
+        .take_overflow(6, 24, &ctx)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(!combined.is_empty());
+    let drained = combined.len();
+    combined.extend(render(
+        &mut transcript,
+        24,
+        (expected.len() - drained) as u16,
+    ));
+    let resized = combined.clone();
+    let expected_live = expected.clone();
+    assert_eq!(
+        render(&mut transcript, 40, (expected.len() - drained) as u16),
+        expected[drained..],
+        "restoring width must not replay drained gaps"
     );
-    assert!(
-        response_row < tool_output_row,
-        "response must render above live tool output: {rows:?}"
+    let fifo = transcript_rows(&transcript);
+    transcript.clear_tool_output();
+    assert_eq!(render(&mut transcript, 40, fifo.len() as u16), fifo);
+    transcript.push_tool_output_chunk("b2", "bash two", "");
+
+    transcript.reconcile_tool_calls(&["bash one".into(), "bash two".into()]);
+    transcript.finish_turn();
+    let mut reasoning = StreamingWidget::reasoning(TranscriptWidget::STREAM_MAX_ROWS);
+    reasoning.set_title("turn 1 stats");
+    transcript.commit_reasoning_title(reasoning);
+    let mut finished = combined[..drained].to_vec();
+    finished.extend(transcript_rows(&transcript));
+    let mut expected = expected.into_iter().map(String::from).collect::<Vec<_>>();
+    *expected.last_mut().unwrap() = "◇ bash two".into();
+    expected.extend(["".into(), "◈ turn 1 stats".into()]);
+    assert_eq!(finished, expected);
+    assert_eq!(
+        resized, expected_live,
+        "resize must preserve every row exactly once"
     );
+
+    // A completed tool creates a new boundary even after the prompt's gap
+    // has reached scrollback. Only response content participates in replay.
+    let mut streaming = TranscriptWidget::new();
+    streaming.submit_prompt("hi".into());
+    streaming.push_tool_output_chunk("silent", "bash", "");
+    for chunk in ["alpha  \n", "beta  \n", "gamma"] {
+        streaming.push_response(chunk);
+    }
+    LiveAreaWidget::finalize(&mut streaming, 40);
+    let mut history: Vec<String> = streaming
+        .take_overflow(4, 40, &ctx)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(history, ["▍» hi", ""]);
+    streaming.reconcile_tool_result("silent", "bash", "one\n");
+    let retained = ["◇ bash", "    one", "", "alpha", "beta", "gamma"];
+    assert_eq!(render(&mut streaming, 40, 6), retained);
+    assert_eq!(render(&mut streaming, 20, 6), retained);
+    assert_eq!(render(&mut streaming, 40, 6), retained);
+    let mut combined = history.clone();
+    combined.extend(render(&mut streaming, 40, 6));
+    assert_eq!(
+        combined,
+        ["▍» hi", "", "◇ bash", "    one", "", "alpha", "beta", "gamma"]
+    );
+
+    history.extend(
+        streaming
+            .take_overflow(2, 40, &ctx)
+            .iter()
+            .map(ToString::to_string),
+    );
+    assert_eq!(render(&mut streaming, 20, 2), ["beta", "gamma"]);
+    assert_eq!(render(&mut streaming, 40, 2), ["beta", "gamma"]);
+    // A non-live completion seals the remaining prose before its own block.
+    streaming.reconcile_tool_result("last", "read", "done\n");
+    streaming.finish_turn();
+    let tail = ["beta", "gamma", "", "◇ read", "    done"];
+    assert_eq!(render(&mut streaming, 40, 5), tail);
+    history.extend(
+        streaming
+            .take_overflow(1, 40, &ctx)
+            .iter()
+            .map(ToString::to_string),
+    );
+    history.extend(render(&mut streaming, 40, 1));
+    assert_eq!(
+        history,
+        [
+            "▍» hi", "", "◇ bash", "    one", "", "alpha", "beta", "gamma", "", "◇ read",
+            "    done"
+        ]
+    );
+    assert_eq!(streaming.desired_height(40, &ctx), 1);
+    assert!(streaming.take_overflow(1, 40, &ctx).is_empty());
+    assert_eq!(render(&mut streaming, 40, 1), ["    done"]);
+
+    for (output, blank) in [("one\n\n", true), ("one\n   ", true), ("one\n", false)] {
+        let mut live = TranscriptWidget::new();
+        live.push_tool_output_chunk("a", "first", output);
+        live.push_tool_output_chunk("b", "second", "");
+        LiveAreaWidget::finalize(&mut live, 40);
+        let content = live.tools_desired_height(39, &ctx);
+        let desired = content + u16::from(!blank);
+        assert_eq!(live.desired_height(40, &ctx), desired, "{output:?}");
+        let rows = render(&mut live, 40, desired);
+        assert_eq!(rows.last().unwrap(), "◆ second");
+        assert_eq!(rows.iter().filter(|row| row.is_empty()).count(), 1);
+        assert!(live.take_overflow(desired, 40, &ctx).is_empty());
+    }
+
+    let mut live = TranscriptWidget::new();
+    live.submit_prompt("hi".into());
+    live.push_tool_output_chunk("a", "first", "one\n\n");
+    live.push_tool_output_chunk("b", "second", "");
+    assert_eq!(
+        render(&mut live, 40, 6),
+        ["▍» hi", "", "◆ first", "    one", "", "◆ second"]
+    );
+    assert_eq!(live.desired_height(40, &ctx), 6);
+    assert!(live.take_overflow(6, 40, &ctx).is_empty());
+
+    // Between live calls, the displayed tail determines the gap.
+    for cols in [12, 40, 12] {
+        let mut live = TranscriptWidget::new();
+        live.push_tool_output_chunk("a", "first", "abc                    ");
+        live.push_tool_output_chunk("b", "second", "");
+        LiveAreaWidget::finalize(&mut live, cols);
+        let content = live.tools_desired_height(cols - 1, &ctx);
+        let tail_blank = cols == 12;
+        assert_eq!(
+            live.desired_height(cols, &ctx),
+            content + u16::from(!tail_blank)
+        );
+        let rows = render(&mut live, cols, content + u16::from(!tail_blank));
+        assert_eq!(rows.last().unwrap(), "◆ second");
+    }
 }
 
 // ── embedded live tool slot ─────────────────────────────────
@@ -851,8 +1010,10 @@ fn same_name_tools_keep_identity_and_live_completed_styles_across_resize() {
         transcript_rows(&transcript),
         vec![
             "▍» hi",
+            "",
             "◇ Bash(command=one)",
             "    output",
+            "",
             "◇ Bash(command=two)"
         ]
     );
@@ -962,12 +1123,14 @@ fn authoritative_tool_result_replaces_missing_partial_or_complete_chunks_once() 
             lines,
             vec![
                 "before",
+                "",
                 "◇ Bash(run)",
                 "    two",
                 "    three",
                 "    four",
                 "    five",
                 "    six",
+                "",
                 "after"
             ],
             "{name}: history: {history:?}"
@@ -984,7 +1147,7 @@ fn empty_authoritative_tool_result_preserves_chunk_history() {
     let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(
         lines,
-        vec!["◇ Bash(run)", "    retained partial", "◇ Read(file)"]
+        vec!["◇ Bash(run)", "    retained partial", "", "◇ Read(file)"]
     );
 }
 
@@ -1000,7 +1163,10 @@ fn autonomous_tool_commit_preserves_response_order_and_later_turn_boundary() {
     transcript.finish_turn();
 
     let lines: Vec<String> = transcript_rows(&transcript);
-    assert_eq!(lines, vec!["before", "◇ Bash(run)", "    output", "after"]);
+    assert_eq!(
+        lines,
+        vec!["before", "", "◇ Bash(run)", "    output", "", "after"]
+    );
     transcript.submit_prompt("later correction".into());
     transcript.clear_current_turn();
     assert_eq!(transcript_rows(&transcript), lines);
@@ -1016,7 +1182,7 @@ fn autonomous_pending_tools_reconcile_without_prompt() {
     let lines: Vec<String> = transcript_rows(&transcript);
     assert_eq!(
         lines,
-        vec!["◇ Bash(run)", "    retained output", "◇ Read(file)"]
+        vec!["◇ Bash(run)", "    retained output", "", "◇ Read(file)"]
     );
     assert!(transcript.tools.is_empty());
 }
@@ -1260,14 +1426,18 @@ fn reasoning_commit_cases() {
             }
             let text = transcript_rows(&transcript);
             if !commit {
-                assert_eq!(text, vec!["▍» hi", "answer"], "{name}");
+                assert_eq!(text, vec!["▍» hi", "", "answer"], "{name}");
                 assert!(
                     !text.iter().any(|l| l.contains(glyph::REASONING)),
                     "{name}: empty reasoning must not commit a header: {text:?}"
                 );
                 continue;
             }
-            assert_eq!(text, vec!["▍» hi", "answer", "◈ turn 1 stats"], "{name}");
+            assert_eq!(
+                text,
+                vec!["▍» hi", "", "answer", "", "◈ turn 1 stats"],
+                "{name}"
+            );
             assert_eq!(
                 text.iter().filter(|l| *l == "◈ turn 1 stats").count(),
                 1,
@@ -1287,8 +1457,10 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
     reasoning.set_title("turn 1 stats");
     reasoning.push_text("thinking\n");
     reasoning.flush();
-    transcript.push_tool_line("grep");
+    transcript.commit_tool_result("g1", "grep");
+    transcript.commit_tool_result("r1", "read");
     transcript.push_response("answer");
+    transcript.reconcile_tool_result("b1", "bash", "output\n");
     transcript.finish_turn();
     transcript.commit_reasoning_title(reasoning);
 
@@ -1302,8 +1474,15 @@ fn finish_turn_orders_prompt_tools_response_reasoning_title() {
         text,
         vec![
             "▍» hi".to_string(),
+            "".to_string(),
             "◇ grep".to_string(),
+            "◇ read".to_string(),
+            "".to_string(),
             "answer".to_string(),
+            "".to_string(),
+            "◇ bash".to_string(),
+            "    output".to_string(),
+            "".to_string(),
             "◈ turn 1 stats".to_string(),
         ]
     );
@@ -1384,6 +1563,21 @@ fn non_streaming_tool_seals_accumulated_text_before_inserting_block() {
 }
 
 #[test]
+fn silent_live_tool_renders_in_one_row_with_empty_fifo() {
+    let ctx = input_ctx("", 0);
+    let mut transcript = TranscriptWidget::new();
+    transcript.push_tool_output_chunk("t1", "Bash(command=\"one\")", "");
+
+    let area = Rect::new(0, 0, 40, 1);
+    assert!(LiveAreaWidget::take_overflow(&mut transcript, 1, 40, &ctx).is_empty());
+
+    let mut buf = Buffer::empty(area);
+    LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+    let rows = rendered_rows(&buf, 40, 1);
+    assert_eq!(rows[0].trim(), "◆ Bash(command=\"one\")");
+}
+
+#[test]
 fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
     let ctx = input_ctx("", 0);
     let calls = ["Bash(command=\"one\")", "Bash(command=\"two\")"];
@@ -1434,6 +1628,13 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
             );
         }
 
+        // Measuring other widths must not re-anchor or trim the live stream.
+        let before = transcript.tools["t1"].rendered_lines();
+        let desired = transcript.desired_height(cols, &ctx);
+        let _ = transcript.desired_height(9, &ctx);
+        assert_eq!(transcript.desired_height(cols, &ctx), desired);
+        assert_eq!(transcript.tools["t1"].rendered_lines(), before);
+
         // Even with only six rows, the sole FIFO prompt must not be drained.
         let overflow = transcript.take_overflow(6, cols, &ctx);
         let overflow_texts: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
@@ -1441,6 +1642,22 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
             overflow_texts.is_empty(),
             "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
         );
+    }
+
+    for height in [3, 4, 5] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("hi".into());
+        transcript.push_tool_output_chunk("a", "first", "body\n\n");
+        transcript.push_tool_output_chunk("b", "second", "");
+        LiveAreaWidget::finalize(&mut transcript, 40);
+        assert!(transcript.take_overflow(height, 40, &ctx).is_empty());
+        let area = Rect::new(0, 0, 40, height);
+        let mut buf = Buffer::empty(area);
+        LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+        let rows = rendered_rows(&buf, 40, height);
+        assert!(rows[0].contains("▍» hi"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("◆ first")), "{rows:?}");
+        assert!(rows.last().unwrap().contains("◆ second"), "{rows:?}");
     }
 }
 

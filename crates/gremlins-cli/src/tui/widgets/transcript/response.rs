@@ -3,6 +3,7 @@ pub(super) struct ResponseStream {
     accumulator: String,
     dirty: bool,
     literal: bool,
+    /// Rendered response content already emitted to scrollback; excludes layout gaps.
     drained_lines: usize,
 }
 
