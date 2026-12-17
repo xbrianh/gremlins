@@ -1827,7 +1827,6 @@ mod tests {
     #[tokio::test]
     async fn markdown_caller_namespace_crosses_two_recipes_and_parallel_snapshot() {
         let forward = r#"---
-flatten-into-parent: true
 required-options[]: ns
 ---
 # @use worker
@@ -1836,7 +1835,6 @@ options.ns: {{options.ns}}
 ```
 "#;
         let worker = r#"---
-flatten-into-parent: true
 required-options[]: ns
 ---
 # @sequence inner
@@ -1893,9 +1891,8 @@ outputs.seed: artifact://drag/{loop_iter}/seed
 ```run
 printf '%s' "{seed}" > {seed}
 ```
-## @use inner
+## @use forward
 ```config
-definition: forward
 options.ns: drag/{loop_iter}/
 ```
 ## @exec after

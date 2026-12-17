@@ -2,9 +2,7 @@
 required-prompt: true
 ---
 
-# @sequence complexity-review
-
-## @exec collect
+# @exec collect
 
 ```config
 inputs.base_sha: content("artifact://base_sha")
@@ -19,7 +17,7 @@ timeout: 500
 cargo_modules_report "{base_sha}" "artifact://{{options.artifact_ns | default("")}}complexity-report.md" "{report}" "{tree}" "{dot}" "{adjacency}"
 ```
 
-## @agent review
+# @agent review
 
 ```config
 inputs.plan: content("artifact://{{options.artifact_ns | default("")}}plan.md")

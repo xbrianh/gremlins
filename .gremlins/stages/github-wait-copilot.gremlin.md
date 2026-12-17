@@ -6,11 +6,7 @@ Status file is only written when Copilot posts a non-PENDING review.
 The loop polls until that happens (or max_iterations exhausted).
 Only use in definition positions where HEAD does not move between poll iterations.
 
-# @use
-
-```config
-definition: github-discover-repo
-```
+# @use github-discover-repo
 
 # @sequence github-wait-copilot
 

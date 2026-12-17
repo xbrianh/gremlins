@@ -2,11 +2,7 @@
 
 ---
 
-# @use
-
-```config
-definition: github-discover-repo
-```
+# @use github-discover-repo
 
 # @exec github-request-copilot-review
 

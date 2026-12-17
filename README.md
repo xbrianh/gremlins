@@ -423,9 +423,9 @@ before the first marker becomes documentation that no model sees.
 The part before `.gremlin.md` is the definition name. Discovery searches the
 selected overlay before the project's `.gremlins/`; other files in those
 locations are not definitions. Agents see each pipeline as `name — description`.
-`@use` resolves recipes under `stages/`; `@include` resolves pipelines and
-splices their stages into the current tree. Neither falls back to the other
-registry. A definition can also be launched by path.
+`@use` resolves recipes under `stages/` and splices their stages into the
+current tree. It does not resolve pipelines or fall back to built-in stage
+kinds. A definition can also be launched by path.
 
 `gremlins bundle` prints expanded JSON, and a run stores that expanded snapshot
 as `definition.json`. A `.json` file can also be launched by path; expanded JSON
@@ -471,8 +471,10 @@ names may use either naming style.
 
 An unindented heading such as `# @agent review` opens a stage. Composite
 children use headings exactly one level deeper, up to level four. Stage names
-are optional except on `include`, cannot contain dots, and must not duplicate
-an authored sibling name. Unnamed stages receive their kind as a name; after
+are optional, cannot contain dots, and must be unique among authored sibling
+stages. The required word after `@use` selects a recipe, not a stage name:
+repeated calls and calls beside a same-named stage are allowed.
+Unnamed stages receive their kind as a name; after
 recipe expansion, remaining sibling collisions gain `-2`, `-3`, and so on.
 Give important stages explicit names to keep their paths recognizable.
 
@@ -482,8 +484,7 @@ Give important stages explicit names to keep their paths recognizable.
 | `exec` | Run shell commands | `inputs.*`, `outputs.*`, `options.*`, `timeout`, `skip-if-exists` |
 | `sequence` | Run children in order, optionally repeatedly | `max-iterations`, `interval`, `skip-if-exists` |
 | `parallel` | Run children concurrently | `max-concurrent`, `cancel-on-error`, `error-policy`, `skip-if-exists` |
-| `use` | Invoke a recipe | `definition`, `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `skip-if-exists` on wrapped recipes |
-| `include` | Splice another pipeline's stages | No config or body |
+| `use` | Splice a recipe named by the heading | `prompt-files[]`, `options.*`, `skip-if-exists` only for exactly one expanded stage |
 
 Stages and recipe calls also accept `model` and `task-models.<task>` overrides.
 The optional `config` fence must be the first nonblank content after a marker.
@@ -556,17 +557,26 @@ its results. Fork receives `{child_key}`, `{child_name}`, `{child_id}`,
 `{parent_id}` and `{group_name}`, plus `GREMLIN_WORKDIR` and
 `GREMLIN_FORK_WORKDIR`. Join receives no substitution placeholders.
 `cancel-on-error` controls sibling cancellation, and `error-policy` controls
-whether a failing child fails the group. Included pipelines with several stages
-are wrapped in a sequence when included under a parallel block.
+whether a failing child fails the group. A recipe with several expanded stages
+becomes one sequence child when called directly under a parallel block.
 
 ### Reusable stages
 
 A recipe is `.gremlins/stages/<name>.gremlin.md` with a header and a stage tree.
-It cannot contain bootstrap or land. `# @use review-change` selects the recipe;
-a call with a different name uses `definition: review-change` in its config.
-`required-options[]` and `required-prompt` declare caller requirements. By default,
-a recipe expands into a wrapping sequence. `flatten-into-parent: true` inserts
-its stages directly; wrapping-sequence settings cannot be used when flattening.
+It cannot contain bootstrap or land. `# @use review-change` selects that recipe;
+the heading must name it. `required-options[]` and `required-prompt` declare
+caller requirements. Expansion inserts the recipe's stages directly, preserving
+their names. To give the call a named scope, loop, or whole-call skip guard,
+write an explicit sequence around it. Recipe headers accept only `name`,
+`description`, `metadata.*`, `required-prompt`, and `required-options[]`, not
+`model`, `task-models`, or sequence settings. A call-site `skip-if-exists`
+requires exactly one expanded stage and replaces that stage's guard. Call-site `model`
+and `task-models` are independent defaults: each applies to every expanded
+top-level stage that does not already set that field. Under parallel, a
+multi-stage call is kept together as one sequence child named after the recipe;
+a single-stage call inserts that stage as it is. Repeated calls and generated
+groups use the usual `-2`, `-3` collision suffixes, without renaming stages in
+the recipe.
 
 Recipe text uses `{{options.name}}` for caller options, with optional defaults
 such as `{{options.limit | default(3)}}`. Only recipe-authored config, commands

@@ -34,11 +34,10 @@ export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 
 ```
 
-# @use plan
+# @use plan-gh
 
 ```config
 # placeholders: plan, base_ref, instructions
-definition: plan-gh
 prompt-files[]: style_guide.md
 ```
 
@@ -119,23 +118,13 @@ options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: make -j8 test
 ```
 
-# @use open-pr
+# @sequence open-pr
 
-```config
-definition: github-open-pr
-```
+## @use github-open-pr
 
-# @use request-copilot-review
+# @use github-request-copilot-review
 
-```config
-definition: github-request-copilot-review
-```
-
-# @use wait-for-copilot
-
-```config
-definition: github-wait-copilot
-```
+# @use github-wait-copilot
 
 # @exec gather-github-review-content
 
@@ -159,24 +148,18 @@ prompt-files[]: dev-env-howto.md
 prompt-files[]: github_address_pull_request_reviews.md
 ```
 
-# @use verify-github-review-fixes
+# @use check-and-fix
 
 ```config
-definition: check-and-fix
 options.cmds[]: make -j8 check
 options.cmds[]: make -j8 test
 ```
 
-# @use push-review-fixes
+# @use github-push-to-pr-branch
+
+# @use github-wait-ci
 
 ```config
-definition: github-push-to-pr-branch
-```
-
-# @use wait-for-ci
-
-```config
-definition: github-wait-ci
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 ```

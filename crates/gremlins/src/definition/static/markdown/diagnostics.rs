@@ -139,12 +139,12 @@ pub(in crate::definition::r#static) fn check(
                 .map(str::to_owned)
                 .collect();
             for object in [
-                stage.value["options"].as_object(),
-                stage.value["interpolation"]["inputs"].as_object(),
-                stage.value["interpolation"]["outputs"].as_object(),
+                &stage.value["options"],
+                &stage.value["interpolation"]["inputs"],
+                &stage.value["interpolation"]["outputs"],
             ]
             .into_iter()
-            .flatten()
+            .filter_map(Value::as_object)
             {
                 names.extend(
                     object

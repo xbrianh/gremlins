@@ -1,5 +1,4 @@
 ---
-flatten-into-parent: true
 required-options[]: verify_cmds
 ---
 
@@ -92,11 +91,10 @@ outputs.approved?: artifact://{loop_iter}/implementation-approved
 case "$(head -n 1 "{verdict}")" in COMPLETE) touch "{approved}" ;; RETRY) tail -n +2 "{verdict}" > "{retry_plan}" && grep -q "[^[:space:]]" "{retry_plan}" || { echo "RETRY requires a nonempty gap-closing plan" >&2; exit 1; } ;; *) echo "Invalid implementation verdict; expected COMPLETE or RETRY" >&2; exit 1 ;; esac
 ```
 
-# @use verify-implementation
+# @use check-and-fix
 
 ```config
 # ── verify implementation ────────────────────────────────────────
-definition: check-and-fix
 options.cmds[]: {{options.verify_cmds}}
 ```
 
@@ -306,11 +304,10 @@ The diff under review:
 
 After addressing the findings, write a concise summary of every fix made to `{address_summary}`. Include the file, line, issue category, and what was changed for each fix.
 
-# @use verify-address-fixes
+# @use check-and-fix
 
 ```config
 # ── verify address fixes ─────────────────────────────────────────
-definition: check-and-fix
 options.cmds[]: {{options.verify_cmds}}
 ```
 

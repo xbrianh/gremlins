@@ -69,8 +69,11 @@ fn tilde_in_sequence_name_is_only_rejected_for_repeating_sequences() {
 #[test]
 fn earlier_pass_warnings_match_the_callers_loop_through_nested_recipes() {
     let project = Project::new();
-    project.write("stages/forward.gremlin.md", "---\nflatten-into-parent: true\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n");
-    project.write("stages/writer.gremlin.md", "---\nmax-iterations: 3\n---\n# @exec write\n```config\noutputs.verdict: {{options.destination}}\n```\n```run\necho yes > {verdict}\n```\n");
+    project.write(
+        "stages/forward.gremlin.md",
+        "---\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n",
+    );
+    project.write("stages/writer.gremlin.md", "---\n---\n# @sequence writer\n```config\nmax-iterations: 3\n```\n## @exec write\n```config\noutputs.verdict: {{options.destination}}\n```\n```run\necho yes > {verdict}\n```\n");
     let warnings = project.check("# @sequence outer\n```config\nmax-iterations: 4\n```\n## @use forward\n```config\noptions.destination: artifact://{loop_iter}/read.md\n```\n## @agent read\n```config\ninputs.previous: content(\"artifact://{loop_iter - 1}/{name}.md\")?\ninputs.missing: content(\"artifact://{loop_iter - 1}/missing.md\")?\n```\nRead {previous} and {missing}.\n").unwrap();
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("input \"missing\""), "{warnings:?}");

@@ -41,6 +41,18 @@ Markdown fits because prompts and commands make up most of a definition:
 readers can write them without quoting or escaping, while headings expose the
 stage structure.
 
+Reusable recipes are compile-time composition: `# @use recipe-name` resolves
+only the stages registry and inserts the recipe's stages without renaming them
+or adding a scope. Named scopes and repeated groups use explicit sequences.
+A multi-stage call directly under parallel is kept together as one sequence
+child named for the recipe. A call-site skip guard requires exactly one
+expanded stage; whole-call guards belong on an explicit sequence. Recipe
+headers accept only `name`, `description`, `metadata.*`, `required-prompt`, and
+`required-options[]`, not `model`, `task-models`, or sequence controls. Call-site
+`model` and `task-models` are independent defaults, each applied only when an
+expanded top-level stage does not already set that field. Sequence controls
+belong on stages. Expanded snapshots freeze the resulting tree for resume.
+
 A typical definition looks like this:
 
 ```markdown

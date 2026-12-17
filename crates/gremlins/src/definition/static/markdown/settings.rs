@@ -39,21 +39,12 @@ const HEADER: &[(&str, Type)] = &[
 ];
 const RECIPE_HEADER: &[(&str, Type)] = &[
     ("metadata.*", Type::String),
-    ("flatten-into-parent", Type::Boolean),
-    ("max-iterations", Type::Integer),
-    ("interval", Type::Number),
-    ("skip-if-exists", Type::String),
     ("name", Type::String),
     ("description", Type::String),
     ("required-prompt", Type::Boolean),
     ("required-options[]", Type::String),
-    ("model", Type::String),
-    ("task-models.*", Type::String),
 ];
 const USE: &[(&str, Type)] = &[
-    ("definition", Type::String),
-    ("inputs.*", Type::String),
-    ("outputs.*", Type::String),
     ("skip-if-exists", Type::String),
     ("model", Type::String),
     ("task-models.*", Type::String),

@@ -102,7 +102,8 @@ recipe-only keys in pipelines, are errors.
 
 An unindented ATX heading `# @kind name` opens a block outside fences. Kinds are
 lowercase; names are single words without dots. Names are optional except on
-`include`. Two authored siblings cannot have the same name.
+`use`, where the name selects the recipe. Two authored stage siblings cannot
+have the same name.
 
 | Kind | Meaning |
 |---|---|
@@ -110,22 +111,22 @@ lowercase; names are single words without dots. Names are optional except on
 | `exec` | Shell stage; commands are `run` fences |
 | `sequence` | Ordered children, optionally repeated |
 | `parallel` | Concurrent children, with optional `fork` and `join` fences before children |
-| `use` | Recipe call: `# @use check` selects recipe `check`; use `definition` to select a different recipe or name an otherwise unnamed call |
-| `include` | Splice the named pipeline's stages; no config or body; multiple included stages under parallel become one sequence |
+| `use` | Recipe call: `# @use check` selects recipe `check` and inserts its stages |
 | `bootstrap`, `land` | Root-only, unnamed, unique setup/landing blocks, not executable stages |
 
 Root blocks are level 1, children exactly one level deeper than their composite
 parent. Leaves cannot have children, and a parallel stage cannot directly contain
 another parallel stage. Maximum depth is four; put deeper structure
-in a recipe, whose tree restarts at level 1. `use` resolves only recipes and
-`include` only pipelines; neither falls back to a kind or the other registry.
+in a recipe, whose tree restarts at level 1. `use` resolves only recipes,
+never pipelines or built-in stage kinds.
 
-After expansion, an unnamed stage takes its kind as its name. A wrapped recipe
-uses the call name, or recipe name if unnamed. A flattened recipe's first stage
-uses the call name if supplied; other stages keep their recipe names. Remaining
-sibling collisions gain `-2`, `-3`, etc., in declaration order. Snapshot names
-are frozen for resume. Name important stages so inserting unnamed siblings does
-not change their paths in later runs.
+After expansion, an unnamed stage takes its kind as its name. Recipe stages
+keep their authored names; the call does not rename the first stage. Remaining
+sibling collisions gain `-2`, `-3`, etc., in declaration order. A multi-stage
+recipe called directly under parallel becomes one sequence child named after
+the recipe. Elsewhere expansion adds no wrapper. Write an explicit sequence
+for a named scope or whole-call control settings. Snapshot names are frozen
+for resume. Name important stages to keep paths stable in later runs.
 
 Mistyped markers are errors, including indented `@` headings, unknown or
 capitalized kinds, names with spaces, and headings that lose `@` but still look
@@ -141,15 +142,14 @@ a config key. There are no special inputs, outputs or options headings.
 
 | Key | Allowed on | Meaning |
 |---|---|---|
-| `definition` | `use` | Recipe name; required if call heading is unnamed |
 | `prompt-files[]` | `agent`, `use` | Ordered files relative to `.gremlins/prompts/` |
 | `model`, `task-models.<task>` | stages, `use` | Model overrides; land accepts `model` only |
-| `inputs.<name>`, `outputs.<name>` | `agent`, `exec`, `use`, `land` | Named bindings |
+| `inputs.<name>`, `outputs.<name>` | `agent`, `exec`, `land` | Named bindings |
 | `options.<name>` | `agent`, `exec`, `use` | Recipe arguments on calls, `{name}` text elsewhere; lists use `[]` |
 | `idle-timeout`, `done-check`, `capture-events` | `agent` | Idle seconds, completion-check command, event capture |
 | `timeout` | `exec`, `land` | Timeout seconds |
 | `max-iterations`, `interval` | `sequence` | Pass limit (default 1), delay seconds |
-| `skip-if-exists` | `agent`, `exec`, `sequence`, `parallel`, wrapped `use` | Skip the stage if this artifact URI already exists; repeating sequences check before and after each pass |
+| `skip-if-exists` | `agent`, `exec`, `sequence`, `parallel`, single-expanded-stage `use` | Skip the stage if this artifact URI already exists; repeating sequences check before and after each pass |
 | `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
 
 Built-in settings are direct keys, not `options.timeout` or
@@ -252,19 +252,27 @@ during cleanup, including removal and cleanup after successful CLI landing.
 ## Reusable stages and substitution
 
 Recipes always contain a stage tree and cannot contain bootstrap or land.
-Bindings belong on stages or the call, not in the recipe header.
+Artifact bindings belong on stages.
+
+Only the following keys are accepted in recipe headers; `model` and
+`task-models` are not accepted.
 
 | Recipe header key | Meaning |
 |---|---|
-| `name`, `description`, `metadata.<key>` | As for pipelines, but description is optional |
+| `name`, `description`, `metadata.*` | As for pipelines, but description is optional |
 | `required-options[]`, `required-prompt` | Caller requirements checked at the call site |
-| `flatten-into-parent` | Insert stages directly, rather than wrapping in a sequence |
-| `model`, `task-models.<task>`, `max-iterations`, `interval`, `skip-if-exists` | Wrapper settings; invalid when flattening |
 
-Without flattening, even a single-stage recipe becomes a sequence. Call-site
-model, task models and skip guard override wrapper settings. When flattened,
-call-site model/task models apply only to the first stage, and call-site
-inputs/outputs are available as `{{options.<name>}}`.
+Recipes insert their stages directly, preserving stage names. Recipe headers
+contain no sequence controls: put `max-iterations`, `interval` and
+`skip-if-exists` on an explicit sequence when they must govern the whole call.
+A call-site skip guard requires exactly one expanded stage and replaces that stage's guard.
+Call-site `model` and `task-models` are independent defaults: each applies to
+an expanded top-level stage only if that stage does not already set that field.
+An explicit stage `task-models` map takes precedence as a whole, not per entry.
+Multi-stage calls directly under parallel stay together as one sequence child
+named for the recipe. A single-stage call inserts that stage unchanged.
+Call-site `options.*` supply recipe substitutions; `prompt-files[]` and the
+prompt body supply the entries forwarded by `{{prompt}}`.
 
 `{{options.x}}`, optionally `{{options.x | default(7)}}`, substitutes only in
 recipe-authored config, commands and inline bodies (including verbatim bodies).

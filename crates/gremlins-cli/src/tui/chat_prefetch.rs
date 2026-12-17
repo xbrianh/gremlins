@@ -423,26 +423,26 @@ mod tests {
     }
 
     #[test]
-    fn mentioned_definition_expands_flattened_recipe_even_when_disabled() {
+    fn mentioned_definition_inlines_recipe_even_when_disabled() {
         let sandbox = SandboxGuard::new();
         let project = sandbox.path().join("project");
         let overlay = project.join(".gremlins");
         std::fs::create_dir_all(overlay.join("stages")).unwrap();
         std::fs::write(
             overlay.join("local.gremlin.md"),
-            "---\ndescription: Local work\ndisable-model-invocation: true\n---\n# @use verify\n```config\ndefinition: check\n```\n# @exec finish\n```run\necho done\n```\n",
+            "---\ndescription: Local work\ndisable-model-invocation: true\n---\n# @use check\n# @exec finish\n```run\necho done\n```\n",
         )
         .unwrap();
         std::fs::write(
             overlay.join("stages/check.gremlin.md"),
-            "---\ndescription: Check work\nflatten-into-parent: true\n---\n# @exec format\n```run\necho format\n```\n# @exec test\n```run\necho test\n```\n",
+            "---\ndescription: Check work\n---\n# @exec format\n```run\necho format\n```\n# @exec test\n```run\necho test\n```\n",
         )
         .unwrap();
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         assert_eq!(
             prefetch_context("please run local", project.to_str().unwrap(), deadline),
-            "## Pre-fetched context\n\n### Definitions\nlocal: verify → test → finish\n"
+            "## Pre-fetched context\n\n### Definitions\nlocal: format → test → finish\n"
         );
     }
 

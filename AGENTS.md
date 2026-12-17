@@ -25,7 +25,7 @@ crates/
 .gremlins/                   Project-overlay Markdown pipeline definitions (`*.gremlin.md`, project-scoped)
   bin/                      Shell scripts used by pipelines
   prompts/                  Bundled prompt templates
-  stages/                   Custom Markdown stage definitions (`*.gremlin.md`)
+  stages/                   Reusable Markdown recipes (`*.gremlin.md`)
 plans/                       Design notes, in-flights plan documents, per-feature sketches
 DESIGN.md                    System design
 README.md                   Dev install + CLI usage
@@ -55,7 +55,7 @@ The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || npr
 These values are persisted to `state.json` and read by other writers (the fleet manager, the launcher). Renaming any of them silently breaks cross-process consumers.
 
 - **Bail classes** (`state.json.bail_class`): `reviewer_requested_changes`, `security`, `secrets`, `other`. These are convention tokens parsed by the agent stage from the `BAIL: <class>: <detail>` marker (see `crates/gremlins/src/executor/AGENTS.md`).
-- **Stage names** (`state.json.stage`): `gremlins validate <name>` prints the current expanded stage tree, including recipe and include expansion and collision suffixes. For an existing run, its `definition.json` snapshot records the concrete names used by that run.
+- **Stage names** (`state.json.stage`): `gremlins validate <name>` prints the current expanded stage tree, including recipe expansion and collision suffixes. For an existing run, its `definition.json` snapshot records the concrete names used by that run.
 
 ## Where to look for…
 
@@ -68,6 +68,19 @@ These values are persisted to `state.json` and read by other writers (the fleet 
 | Add a new pipeline | Markdown `.gremlin.md` definitions in `.gremlins/` |
 | Find the design backlog | `plans/` (rough notes, not authoritative) |
 | Find open work | GitHub issues, `gh issue list --repo xbrianh/gremlins` |
+
+## Recipe composition
+
+`# @use recipe-name` selects only `.gremlins/stages/recipe-name.gremlin.md`.
+Recipes splice their stages into the parent without renaming them. Use an
+explicit sequence for a named scope, loop controls, or a whole-call skip guard.
+A multi-stage recipe directly under parallel becomes one sequence child.
+Call-site skip guards require exactly one expanded stage. Recipe headers accept
+only `name`, `description`, `metadata.*`, `required-prompt`, and
+`required-options[]`, not `model`, `task-models`, or sequence controls. Call-site
+`model` and `task-models` are independent defaults, each applied only when an
+expanded top-level stage does not already set that field. See
+`crates/gremlins/src/clients/mischief_dsl.md` for the authoring reference.
 
 ## State and bail bookkeeping
 

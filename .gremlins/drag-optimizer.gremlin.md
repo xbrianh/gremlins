@@ -273,7 +273,7 @@ exp(p·(1−maint)) amplifies the sum of module drags within that
 package; low maintainability can increase effective drag by up to
 exp(p). Improving any of the ten dimensions — extracting duplicated
 logic into shared helpers, isolating changes to fewer files,
-tightening cross-module interfaces, flattening deep transitive
+tightening cross-module interfaces, shortening deep transitive
 chains, reducing public API surface, or sealing abstraction
 boundaries — raises maint_score and shrinks the package multiplier.
 

@@ -265,7 +265,7 @@ exp(p·(1−maint)) amplifies the sum of module drags within that
 package; low maintainability can increase effective drag by up to
 exp(p). Improving any of the ten dimensions — extracting duplicated
 logic into shared helpers, isolating changes to fewer files,
-tightening cross-module interfaces, flattening deep transitive
+tightening cross-module interfaces, shortening deep transitive
 chains, reducing public API surface, or sealing abstraction
 boundaries — raises maint_score and shrinks the package multiplier.
 
@@ -383,10 +383,9 @@ skip-if-exists: artifact://drag/skip.txt
 Skipped (implement + re-measure) when drag-plan decides no refactor
 is warranted. drag-combine-diff still runs: commit-message needs it.
 
-## @use drag-implement-and-qa
+## @use implement-and-qa
 
 ```config
-definition: implement-and-qa
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: make -j8 test
 options.diff_base: artifact://drag/drag_base_sha.txt

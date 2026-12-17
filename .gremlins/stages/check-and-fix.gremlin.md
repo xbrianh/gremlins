@@ -1,5 +1,4 @@
 ---
-flatten-into-parent: true
 required-options[]: cmds
 ---
 

@@ -75,8 +75,9 @@ mod tests {
         .unwrap();
         fs::write(
             overlay.join("stages/review.gremlin.md"),
-            "---\nflatten-into-parent: true\n---\n# @agent review\n```config\nprompt-files[]: review.md\n```\n",
-        ).unwrap();
+            "---\n---\n# @agent review\n```config\nprompt-files[]: review.md\n```\n",
+        )
+        .unwrap();
         let path = overlay.join("demo.gremlin.md");
         fs::write(
             &path,
