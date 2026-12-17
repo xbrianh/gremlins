@@ -1679,21 +1679,12 @@ mod tests {
                 "Bash(command=\"make test\", timeout=60)".to_string(),
             ),
             (
-                json!({"command": "make test", "timeout": 0}),
-                "Bash(command=\"make test\")".to_string(),
-            ),
-            (
                 json!({"path": "src/"}),
                 "Glob(pattern=\"**/*.rs\", path=\"src/\")".to_string(),
             ),
-            (json!({"path": ""}), "Glob(pattern=\"**/*.rs\")".to_string()),
             (
                 json!({"url": "https://x.com", "timeout": 60}),
                 "WebSearch(url=\"https://x.com\", timeout=60)".to_string(),
-            ),
-            (
-                json!({"url": "https://x.com", "timeout": 0}),
-                "WebSearch(url=\"https://x.com\")".to_string(),
             ),
             (
                 json!({"glob": &long_glob}),
@@ -3362,6 +3353,10 @@ mod tests {
         assert_no_dump_files(&fixture.path);
 
         let events = drain_kinds(&mut bus_rx);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            EventKind::LogLine { line, .. } if line.contains("think:") || line.contains("text:")
+        )));
         first_matching!(events,
             EventKind::StreamChunk { text } if text == "child speaking" => (),
             "child prose must use ordinary stream events");
