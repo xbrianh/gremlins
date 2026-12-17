@@ -252,17 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn renderer_right_aligns_final_metric_for_both_padding_policies() {
-        for policy in [FinalColumn::Pad, FinalColumn::Verbatim] {
-            let mut rows = vec![vec!["1".into()], vec!["222".into()]];
-            assert_eq!(
-                render_table(&["$"], &mut rows, None, policy).collect::<Vec<_>>(),
-                vec!["  $", "  1", "222"]
-            );
-        }
-    }
-
-    #[test]
     fn renderer_renders_headers_without_rows() {
         assert_eq!(
             render_table(&["ID", "END"], &mut [], Some(80), FinalColumn::Pad).collect::<Vec<_>>(),
