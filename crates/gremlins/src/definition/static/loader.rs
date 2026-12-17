@@ -200,28 +200,28 @@ fn extract_artifact_uris(raw: &str) -> Vec<(String, bool)> {
 /// Validate that every artifact:// URI consumed via interpolation has been
 /// produced by a prior stage's outputs or by bootstrap.
 ///
-/// Bootstrap-produced URIs come from `bind` and `cli_out` values.
+/// Bootstrap-produced URIs come from `bind` and `outputs` values.
 #[cfg(test)]
 pub(crate) fn check_unresolved_consumers(
     stages: &[StageNode],
     bind: &HashMap<String, String>,
-    cli_out: &HashMap<String, String>,
+    outputs: &HashMap<String, String>,
 ) -> Result<(), StageError> {
-    check_unresolved_consumers_with_inputs(stages, bind, cli_out, &[])
+    check_unresolved_consumers_with_inputs(stages, bind, outputs, &[])
 }
 
 pub(crate) fn check_unresolved_consumers_with_inputs(
     stages: &[StageNode],
     bind: &HashMap<String, String>,
-    cli_out: &HashMap<String, String>,
+    outputs: &HashMap<String, String>,
     inherited_inputs: &[String],
 ) -> Result<(), StageError> {
     let mut produced: HashSet<String> = inherited_inputs.iter().cloned().collect();
 
     produced.extend(bind.values().cloned());
 
-    // cli_out values are artifact URIs
-    for uri in cli_out.values() {
+    // outputs values are artifact URIs
+    for uri in outputs.values() {
         if uri.starts_with("artifact://") {
             produced.insert(uri.clone());
         }
@@ -918,8 +918,8 @@ mod tests {
     }
 
     #[test]
-    fn test_unresolved_cli_out_produces() {
-        let cli_out = HashMap::from([("plan".to_string(), "artifact://plan.md".to_string())]);
+    fn test_unresolved_outputs_produces() {
+        let outputs = HashMap::from([("plan".to_string(), "artifact://plan.md".to_string())]);
         let stages = vec![stage_with_interp(
             "consumer",
             "agent",
@@ -928,7 +928,7 @@ mod tests {
                 r#"content("artifact://plan.md")"#.to_string(),
             )]),
         )];
-        check_unresolved_consumers(&stages, &HashMap::new(), &cli_out).unwrap();
+        check_unresolved_consumers(&stages, &HashMap::new(), &outputs).unwrap();
     }
 
     #[test]

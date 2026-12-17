@@ -682,12 +682,12 @@ fn bootstrap_to_json(bootstrap: &Bootstrap) -> Value {
         m.insert("cmds".to_string(), Value::Array(cmds));
     }
 
-    if !bootstrap.cli_out.is_empty() {
-        let mut cli = Map::new();
-        for (k, v) in &bootstrap.cli_out {
-            cli.insert(k.clone(), Value::String(v.clone()));
+    if !bootstrap.outputs.is_empty() {
+        let mut outputs = Map::new();
+        for (k, v) in &bootstrap.outputs {
+            outputs.insert(k.clone(), Value::String(v.clone()));
         }
-        m.insert("cli_out".to_string(), Value::Object(cli));
+        m.insert("outputs".to_string(), Value::Object(outputs));
     }
 
     if !bootstrap.bind.is_empty() {

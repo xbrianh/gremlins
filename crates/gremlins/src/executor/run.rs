@@ -619,7 +619,7 @@ impl Gremlin {
             || (!is_fork
                 && (!bootstrap.bind.is_empty()
                     || !bootstrap.launch_cmds.is_empty()
-                    || !bootstrap.cli_out.is_empty()));
+                    || !bootstrap.outputs.is_empty()));
         if self.workdir.is_some()
             && resume_from.is_none()
             && self.resume_cursor.is_none()

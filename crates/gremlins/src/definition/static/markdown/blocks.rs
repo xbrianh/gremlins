@@ -424,14 +424,6 @@ fn validate_fence(
             "a config fence must be first in its block",
         ));
     }
-    if label == "config" && kind == "bootstrap" {
-        return Err(error(
-            path,
-            *line,
-            stage,
-            "bootstrap does not accept a config fence",
-        ));
-    }
     if label == "config" && stage.is_empty() {
         return Err(error(
             path,

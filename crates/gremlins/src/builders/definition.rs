@@ -38,7 +38,7 @@ pub struct BootstrapBuilder {
     source: HashMap<String, InputSource>,
     launch_cmds: Vec<String>,
     cmds: Vec<String>,
-    cli_out: HashMap<String, String>,
+    outputs: HashMap<String, String>,
     bind: HashMap<String, String>,
     env: String,
 }
@@ -73,15 +73,15 @@ impl BootstrapBuilder {
         self
     }
 
-    /// Add a CLI output binding.
-    pub fn cli_out(mut self, key: impl Into<String>, uri: impl Into<String>) -> Self {
-        self.cli_out.insert(key.into(), uri.into());
+    /// Declare a bootstrap output.
+    pub fn outputs(mut self, key: impl Into<String>, uri: impl Into<String>) -> Self {
+        self.outputs.insert(key.into(), uri.into());
         self
     }
 
-    /// Replace all CLI outputs.
-    pub fn cli_out_map(mut self, map: HashMap<String, String>) -> Self {
-        self.cli_out = map;
+    /// Replace all bootstrap outputs.
+    pub fn outputs_map(mut self, map: HashMap<String, String>) -> Self {
+        self.outputs = map;
         self
     }
 
@@ -132,7 +132,7 @@ impl BootstrapBuilder {
             source,
             launch_cmds: self.launch_cmds,
             cmds: self.cmds,
-            cli_out: self.cli_out,
+            outputs: self.outputs,
             bind: self.bind,
             env: self.env,
         }
@@ -508,6 +508,33 @@ impl DefinitionBuilder {
             .unwrap_or_default()
             .into_iter()
             .collect();
+        let normalized_sources: HashMap<_, _> = declared_sources
+            .iter()
+            .map(|name| (name.replace('-', "_"), name))
+            .collect();
+        let mut outputs: Vec<_> = self.bootstrap.outputs.keys().collect();
+        outputs.sort();
+        let mut output_tokens = HashMap::new();
+        for output in outputs {
+            let token = output.strip_suffix('?').unwrap_or(output).replace('-', "_");
+            let error = |msg| StageError {
+                path: Some(format!("bootstrap.outputs.{output}")),
+                error: SchemaError::Stage {
+                    name: name.clone(),
+                    msg,
+                },
+            };
+            if let Some(argument) = normalized_sources.get(&token) {
+                return Err(error(format!(
+                    "bootstrap output {output:?} shares a name with argument {argument:?}"
+                )));
+            }
+            if let Some(previous) = output_tokens.insert(token, output) {
+                return Err(error(format!(
+                    "bootstrap output {output:?} shares a launch token with output {previous:?}"
+                )));
+            }
+        }
         let mut bindings: Vec<_> = self.bootstrap.bind.iter().collect();
         bindings.sort_by_key(|(argument, _)| *argument);
         let mut bound_uris = HashMap::new();
@@ -571,11 +598,11 @@ impl DefinitionBuilder {
             nodes.push(land.to_stage_node());
         }
 
-        loader::check_duplicate_producers(&nodes, &self.bootstrap.cli_out)?;
+        loader::check_duplicate_producers(&nodes, &self.bootstrap.outputs)?;
         loader::check_unresolved_consumers_with_inputs(
             &nodes,
             &self.bootstrap.bind,
-            &self.bootstrap.cli_out,
+            &self.bootstrap.outputs,
             &self.inherited_artifact_inputs,
         )?;
 

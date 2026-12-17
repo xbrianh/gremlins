@@ -157,7 +157,7 @@ impl GremlinDefinition for ChatDefinition {
         static EMPTY: LazyLock<Bootstrap> = LazyLock::new(|| Bootstrap {
             cmds: Vec::new(),
             launch_cmds: Vec::new(),
-            cli_out: std::collections::HashMap::new(),
+            outputs: std::collections::HashMap::new(),
             bind: std::collections::HashMap::new(),
             env: String::new(),
             source: None,

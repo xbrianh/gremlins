@@ -449,7 +449,6 @@ keys include:
   least one argument must be supplied.
 - `bind.<argument>`: bind a declared launch argument to an artifact, for example
   `bind.plan: artifact://plan.md` after `arguments.plan: filepath?`.
-- `cli-out.<name>`: artifacts produced by bootstrap commands.
 - `disable-model-invocation: true`: hide the pipeline from agents' list without
   preventing people from launching it.
 - `license`, `compatibility` and `metadata.<key>`: descriptive information for
@@ -526,8 +525,9 @@ passes. See the reference for nested-loop binding and validation warnings.
 ### Bootstrap and land
 
 Root-only `# @bootstrap` and `# @land` blocks are optional, unnamed and unique.
-They are not stages. Bootstrap takes no config: launch arguments and outputs
-are declared in the header, alongside `bind.<argument>` artifact bindings.
+They are not stages. Bootstrap accepts a `config` fence containing only
+`outputs.<name>: <artifact URI>` declarations. Launch arguments,
+`require-one-of[]` and `bind.<argument>` artifact bindings stay in the header.
 It accepts shell-only `launch` fences, run once at launch to check out the
 project or perform other setup; `cmds` fences, run in the worktree at
 launch and again for each parallel child; and at most one `env` fence for exports. For
@@ -536,11 +536,34 @@ example, this is a bootstrap block fragment:
 ````markdown
 # @bootstrap
 
+```config
+outputs.base_sha: artifact://base_sha
+outputs.report?: artifact://report.txt
+```
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
+```
+
 ```env
 export CARGO_INCREMENTAL=0
 export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 ```
 ````
+
+In `launch`, `{base_sha}` is the absolute output path, shell-quoted just like
+an argument value; do not add quotes around the token. Its parent directory
+exists before the command runs. Hyphens and underscores in binding names are
+equivalent, so `outputs.base-sha` also supplies `{base_sha}`. An output name
+cannot repeat a declared argument name under that normalization; definitions
+with a conflict fail to load.
+
+Outputs are registered after `launch` and `cmds`, only in the worktree where
+`launch` runs, not in parallel children. A missing required output fails
+bootstrap and names the output. A trailing `?` makes an output optional:
+`outputs.report?` supplies `{report}`, and is left unregistered if no file is
+written. Declarations do not write files themselves. `cmds` and `env` fences
+receive no argument or output-token substitution.
 
 Land accepts `inputs.*`, `outputs.*`, `model` and `timeout` in config, `run`
 fences for landing commands, and `clean` fences for cleanup. `gremlins land`

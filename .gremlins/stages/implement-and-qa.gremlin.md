@@ -14,11 +14,11 @@ artifact names consumed by downstream stages.
 # @sequence implement-until-approved
 
 ```config
+# implement
 max-iterations: 11
 skip-if-exists: artifact://{loop_iter}/implementation-approved
 ```
 
-── implement ────────────────────────────────────────────────────
 One initial attempt plus up to five retries; only approval enters QA.
 
 ## @use implement
@@ -93,14 +93,14 @@ case "$(head -n 1 "{verdict}")" in COMPLETE) touch "{approved}" ;; RETRY) tail -
 # @use check-and-fix
 
 ```config
-# ── verify implementation ────────────────────────────────────────
+# verify implementation
 options.cmds[]: {{options.verify_cmds}}
 ```
 
 # @exec compute-diff
 
 ```config
-# ── compute diff ─────────────────────────────────────────────────
+# compute diff
 inputs.diff_base: content("{{options.diff_base}}")
 outputs.diff: artifact://{{options.artifact_ns}}diff.txt
 ```
@@ -110,8 +110,6 @@ git diff {diff_base}...HEAD > {diff}
 ```
 
 # @parallel reviews
-
-── parallel reviews ─────────────────────────────────────────────
 
 ```fork
 git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
@@ -249,7 +247,7 @@ or cargo-modules commands. Reading relevant source files is allowed.**
 # @agent address
 
 ```config
-# ── address review feedback ──────────────────────────────────────
+# address review feedback
 inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
 inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
 inputs.review_one: content("artifact://{{options.artifact_ns}}review-one.md")
@@ -306,7 +304,7 @@ After addressing the findings, write a concise summary of every fix made to `{ad
 # @use check-and-fix
 
 ```config
-# ── verify address fixes ─────────────────────────────────────────
+# verify address fixes
 options.cmds[]: {{options.verify_cmds}}
 ```
 

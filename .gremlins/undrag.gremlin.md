@@ -9,12 +9,10 @@ arguments.drag-model: string? = chatgpt/gpt-6-luna
 arguments.estimates-per-survey: string? = 5
 arguments.p: string?
 arguments.skip-maintainability: string?
-arguments.drag-config: filepath?
+arguments.drag-config-source: filepath?
 bind.plan: artifact://plan.md
 bind.instructions: artifact://instructions.md
 bind.base_ref: artifact://base_ref
-cli-out.base_sha: artifact://base_sha
-cli-out.drag_config: artifact://drag_config.json
 ---
 
 undrag — implement a feature (plan → implement-and-qa), then run a
@@ -34,15 +32,20 @@ Parameters (launch-time):
   estimates-per-survey      (optional)  LLM estimates per survey (default: 5)
   p                         (optional)  package-maintainability weight exponent
   skip-maintainability      (optional)  skip package maintainability scoring
-  drag-config               (optional)  path to a drag config JSON file
+  drag-config-source        (optional)  path to a drag config JSON file
 
 NOTE: the bootstrap source is named `drag-model` (not `model`) because
 `model` collides with gremlins' own global --model flag.
 
 # @bootstrap
 
+```config
+outputs.base_sha: artifact://base_sha
+outputs.drag_config: artifact://drag_config.json
+```
+
 ```launch
-BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
+BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > {base_sha}
 ```
 
 ```launch
@@ -50,7 +53,7 @@ BASE_REF={base_ref} && SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify 
 # — detect-target sets it after the feature is implemented.
 # Written directly into artifacts/; GREMLINS_DRAG_CLI_CONFIG points
 # to the artifact path so agents and gremlins-drag pick it up.
-DRAG_CONFIG_SRC={drag-config} DRAG_MODEL={drag-model} DRAG_ESTIMATES={estimates-per-survey} DRAG_P={p} DRAG_SKIP_MAINT={skip-maintainability} drag-bootstrap-config "$GREMLINS_STATE_DIR/artifacts/drag_config.json"
+DRAG_CONFIG_SRC={drag-config-source} DRAG_MODEL={drag-model} DRAG_ESTIMATES={estimates-per-survey} DRAG_P={p} DRAG_SKIP_MAINT={skip-maintainability} drag-bootstrap-config {drag_config}
 ```
 
 ```env
@@ -72,7 +75,7 @@ export GREMLINS_DRAG_CLI_CONFIG="$GREMLINS_STATE_DIR/artifacts/drag_config.json"
 # @use plan
 
 ```config
-# ── feature: plan ─────────────────────────────────────────────────
+# feature: plan
 prompt-files[]: style_guide.md
 prompt-files[]: plan.md
 ```
@@ -80,7 +83,7 @@ prompt-files[]: plan.md
 # @use implement-and-qa
 
 ```config
-# ── feature: implement & QA ────────────────────────────────────────
+# feature: implement & QA
 options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: make -j8 test
 ```
@@ -88,7 +91,7 @@ options.verify_cmds[]: make -j8 test
 # @exec detect-target
 
 ```config
-# ── detect the drag target from the feature diff ───────────────────
+# detect the drag target from the feature diff
 # Capture the commit before drag changes start.
 inputs.base_sha: content("artifact://base_sha")
 outputs.target: artifact://drag/target.txt
@@ -135,7 +138,7 @@ printf "%s" "$TARGET" > "{target}"
 # @exec drag-baseline
 
 ```config
-# ── drag: baseline score ──────────────────────────────────────────
+# drag: baseline score
 inputs.target: content("artifact://drag/target.txt")
 outputs.drag_baseline: artifact://drag/baseline-report.json
 outputs.drag_score: artifact://drag/drag_best.txt
@@ -154,7 +157,7 @@ echo "baseline drag sum = $DRAG"
 # @exec drag-explain
 
 ```config
-# ── drag: model explanation ───────────────────────────────────────
+# drag: model explanation
 outputs.explain: artifact://drag/explain.txt
 ```
 
@@ -165,7 +168,7 @@ gremlins-drag --explain > {explain}
 # @agent drag-plan
 
 ```config
-# ── drag: plan the refactoring ────────────────────────────────────
+# drag: plan the refactoring
 model: copilot/claude-opus-5.5
 inputs.target: content("artifact://drag/target.txt")
 inputs.drag_baseline: content("artifact://drag/baseline-report.json")
@@ -376,10 +379,10 @@ Write the plan to `{plan}`. Do NOT edit source files.
 # @sequence drag-implement-guard
 
 ```config
+# drag: implement & QA
 skip-if-exists: artifact://drag/skip.txt
 ```
 
-── drag: implement & QA ──────────────────────────────────────────
 Skipped (implement + re-measure) when drag-plan decides no refactor
 is warranted. drag-combine-diff still runs: commit-message needs it.
 
@@ -395,7 +398,7 @@ options.artifact_ns: drag/
 ## @exec drag-after
 
 ```config
-# ── drag: re-measure after refactoring ──────────────────────
+# drag: re-measure after refactoring
 inputs.target: content("artifact://drag/target.txt")
 outputs.drag_after_report: artifact://drag/after-report.json
 outputs.drag_after: artifact://drag/drag_after.txt
@@ -414,7 +417,7 @@ echo "after drag sum = $DRAG"
 # @exec drag-combine-diff
 
 ```config
-# ── combined diff (feature + drag) ────────────────────────────────
+# combined diff (feature + drag)
 inputs.base_sha: content("artifact://base_sha")
 outputs.diff: artifact://final-diff.txt
 ```
@@ -426,7 +429,7 @@ git diff "{base_sha}"...HEAD > {diff}
 # @agent commit-message
 
 ```config
-# ── commit message ────────────────────────────────────────────────
+# commit message
 inputs.plan: content("artifact://plan.md")
 inputs.diff: content("artifact://final-diff.txt")
 inputs.address_summary: content("artifact://address-summary.md")
@@ -488,7 +491,7 @@ A git commit message has this structure:
 # @land
 
 ```config
-# ── land ──────────────────────────────────────────────────────────────
+# land
 inputs.message: artifact://commit_message.txt
 ```
 

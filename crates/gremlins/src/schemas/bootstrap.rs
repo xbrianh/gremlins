@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::schemas::error::SchemaError;
 
 const VALID_SOURCE_TYPES: [&str; 2] = ["filepath", "string"];
-const BOOTSTRAP_KEYS: [&str; 6] = ["source", "launch_cmds", "cmds", "cli_out", "bind", "env"];
+const BOOTSTRAP_KEYS: [&str; 6] = ["source", "launch_cmds", "cmds", "outputs", "bind", "env"];
 
 #[derive(Debug, Clone)]
 pub struct InputSource {
@@ -240,7 +240,7 @@ pub struct Bootstrap {
     pub source: Option<InputSources>,
     pub launch_cmds: Vec<String>,
     pub cmds: Vec<String>,
-    pub cli_out: HashMap<String, String>,
+    pub outputs: HashMap<String, String>,
     pub bind: HashMap<String, String>,
     pub env: String,
 }
@@ -252,7 +252,7 @@ impl Bootstrap {
             Some(v) => {
                 let mapping = v.as_object().ok_or_else(|| {
                     SchemaError::Generic(
-                        "'bootstrap' must be a mapping with optional source:/launch_cmds:/cmds:/cli_out:/bind:/env:".to_string(),
+                        "'bootstrap' must be a mapping with optional source:/launch_cmds:/cmds:/outputs:/bind:/env:".to_string(),
                     )
                 })?;
 
@@ -278,12 +278,12 @@ impl Bootstrap {
                     })
                     .transpose()?;
 
-                let cli_out = mapping
-                    .get("cli_out")
+                let outputs = mapping
+                    .get("outputs")
                     .map(|v| {
                         let m = v.as_object().ok_or_else(|| {
                             SchemaError::Generic(
-                                "'bootstrap.cli_out' must be a mapping".to_string(),
+                                "'bootstrap.outputs' must be a mapping".to_string(),
                             )
                         })?;
                         let mut out = HashMap::new();
@@ -291,7 +291,7 @@ impl Bootstrap {
                             let ks = k.as_str();
                             let vs = v.as_str().ok_or_else(|| {
                                 SchemaError::Generic(format!(
-                                    "'bootstrap.cli_out.{ks}' must be a string"
+                                    "'bootstrap.outputs.{ks}' must be a string"
                                 ))
                             })?;
                             out.insert(ks.to_string(), vs.to_string());
@@ -317,7 +317,7 @@ impl Bootstrap {
                     source,
                     launch_cmds: string_list(mapping.get("launch_cmds"), "bootstrap.launch_cmds")?,
                     cmds: string_list(mapping.get("cmds"), "bootstrap.cmds")?,
-                    cli_out,
+                    outputs,
                     bind,
                     env,
                 })

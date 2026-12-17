@@ -3,10 +3,6 @@ description: Checks, tests, reviews and fixes a range of commits that already ex
 
 arguments.target-ref: string?
 arguments.base-ref: string?
-cli-out.base_ref: artifact://base_ref
-cli-out.target_ref: artifact://target_ref
-cli-out.base_sha: artifact://base_sha
-cli-out.target_sha: artifact://target_sha
 ---
 
 QA a range of commits already present in the repository — there is no
@@ -32,6 +28,11 @@ QA fixes) back into the main branch.
 
 # @bootstrap
 
+```config
+outputs.base_sha: artifact://base_sha
+outputs.target_sha: artifact://target_sha
+```
+
 ```launch
 set -euo pipefail
 TARGET_REF={target-ref}
@@ -44,10 +45,8 @@ fi
 TARGET_SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "$TARGET_REF")
 BASE_SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "$BASE_REF")
 git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$TARGET_SHA"
-printf "%s" "$BASE_REF" > "$GREMLINS_STATE_DIR/artifacts/base_ref"
-printf "%s" "$TARGET_REF" > "$GREMLINS_STATE_DIR/artifacts/target_ref"
-printf "%s" "$BASE_SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
-printf "%s" "$TARGET_SHA" > "$GREMLINS_STATE_DIR/artifacts/target_sha"
+printf "%s" "$BASE_SHA" > {base_sha}
+printf "%s" "$TARGET_SHA" > {target_sha}
 ```
 
 ```env
@@ -66,7 +65,7 @@ export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 # @exec verify-chunk-format
 
 ```config
-# ── verify the chunk: format, then check + test with fix loop ─────
+# verify the chunk: format, then check + test with fix loop
 timeout: 300
 ```
 
@@ -126,7 +125,7 @@ git diff --cached --quiet || git commit -m "fix checks"
 # @exec compute-diff
 
 ```config
-# ── compute the diff of the whole range (plus any QA fixes) ───────
+# compute the diff of the whole range (plus any QA fixes)
 inputs.base_sha: content("artifact://base_sha")
 outputs.diff: artifact://diff.txt
 ```
@@ -137,7 +136,9 @@ git diff {base_sha}..HEAD > "{diff}"
 
 # @parallel reviews
 
-── parallel reviews: two semantic + one structural ───────────────
+```config
+# parallel reviews: two semantic + one structural
+```
 
 ```fork
 git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
@@ -293,7 +294,7 @@ or cargo-modules commands. Reading relevant source files is allowed.**
 # @agent address
 
 ```config
-# ── address review feedback ───────────────────────────────────────
+# address review feedback
 inputs.diff: content("artifact://diff.txt")
 inputs.review_one: content("artifact://review-one.md")
 inputs.review_two: content("artifact://review-two.md")
@@ -338,7 +339,7 @@ After addressing the findings, write a concise summary of every fix made to `{ad
 # @exec verify-address-format
 
 ```config
-# ── verify the address fixes ──────────────────────────────────────
+# verify the address fixes
 timeout: 300
 ```
 
@@ -398,7 +399,7 @@ git diff --cached --quiet || git commit -m "fix checks"
 # @agent commit-message
 
 ```config
-# ── commit message for the squash land ────────────────────────────
+# commit message for the squash land
 inputs.diff: content("artifact://diff.txt")
 inputs.address_summary: content("artifact://address-summary.md")
 outputs.commit_message: artifact://commit_message.txt

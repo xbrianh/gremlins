@@ -36,11 +36,13 @@ model: cmd/true
 arguments.brief: filepath, string? = Write a report
 arguments.issue: string?
 require-one-of[]: brief, issue
-cli-out.report: artifact://report
 bind.brief: artifact://brief
 metadata.author: Tester
 ---
 # @bootstrap
+```config
+outputs.report: artifact://report
+```
 ```launch
 printf launch
 ```
@@ -120,7 +122,7 @@ printf clean
                     "issue":{"type":["string"],"optional":true},
                     "require_one_of":[["brief","issue"]]
                 },
-                "cli_out":{"report":"artifact://report"},
+                "outputs":{"report":"artifact://report"},
                 "bind":{"brief":"artifact://brief"},
                 "launch_cmds":["printf launch"], "cmds":["printf bootstrap"],"env":"MODE=test"
             },
@@ -151,7 +153,7 @@ printf clean
                 "issue": {"type":"string","optional":true},
                 "require_one_of":[["brief","issue"]]
             },
-            "cli_out":{"report":"artifact://report"},
+            "outputs":{"report":"artifact://report"},
             "bind":{"brief":"artifact://brief"},
             "launch_cmds":["printf launch"], "cmds":["printf bootstrap"], "env":"MODE=test"
         })
@@ -183,16 +185,21 @@ printf clean
 fn markdown_bind_validation_reports_binding_location() {
     let sandbox = Sandbox::new();
     for (bindings, line, detail) in [
-        ("bind.missing: artifact://brief", 6, "missing"),
-        ("bind.brief: file://brief", 6, "file://brief"),
+        ("bind.missing: artifact://brief\n---\nDo the work.", 7, "missing"),
+        ("bind.brief: file://brief\n---\nDo the work.", 7, "file://brief"),
         (
-            "bind.brief: artifact://shared\nbind.issue: artifact://shared",
-            7,
+            "bind.brief: artifact://shared\nbind.issue: artifact://shared\n---\nDo the work.",
+            8,
             "artifact://shared",
+        ),
+        (
+            "---\n# @bootstrap\n```config\noutputs.review-notes?: artifact://notes\n```\n# @agent\nDo the work.",
+            10,
+            "review-notes?",
         ),
     ] {
         let source = format!(
-            "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\n{bindings}\n---\nDo the work.\n"
+            "---\ndescription: Bind validation\nmodel: cmd/true\narguments.brief: filepath?\narguments.issue: string?\narguments.review_notes: string?\n{bindings}\n"
         );
         let (path, _) = write(&sandbox, &source);
         let error = StaticDefinition::from_source_file(&path, None, None)

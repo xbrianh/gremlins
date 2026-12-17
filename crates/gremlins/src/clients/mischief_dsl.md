@@ -89,7 +89,6 @@ idle-timeout: 900
 | `arguments.<name>` | Launch flag `--<name>`: `string`, `filepath`, or `filepath, string`, then optional `?`, then optional `= default` |
 | `require-one-of[]` | Comma-separated argument group; at least one must be supplied |
 | `bind.<argument>` | Bind a declared launch argument to an artifact URI, for example `bind.plan: artifact://plan.md` |
-| `cli-out.<name>` | Artifact written by bootstrap commands and registered before stages run |
 
 An argument with a default may always be omitted. Scripts belong in blocks, not
 the header. Description, invocation visibility, license, compatibility and
@@ -221,18 +220,41 @@ if no stage in the enclosing loop produces an optional earlier-pass artifact.
 
 ## Bootstrap and land
 
-Bootstrap accepts repeatable `launch` and `cmds` fences and at most one `env`
-fence, with no config. Declare arguments, `bind.<argument>` and `cli-out` in
-the pipeline header. Put bindings after the argument declarations, for example
-`arguments.plan: filepath?` followed by `bind.plan: artifact://plan.md`.
-`launch` fences contain only shell commands and run once, after argument values
-are available. `cmds` runs after them in the worktree, and again for each
-parallel child. `bind` binds launch arguments to artifacts; `cli-out` registers
-files produced by setup and writes nothing by itself. The `env` script is sourced
-before stages. For example, this block fragment exports shared environment settings:
+Bootstrap accepts a `config` fence containing only
+`outputs.<name>: <artifact URI>`, repeatable `launch` and `cmds` fences, and at
+most one `env` fence. Declare arguments, `require-one-of[]` and
+`bind.<argument>` in the pipeline header. Put bindings after the argument
+declarations, for example `arguments.plan: filepath?` followed by
+`bind.plan: artifact://plan.md`.
+
+`bind` binds launch arguments to artifacts before `launch`. `launch` fences
+contain only shell commands and run once, after argument values are available.
+In those commands, `{name}` for a declared output is its absolute file path,
+shell-quoted like an argument value; do not put quotes around the token. The
+parent directory exists before commands run. Hyphens and underscores in names
+are equivalent. An output cannot share a declared argument's name under that
+normalization; the definition fails to load if it does.
+
+`cmds` runs after `launch` in the worktree, and again for each parallel child.
+Outputs are registered after both, only where `launch` runs, not in parallel
+children. A missing required output fails bootstrap with an error naming it.
+Use `outputs.report?: artifact://report.txt` for an optional output: its token
+is `{report}`, without `?`, and it remains unregistered if no file is written.
+Output declarations do not write files. Neither `cmds` nor `env` receives
+argument or output-token substitution. The `env` script is sourced before
+stages. For example:
 
 ````markdown
 # @bootstrap
+
+```config
+outputs.base_sha: artifact://base_sha
+outputs.report?: artifact://report.txt
+```
+
+```launch
+git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
+```
 
 ```env
 export CARGO_INCREMENTAL=0

@@ -7,19 +7,22 @@ arguments.plan: filepath, string?
 arguments.base_ref: string?
 bind.plan: artifact://plan.md
 bind.instructions: artifact://instructions.txt
-cli-out.base_sha: artifact://base_sha
-cli-out.base_ref: artifact://base_ref
 ---
 
 
 # @bootstrap
 
-```launch
-BASE_REF={base_ref}; if [ -z "$BASE_REF" ]; then BASE_REF=$(git -C "$GREMLINS_PROJECT_ROOT" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed "s|^refs/remotes/origin/||"); [ -z "$BASE_REF" ] && BASE_REF="main"; fi; printf "%s" "$BASE_REF" > "$GREMLINS_STATE_DIR/artifacts/base_ref"
+```config
+outputs.base_sha: artifact://base_sha
+outputs.resolved_base_ref: artifact://base_ref
 ```
 
 ```launch
-SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > "$GREMLINS_STATE_DIR/artifacts/base_sha"
+BASE_REF={base_ref}; if [ -z "$BASE_REF" ]; then BASE_REF=$(git -C "$GREMLINS_PROJECT_ROOT" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed "s|^refs/remotes/origin/||"); [ -z "$BASE_REF" ] && BASE_REF="main"; fi; printf "%s" "$BASE_REF" > {resolved_base_ref}
+```
+
+```launch
+SHA=$(git -C "$GREMLINS_PROJECT_ROOT" rev-parse --verify "${BASE_REF:-HEAD}") && git -C "$GREMLINS_PROJECT_ROOT" worktree add --detach "$GREMLIN_WORKDIR" "$SHA" && echo "$SHA" > {base_sha}
 ```
 
 ```env

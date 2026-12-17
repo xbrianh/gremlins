@@ -33,7 +33,6 @@ const HEADER: &[(&str, Type)] = &[
     ("task-models.*", Type::String),
     ("arguments.*", Type::String),
     ("require-one-of[]", Type::String),
-    ("cli-out.*", Type::String),
     ("bind.*", Type::String),
 ];
 const RECIPE_HEADER: &[(&str, Type)] = &[
@@ -213,7 +212,7 @@ fn schema(kind: &str) -> Option<&'static [(&'static str, Type)]> {
         "sequence" => SEQUENCE,
         "parallel" => PARALLEL,
         "land" => LAND,
-        "bootstrap" => &[],
+        "bootstrap" => &[("outputs.*", Type::String)],
         _ => return None,
     })
 }

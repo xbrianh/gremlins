@@ -399,7 +399,9 @@ The store has two consumers with different needs:
   filesystem access to artifacts. The checkout gives them a scoped directory
   containing only their declared inputs.
 - **Everything else** — header `bind.<argument>` declarations, bootstrap,
-  and the `cli-out.<name>` registration step — populates the main store directly. These are deterministic
+  and bootstrap `outputs.<name>` registration — populates the main store directly.
+  Outputs are declared in the bootstrap block's `config` fence and registered
+  after its commands, only where launch commands run. These are deterministic
   mechanical operations, not agentic stages. There is no context to
   constrain.
 
