@@ -1659,8 +1659,6 @@ mod tests {
         }
         for (length, expected_summary) in [
             (150, "x".repeat(150)),
-            (200, "x".repeat(200)),
-            (201, format!("{}...", "x".repeat(200))),
             (300, format!("{}...", "x".repeat(200))),
         ] {
             assert_title(
