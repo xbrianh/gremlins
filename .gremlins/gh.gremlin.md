@@ -99,7 +99,7 @@ Omit constraints that are already obvious from the code or project conventions.
 How to know the work is done, in behavioral terms. The project already has `make test` and `make check`; describe what correctness looks like:
 
 - What behavior should hold when the work is done
-- Whether new tests are needed and what invariants they should assert
+- Any new promise the system makes that deserves a permanent test. Often there is none.
 - Any non-obvious verification step that `make test` won't catch
 
 Don't list test files or test commands — describe what "correct" means, not how to run the suite.

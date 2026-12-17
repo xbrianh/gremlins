@@ -135,7 +135,7 @@ git diff {base_sha}..HEAD > "{diff}"
 
 # @parallel reviews
 
-Two semantic reviews and one structural review.
+Two semantic reviews, one review of the tests and one structural review.
 
 ```fork
 git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
@@ -146,6 +146,7 @@ git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
 ```config
 inputs.diff: content("artifact://diff.txt")
 outputs.filepath: artifact://review-one.md
+prompt-files[]: style_guide.md
 prompt-files[]: qa_review.md
 ```
 
@@ -154,7 +155,17 @@ prompt-files[]: qa_review.md
 ```config
 inputs.diff: content("artifact://diff.txt")
 outputs.filepath: artifact://review-two.md
+prompt-files[]: style_guide.md
 prompt-files[]: qa_review.md
+```
+
+## @agent test-good
+
+```config
+inputs.diff: artifact://diff.txt
+outputs.filepath: artifact://test-good-review.md
+prompt-files[]: style_guide.md
+prompt-files[]: test-good.md
 ```
 
 ## @sequence complexity-review
@@ -175,7 +186,7 @@ timeout: 300
 cargo_modules_report "{base_sha}" "artifact://complexity-report.md" "{report}" "{tree}" "{dot}" "{adjacency}" "--two-dot"
 ```
 
-### @agent review
+### @agent complexity-review
 
 ```config
 inputs.diff: content("artifact://diff.txt")
@@ -294,15 +305,22 @@ or cargo-modules commands. Reading relevant source files is allowed.**
 inputs.diff: content("artifact://diff.txt")
 inputs.review_one: content("artifact://review-one.md")
 inputs.review_two: content("artifact://review-two.md")
+inputs.test_good_review: content("artifact://test-good-review.md")
 inputs.complexity_review: content("artifact://complexity-review.md")
 outputs.address_summary: artifact://address-summary.md
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 ```
 
-Address the following issues raised by the reviewers.
+Reviewers may not have seen all of the code, so check each finding against
+it. Fix the ones that are right. For the rest, change nothing and explain
+why in the summary. Settle a doubt about correctness by investigating it;
+add a test only if it meets the style guide.
 
-Do not worry too much about linting or comprehensive verification - automated quality assurance will catch it all later.
+A dedicated verify stage runs `make check && make test` after this stage
+finishes. Do **not** run `make test` or `make check` yourself, or their
+workspace-wide equivalents. Use targeted tests or `cargo check` for the code
+you changed.
 
 ## The diff under QA
 
@@ -322,6 +340,14 @@ Do not worry too much about linting or comprehensive verification - automated qu
 {review_two}
 </review>
 
+## Test review
+
+When you remove a test, also remove helpers and fixtures that only it used.
+
+<review>
+{test_good_review}
+</review>
+
 ## Structural complexity review
 
 <review>
@@ -331,6 +357,7 @@ Do not worry too much about linting or comprehensive verification - automated qu
 ## Summary
 
 After addressing the findings, write a concise summary of every fix made to `{address_summary}`. Include the file, line, issue category, and what was changed for each fix.
+Also list each finding that was declined and the reason.
 
 # @exec verify-address-format
 

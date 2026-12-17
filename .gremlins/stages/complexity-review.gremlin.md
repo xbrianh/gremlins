@@ -18,7 +18,7 @@ timeout: 500
 cargo_modules_report "{base_sha}" "artifact://{{options.artifact_ns}}complexity-report.md" "{report}" "{tree}" "{dot}" "{adjacency}"
 ```
 
-# @agent review
+# @agent complexity-review
 
 ```config
 inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")

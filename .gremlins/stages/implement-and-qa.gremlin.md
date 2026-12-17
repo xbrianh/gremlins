@@ -8,8 +8,8 @@ Input contract: reads the plan written by an upstream plan stage.
 `options.artifact_ns` prefixes plan and QA artifact names so looping callers
 (e.g. drag-optimizer) can keep each iteration's plan and review outputs
 distinct. Internal outputs (`diff.txt`, `review-one.md`, `review-two.md`,
-`complexity-review.md`, `address-summary.md`) are emitted under the namespaced
-artifact names consumed by downstream stages.
+`test-good-review.md`, `complexity-review.md`, `address-summary.md`) are
+emitted under the namespaced artifact names consumed by downstream stages.
 
 # @sequence implement-until-approved
 
@@ -30,8 +30,10 @@ prompt-files[]: dev-env-howto.md
 
 Implement every required item in the plan below.
 
-Use targeted tests for quick feedback. Run `make check` and `make test` when
-requested by the plan or useful for verifying your changes.
+A dedicated verify stage runs `make check && make test` after this stage
+finishes. Do **not** run `make test` or `make check` yourself, or their
+workspace-wide equivalents. Use targeted tests or `cargo check` for the code
+you changed.
 
 <plan>
 {plan}
@@ -118,6 +120,7 @@ git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
 inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
 inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
 outputs.filepath: artifact://{{options.artifact_ns}}review-one.md
+prompt-files[]: style_guide.md
 prompt-files[]: review.md
 ```
 
@@ -127,8 +130,26 @@ prompt-files[]: review.md
 inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
 inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
 outputs.filepath: artifact://{{options.artifact_ns}}review-two.md
+prompt-files[]: style_guide.md
 prompt-files[]: review.md
 ```
+
+## @agent test-good
+
+```config
+inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
+inputs.diff: artifact://{{options.artifact_ns}}diff.txt
+outputs.filepath: artifact://{{options.artifact_ns}}test-good-review.md
+prompt-files[]: style_guide.md
+prompt-files[]: test-good.md
+```
+
+The plan for this change is below. Keep a test it asks for by name, unless the
+test breaks these rules; then say so and cite the plan.
+
+<plan>
+{plan}
+</plan>
 
 ## @use complexity-review
 
@@ -248,13 +269,17 @@ inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
 inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
 inputs.review_one: content("artifact://{{options.artifact_ns}}review-one.md")
 inputs.review_two: content("artifact://{{options.artifact_ns}}review-two.md")
+inputs.test_good_review: content("artifact://{{options.artifact_ns}}test-good-review.md")
 inputs.complexity_review: content("artifact://{{options.artifact_ns}}complexity-review.md")
 outputs.address_summary: artifact://{{options.artifact_ns}}address-summary.md
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 ```
 
-Address the following issues raised by the reviewers.
+Reviewers may not have seen all of the code, so check each finding against
+it. Fix the ones that are right. For the rest, change nothing and explain
+why in the summary. Settle a doubt about correctness by investigating it;
+add a test only if it meets the style guide.
 
 A dedicated verify stage runs `make check && make test` after this stage
 finishes. Do **not** run `make test` or `make check` yourself — the verify
@@ -287,6 +312,14 @@ The diff under review:
 {review_two}
 </review>
 
+## Test review
+
+When you remove a test, also remove helpers and fixtures that only it used.
+
+<review>
+{test_good_review}
+</review>
+
 ## Structural complexity review
 
 <review>
@@ -296,6 +329,7 @@ The diff under review:
 ## Summary
 
 After addressing the findings, write a concise summary of every fix made to `{address_summary}`. Include the file, line, issue category, and what was changed for each fix.
+Also list each finding that was declined and the reason.
 
 # @use check-and-fix
 

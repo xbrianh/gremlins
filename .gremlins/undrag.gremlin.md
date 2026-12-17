@@ -356,6 +356,11 @@ concrete edits; your job is to set direction.
 - **Scope is not limited.** If the right fix restructures module
   boundaries across several files, that is fine. Just make sure
   it is completable in a single pass.
+- **Question odd behavior before preserving it.** If an edge case
+  makes the code complicated and nothing relies on it, plan to
+  simplify it away and name the change. Don't plan tests to establish
+  that a refactor is equivalent; the implementer checks that while
+  working.
 
 ## When no refactor is warranted
 
