@@ -887,14 +887,11 @@ impl TranscriptWidget {
     }
 
     /// Live gaps are layout, not FIFO content: removing a call removes its gap.
-    fn fifo_tail_is_blank(&self, width: u16) -> bool {
-        if width == 0 || self.scrollable.is_empty() {
-            return true;
-        }
-        let area = Rect::new(0, 0, width, 1);
-        let mut buf = Buffer::empty(area);
-        render_wrapped_tail(self.scrollable.visible_lines(), area, &mut buf, 1);
-        (0..width).all(|x| buf[(x, 0)].symbol().chars().all(char::is_whitespace))
+    fn fifo_tail_is_blank(&self) -> bool {
+        self.scrollable
+            .visible_lines()
+            .last()
+            .is_none_or(line_is_blank)
     }
 
     fn tool_allocations(&self, width: u16, mut rows: u16, ctx: &RenderContext) -> Vec<u16> {
@@ -913,7 +910,7 @@ impl TranscriptWidget {
     }
 
     fn live_gap_count(&self, width: u16, rows: u16, ctx: &RenderContext) -> u16 {
-        let mut needs_gap = !self.fifo_tail_is_blank(width);
+        let mut needs_gap = !self.fifo_tail_is_blank();
         let mut gaps = 0u16;
         for (stream, allocated) in self
             .tools
@@ -1175,7 +1172,7 @@ impl LiveAreaWidget for TranscriptWidget {
 
         let mut y = inner.y + fifo_h;
         let allocations = self.tool_allocations(width, tool_rows, ctx);
-        let mut needs_gap = fifo_h > 0 && !self.fifo_tail_is_blank(width);
+        let mut needs_gap = fifo_h > 0 && !self.fifo_tail_is_blank();
         for (stream, stream_rows) in self.tools.values_mut().zip(allocations) {
             if stream_rows == 0 {
                 continue;

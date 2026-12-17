@@ -404,7 +404,7 @@ impl StreamingWidget {
     /// remaining live tail minus the wrapped rows already scrolled off.
     /// Logical lines are measured at the body width (outer width minus the
     /// reserved body gutter).
-    #[cfg(test)]
+    #[allow(dead_code)] // Keep uncapped measurement available to callers.
     pub fn desired_rows(&self, width: u16) -> u16 {
         self.normalize_scroll(self.body_width(width));
         self.measured_rows(width)

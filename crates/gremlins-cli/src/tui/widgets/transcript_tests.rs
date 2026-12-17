@@ -917,7 +917,23 @@ fn transcript_render_orders_fifo_then_live_tools() {
     assert_eq!(live.desired_height(40, &ctx), 6);
     assert!(live.take_overflow(6, 40, &ctx).is_empty());
 
-    // The logical line is nonblank, but its final displayed wrap is whitespace.
+    // FIFO boundaries use logical lines, even when the final wrap is blank.
+    for cols in [12, 40] {
+        let mut live = TranscriptWidget::new();
+        live.push_styled_line(Line::from("abc                    "));
+        live.push_tool_output_chunk("a", "first", "");
+        LiveAreaWidget::finalize(&mut live, cols);
+        let fifo = live.fifo_desired_height(cols - 1);
+        let content = live.tools_desired_height(cols - 1, &ctx);
+        let desired = fifo + 1 + content;
+        assert_eq!(live.desired_height(cols, &ctx), desired);
+        let rows = render(&mut live, cols, desired);
+        assert_eq!(rows[fifo as usize], "");
+        assert_eq!(rows.last().unwrap(), "◆ first");
+        assert!(live.take_overflow(desired, cols, &ctx).is_empty());
+    }
+
+    // Between live calls, the displayed tail determines the gap.
     for cols in [12, 40, 12] {
         let mut live = TranscriptWidget::new();
         live.push_tool_output_chunk("a", "first", "abc                    ");
