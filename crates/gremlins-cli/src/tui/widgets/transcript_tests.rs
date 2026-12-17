@@ -833,6 +833,105 @@ fn transcript_render_orders_fifo_then_live_tools() {
         resized, expected_live,
         "resize must preserve every row exactly once"
     );
+
+    // A completed tool creates a new boundary even after the prompt's gap
+    // has reached scrollback. Only response content participates in replay.
+    let mut streaming = TranscriptWidget::new();
+    streaming.submit_prompt("hi".into());
+    streaming.push_tool_output_chunk("silent", "bash", "");
+    for chunk in ["alpha  \n", "beta  \n", "gamma"] {
+        streaming.push_response(chunk);
+    }
+    LiveAreaWidget::finalize(&mut streaming, 40);
+    let mut history: Vec<String> = streaming
+        .take_overflow(4, 40, &ctx)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(history, ["▍» hi", ""]);
+    streaming.reconcile_tool_result("silent", "bash", "one\n");
+    let retained = ["◇ bash", "    one", "", "alpha", "beta", "gamma"];
+    assert_eq!(render(&mut streaming, 40, 6), retained);
+    assert_eq!(render(&mut streaming, 20, 6), retained);
+    assert_eq!(render(&mut streaming, 40, 6), retained);
+    let mut combined = history.clone();
+    combined.extend(render(&mut streaming, 40, 6));
+    assert_eq!(
+        combined,
+        ["▍» hi", "", "◇ bash", "    one", "", "alpha", "beta", "gamma"]
+    );
+
+    history.extend(
+        streaming
+            .take_overflow(2, 40, &ctx)
+            .iter()
+            .map(ToString::to_string),
+    );
+    assert_eq!(render(&mut streaming, 20, 2), ["beta", "gamma"]);
+    assert_eq!(render(&mut streaming, 40, 2), ["beta", "gamma"]);
+    // A non-live completion seals the remaining prose before its own block.
+    streaming.reconcile_tool_result("last", "read", "done\n");
+    streaming.finish_turn();
+    let tail = ["beta", "gamma", "", "◇ read", "    done"];
+    assert_eq!(render(&mut streaming, 40, 5), tail);
+    history.extend(
+        streaming
+            .take_overflow(1, 40, &ctx)
+            .iter()
+            .map(ToString::to_string),
+    );
+    history.extend(render(&mut streaming, 40, 1));
+    assert_eq!(
+        history,
+        [
+            "▍» hi", "", "◇ bash", "    one", "", "alpha", "beta", "gamma", "", "◇ read",
+            "    done"
+        ]
+    );
+    assert_eq!(streaming.desired_height(40, &ctx), 1);
+    assert!(streaming.take_overflow(1, 40, &ctx).is_empty());
+    assert_eq!(render(&mut streaming, 40, 1), ["    done"]);
+
+    for (output, blank) in [("one\n\n", true), ("one\n   ", true), ("one\n", false)] {
+        let mut live = TranscriptWidget::new();
+        live.push_tool_output_chunk("a", "first", output);
+        live.push_tool_output_chunk("b", "second", "");
+        LiveAreaWidget::finalize(&mut live, 40);
+        let content = live.tools_desired_height(39, &ctx);
+        let desired = content + u16::from(!blank);
+        assert_eq!(live.desired_height(40, &ctx), desired, "{output:?}");
+        let rows = render(&mut live, 40, desired);
+        assert_eq!(rows.last().unwrap(), "◆ second");
+        assert_eq!(rows.iter().filter(|row| row.is_empty()).count(), 1);
+        assert!(live.take_overflow(desired, 40, &ctx).is_empty());
+    }
+
+    let mut live = TranscriptWidget::new();
+    live.submit_prompt("hi".into());
+    live.push_tool_output_chunk("a", "first", "one\n\n");
+    live.push_tool_output_chunk("b", "second", "");
+    assert_eq!(
+        render(&mut live, 40, 6),
+        ["▍» hi", "", "◆ first", "    one", "", "◆ second"]
+    );
+    assert_eq!(live.desired_height(40, &ctx), 6);
+    assert!(live.take_overflow(6, 40, &ctx).is_empty());
+
+    // The logical line is nonblank, but its final displayed wrap is whitespace.
+    for cols in [12, 40, 12] {
+        let mut live = TranscriptWidget::new();
+        live.push_tool_output_chunk("a", "first", "abc                    ");
+        live.push_tool_output_chunk("b", "second", "");
+        LiveAreaWidget::finalize(&mut live, cols);
+        let content = live.tools_desired_height(cols - 1, &ctx);
+        let tail_blank = cols == 12;
+        assert_eq!(
+            live.desired_height(cols, &ctx),
+            content + u16::from(!tail_blank)
+        );
+        let rows = render(&mut live, cols, content + u16::from(!tail_blank));
+        assert_eq!(rows.last().unwrap(), "◆ second");
+    }
 }
 
 // ── embedded live tool slot ─────────────────────────────────
@@ -1529,6 +1628,13 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
             );
         }
 
+        // Measuring other widths must not re-anchor or trim the live stream.
+        let before = transcript.tools["t1"].rendered_lines();
+        let desired = transcript.desired_height(cols, &ctx);
+        let _ = transcript.desired_height(9, &ctx);
+        assert_eq!(transcript.desired_height(cols, &ctx), desired);
+        assert_eq!(transcript.tools["t1"].rendered_lines(), before);
+
         // Even with only six rows, the sole FIFO prompt must not be drained.
         let overflow = transcript.take_overflow(6, cols, &ctx);
         let overflow_texts: Vec<String> = overflow.iter().map(|l| l.to_string()).collect();
@@ -1536,6 +1642,22 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
             overflow_texts.is_empty(),
             "only FIFO line (prompt) must not be drained: {overflow_texts:?}"
         );
+    }
+
+    for height in [3, 4, 5] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("hi".into());
+        transcript.push_tool_output_chunk("a", "first", "body\n\n");
+        transcript.push_tool_output_chunk("b", "second", "");
+        LiveAreaWidget::finalize(&mut transcript, 40);
+        assert!(transcript.take_overflow(height, 40, &ctx).is_empty());
+        let area = Rect::new(0, 0, 40, height);
+        let mut buf = Buffer::empty(area);
+        LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+        let rows = rendered_rows(&buf, 40, height);
+        assert!(rows[0].contains("▍» hi"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("◆ first")), "{rows:?}");
+        assert!(rows.last().unwrap().contains("◆ second"), "{rows:?}");
     }
 }
 
