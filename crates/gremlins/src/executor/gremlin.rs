@@ -31,12 +31,14 @@ mod fork;
 mod launch;
 mod runtime;
 mod status;
+mod view;
 mod workspace;
 pub use super::accounting::UsageLedger;
 pub use crate::usage::RunUsage;
 pub(crate) use definition_read::definition_bytes_from_store;
 pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
+pub use view::GremlinView;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -583,35 +585,8 @@ impl Gremlin {
     /// The definition is loaded later, by [`Gremlin::init_runtime`], where a
     /// missing snapshot becomes a hard error.
     pub fn from(id: &str) -> Result<Gremlin, RunError> {
-        let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
-        let state_data = StateData::open(gremlin_id.as_str())?;
-        let raw = state_data.state_tree();
-        if raw.is_empty() {
-            let blob = state_data
-                .store_ref()
-                .open("state.json", state::contracts::BlobMode::Read)
-                .map_err(|error| {
-                    RunError::Message(format!("failed to read run state for {id:?}: {error}"))
-                })?;
-            let value: Value = serde_json::from_reader(blob).map_err(|error| {
-                RunError::Message(format!("invalid run state JSON for {id:?}: {error}"))
-            })?;
-            let detail = if value.is_object() {
-                "run state must be a non-empty JSON object"
-            } else {
-                "run state must be a JSON object"
-            };
-            return Err(RunError::Message(format!("{detail} for {id:?}")));
-        }
-
-        let project_root = {
-            let from_state = str_field(&raw, "project_root");
-            if from_state.is_empty() {
-                config::project_root()
-            } else {
-                PathBuf::from(from_state)
-            }
-        };
+        let (gremlin_id, state_data, raw) = view::open_run_state(id)?;
+        let project_root = view::project_root_from_tree(&raw);
         let recorded_path = str_field(&raw, "definition_path");
         let workdir = str_field(&raw, "workdir");
 
