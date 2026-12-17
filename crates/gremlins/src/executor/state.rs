@@ -2011,10 +2011,10 @@ mod tests {
             fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
                 unimplemented!()
             }
-            fn write_usage_projections(
+            async fn write_usage_projections(
                 &self,
-                _checkpoint: Option<&[u8]>,
-                _jsonl: &[u8],
+                _checkpoint: Option<Vec<u8>>,
+                _jsonl: Vec<u8>,
                 _token_usage: Value,
                 _cost: Option<f64>,
                 _revision: u64,
@@ -2138,13 +2138,53 @@ mod native_storage_tests {
     use super::*;
 
     #[test]
-    fn accounting_cleanup_only_removes_owned_random_temps() {
+    fn cancelled_queued_projection_remains_registered_until_it_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            let state_path = dir.path().join("state.json");
+            std::fs::write(&state_path, b"{}").unwrap();
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let gate = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            started.await.unwrap();
+            let mut write = Box::pin(store.write_usage_projections(
+                Some(b"checkpoint".to_vec()),
+                b"rows".to_vec(),
+                serde_json::json!({"input_tokens": 10}),
+                Some(1.0),
+                1,
+            ));
+            assert!(futures::poll!(write.as_mut()).is_pending());
+            drop(write);
+            let mut drain = Box::pin(store.drain_writers());
+            assert!(futures::poll!(drain.as_mut()).is_pending());
+            release.send(()).unwrap();
+            drain.await;
+            gate.await.unwrap();
+            assert_eq!(std::fs::read(state_path).unwrap(), b"{}");
+            assert!(!dir.path().join("usage_checkpoint.json").exists());
+            assert!(!dir.path().join("token_usage.jsonl").exists());
+        });
+    }
+
+    #[tokio::test]
+    async fn accounting_cleanup_only_removes_owned_random_temps() {
         let dir = tempfile::tempdir().unwrap();
         let unrelated = dir.path().join("notes.0123456789abcdef01234567.tmp");
         std::fs::write(&unrelated, "keep").unwrap();
         std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
         FileSystemStateStore::from_path(dir.path().to_path_buf())
-            .write_usage_projections(None, b"", serde_json::json!({}), None, 0)
+            .write_usage_projections(None, Vec::new(), serde_json::json!({}), None, 0)
+            .await
             .unwrap();
         assert!(unrelated.exists());
     }

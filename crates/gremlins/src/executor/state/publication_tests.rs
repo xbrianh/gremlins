@@ -249,21 +249,20 @@ impl StateStore for MemoryStore {
             .get("usage_checkpoint.json")
             .cloned())
     }
-    fn write_usage_projections(
+    async fn write_usage_projections(
         &self,
-        checkpoint: Option<&[u8]>,
-        jsonl: &[u8],
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
         token_usage: Value,
         cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
         let mut data = self.0.lock().unwrap();
         if let Some(bytes) = checkpoint {
-            data.blobs
-                .insert("usage_checkpoint.json".into(), bytes.to_vec());
+            data.blobs.insert("usage_checkpoint.json".into(), bytes);
         }
         data.blobs
-            .insert(super::contracts::TOKEN_USAGE_JSONL.into(), jsonl.to_vec());
+            .insert(super::contracts::TOKEN_USAGE_JSONL.into(), jsonl);
         data.state.insert("token_usage".into(), token_usage);
         match cost {
             Some(cost) => {

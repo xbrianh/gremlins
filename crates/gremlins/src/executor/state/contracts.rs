@@ -387,10 +387,10 @@ pub trait StateStore: Send + Sync + Debug {
     fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;
 
     /// Serialize projection writes with state mutations, checkpoint first when supplied.
-    fn write_usage_projections(
+    async fn write_usage_projections(
         &self,
-        checkpoint: Option<&[u8]>,
-        jsonl: &[u8],
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
         token_usage: Value,
         cost: Option<f64>,
         revision: u64,

@@ -16,6 +16,8 @@ type Store = Arc<dyn StateStore + Send + Sync>;
 pub(crate) struct NativeJournal {
     log_offset: u64,
     #[serde(skip)]
+    scan_offset: u64,
+    #[serde(skip)]
     checkpoint_exists: bool,
     records: Vec<UsageRecord>,
     #[serde(skip)]
@@ -26,6 +28,14 @@ pub(crate) struct NativeJournal {
     cost_usd: Option<f64>,
     #[serde(skip)]
     stages: BTreeMap<(String, String, String), BTreeMap<String, u64>>,
+}
+
+struct PreparedProjection {
+    checkpoint: Option<Vec<u8>>,
+    rows: Vec<u8>,
+    totals: Value,
+    cost: Option<f64>,
+    revision: u64,
 }
 
 struct PendingUpdate {
@@ -121,16 +131,21 @@ impl NativeJournal {
             None => Self::default(),
         };
         journal.checkpoint_exists = checkpoint_exists;
+        journal.scan_offset = journal.log_offset;
         let records = std::mem::take(&mut journal.records);
         for record in records {
             journal.index_record(&record)?;
         }
-        journal.fold_log_sync(store)?;
+        journal.fold_log_sync(store, None)?;
         Ok(journal)
     }
 
-    fn fold_log_sync(&mut self, store: &dyn StateStore) -> Result<(), StateError> {
-        let offset = self.log_offset;
+    fn fold_log_sync(
+        &mut self,
+        store: &dyn StateStore,
+        durable_request: Option<&str>,
+    ) -> Result<(), StateError> {
+        let offset = self.scan_offset;
         let chunk = match store.read_stream(RUN_LOG_BLOB, offset..u64::MAX) {
             Ok(chunk) => chunk,
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -143,17 +158,23 @@ impl NativeJournal {
             .iter()
             .rposition(|b| *b == b'\n')
             .map_or(0, |i| i + 1);
-        for line in chunk.bytes[..complete].split(|b| *b == b'\n') {
+        let mut line_end = offset;
+        for line in chunk.bytes[..complete].split_inclusive(|b| *b == b'\n') {
+            line_end += line.len() as u64;
             let Some(parts) = crate::log_record::decode_usage_line(line)? else {
                 continue;
             };
+            let acknowledged = durable_request == Some(parts.usage.request_id.as_str());
             self.index_record(&UsageRecord {
                 kind: parts.kind,
                 corr_id: parts.corr_id,
                 usage: parts.usage,
             })?;
+            if acknowledged {
+                self.log_offset = line_end;
+            }
         }
-        self.log_offset += complete as u64;
+        self.scan_offset += complete as u64;
         Ok(())
     }
 
@@ -170,7 +191,7 @@ impl NativeJournal {
         let (journal, result) = tokio::task::spawn_blocking(move || {
             let result = (|| {
                 validate_usage_line(&record, &line)?;
-                journal.fold_log_sync(store.as_ref())?;
+                journal.fold_log_sync(store.as_ref(), None)?;
                 journal
                     .validate_candidate(&record)
                     .map(|update| update.is_some())
@@ -183,33 +204,41 @@ impl NativeJournal {
         result
     }
 
-    /// Re-fold only durable records, then publish derived data through the backend.
+    /// Fold visible records, acknowledging only the newly synced usage prefix.
     pub(crate) async fn project(
         &mut self,
         store: Store,
         checkpoint: bool,
+        durable_request: Option<&str>,
     ) -> Result<RunUsage, StateError> {
+        let durable_request = durable_request.map(str::to_owned);
+        let folding_store = store.clone();
         let mut journal = std::mem::take(self);
         let (journal, result) = tokio::task::spawn_blocking(move || {
             let result = (|| {
-                journal.fold_log_sync(store.as_ref())?;
-                let usage = journal.project_sync(store.as_ref(), checkpoint)?;
-                journal.checkpoint_exists = true;
-                Ok(usage)
+                journal.fold_log_sync(folding_store.as_ref(), durable_request.as_deref())?;
+                journal.project_sync(checkpoint)
             })();
             (journal, result)
         })
         .await
         .map_err(join_error)?;
         *self = journal;
-        result
+        let prepared = result?;
+        let usage = store
+            .write_usage_projections(
+                prepared.checkpoint,
+                prepared.rows,
+                prepared.totals,
+                prepared.cost,
+                prepared.revision,
+            )
+            .await?;
+        self.checkpoint_exists = true;
+        Ok(usage)
     }
 
-    fn project_sync(
-        &self,
-        store: &dyn StateStore,
-        checkpoint: bool,
-    ) -> Result<RunUsage, StateError> {
+    fn project_sync(&self, checkpoint: bool) -> Result<PreparedProjection, StateError> {
         let mut rows = Vec::new();
         for ((run, execution, path), usage) in &self.stages {
             let mut row = serde_json::to_value(usage)?.as_object().unwrap().clone();
@@ -225,7 +254,13 @@ impl NativeJournal {
         let totals = serde_json::to_value(&self.totals)?;
         let cost = self.cost_usd.filter(|cost| *cost > 0.0);
         let revision = self.revision();
-        store.write_usage_projections(checkpoint.as_deref(), &rows, totals, cost, revision)
+        Ok(PreparedProjection {
+            checkpoint,
+            rows,
+            totals,
+            cost,
+            revision,
+        })
     }
 }
 
@@ -257,6 +292,6 @@ fn validate_usage_line(record: &UsageRecord, line: &[u8]) -> Result<(), StateErr
 pub(crate) async fn recover(store: Store) -> Result<RunUsage, StateError> {
     NativeJournal::load(store.clone())
         .await?
-        .project(store, true)
+        .project(store, true, None)
         .await
 }

@@ -31,13 +31,18 @@ pub(super) struct AppendWriter {
     flushing: Option<Flush>,
     poisoned: bool,
     directory: PathBuf,
+    root: PathBuf,
     directory_synced: bool,
     #[cfg(test)]
     hook: Option<WriteHook>,
 }
 
 impl AppendWriter {
-    pub(super) fn new(path: PathBuf, writers: BlockingWriters) -> Result<Self, StateError> {
+    pub(super) fn new(
+        path: PathBuf,
+        root: PathBuf,
+        writers: BlockingWriters,
+    ) -> Result<Self, StateError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -56,6 +61,7 @@ impl AppendWriter {
             flushing: None,
             poisoned: false,
             directory: path.parent().unwrap().to_path_buf(),
+            root,
             directory_synced: false,
             #[cfg(test)]
             hook: None,
@@ -127,15 +133,23 @@ impl StreamWriter for AppendWriter {
     async fn sync(&mut self) -> Result<(), StateError> {
         self.flush().await?;
         let file = self.file.clone();
-        let directory = (!self.directory_synced).then(|| self.directory.clone());
+        let directories =
+            (!self.directory_synced).then(|| (self.directory.clone(), self.root.clone()));
         let writers = self.writers.clone();
         self.flushing = Some(Box::pin(async move {
             writers
                 .run(move |lease| {
                     check_writer(lease)?;
                     crate::core::durable::sync(&file.0)?;
-                    if let Some(directory) = directory {
-                        crate::core::durable::sync(&std::fs::File::open(directory)?)?;
+                    if let Some((directory, root)) = directories {
+                        // Persist each directory entry that makes the stream reachable,
+                        // including shared directories created by another writer.
+                        for directory in directory.ancestors() {
+                            crate::core::durable::sync(&std::fs::File::open(directory)?)?;
+                            if directory == root {
+                                break;
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -203,7 +217,12 @@ mod tests {
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         let other = FileSystemStateStore::from_path(dir.path().to_path_buf());
         let path = dir.path().join("output");
-        let mut writer = AppendWriter::new(path.clone(), store.writers.clone()).unwrap();
+        let mut writer = AppendWriter::new(
+            path.clone(),
+            dir.path().to_path_buf(),
+            store.writers.clone(),
+        )
+        .unwrap();
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         writer.hook = Some(WriteHook {

@@ -719,6 +719,7 @@ impl Gremlin {
             crate::events::emit_usage_committed(&corr, usage);
         }
         let close_result = if !self.is_daemon_run {
+            self.state.store_ref().drain_writers().await;
             match &self.run_log {
                 Some(log) => log.close().await,
                 None => Ok(()),
@@ -792,6 +793,33 @@ mod tests {
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
+    }
+
+    #[tokio::test]
+    async fn standalone_finish_joins_cancelled_output_before_publishing_finished() {
+        let (_sandbox, mut gremlin) = stage_fixture([]);
+        assert!(gremlin.run_log.is_none());
+        let root = gremlin.state.state_dir();
+        let store = gremlin.state.store_handle();
+        let filesystem = store
+            .as_any()
+            .unwrap()
+            .downcast_ref::<crate::executor::state::FileSystemStateStore>()
+            .unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut write = Box::pin(filesystem.gated_output_write(entered, wait));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        started.await.unwrap();
+        drop(write);
+        let mut finish = Box::pin(gremlin.finish(0));
+        assert!(futures::poll!(finish.as_mut()).is_pending());
+        assert!(!root.join("finished").exists());
+        assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"partial");
+        release.send(()).unwrap();
+        finish.await.unwrap();
+        assert!(root.join("finished").exists());
+        assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"complete");
     }
 
     #[tokio::test]
@@ -2207,7 +2235,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             .await
             .unwrap());
         log.durable_append(line.into_bytes()).await.unwrap();
-        journal.project(store, false).await.unwrap();
+        journal
+            .project(store, false, Some(&record.usage.request_id))
+            .await
+            .unwrap();
         log.close().await.unwrap();
         // Simulate interruption after the journal commit but before either
         // derived projection was written.

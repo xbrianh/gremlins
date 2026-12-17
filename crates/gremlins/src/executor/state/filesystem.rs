@@ -218,6 +218,24 @@ impl FileSystemStateStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn gated_output_write(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> Result<(), StateError> {
+        let path = self.root.path().join("output.log");
+        self.writers
+            .run(move |_| {
+                std::fs::write(&path, b"partial")?;
+                let _ = entered.send(());
+                release.recv().unwrap();
+                std::fs::write(path, b"complete")?;
+                Ok(())
+            })
+            .await
+    }
+
     /// The store's root (state) directory.
     ///
     /// Persistent stores live under `config::state_root()`; ephemeral stores
@@ -246,13 +264,14 @@ impl FileSystemStateStore {
 impl StateStore for FileSystemStateStore {
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_name(name)?;
-        let path = self.root.path().join(name);
+        let root = self.root.path().to_path_buf();
+        let path = root.join(name);
         let writers = self.writers.clone();
         let writer = self
             .writers
             .run(move |lease| {
                 check_writer(lease)?;
-                super::streams::AppendWriter::new(path, writers)
+                super::streams::AppendWriter::new(path, root, writers)
             })
             .await?;
         Ok(Box::new(writer))
@@ -507,35 +526,40 @@ impl StateStore for FileSystemStateStore {
         }
     }
 
-    fn write_usage_projections(
+    async fn write_usage_projections(
         &self,
-        checkpoint: Option<&[u8]>,
-        jsonl: &[u8],
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
         token_usage: Value,
         cost: Option<f64>,
         revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
         let sf = self.state_file();
-        let _lock = acquire_lock(&sf)?;
-        let mut state = read_json_map(&sf)?;
-        let root = self.root.path();
-        cleanup_accounting_temps(root)?;
-        if let Some(bytes) = checkpoint {
-            durable_replace(&root.join(super::usage_journal::USAGE_CHECKPOINT), bytes)?;
-        }
-        durable_replace(&root.join(TOKEN_USAGE_JSONL), jsonl)?;
-        state.insert("token_usage".into(), token_usage);
-        match cost {
-            Some(cost) => {
-                state.insert("total_cost_usd".into(), serde_json::to_value(cost)?);
-            }
-            None => {
-                state.remove("total_cost_usd");
-            }
-        }
-        state.insert("usage_revision".into(), Value::from(revision));
-        durable_replace(&sf, &serde_json::to_vec(&state)?)?;
-        Ok(crate::usage::RunUsage::from_tree(&state))
+        let root = self.root.path().to_path_buf();
+        self.writers
+            .run(move |lease| {
+                let _lock = acquire_lock(&sf)?;
+                check_writer(lease)?;
+                let mut state = read_json_map(&sf)?;
+                cleanup_accounting_temps(&root)?;
+                if let Some(bytes) = checkpoint {
+                    durable_replace(&root.join(super::usage_journal::USAGE_CHECKPOINT), &bytes)?;
+                }
+                durable_replace(&root.join(TOKEN_USAGE_JSONL), &jsonl)?;
+                state.insert("token_usage".into(), token_usage);
+                match cost {
+                    Some(cost) => {
+                        state.insert("total_cost_usd".into(), serde_json::to_value(cost)?);
+                    }
+                    None => {
+                        state.remove("total_cost_usd");
+                    }
+                }
+                state.insert("usage_revision".into(), Value::from(revision));
+                durable_replace(&sf, &serde_json::to_vec(&state)?)?;
+                Ok(crate::usage::RunUsage::from_tree(&state))
+            })
+            .await
     }
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>) {

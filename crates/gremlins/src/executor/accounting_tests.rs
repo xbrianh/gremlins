@@ -95,7 +95,13 @@ impl AccountingEventFixture for Arc<FileSystemStateStore> {
                 appended?;
                 closed?;
             }
-            journal.project(self.clone(), true).await
+            journal
+                .project(
+                    self.clone(),
+                    true,
+                    accepted.then_some(entry.usage.request_id.as_str()),
+                )
+                .await
         })
     }
 
@@ -103,7 +109,7 @@ impl AccountingEventFixture for Arc<FileSystemStateStore> {
         fixture_block_on(async {
             NativeJournal::load(self.clone())
                 .await?
-                .project(self.clone(), true)
+                .project(self.clone(), true, None)
                 .await
         })
     }
@@ -1269,6 +1275,47 @@ fn malformed_usage_log_record_does_not_rewrite_projections() {
         assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), bytes);
     }
     assert_eq!(std::fs::read(dir.path().join("log")).unwrap(), log);
+}
+
+#[test]
+fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
+    let (dir, store) = seed(json!({}));
+    let first = record("offset", "execution", "first", 3);
+    store.account_event(&first).unwrap();
+    let prefix = std::fs::read(dir.path().join("log")).unwrap();
+    fixture_block_on(async {
+        let mut stream = store.append_stream("log").await.unwrap();
+        // This display-only tail is visible, but has not crossed a sync barrier.
+        stream
+            .write(format!("{}\n", "display".repeat(200)).as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        let mut journal = NativeJournal::load(store.clone()).await.unwrap();
+        journal.project(store.clone(), true, None).await.unwrap();
+        stream.close().await.unwrap();
+    });
+    // Model a crash losing only the unsynced display tail.
+    std::fs::write(dir.path().join("log"), &prefix).unwrap();
+    let second = record("offset", "execution", "next", 9);
+    let mut log = prefix;
+    log.extend_from_slice(&log_line(&second));
+    std::fs::write(dir.path().join("log"), log).unwrap();
+    drop(store);
+    for _ in 0..2 {
+        let reopened = Arc::new(FileSystemStateStore::from_path(dir.path().to_path_buf()));
+        reopened.recover_usage().unwrap();
+        assert_eq!(totals(dir.path()), json!({"prompt_tokens": 12, "turns": 2}));
+        assert_eq!(checkpoint_records(dir.path()), 2);
+        let checkpoint = read_json(dir.path(), "usage_checkpoint.json");
+        let requests: Vec<_> = checkpoint["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["usage"]["request_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(requests, ["first", "next"]);
+    }
 }
 
 #[test]

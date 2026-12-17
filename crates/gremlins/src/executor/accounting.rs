@@ -173,7 +173,7 @@ async fn checkpoint(
 ) -> Result<(), StateError> {
     load_journal(store, journal)
         .await?
-        .project(store.clone(), true)
+        .project(store.clone(), true, None)
         .await?;
     Ok(())
 }
@@ -205,10 +205,10 @@ async fn capture(
     let line = crate::log_record::encode_usage_line(event)
         .map_err(|error| StateError::Other(error.to_string()))?;
     let journal = load_journal(store, journal).await?;
-    if journal
+    let accepted = journal
         .prepare(store.clone(), &record, line.as_bytes())
-        .await?
-    {
+        .await?;
+    if accepted {
         if let Err(error) = log.durable_append(line.into_bytes()).await {
             *unresolved_append = true;
             return Err(error);
@@ -217,7 +217,13 @@ async fn capture(
     } else if *unresolved_append {
         return Ok(());
     }
-    let usage = journal.project(store.clone(), false).await?;
+    let usage = journal
+        .project(
+            store.clone(),
+            false,
+            accepted.then_some(record.usage.request_id.as_str()),
+        )
+        .await?;
     crate::events::emit_usage_committed(&CorrId::new().with_run(run), usage);
     Ok(())
 }
