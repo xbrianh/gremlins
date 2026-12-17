@@ -472,29 +472,16 @@ impl<'a> ParallelGroup<'a> {
                     {
                         return Err(RunError::Message("parallel group cancelled".into()));
                     }
-                    let Some(PendingChild {
-                        definition: child,
-                        recorded,
-                        completed,
-                        seed,
-                    }) = pending.pop_front()
-                    else {
+                    let Some(entry) = pending.pop_front() else {
                         break;
                     };
-                    let child_name = child.first_stage_name().to_owned();
-                    let child_id = recorded.clone().unwrap_or_else(|| {
+                    let child_name = entry.definition.first_stage_name().to_owned();
+                    let child_id = entry.recorded.clone().unwrap_or_else(|| {
                         child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
                     });
+                    let completed = entry.completed;
                     let child = self
-                        .prepare_child(
-                            gremlin,
-                            child,
-                            recorded.is_some(),
-                            completed,
-                            seed,
-                            &child_id,
-                            &child_name,
-                        )
+                        .prepare_child(gremlin, entry, &child_id, &child_name)
                         .await?;
                     if completed
                         || (child.is_finished() && child.exit_code() == Some(0))
@@ -570,21 +557,17 @@ impl<'a> ParallelGroup<'a> {
 
         Ok((child_results, first_error))
     }
-    #[allow(clippy::too_many_arguments)]
     async fn prepare_child(
         &self,
         gremlin: &Gremlin,
-        definition: &dyn GremlinDefinition,
-        recorded: bool,
-        completed: bool,
-        seed: Option<RewindSeed>,
+        entry: PendingChild<'_>,
         child_id: &str,
         child_name: &str,
     ) -> Result<Gremlin, RunError> {
-        if recorded {
-            self.restore_child(gremlin, child_id, completed).await
+        if entry.recorded.is_some() {
+            self.restore_child(gremlin, child_id, entry.completed).await
         } else {
-            self.fork_child(gremlin, definition, seed, child_id, child_name)
+            self.fork_child(gremlin, entry.definition, entry.seed, child_id, child_name)
                 .await
         }
     }

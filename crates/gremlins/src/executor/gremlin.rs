@@ -52,7 +52,6 @@ use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
 use crate::core::env_file;
-use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
@@ -61,7 +60,6 @@ use crate::executor::state::contracts::{
 };
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
-use crate::executor::vars;
 use crate::executor::RunError;
 use crate::schemas::bootstrap::Bootstrap;
 

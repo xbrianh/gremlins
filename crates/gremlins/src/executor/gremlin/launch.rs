@@ -1,4 +1,19 @@
-use super::*;
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::{Map, Value};
+
+use super::{
+    project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
+    WorkDir,
+};
+use crate::clients::client::Client;
+use crate::clients::execution_input::InputRegistry;
+use crate::config;
+use crate::definition::{GremlinDefinition, StaticDefinition};
+use crate::executor::state::contracts::RUN_LOG_BLOB;
+use crate::executor::state::{self, StateData};
+use crate::executor::RunError;
 
 impl Gremlin {
     /// Start a fresh run: generate an id, reserve the state directory, create
@@ -53,9 +68,8 @@ impl Gremlin {
             &state,
         )?;
 
-        // Point the stub at the source path: `init_runtime` reads the hermetic
-        // snapshot through the store and falls back to the source only when no
-        // snapshot blob exists.
+        // Retain the source path so `definition.path()` identifies the
+        // definition before runtime initialization.
         let mut stub = StaticDefinition::stub();
         stub.path = definition_path.clone();
         let stub: Box<dyn GremlinDefinition> = Box::new(stub);
