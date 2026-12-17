@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::gremlin::{Gremlin, GremlinStatus};
+use crate::executor::gremlin::{Gremlin, GremlinStatus, GremlinView};
 use crate::executor::state;
 use crate::executor::state::FileSystemStateStore;
 
@@ -39,8 +39,8 @@ async fn state_view_for_id(id: &str, registry: &Arc<RunRegistry>) -> Result<Grem
             state::stage_error(store.as_ref()),
         ));
     }
-    let gremlin = Gremlin::from(id).map_err(|e| error_response(&format!("gremlin {id}: {e}")))?;
-    Ok(gremlin.status_view())
+    let view = GremlinView::from(id).map_err(|e| error_response(&format!("gremlin {id}: {e}")))?;
+    Ok(view.status_view())
 }
 
 fn live_state_dir(
@@ -81,7 +81,7 @@ mod query_tests {
         assert_eq!(view.exit_code(), Some(0));
         assert_eq!(view.common_json()["exit_code"], 0);
         assert_eq!(view.state_dir, state_dir);
-        let persisted = Gremlin::from(id).unwrap().status_view();
+        let persisted = GremlinView::from(id).unwrap().status_view();
         assert_eq!(persisted.status, "succeeded");
         assert_eq!(persisted.exit_code(), Some(0));
         registry.handle_run_finished(id.to_owned(), 0, false).await;
