@@ -7,26 +7,24 @@ use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-/// A persisted run reader with no mutation or runtime capability.
+/// A persisted run status snapshot taken at open, with no mutation or runtime capability.
 pub struct GremlinView {
-    id: GremlinId,
-    state: StateData,
+    status: GremlinStatus,
 }
 
 impl GremlinView {
     /// Open an existing run through the configured storage backend, without writes.
     pub fn from(id: &str) -> Result<Self, RunError> {
-        let (id, state, _) = open_run_state(id)?;
-        Ok(Self { id, state })
+        let (id, state, tree) = open_run_state(id)?;
+        let mut status = GremlinStatus::from_tree(id.as_str(), &tree, state.state_dir());
+        status.project_root = project_root_from_tree(&tree);
+        status.bail_info = state.stage_error();
+        Ok(Self { status })
     }
 
-    /// Read persisted status, including resolved paths and current-attempt bail details.
-    pub fn status_view(&self) -> GremlinStatus {
-        let tree = self.state.state_tree();
-        let mut view = GremlinStatus::from_tree(self.id.as_str(), &tree, self.state.state_dir());
-        view.project_root = project_root_from_tree(&tree);
-        view.bail_info = self.state.stage_error();
-        view
+    /// Return the status snapshot taken at open, including paths and current-attempt bail details.
+    pub fn status_view(self) -> GremlinStatus {
+        self.status
     }
 }
 
