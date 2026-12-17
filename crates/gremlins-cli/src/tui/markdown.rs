@@ -960,8 +960,12 @@ mod tests {
         let text = text_of(&lines);
         assert_eq!(text, vec!["│ fn main() {}"]);
         let code_line = &lines[0];
+        let colors: std::collections::HashSet<_> = code_line.spans[1..]
+            .iter()
+            .filter_map(|span| span.style.fg)
+            .collect();
         assert!(
-            code_line.spans.len() > 1,
+            colors.len() > 1,
             "comma-annotated rust fence should be highlighted: {code_line:?}"
         );
     }
