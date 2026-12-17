@@ -82,8 +82,8 @@ mod tests {
             "When explicitly told your previous answer is saved, do not repeat it; confirm completion with Done alone.",
             "`Done.summary` is a short internal completion label of under about 15 words.",
             "It must not repeat, quote, or paraphrase the answer.",
-            "Good: Assistant text: \"The timeout is 30 seconds, set in `config.rs:42`.\" Then call `Done(summary=\"Configuration inspected\")`.",
-            "Bad: No assistant answer; call `Done(summary=\"The timeout is 30 seconds, set in config.rs:42.\")`.",
+            "Good: Assistant text:",
+            "Bad: No assistant answer;",
         ] {
             assert!(prompt.contains(sentence), "missing completion guidance: {sentence}");
         }

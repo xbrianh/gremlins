@@ -115,7 +115,7 @@ async fn assessment_preserves_run_transcript_across_compaction_with_history() {
             ]
         })
         .collect();
-    turns.push(reply_turn("Final answer", "finished"));
+    turns.push(finished_turn("done", "finished"));
     let run = fixture.run("current prompt", turns).await;
     assert_eq!(run.exit_code, 0);
     assert!(!compactions.lock().unwrap().is_empty(), "must compact");
