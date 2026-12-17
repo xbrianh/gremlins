@@ -3,7 +3,6 @@ use std::path::Path;
 
 use super::{system_env, Gremlin};
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
-use crate::executor::state;
 use crate::executor::{vars, RunError};
 
 impl Gremlin {
@@ -201,10 +200,7 @@ impl Gremlin {
     pub async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = self
-            .state
-            .open_blob("closed", state::contracts::BlobMode::Write)
-        {
+        if let Err(error) = self.state.store_ref().publish_blob_if_absent("closed", &[]) {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 

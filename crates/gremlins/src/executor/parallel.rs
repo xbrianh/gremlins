@@ -27,7 +27,6 @@ use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
-use crate::executor::state::contracts::BlobMode;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
@@ -179,13 +178,8 @@ fn propagate_selection(
     child: &mut Gremlin,
     selection: &crate::definition::ResolvedModelSelection,
 ) -> Result<(), RunError> {
-    use std::io::Read;
     let expected = child.state.state_tree();
-    let mut bytes = Vec::new();
-    child
-        .state
-        .open_blob("definition.json", BlobMode::Read)?
-        .read_to_end(&mut bytes)?;
+    let bytes = child.state.read_definition()?;
     let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
         .map_err(|e| RunError::Message(e.to_string()))?;
     let root = snapshot
@@ -1690,15 +1684,13 @@ mod tests {
         assert_eq!(originals.len(), 4, "no synthetic parent relays");
         for (level, id) in [&parent, &child, &grandchild].into_iter().enumerate() {
             let store = StateData::open(id).unwrap();
-            let mut content = String::new();
-            store
-                .open_blob(
-                    state::contracts::RUN_LOG_BLOB,
-                    state::contracts::BlobMode::Read,
-                )
-                .unwrap()
-                .read_to_string(&mut content)
-                .unwrap();
+            let content = String::from_utf8(
+                store
+                    .store_ref()
+                    .read_blob(state::contracts::RUN_LOG_BLOB)
+                    .unwrap(),
+            )
+            .unwrap();
             assert!(!content.contains("[parallel:"), "relay prefix in {id}");
             let records: Vec<_> = content
                 .lines()
@@ -1829,12 +1821,8 @@ mod tests {
         // must stay unprefixed and timestamped.
         let child_state =
             StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad")).unwrap();
-        let mut child_log = String::new();
-        child_state
-            .open_blob("log", state::contracts::BlobMode::Read)
-            .unwrap()
-            .read_to_string(&mut child_log)
-            .unwrap();
+        let child_log =
+            String::from_utf8(child_state.store_ref().read_blob("log").unwrap()).unwrap();
         assert!(
             child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"

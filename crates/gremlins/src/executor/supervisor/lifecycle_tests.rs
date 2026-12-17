@@ -217,7 +217,6 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
 async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendants() {
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
-    use std::io::Read;
 
     let id = format!("log-records-{}", state::token_hex(8));
     let corr = CorrId::new()
@@ -280,15 +279,13 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         }
     }
     assert!(persistence_flags.next().is_none(), "missing dispatches");
-    let mut content = String::new();
-    store
-        .open(
-            state::contracts::RUN_LOG_BLOB,
-            state::contracts::BlobMode::Read,
-        )
-        .unwrap()
-        .read_to_string(&mut content)
-        .unwrap();
+    let content = String::from_utf8(
+        store
+            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     assert_eq!(descendants, 2);
     let records: Vec<_> = content
         .lines()
@@ -328,7 +325,6 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
 async fn independent_writers_persist_self_and_dot_descendants_once_without_relay() {
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
-    use std::io::Read;
 
     let parent_id = format!("log-tree-{}", state::token_hex(8));
     let child_id = format!("{parent_id}.child");
@@ -390,15 +386,13 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
     assert_eq!(originals.len(), 6, "writers must not emit synthetic relays");
 
     for (level, store) in stores.iter().enumerate() {
-        let mut content = String::new();
-        store
-            .open(
-                state::contracts::RUN_LOG_BLOB,
-                state::contracts::BlobMode::Read,
-            )
-            .unwrap()
-            .read_to_string(&mut content)
-            .unwrap();
+        let content = String::from_utf8(
+            store
+                .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
         let expected: Vec<_> = originals
             .iter()
             .filter(|event| {
@@ -437,16 +431,13 @@ async fn log_writer_close_drains_and_joins() {
     }
     writer.close().await.unwrap();
     clone.close().await.unwrap();
-    use std::io::Read;
-    let mut content = String::new();
-    store
-        .open(
-            state::contracts::RUN_LOG_BLOB,
-            state::contracts::BlobMode::Read,
-        )
-        .unwrap()
-        .read_to_string(&mut content)
-        .unwrap();
+    let content = String::from_utf8(
+        store
+            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     assert_eq!(content.lines().count(), 100);
     for (n, line) in content.lines().enumerate() {
         let record = crate::log_record::LogRecord::decode(line).unwrap();

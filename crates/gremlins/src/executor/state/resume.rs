@@ -684,9 +684,7 @@ mod tests {
 
     #[test]
     fn readers_see_matching_definition_at_publication_boundaries() {
-        use crate::executor::state::contracts::BlobMode;
         use crate::executor::state::StateData;
-        use std::io::Read;
 
         let dir = tempfile::tempdir().unwrap();
         let store = seed(dir.path());
@@ -695,11 +693,7 @@ mod tests {
                 let store = FileSystemStateStore::from_path(dir.to_path_buf());
                 let state = store.state_tree();
                 let data = StateData::from_store(None, Box::new(store));
-                let mut bytes = Vec::new();
-                data.open_blob("definition.json", BlobMode::Read)
-                    .unwrap()
-                    .read_to_end(&mut bytes)
-                    .unwrap();
+                let bytes = data.read_definition().unwrap();
                 // The alias is still old on both sides of the state commit.
                 assert_eq!(
                     fs::read(dir.join("definition.json")).unwrap(),

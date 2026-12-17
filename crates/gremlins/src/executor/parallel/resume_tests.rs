@@ -255,13 +255,8 @@ async fn regression(nested: bool) {
     };
     for run_id in [&slow_id, &descendant] {
         let child = Gremlin::from(run_id).unwrap();
-        let snapshot: Value = serde_json::from_reader(
-            child
-                .state
-                .open_blob("definition.json", BlobMode::Read)
-                .unwrap(),
-        )
-        .unwrap();
+        let snapshot: Value =
+            serde_json::from_slice(&child.state.read_definition().unwrap()).unwrap();
         assert_eq!(
             snapshot["resolved_model_selection"],
             serde_json::json!(selection)

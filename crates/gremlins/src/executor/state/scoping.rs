@@ -1,7 +1,6 @@
 //! Key-restricted filesystem checkout wrapper.
 use super::contracts::{
-    BlobMode, CancellationToken, Checkout, MissingArtifact, StateBlob, StateError, StateStore,
-    StreamChunk, StreamWriter,
+    CancellationToken, Checkout, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
@@ -169,7 +168,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn initialize_definition(&self, definition: &[u8]) -> Result<(), String>);
     delegate!(inner, fn clear_finished(&self) -> Result<(), String>);
     delegate!(inner, fn recover_resume(&self) -> Result<bool, String>);
-    delegate!(inner, fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>);
+    delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
     delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
     delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);

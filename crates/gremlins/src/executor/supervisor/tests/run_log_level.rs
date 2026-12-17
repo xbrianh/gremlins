@@ -6,7 +6,7 @@ use crate::events::{self, CorrId, EventKind, LogLevel, ReceiverHalf, RunLogLevel
 use crate::executor::{gremlin::Gremlin, state, supervisor};
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
-use std::{fs, io::Read, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 struct Gate {
     release_file: PathBuf,
@@ -122,15 +122,13 @@ fn probe(id: &str, info: bool, debug: bool) -> Vec<String> {
 fn persisted(id: &str, expected: &[String]) {
     use crate::executor::state::contracts::StateStore;
     let store = state::FileSystemStateStore::open(id).unwrap();
-    let mut text = String::new();
-    store
-        .open(
-            state::contracts::RUN_LOG_BLOB,
-            state::contracts::BlobMode::Read,
-        )
-        .unwrap()
-        .read_to_string(&mut text)
-        .unwrap();
+    let text = String::from_utf8(
+        store
+            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     let seen: Vec<_> = text
         .lines()
         .filter_map(

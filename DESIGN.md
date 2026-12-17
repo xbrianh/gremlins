@@ -375,6 +375,13 @@ checks, and file copy) through a single trait. There is no separate
 "localized" companion trait — the filesystem-scoped operations are part of
 `StateStore` itself.
 
+Named blobs are whole values: `read_blob(name)` blocks and returns all bytes,
+with a NotFound I/O error for a missing blob. `publish_blob_if_absent(name, bytes)`
+atomically publishes a complete blob without replacing an existing name; an
+existing name returns false. `delete_blob` removes a blob and `exists` checks
+presence. Stores hand out no file-like blob handles. Definition reads use the
+committed immutable revision rather than the editable `definition.json` file.
+
 Append-only command logs use `StateStore::append_stream(name).await`, which
 returns an owned `StreamWriter`, rather than a synchronous blob writer.
 `write` buffers bytes; `flush` publishes them for `read_stream(name, start..end)`
@@ -394,7 +401,7 @@ partial output readable while a command is still running and preserves append
 order across repeated invocations. Runs drain in-flight store writers before
 publishing terminal completion; they must not detach log-writing tasks.
 
-**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed and every stream the run started is flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
 
 The store has two consumers with different needs:
 

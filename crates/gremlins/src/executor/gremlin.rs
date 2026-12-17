@@ -719,17 +719,10 @@ impl Gremlin {
             )));
         }
 
-        let bytes = {
-            let mut blob = self
-                .state
-                .open_blob("definition.json", state::contracts::BlobMode::Read)
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            blob.read_to_end(&mut bytes)
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            bytes
-        };
+        let bytes = self
+            .state
+            .read_definition()
+            .map_err(|error| RunError::Message(error.to_string()))?;
 
         let definition = StaticDefinition::from_expanded_bytes(&bytes, Some("cmd/true"), None)
             .map_err(|error| RunError::Message(error.to_string()))?;
@@ -971,7 +964,7 @@ mod tests {
     use super::*;
     use crate::executor::test_harness::GremlinBuilder;
 
-    use crate::executor::state::{contracts::BlobMode, FileSystemStateStore};
+    use crate::executor::state::FileSystemStateStore;
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
@@ -1340,13 +1333,7 @@ mod tests {
     }
 
     fn definition_snapshot(gremlin: &Gremlin) -> Value {
-        serde_json::from_reader(
-            gremlin
-                .state
-                .open_blob("definition.json", BlobMode::Read)
-                .unwrap(),
-        )
-        .unwrap()
+        serde_json::from_slice(&gremlin.state.read_definition().unwrap()).unwrap()
     }
 
     fn assert_definition(gremlin: &Gremlin, name: &str) {

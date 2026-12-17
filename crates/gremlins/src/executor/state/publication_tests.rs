@@ -1,14 +1,13 @@
 use super::fields::patch_map;
 use super::*;
 use crate::executor::state::contracts::{
-    BlobMode, MissingArtifact, StateBlob, StateError, StateStore, StreamChunk, StreamWriter,
+    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
 #[path = "stream_tests.rs"]
 mod stream_tests;
-use std::io::{Cursor, Read};
 use std::sync::{Barrier, Mutex};
 
 #[derive(Debug, Default)]
@@ -151,19 +150,14 @@ impl StateStore for MemoryStore {
     fn recover_resume(&self) -> Result<bool, String> {
         Ok(false)
     }
-    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
-        if !matches!(mode, BlobMode::Read) {
-            return Err(StateError::Other("read-only test blob".into()));
-        }
-        let bytes = self
-            .0
+    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
+        self.0
             .lock()
             .unwrap()
             .blobs
             .get(name)
             .cloned()
-            .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
-        Ok(Box::new(Cursor::new(bytes)))
+            .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))
     }
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         super::filesystem::validate_blob_name(name)?;
@@ -324,13 +318,7 @@ impl StateStore for MemoryStore {
 }
 
 fn read_definition(state: &StateData) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    state
-        .open_blob("definition.json", BlobMode::Read)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
+    state.read_definition().unwrap()
 }
 
 struct Registration(String);

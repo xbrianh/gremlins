@@ -1,8 +1,8 @@
 //! Filesystem-backed state storage and attempt lifecycle.
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
-    BlobMode, CancellationToken, Checkout, Collision, MissingArtifact, StateBlob, StateError,
-    StateStore, StreamChunk, StreamWriter,
+    CancellationToken, Checkout, Collision, MissingArtifact, StateError, StateStore, StreamChunk,
+    StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::rand_hex;
@@ -382,27 +382,9 @@ impl StateStore for FileSystemStateStore {
         resume::recover(self.root.path())
     }
 
-    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
+    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         validate_blob_name(name)?;
-        let path = self.root.path().join(name);
-        if let Some(parent) = path.parent() {
-            // Only create parent directories for write-capable modes.
-            // Read mode must not mutate the store.
-            if !matches!(mode, BlobMode::Read) {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        match mode {
-            BlobMode::Read => {
-                opts.read(true);
-            }
-            BlobMode::Write => {
-                opts.write(true).create(true).truncate(true);
-            }
-        }
-        let file = opts.open(&path)?;
-        Ok(Box::new(file))
+        Ok(std::fs::read(self.root.path().join(name))?)
     }
 
     fn exists(&self, name: &str) -> bool {
@@ -859,33 +841,16 @@ impl StateStore for FileSystemStateStore {
             None => None,
         };
         if let Some(bytes) = selected {
-            let mut dst = child_store.open("definition.json", BlobMode::Write)?;
-            use std::io::Write;
-            dst.write_all(&bytes)?;
+            std::fs::write(tmp_dir.join("definition.json"), &bytes)?;
         }
 
-        // Carry the log forward so that `gremlins log` and `gremlins debug`
-        // see the full history across `--stage` resumes.
-        if self.exists(RUN_LOG_BLOB) {
-            let mut src = self.open(RUN_LOG_BLOB, BlobMode::Read)?;
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            src.read_to_end(&mut bytes)?;
-            let mut dst = child_store.open(RUN_LOG_BLOB, BlobMode::Write)?;
-            use std::io::Write;
-            dst.write_all(&bytes)?;
-        }
-
-        // Carry the per-stage token usage log forward so that `gremlins
-        // analyze` sees the full history across `--stage` resumes.
-        if self.exists(TOKEN_USAGE_JSONL) {
-            let mut src = self.open(TOKEN_USAGE_JSONL, BlobMode::Read)?;
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            src.read_to_end(&mut bytes)?;
-            let mut dst = child_store.open(TOKEN_USAGE_JSONL, BlobMode::Write)?;
-            use std::io::Write;
-            dst.write_all(&bytes)?;
+        // Preserve full history for log, debug, and analyze across `--stage` resumes.
+        for name in [RUN_LOG_BLOB, TOKEN_USAGE_JSONL] {
+            if self.exists(name) {
+                let mut source = std::fs::File::open(self.root.path().join(name))?;
+                let mut destination = std::fs::File::create(tmp_dir.join(name))?;
+                std::io::copy(&mut source, &mut destination)?;
+            }
         }
 
         if self.root.path().join("definition-revisions").exists() {

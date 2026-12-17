@@ -70,12 +70,8 @@ pub enum Collision {
 }
 
 // ---------------------------------------------------------------------------
-// StateBlob / BlobMode
+// Stream readers and writers
 // ---------------------------------------------------------------------------
-
-/// A general handle for named state-directory files.
-pub trait StateBlob: std::io::Read + std::io::Write + std::io::Seek + Send {}
-impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> StateBlob for T {}
 
 /// An uncached, seekable reader of a named stream's visible bytes.
 pub struct StreamReader {
@@ -128,15 +124,6 @@ impl std::io::Seek for StreamReader {
             position.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid stream seek"))?;
         Ok(self.position)
     }
-}
-
-/// How to open a named blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlobMode {
-    /// Open an existing file for reading only. Fails if absent.
-    Read,
-    /// Create or truncate for writing.
-    Write,
 }
 
 /// A stream only grows and has one writer at a time. `write` may only buffer;
@@ -328,12 +315,8 @@ pub trait StateStore: Send + Sync + Debug {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err("invalid definition revision ID".into());
         }
-        let mut blob = self
-            .open(&format!("definition-revisions/{id}.json"), BlobMode::Read)
-            .map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut blob, &mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
+        self.read_blob(&format!("definition-revisions/{id}.json"))
+            .map_err(|e| e.to_string())
     }
 
     /// Remove the terminal marker through the selected backend.
@@ -346,9 +329,9 @@ pub trait StateStore: Send + Sync + Debug {
         Err("resume recovery is unsupported by this state store".into())
     }
 
-    /// Open a named blob in the state directory. Creates parent directories
-    /// as needed. The returned handle supports Read + Write + Seek.
-    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>;
+    /// Block and read a whole blob without mutating the store.
+    /// A missing blob is an `Io` error of kind `NotFound`.
+    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
     /// Check whether a named blob exists without creating it.
     fn exists(&self, name: &str) -> bool;
