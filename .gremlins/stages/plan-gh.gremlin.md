@@ -6,7 +6,7 @@ required-prompt: true
 
 ```config
 skip-if-exists: artifact://plan.md
-inputs.instructions: artifact://instructions.txt?
+inputs.instructions: artifact://instructions.md?
 inputs.base_ref: content("artifact://base_ref")
 outputs.plan: artifact://plan.md
 idle-timeout: 600

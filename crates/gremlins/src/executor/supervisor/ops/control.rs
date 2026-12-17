@@ -273,7 +273,7 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use state::StateStore;
+    use state::contracts::StateStore;
 
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
@@ -395,18 +395,11 @@ fn resume_definition_bytes(
     gremlin: &Gremlin,
     snapshot: &serde_json::Map<String, Value>,
 ) -> Result<Vec<u8>, String> {
-    if let Some(Value::String(revision)) = snapshot.get("definition_revision") {
-        return gremlin.state.store_ref().read_definition_revision(revision);
-    }
-    let mut blob = gremlin
-        .state
-        .store_ref()
-        .open("definition.json", state::BlobMode::Read)
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    use std::io::Read;
-    blob.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    Ok(bytes)
+    let revision = snapshot
+        .get("definition_revision")
+        .and_then(Value::as_str)
+        .ok_or("saved definition has no valid committed revision")?;
+    gremlin.state.store_ref().read_definition_revision(revision)
 }
 
 fn load_definition_snapshot(

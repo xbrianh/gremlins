@@ -26,8 +26,8 @@ use crate::executor::parallel::run_parallel;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::state;
+use crate::executor::state::contracts::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::state::progress::{cursor_frame, sequence_cursor_path};
-use crate::executor::state::{StateStore, ACTIVE_INVOCATIONS};
 use crate::executor::RunError;
 use indexmap::IndexMap;
 
@@ -266,12 +266,7 @@ async fn run_stage_scoped(
         let mut frame = resume_frame(gremlin, sequences.len())
             .cloned()
             .unwrap_or_else(|| cursor_frame(stage));
-        let admitted = frame["admitted"] == true
-            || frame.get("child").is_some()
-            || frame["child_index"].as_u64().is_some_and(|index| index > 0)
-            || frame["branches"]
-                .as_object()
-                .is_some_and(|branches| !branches.is_empty());
+        let admitted = frame["admitted"] == true;
         if !admitted {
             if skip_guard_exists(
                 gremlin.state.store_ref(),
@@ -427,11 +422,9 @@ async fn run_sequence(
         .and_then(|f| f["child_index"].as_u64())
         .unwrap_or(0) as usize;
 
-    let admitted = saved_frame.as_ref().is_some_and(|frame| {
-        frame["admitted"] == true
-            || frame.get("child").is_some()
-            || frame["child_index"].as_u64().is_some_and(|index| index > 0)
-    });
+    let admitted = saved_frame
+        .as_ref()
+        .is_some_and(|frame| frame["admitted"] == true);
 
     // Non-repeating: run children once. Preparing each child persists the parent
     // position and admission before dispatch, including on unguarded sequences.
@@ -1786,11 +1779,11 @@ mod tests {
         gremlin.definition =
             Box::new(StaticDefinition::from_source_file(&path, None, None).unwrap());
         gremlin.definition_path = Some(path);
-        std::fs::write(
-            gremlin.state.state_dir().join("definition.json"),
-            gremlin.definition.serialize().unwrap(),
-        )
-        .unwrap();
+        gremlin
+            .state
+            .store_ref()
+            .initialize_definition(&gremlin.definition.serialize().unwrap())
+            .unwrap();
         (sandbox, gremlin)
     }
 

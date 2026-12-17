@@ -486,21 +486,7 @@ async fn profile_history(fork_c: bool) {
     let id = launch(&registry, &path, Some("profile/A")).await;
     drop(shutdown);
     let dir = Gremlin::from(&id).unwrap().state.state_dir();
-    // Model a pre-revision run, including noncanonical snapshot whitespace.
-    let mut legacy = read_json(dir.join("state.json"));
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("definition_revision");
-    legacy.as_object_mut().unwrap().remove("definition_history");
-    state::write_state(&dir, legacy.as_object().unwrap()).unwrap();
-    fs::remove_dir_all(dir.join("definition-revisions")).unwrap();
-    let a = format!(
-        "{}\n\n",
-        serde_json::to_string_pretty(&read_json(dir.join("definition.json"))).unwrap()
-    )
-    .into_bytes();
-    fs::write(dir.join("definition.json"), &a).unwrap();
+    let a = fs::read(dir.join("definition.json")).unwrap();
     fs::write(&gate, "ready").unwrap();
     run(&id, Some("profile/B"), None).await;
     let b = fs::read(dir.join("definition.json")).unwrap();

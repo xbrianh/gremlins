@@ -11,8 +11,6 @@
 use std::collections::HashMap;
 #[cfg(test)]
 use std::fmt::Debug;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,16 +21,15 @@ use crate::config;
 
 mod backend;
 pub mod contracts;
-use contracts::join_state_via_content;
-pub use contracts::{
-    BlobMode, CancellationToken, Checkout, Collision, DuplicateArtifact, GremlinBlobReader,
-    MissingArtifact, StateBlob, StateError, StateStore,
+use contracts::{
+    BlobMode, Checkout, Collision, MissingArtifact, StateBlob, StateError, StateStore,
 };
-pub(crate) use contracts::{ACTIVE_INVOCATIONS, FINISHED_MARKER, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 
 mod artifacts;
 mod durable;
+mod fields;
 mod filesystem;
+pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
 pub(crate) use durable::attempt_dir_path;
 #[cfg(test)]
@@ -57,31 +54,12 @@ mod publication_tests;
 mod resume;
 mod revision;
 mod usage_journal;
+pub(super) mod usage_projection;
 #[cfg(test)]
 use usage_journal::persist_native_accounting;
-pub(crate) use usage_journal::read_usage_ledger;
+pub(crate) use usage_journal::read_usage_records;
 #[cfg(test)]
 use usage_journal::{cleanup_accounting_temps, NativeJournal};
-
-/// Apply an entry update in place; removals never create or repair a map.
-fn patch_map(data: &mut Map<String, Value>, key: &str, entry_id: &str, value: Option<Value>) {
-    match value {
-        Some(value) => {
-            let field = data.entry(key).or_insert_with(|| Value::Object(Map::new()));
-            if !field.is_object() {
-                *field = Value::Object(Map::new());
-            }
-            if let Some(entries) = field.as_object_mut() {
-                entries.insert(entry_id.into(), value);
-            }
-        }
-        None => {
-            if let Some(entries) = data.get_mut(key).and_then(Value::as_object_mut) {
-                entries.remove(entry_id);
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // StateData — the public handle that owns identity + store
@@ -237,16 +215,21 @@ impl StateData {
         mode: BlobMode,
     ) -> Result<Box<dyn StateBlob>, StateError> {
         if name == "definition.json" && matches!(mode, BlobMode::Read) {
-            if let Some(Value::String(id)) = self.store.read_field("definition_revision") {
-                let bytes = self
-                    .store
-                    .read_definition_revision(&id)
-                    .map_err(|e| StateError::Io(std::io::Error::other(e)))?;
-                return Ok(Box::new(std::io::Cursor::new(bytes)));
-            }
+            let revision = self.store.read_field("definition_revision");
+            let id = revision.as_ref().and_then(Value::as_str).ok_or_else(|| {
+                StateError::Io(std::io::Error::other(
+                    "saved definition has no valid committed revision",
+                ))
+            })?;
+            let bytes = self
+                .store
+                .read_definition_revision(id)
+                .map_err(|e| StateError::Io(std::io::Error::other(e)))?;
+            return Ok(Box::new(std::io::Cursor::new(bytes)));
         }
         self.store.open(name, mode)
     }
+    #[cfg(test)]
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
     pub fn clear_stage_error(&self, attempt: &str) {
         clear_stage_error(self.store.as_ref(), attempt);
@@ -317,37 +300,10 @@ impl StateData {
 // Free functions (unchanged)
 // ---------------------------------------------------------------------------
 
-fn rand_hex(n_bytes: usize) -> String {
-    let mut buf = vec![0u8; n_bytes];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (seed >> ((i % 16) * 8)) as u8;
-        }
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub use crate::core::entropy::secure_token_hex;
 
 pub fn token_hex(n_bytes: usize) -> String {
-    rand_hex(n_bytes)
-}
-
-fn now_utc() -> libc::tm {
-    let mut t: libc::time_t = 0;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::time(std::ptr::addr_of_mut!(t));
-        libc::gmtime_r(std::ptr::addr_of!(t), std::ptr::addr_of_mut!(tm));
-    }
-    tm
+    durable::rand_hex(n_bytes)
 }
 
 fn now_components() -> (libc::tm, u32, u32) {
@@ -362,20 +318,6 @@ fn now_components() -> (libc::tm, u32, u32) {
         tm
     };
     (tm, since_epoch.subsec_millis(), since_epoch.subsec_micros())
-}
-
-/// `%Y-%m-%dT%H:%M:%SZ` — second precision, UTC.
-pub fn now_stamp() -> String {
-    let tm = now_utc();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-    )
 }
 
 /// `[YYYY-MM-DDTHH:MM:SS.sssZ]` — millisecond precision, UTC.
@@ -440,53 +382,6 @@ pub fn now_iso() -> String {
     )
 }
 
-pub fn default_for(name: &str) -> Option<Value> {
-    Some(match name {
-        "attempt" | "kind" | "project_root" | "workdir" | "status" | "started_at"
-        | "description" | "parent_id" | "model" | "definition_path" | "stage" | "group_name"
-        | "child_key" => Value::String(String::new()),
-        "definition_args" => Value::Array(Vec::new()),
-        "stage_inputs" | "metadata" => Value::Object(Map::new()),
-        "pid" | "pid_recorded_at" | "exit_code" => Value::Null,
-        _ => return None,
-    })
-}
-
-pub fn field_names() -> [&'static str; 19] {
-    [
-        "attempt",
-        "kind",
-        "project_root",
-        "workdir",
-        "status",
-        "started_at",
-        "description",
-        "parent_id",
-        "definition_args",
-        "model",
-        "definition_path",
-        "stage",
-        "pid",
-        "pid_recorded_at",
-        "stage_inputs",
-        "metadata",
-        "group_name",
-        "child_key",
-        "exit_code",
-    ]
-}
-
-fn as_i64(v: &Value) -> i64 {
-    match v {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .unwrap_or(0),
-        Value::String(s) => s.parse().unwrap_or(0),
-        _ => 0,
-    }
-}
-
 fn attempt_of(data: &Map<String, Value>) -> String {
     match data.get("attempt") {
         Some(Value::String(s)) => s.clone(),
@@ -543,6 +438,11 @@ pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::contracts::{
+        BlobMode, Checkout, Collision, MissingArtifact, StateBlob, StateError, StateStore,
+        ACTIVE_INVOCATIONS,
+    };
+    use super::fields::{as_i64, patch_map};
     use super::*;
     use crate::test_support::with_sandbox;
 
@@ -1200,7 +1100,6 @@ mod tests {
             // Read back via Read
             {
                 let mut blob = d.open_blob("token_usage.jsonl", BlobMode::Read).unwrap();
-                use std::io::Read;
                 let mut body = String::new();
                 blob.read_to_string(&mut body).unwrap();
                 let lines: Vec<&str> = body.lines().collect();
@@ -1852,10 +1751,10 @@ mod tests {
                 let mut initial = Map::new();
                 initial.insert("id".into(), Value::String("gr-definition".into()));
                 let store = FileSystemStateStore::create("gr-definition", &initial, false).unwrap();
-                let initial = store.state_tree();
                 let original = b"{\"name\":\"parent\"}";
                 let replacement = b"{\"name\":\"replacement\"}";
-                std::fs::write(store.root_dir().join("definition.json"), original).unwrap();
+                store.initialize_definition(original).unwrap();
+                let initial = store.state_tree();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
 
@@ -1935,9 +1834,9 @@ mod tests {
                 initial.insert("stage".into(), Value::String("build".into()));
                 initial.insert("status".into(), Value::String("stopped".into()));
                 let store = FileSystemStateStore::create(id, &initial, false).unwrap();
-                let initial = store.state_tree();
                 let original = b"{\"name\":\"parent\"}";
-                std::fs::write(store.root_dir().join("definition.json"), original).unwrap();
+                store.initialize_definition(original).unwrap();
+                let initial = store.state_tree();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();
@@ -2018,7 +1917,7 @@ mod tests {
                 std::fs::create_dir_all(&parent_dir).unwrap();
                 let store = FileSystemStateStore::from_path(parent_dir.clone());
                 store.write_state(&initial).unwrap();
-                std::fs::write(parent_dir.join("definition.json"), b"original").unwrap();
+                store.initialize_definition(b"original").unwrap();
                 let uri = Uri::new("artifact".into(), "kept".into());
                 store.write_into_registry(&uri, "preserved").await.unwrap();
                 let state_before = std::fs::read(store.state_file()).unwrap();

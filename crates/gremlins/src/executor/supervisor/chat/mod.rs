@@ -465,7 +465,8 @@ pub(crate) fn create_chat_gremlin(
     env: &HashMap<String, String>,
 ) -> Result<Gremlin, String> {
     use crate::executor::gremlin::RuntimeConfig;
-    use crate::executor::state::{BlobMode, StateData};
+    use crate::executor::state::contracts::BlobMode;
+    use crate::executor::state::StateData;
 
     let project_root = project_root.to_path_buf();
 

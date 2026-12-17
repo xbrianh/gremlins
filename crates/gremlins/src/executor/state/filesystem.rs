@@ -1,17 +1,19 @@
 //! Filesystem-backed state storage and attempt lifecycle.
+use super::contracts::FINISHED_MARKER;
+use super::contracts::{
+    BlobMode, CancellationToken, Checkout, Collision, MissingArtifact, StateBlob, StateError,
+    StateStore,
+};
+use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
+use super::durable::rand_hex;
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, latest_attempt_dir, locked_update,
     read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
+use super::fields::{as_i64, default_for, now_stamp, patch_map};
 use super::usage_journal::persist_native_accounting;
-use super::{as_i64, default_for, patch_map, rand_hex, FINISHED_MARKER};
 use super::{history, progress, projection, resume};
-use super::{now_stamp, ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
-use super::{
-    BlobMode, CancellationToken, Checkout, Collision, MissingArtifact, StateBlob, StateError,
-    StateStore,
-};
 use crate::artifacts::uri::Uri;
 use crate::config;
 use serde_json::{Map, Value};
@@ -492,7 +494,7 @@ impl StateStore for FileSystemStateStore {
 
     fn native_accounting_event(
         &self,
-        record: &crate::executor::accounting::UsageRecord,
+        record: &crate::usage_record::UsageRecord,
         line: &[u8],
     ) -> Result<crate::usage::RunUsage, StateError> {
         persist_native_accounting(&self.state_file(), Some(record), Some(line))
@@ -619,6 +621,11 @@ impl StateStore for FileSystemStateStore {
             initial.insert("id".into(), Value::String(child_gremlin_id.to_string()));
             initial.insert("progress_history_complete".into(), Value::Bool(true));
             initial.insert("progress_history".into(), Value::Array(Vec::new()));
+            for field in ["definition_revision", "definition_history"] {
+                if let Some(value) = child_store.state_tree().get(field) {
+                    initial.insert(field.into(), value.clone());
+                }
+            }
             child_store.write_state(&initial)?;
             child_store.writers = Default::default();
             Ok(Box::new(child_store))
@@ -643,6 +650,11 @@ impl StateStore for FileSystemStateStore {
             initial.insert("id".into(), Value::String(child_gremlin_id.to_string()));
             initial.insert("progress_history_complete".into(), Value::Bool(true));
             initial.insert("progress_history".into(), Value::Array(Vec::new()));
+            for field in ["definition_revision", "definition_history"] {
+                if let Some(value) = child_store.state_tree().get(field) {
+                    initial.insert(field.into(), value.clone());
+                }
+            }
             child_store.write_state(&initial)?;
             child_store.writers = Default::default();
             Ok(Box::new(child_store))
@@ -782,16 +794,15 @@ impl StateStore for FileSystemStateStore {
         if definition.is_some() {
             resume_write_failure("fork-definition")?;
         }
-        if self.exists("definition.json") || self.read_field("definition_revision").is_some() {
-            let bytes = if let Some(Value::String(id)) = self.read_field("definition_revision") {
-                self.read_definition_revision(&id)?
-            } else {
-                let mut src = self.open("definition.json", BlobMode::Read)?;
-                let mut bytes = Vec::new();
-                use std::io::Read;
-                src.read_to_end(&mut bytes)?;
-                bytes
-            };
+        let selected = match expected.get("definition_revision") {
+            Some(Value::String(revision)) => Some(self.read_definition_revision(revision)?),
+            Some(_) => return Err("invalid definition_revision: expected a string".into()),
+            None if self.exists("definition.json") => {
+                return Err("saved definition has no committed revision".into());
+            }
+            None => None,
+        };
+        if let Some(bytes) = selected {
             let mut dst = child_store.open("definition.json", BlobMode::Write)?;
             use std::io::Write;
             dst.write_all(&bytes)?;
@@ -827,19 +838,11 @@ impl StateStore for FileSystemStateStore {
                 &tmp_dir.join("definition-revisions"),
             )?;
         }
-        // Import a legacy snapshot against parent provenance before merging any
-        // child attempt/model fields. Only the unpublished child is mutated.
-        let mut parent_snapshot = expected.clone();
-        parent_snapshot.remove(ACTIVE_INVOCATIONS);
-        child_store.write_state(&parent_snapshot)?;
-        if !expected.contains_key("definition_revision") && child_store.exists("definition.json") {
-            child_store.publish_resume(&Map::new(), None)?;
-        }
-        let inherited = child_store.state_tree();
         let mut child_state = rewind_state.clone();
         child_state.remove(ACTIVE_INVOCATIONS);
         for field in ["definition_revision", "definition_history"] {
-            if let Some(value) = inherited.get(field) {
+            child_state.remove(field);
+            if let Some(value) = expected.get(field) {
                 child_state.insert(field.into(), value.clone());
             }
         }
@@ -847,10 +850,6 @@ impl StateStore for FileSystemStateStore {
         child_store.write_state(&child_state)?;
         if let Some(bytes) = definition {
             child_store.initialize_definition(bytes)?;
-        } else if !child_state.contains_key("definition_revision")
-            && child_store.exists("definition.json")
-        {
-            child_store.publish_resume(&Map::new(), None)?;
         }
 
         // Rewrite registry paths before publication. No fallible preparation

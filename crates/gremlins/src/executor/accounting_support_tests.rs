@@ -1,6 +1,7 @@
 //! Disk fixtures and projection assertions for accounting tests.
 use super::accounting::{AccountingCollector, UsageRecord};
-use super::state::{FileSystemStateStore, StateStore};
+use super::state::contracts::StateStore;
+use super::state::FileSystemStateStore;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;

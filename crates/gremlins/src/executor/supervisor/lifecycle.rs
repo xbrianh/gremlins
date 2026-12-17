@@ -108,19 +108,22 @@ impl LogWriter {
 /// blob, returning its owner. Unsubscribe before closing.
 fn spawn_log_writer(
     mut log_rx: ReceiverHalf<EventKind>,
-    store: Arc<dyn state::StateStore + Send + Sync>,
+    store: Arc<dyn state::contracts::StateStore + Send + Sync>,
     run_id: String,
 ) -> LogWriter {
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let file: Option<Arc<std::sync::Mutex<Box<dyn state::StateBlob>>>> =
-            match store.open(state::RUN_LOG_BLOB, state::BlobMode::Append) {
-                Ok(blob) => Some(Arc::new(std::sync::Mutex::new(blob))),
-                Err(e) => {
-                    log::error!("log writer: failed to open log blob: {e}");
-                    None
-                }
-            };
+        let file: Option<Arc<std::sync::Mutex<Box<dyn state::contracts::StateBlob>>>> = match store
+            .open(
+                state::contracts::RUN_LOG_BLOB,
+                state::contracts::BlobMode::Append,
+            ) {
+            Ok(blob) => Some(Arc::new(std::sync::Mutex::new(blob))),
+            Err(e) => {
+                log::error!("log writer: failed to open log blob: {e}");
+                None
+            }
+        };
 
         // A single long-lived blocking writer drains a channel of stamped
         // JSONL records, so the async task never blocks on the synchronous

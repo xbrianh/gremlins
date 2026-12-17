@@ -91,7 +91,7 @@ outputs.base: artifact://{{options.artifact_ns}}address/base_sha
 ```
 
 ```run
-printf "%s" "$(git rev-parse HEAD)" > "{base}"
+git rev-parse --verify HEAD > "{base}"
 ```
 
 # @sequence address

@@ -318,7 +318,7 @@ fn result_text(request: &CapturedHttpRequest, call_id: &str) -> String {
 // from the assessor (which must not have run yet) or the rejection message.
 struct WriteAfterReminder {
     http: SequencedHttpClient,
-    state: std::sync::Weak<dyn crate::executor::state::StateStore + Send + Sync>,
+    state: std::sync::Weak<dyn crate::executor::state::contracts::StateStore + Send + Sync>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     main_state_dir: PathBuf,
 }

@@ -72,7 +72,7 @@ pub(crate) struct RunHandle {
     pub interactive: InteractiveHandle,
     /// State store handle for live state inspection, including runs in a
     /// TempDir (ephemeral runs) rather than under config::state_root().
-    pub store: Arc<dyn state::StateStore + Send + Sync>,
+    pub store: Arc<dyn state::contracts::StateStore + Send + Sync>,
     /// Owns the log writer so finish and stop paths can drain and join it.
     pub log_writer: Option<LogWriter>,
     /// Bus subscriber for the run's lossless log-writer subscription.
@@ -92,7 +92,7 @@ pub(crate) struct RunState {
 // ── Re-exports ──────────────────────────────────────────────────────────
 
 /// The state store handle a live run exposes to the query ops.
-pub(crate) type StoreHandle = Arc<dyn state::StateStore + Send + Sync>;
+pub(crate) type StoreHandle = Arc<dyn state::contracts::StateStore + Send + Sync>;
 
 /// What `stop_run` hands back when the id was live: the run's state
 /// broadcaster so the caller can finish client cleanup.

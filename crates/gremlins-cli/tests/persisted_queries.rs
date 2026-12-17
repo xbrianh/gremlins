@@ -337,30 +337,23 @@ fn land_definition_rejects_malformed_revision_with_original_error() {
 }
 
 #[test]
-fn land_uses_committed_revision_and_legacy_alias() {
-    for revision in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let extra = if revision {
-            json!({"definition_revision": "committed"})
-        } else {
-            json!({})
-        };
-        let dir = fixture(root.path(), "gr-land-fixture", extra);
-        let definition = json!({"default_model": "cmd/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
-        if revision {
-            fs::create_dir(dir.join("definition-revisions")).unwrap();
-            fs::write(
-                dir.join("definition-revisions/committed.json"),
-                definition.to_string(),
-            )
-            .unwrap();
-            fs::write(dir.join("definition.json"), "stale invalid alias").unwrap();
-        } else {
-            fs::write(dir.join("definition.json"), definition.to_string()).unwrap();
-        }
-        assert_eq!(
-            success(cli(root.path(), &["land", "gr-land-fixture"])),
-            "landed"
-        );
-    }
+fn land_uses_committed_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = fixture(
+        root.path(),
+        "gr-land-fixture",
+        json!({"definition_revision": "committed"}),
+    );
+    let definition = json!({"default_model": "cmd/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
+    fs::create_dir(dir.join("definition-revisions")).unwrap();
+    fs::write(
+        dir.join("definition-revisions/committed.json"),
+        definition.to_string(),
+    )
+    .unwrap();
+    fs::write(dir.join("definition.json"), "stale invalid alias").unwrap();
+    assert_eq!(
+        success(cli(root.path(), &["land", "gr-land-fixture"])),
+        "landed"
+    );
 }

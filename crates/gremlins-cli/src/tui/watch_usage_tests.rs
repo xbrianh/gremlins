@@ -13,7 +13,7 @@ use gremlins::{
     executor::{
         accounting::UsageRecord,
         gremlin::{Gremlin, GremlinConfig, RunListing},
-        state::{FileSystemStateStore, StateStore},
+        state::{contracts::StateStore, FileSystemStateStore},
     },
     log_record::LogRecord,
     usage::RunUsage,
@@ -433,9 +433,9 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
         let persisted = gremlins::config::state_root().join(format!("{id}-0001"));
         std::fs::create_dir_all(&persisted).unwrap();
         std::fs::write(persisted.join("state.json"), json!({"id": id}).to_string()).unwrap();
-        std::fs::copy(
-            f.gremlin.status_view().state_dir.join("definition.json"),
-            persisted.join("definition.json"),
+        gremlins::executor::state::contracts::StateStore::initialize_definition(
+            &gremlins::executor::state::FileSystemStateStore::from_path(persisted.clone()),
+            &std::fs::read(f.gremlin.status_view().state_dir.join("definition.json")).unwrap(),
         )
         .unwrap();
         std::fs::write(persisted.join("log"), format!("{}\n", records.join("\n"))).unwrap();

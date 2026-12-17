@@ -3,7 +3,7 @@
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
 use serde::Serialize;
 
-use crate::executor::state::StateStore;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 
 /// Build a descendant identity from structural ancestry and a persisted try.

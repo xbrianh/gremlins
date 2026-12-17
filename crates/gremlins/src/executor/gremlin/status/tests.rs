@@ -1,8 +1,9 @@
 use super::*;
 use crate::executor::gremlin::definition_read::{definition_bytes_from_store, DefinitionReadError};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::StateStore;
-use crate::executor::state::{BlobMode, FileSystemStateStore};
+use crate::executor::state::contracts::BlobMode;
+use crate::executor::state::contracts::StateStore;
+use crate::executor::state::FileSystemStateStore;
 use crate::test_support::Sandbox;
 use serde_json::json;
 use std::io::Write;
@@ -121,7 +122,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
             }),
         );
         if finished {
-            std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
+            std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
         }
         let before = store.state_tree();
         let gremlin = Gremlin::from(&id).unwrap();
@@ -218,7 +219,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
         "gr-status",
         json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}, "total_cost_usd": 1.25}),
     );
-    std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
+    std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
     let gremlin = Gremlin::from("gr-status").unwrap();
     assert!(gremlin.definition.is_stub());
     let view = gremlin.status_view();
@@ -313,7 +314,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
         let id = format!("gr-process-{index}");
         let store = create(&id, extra);
         if finished {
-            std::fs::write(store.root_dir().join(state::FINISHED_MARKER), "").unwrap();
+            std::fs::write(store.root_dir().join(state::contracts::FINISHED_MARKER), "").unwrap();
         }
         let before = store.state_tree();
         assert_eq!(
@@ -338,8 +339,8 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
         "gr-marker-error",
         json!({"pid": std::process::id(), "started_at": "1970-01-01T00:00:00Z"}),
     );
-    let marker = store.root_dir().join(state::FINISHED_MARKER);
-    std::os::unix::fs::symlink(state::FINISHED_MARKER, &marker).unwrap();
+    let marker = store.root_dir().join(state::contracts::FINISHED_MARKER);
+    std::os::unix::fs::symlink(state::contracts::FINISHED_MARKER, &marker).unwrap();
     assert!(marker.try_exists().is_err());
     assert_eq!(
         Gremlin::from("gr-marker-error")
@@ -351,18 +352,10 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
 }
 
 #[test]
-fn definition_bytes_revision_is_authoritative_and_unrevisioned_alias_is_exact() {
+fn definition_bytes_revision_is_authoritative() {
     let _sandbox = Sandbox::new();
     let store = create("gr-definition", json!({}));
-    // Unrevisioned stores use the alias verbatim, including whitespace.
-    let legacy = br#"{ "stages": [] }"#;
-    store
-        .open("definition.json", BlobMode::Write)
-        .unwrap()
-        .write_all(legacy)
-        .unwrap();
     let gremlin = Gremlin::from("gr-definition").unwrap();
-    assert_eq!(gremlin.definition_bytes().unwrap(), legacy);
     let committed = br#"{"stages":[]}"#;
     store.initialize_definition(committed).unwrap();
     store
@@ -452,20 +445,11 @@ fn definition_snapshot_rejects_corrupt_saved_bytes() {
 
 #[test]
 fn definition_errors_preserve_caller_specific_context() {
-    for (error, persisted) in [
-        (
+    {
+        let (error, persisted) = (
             DefinitionReadError::Revision("missing".into()),
             "failed to read definition revision: missing",
-        ),
-        (
-            DefinitionReadError::Open("missing".into()),
-            "failed to open definition: missing",
-        ),
-        (
-            DefinitionReadError::Read("missing".into()),
-            "failed to read definition: missing",
-        ),
-    ] {
+        );
         assert_eq!(error.query_message(), "missing");
         assert_eq!(error.to_string(), persisted);
     }

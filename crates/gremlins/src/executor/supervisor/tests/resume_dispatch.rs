@@ -4,6 +4,7 @@
 use super::{spawn_test_actor, TestRegistry};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state;
+use crate::executor::state::contracts::StateStore as _;
 use crate::executor::supervisor::{handle_resume, test_provider::pending_request};
 use crate::test_support::Sandbox;
 use serde_json::{json, Value};
@@ -81,6 +82,12 @@ fn seed(sandbox: &Sandbox, stage: Value) -> PathBuf {
         .unwrap(),
     )
     .unwrap();
+    let alias = dir.join("definition.json");
+    let bytes = fs::read(&alias).unwrap();
+    fs::remove_file(&alias).unwrap();
+    state::FileSystemStateStore::from_path(dir.clone())
+        .initialize_definition(&bytes)
+        .unwrap();
     fs::write(dir.join("finished"), "original").unwrap();
     dir
 }

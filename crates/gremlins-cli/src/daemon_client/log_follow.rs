@@ -1,6 +1,6 @@
 use super::{LineFollower, ReadNew};
 use gremlins::events::CorrId;
-use gremlins::executor::{gremlin::Gremlin, state::StateError};
+use gremlins::executor::{gremlin::Gremlin, state::contracts::StateError};
 use gremlins::{log_record::LogRecord, GremlinBlobReader};
 use std::{
     collections::VecDeque,
@@ -990,11 +990,10 @@ mod tests {
             r#"{"id":"gr-follow-test","exit_code":null,"definition_path":"definition.json"}"#,
         )
         .unwrap();
-        fs::write(
-            dir.join("definition.json"),
-            r#"{"default_model":"cmd/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
-        )
-        .unwrap();
+        gremlins::executor::state::contracts::StateStore::initialize_definition(
+            &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
+            br#"{"default_model":"cmd/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
+        ).unwrap();
         let (mut follow, initial) =
             LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
         assert!(initial.is_empty());

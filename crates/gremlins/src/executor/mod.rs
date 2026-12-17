@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::clients::backend::ClientError;
-use crate::executor::state::StateError;
+use crate::executor::state::contracts::StateError;
 
 /// Read a string field from a JSON object, defaulting to `""`.
 pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {

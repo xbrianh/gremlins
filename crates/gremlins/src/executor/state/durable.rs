@@ -1,9 +1,10 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
-use super::{rand_hex, StateError};
+use super::contracts::StateError;
 use crate::config;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -328,4 +329,21 @@ pub(super) fn copy_dir_sync(src: &Path, dst: &Path) -> Result<(), std::io::Error
         }
     }
     Ok(())
+}
+
+pub(super) fn rand_hex(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    let filled = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (seed >> ((i % 16) * 8)) as u8;
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }

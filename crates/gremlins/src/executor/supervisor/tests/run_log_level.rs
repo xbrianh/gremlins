@@ -120,11 +120,14 @@ fn probe(id: &str, info: bool, debug: bool) -> Vec<String> {
 }
 
 fn persisted(id: &str, expected: &[String]) {
-    use crate::executor::state::StateStore;
+    use crate::executor::state::contracts::StateStore;
     let store = state::FileSystemStateStore::open(id).unwrap();
     let mut text = String::new();
     store
-        .open(state::RUN_LOG_BLOB, state::BlobMode::Read)
+        .open(
+            state::contracts::RUN_LOG_BLOB,
+            state::contracts::BlobMode::Read,
+        )
         .unwrap()
         .read_to_string(&mut text)
         .unwrap();

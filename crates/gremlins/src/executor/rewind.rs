@@ -3,7 +3,8 @@ use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
-use super::state::{FileSystemStateStore, StateStore};
+use super::state::contracts::StateStore;
+use super::state::FileSystemStateStore;
 use crate::stage_spec::node::StageSpec;
 
 pub(crate) struct RewindPlan {
@@ -262,6 +263,7 @@ async fn build_cursor(
         StageSpec::Parallel { .. } => {
             cursor["branches"] = json!({});
             if path.len() > 1 {
+                cursor["admitted"] = true.into();
                 let name = path[1].name();
                 let source_id = latest_frame(state, ancestors, stage.name())
                     .and_then(|f| f.get("branches"))

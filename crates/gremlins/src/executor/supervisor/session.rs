@@ -505,7 +505,8 @@ mod aux_tests {
 #[cfg(test)]
 mod definition_tests {
     use super::*;
-    use crate::executor::state::{BlobMode, FileSystemStateStore, StateStore};
+    use crate::executor::state::contracts::{BlobMode, StateStore};
+    use crate::executor::state::FileSystemStateStore;
     use crate::test_support::Sandbox;
     use serde_json::json;
     use std::io::Write;
@@ -570,21 +571,6 @@ mod definition_tests {
         .to_expanded_json();
         assert_eq!(read(&registry).await, ok_response(expected.clone()));
         std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
-        assert_eq!(read(&registry).await, ok_response(expected));
-    }
-
-    #[tokio::test]
-    async fn legacy_definition_alias_is_used_without_revision() {
-        let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        write_blob(&store, "definition.json", &definition("legacy"));
-        let expected = crate::definition::StaticDefinition::from_expanded_bytes(
-            &definition("legacy"),
-            None,
-            None,
-        )
-        .unwrap()
-        .to_expanded_json();
         assert_eq!(read(&registry).await, ok_response(expected));
     }
 

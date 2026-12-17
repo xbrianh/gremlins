@@ -521,9 +521,9 @@ mod tests {
         let persisted = gremlins::config::state_root().join(format!("{id}-0001"));
         std::fs::create_dir_all(&persisted).unwrap();
         std::fs::write(persisted.join("state.json"), json!({"id": id}).to_string()).unwrap();
-        std::fs::copy(
-            fixture.status_view().state_dir.join("definition.json"),
-            persisted.join("definition.json"),
+        gremlins::executor::state::contracts::StateStore::initialize_definition(
+            &gremlins::executor::state::FileSystemStateStore::from_path(persisted.clone()),
+            &std::fs::read(fixture.status_view().state_dir.join("definition.json")).unwrap(),
         )
         .unwrap();
         std::fs::write(persisted.join("log"), format!("{}\n", lines.join("\n"))).unwrap();

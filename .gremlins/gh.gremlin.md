@@ -6,7 +6,7 @@ arguments.instructions: string?
 arguments.plan: filepath, string?
 arguments.base_ref: string?
 bind.plan: artifact://plan.md
-bind.instructions: artifact://instructions.txt
+bind.instructions: artifact://instructions.md
 ---
 
 
@@ -121,9 +121,7 @@ options.verify_cmds[]: make -j8 check
 options.verify_cmds[]: make -j8 test
 ```
 
-# @sequence open-pr
-
-## @use github-open-pr
+# @use github-open-pr
 
 # @use github-request-copilot-review
 

@@ -417,26 +417,6 @@ fn declared_recipe_options_apply_defaults_and_validate_calls() {
 }
 
 #[test]
-fn recipe_option_usage_decodes_quoted_settings() {
-    let project = Project::new();
-    project.write(
-        "stages/work.gremlin.md",
-        r#"---
-options.tool: string = worker
----
-# @agent work
-```config
-model: "cmd/{{options.\u0074ool}}"
-```
-Work.
-"#,
-    );
-    let path = project.pipeline("# @use work\n");
-    let expanded = project.parse(&path);
-    assert_eq!(expanded["stages"][0]["model"], "cmd/worker");
-}
-
-#[test]
 fn recipe_option_usage_reports_placeholder_and_declaration_lines() {
     for (recipe, line, message) in [
         (

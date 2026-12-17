@@ -11,7 +11,7 @@ arguments.p: string?
 arguments.skip-maintainability: string?
 arguments.drag-config: filepath?
 bind.diff: artifact://diff.txt
-bind.instructions: artifact://instructions.txt
+bind.instructions: artifact://instructions.md
 ---
 
 Drag score optimizer — single-pass refactoring driven by gremlins-drag.
@@ -178,7 +178,7 @@ gremlins-drag --explain > {explain}
 inputs.target: content("artifact://drag/target.txt")
 inputs.drag_baseline: content("artifact://baseline/report.json")
 inputs.explain: content("artifact://explain.txt")
-inputs.instructions: content("artifact://instructions.txt")?
+inputs.instructions: content("artifact://instructions.md")?
 inputs.diff: content("artifact://diff.txt")?
 outputs.plan: artifact://drag/plan.md
 idle-timeout: 600

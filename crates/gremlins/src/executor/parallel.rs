@@ -27,8 +27,8 @@ use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::stage_key;
+use crate::executor::state::contracts::BlobMode;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
-use crate::executor::state::BlobMode;
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
 
@@ -143,7 +143,7 @@ async fn seed_rewind_child(child: &mut Gremlin, seed: RewindSeed) -> Result<(), 
         forked
             .join(
                 retained.store.as_ref(),
-                crate::executor::state::Collision::Error,
+                crate::executor::state::contracts::Collision::Error,
                 None,
             )
             .await
@@ -432,7 +432,8 @@ pub(crate) async fn run_parallel(
                         child.runtime_config.registry = Some(registry.clone());
                         // Fork snapshots need no external source path, but runtime
                         // initialization still requires a display path.
-                        if child.definition_path.is_none() && child.state.exists("definition.json")
+                        if child.definition_path.is_none()
+                            && child.state.read_field("definition_revision").is_some()
                         {
                             child.definition_path =
                                 Some(child.state.state_dir().join("definition.json"));
@@ -1555,7 +1556,10 @@ mod tests {
             let store = StateData::open(id).unwrap();
             let mut content = String::new();
             store
-                .open_blob(state::RUN_LOG_BLOB, state::BlobMode::Read)
+                .open_blob(
+                    state::contracts::RUN_LOG_BLOB,
+                    state::contracts::BlobMode::Read,
+                )
                 .unwrap()
                 .read_to_string(&mut content)
                 .unwrap();
@@ -1691,7 +1695,7 @@ mod tests {
             StateData::open(&child_id(gremlin.id.as_str(), "group", 1, "bad")).unwrap();
         let mut child_log = String::new();
         child_state
-            .open_blob("log", state::BlobMode::Read)
+            .open_blob("log", state::contracts::BlobMode::Read)
             .unwrap()
             .read_to_string(&mut child_log)
             .unwrap();

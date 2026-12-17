@@ -13,7 +13,10 @@ use serde_json::{Map, Value};
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
-    executor::state::{BlobMode, MissingArtifact, StateBlob, StateData, StateError, StateStore},
+    executor::state::{
+        contracts::{BlobMode, MissingArtifact, StateBlob, StateError, StateStore},
+        StateData,
+    },
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,

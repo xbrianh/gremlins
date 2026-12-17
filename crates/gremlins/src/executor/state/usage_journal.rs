@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::contracts::{StateError, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::{acquire_lock, durable_replace, read_json_map};
-use super::{StateError, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
-use crate::executor::accounting::{add, counters, projection_path, UsageLedger, UsageRecord};
+use super::usage_projection::{add, counters, projection_path};
 use crate::usage::RunUsage;
+use crate::usage_record::UsageRecord;
 
 pub(crate) const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
 const USAGE_CHECKPOINT_TEMP_PREFIX: &str = "usage_checkpoint.";
@@ -164,10 +165,10 @@ fn load_checkpoint(root: &Path) -> Result<NativeJournal, StateError> {
     Ok(journal)
 }
 
-pub(crate) fn read_usage_ledger(root: &Path) -> Result<UsageLedger, StateError> {
+pub(crate) fn read_usage_records(root: &Path) -> Result<Vec<UsageRecord>, StateError> {
     let mut journal = load_checkpoint(root)?;
     journal.fold_log(&root.join(RUN_LOG_BLOB))?;
-    Ok(UsageLedger::new(journal.records))
+    Ok(journal.records)
 }
 
 /// Fold complete lines only; the returned offset never includes an unfinished tail.

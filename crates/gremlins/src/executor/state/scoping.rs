@@ -1,8 +1,8 @@
 //! Key-restricted filesystem checkout wrapper.
-use super::filesystem::FileSystemStateStore;
-use super::{
+use super::contracts::{
     BlobMode, CancellationToken, Checkout, MissingArtifact, StateBlob, StateError, StateStore,
 };
+use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -171,7 +171,7 @@ impl StateStore for ScopedFileSystemStateStore {
     delegate!(inner, fn validate_native_accounting(&self) -> Result<(), StateError>);
     delegate!(inner, fn append_stage_usage(&self, row: &str) -> Result<(), StateError>);
     delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
-    delegate!(inner, fn native_accounting_event(&self, record: &crate::executor::accounting::UsageRecord, line: &[u8]) -> Result<crate::usage::RunUsage, StateError>);
+    delegate!(inner, fn native_accounting_event(&self, record: &crate::usage_record::UsageRecord, line: &[u8]) -> Result<crate::usage::RunUsage, StateError>);
     delegate!(inner, fn write_terminal_state(&self, exit_code: i32));
 
     // --- artifact methods: check key, then delegate ---
