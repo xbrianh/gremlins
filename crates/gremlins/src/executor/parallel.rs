@@ -790,7 +790,7 @@ async fn run_join_commands(
     child_results: &[ChildOutcome],
 ) {
     // --- Run join commands for each child (best-effort) ---
-    if let Some(ref join_spec) = join {
+    if let Some(join_spec) = join {
         let parent_workdir = gremlin
             .workdir
             .as_ref()
