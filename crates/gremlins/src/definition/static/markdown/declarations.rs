@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::blocks::{Block, Content, Document};
+use super::blocks::{Block, Content, Document, PAYLOADS};
 use super::settings::{self, Type};
 use crate::schemas::error::SchemaError;
 
@@ -19,75 +19,79 @@ pub(super) type Declarations = BTreeMap<String, Declaration>;
 pub(super) fn parse(header: &str, path: &Path) -> Result<Declarations, SchemaError> {
     let mut declarations = BTreeMap::new();
     for (offset, source) in header.lines().enumerate() {
-        let Some(rest) = source.trim_start().strip_prefix("options.") else {
+        if !source.trim_start().starts_with("options.") {
             continue;
-        };
+        }
         let line = offset + 2;
         let fail = |message: &str| settings::error(path, line, "", message);
-        if source.starts_with(char::is_whitespace) {
-            return Err(fail("option declarations must be flat"));
-        }
-        let (name, raw) = rest
-            .split_once(": ")
-            .ok_or_else(|| fail("expected an option declaration 'key: value'"))?;
-        let list = name.ends_with("[]");
-        let name = name.strip_suffix("[]").unwrap_or(name);
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
-        {
-            return Err(fail("invalid option name"));
-        }
-        let (ty, default) = match raw.trim().split_once('=') {
-            Some((ty, default)) => (ty.trim(), Some(default.trim())),
-            None => (raw.trim(), None),
-        };
-        let ty = match ty {
-            "string" => Type::String,
-            "integer" => Type::Integer,
-            "number" => Type::Number,
-            "boolean" => Type::Boolean,
-            _ => {
-                return Err(fail(
-                    "option type must be string, integer, number or boolean",
-                ))
-            }
-        };
-        let default = default
-            .map(|raw| {
-                if list {
-                    return Err(fail("list options cannot have defaults"));
-                }
-                if raw.is_empty() || raw.contains("{{") || raw.contains("{loop_iter") {
-                    return Err(fail("option defaults must be literal values"));
-                }
-                let value = settings::parse_value(raw, ty).map_err(|message| fail(&message))?;
-                if value
-                    .as_str()
-                    .is_some_and(|text| text.contains("{{") || text.contains("{loop_iter"))
-                {
-                    return Err(fail("option defaults must be literal values"));
-                }
-                Ok(value)
-            })
-            .transpose()?;
-        if declarations
-            .insert(
-                name.into(),
-                Declaration {
-                    ty,
-                    list,
-                    default,
-                    line,
-                },
-            )
-            .is_some()
-        {
+        let (name, declaration) =
+            parse_declaration(source, line).map_err(|message| fail(&message))?;
+        if declarations.insert(name.into(), declaration).is_some() {
             return Err(fail("duplicate option declaration"));
         }
     }
     Ok(declarations)
+}
+
+fn parse_declaration(source: &str, line: usize) -> Result<(&str, Declaration), String> {
+    let rest = source
+        .strip_prefix("options.")
+        .ok_or("option declarations must be flat")?;
+    let (name, raw) = rest
+        .split_once(": ")
+        .ok_or("expected an option declaration 'key: value'")?;
+    let list = name.ends_with("[]");
+    let name = name.strip_suffix("[]").unwrap_or(name);
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err("invalid option name".into());
+    }
+    let (ty, default) = match raw.trim().split_once('=') {
+        Some((ty, default)) => (ty.trim(), Some(default.trim())),
+        None => (raw.trim(), None),
+    };
+    let ty = match ty {
+        "string" => Type::String,
+        "integer" => Type::Integer,
+        "number" => Type::Number,
+        "boolean" => Type::Boolean,
+        _ => return Err("option type must be string, integer, number or boolean".into()),
+    };
+    let default = default
+        .map(|raw| literal_default(raw, ty, list))
+        .transpose()?;
+    Ok((
+        name,
+        Declaration {
+            ty,
+            list,
+            default,
+            line,
+        },
+    ))
+}
+
+fn forbidden_marker(text: &str) -> bool {
+    text.contains("{{") || text.contains("{loop_iter")
+}
+
+fn literal_default(raw: &str, ty: Type, list: bool) -> Result<Value, String> {
+    if list {
+        return Err("list options cannot have defaults".into());
+    }
+    let message = "option defaults must be literal values";
+    if raw.is_empty() || forbidden_marker(raw) {
+        return Err(message.into());
+    }
+    let value = settings::parse_value(raw, ty)?;
+    // Escaped JSON can hide markers from the raw-value check.
+    if value.as_str().is_some_and(forbidden_marker) {
+        return Err(message.into());
+    }
+    Ok(value)
 }
 
 pub(super) fn check_usage(
@@ -95,72 +99,8 @@ pub(super) fn check_usage(
     declarations: &Declarations,
     path: &Path,
 ) -> Result<(), SchemaError> {
-    fn contents<'a>(blocks: &'a [Block], output: &mut Vec<&'a Content>) {
-        for block in blocks {
-            output.extend(block.content.iter().filter(|node| match node {
-                Content::Text { .. } => matches!(block.kind.as_str(), "agent" | "use"),
-                Content::Fence { label, .. } => matches!(
-                    label.as_str(),
-                    "config"
-                        | "run"
-                        | "prompt"
-                        | "cmds"
-                        | "launch"
-                        | "env"
-                        | "clean"
-                        | "fork"
-                        | "join"
-                ),
-            }));
-            contents(&block.children, output);
-        }
-    }
-    let mut nodes = Vec::new();
-    contents(&document.blocks, &mut nodes);
     let mut used = BTreeSet::new();
-    for node in nodes {
-        let (text, start) = match node {
-            Content::Text { text, line } => (text, *line),
-            Content::Fence { text, line, .. } => (text, line + 1),
-        };
-        for (offset, line) in text.lines().enumerate() {
-            if matches!(node, Content::Fence { label, .. } if label == "config")
-                && line.starts_with('#')
-            {
-                continue;
-            }
-            // Settings decode a complete JSON string before substitution. Scan
-            // that same value, keeping its original source line even if it
-            // contains escaped newlines.
-            let value = if matches!(node, Content::Fence { label, .. } if label == "config") {
-                let Some((_, raw)) = line.split_once(": ") else {
-                    continue;
-                };
-                settings::parse_value(raw.trim(), Type::String)
-                    .map_err(|message| settings::error(path, start + offset, "", &message))?
-            } else {
-                Value::String(line.to_owned())
-            };
-            let mut rest = value.as_str().unwrap();
-            while let Some((_, after)) = rest.split_once("{{") {
-                let Some((expression, tail)) = after.split_once("}}") else {
-                    break;
-                };
-                if let Some(name) = expression.trim().strip_prefix("options.") {
-                    if !declarations.contains_key(name) {
-                        return Err(settings::error(
-                            path,
-                            start + offset,
-                            "",
-                            &format!("undeclared option '{name}'"),
-                        ));
-                    }
-                    used.insert(name.to_owned());
-                }
-                rest = tail;
-            }
-        }
-    }
+    check_blocks(&document.blocks, declarations, path, &mut used)?;
     for (name, declaration) in declarations {
         if !used.contains(name) {
             return Err(settings::error(
@@ -170,6 +110,79 @@ pub(super) fn check_usage(
                 &format!("unused option declaration '{name}'"),
             ));
         }
+    }
+    Ok(())
+}
+
+fn check_blocks(
+    blocks: &[Block],
+    declarations: &Declarations,
+    path: &Path,
+    used: &mut BTreeSet<String>,
+) -> Result<(), SchemaError> {
+    for block in blocks {
+        for node in &block.content {
+            let (text, start, config) = match node {
+                Content::Text { text, line } if matches!(block.kind.as_str(), "agent" | "use") => {
+                    (text, *line, false)
+                }
+                Content::Fence {
+                    text, line, label, ..
+                } if PAYLOADS.contains(&label.as_str()) => (text, line + 1, label == "config"),
+                _ => continue,
+            };
+            for (offset, text) in text.lines().enumerate() {
+                let line = start + offset;
+                if config {
+                    if let Some(value) = config_value(text, line, path)? {
+                        check_references(value.as_str().unwrap(), line, declarations, path, used)?;
+                    }
+                } else {
+                    check_references(text, line, declarations, path, used)?;
+                }
+            }
+        }
+        check_blocks(&block.children, declarations, path, used)?;
+    }
+    Ok(())
+}
+
+fn config_value(text: &str, line: usize, path: &Path) -> Result<Option<Value>, SchemaError> {
+    if text.starts_with('#') {
+        return Ok(None);
+    }
+    let Some((_, raw)) = text.split_once(": ") else {
+        return Ok(None);
+    };
+    // Decode before scanning, but retain the physical line for escaped newlines.
+    settings::parse_value(raw.trim(), Type::String)
+        .map(Some)
+        .map_err(|message| settings::error(path, line, "", &message))
+}
+
+fn check_references(
+    mut text: &str,
+    line: usize,
+    declarations: &Declarations,
+    path: &Path,
+    used: &mut BTreeSet<String>,
+) -> Result<(), SchemaError> {
+    while let Some((_, after)) = text.split_once("{{") {
+        let Some((expression, tail)) = after.split_once("}}") else {
+            break;
+        };
+        if let Some(name) = expression.trim().strip_prefix("options.") {
+            if !declarations.contains_key(name) {
+                return Err(settings::error(
+                    path,
+                    line,
+                    "",
+                    &format!("undeclared option '{name}'"),
+                ));
+            }
+            used.insert(name.to_owned());
+        }
+        text = tail;
     }
     Ok(())
 }
