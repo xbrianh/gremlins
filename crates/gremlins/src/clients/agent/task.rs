@@ -1021,10 +1021,12 @@ mod tests {
                         assert_eq!(event.corr_id(), &route);
                     }
                     if let EventKind::ToolOutputChunk { id, name, text, .. } = event.kind() {
-                        assert_eq!(event.context(), &child_context, "{event:?}");
-                        assert_eq!(name, "Bash");
-                        assert!(text.contains("child chunk evidence"), "{event:?}");
-                        child_chunk_ids.push(id.clone());
+                        if !text.is_empty() {
+                            assert_eq!(event.context(), &child_context, "{event:?}");
+                            assert_eq!(name, "Bash");
+                            assert!(text.contains("child chunk evidence"), "{event:?}");
+                            child_chunk_ids.push(id.clone());
+                        }
                     }
                     if event.context().task_kind.is_some() {
                         assert_eq!(event.context(), &child_context, "{event:?}");

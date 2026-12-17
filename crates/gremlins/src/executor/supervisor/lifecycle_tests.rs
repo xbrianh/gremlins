@@ -114,6 +114,12 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             id: "call".into(),
             name: "tool".into(),
             call: "tool()".into(),
+            text: String::new(),
+        },
+        ToolOutputChunk {
+            id: "call".into(),
+            name: "tool".into(),
+            call: "tool()".into(),
             text: "output".into(),
         },
         ToolResult {
@@ -171,6 +177,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
         .into_iter()
         .map(|event| {
             let persisted = match &event {
+                ToolOutputChunk { text, .. } if text.is_empty() => false,
                 RunStarted { .. }
                 | RunCompleted { .. }
                 | RunFailed { .. }
@@ -262,7 +269,10 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         if event.corr_id().run() != Some(id.as_str()) {
             descendants += 1;
         }
-        if LogRecord::for_run(&event, &id).is_some() && !event.kind().is_usage() {
+        if LogRecord::for_run(&event, &id).is_some()
+            && !event.kind().is_usage()
+            && !matches!(event.kind(), EventKind::ToolOutputChunk { text, .. } if text.is_empty())
+        {
             expected.push(event);
         }
     }
