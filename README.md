@@ -589,12 +589,12 @@ becomes one sequence child when called directly under a parallel block.
 A recipe is `.gremlins/stages/<name>.gremlin.md` with a header and a stage tree.
 It cannot contain bootstrap or land. `# @use review-change` selects that recipe;
 the heading must name it. `required-prompt: true` requires a caller prompt.
-Expansion inserts the recipe's stages directly, preserving
-their names. To give the call a named scope, loop, or whole-call skip guard,
-write an explicit sequence around it. Recipe headers accept only `name`,
-`description`, `metadata.*`, `required-prompt`, and option declarations. Headers
-are literal: placeholders are not substituted in them. A call-site `skip-if-exists`
-requires exactly one expanded stage and replaces that stage's guard. Call-site `model`
+Expansion inserts the recipe's stages directly, preserving their names. To give
+the call a named scope, loop, or whole-call skip guard, write an explicit
+sequence around it. Recipe headers accept only `name`, `description`,
+`metadata.*`, `required-prompt`, and option declarations. Headers are literal:
+placeholders are not substituted in them. A call-site `skip-if-exists` requires
+exactly one expanded stage and replaces that stage's guard. Call-site `model`
 and `task-models` are independent defaults: each applies to every expanded
 top-level stage that does not already set that field. Under parallel, a
 multi-stage call is kept together as one sequence child named after the recipe;
@@ -624,9 +624,9 @@ satisfies `number`. Lists require `[]`, and scalar options must not use it.
 `gremlins validate` rejects undeclared, missing required and mistyped options at
 the call's file and line, naming the option and listing the declared options.
 A recipe placeholder referring to an undeclared option fails at its line; a
-declaration never used in settings, commands or prompt bodies fails at its
-line. Forwarding an option to another recipe counts as a use. Omitted optional
-options receive their defaults.
+declaration never used in settings, commands or prompt bodies fails at its line.
+Forwarding an option to another recipe counts as a use. Omitted optional options
+receive their defaults.
 
 Recipe text uses `{{options.name}}` for declared options. Only recipe-authored
 config, commands and inline bodies are substituted, never prompt files or

@@ -71,18 +71,9 @@ These values are persisted to `state.json` and read by other writers (the fleet 
 
 ## Recipe composition
 
-`# @use recipe-name` selects only `.gremlins/stages/recipe-name.gremlin.md`.
-Recipes splice their stages into the parent without renaming them. Use an
-explicit sequence for a named scope, loop controls, or a whole-call skip guard.
-A multi-stage recipe directly under parallel becomes one sequence child.
-Call-site skip guards require exactly one expanded stage. Recipe headers accept
-`name`, `description`, `metadata.*`, `required-prompt`, and typed
-`options.<name>` declarations with optional literal defaults; `[]` declares a
-list. Options without defaults are required. Headers are literal, and validation
-checks call arguments and recipe option usage against these declarations. Call-site
-`model` and `task-models` are independent defaults, each applied only when an
-expanded top-level stage does not already set that field. See
-`crates/gremlins/src/clients/mischief_dsl.md` for the authoring reference.
+Recipes in `.gremlins/stages/` provide compile-time composition: `# @use name`
+inserts their stages in place. Recipe headers declare typed options. See
+`crates/gremlins/src/clients/mischief_dsl.md` for the full rules.
 
 ## State and bail bookkeeping
 
