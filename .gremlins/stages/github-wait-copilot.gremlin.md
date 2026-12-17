@@ -1,4 +1,6 @@
 ---
+options.max_iterations: integer = 20
+options.interval: number = 60
 
 ---
 
@@ -11,8 +13,8 @@ Only use in definition positions where HEAD does not move between poll iteration
 # @sequence github-wait-copilot
 
 ```config
-max-iterations: {{options.max_iterations | default(20)}}
-interval: {{options.interval | default(60)}}
+max-iterations: {{options.max_iterations}}
+interval: {{options.interval}}
 skip-if-exists: artifact://{loop_iter}/status
 ```
 

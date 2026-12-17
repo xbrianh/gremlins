@@ -43,8 +43,8 @@ fn nested_recipes_expand_inline_with_sibling_names_models_limits_and_prompts() {
     let project = Project::new();
     project.write("prompts/shared.md", "Shared prompt");
     project.write("prompts/caller.md", "Caller prompt");
-    project.write("stages/verify.gremlin.md", "---\nrequired-options[]: cmds\nrequired-prompt: true\n---\n# @sequence verify\n```config\nmax-iterations: {{options.max_iterations | default(3)}}\n```\n## @exec commands\n```run\n{{options.cmds}}\n```\n## @agent repair\n```config\nprompt-files[]: {{prompt}}\n```\n");
-    project.write("stages/check-and-fix.gremlin.md", "---\n---\n# @exec format\n```config\nmodel: cmd/formatter\n```\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
+    project.write("stages/verify.gremlin.md", "---\noptions.cmds[]: string\noptions.max_iterations: integer = 3\nrequired-prompt: true\n---\n# @sequence verify\n```config\nmax-iterations: {{options.max_iterations}}\n```\n## @exec commands\n```run\n{{options.cmds}}\n```\n## @agent repair\n```config\nprompt-files[]: {{prompt}}\n```\n");
+    project.write("stages/check-and-fix.gremlin.md", "---\noptions.cmds[]: string\n---\n# @exec format\n```config\nmodel: cmd/formatter\n```\n```run\necho format\n```\n# @use verify\n```config\noptions.cmds[]: {{options.cmds}}\nprompt-files[]: shared.md\nprompt-files[]: {{prompt}}\n```\n# @exec commit\n```run\necho commit\n```\n");
     let path = project.pipeline("# @use check-and-fix\n```config\nmodel: cmd/implementation\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nImplementation prompt\n# @use check-and-fix\n```config\noptions.cmds[]: make check\noptions.cmds[]: make test\nprompt-files[]: caller.md\n```\nAddress prompt\n# @agent check-and-fix\nLocal prompt.\n");
     let expanded = project.parse(&path);
     let stages = expanded["stages"].as_array().unwrap();
@@ -92,8 +92,8 @@ fn nested_recipes_expand_inline_with_sibling_names_models_limits_and_prompts() {
 #[test]
 fn loop_references_keep_caller_binding_across_recipes() {
     let project = Project::new();
-    project.write("stages/forward.gremlin.md", "---\n---\n# @use worker\n```config\noptions.previous: {{options.previous}}\noptions.again: {{options.previous}}\noptions.count: {{options.count | default(3)}}\n```\n");
-    project.write("stages/worker.gremlin.md", "---\n---\n# @sequence worker\n```config\nmax-iterations: {{options.count}}\n```\n## @exec read\n```config\ninputs.previous: {{options.previous}}\ninputs.again: {{options.again}}\ninputs.repeated: {{options.previous}}\ninputs.literal: literal-{__gremlins_loop_ref_0}\noutputs.current: artifact://{loop_iter}/current\n```\n```run\necho {previous} {again} {repeated} {literal} {current} {{options.previous}} {__gremlins_loop_ref_0}\n```\n");
+    project.write("stages/forward.gremlin.md", "---\noptions.previous: string\noptions.count: integer = 3\n---\n# @use worker\n```config\noptions.previous: {{options.previous}}\noptions.again: {{options.previous}}\noptions.count: {{options.count}}\n```\n");
+    project.write("stages/worker.gremlin.md", "---\noptions.previous: string\noptions.again: string\noptions.count: integer\n---\n# @sequence worker\n```config\nmax-iterations: {{options.count}}\n```\n## @exec read\n```config\ninputs.previous: {{options.previous}}\ninputs.again: {{options.again}}\ninputs.repeated: {{options.previous}}\ninputs.literal: literal-{__gremlins_loop_ref_0}\noutputs.current: artifact://{loop_iter}/current\n```\n```run\necho {previous} {again} {repeated} {literal} {current} {{options.previous}} {__gremlins_loop_ref_0}\n```\n");
     for (count, depth) in [(1, 0), (3, 1)] {
         let path = project.pipeline(&format!("# @sequence outer\n```config\nmax-iterations: 4\n```\n## @use forward\n```config\noptions.count: {count}\noptions.previous: artifact://{{loop_iter - 1}}/previous?fallback\n```\n"));
         let expanded = project.parse(&path);
@@ -142,10 +142,10 @@ fn recipe_without_stages_is_an_error() {
 }
 
 #[test]
-fn recipe_requirements_and_generated_names_preserve_typed_settings() {
+fn recipe_generated_names_preserve_typed_settings() {
     let project = Project::new();
-    project.write("stages/work.gremlin.md", "---\nrequired-options[]: {{options.required}}\n---\n# @sequence sequence-2\n```config\nmax-iterations: {{options.limit}}\n```\n## @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");
-    let path = project.pipeline("# @sequence\n## @exec first\n```run\ntrue\n```\n# @sequence\n## @exec second\n```run\ntrue\n```\n# @use work\n```config\noptions.required[]: limit\noptions.required[]: tool\noptions.limit: 4\noptions.tool: true\n```\n");
+    project.write("stages/work.gremlin.md", "---\noptions.limit: integer\noptions.tool: boolean\n---\n# @sequence sequence-2\n```config\nmax-iterations: {{options.limit}}\n```\n## @agent worker\n```config\nmodel: \"cmd/{{options.tool}}\"\n```\nWork\n");
+    let path = project.pipeline("# @sequence\n## @exec first\n```run\ntrue\n```\n# @sequence\n## @exec second\n```run\ntrue\n```\n# @use work\n```config\noptions.limit: 4\noptions.tool: true\n```\n");
     let expanded = project.parse(&path);
     let stages = expanded["stages"].as_array().unwrap();
     assert_eq!(
@@ -162,7 +162,7 @@ fn recipe_requirements_and_generated_names_preserve_typed_settings() {
 #[test]
 fn command_lists_stop_inside_redirected_subshells() {
     let project = Project::new();
-    project.write("stages/check.gremlin.md", "---\n---\n# @exec check\n```run\n(\n{{options.cmds}}\n) > \"{log}\" 2>&1; rc=$?\nexit $rc\n```\n");
+    project.write("stages/check.gremlin.md", "---\noptions.cmds[]: string\n---\n# @exec check\n```run\n(\n{{options.cmds}}\n) > \"{log}\" 2>&1; rc=$?\nexit $rc\n```\n");
     for (first, succeeds, expected) in [
         ("true && false", false, ""),
         ("echo first", true, "first\nsecond\n"),
@@ -358,4 +358,113 @@ fn nested_consumer_error_has_marker_and_path() {
         "{error}"
     );
     assert!(error.contains("artifact://missing.md"), "{error}");
+}
+
+#[test]
+fn declared_recipe_options_apply_defaults_and_validate_calls() {
+    let project = Project::new();
+    project.write(
+        "stages/work.gremlin.md",
+        "---\noptions.label: string = \"default\"\noptions.count: integer\noptions.cmds[]: string\noptions.interval: number\n---\n# @sequence work\n```config\nmax-iterations: {{options.count}}\ninterval: {{options.interval}}\n```\n## @exec commands\n```run\necho {{options.label}}\n{{options.cmds}}\n```\n",
+    );
+    let arguments = "options.count: 2\noptions.cmds[]: echo check\noptions.interval: 0.5\n";
+    let path = project.pipeline(&format!(
+        "# @use work\n```config\n{arguments}```\n# @use work\n```config\n{arguments}options.label: override\n```\n"
+    ));
+    let expanded = project.parse(&path);
+    for (index, label) in [(0, "default"), (1, "override")] {
+        let stage = &expanded["stages"][index];
+        assert_eq!(stage["max-iterations"], 2);
+        assert_eq!(stage["interval"], 0.5);
+        assert_eq!(
+            stage["body"][0]["options"]["cmds"],
+            json!([format!("echo {label}\n{{ echo check\n}} || exit $?")])
+        );
+    }
+    for (arguments, option, message) in [
+        (
+            format!("{arguments}options.typo: x\n"),
+            "typo",
+            "undeclared",
+        ),
+        (
+            arguments.replace("options.count: 2\n", ""),
+            "count",
+            "missing required",
+        ),
+        (
+            arguments.replace("options.count: 2", "options.count: nope"),
+            "count",
+            "expected a decimal integer",
+        ),
+    ] {
+        let path = project.pipeline(&format!("# @use work\n```config\n{arguments}```\n"));
+        let failure = super::parse(&path, &project.overlay)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            failure.contains(option) && failure.contains(message),
+            "{failure}"
+        );
+        if option == "typo" {
+            assert!(failure.contains("local.gremlin.md:5:"), "{failure}");
+            assert!(
+                failure.contains("declared options: cmds, count, interval, label"),
+                "{failure}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recipe_option_usage_decodes_quoted_settings() {
+    let project = Project::new();
+    project.write(
+        "stages/work.gremlin.md",
+        r#"---
+options.tool: string = worker
+---
+# @agent work
+```config
+model: "cmd/{{options.\u0074ool}}"
+```
+Work.
+"#,
+    );
+    let path = project.pipeline("# @use work\n");
+    let expanded = project.parse(&path);
+    assert_eq!(expanded["stages"][0]["model"], "cmd/worker");
+}
+
+#[test]
+fn recipe_option_usage_reports_placeholder_and_declaration_lines() {
+    for (recipe, line, message) in [
+        (
+            "---\n---\n# @agent work\n```config\nmodel: \"line\\n{{options.\\u0074ypo}}\"\n```\nWork.\n",
+            5,
+            "undeclared option 'typo'",
+        ),
+        (
+            "---\n---\n# @agent work\nRead {{options.typo}}.\n",
+            4,
+            "undeclared option 'typo'",
+        ),
+        (
+            "---\noptions.unused: string = value\n---\n# @agent work\nWork.\n",
+            2,
+            "unused option declaration 'unused'",
+        ),
+    ] {
+        let project = Project::new();
+        project.write("stages/work.gremlin.md", recipe);
+        let path = project.pipeline("# @use work\n");
+        let failure = super::parse(&path, &project.overlay)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            failure.contains(&format!("stages/work.gremlin.md:{line}:")),
+            "{failure}"
+        );
+        assert!(failure.contains(message), "{failure}");
+    }
 }

@@ -1,16 +1,15 @@
 ---
-required-options[]: verify_cmds
+options.verify_cmds[]: string
+options.artifact_ns: string = ""
+options.diff_base: string = artifact://base_sha
 ---
 
-Input contract: reads the plan written by an upstream plan stage and,
-unless `options.diff_base` is set, the run's `artifact://base_sha`.
-`options.artifact_ns` (optional) is a prefix applied to the plan and QA
-artifact names so looping callers (e.g. drag-optimizer) can keep each
-iteration's plan and review outputs distinct. It defaults to "" for the
-non-looping local/gh pipelines. Internal outputs (`diff.txt`,
-`review-one.md`, `review-two.md`, `complexity-review.md`,
-`address-summary.md`) are emitted under the namespaced artifact names
-consumed by downstream stages.
+Input contract: reads the plan written by an upstream plan stage.
+`options.artifact_ns` prefixes plan and QA artifact names so looping callers
+(e.g. drag-optimizer) can keep each iteration's plan and review outputs
+distinct. Internal outputs (`diff.txt`, `review-one.md`, `review-two.md`,
+`complexity-review.md`, `address-summary.md`) are emitted under the namespaced
+artifact names consumed by downstream stages.
 
 # @sequence implement-until-approved
 
@@ -25,7 +24,7 @@ One initial attempt plus up to five retries; only approval enters QA.
 ## @use implement
 
 ```config
-options.artifact_ns: {{options.artifact_ns | default("")}}
+options.artifact_ns: {{options.artifact_ns}}
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 ```
@@ -46,9 +45,9 @@ If anything is missing, implement it rather than ending with a progress summary.
 
 ```config
 # Leave model unset so model-by-stage can select a dedicated judge.
-inputs.plan: content("artifact://{{options.artifact_ns | default("")}}plan.md")
+inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
 inputs.previous_verdict: content("artifact://{loop_iter - 1}/implementation-verdict.md")?
-inputs.diff_base: content("{{options.diff_base | default("artifact://base_sha")}}")
+inputs.diff_base: content("{{options.diff_base}}")
 outputs.verdict: artifact://{loop_iter}/implementation-verdict.md
 ```
 
@@ -102,8 +101,8 @@ options.cmds[]: {{options.verify_cmds}}
 
 ```config
 # ── compute diff ─────────────────────────────────────────────────
-inputs.diff_base: content("{{options.diff_base | default("artifact://base_sha")}}")
-outputs.diff: artifact://{{options.artifact_ns | default("")}}diff.txt
+inputs.diff_base: content("{{options.diff_base}}")
+outputs.diff: artifact://{{options.artifact_ns}}diff.txt
 ```
 
 ```run
@@ -121,25 +120,25 @@ git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
 ## @agent review-one
 
 ```config
-inputs.plan: content("artifact://{{options.artifact_ns | default("")}}plan.md")
-inputs.diff: content("artifact://{{options.artifact_ns | default("")}}diff.txt")
-outputs.filepath: artifact://{{options.artifact_ns | default("")}}review-one.md
+inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
+inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
+outputs.filepath: artifact://{{options.artifact_ns}}review-one.md
 prompt-files[]: review.md
 ```
 
 ## @agent review-two
 
 ```config
-inputs.plan: content("artifact://{{options.artifact_ns | default("")}}plan.md")
-inputs.diff: content("artifact://{{options.artifact_ns | default("")}}diff.txt")
-outputs.filepath: artifact://{{options.artifact_ns | default("")}}review-two.md
+inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
+inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
+outputs.filepath: artifact://{{options.artifact_ns}}review-two.md
 prompt-files[]: review.md
 ```
 
 ## @use complexity-review
 
 ```config
-options.artifact_ns: {{options.artifact_ns | default("")}}
+options.artifact_ns: {{options.artifact_ns}}
 ```
 
 # Structural complexity review
@@ -251,12 +250,12 @@ or cargo-modules commands. Reading relevant source files is allowed.**
 
 ```config
 # ── address review feedback ──────────────────────────────────────
-inputs.plan: content("artifact://{{options.artifact_ns | default("")}}plan.md")
-inputs.diff: content("artifact://{{options.artifact_ns | default("")}}diff.txt")
-inputs.review_one: content("artifact://{{options.artifact_ns | default("")}}review-one.md")
-inputs.review_two: content("artifact://{{options.artifact_ns | default("")}}review-two.md")
-inputs.complexity_review: content("artifact://{{options.artifact_ns | default("")}}complexity-review.md")
-outputs.address_summary: artifact://{{options.artifact_ns | default("")}}address-summary.md
+inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
+inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
+inputs.review_one: content("artifact://{{options.artifact_ns}}review-one.md")
+inputs.review_two: content("artifact://{{options.artifact_ns}}review-two.md")
+inputs.complexity_review: content("artifact://{{options.artifact_ns}}complexity-review.md")
+outputs.address_summary: artifact://{{options.artifact_ns}}address-summary.md
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 ```

@@ -462,8 +462,8 @@ Blank lines and whole-line `#` comments are ignored. Do not indent settings,
 repeat a scalar key, mix scalar and list forms, or leave a value empty.
 Values need no quoting or escaping. A complete JSON string literal can express
 an empty string, surrounding spaces, or text such as `"false"` that must not be
-interpreted as a boolean. Types follow the key; arbitrary `options` values
-recognize booleans and decimal numbers, with other values treated as strings.
+interpreted as a boolean. Types follow the key; recipe call options follow the
+types declared in the recipe header.
 Harness keys are hyphenated, with no aliases; author-chosen binding and option
 names may use either naming style.
 
@@ -480,15 +480,15 @@ Give important stages explicit names to keep their paths recognizable.
 
 | Kind | Purpose | Configuration |
 |---|---|---|
-| `agent` | Run a model with a prompt | `prompt-files[]`, `inputs.*`, `outputs.*`, `options.*`, `idle-timeout`, `done-check`, `capture-events`, `skip-if-exists` |
-| `exec` | Run shell commands | `inputs.*`, `outputs.*`, `options.*`, `timeout`, `skip-if-exists` |
+| `agent` | Run a model with a prompt | `prompt-files[]`, `inputs.*`, `outputs.*`, `idle-timeout`, `done-check`, `capture-events`, `skip-if-exists` |
+| `exec` | Run shell commands | `inputs.*`, `outputs.*`, `timeout`, `skip-if-exists` |
 | `sequence` | Run children in order, optionally repeatedly | `max-iterations`, `interval`, `skip-if-exists` |
 | `parallel` | Run children concurrently | `max-concurrent`, `cancel-on-error`, `error-policy`, `skip-if-exists` |
 | `use` | Splice a recipe named by the heading | `prompt-files[]`, `options.*`, `skip-if-exists` only for exactly one expanded stage |
 
 Stages and recipe calls also accept `model` and `task-models.<task>` overrides.
 The optional `config` fence must be the first nonblank content after a marker.
-Built-in settings belong directly in it: use `timeout`, not `options.timeout`.
+Built-in settings such as `timeout` belong directly in it.
 Prose under a sequence or parallel marker documents the structure and is not
 sent to a model. Prose under an agent marker is its prompt, including ordinary
 Markdown headings. Mistyped stage markers are errors, not prompt text.
@@ -513,7 +513,8 @@ artifact; `filepath://` is available for file inputs. An input such as
 `content("artifact://report.md")` substitutes its contents rather than its path.
 Append `?` to an input URI/content expression or an output binding name to make
 it optional. Missing optional inputs substitute empty text. Required outputs
-must be produced. Arbitrary `options.<name>` values also substitute as `{name}`.
+must be produced. Options in Rust-built definitions and expanded JSON also
+substitute as `{name}`; Markdown agent and exec blocks use named bindings.
 Unknown inline tokens are errors; unknown tokens in prompt files are warnings.
 `${name}` is shell syntax, not a binding token.
 
@@ -564,11 +565,12 @@ becomes one sequence child when called directly under a parallel block.
 
 A recipe is `.gremlins/stages/<name>.gremlin.md` with a header and a stage tree.
 It cannot contain bootstrap or land. `# @use review-change` selects that recipe;
-the heading must name it. `required-options[]` and `required-prompt` declare
-caller requirements. Expansion inserts the recipe's stages directly, preserving
+the heading must name it. `required-prompt: true` requires a caller prompt.
+Expansion inserts the recipe's stages directly, preserving
 their names. To give the call a named scope, loop, or whole-call skip guard,
 write an explicit sequence around it. Recipe headers accept only `name`,
-`description`, `metadata.*`, `required-prompt`, and `required-options[]`. A call-site `skip-if-exists`
+`description`, `metadata.*`, `required-prompt`, and option declarations. Headers
+are literal: placeholders are not substituted in them. A call-site `skip-if-exists`
 requires exactly one expanded stage and replaces that stage's guard. Call-site `model`
 and `task-models` are independent defaults: each applies to every expanded
 top-level stage that does not already set that field. Under parallel, a
@@ -577,9 +579,35 @@ a single-stage call inserts that stage as it is. Repeated calls and generated
 groups use the usual `-2`, `-3` collision suffixes, without renaming stages in
 the recipe.
 
-Recipe text uses `{{options.name}}` for caller options, with optional defaults
-such as `{{options.limit | default(3)}}`. Only recipe-authored config, commands
-and inline bodies are substituted, never prompt files or substituted values.
+Declare every option in the recipe header:
+
+```text
+options.artifact_ns: string = ""
+options.diff_base: string = artifact://base_sha
+options.verify_cmds[]: string
+options.max_iterations: integer = 7
+```
+
+Types are `string`, `integer`, `number` and `boolean`; `[]` declares a list of
+that type. An option without a default is required. Lists cannot have defaults.
+Defaults are literal values of the declared type; JSON string literals are
+decoded, including `""` for empty text. Defaults cannot contain `{{` or
+`{loop_iter`. Invalid declarations fail validation at their line.
+
+Calls pass `options.<name>` or repeated `options.<name>[]` items. Literal values
+are read as the declared type: `5` is text for a string and a number for an
+integer. A whole-value placeholder preserves the caller's type; an integer also
+satisfies `number`. Lists require `[]`, and scalar options must not use it.
+`gremlins validate` rejects undeclared, missing required and mistyped options at
+the call's file and line, naming the option and listing the declared options.
+A recipe placeholder referring to an undeclared option fails at its line; a
+declaration never used in settings, commands or prompt bodies fails at its
+line. Forwarding an option to another recipe counts as a use. Omitted optional
+options receive their defaults.
+
+Recipe text uses `{{options.name}}` for declared options. Only recipe-authored
+config, commands and inline bodies are substituted, never prompt files or
+substituted values. Spaces inside the braces are optional.
 `{{prompt}}` is valid only as a `prompt-files[]` item and preserves the caller's
 ordered prompt entries. Lists can splice into list settings; a command list
 alone on a line in a command fence expands with a failure check after each
@@ -634,7 +662,7 @@ Its complete recipe, `.gremlins/stages/review-change.gremlin.md`, is:
 ````markdown
 ---
 description: Reviews the collected diff with the caller's focus.
-required-options[]: focus
+options.focus: string
 ---
 
 # @agent review

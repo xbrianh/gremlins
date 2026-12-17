@@ -26,7 +26,7 @@ impl Project {
 fn prompt_diagnostics_resolve_runtime_names_and_warn_for_file_tokens() {
     let project = Project::new();
     let file = project.write("prompts/context.md", "Ask {owner}");
-    let warnings = project.check("# @agent draft\n```config\ninputs.plan: notes.txt\noptions.review-style: careful\nprompt-files[]: context.md\n```\nUse {plan} in {review-style}/{review_style} style from {cwd}, leave ${HOME}.\n").unwrap();
+    let warnings = project.check("# @agent draft\n```config\ninputs.plan: notes.txt\nprompt-files[]: context.md\n```\nUse {plan} from {cwd}, leave ${HOME}.\n").unwrap();
     assert_eq!(
         warnings,
         vec![format!(
@@ -71,9 +71,9 @@ fn earlier_pass_warnings_match_the_callers_loop_through_nested_recipes() {
     let project = Project::new();
     project.write(
         "stages/forward.gremlin.md",
-        "---\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n",
+        "---\noptions.destination: string\n---\n# @use writer\n```config\noptions.destination: {{options.destination}}\n```\n",
     );
-    project.write("stages/writer.gremlin.md", "---\n---\n# @sequence writer\n```config\nmax-iterations: 3\n```\n## @exec write\n```config\noutputs.verdict: {{options.destination}}\n```\n```run\necho yes > {verdict}\n```\n");
+    project.write("stages/writer.gremlin.md", "---\noptions.destination: string\n---\n# @sequence writer\n```config\nmax-iterations: 3\n```\n## @exec write\n```config\noutputs.verdict: {{options.destination}}\n```\n```run\necho yes > {verdict}\n```\n");
     let warnings = project.check("# @sequence outer\n```config\nmax-iterations: 4\n```\n## @use forward\n```config\noptions.destination: artifact://{loop_iter}/read.md\n```\n## @agent read\n```config\ninputs.previous: content(\"artifact://{loop_iter - 1}/{name}.md\")?\ninputs.missing: content(\"artifact://{loop_iter - 1}/missing.md\")?\n```\nRead {previous} and {missing}.\n").unwrap();
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("input \"missing\""), "{warnings:?}");

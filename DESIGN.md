@@ -47,8 +47,10 @@ or adding a scope. Named scopes and repeated groups use explicit sequences.
 A multi-stage call directly under parallel is kept together as one sequence
 child named for the recipe. A call-site skip guard requires exactly one
 expanded stage; whole-call guards belong on an explicit sequence. Recipe
-headers accept only `name`, `description`, `metadata.*`, `required-prompt`, and
-`required-options[]`. Call-site
+headers accept `name`, `description`, `metadata.*`, `required-prompt`, and typed
+`options.<name>` declarations with optional literal defaults; `[]` declares a
+list. Options without defaults are required. Headers are literal, and validation
+checks call arguments and recipe option usage against these declarations. Call-site
 `model` and `task-models` are independent defaults, each applied only when an
 expanded top-level stage does not already set that field. Sequence controls
 belong on stages. Expanded snapshots freeze the resulting tree for resume.

@@ -15,12 +15,11 @@ pub(super) struct Setting {
 }
 
 #[derive(Clone, Copy)]
-enum Type {
+pub(super) enum Type {
     String,
     Boolean,
     Integer,
     Number,
-    Option,
 }
 
 const HEADER: &[(&str, Type)] = &[
@@ -42,15 +41,14 @@ const RECIPE_HEADER: &[(&str, Type)] = &[
     ("name", Type::String),
     ("description", Type::String),
     ("required-prompt", Type::Boolean),
-    ("required-options[]", Type::String),
 ];
 const USE: &[(&str, Type)] = &[
     ("skip-if-exists", Type::String),
     ("model", Type::String),
     ("task-models.*", Type::String),
     ("prompt-files[]", Type::String),
-    ("options.*", Type::Option),
-    ("options.*[]", Type::Option),
+    ("options.*", Type::String),
+    ("options.*[]", Type::String),
 ];
 const AGENT: &[(&str, Type)] = &[
     ("skip-if-exists", Type::String),
@@ -59,8 +57,6 @@ const AGENT: &[(&str, Type)] = &[
     ("task-models.*", Type::String),
     ("inputs.*", Type::String),
     ("outputs.*", Type::String),
-    ("options.*", Type::Option),
-    ("options.*[]", Type::Option),
     ("idle-timeout", Type::Integer),
     ("done-check", Type::String),
     ("capture-events", Type::Boolean),
@@ -71,8 +67,6 @@ const EXEC: &[(&str, Type)] = &[
     ("task-models.*", Type::String),
     ("inputs.*", Type::String),
     ("outputs.*", Type::String),
-    ("options.*", Type::Option),
-    ("options.*[]", Type::Option),
     ("timeout", Type::Integer),
 ];
 const SEQUENCE: &[(&str, Type)] = &[
@@ -148,7 +142,6 @@ pub(super) fn parse_selected_with_context<'a>(
         if key.is_empty() || key.chars().any(char::is_whitespace) {
             return Err(error(line, format!("invalid setting key '{key}'")));
         }
-        reject_option_alias(key, kind).map_err(|msg| error(line, msg))?;
         let ty = allowed
             .iter()
             .find(|(pattern, _)| matches_key(pattern, key))
@@ -185,7 +178,12 @@ pub(super) fn parse_selected_with_context<'a>(
     Ok(settings)
 }
 
-fn contextual_value(raw: &str, ty: Type, key: &str, ctx: &Context) -> Result<Value, String> {
+pub(super) fn contextual_value(
+    raw: &str,
+    ty: Type,
+    key: &str,
+    ctx: &Context,
+) -> Result<Value, String> {
     if key == "prompt-files[]"
         && placeholders::whole(raw).is_some_and(|expression| expression.trim() == "prompt")
     {
@@ -193,9 +191,7 @@ fn contextual_value(raw: &str, ty: Type, key: &str, ctx: &Context) -> Result<Val
     }
     if let Ok(decoded) = serde_json::from_str::<String>(raw) {
         return match ty {
-            Type::String | Type::Option => {
-                placeholders::text(&decoded, ctx, false).map(Value::String)
-            }
+            Type::String => placeholders::text(&decoded, ctx, false).map(Value::String),
             _ => Err("expected an unquoted boolean or number".into()),
         };
     }
@@ -258,32 +254,7 @@ fn matches_key(pattern: &str, key: &str) -> bool {
     }
 }
 
-fn reject_option_alias(key: &str, kind: &str) -> Result<(), String> {
-    let Some(member) = key.strip_prefix("options.") else {
-        return Ok(());
-    };
-    let canonical = member.trim_end_matches("[]").replace('_', "-");
-    let forbidden = match kind {
-        "exec" => ["timeout", "cmds"].contains(&canonical.as_str()),
-        "agent" => [
-            "idle-timeout",
-            "done-check",
-            "capture-events",
-            "landscape",
-            "dsl-stage",
-        ]
-        .contains(&canonical.as_str()),
-        _ => false,
-    };
-    if forbidden {
-        return Err(format!(
-            "built-in setting '{member}' cannot be set through options; use '{canonical}' directly"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_substitution(value: Value, ty: Type, list: bool) -> Result<Value, String> {
+pub(super) fn validate_substitution(value: Value, ty: Type, list: bool) -> Result<Value, String> {
     if let Value::Array(items) = &value {
         if !list {
             return Err("list placeholder requires a [] setting".into());
@@ -298,7 +269,6 @@ fn validate_substitution(value: Value, ty: Type, list: bool) -> Result<Value, St
         Type::Boolean => value.is_boolean(),
         Type::Integer => value.is_i64() || value.is_u64(),
         Type::Number => value.is_number(),
-        Type::Option => value.is_string() || value.is_boolean() || value.is_number(),
     };
     if valid {
         return Ok(value);
@@ -308,15 +278,14 @@ fn validate_substitution(value: Value, ty: Type, list: bool) -> Result<Value, St
         Type::Boolean => "expected boolean 'true' or 'false'",
         Type::Integer => "expected a decimal integer",
         Type::Number => "expected a decimal number",
-        Type::Option => "expected a string, boolean, or number",
     }
     .into())
 }
 
-fn parse_value(raw: &str, ty: Type) -> Result<Value, String> {
+pub(super) fn parse_value(raw: &str, ty: Type) -> Result<Value, String> {
     if let Ok(text) = serde_json::from_str::<String>(raw) {
         return match ty {
-            Type::String | Type::Option => Ok(Value::String(text)),
+            Type::String => Ok(Value::String(text)),
             _ => Err("expected an unquoted boolean or number".into()),
         };
     }
@@ -339,11 +308,6 @@ fn parse_value(raw: &str, ty: Type) -> Result<Value, String> {
             Ok(value)
         }
         Type::Number => decimal_number(raw).ok_or_else(|| "expected a decimal number".into()),
-        Type::Option => match raw {
-            "true" => Ok(Value::Bool(true)),
-            "false" => Ok(Value::Bool(false)),
-            _ => Ok(decimal_number(raw).unwrap_or_else(|| Value::String(raw.to_owned()))),
-        },
     }
 }
 
@@ -439,11 +403,9 @@ mod tests {
     fn quoted_settings_decode_before_interpolation_and_stay_strings() {
         let entries = parse(
             concat!(
-                "options.flag: \"{{options.enabled}}\"\n",
-                "options.count: \"{{options.count}}\"\n",
-                "options.label: \"line\\n{{options.label}}\"\n",
-                "options.fallback: \"{{options.missing | default(\\\"fallback\\\")}}\"\n",
-                "options.typed: {{options.enabled}}"
+                "model: \"{{options.enabled}}\"\n",
+                "task-models.fast: \"{{options.count}}\"\n",
+                "task-models.label: \"line\\n{{options.label}}\""
             ),
             "agent",
         )
@@ -451,7 +413,5 @@ mod tests {
         assert_eq!(entries[0].value, json!("true"));
         assert_eq!(entries[1].value, json!("3"));
         assert_eq!(entries[2].value, json!("line\na\"b\\c"));
-        assert_eq!(entries[3].value, json!("fallback"));
-        assert_eq!(entries[4].value, json!(true));
     }
 }

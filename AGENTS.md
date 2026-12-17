@@ -76,8 +76,10 @@ Recipes splice their stages into the parent without renaming them. Use an
 explicit sequence for a named scope, loop controls, or a whole-call skip guard.
 A multi-stage recipe directly under parallel becomes one sequence child.
 Call-site skip guards require exactly one expanded stage. Recipe headers accept
-only `name`, `description`, `metadata.*`, `required-prompt`, and
-`required-options[]`. Call-site
+`name`, `description`, `metadata.*`, `required-prompt`, and typed
+`options.<name>` declarations with optional literal defaults; `[]` declares a
+list. Options without defaults are required. Headers are literal, and validation
+checks call arguments and recipe option usage against these declarations. Call-site
 `model` and `task-models` are independent defaults, each applied only when an
 expanded top-level stage does not already set that field. See
 `crates/gremlins/src/clients/mischief_dsl.md` for the authoring reference.

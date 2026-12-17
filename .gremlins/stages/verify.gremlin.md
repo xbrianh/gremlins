@@ -1,5 +1,7 @@
 ---
-required-options[]: cmds
+options.cmds[]: string
+options.max_iterations: integer = 3
+options.timeout: integer = 900
 required-prompt: true
 ---
 
@@ -7,7 +9,7 @@ required-prompt: true
 
 ```config
 skip-if-exists: artifact://{loop_iter}/done
-max-iterations: {{options.max_iterations | default(3)}}
+max-iterations: {{options.max_iterations}}
 ```
 
 ## @exec cmd
@@ -16,7 +18,7 @@ max-iterations: {{options.max_iterations | default(3)}}
 outputs.verify_log?: artifact://{loop_iter}/verify_output.txt
 outputs.done?: artifact://{loop_iter}/done
 outputs.exec_exit_code: artifact://{loop_iter}/exec_exit_code
-timeout: {{options.timeout | default(900)}}
+timeout: {{options.timeout}}
 ```
 
 ```run

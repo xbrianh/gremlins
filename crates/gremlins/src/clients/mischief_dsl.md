@@ -60,11 +60,10 @@ The header and `config` fences use the same flat settings syntax:
 
 ```text
 # Whole-line comment.
-timeout: 300
 inputs.brief: artifact://brief.md
 outputs.report?: artifact://report.md
 prompt-files[]: style_guide.md
-options.limit: {{options.limit | default(7)}}
+idle-timeout: 900
 ```
 
 - One `key: value` per line, split at the first colon followed by a space.
@@ -73,9 +72,8 @@ options.limit: {{options.limit | default(7)}}
   `key[]` line. Do not repeat scalar keys or mix scalar and list forms.
 - Settings cannot be indented, lack a key, or have an empty value. Values are
   trimmed but need no quoting or escaping, including colons and shell text.
-- Types follow the key. `options` recognizes booleans and decimal numbers,
-  otherwise strings. A whole valid JSON string literal is always a string;
-  use `""` for empty text or `"false"` for text rather than a boolean.
+- Types follow the key; recipe call options follow their declarations. JSON
+  string literals are decoded for string settings; use `""` for empty text.
   Types are checked after recipe substitution.
 - Harness keys are hyphenated, with no aliases. Author-chosen bindings,
   arguments and options can use either naming style.
@@ -145,15 +143,15 @@ a config key. There are no special inputs, outputs or options headings.
 | `prompt-files[]` | `agent`, `use` | Ordered files relative to `.gremlins/prompts/` |
 | `model`, `task-models.<task>` | stages, `use` | Model overrides; land accepts `model` only |
 | `inputs.<name>`, `outputs.<name>` | `agent`, `exec`, `land` | Named bindings |
-| `options.<name>` | `agent`, `exec`, `use` | Recipe arguments on calls, `{name}` text elsewhere; lists use `[]` |
+| `options.<name>` | `use` | Recipe arguments typed by the recipe declarations; lists use `[]` |
 | `idle-timeout`, `done-check`, `capture-events` | `agent` | Idle seconds, completion-check command, event capture |
 | `timeout` | `exec`, `land` | Timeout seconds |
 | `max-iterations`, `interval` | `sequence` | Pass limit (default 1), delay seconds |
 | `skip-if-exists` | `agent`, `exec`, `sequence`, `parallel`, single-expanded-stage `use` | Skip the stage if this artifact URI already exists; repeating sequences check before and after each pass |
 | `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
 
-Built-in settings are direct keys, not `options.timeout` or
-`options.idle_timeout`. Unknown config keys are errors. Builder-only `landscape`
+Built-in settings such as `timeout` and `idle-timeout` are direct keys.
+Unknown config keys are errors. Builder-only `landscape`
 is not exposed because it does not survive snapshots.
 
 Documentation can live before the first marker, under composite markers after
@@ -203,8 +201,9 @@ Join commands have an empty substitution map: no artifact or input placeholders.
 
 Declare an optional output with a key such as `outputs.report?`; values are
 artifact URIs, possibly templated. Required outputs must be written. Bindings
-and options substitute as `{name}` in prompts/commands; runtime normalizes
-hyphens and underscores in binding tokens. Unresolved inline-body tokens are
+substitute as `{name}` in prompts/commands; runtime normalizes hyphens and
+underscores in binding tokens. Rust-built definitions and expanded JSON also
+substitute their options as `{name}`. Unresolved inline-body tokens are
 errors; unresolved tokens in prompt files warn because files may contain
 literal API paths such as `{owner}`. `${name}` is never a binding token.
 
@@ -257,7 +256,10 @@ Artifact bindings belong on stages.
 | Recipe header key | Meaning |
 |---|---|
 | `name`, `description`, `metadata.*` | As for pipelines, but description is optional |
-| `required-options[]`, `required-prompt` | Caller requirements checked at the call site |
+| `required-prompt` | `true` requires a caller prompt |
+| `options.<name>: <type>` | Required scalar option |
+| `options.<name>: <type> = <default>` | Scalar option with a literal default |
+| `options.<name>[]: <type>` | Required list of the declared type |
 
 Recipes insert their stages directly, preserving stage names. Put `max-iterations`, `interval` and
 `skip-if-exists` on an explicit sequence when they must govern the whole call.
@@ -270,7 +272,32 @@ named for the recipe. A single-stage call inserts that stage unchanged.
 Call-site `options.*` supply recipe substitutions; `prompt-files[]` and the
 prompt body supply the entries forwarded by `{{prompt}}`.
 
-`{{options.x}}`, optionally `{{options.x | default(7)}}`, substitutes only in
+Recipe headers are literal: `{{…}}` is not substituted in them. Declare every
+option, using `string`, `integer`, `number` or `boolean`. A declaration without a
+default is required; lists cannot have defaults. Defaults are literal values of
+the declared type. JSON string literals are decoded, including `""` for empty
+text. Defaults must not contain `{{` or `{loop_iter`.
+
+```text
+options.artifact_ns: string = ""
+options.limit: integer = 7
+options.interval: number = 60
+options.cmds[]: string
+```
+
+Call literals are read as the declared type, so `options.count: 5` is text for a
+`string` and numeric for an `integer`. A whole-value placeholder forwards its
+typed value; integers are accepted for `number`. Lists must use `[]`, and
+scalars must not. Missing optional options receive their defaults.
+
+`gremlins validate` reports invalid declarations at their line. Undeclared,
+missing required and mistyped call options fail at the call's file and line,
+naming the option and listing all declared options. An undeclared option
+placeholder fails at its line. A declaration unused by recipe settings,
+commands or prompt bodies fails at the declaration's line; forwarding it to
+another recipe counts as a use.
+
+`{{options.x}}` (with optional spaces inside the braces) substitutes only in
 recipe-authored config, commands and inline bodies (including verbatim bodies).
 Prompt files are never substituted; inserted values are never scanned again.
 In pipelines `{{…}}` remains literal. Moving prompt-file text into a recipe body
@@ -293,7 +320,7 @@ Complete recipe `.gremlins/stages/review-with-focus.gremlin.md`:
 ````markdown
 ---
 description: Reviews a change with the caller's focus and instructions.
-required-options[]: focus
+options.focus: string
 required-prompt: true
 ---
 

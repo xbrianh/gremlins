@@ -58,15 +58,12 @@ outputs.report?: artifact://report
 idle-timeout: 30
 done-check: ready
 capture-events: true
-options.temperature: 0.5
-options.flag: "false"
 ```
 Plan {brief} carefully into {report}.
 # @exec build
 ```config
 skip-if-exists: artifact://build-done
 timeout: 15
-options.retries: 2
 ```
 ```run
 printf first
@@ -130,8 +127,8 @@ printf clean
             "stages":[
                 {"type":"agent","name":"plan","skip_if_exists":"artifact://plan-done","prompt":["Plan {brief} carefully into {report}."],
                  "interpolation":{"inputs":{"brief":"{brief}"},"outputs":{"report?":"artifact://report"}},
-                 "options":{"idle_timeout":30,"done_check":"ready","capture_events":true,"temperature":0.5,"flag":"false"}},
-                {"type":"exec","name":"build","skip_if_exists":"artifact://build-done","options":{"timeout":15,"retries":2,"cmds":["printf first","printf second"]}},
+                 "options":{"idle_timeout":30,"done_check":"ready","capture_events":true}},
+                {"type":"exec","name":"build","skip_if_exists":"artifact://build-done","options":{"timeout":15,"cmds":["printf first","printf second"]}},
                 {"type":"sequence","name":"workflow","max-iterations":3,"interval":0.25,"skip_if_exists":"artifact://done",
                  "body":[{"type":"parallel","name":"workers","skip_if_exists":"artifact://workers-done","max_concurrent":2,"cancel_on_error":true,"error_policy":"all",
                           "fork":{"cmds":["printf fork"]},"join":{"cmds":["printf join"]},

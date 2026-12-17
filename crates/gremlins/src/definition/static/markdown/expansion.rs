@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use super::blocks::{Block, Document};
+use super::blocks::{Block, Content, Document};
+use super::declarations;
 use super::placeholders::Context;
 use super::settings::{self, Setting};
 use super::translate::{error, FileContext, Translator};
@@ -12,6 +13,9 @@ struct ResolvedCall {
     name: String,
     target: PathBuf,
     settings: Map<String, Value>,
+    header: String,
+    document: Document,
+    declarations: declarations::Declarations,
 }
 
 fn selected_header(
@@ -50,7 +54,6 @@ impl Translator {
     }
 
     fn resolve_call(&mut self, block: &Block, stage: &str) -> Result<ResolvedCall, SchemaError> {
-        let call = self.block(block, stage)?.as_object().unwrap().clone();
         let name = block.name.clone();
         if name.is_empty()
             || name.contains('/')
@@ -96,10 +99,98 @@ impl Translator {
                 &format!("definition cycle: {chain}"),
             ));
         }
+        let (_, header, document) = super::read_source(&target)?;
+        let declarations = declarations::parse(&header, &target)?;
+        let declared = declarations.keys().cloned().collect::<Vec<_>>().join(", ");
+        let fail = |option: &str, message: &str| {
+            error(
+                &self.file.path,
+                block.line,
+                stage,
+                &format!("option '{option}': {message}; declared options: {declared}"),
+            )
+        };
+        let mut prepared = block.clone();
+        let mut options = Map::new();
+        if let Some(Content::Fence { label, text, .. }) =
+            prepared.content.iter_mut().find(|node| !node.blank())
+        {
+            if label == "config" {
+                let mut retained = Vec::new();
+                for source in text.lines() {
+                    if !source.starts_with("options.") {
+                        retained.push(source.to_owned());
+                        continue;
+                    }
+                    let (key, raw) = source
+                        .split_once(": ")
+                        .ok_or_else(|| fail(source, "expected key: value"))?;
+                    let raw = raw.trim();
+                    if raw.is_empty() {
+                        return Err(fail(key, "requires a value; use \"\" for an empty string"));
+                    }
+                    let member = key.strip_prefix("options.").unwrap();
+                    let name = member.strip_suffix("[]").unwrap_or(member);
+                    let declaration = declarations
+                        .get(name)
+                        .ok_or_else(|| fail(name, "undeclared option"))?;
+                    if key.ends_with("[]") != declaration.list {
+                        return Err(fail(name, "list shape does not match declaration"));
+                    }
+                    let value = if let Some(context) = self.file.context.as_ref() {
+                        settings::contextual_value(raw, declaration.ty, key, context)
+                    } else {
+                        settings::parse_value(raw, declaration.ty)
+                    }
+                    .map_err(|message| fail(name, &message))?;
+                    if declaration.list {
+                        let items = options
+                            .entry(name)
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                            .unwrap();
+                        match value {
+                            Value::Array(values) => items.extend(values),
+                            value => items.push(value),
+                        }
+                    } else if options.insert(name.into(), value).is_some() {
+                        return Err(fail(name, "duplicate option"));
+                    }
+                    // Preserve line offsets in the remaining config.
+                    retained.push(String::new());
+                }
+                *text = retained.join("\n");
+            }
+        }
+        for (name, declaration) in &declarations {
+            if !options.contains_key(name) {
+                match &declaration.default {
+                    Some(default) => {
+                        options.insert(name.clone(), default.clone());
+                    }
+                    None => return Err(fail(name, "missing required option")),
+                }
+            }
+        }
+        // Bind references while still in the caller's lexical loop scope.
+        for (name, value) in &mut options {
+            let mut setting = Setting {
+                key: format!("options.{name}"),
+                value: value.clone(),
+                line: block.line,
+            };
+            self.bind_setting(&mut setting, stage)?;
+            *value = setting.value;
+        }
+        let mut call = self.block(&prepared, stage)?.as_object().unwrap().clone();
+        call.insert("options".into(), Value::Object(options));
         Ok(ResolvedCall {
             name,
             target,
             settings: call,
+            header,
+            document,
+            declarations,
         })
     }
 
@@ -173,9 +264,9 @@ impl Translator {
         block: &Block,
         parallel: bool,
     ) -> Result<Vec<Value>, SchemaError> {
-        let (_, header_text, document) = super::read_source(&resolved.target)?;
-        self.prepare_recipe_header(&header_text, block)?;
-        let mut stages = self.expand_body(document, resolved)?;
+        declarations::check_usage(&resolved.document, &resolved.declarations, &resolved.target)?;
+        self.prepare_recipe_header(&resolved.header, block)?;
+        let mut stages = self.expand_body(&resolved.document, resolved)?;
         if let Some(skip) = resolved.settings.get("skip_if_exists") {
             if stages.len() != 1 {
                 return Err(self.call_error(
@@ -194,12 +285,9 @@ impl Translator {
         block: &Block,
     ) -> Result<(), SchemaError> {
         self.check_requirements(header_text, block)?;
-        let mut header = selected_header(
-            header_text,
-            &self.file.path,
-            self.file.context.as_ref(),
-            |key| !matches!(key, "required-options[]" | "required-prompt"),
-        )?;
+        let mut header = selected_header(header_text, &self.file.path, None, |key| {
+            key != "required-prompt" && !key.starts_with("options.")
+        })?;
         if !header.iter().any(|entry| entry.key == "description") {
             header.push(Setting {
                 key: "description".into(),
@@ -214,43 +302,9 @@ impl Translator {
     fn check_requirements(&self, header_text: &str, block: &Block) -> Result<(), SchemaError> {
         let target = &self.file.path;
         let requirements =
-            selected_header(header_text, target, self.file.context.as_ref(), |key| {
-                matches!(key, "required-options[]" | "required-prompt")
-            })?;
+            selected_header(header_text, target, None, |key| key == "required-prompt")?;
         for entry in requirements {
             match entry.key.as_str() {
-                "required-options[]" => {
-                    let options = match &entry.value {
-                        Value::Array(values) => values.as_slice(),
-                        value => std::slice::from_ref(value),
-                    };
-                    for option in options {
-                        let option = option.as_str().ok_or_else(|| {
-                            error(
-                                target,
-                                entry.line,
-                                "",
-                                "required-options[] entries must be strings",
-                            )
-                        })?;
-                        if self
-                            .file
-                            .context
-                            .as_ref()
-                            .and_then(|ctx| ctx.options.get(option))
-                            .is_none_or(|value| {
-                                value.is_null()
-                                    || value.as_str() == Some("")
-                                    || value.as_array().is_some_and(Vec::is_empty)
-                            })
-                        {
-                            return Err(self.call_error(
-                                block,
-                                &format!("missing required option {option:?}"),
-                            ));
-                        }
-                    }
-                }
                 "required-prompt"
                     if entry.value == true
                         && self
@@ -269,13 +323,13 @@ impl Translator {
 
     fn expand_body(
         &mut self,
-        document: Document,
+        document: &Document,
         resolved: &ResolvedCall,
     ) -> Result<Vec<Value>, SchemaError> {
         let target = &resolved.target;
         let mut stages = Vec::new();
         self.documentation(&document.preamble, "", &[])?;
-        for child in document.blocks {
+        for child in &document.blocks {
             if matches!(child.kind.as_str(), "bootstrap" | "land") {
                 return Err(error(
                     target,
@@ -284,7 +338,7 @@ impl Translator {
                     "recipes cannot contain bootstrap or land",
                 ));
             }
-            stages.extend(self.expand(&child, &child.name, false)?);
+            stages.extend(self.expand(child, &child.name, false)?);
         }
         if stages.is_empty() {
             return Err(error(

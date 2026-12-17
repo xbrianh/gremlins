@@ -22,12 +22,10 @@ inputs.fix_head: content("artifact://fix-head")?
 outputs.status?: artifact://{loop_iter}/status
 outputs.done?: artifact://{loop_iter}/done
 timeout: 1470
-options.startup_grace_secs: 60
-options.poll_interval: 30
 ```
 
 ```run
-ci_wait "{pr_url}" "{fix_head}" "{done}" "{status}" {startup_grace_secs} {poll_interval}
+ci_wait "{pr_url}" "{fix_head}" "{done}" "{status}" 60 30
 ```
 
 ## @exec ci-failure-log

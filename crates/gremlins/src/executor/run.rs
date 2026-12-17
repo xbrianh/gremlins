@@ -1827,7 +1827,7 @@ mod tests {
     #[tokio::test]
     async fn markdown_caller_namespace_crosses_two_recipes_and_parallel_snapshot() {
         let forward = r#"---
-required-options[]: ns
+options.ns: string
 ---
 # @use worker
 ```config
@@ -1835,7 +1835,7 @@ options.ns: {{options.ns}}
 ```
 "#;
         let worker = r#"---
-required-options[]: ns
+options.ns: string
 ---
 # @sequence inner
 ```config

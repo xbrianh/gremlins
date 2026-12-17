@@ -98,17 +98,7 @@ fn closing(body: &str) -> Option<usize> {
 }
 
 fn resolve(expression: &str, ctx: &Context) -> Result<Value, String> {
-    let (name, fallback) = match expression.split_once('|') {
-        Some((name, filter)) => {
-            let raw = filter
-                .trim()
-                .strip_prefix("default(")
-                .and_then(|v| v.strip_suffix(')'))
-                .ok_or("expected default(...) placeholder filter")?;
-            (name.trim(), Some(default_value(raw.trim())?))
-        }
-        None => (expression.trim(), None),
-    };
+    let name = expression.trim();
     if name == "prompt" {
         return Err("prompt placeholder is only valid as a whole prompt-files[] item".into());
     }
@@ -119,35 +109,7 @@ fn resolve(expression: &str, ctx: &Context) -> Result<Value, String> {
     ctx.options
         .get(key)
         .cloned()
-        .or(fallback)
         .ok_or_else(|| format!("missing option '{key}'"))
-}
-
-fn default_value(raw: &str) -> Result<Value, String> {
-    if raw.starts_with('"') {
-        return serde_json::from_str::<String>(raw)
-            .map(Value::String)
-            .map_err(|_| "invalid quoted default".into());
-    }
-    if raw.starts_with('\'') {
-        return raw
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map(|s| Value::String(s.to_owned()))
-            .ok_or_else(|| "invalid quoted default".into());
-    }
-    if let Ok(value) = serde_json::from_str::<Value>(raw) {
-        if value.is_number() || value.is_boolean() {
-            return Ok(value);
-        }
-    }
-    if raw.is_empty()
-        || raw.chars().any(char::is_whitespace)
-        || raw.contains(['(', ')', '[', ']', '{', '}'])
-    {
-        return Err("expected a quoted string, number, boolean, or bare word default".into());
-    }
-    Ok(Value::String(raw.to_owned()))
 }
 
 fn scalar(value: &Value) -> Result<String, String> {
