@@ -24,7 +24,7 @@ impl ToolHandler for BashTool {
         str_detail(args, "command")
     }
 
-    fn secondary_args(&self, args: &serde_json::Value, _string_cap: Option<usize>) -> Vec<String> {
+    fn secondary_args(&self, args: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
         push_u64_arg(&mut out, args, "timeout");
         out

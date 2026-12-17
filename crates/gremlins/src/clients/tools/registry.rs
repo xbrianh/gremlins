@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use super::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::conversation::Conversation;
-use crate::clients::format::trunc;
 
 // === Tool handler registry =============================================================
 
@@ -66,22 +65,14 @@ pub(crate) trait ToolHandler: Send + Sync {
     }
 
     /// Presentation: the primary `key=value` detail shown in a tool's TUI
-    /// title and log label. `None` renders the bare tool name.
+    /// title and log label. `None` falls back to the formatter's key argument.
     fn title_detail(&self, _args: &serde_json::Value) -> Option<String> {
         None
     }
 
-    /// Presentation: whether the tool's secondary args belong in the compact
-    /// TUI title. Only Read and Grep show them there; Bash/WebSearch/Glob
-    /// secondaries appear only in the wider log line.
-    fn title_uses_secondaries(&self) -> bool {
-        false
-    }
-
-    /// Presentation: secondary `key=value` args, ordered. `string_cap`
-    /// truncates long string values (TUI titles); `None` leaves them whole
-    /// (log lines, which apply their own whole-line budget).
-    fn secondary_args(&self, _args: &serde_json::Value, _string_cap: Option<usize>) -> Vec<String> {
+    /// Presentation: full, ordered secondary `key=value` args shared by titles
+    /// and log labels. String values are debug quoted without truncation.
+    fn secondary_args(&self, _args: &serde_json::Value) -> Vec<String> {
         Vec::new()
     }
 
@@ -140,23 +131,13 @@ pub(crate) fn push_u64_arg(out: &mut Vec<String>, args: &serde_json::Value, key:
     }
 }
 
-/// Push `key="value"` for a non-empty string argument, optionally truncating
-/// the value for the compact TUI title.
-pub(crate) fn push_str_arg(
-    out: &mut Vec<String>,
-    args: &serde_json::Value,
-    key: &str,
-    string_cap: Option<usize>,
-) {
+/// Push `key="value"` for a non-empty string argument, fully debug quoted.
+pub(crate) fn push_str_arg(out: &mut Vec<String>, args: &serde_json::Value, key: &str) {
     if let Some(v) = args
         .get(key)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        let rendered = match string_cap {
-            Some(cap) => format!("{:?}", trunc(v, cap)),
-            None => format!("{v:?}"),
-        };
-        out.push(format!("{key}={rendered}"));
+        out.push(format!("{key}={v:?}"));
     }
 }

@@ -210,8 +210,12 @@ impl StreamPane {
                 StreamKind::Tool,
                 format!("◆ {name} {}", text.lines().next().unwrap_or("")),
             ),
-            EventKind::TurnComplete { .. } => {
-                StreamEntry::new(StreamKind::Boundary, "── turn_complete")
+            EventKind::TurnComplete { tool_calls, .. } => {
+                self.push_entry(StreamEntry::new(StreamKind::Boundary, "── turn_complete"));
+                for call in tool_calls {
+                    self.push_entry(StreamEntry::new(StreamKind::Raw, format!("tool: {call}")));
+                }
+                return;
             }
             EventKind::Done { text, summary, .. } => return self.push_done_line(text, summary),
             EventKind::StreamReset => {
@@ -458,7 +462,10 @@ mod tests {
         push(
             &mut pane,
             "one",
-            json!({"type":"turn_complete","turn":1,"text":"answer","tool_calls":[],
+            json!({"type":"turn_complete","turn":1,"text":"answer","tool_calls":[
+                "Bash(command=\"pwd\", timeout=120)",
+                "Read(file_path=\"README.md\", limit=50)"
+            ],
             "stats":{"turn":1,"prompt_tokens":42,"completion_tokens":9},"totals":{"prompt_tokens":99,"turns":1}}),
         );
         let lines: Vec<_> = pane
@@ -475,8 +482,18 @@ mod tests {
                 "usage is useful",
                 "warning: careful",
                 "run completed (exit 0)",
-                "── turn_complete"
+                "── turn_complete",
+                "tool: Bash(command=\"pwd\", timeout=120)",
+                "tool: Read(file_path=\"README.md\", limit=50)"
             ]
+        );
+        assert_eq!(
+            pane.stream_lines
+                .iter()
+                .skip(6)
+                .map(|entry| entry.kind)
+                .collect::<Vec<_>>(),
+            [StreamKind::Boundary, StreamKind::Raw, StreamKind::Raw]
         );
     }
 

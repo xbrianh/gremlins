@@ -43,24 +43,11 @@ pub(crate) fn title_detail(name: &str, args: &serde_json::Value) -> Option<Strin
         .and_then(|h| h.title_detail(args))
 }
 
-/// Whether `name` shows its secondary args in the compact TUI title.
-pub(crate) fn title_uses_secondaries(name: &str) -> bool {
+/// Full, ordered secondary `key=value` args shared by titles and log labels.
+pub(crate) fn secondary_args(name: &str, args: &serde_json::Value) -> Vec<String> {
     global_registry()
         .handlers
         .get(name)
-        .map(|h| h.title_uses_secondaries())
-        .unwrap_or(false)
-}
-
-/// Secondary `key=value` args for a tool call.
-pub(crate) fn secondary_args(
-    name: &str,
-    args: &serde_json::Value,
-    string_cap: Option<usize>,
-) -> Vec<String> {
-    global_registry()
-        .handlers
-        .get(name)
-        .map(|h| h.secondary_args(args, string_cap))
+        .map(|h| h.secondary_args(args))
         .unwrap_or_default()
 }

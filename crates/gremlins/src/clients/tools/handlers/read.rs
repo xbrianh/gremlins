@@ -15,11 +15,7 @@ impl ToolHandler for ReadTool {
         str_detail(args, "file_path")
     }
 
-    fn title_uses_secondaries(&self) -> bool {
-        true
-    }
-
-    fn secondary_args(&self, args: &serde_json::Value, _string_cap: Option<usize>) -> Vec<String> {
+    fn secondary_args(&self, args: &serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();
         push_u64_arg(&mut out, args, "offset");
         push_u64_arg(&mut out, args, "limit");

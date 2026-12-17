@@ -221,7 +221,13 @@ pub(super) async fn handle_done_decision(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            state.hook_log(&format!("{prefix}tool: Done {}", trunc(&done_summary, 200)));
+            if state.event_payload_id.is_empty() {
+                let call = crate::clients::format::format_tool_call_parts(
+                    done_tc.function.name.as_str(),
+                    &done_tc.function.arguments_value(),
+                );
+                state.hook_log(&format!("{prefix}tool: {call}"));
+            }
             if let (false, Some(done)) = (nested, done) {
                 let transcript = assessment_transcript(state, turn);
                 match assess(done, tool_ctx.cwd.as_deref(), &done_summary, &transcript, cancel).await? {
