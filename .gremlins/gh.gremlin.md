@@ -140,25 +140,48 @@ outputs.github_review_content: artifact://github-review-content.md
 gh_gather_review_content "{pr}" > "{github_review_content}"
 ```
 
-# @agent github-address-pull-request-reviews
+# @exec prepare-github-findings
 
 ```config
-inputs.pr: content("artifact://pr-url.txt")
-inputs.content: content("artifact://github-review-content.md")
-outputs.review_summary: artifact://review-summary.md
-prompt-files[]: style_guide.md
-prompt-files[]: dev-env-howto.md
-prompt-files[]: github_address_pull_request_reviews.md
+inputs.base_sha: content("artifact://base_sha")
+inputs.plan: artifact://plan.md
+outputs.github_plan: artifact://github/plan.md
+outputs.github_diff: artifact://github/diff.txt
+```
+
+```run
+cp "{plan}" "{github_plan}"
+```
+
+```run
+git diff {base_sha}...HEAD > "{github_diff}"
+```
+
+# @use address-findings
+
+```config
+options.artifact_ns: github/
+options.findings: artifact://github-review-content.md
 ```
 
 # @use check-and-fix
 
 ```config
+options.artifact_ns: github/
 options.cmds[]: make -j8 check
 options.cmds[]: make -j8 test
 ```
 
 # @use github-push-to-pr-branch
+
+# @agent github-reply-to-reviews
+
+```config
+inputs.pr: content("artifact://pr-url.txt")
+inputs.content: content("artifact://github-review-content.md")
+inputs.decisions: content("artifact://github/address/decisions.md")
+prompt-files[]: github_reply_to_reviews.md
+```
 
 # @use github-wait-ci
 

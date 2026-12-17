@@ -314,67 +314,30 @@ this change.
 **Write findings to `{filepath}`. Do not run build, test, lint, format,
 or cargo-modules commands. Reading relevant source files is allowed.**
 
-# @agent address
+# @exec collect-reviews
 
 ```config
-inputs.diff: content("artifact://diff.txt")
-inputs.review_one: content("artifact://review-one.md")
-inputs.review_two: content("artifact://review-two.md")
-inputs.test_good_review: content("artifact://test-good-review.md")
-inputs.complexity_review: content("artifact://complexity-review.md")
-inputs.instructions: content("artifact://instructions.md")?
-outputs.address_summary: artifact://address-summary.md
-prompt-files[]: style_guide.md
-prompt-files[]: dev-env-howto.md
-prompt-files[]: run_instructions.md
+inputs.review_one: artifact://review-one.md
+inputs.review_two: artifact://review-two.md
+inputs.test_good_review: artifact://test-good-review.md
+inputs.complexity_review: artifact://complexity-review.md
+outputs.findings: artifact://findings.md
 ```
 
-Reviewers may not have seen all of the code, so check each finding against
-it. Fix the ones that are right. For the rest, change nothing and explain
-why in the summary. Settle a doubt about correctness by investigating it;
-add a test only if it meets the style guide.
+```run
+{
+  printf '# Code review one\n\n' && cat "{review_one}"
+  printf '\n\n# Code review two\n\n' && cat "{review_two}"
+  printf '\n\n# Test review\n\n' && cat "{test_good_review}"
+  printf '\n\n# Structural complexity review\n\n' && cat "{complexity_review}"
+} > "{findings}"
+```
 
-A dedicated verify stage runs `make check && make test` after this stage
-finishes. Do **not** run `make test` or `make check` yourself, or their
-workspace-wide equivalents. Use targeted tests or `cargo check` for the code
-you changed.
+# @use address-findings
 
-## The diff under QA
-
-<diff>
-{diff}
-</diff>
-
-## Code review one
-
-<review>
-{review_one}
-</review>
-
-## Code review two
-
-<review>
-{review_two}
-</review>
-
-## Test review
-
-When you remove a test, also remove helpers and fixtures that only it used.
-
-<review>
-{test_good_review}
-</review>
-
-## Structural complexity review
-
-<review>
-{complexity_review}
-</review>
-
-## Summary
-
-After addressing the findings, write a concise summary of every fix made to `{address_summary}`. Include the file, line, issue category, and what was changed for each fix.
-Also list each finding that was declined and the reason.
+```config
+options.findings: artifact://findings.md
+```
 
 # @exec verify-address-format
 
@@ -441,7 +404,7 @@ git diff --cached --quiet || git commit -m "fix checks"
 
 ```config
 inputs.diff: content("artifact://diff.txt")
-inputs.address_summary: content("artifact://address-summary.md")
+inputs.decisions: content("artifact://address/decisions.md")
 outputs.commit_message: artifact://commit_message.txt
 ```
 
@@ -459,9 +422,11 @@ context, but the commit message must center on what the QA pass fixed.
 
 ## QA fixes applied
 
-<summary>
-{address_summary}
-</summary>
+Each finding from the reviewers, and whether it was fixed or declined.
+
+<decisions>
+{decisions}
+</decisions>
 
 ## Output
 
@@ -475,7 +440,7 @@ A git commit message has this structure:
 - A blank line.
 - A body: a few short paragraphs summarizing the categories and nature of
   fixes applied during QA. Write fresh prose — do not paste the diff or the
-  summary verbatim.
+  decisions verbatim.
 
 # @land
 

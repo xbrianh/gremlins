@@ -428,7 +428,7 @@ git diff "{base_sha}"...HEAD > {diff}
 ```config
 inputs.plan: content("artifact://plan.md")
 inputs.diff: content("artifact://final-diff.txt")
-inputs.address_summary: content("artifact://address-summary.md")
+inputs.decisions: content("artifact://address/decisions.md")
 inputs.drag_plan: content("artifact://drag/plan.md")
 inputs.drag_before: content("artifact://drag/drag_best.txt")
 inputs.drag_after: content("artifact://drag/drag_after.txt")?
@@ -452,9 +452,11 @@ Write a git commit message describing the changes.
 
 ## Review fixes applied
 
-<summary>
-{address_summary}
-</summary>
+Each finding from the reviewers, and whether it was fixed or declined.
+
+<decisions>
+{decisions}
+</decisions>
 
 ## Drag reduction
 

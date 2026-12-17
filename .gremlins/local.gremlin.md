@@ -53,7 +53,7 @@ options.verify_cmds[]: make -j8 test
 ```config
 inputs.plan: content("artifact://plan.md")
 inputs.diff: content("artifact://diff.txt")
-inputs.address_summary: content("artifact://address-summary.md")
+inputs.decisions: content("artifact://address/decisions.md")
 outputs.commit_message: artifact://commit_message.txt
 ```
 
@@ -75,9 +75,11 @@ Describe the changes below as a git commit message.
 
 ## Fixes made in response to review
 
-<summary>
-{address_summary}
-</summary>
+Each finding from the reviewers, and whether it was fixed or declined.
+
+<decisions>
+{decisions}
+</decisions>
 
 ## Output
 

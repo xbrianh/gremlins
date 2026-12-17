@@ -7,8 +7,8 @@ required-prompt: true
 
 ```config
 inputs.original: artifact://{{options.artifact_ns}}plan.md
-inputs.retry: content("artifact://{loop_iter - 1}/retry-plan.md")?
-outputs.selected: artifact://{loop_iter}/implementation-plan.md
+inputs.retry: content("artifact://{{options.artifact_ns}}{loop_iter - 1}/retry-plan.md")?
+outputs.selected: artifact://{{options.artifact_ns}}{loop_iter}/implementation-plan.md
 ```
 
 ```run
@@ -30,7 +30,7 @@ tree_snapshot capture > "{baseline}"
 # @agent implement
 
 ```config
-inputs.plan: content("artifact://{loop_iter}/implementation-plan.md")
+inputs.plan: content("artifact://{{options.artifact_ns}}{loop_iter}/implementation-plan.md")
 inputs.baseline: content("artifact://{{options.artifact_ns}}{loop_iter}/implement-baseline")
 done-check: tree_snapshot check "{baseline}"
 idle-timeout: 600
