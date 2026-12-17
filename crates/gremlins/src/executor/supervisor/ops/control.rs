@@ -72,6 +72,43 @@ pub(crate) async fn stop_session_chat_gremlin(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) -> Value {
+    handle_launch_inner(request, registry, None).await
+}
+
+/// Dedicated launch protocol: acknowledgement, then the retained first outcome.
+/// Losing the client drops only the receiver, never the executor task.
+pub(crate) async fn handle_launch_wait<R: tokio::io::AsyncBufRead + Unpin>(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    mut reader: R,
+    writer: &super::super::rpc::ReplyWriter,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ack = handle_launch_inner(request, registry, Some(tx)).await;
+    if writer.write_json_line(&ack).await.is_err() || ack["type"] != "ok" {
+        return;
+    }
+    let id = ack["id"].clone();
+    tokio::select! {
+        outcome = rx => {
+            // A dropped sender is not confirmation of any outcome.
+            if let Ok(outcome) = outcome {
+                let _ = writer.write_json_line(&serde_json::json!({
+                    "type": "launch_outcome", "id": id, "outcome": outcome,
+                })).await;
+            }
+        }
+        _ = async {
+            while let Ok(Some(_)) = crate::executor::socket::read_json_line(&mut reader).await {}
+        } => {}
+    }
+}
+
+async fn handle_launch_inner(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
+) -> Value {
     let log_level = match parse_launch_log_level(request) {
         Ok(level) => level,
         Err(e) => return error_response(&e),
@@ -167,15 +204,43 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         .map(|arg| shell_escape(&arg))
         .collect::<Vec<_>>()
         .join(" ");
-    launch_initialized(registry, gremlin, &definition_name, launch_cmd, log_level).await
+    launch_initialized_with_outcome(
+        registry,
+        gremlin,
+        &definition_name,
+        launch_cmd,
+        log_level,
+        outcome,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn launch_initialized(
     registry: &Arc<RunRegistry>,
     gremlin: Gremlin,
     definition_name: &str,
     launch_cmd: String,
     log_level: Option<RunLogLevel>,
+) -> Value {
+    launch_initialized_with_outcome(
+        registry,
+        gremlin,
+        definition_name,
+        launch_cmd,
+        log_level,
+        None,
+    )
+    .await
+}
+
+async fn launch_initialized_with_outcome(
+    registry: &Arc<RunRegistry>,
+    gremlin: Gremlin,
+    definition_name: &str,
+    launch_cmd: String,
+    log_level: Option<RunLogLevel>,
+    outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
 ) -> Value {
     let mut patch = serde_json::json!({
         "metadata": { "cli": { "launch_cmd": launch_cmd } }
@@ -191,7 +256,14 @@ async fn launch_initialized(
     let id = gremlin.id.to_string();
 
     registry
-        .launch_run_detached(gremlin, "starting", None, definition_name, true)
+        .launch_run_with_outcome(
+            gremlin,
+            "starting".into(),
+            None,
+            definition_name.into(),
+            true,
+            outcome,
+        )
         .await;
 
     ok_response(serde_json::json!({"id": id}))

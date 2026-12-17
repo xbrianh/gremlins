@@ -89,6 +89,7 @@ impl Gremlin {
             cancel_token: None,
             interactive_sessions: None,
             is_daemon_run: false,
+            run_bailed: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models: None,

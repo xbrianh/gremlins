@@ -601,6 +601,7 @@ impl Gremlin {
     }
 
     async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
+        self.run_bailed = false;
         self.ensure_run_log();
         self.state
             .store_ref()
@@ -668,6 +669,7 @@ impl Gremlin {
             match self.run_announced_stage(&stage).await {
                 Ok(()) => {}
                 Err(RunError::Bail { reason }) => {
+                    self.run_bailed = true;
                     self.state
                         .record_stage_error("other", &truncate(&reason, 200));
                     return Ok(1);
@@ -686,6 +688,9 @@ impl Gremlin {
     async fn complete_run(&mut self, outcome: Result<i32, RunError>) -> Result<i32, RunError> {
         let exit_code = outcome.as_ref().copied().unwrap_or(1);
         let finish_result = self.finish(exit_code).await;
+        if finish_result.is_err() {
+            self.run_bailed = false;
+        }
         // Keep stage attribution when finish repeats the same sticky duplicate error.
         if let (Err(stage_error), Err(finish_error)) = (&outcome, &finish_result) {
             if stage_error.accounting_conflict_request_id().is_some()

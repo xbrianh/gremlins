@@ -260,7 +260,9 @@ async fn handle_connection(
             break;
         }
 
-        if op == "watch" || op == "input" {
+        let launch_wait =
+            op == "launch" && request.get("wait").and_then(Value::as_bool) == Some(true);
+        if op == "watch" || op == "input" || launch_wait {
             // Stop the global event-forwarding task before handing
             // off to the scoped attachment handler.  If a prior
             // request already opened the event gate, unrelated
@@ -271,7 +273,15 @@ async fn handle_connection(
             event_handle.abort();
             drop(event_sub);
             let _ = event_handle.await;
-            if op == "input" {
+            if launch_wait {
+                ops::control::handle_launch_wait(
+                    &request,
+                    &registry,
+                    reader,
+                    &writer.for_request(&request),
+                )
+                .await;
+            } else if op == "input" {
                 input::handle_input(
                     &request,
                     &registry,

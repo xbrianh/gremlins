@@ -115,6 +115,7 @@ impl Gremlin {
             cancel_token: self.cancel_token.clone(),
             interactive_sessions: None,
             is_daemon_run: false,
+            run_bailed: false,
             execution_inputs: self.execution_inputs.clone(),
             clean_cmds: self.clean_cmds.clone(),
             enclosing_task_models: enclosing_task_models.cloned(),

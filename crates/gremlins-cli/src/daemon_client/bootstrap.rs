@@ -13,7 +13,7 @@ use tokio::{
     net::UnixStream,
 };
 
-pub(super) async fn connect(ensure: bool) -> Result<UnixStream, String> {
+pub(crate) async fn connect(ensure: bool) -> Result<UnixStream, String> {
     config::init_global().map_err(|e| e.to_string())?;
     connect_at(&config::state_root(), ensure).await
 }
@@ -98,7 +98,7 @@ async fn spawn_and_wait(lock: GremlinsDaemonLock, state_root: &Path) -> Result<U
     }
 }
 
-pub(super) async fn check_version(stream: &mut UnixStream) -> Result<(), String> {
+pub(crate) async fn check_version(stream: &mut UnixStream) -> Result<(), String> {
     socket::write_json_line(stream, &serde_json::json!({"op":"version"})).await?;
     let response = socket::read_json_line(&mut BufReader::new(stream))
         .await?

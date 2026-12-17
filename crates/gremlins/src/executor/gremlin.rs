@@ -325,6 +325,8 @@ pub struct Gremlin {
     /// Installed by the supervisor for this run only (never inherited by forks).
     pub(crate) interactive_sessions: Option<InteractiveSessionFactory>,
     pub(crate) is_daemon_run: bool,
+    /// True only when this execution encounters a typed bail, not a stage failure.
+    pub(crate) run_bailed: bool,
     /// Execution-scoped input endpoints shared with parallel children.
     pub(crate) execution_inputs: InputRegistry,
     /// Clean commands inherited from the pipeline definition. Forked children
@@ -689,6 +691,7 @@ impl Gremlin {
             cancel_token: None,
             interactive_sessions: None,
             is_daemon_run: false,
+            run_bailed: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
             enclosing_task_models,

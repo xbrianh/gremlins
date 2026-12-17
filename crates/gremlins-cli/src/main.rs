@@ -66,13 +66,19 @@ enum Cmds {
         /// New log level; omit to query the current level.
         level: Option<String>,
     },
-    /// Start a definition as a detached background gremlin.
+    /// Start a definition in the executor; optionally wait for its first outcome.
     Launch {
         /// Gremlin definition: a bare name (resolved under .gremlins/) or a path.
         definition: String,
         /// Free-form --key value pairs passed to bootstrap sources.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+        /// Wait for this run's first outcome. Prints and flushes its ID immediately.
+        /// Exit: 0 success, 1 failure, 2 invalid invocation, 3 bail, 4 stop,
+        /// 5 launch failed or unconfirmed outcome. Ctrl-C exits 130 without stopping the run.
+        /// May appear before the definition or after its arguments; diagnostics use stderr.
+        #[arg(long)]
+        wait: bool,
         /// Run with temp-backed storage — no footprint on disk after completion.
         #[arg(long)]
         ephemeral: bool,
@@ -348,7 +354,18 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             ephemeral,
             model,
             log_level,
-        }) => launch(&definition, args, ephemeral, model, log_level).await,
+            wait,
+        }) => {
+            let mut args = args;
+            let trailing_wait = args.iter().any(|arg| arg == "--wait");
+            args.retain(|arg| arg != "--wait");
+            if wait || trailing_wait {
+                std::process::exit(
+                    launch_wait(&definition, args, ephemeral, model, log_level).await,
+                );
+            }
+            launch(&definition, args, ephemeral, model, log_level).await
+        }
         Some(Cmds::Validate {
             definition,
             args,
@@ -1771,6 +1788,47 @@ async fn prepare_launch(
         project_root,
         model_override: model_override_str,
     })
+}
+
+async fn launch_wait(
+    definition: &str,
+    mut args: Vec<String>,
+    ephemeral: bool,
+    model: Option<String>,
+    log_level: Option<String>,
+) -> i32 {
+    let prepared = async {
+        let log_level = extract_log_level(&mut args, log_level)?;
+        let prepared = prepare_launch(definition, args, model).await?;
+        Ok::<_, String>((prepared, log_level))
+    }
+    .await;
+    let (prepared, log_level) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("gremlins: {error}");
+            return 2;
+        }
+    };
+    let mut request = json!({
+        "op": "launch", "wait": true,
+        "definition": prepared.definition,
+        "args": prepared.resolved_args,
+        "project_root": prepared.project_root,
+        "ephemeral": ephemeral,
+        "model": prepared.model_override,
+    });
+    if let Some(level) = log_level {
+        request["log_level"] = json!(level);
+    }
+    let result = daemon_client::launch_wait(request).await;
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("gremlins: {error}");
+            5
+        }
+    }
 }
 
 async fn launch(

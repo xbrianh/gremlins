@@ -48,6 +48,7 @@ pub(crate) async fn run_gremlin_task(
     let mut exit_code = match result {
         Ok(Ok(ec)) => ec,
         Ok(Err(error)) => {
+            gremlin.run_bailed = false;
             record_run_error(
                 gremlin.id.as_str(),
                 &gremlin.state.store_handle(),
@@ -56,6 +57,7 @@ pub(crate) async fn run_gremlin_task(
             1
         }
         Err(_) => {
+            gremlin.run_bailed = false;
             record_run_error(
                 gremlin.id.as_str(),
                 &gremlin.state.store_handle(),
@@ -65,6 +67,7 @@ pub(crate) async fn run_gremlin_task(
         }
     };
     if let Err(error) = gremlin.flush_accounting().await {
+        gremlin.run_bailed = false;
         record_run_error(
             gremlin.id.as_str(),
             &gremlin.state.store_handle(),

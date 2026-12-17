@@ -58,9 +58,36 @@ fn persisted_chat_ids(root: &std::path::Path) -> std::io::Result<HashSet<String>
     Ok(ids)
 }
 
+#[cfg(test)]
+#[path = "launch_wait_tests.rs"]
+mod launch_wait_tests;
+
 // ── RunHandle / RunState ────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchOutcome {
+    Success,
+    Failure,
+    Bail,
+    Stopped,
+}
+
+impl LaunchOutcome {
+    fn completed(result: i32, run_bailed: bool) -> Self {
+        if run_bailed {
+            Self::Bail
+        } else if result == 0 {
+            Self::Success
+        } else {
+            Self::Failure
+        }
+    }
+}
+
 pub(crate) struct RunHandle {
+    /// First launch outcome only; never transferred to a resumed attempt.
+    launch_outcome: Option<oneshot::Sender<LaunchOutcome>>,
     pub cancel: Arc<CancelToken>,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub aborted: Arc<AtomicBool>,
@@ -444,6 +471,9 @@ impl RunRegistry {
         close_run_log(&mut handle, id).await;
         handle.store.write_terminal_state(1);
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
+        if let Some(tx) = handle.launch_outcome.take() {
+            let _ = tx.send(LaunchOutcome::Stopped);
+        }
 
         Some(handle.state_tx.clone())
     }
@@ -461,11 +491,32 @@ impl RunRegistry {
     /// Start a fresh top-level run.
     pub(crate) async fn launch_run(
         self: &Arc<Self>,
+        gremlin: Gremlin,
+        stage_label: String,
+        resume_from: Option<String>,
+        definition_name: String,
+        notify_shutdown: bool,
+    ) -> String {
+        self.launch_run_with_outcome(
+            gremlin,
+            stage_label,
+            resume_from,
+            definition_name,
+            notify_shutdown,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn launch_run_with_outcome(
+        self: &Arc<Self>,
         mut gremlin: Gremlin,
         stage_label: String,
         resume_from: Option<String>,
         definition_name: String,
         notify_shutdown: bool,
+        outcome: Option<oneshot::Sender<LaunchOutcome>>,
     ) -> String {
         let id = gremlin.id.to_string();
         let corr_id = CorrId::new().with_run(&id);
@@ -501,6 +552,7 @@ impl RunRegistry {
             common.accounting,
             common.run_log,
             initial,
+            outcome,
         )
         .await;
 
@@ -555,6 +607,7 @@ impl RunRegistry {
                 common.accounting,
                 common.run_log,
                 initial,
+                None,
             )
             .await;
 
@@ -631,11 +684,23 @@ impl RunRegistry {
 
     /// Drain logs and persist terminal state before removing the run, then
     /// publish completion and check idle shutdown.
+    #[cfg(test)]
     pub(super) async fn handle_run_finished(
         self: &Arc<Self>,
         id: String,
         result: i32,
         notify_shutdown: bool,
+    ) {
+        self.handle_run_finished_inner(id, result, notify_shutdown, false)
+            .await;
+    }
+
+    async fn handle_run_finished_inner(
+        self: &Arc<Self>,
+        id: String,
+        result: i32,
+        notify_shutdown: bool,
+        run_bailed: bool,
     ) {
         let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
@@ -648,7 +713,11 @@ impl RunRegistry {
         // Observers must not resume a run while its completion writes are pending.
         handle.store.drain_writers().await;
         close_run_log(handle, &id).await;
+        let outcome = LaunchOutcome::completed(result, run_bailed);
         handle.store.write_terminal_state(result);
+        if let Some(tx) = handle.launch_outcome.take() {
+            let _ = tx.send(outcome);
+        }
         let handle = runs.remove(&id).expect("completed run remains registered");
         drop(runs);
         let _ = handle.state_tx.send(terminal_state(
@@ -706,9 +775,10 @@ impl RunRegistry {
         accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
         run_log: Option<RunLog>,
         initial_state: RunState,
+        outcome: Option<oneshot::Sender<LaunchOutcome>>,
     ) -> watch::Receiver<RunState> {
         let mut runs = self.runs.write().await;
-        insert_run_entry_inner(
+        let rx = insert_run_entry_inner(
             &mut runs,
             id.to_string(),
             cancel,
@@ -719,7 +789,9 @@ impl RunRegistry {
             accounting,
             run_log,
             initial_state,
-        )
+        );
+        runs.get_mut(id).expect("registered launch").launch_outcome = outcome;
+        rx
     }
 }
 
@@ -799,12 +871,13 @@ fn spawn_run_task(
         Box::pin(async move {
             let _ = go_rx.await;
             let (result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
+            let run_bailed = gremlin.run_bailed;
             if let Some(tx) = gremlin_tx {
                 let _ = tx.send(gremlin);
             }
             if !aborted.load(Ordering::Relaxed) {
                 registry
-                    .handle_run_finished(id, result, notify_shutdown)
+                    .handle_run_finished_inner(id, result, notify_shutdown, run_bailed)
                     .await;
             }
         });
@@ -839,6 +912,7 @@ fn insert_run_entry_inner(
     runs.insert(
         id,
         RunHandle {
+            launch_outcome: None,
             cancel,
             task,
             aborted,

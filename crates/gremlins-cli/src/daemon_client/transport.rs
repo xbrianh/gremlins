@@ -1,6 +1,6 @@
 //! Raw socket transport; session and chat policy live above this boundary.
 #[path = "bootstrap.rs"]
-mod bootstrap;
+pub(super) mod bootstrap;
 
 use super::{
     pending::{PendingReplies, ReplyMode},
