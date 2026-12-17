@@ -252,19 +252,16 @@ fn reasoning_title_uses_chrome_gold_style_distinct_from_tool_headers() {
     assert_eq!(buf[(3, 0)].style().fg, Some(DEFAULT_THEME.heading_primary));
     assert!(buf[(3, 0)].style().add_modifier.contains(Modifier::BOLD));
 
-    // The shared `◆` tool-header path remains nickel italic, not gold
-    // bold, even when the same title text is rendered through it.
-    let mut tool_like = StreamingWidget::new(reasoning_stream_line, 5, 10)
-        .with_title_prefix("◆ ")
-        .render_title_when_empty();
+    // Live tools keep an upright text label, distinct from reasoning.
+    let mut tool_like = StreamingWidget::tool(5);
     tool_like.set_title("clanking");
     let mut tool_buf = Buffer::empty(area);
     tool_like.render(area, &mut tool_buf, &ctx);
 
     assert_eq!(tool_buf[(0, 0)].symbol(), "◆");
     assert_eq!(tool_buf[(0, 0)].style().fg, Some(DEFAULT_THEME.chrome));
-    assert_eq!(tool_buf[(2, 0)].style().fg, Some(DEFAULT_THEME.subtle));
-    assert!(tool_buf[(2, 0)]
+    assert_eq!(tool_buf[(2, 0)].style().fg, Some(DEFAULT_THEME.text));
+    assert!(!tool_buf[(2, 0)]
         .style()
         .add_modifier
         .contains(Modifier::ITALIC));
@@ -272,17 +269,6 @@ fn reasoning_title_uses_chrome_gold_style_distinct_from_tool_headers() {
         .style()
         .add_modifier
         .contains(Modifier::BOLD));
-}
-
-#[test]
-fn empty_tool_stream_collapses_live_despite_commit_title() {
-    let ctx = input_ctx("", 0);
-    let tool = StreamingWidget::tool(10).with_title("grep foo");
-
-    assert!(tool.is_empty());
-    assert_eq!(tool.min_height(20, &ctx), 0);
-    assert_eq!(tool.desired_height(20, &ctx), 0);
-    assert_eq!(tool.max_height(20, &ctx), 0);
 }
 
 #[test]

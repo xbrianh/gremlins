@@ -9,6 +9,7 @@ use ratatui::{
 
 use crate::tui::protocol::StreamFrame;
 use crate::tui::theme::DEFAULT_THEME;
+use crate::tui::widgets::completed_tool_line;
 
 /// Maximum number of raw log lines retained in the inline stream pane. The
 /// renderer still tail-slices by wrapped rows, but this bound keeps the
@@ -44,6 +45,9 @@ impl StreamEntry {
     }
 
     fn render(&self) -> Line<'static> {
+        if self.kind == StreamKind::Tool {
+            return completed_tool_line(&self.text);
+        }
         let style = match self.kind {
             StreamKind::Reasoning => Style::default()
                 .fg(DEFAULT_THEME.accent_secondary)
@@ -51,7 +55,6 @@ impl StreamEntry {
             StreamKind::Stderr | StreamKind::Notice => Style::default()
                 .fg(DEFAULT_THEME.subtle)
                 .add_modifier(Modifier::DIM),
-            StreamKind::Tool => Style::default().fg(DEFAULT_THEME.subtle),
             StreamKind::Boundary => Style::default()
                 .fg(DEFAULT_THEME.chrome)
                 .add_modifier(Modifier::BOLD),
@@ -201,12 +204,12 @@ impl StreamPane {
                 name, output: text, ..
             } => StreamEntry::new(
                 StreamKind::Tool,
-                format!("◆ {name} {}", text.lines().next().unwrap_or("")),
+                format!("{name} {}", text.lines().next().unwrap_or("")),
             ),
             EventKind::TurnComplete { tool_calls, .. } => {
                 self.push_entry(StreamEntry::new(StreamKind::Boundary, "── turn_complete"));
                 for call in tool_calls {
-                    self.push_entry(StreamEntry::new(StreamKind::Raw, format!("tool: {call}")));
+                    self.push_entry(StreamEntry::new(StreamKind::Tool, call));
                 }
                 return;
             }
@@ -395,6 +398,50 @@ mod tests {
         );
     }
 
+    fn assert_completed_tool(line: &Line<'_>, title: &str) {
+        assert_eq!(line.to_string(), format!("◇ {title}"));
+        assert_eq!(line.spans.len(), 2);
+        assert_eq!(line.spans[0].content, "◇ ");
+        assert_eq!(
+            line.spans[0].style,
+            Style::default().fg(DEFAULT_THEME.subtle)
+        );
+        assert_eq!(line.spans[1].content, title);
+        assert_eq!(
+            line.spans[1].style,
+            Style::default()
+                .fg(DEFAULT_THEME.subtle)
+                .add_modifier(Modifier::ITALIC)
+        );
+    }
+
+    #[test]
+    fn historical_tool_previews_share_completed_style_without_changing_payloads() {
+        let mut pane = StreamPane::default();
+        for event in [
+            json!({"type":"tool_output_chunk","id":"t1","name":"Bash",
+                "call":"Bash(command=ls)","text":"partial output\nsecond line"}),
+            json!({"type":"tool_result","id":"t1","name":"Bash",
+                "call":"Bash(command=ls)","output":"final output\nsecond line"}),
+        ] {
+            push(&mut pane, "one", event);
+        }
+        push(
+            &mut pane,
+            "one",
+            json!({"type":"exec_output","text":"body ◆ unchanged","is_stderr":false,"ts":"now"}),
+        );
+        let lines = pane.log_lines();
+        assert_eq!(lines.len(), 3);
+        assert_completed_tool(&lines[0], "Bash partial output");
+        assert_completed_tool(&lines[1], "Bash final output");
+        assert_eq!(lines[2].to_string(), "body ◆ unchanged");
+        assert_eq!(
+            lines[2].spans[0].style,
+            Style::default().fg(DEFAULT_THEME.text)
+        );
+    }
+
     #[test]
     fn watch_visibility_preserves_payloads_and_stream_reconciliation() {
         let mut pane = StreamPane::default();
@@ -476,8 +523,8 @@ mod tests {
                 "warning: careful",
                 "run completed (exit 0)",
                 "── turn_complete",
-                "tool: Bash(command=\"pwd\", timeout=120)",
-                "tool: Read(file_path=\"README.md\", limit=50)"
+                "Bash(command=\"pwd\", timeout=120)",
+                "Read(file_path=\"README.md\", limit=50)"
             ]
         );
         assert_eq!(
@@ -486,8 +533,11 @@ mod tests {
                 .skip(6)
                 .map(|entry| entry.kind)
                 .collect::<Vec<_>>(),
-            [StreamKind::Boundary, StreamKind::Raw, StreamKind::Raw]
+            [StreamKind::Boundary, StreamKind::Tool, StreamKind::Tool]
         );
+        let rendered = pane.log_lines();
+        assert_completed_tool(&rendered[7], "Bash(command=\"pwd\", timeout=120)");
+        assert_completed_tool(&rendered[8], "Read(file_path=\"README.md\", limit=50)");
     }
 
     #[test]

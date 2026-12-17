@@ -20,14 +20,21 @@ pub(super) fn reasoning_line(text: &str) -> Line<'static> {
     )])
 }
 
-/// Chrome-prefixed live header/body line matching the transcript's tool-event
-/// styling: colored prefix + nickel italic text.
+/// Active tool title: gold marker and upright theme text.
 pub(super) fn tool_chrome_line(prefix: &str, text: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             prefix.to_string(),
             Style::default().fg(DEFAULT_THEME.chrome),
         ),
+        Span::styled(text.to_string(), Style::default().fg(DEFAULT_THEME.text)),
+    ])
+}
+
+/// Historical tool title: muted outlined marker and italic text.
+pub(crate) fn completed_tool_line(text: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("◇ ", Style::default().fg(DEFAULT_THEME.subtle)),
         Span::styled(
             text.to_string(),
             Style::default()
@@ -35,6 +42,10 @@ pub(super) fn tool_chrome_line(prefix: &str, text: &str) -> Line<'static> {
                 .add_modifier(Modifier::ITALIC),
         ),
     ])
+}
+
+pub(super) fn completed_tool_title(_prefix: &str, text: &str) -> Line<'static> {
+    completed_tool_line(text)
 }
 
 /// Chrome/gold reasoning header, kept separate from the shared tool-header

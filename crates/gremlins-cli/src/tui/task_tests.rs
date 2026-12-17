@@ -141,6 +141,38 @@ impl Harness {
         contains(&rows, &["outer-draft"]);
         assert!(!rows.contains("orphan"));
     }
+    fn title_style(&mut self, title: &str, completed: bool) {
+        use crate::tui::theme::DEFAULT_THEME;
+        use ratatui::style::Modifier;
+
+        let rows = self.rows();
+        let row = rows.lines().position(|row| row.contains(title)).unwrap();
+        let cells = &self.live.backend().buffer().content[row * 160..(row + 1) * 160];
+        let marker = if completed { "◇" } else { "◆" };
+        let start = cells
+            .iter()
+            .position(|cell| cell.symbol() == marker)
+            .unwrap();
+        assert_eq!(
+            cells[start].fg,
+            if completed {
+                DEFAULT_THEME.subtle
+            } else {
+                DEFAULT_THEME.chrome
+            }
+        );
+        for cell in &cells[start + 2..start + 2 + title.chars().count()] {
+            assert_eq!(
+                cell.fg,
+                if completed {
+                    DEFAULT_THEME.subtle
+                } else {
+                    DEFAULT_THEME.text
+                }
+            );
+            assert_eq!(cell.modifier.contains(Modifier::ITALIC), completed);
+        }
+    }
     fn rows(&mut self) -> String {
         screen_app::compose(&mut self.live, &self.app, None).unwrap();
         self.live
@@ -234,6 +266,8 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
             h.emit(&owner, Some("Scout"), Some("parent-model"), event);
             h.result(None, "l", "parent answer");
         }
+        h.tool(h.key, "");
+        h.title_style("Task(find)", false);
         h.tool(h.key, "ordinary-output\n");
         if nested {
             h.tool("1.aaa.sibling", "independent sibling\n");
@@ -244,6 +278,7 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
         let stats = stats(1, 1200, 30);
         let usage = crate::presentation::usage_title_part(Some(&stats), None);
         h.task(None, None, complete(stats, Value::Null));
+        h.title_style(&format!("Scout (m)  {usage}"), false);
         let key = h.key;
         match mode {
             "result" => h.result(h.parent, key, result),
@@ -255,6 +290,7 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
             }),
             _ => unreachable!(),
         }
+        h.title_style(&format!("Scout (m)  {usage}"), true);
         let rows = h.rows();
         if nested {
             contains(&rows, &["parent-history", "nested thinking"]);
