@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    io::Write,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -14,7 +13,7 @@ use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
     definition::{DefinitionError, ExecutorStage, GremlinDefinition},
     executor::state::{
-        contracts::{BlobMode, MissingArtifact, StateBlob, StateError, StateStore},
+        contracts::{MissingArtifact, StateError, StateStore},
         StateData,
     },
     model_uri::ModelURI,
@@ -42,6 +41,20 @@ macro_rules! delegate {
 
 #[async_trait::async_trait]
 impl StateStore for CountingStore {
+    async fn append_stream(
+        &self,
+        name: &str,
+    ) -> Result<Box<dyn crate::executor::state::contracts::StreamWriter>, StateError> {
+        self.inner.append_stream(name).await
+    }
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<crate::executor::state::contracts::StreamChunk, StateError> {
+        self.inner.read_stream(name, range)
+    }
+
     async fn drain_writers(&self) {
         self.inner.drain_writers().await;
     }
@@ -71,7 +84,7 @@ impl StateStore for CountingStore {
             .publish_branch_outputs(local, branch_path, namespace)
             .await
     }
-    delegate!(inner, fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>);
+    delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
     delegate!(inner, fn exists(&self, name: &str) -> bool);
     delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
     delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
@@ -81,7 +94,19 @@ impl StateStore for CountingStore {
     delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
     delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
     delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
-    delegate!(inner, fn recover_native_accounting(&self) -> Result<(), StateError>);
+    delegate!(inner, fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>);
+    async fn write_usage_projections(
+        &self,
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
+    ) -> Result<crate::usage::RunUsage, StateError> {
+        self.inner
+            .write_usage_projections(checkpoint, jsonl, token_usage, cost, revision)
+            .await
+    }
     delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
 
     fn write_terminal_state(&self, exit_code: i32) {
@@ -189,9 +214,9 @@ impl GremlinDefinition for WritingDefinition {
             }
             tokio::task::yield_now().await;
         }
-        let mut blob = self.store.open("final", BlobMode::Append).unwrap();
-        blob.write_all(b"complete").unwrap();
-        blob.flush().unwrap();
+        self.store
+            .publish_blob_if_absent("final", b"complete")
+            .unwrap();
         Ok(ExecutorStage::Done)
     }
 }
@@ -240,9 +265,7 @@ async fn race(stop: bool) {
         let _ = seen_tx.send(());
         let count = accepted.load(std::sync::atomic::Ordering::SeqCst);
         assert!(count >= 10);
-        let mut log = String::new();
-        std::io::Read::read_to_string(&mut store.open("log", BlobMode::Read).unwrap(), &mut log)
-            .unwrap();
+        let log = String::from_utf8(store.read_stream("log", 0..u64::MAX).unwrap().bytes).unwrap();
         let lines: Vec<_> = log
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
@@ -260,13 +283,7 @@ async fn race(stop: bool) {
             if stop { "stopped" } else { "done" }
         );
         if !stop {
-            let mut final_blob = String::new();
-            std::io::Read::read_to_string(
-                &mut store.open("final", BlobMode::Read).unwrap(),
-                &mut final_blob,
-            )
-            .unwrap();
-            assert_eq!(final_blob, "complete");
+            assert_eq!(store.read_blob("final").unwrap(), b"complete");
             assert_eq!(count, 32);
         }
     });

@@ -9,12 +9,6 @@ pub struct LineFollower<R: Read + Seek> {
     discarding: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReadNew {
-    Lines(Vec<String>),
-    Truncated,
-}
-
 impl<R: Read + Seek> LineFollower<R> {
     /// Start at the beginning.
     pub fn new(blob: R) -> Self {
@@ -51,9 +45,6 @@ impl<R: Read + Seek> LineFollower<R> {
         }
         let mut follower = Self::new(blob);
         follower.pos = start;
-        if follower.reader.seek(SeekFrom::End(0))? < end {
-            return Err(io::Error::other("source truncated while tailing"));
-        }
         // Leave bytes appended since the backward scan for the next read.
         let lines = follower.read_bytes(end - start)?;
         Ok((follower, lines))
@@ -217,15 +208,8 @@ impl<R: Read + Seek> LineFollower<R> {
     }
 
     /// Read appended bytes, returning complete lines only.
-    pub fn read_new(&mut self) -> io::Result<ReadNew> {
-        if self.reader.seek(SeekFrom::End(0))? < self.position() {
-            self.pos = 0;
-            self.partial.clear();
-            self.discarding = false;
-            self.reader.seek(SeekFrom::Start(0))?;
-            return Ok(ReadNew::Truncated);
-        }
-        Ok(ReadNew::Lines(self.read_bytes(u64::MAX)?))
+    pub fn read_new(&mut self) -> io::Result<Vec<String>> {
+        self.read_bytes(u64::MAX)
     }
 
     pub(super) fn end_position(&mut self) -> io::Result<u64> {
@@ -234,13 +218,6 @@ impl<R: Read + Seek> LineFollower<R> {
 
     /// Read at most `limit` bytes, stopping at a previously captured boundary.
     pub(super) fn read_chunk(&mut self, limit: u64, end: u64) -> io::Result<(Vec<String>, bool)> {
-        let current_end = self.end_position()?;
-        if current_end < self.pos {
-            self.pos = 0;
-            self.partial.clear();
-            self.discarding = false;
-        }
-        let end = end.min(current_end);
         let lines = self.read_bytes(limit.min(end.saturating_sub(self.pos)))?;
         Ok((lines, self.pos >= end))
     }
@@ -311,6 +288,7 @@ impl<R: Read + Seek> LineFollower<R> {
         }
     }
 
+    #[cfg(test)]
     pub fn position(&self) -> u64 {
         self.pos
     }
@@ -499,8 +477,8 @@ mod tests {
             if budget >= 4 {
                 expected.push("next".into());
             }
-            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(expected));
-            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+            assert_eq!(follower.read_new().unwrap(), expected);
+            assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
         }
     }
 
@@ -554,9 +532,9 @@ mod tests {
         assert_eq!(counts.borrow().reads, [(0, 8)]);
         assert_eq!(
             follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["fragment".into(), "next".into()])
+            vec!["fragment".to_string(), "next".to_string()]
         );
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
     }
 
     #[test]
@@ -622,7 +600,7 @@ mod tests {
                 expected.push(format!("{}done", "x".repeat(length)));
             }
             expected.push("next".into());
-            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(expected));
+            assert_eq!(follower.read_new().unwrap(), expected);
         }
     }
 
@@ -646,18 +624,15 @@ mod tests {
         assert!(lines.is_empty());
         assert!(follower.partial.is_empty());
         writer.write_all(b"suffix\nok\nabcd").unwrap();
-        assert_eq!(
-            follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["ok".into()])
-        );
+        assert_eq!(follower.read_new().unwrap(), vec!["ok".to_string()]);
         assert_eq!(follower.partial, b"abcd");
         writer.write_all(b"e").unwrap();
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
         assert!(follower.partial.is_empty());
         writer.write_all(b"suffix\nyes\n1234\n").unwrap();
         assert_eq!(
             follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["yes".into(), "1234".into()])
+            vec!["yes".to_string(), "1234".to_string()]
         );
     }
 
@@ -674,9 +649,9 @@ mod tests {
         assert_eq!(counts.borrow().ends, 1);
         assert_eq!(
             follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["fragment".into(), "next".into()])
+            vec!["fragment".to_string(), "next".to_string()]
         );
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
     }
 
     #[test]
@@ -708,10 +683,10 @@ mod tests {
             writeln!(writer, "11\n12").unwrap();
             assert_eq!(
                 follower.read_new().unwrap(),
-                ReadNew::Lines(vec!["11".into(), "12".into()])
+                vec!["11".to_string(), "12".to_string()]
             );
             assert_eq!(follower.position(), writer.stream_position().unwrap());
-            assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+            assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
         }
     }
 
@@ -726,7 +701,7 @@ mod tests {
         writer.write_all(b"ment\nthree\n").unwrap();
         assert_eq!(
             follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["fragment".into(), "three".into()])
+            vec!["fragment".to_string(), "three".to_string()]
         );
     }
 
@@ -735,12 +710,9 @@ mod tests {
         let (_dir, mut writer, reader) = fixture();
         let mut follower = LineFollower::new(reader);
         writer.write_all(b"abc").unwrap();
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
         writer.write_all(b"def\n").unwrap();
-        assert_eq!(
-            follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["abcdef".into()])
-        );
+        assert_eq!(follower.read_new().unwrap(), vec!["abcdef".to_string()]);
     }
 
     #[test]
@@ -777,26 +749,10 @@ mod tests {
         assert_eq!(follower.position(), initial.len() as u64);
         assert_eq!(
             follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["fragment".into(), "three".into()])
+            vec!["fragment".to_string(), "three".to_string()]
         );
         assert_eq!(follower.position(), (initial.len() + appended.len()) as u64);
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
-    }
-
-    #[test]
-    fn truncation_resets_partial_and_position() {
-        let (_dir, mut writer, reader) = fixture();
-        writer.write_all(b"old\nfragment").unwrap();
-        let (mut follower, _) = LineFollower::tail(reader, 3).unwrap();
-        writer.set_len(0).unwrap();
-        writer.seek(SeekFrom::Start(0)).unwrap();
-        writer.write_all(b"new\n").unwrap();
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Truncated);
-        assert_eq!(follower.position(), 0);
-        assert_eq!(
-            follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["new".into()])
-        );
+        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
     }
 
     #[test]
@@ -810,7 +766,7 @@ mod tests {
         writer.write_all(b" done\n").unwrap();
         assert_eq!(
             follower.read_new().unwrap(),
-            ReadNew::Lines(vec!["fragment done".into()])
+            vec!["fragment done".to_string()]
         );
     }
 
@@ -822,7 +778,7 @@ mod tests {
         writer
             .write_all(format!("{}\n", expected.join("\n")).as_bytes())
             .unwrap();
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(expected));
-        assert_eq!(follower.read_new().unwrap(), ReadNew::Lines(vec![]));
+        assert_eq!(follower.read_new().unwrap(), expected);
+        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
     }
 }

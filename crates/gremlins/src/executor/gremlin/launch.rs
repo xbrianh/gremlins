@@ -11,7 +11,6 @@ use crate::clients::client::Client;
 use crate::clients::execution_input::InputRegistry;
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::state::contracts::RUN_LOG_BLOB;
 use crate::executor::state::{self, StateData};
 use crate::executor::RunError;
 
@@ -98,14 +97,9 @@ impl Gremlin {
             extra_sandbox_roots: config.extra_sandbox_roots.clone(),
             native_definition: has_native_stage.then(|| _definition.clone()),
             accounting: Default::default(),
+            run_log: None,
             resume_cursor: None,
         };
-
-        // 5. Create an empty log file.
-        gremlin
-            .state
-            .open_blob(RUN_LOG_BLOB, state::contracts::BlobMode::Write)
-            .map_err(|e| RunError::Message(format!("failed to create log: {e}")))?;
 
         Ok(gremlin)
     }

@@ -8,7 +8,7 @@ use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ProcResult, ShellResult};
 use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
-use crate::executor::state::contracts::{BlobMode, StateStore};
+use crate::executor::state::contracts::StateStore;
 use crate::executor::state::{self, StateData};
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -303,10 +303,7 @@ pub async fn run_shell(
     let log_name = format!("exec-{}", prepared.name);
     let safe_name = crate::core::proc::sanitize_log_filename(&prepared.name);
     let blob_name = format!("command_logs/exec-{safe_name}.log");
-    let log_writer = state
-        .open_blob(&blob_name, BlobMode::Append)
-        .ok()
-        .map(|b| b as Box<dyn std::io::Write + Send>);
+    let log_writer = state.store_ref().append_stream(&blob_name).await.ok();
 
     log::info!(
         "exec {}: running {} command(s) via instrumented script (timeout={:?})",

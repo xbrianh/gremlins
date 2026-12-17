@@ -142,18 +142,18 @@ impl GremlinBuilder {
             native_definition: None,
             resume_cursor: None,
             accounting: Default::default(),
+            run_log: None,
         }
     }
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
-    let mut reader = gremlin
+    let bytes = gremlin
         .state
         .store_ref()
-        .open("token_usage.jsonl", state::contracts::BlobMode::Read)
+        .read_blob("token_usage.jsonl")
         .unwrap();
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
     text.lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()

@@ -601,12 +601,13 @@ impl Gremlin {
     }
 
     async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
+        self.ensure_run_log();
         self.state
             .store_ref()
             .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
         // Replay an interrupted native projection even when this run only uses
         // command/exec stages and never starts a native accounting collector.
-        self.state.store_handle().recover_native_accounting()?;
+        state::usage_journal::recover(self.state.store_handle()).await?;
         self.init_runtime(resume_from).await?;
         if let Some(cursor) = &self.resume_cursor {
             let name = cursor["name"]
@@ -702,7 +703,7 @@ impl Gremlin {
     async fn finish(&mut self, exit_code: i32) -> Result<(), RunError> {
         let corr = self.run_corr_id();
         let accounting_result = self.flush_accounting().await;
-        let exit_code = if let Err(error) = &accounting_result {
+        let mut exit_code = if let Err(error) = &accounting_result {
             self.state
                 .record_stage_error("other", &format!("accounting flush failed: {error}"));
             1
@@ -717,10 +718,28 @@ impl Gremlin {
             let usage = super::gremlin::RunUsage::from_tree(&self.state.state_tree());
             crate::events::emit_usage_committed(&corr, usage);
         }
+        let close_result = if !self.is_daemon_run {
+            self.state.store_ref().drain_writers().await;
+            // A resumed run must not reuse the collector bound to this log.
+            self.accounting = Default::default();
+            match self.run_log.take() {
+                Some(log) => log.close().await,
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &close_result {
+            if accounting_result.is_ok() {
+                self.state
+                    .record_stage_error("other", &format!("run log close failed: {error}"));
+            }
+            exit_code = 1;
+        }
         if !self.is_daemon_run {
             self.state.write_terminal_state(exit_code);
         }
-        accounting_result.map_err(RunError::from)
+        accounting_result.and(close_result).map_err(RunError::from)
     }
 }
 
@@ -779,6 +798,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_finish_joins_cancelled_output_before_publishing_finished() {
+        let (_sandbox, mut gremlin) = stage_fixture([]);
+        assert!(gremlin.run_log.is_none());
+        let root = gremlin.state.state_dir();
+        let store = gremlin.state.store_handle();
+        let filesystem = store
+            .as_any()
+            .unwrap()
+            .downcast_ref::<crate::executor::state::FileSystemStateStore>()
+            .unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut write = Box::pin(filesystem.gated_output_write(entered, wait));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        started.await.unwrap();
+        drop(write);
+        let mut finish = Box::pin(gremlin.finish(0));
+        assert!(futures::poll!(finish.as_mut()).is_pending());
+        assert!(!root.join("finished").exists());
+        assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"partial");
+        release.send(()).unwrap();
+        finish.await.unwrap();
+        assert!(root.join("finished").exists());
+        assert_eq!(std::fs::read(root.join("output.log")).unwrap(), b"complete");
+    }
+
+    #[tokio::test]
     async fn run_clears_stale_active_invocations_before_accounting_failure() {
         let (_sandbox, mut gremlin) = stage_fixture([]);
         let stale = serde_json::json!({"stage": "interrupted-stage", "stage_type": "exec"});
@@ -814,7 +860,10 @@ mod tests {
             &gremlin.ensure_accounting().unwrap()
         ));
         gremlin.flush_accounting().await.unwrap();
-        corrupt_accounting(&gremlin);
+        // Make checkpoint persistence fail even though the journal is cached.
+        let checkpoint = gremlin.state.state_dir().join("usage_checkpoint.json");
+        std::fs::remove_file(&checkpoint).unwrap();
+        std::fs::create_dir(&checkpoint).unwrap();
         let mut subscription = Subscription::for_run(&gremlin);
         assert!(gremlin.finish(0).await.is_err());
         let events = subscription.drain();
@@ -2177,11 +2226,22 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             },
         );
         let line = crate::log_record::encode_usage_line(&dispatch).unwrap();
-        gremlin
-            .state
-            .store_handle()
-            .native_accounting_event(&record, line.as_bytes())
+        let store = gremlin.state.store_handle();
+        let log =
+            crate::executor::run_log::RunLog::start(store.clone(), gremlin.id.to_string(), None);
+        let mut journal = state::usage_journal::NativeJournal::load(store.clone())
+            .await
             .unwrap();
+        assert!(journal
+            .prepare(store.clone(), &record, line.as_bytes())
+            .await
+            .unwrap());
+        log.durable_append(line.into_bytes()).await.unwrap();
+        journal
+            .project(store, false, Some(&record.usage.request_id))
+            .await
+            .unwrap();
+        log.close().await.unwrap();
         // Simulate interruption after the journal commit but before either
         // derived projection was written.
         std::fs::write(&state_path, original_state).unwrap();
@@ -2434,41 +2494,5 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let state = read_state(state_dir);
         let attempt = state["attempt"].as_str().unwrap();
         read_json(state_dir.join(format!("bail_{attempt}.json")))
-    }
-
-    fn emit_usage(stage: &str, usage: &[(&str, i64)]) -> Value {
-        let (_sandbox, gremlin) = stage_fixture([]);
-        let usage = usage
-            .iter()
-            .map(|(key, value)| ((*key).into(), *value))
-            .collect();
-        crate::executor::accounting_test_support::emit_stage_token_usage(
-            gremlin.state.store_ref(),
-            stage,
-            &usage,
-        );
-        read_json(gremlin.state.state_dir().join("token_usage.jsonl"))
-    }
-
-    #[test]
-    fn emit_stage_token_usage_writes_valid_jsonl() {
-        // Slash-separated path → dot-separated in JSON.
-        let val = emit_usage(
-            "reviews/complexity-review",
-            &[("prompt_tokens", 100), ("completion_tokens", 50)],
-        );
-        assert_eq!(val["stage"], "reviews.complexity-review");
-        assert_eq!(val["prompt_tokens"], 100);
-        assert_eq!(val["completion_tokens"], 50);
-    }
-
-    #[test]
-    fn emit_stage_token_usage_skips_reserved_stage_key() {
-        let val = emit_usage("reviews/test", &[("prompt_tokens", 10), ("stage", 999)]);
-        // The reserved 'stage' key must not overwrite our dot-separated path.
-        assert_eq!(val["stage"], "reviews.test");
-        assert_eq!(val["prompt_tokens"], 10);
-        // The reserved key must not appear as a user field.
-        assert!(val.get("stage") != Some(&serde_json::Value::from(999)));
     }
 }

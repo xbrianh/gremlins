@@ -505,11 +505,10 @@ mod aux_tests {
 #[cfg(test)]
 mod definition_tests {
     use super::*;
-    use crate::executor::state::contracts::{BlobMode, StateStore};
+    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
     use crate::test_support::Sandbox;
     use serde_json::json;
-    use std::io::Write;
 
     #[test]
     fn session_id_validation_rejects_invalid_missing_and_mismatched_targets() {
@@ -543,11 +542,8 @@ mod definition_tests {
     }
 
     fn write_blob(store: &dyn StateStore, path: &str, bytes: &[u8]) {
-        store
-            .open(path, BlobMode::Write)
-            .unwrap()
-            .write_all(bytes)
-            .unwrap();
+        store.delete_blob(path).unwrap();
+        assert!(store.publish_blob_if_absent(path, bytes).unwrap());
     }
 
     async fn read(registry: &Arc<RunRegistry>) -> Value {

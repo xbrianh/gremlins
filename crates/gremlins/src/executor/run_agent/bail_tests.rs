@@ -148,11 +148,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     gremlin.interactive_sessions = Some(sessions);
     // Finish startup recovery before the backend replaces the checkpoint with
     // a directory. Otherwise recovery can recreate the file during injection.
-    let accounting = crate::executor::accounting::AccountingCollector::start(
-        gremlin.id.as_str(),
-        gremlin.state.store_handle(),
-    )
-    .unwrap();
+    let accounting = gremlin.ensure_accounting().unwrap();
     accounting.flush().await.unwrap();
     let backend = Arc::new(BailBackend {
         handle,

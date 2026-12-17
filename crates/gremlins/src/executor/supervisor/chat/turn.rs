@@ -63,6 +63,24 @@ pub(crate) async fn spawn_chat_gremlin(
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
+    spawn_chat_gremlin_inner(gremlin, registry, session_task, false).await
+}
+
+/// Restart a parked chat's driver without creating a new run-map entry.
+pub(super) async fn spawn_redriven_chat_gremlin(
+    gremlin: Gremlin,
+    registry: Arc<RunRegistry>,
+    session_task: SessionTaskHandle,
+) -> Option<ChatGremlinHandle> {
+    spawn_chat_gremlin_inner(gremlin, registry, session_task, true).await
+}
+
+async fn spawn_chat_gremlin_inner(
+    gremlin: Gremlin,
+    registry: Arc<RunRegistry>,
+    session_task: SessionTaskHandle,
+    redrive: bool,
+) -> Option<ChatGremlinHandle> {
     gremlin
         .state
         .store_ref()
@@ -73,12 +91,17 @@ pub(crate) async fn spawn_chat_gremlin(
     let finished = Arc::new(AtomicBool::new(false));
     let (prompt_tx, prompt_rx) = mpsc::channel::<PromptMsg>(1);
 
-    // Insert the run-map entry; the registry hands the gremlin back so we can
-    // park it in the session. The gremlin lives in the session between turns
-    // and is taken out while a turn runs.
-    let gremlin = registry
-        .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
-        .await;
+    // Re-drive must not resurrect a run removed by stop or teardown.
+    // The gremlin lives in the session between turns.
+    let gremlin = if redrive {
+        registry
+            .redrive_chat_gremlin(id.clone(), gremlin, cancel.clone())
+            .await?
+    } else {
+        registry
+            .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
+            .await
+    };
     // Claim ownership *before* parking: `reinsert_gremlin` only accepts the
     // gremlin if the session already lists `id` in its chat-id set, and
     // `add_chat_id` rejects a session that is already tearing down so a
@@ -487,6 +510,172 @@ pub(crate) async fn handle_cancel_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn emit_request(id: &str, request: &str, tokens: u64) {
+        let usage = serde_json::from_value(serde_json::json!({
+            "request_id": request, "provider": "test", "model": "test",
+            "agent_id": "chat", "request_kind": "", "reported": true,
+            "completed": true, "raw": {},
+            "usage": {"prompt_tokens": tokens, "turns": 1}
+        }))
+        .unwrap();
+        emit_corr_event(
+            &CorrId::new()
+                .with_run(id)
+                .with_stage("chat")
+                .with_stage_run_id(request)
+                .with_turn(1),
+            EventKind::ModelCallUsage { usage },
+        );
+    }
+
+    #[tokio::test]
+    async fn redrive_preserves_accounting_and_bus_log_through_teardown() {
+        let _sandbox = crate::test_support::Sandbox::new();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::create_chat_gremlin(
+            "chat-redrive",
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = crate::executor::supervisor::session_task::spawn_session_task(
+            tmp.path().to_path_buf(),
+            "sess-redrive".into(),
+            registry.clone(),
+            None,
+        );
+        let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+            .await
+            .unwrap();
+        let mut parked = session.take_gremlin(&first.id).await.unwrap();
+        let store = parked.state.store_handle();
+        let collector = parked.ensure_accounting().unwrap();
+        emit_request(&first.id, "before-redrive", 7);
+        parked.flush_accounting().await.unwrap();
+        assert!(session.reinsert_gremlin(&first.id, parked).await);
+        first.cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !first.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let second = super::super::spawn_resumed_chat_gremlin(&first.id, &session, &registry)
+            .await
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert!(!second.cancel.is_cancelled());
+        let mut parked = session.take_gremlin(&second.id).await.unwrap();
+        parked.ensure_accounting().unwrap();
+        emit_request(&second.id, "after-redrive", 11);
+        emit_corr_event(
+            &CorrId::new().with_run(&second.id),
+            EventKind::info("ordinary event after resume"),
+        );
+        assert!(session.reinsert_gremlin(&second.id, parked).await);
+        session.teardown(true).await;
+        // This must still succeed after stop closes the run log: all usage
+        // queued before teardown must already have been durably committed.
+        collector.flush().await.unwrap();
+        assert!(second.cancel.is_cancelled());
+        assert!(!registry.contains_run(&second.id).await);
+        let bytes = store
+            .read_stream(crate::executor::state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+            .unwrap()
+            .bytes;
+        let records: Vec<crate::log_record::LogRecord> = bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let mut requests: Vec<_> = records
+            .iter()
+            .filter_map(|record| match &record.event {
+                EventKind::ModelCallUsage { usage } => Some(usage.request_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        requests.sort_unstable();
+        assert_eq!(requests, ["after-redrive", "before-redrive"]);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(
+                    &record.event,
+                    EventKind::LogLine { line, .. } if line == "ordinary event after resume"
+                ))
+                .count(),
+            1
+        );
+        let journal = crate::executor::state::usage_journal::NativeJournal::load(store.clone())
+            .await
+            .unwrap();
+        let ledger = crate::executor::accounting::UsageLedger::new(journal.into_records());
+        assert_eq!(ledger.revision(), 2);
+        assert_eq!(
+            ledger
+                .totals(&[CorrId::new().with_run(&second.id)])
+                .prompt_tokens,
+            Some(18)
+        );
+        assert_eq!(
+            store.read_field("token_usage").unwrap()["prompt_tokens"],
+            18
+        );
+    }
+
+    #[tokio::test]
+    async fn redrive_does_not_resurrect_a_removed_parked_run() {
+        let _sandbox = crate::test_support::Sandbox::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::create_chat_gremlin(
+            "chat-removed-redrive",
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = crate::executor::supervisor::session_task::spawn_session_task(
+            tmp.path().to_path_buf(),
+            "sess-removed-redrive".into(),
+            registry.clone(),
+            None,
+        );
+        let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+            .await
+            .unwrap();
+        registry.stop_run(&first.id).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !first.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!registry.contains_run(&first.id).await);
+        // Stop removed the registry entry, but the session still has its
+        // parked gremlin. Resuming that object must not create a new run.
+        assert!(
+            super::super::spawn_resumed_chat_gremlin(&first.id, &session, &registry)
+                .await
+                .is_none()
+        );
+        assert!(!registry.contains_run(&first.id).await);
+        assert!(session.take_gremlin(&first.id).await.is_none());
+        session.teardown(true).await;
+    }
 
     #[tokio::test]
     async fn spawn_clears_stale_active_invocations_without_a_turn() {

@@ -13,7 +13,6 @@ use gremlins::{
     executor::{
         accounting::UsageRecord,
         gremlin::{Gremlin, GremlinConfig, RunListing},
-        state::{contracts::StateStore, FileSystemStateStore},
     },
     log_record::LogRecord,
     usage::RunUsage,
@@ -37,7 +36,6 @@ fn bus_record(run: &str, event: EventKind) -> LogRecord {
 struct Fixture {
     _dir: tempfile::TempDir,
     gremlin: Gremlin,
-    store: FileSystemStateStore,
     app: App,
     child: String,
 }
@@ -73,7 +71,6 @@ impl Fixture {
         )
         .unwrap();
         let id = gremlin.id.to_string();
-        let store = FileSystemStateStore::from_path(gremlin.status_view().state_dir);
         let child = format!("{id}.fork.1.worker");
         let mut tree = StageTree::new(id.clone());
         tree.load(&definition);
@@ -99,7 +96,6 @@ impl Fixture {
         Self {
             _dir: dir,
             gremlin,
-            store,
             app,
             child,
         }
@@ -109,7 +105,7 @@ impl Fixture {
         self.app.watch_tree.as_mut().unwrap()
     }
 
-    fn commit(&self, run: &str, stage: &str, request: &str, tokens: u64) -> RunUsage {
+    fn commit(&self, run: &str, stage: &str, request: &str, tokens: u64) {
         self.commit_execution(run, stage, request, request, tokens)
     }
 
@@ -120,7 +116,7 @@ impl Fixture {
         execution: &str,
         request: &str,
         tokens: u64,
-    ) -> RunUsage {
+    ) {
         self.commit_scoped(
             CorrId::new()
                 .with_run(run)
@@ -132,7 +128,7 @@ impl Fixture {
         )
     }
 
-    fn commit_scoped(&self, corr_id: CorrId, request: &str, tokens: u64) -> RunUsage {
+    fn commit_scoped(&self, corr_id: CorrId, request: &str, tokens: u64) {
         let record = UsageRecord {
             kind: UsageRecordKind::Request,
             corr_id,
@@ -147,7 +143,7 @@ impl Fixture {
         self.persist_usage(record)
     }
 
-    fn persist_usage(&self, record: UsageRecord) -> RunUsage {
+    fn persist_usage(&self, record: UsageRecord) {
         let log = LogRecord {
             ts: 0,
             seq: 1,
@@ -164,9 +160,25 @@ impl Fixture {
             },
         };
         let line = format!("{}\n", serde_json::to_string(&log).unwrap());
-        self.store
-            .native_accounting_event(&record, line.as_bytes())
+        use std::io::Write;
+        let dir = self.gremlin.status_view().state_dir;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("log"))
             .unwrap()
+            .write_all(line.as_bytes())
+            .unwrap();
+    }
+
+    fn seed_status_usage(&self, token_usage: serde_json::Value, cost: f64, revision: u64) {
+        let path = self.gremlin.status_view().state_dir.join("state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["token_usage"] = token_usage;
+        state["total_cost_usd"] = json!(cost);
+        state["usage_revision"] = json!(revision);
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
     }
 
     fn read(&self) -> WatchUsage {
@@ -257,6 +269,11 @@ fn task_usage_is_inclusive_and_survives_completion() {
     assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
     assert_eq!(f.tokens(stage("loop.work")), Some(110));
     assert_eq!(f.tokens(RowKey::Root), Some(110));
+    f.seed_status_usage(
+        json!({"prompt_tokens": 110, "completion_tokens": 20, "turns": 2}),
+        0.25,
+        2,
+    );
     assert_eq!(
         f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
         f.gremlin.status_view().usage
@@ -264,8 +281,18 @@ fn task_usage_is_inclusive_and_survives_completion() {
     f.tree().finish_usage();
     let record = task_log(&id, "2.cccc", None);
     f.tree().observe_record(&record);
-    let usage = f.commit_scoped(record.corr_id, "new-task", 5);
-    f.pushed(&id, usage);
+    f.commit_scoped(record.corr_id, "new-task", 5);
+    f.pushed(
+        &id,
+        RunUsage {
+            prompt_tokens: Some(115),
+            completion_tokens: Some(30),
+            turns: Some(3),
+            cost_usd: Some(0.375),
+            revision: 3,
+            ..Default::default()
+        },
+    );
     assert!(f.tree().take_usage_request().is_some());
     f.apply(f.read());
     assert_eq!(f.tokens(task_key("2.cccc")), Some(5));
@@ -323,13 +350,28 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
     assert_eq!(f.tokens(stage("loop")), Some(1300));
     assert_eq!(f.tokens(stage("loop.check")), None);
     assert_eq!(f.tokens(RowKey::Root), Some(1300));
+    f.seed_status_usage(
+        json!({"prompt_tokens": 1300, "completion_tokens": 20, "turns": 2}),
+        0.25,
+        2,
+    );
     assert_eq!(
         f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
         f.gremlin.status_view().usage
     );
 
-    let committed = f.commit_execution(&id, "loop.work", "b", "request-b-next", 50);
-    f.pushed(&id, committed);
+    f.commit_execution(&id, "loop.work", "b", "request-b-next", 50);
+    f.pushed(
+        &id,
+        RunUsage {
+            prompt_tokens: Some(1350),
+            completion_tokens: Some(30),
+            turns: Some(3),
+            cost_usd: Some(0.375),
+            revision: 3,
+            ..Default::default()
+        },
+    );
     assert!(f.tree().take_usage_request().is_some());
     f.apply(f.read());
     assert_eq!(f.tokens(execution("loop.work", "a")), Some(1000));
@@ -337,6 +379,11 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
     assert_eq!(f.tokens(stage("loop.work")), Some(1350));
     assert_eq!(f.tokens(stage("loop")), Some(1350));
     assert_eq!(f.tokens(RowKey::Root), Some(1350));
+    f.seed_status_usage(
+        json!({"prompt_tokens": 1350, "completion_tokens": 30, "turns": 3}),
+        0.375,
+        3,
+    );
     assert_eq!(
         f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
         f.gremlin.status_view().usage
@@ -603,12 +650,39 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         .with_stage("loop.work")
         .with_stage_run_id("a")
         .with_turn(1);
-    let mut committed = RunUsage::default();
-    for (request, corr_id, prompt, cached, output, reasoning, turns) in [
-        ("outer", outer, 100, 80, 12, 2, 1),
-        ("task", task.corr_id, 900, 180, 24, 3, 3),
+    let committed = RunUsage {
+        prompt_tokens: Some(1000),
+        cached_input_tokens: Some(260),
+        completion_tokens: Some(36),
+        reasoning_tokens: Some(5),
+        turns: Some(4),
+        cost_usd: Some(0.25),
+        revision: 2,
+        ..Default::default()
+    };
+    for (request, corr_id, prompt, cached, output, reasoning, turns, expected) in [
+        (
+            "outer",
+            outer,
+            100,
+            80,
+            12,
+            2,
+            1,
+            RunUsage {
+                prompt_tokens: Some(100),
+                cached_input_tokens: Some(80),
+                completion_tokens: Some(12),
+                reasoning_tokens: Some(2),
+                turns: Some(1),
+                cost_usd: Some(0.125),
+                revision: 1,
+                ..Default::default()
+            },
+        ),
+        ("task", task.corr_id, 900, 180, 24, 3, 3, committed),
     ] {
-        committed = f.persist_usage(UsageRecord {
+        f.persist_usage(UsageRecord {
             kind: UsageRecordKind::ReportedAggregate,
             corr_id,
             usage: serde_json::from_value(json!({
@@ -620,8 +694,14 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
             }))
             .unwrap(),
         });
-        f.pushed(&id, committed);
+        f.pushed(&id, expected);
     }
+    f.seed_status_usage(
+        json!({"prompt_tokens": 1000, "cached_input_tokens": 260,
+            "completion_tokens": 36, "reasoning_tokens": 5, "turns": 4}),
+        0.25,
+        2,
+    );
     assert_eq!(committed.prompt_tokens, Some(1000));
     assert_eq!(committed.cached_input_tokens, Some(260));
     assert_eq!(committed.completion_tokens, Some(36));
@@ -765,8 +845,18 @@ fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
     f.apply(f.read());
     assert!(f.tree().take_usage_request().is_none());
     let child = f.child.clone();
-    let committed = f.commit(&child, "work", "b", 800);
-    f.pushed(&child, committed);
+    f.commit(&child, "work", "b", 800);
+    f.pushed(
+        &child,
+        RunUsage {
+            prompt_tokens: Some(12800),
+            completion_tokens: Some(20),
+            turns: Some(2),
+            cost_usd: Some(0.25),
+            revision: 2,
+            ..Default::default()
+        },
+    );
     assert!(f.tree().take_usage_request().is_some());
     f.apply(f.read());
     f.apply(stale);
@@ -846,8 +936,45 @@ fn three_commits_during_read_coalesce_into_one_followup() {
     assert!(f.tree().take_usage_request().is_some());
     let before = f.read();
     let child = f.child.clone();
-    for (request, tokens) in [("a", 12000), ("b", 800), ("c", 100)] {
-        let usage = f.commit(&child, "work", request, tokens);
+    for (request, tokens, usage) in [
+        (
+            "a",
+            12000,
+            RunUsage {
+                prompt_tokens: Some(12000),
+                completion_tokens: Some(10),
+                turns: Some(1),
+                cost_usd: Some(0.125),
+                revision: 1,
+                ..Default::default()
+            },
+        ),
+        (
+            "b",
+            800,
+            RunUsage {
+                prompt_tokens: Some(12800),
+                completion_tokens: Some(20),
+                turns: Some(2),
+                cost_usd: Some(0.25),
+                revision: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "c",
+            100,
+            RunUsage {
+                prompt_tokens: Some(12900),
+                completion_tokens: Some(30),
+                turns: Some(3),
+                cost_usd: Some(0.375),
+                revision: 3,
+                ..Default::default()
+            },
+        ),
+    ] {
+        f.commit(&child, "work", request, tokens);
         f.pushed(&child, usage);
         assert!(f.tree().take_usage_request().is_none());
     }

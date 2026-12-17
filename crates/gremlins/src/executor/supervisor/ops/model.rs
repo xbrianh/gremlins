@@ -123,7 +123,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
     let mut conv = reconstruct_compaction_conversation(verbatim_history, request_context, backend);
     let system_prompt = manual_compaction_system(conv.request_context());
 
-    let corr_id = match register_compaction_route(&gremlin, client.provider() != "cmd") {
+    let corr_id = match register_compaction_route(&mut gremlin, client.provider() != "cmd") {
         Ok(corr_id) => corr_id,
         Err(error) => {
             session_task.reinsert_gremlin(&id, gremlin).await;
@@ -164,7 +164,7 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
 /// Manual compaction is its own invocation. Start the native collector before
 /// the summary request; its correlation supplies the accounting stage.
 fn register_compaction_route(
-    gremlin: &crate::executor::gremlin::Gremlin,
+    gremlin: &mut crate::executor::gremlin::Gremlin,
     native: bool,
 ) -> Result<CorrId, crate::executor::state::contracts::StateError> {
     let stage_run_id = uuid::Uuid::new_v4().to_string();
@@ -382,13 +382,13 @@ mod tests {
 
     #[tokio::test]
     async fn manual_compaction_usage_is_accepted_by_live_collector() {
-        let (_sandbox, gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
+        let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
             .land(None)
             .random_id()
             .build();
         // A prior chat turn left the collector live.
         let collector = gremlin.ensure_accounting().unwrap();
-        let corr = register_compaction_route(&gremlin, true).unwrap();
+        let corr = register_compaction_route(&mut gremlin, true).unwrap();
         assert!(corr.stage_run_id().is_some());
         let mut usage = crate::clients::request_usage::RequestUsage::new(
             &crate::events::EventRoute::new(corr, Default::default()),

@@ -11,12 +11,14 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
 use tokio::io::AsyncReadExt;
+
+use crate::executor::state::contracts::StreamWriter;
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -457,22 +459,34 @@ pub async fn run_async(
     }
 }
 
+type ShellPublication<'a, 'writer> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = &'a mut (dyn StreamWriter + 'writer)> + Send + 'a>,
+>;
+
 pub async fn run_shell_async(
     shell_cmd: &str,
     cwd: Option<&Path>,
     env: Option<&HashMap<String, String>>,
     timeout: Option<f64>,
-    stream_writer: Option<Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>>,
+    mut stream_writer: Option<&mut (dyn StreamWriter + '_)>,
     line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
 ) -> Result<ProcResult, ProcError> {
     if shell_cmd.is_empty() {
         return Err(ProcError::EmptyCommand);
     }
-    if let Some(t) = timeout {
-        if !t.is_finite() || t < 0.0 || t > Duration::MAX.as_secs_f64() {
-            return Err(ProcError::InvalidTimeout(t));
+    let now = tokio::time::Instant::now();
+    let (deadline, warning) = match timeout {
+        Some(t) => {
+            let invalid = || ProcError::InvalidTimeout(t);
+            let duration = Duration::try_from_secs_f64(t).map_err(|_| invalid())?;
+            let warning = Duration::try_from_secs_f64(t * 0.8).map_err(|_| invalid())?;
+            (
+                Some(now.checked_add(duration).ok_or_else(invalid)?),
+                Some(now.checked_add(warning).ok_or_else(invalid)?),
+            )
         }
-    }
+        None => (None, None),
+    };
 
     let mut command = tokio::process::Command::new("bash");
     command.arg("-c");
@@ -510,223 +524,236 @@ pub async fn run_shell_async(
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
 
-    let sw_stdout = stream_writer.clone();
-    let sw_stderr = stream_writer.clone();
-
-    let lt_stdout = line_tx.clone();
-    let lt_stderr = line_tx.clone();
-
-    let stdout_handle = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut line_buf: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stdout.read(&mut chunk).await {
-                Ok(0) => {
-                    // Flush any remaining partial line.
-                    if !line_buf.is_empty() {
-                        let text = String::from_utf8_lossy(&line_buf).to_string();
-                        if let Some(ref tx) = lt_stdout {
-                            let _ = tx.send(LineEvent {
-                                text,
-                                is_stderr: false,
-                            });
-                        }
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(ref w) = sw_stdout {
-                        let mut g = w.lock().unwrap();
-                        let _ = g.write_all(&chunk[..n]);
-                        let _ = g.flush();
-                    }
-                    if lt_stdout.is_some() {
-                        for &byte in &chunk[..n] {
-                            if byte == b'\n' {
-                                let text = String::from_utf8_lossy(&line_buf).to_string();
-                                if let Some(ref tx) = lt_stdout {
-                                    let _ = tx.send(LineEvent {
-                                        text,
-                                        is_stderr: false,
-                                    });
-                                }
-                                line_buf.clear();
-                            } else {
-                                line_buf.push(byte);
-                            }
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_line = Vec::new();
+    let mut stderr_line = Vec::new();
+    let mut out_open = true;
+    let mut err_open = true;
+    let mut status = None;
+    let mut timed_out = false;
+    let mut timeout_elapsed = 0.0;
+    let mut ps_snapshot = String::new();
+    let mut drain_deadline = None;
+    let mut batch = stream_writer.as_ref().map(|_| Vec::new());
+    let mut publication: Option<ShellPublication<'_, '_>> = None;
+    let mut warned = false;
+    let mut heartbeat = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if drain_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+            || (status.is_some() && !out_open && !err_open)
+        {
+            break;
         }
-        buf
-    });
-
-    let stderr_handle = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut line_buf: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stderr.read(&mut chunk).await {
-                Ok(0) => {
-                    if !line_buf.is_empty() {
-                        let text = String::from_utf8_lossy(&line_buf).to_string();
-                        if let Some(ref tx) = lt_stderr {
-                            let _ = tx.send(LineEvent {
-                                text,
-                                is_stderr: true,
-                            });
-                        }
-                    }
-                    break;
-                }
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(ref w) = sw_stderr {
-                        let mut g = w.lock().unwrap();
-                        let _ = g.write_all(&chunk[..n]);
-                        let _ = g.flush();
-                    }
-                    if lt_stderr.is_some() {
-                        for &byte in &chunk[..n] {
-                            if byte == b'\n' {
-                                let text = String::from_utf8_lossy(&line_buf).to_string();
-                                if let Some(ref tx) = lt_stderr {
-                                    let _ = tx.send(LineEvent {
-                                        text,
-                                        is_stderr: true,
-                                    });
-                                }
-                                line_buf.clear();
-                            } else {
-                                line_buf.push(byte);
-                            }
-                        }
-                    }
-                }
-                Err(_) => break,
+        let mut out = [0u8; 4096];
+        let mut err = [0u8; 4096];
+        tokio::select! {
+            writer = async { publication.as_mut().unwrap().as_mut().await }, if publication.is_some() => {
+                publication = None;
+                stream_writer = Some(writer);
             }
-        }
-        buf
-    });
-
-    let heartbeat_handle = {
-        let h = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                log::info!(
-                    "run_shell_async: pid={pid} heartbeat elapsed={:.0}s",
-                    t0.elapsed().as_secs_f64()
-                );
+            result = child.wait(), if status.is_none() => {
+                status = Some(result.map_err(ProcError::Io)?);
+                cancel.disarm();
+                drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
             }
-        });
-        h
-    };
-
-    let timeout_warning_handle = timeout.map(|t| {
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs_f64(t * 0.8)).await;
-            log::warn!(
-                "run_shell_async: pid={pid} approaching timeout ({:.1}s elapsed of {:.1}s)",
-                t0.elapsed().as_secs_f64(),
-                t
-            );
-        })
-    });
-
-    let wait_result = match timeout {
-        Some(t) => match tokio::time::timeout(Duration::from_secs_f64(t), child.wait()).await {
-            Ok(result) => result.map_err(ProcError::Io),
-            Err(_elapsed) => {
-                let elapsed = t0.elapsed().as_secs_f64();
-
-                // Capture process tree *before* killing so we can see what
-                // was running and whether it was consuming CPU or hung.
+            result = stdout.read(&mut out), if out_open => {
+                out_open = capture_shell_chunk(result, &out, &mut stdout_buf, &mut stdout_line, false, &line_tx, &mut batch);
+            }
+            result = stderr.read(&mut err), if err_open => {
+                err_open = capture_shell_chunk(result, &err, &mut stderr_buf, &mut stderr_line, true, &line_tx, &mut batch);
+            }
+            _ = sleep_until_optional(deadline), if status.is_none() && !timed_out => {
+                timed_out = true;
+                timeout_elapsed = t0.elapsed().as_secs_f64();
                 #[cfg(unix)]
-                let ps_snapshot = {
-                    let tree = capture_process_tree(pid);
-                    if let Some(ref w) = stream_writer {
-                        let footer =
-                            format!("\n--- process tree at timeout ({elapsed:.1}s) ---\n{tree}");
-                        let mut g = w.lock().unwrap();
-                        let _ = g.write_all(footer.as_bytes());
-                        let _ = g.flush();
+                {
+                    ps_snapshot = capture_process_tree(pid);
+                    let text = format!("\n--- process tree at timeout ({timeout_elapsed:.1}s) ---\n{ps_snapshot}");
+                    if let Some(batch) = batch.as_mut() {
+                        batch.extend_from_slice(text.as_bytes());
                     }
-                    tree
-                };
-                #[cfg(not(unix))]
-                let ps_snapshot = String::new();
-
-                #[cfg(unix)]
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
+                    unsafe { libc::killpg(pid as i32, libc::SIGKILL); }
                 }
                 let _ = child.kill().await;
-                let _ = child.wait().await;
-
-                heartbeat_handle.abort();
-                if let Some(h) = timeout_warning_handle {
-                    h.abort();
-                }
-
-                let drain = async {
-                    let stdout_buf = stdout_handle.await.unwrap_or_default();
-                    let stderr_buf = stderr_handle.await.unwrap_or_default();
-                    (stdout_buf, stderr_buf)
-                };
-                let (stdout_buf, stderr_buf): (Vec<u8>, Vec<u8>) =
-                    tokio::time::timeout(Duration::from_secs(5), drain)
-                        .await
-                        .unwrap_or_default();
-
-                log::warn!(
-                    "run_shell_async: pid={pid} timed out after {elapsed:.2}s (timeout={t}) stdout_so_far={} stderr_so_far={} ps={:.200}",
-                    stdout_buf.len(),
-                    stderr_buf.len(),
-                    ps_snapshot.lines().collect::<Vec<_>>().join(" | "),
-                );
-
+                status = Some(child.wait().await.map_err(ProcError::Io)?);
                 cancel.disarm();
-                return Err(ProcError::TimeoutExpired(t, stdout_buf, stderr_buf));
+                drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
             }
-        },
-        None => child.wait().await.map_err(ProcError::Io),
-    };
-
-    heartbeat_handle.abort();
-    if let Some(h) = timeout_warning_handle {
-        h.abort();
+            _ = sleep_until_optional(drain_deadline) => { break; }
+            _ = sleep_until_optional(warning), if !warned && status.is_none() => {
+                warned = true;
+                log::warn!("run_shell_async: pid={pid} approaching timeout ({:.1}s elapsed of {:.1}s)", t0.elapsed().as_secs_f64(), timeout.unwrap());
+            }
+            _ = tokio::time::sleep_until(heartbeat), if status.is_none() => {
+                log::info!("run_shell_async: pid={pid} heartbeat elapsed={:.0}s", t0.elapsed().as_secs_f64());
+                heartbeat = tokio::time::Instant::now() + Duration::from_secs(30);
+            }
+        }
+        // Bound ready draining so hot pipes cannot monopolize supervision or publication.
+        use futures::FutureExt;
+        for _ in 0..32 {
+            if status.is_none() {
+                if let Some(exited) = child.try_wait().map_err(ProcError::Io)? {
+                    status = Some(exited);
+                    cancel.disarm();
+                    drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                }
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    break;
+                }
+            }
+            if drain_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                break;
+            }
+            let mut ready = false;
+            if out_open {
+                if let Some(result) = stdout.read(&mut out).now_or_never() {
+                    ready = true;
+                    out_open = capture_shell_chunk(
+                        result,
+                        &out,
+                        &mut stdout_buf,
+                        &mut stdout_line,
+                        false,
+                        &line_tx,
+                        &mut batch,
+                    );
+                }
+            }
+            if err_open {
+                if let Some(result) = stderr.read(&mut err).now_or_never() {
+                    ready = true;
+                    err_open = capture_shell_chunk(
+                        result,
+                        &err,
+                        &mut stderr_buf,
+                        &mut stderr_line,
+                        true,
+                        &line_tx,
+                        &mut batch,
+                    );
+                }
+            }
+            if !ready {
+                break;
+            }
+        }
+        if batch.as_ref().is_some_and(|b| !b.is_empty()) && publication.is_none() {
+            if let Some(writer) = stream_writer.take() {
+                let bytes = std::mem::take(batch.as_mut().unwrap());
+                publication = Some(Box::pin(async move {
+                    write_stream(writer, &bytes).await;
+                    writer
+                }));
+            }
+        }
     }
-
-    let status = wait_result?;
-    cancel.disarm();
-
-    let drain = async {
-        let stdout_buf = stdout_handle.await.unwrap_or_default();
-        let stderr_buf = stderr_handle.await.unwrap_or_default();
-        (stdout_buf, stderr_buf)
-    };
-    let (stdout_buf, stderr_buf): (Vec<u8>, Vec<u8>) =
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .unwrap_or_default();
-    let rc = exit_code(&status);
-    let elapsed = t0.elapsed().as_secs_f64();
-
+    drop(stdout);
+    drop(stderr);
+    // Inherited pipes can outlive the drain deadline without reaching EOF.
+    emit_shell_tail(&mut stdout_line, false, &line_tx);
+    emit_shell_tail(&mut stderr_line, true, &line_tx);
+    if let Some(publishing) = publication {
+        stream_writer = Some(publishing.await);
+    }
+    if let (Some(writer), Some(bytes)) = (stream_writer, batch) {
+        if !bytes.is_empty() {
+            write_stream(writer, &bytes).await;
+        }
+    }
+    if timed_out {
+        log::warn!(
+            "run_shell_async: pid={pid} timed out after {:.2}s (timeout={}) stdout_so_far={} stderr_so_far={} ps={:.200}",
+            timeout_elapsed,
+            timeout.unwrap(),
+            stdout_buf.len(),
+            stderr_buf.len(),
+            ps_snapshot.lines().collect::<Vec<_>>().join(" | "),
+        );
+        return Err(ProcError::TimeoutExpired(
+            timeout.unwrap(),
+            stdout_buf,
+            stderr_buf,
+        ));
+    }
+    let rc = exit_code(&status.unwrap());
     log::info!(
-        "run_shell_async: pid={pid} done in {elapsed:.2}s rc={rc} stdout={} stderr={}",
+        "run_shell_async: pid={pid} done in {:.2}s rc={rc} stdout={} stderr={}",
+        t0.elapsed().as_secs_f64(),
         stdout_buf.len(),
-        stderr_buf.len(),
+        stderr_buf.len()
     );
-
     Ok(ProcResult {
         returncode: rc,
         stdout: stdout_buf,
         stderr: stderr_buf,
     })
+}
+
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_stream(writer: &mut dyn StreamWriter, bytes: &[u8]) {
+    let _ = writer.write(bytes).await;
+    let _ = writer.flush().await;
+}
+
+fn emit_shell_tail(
+    line: &mut Vec<u8>,
+    is_stderr: bool,
+    tx: &Option<mpsc::UnboundedSender<LineEvent>>,
+) {
+    if !line.is_empty() {
+        if let Some(tx) = tx {
+            let _ = tx.send(LineEvent {
+                text: String::from_utf8_lossy(line).into_owned(),
+                is_stderr,
+            });
+        }
+        line.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_shell_chunk(
+    result: io::Result<usize>,
+    chunk: &[u8],
+    captured: &mut Vec<u8>,
+    line: &mut Vec<u8>,
+    is_stderr: bool,
+    tx: &Option<mpsc::UnboundedSender<LineEvent>>,
+    batch: &mut Option<Vec<u8>>,
+) -> bool {
+    let Ok(n) = result else {
+        return false;
+    };
+    if n == 0 {
+        emit_shell_tail(line, is_stderr, tx);
+        return false;
+    }
+    captured.extend_from_slice(&chunk[..n]);
+    if let Some(batch) = batch {
+        batch.extend_from_slice(&chunk[..n]);
+    }
+    if let Some(tx) = tx {
+        for &byte in &chunk[..n] {
+            if byte == b'\n' {
+                let _ = tx.send(LineEvent {
+                    text: String::from_utf8_lossy(line).into_owned(),
+                    is_stderr,
+                });
+                line.clear();
+            } else {
+                line.push(byte);
+            }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -747,7 +774,7 @@ pub struct ShellResult {
 }
 
 /// Run a set of shell commands as a single instrumented script, streaming
-/// stdout/stderr to `stream_path` with a header and footer.
+/// stdout/stderr to the supplied stream writer with a header and footer.
 ///
 /// Empty `cmds` is a no-op returning `ShellResult { output: "", rc: 0 }`.
 /// Header and footer writes are best-effort: a failed write logs a warning
@@ -760,10 +787,11 @@ pub async fn run_logged_commands(
     env: &HashMap<String, String>,
     substitution_env: &HashMap<String, String>,
     timeout: Option<f64>,
-    log_writer: Option<Box<dyn io::Write + Send>>,
+    mut log_writer: Option<Box<dyn StreamWriter>>,
     line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
 ) -> Result<ShellResult, ProcError> {
     if cmds.is_empty() {
+        close_command_stream(log_writer.take()).await;
         return Ok(ShellResult {
             output: String::new(),
             stderr: String::new(),
@@ -773,20 +801,24 @@ pub async fn run_logged_commands(
 
     if let Some(t) = timeout {
         if !t.is_finite() || t < 0.0 || t > Duration::MAX.as_secs_f64() {
+            close_command_stream(log_writer.take()).await;
             return Err(ProcError::InvalidTimeout(t));
         }
     }
 
     let t0 = Instant::now();
 
-    // Wrap in Arc<Mutex<…>> so the same handle is shared by header,
-    // both streaming tasks, and footer.
-    let shared = log_writer.map(|w| Arc::new(Mutex::new(w)));
-
-    // Write header (best-effort) through the shared handle.
-    if let Some(ref m) = shared {
-        let mut g = m.lock().unwrap();
-        write_log_header(&mut *g, log_name, cmds, cwd, env, substitution_env, timeout);
+    if let Some(writer) = log_writer.as_mut() {
+        write_log_header(
+            writer.as_mut(),
+            log_name,
+            cmds,
+            cwd,
+            env,
+            substitution_env,
+            timeout,
+        )
+        .await;
     }
 
     // Build instrumented script.
@@ -798,12 +830,19 @@ pub async fn run_logged_commands(
         Some(cwd),
         Some(env),
         timeout,
-        shared.clone(),
+        log_writer
+            .as_mut()
+            .map(|writer| writer.as_mut() as &mut dyn StreamWriter),
         line_tx,
     )
     .await;
 
     let elapsed = t0.elapsed().as_secs_f64();
+    if let Some(mut writer) = log_writer {
+        let rc = result.as_ref().map(|r| r.returncode).unwrap_or(-1);
+        write_log_footer(writer.as_mut(), rc, elapsed).await;
+        let _ = writer.close().await;
+    }
 
     match result {
         Ok(r) => {
@@ -812,10 +851,6 @@ pub async fn run_logged_commands(
                 String::from_utf8_lossy(&r.stdout),
                 String::from_utf8_lossy(&r.stderr),
             );
-            if let Some(ref m) = shared {
-                let mut g = m.lock().unwrap();
-                write_log_footer(&mut *g, r.returncode, elapsed);
-            }
             let stderr = String::from_utf8_lossy(&r.stderr).trim().to_string();
             Ok(ShellResult {
                 output: combined_output.trim().to_string(),
@@ -823,19 +858,20 @@ pub async fn run_logged_commands(
                 rc: r.returncode,
             })
         }
-        Err(e) => {
-            if let Some(ref m) = shared {
-                let mut g = m.lock().unwrap();
-                write_log_footer(&mut *g, -1, elapsed);
-            }
-            Err(e)
-        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn close_command_stream(writer: Option<Box<dyn StreamWriter>>) {
+    if let Some(writer) = writer {
+        let _ = writer.close().await;
     }
 }
 
 /// Write the log header: metadata, env vars, and command listing.
-fn write_log_header(
-    writer: &mut dyn io::Write,
+#[allow(clippy::too_many_arguments)]
+async fn write_log_header(
+    stream: &mut dyn StreamWriter,
     log_name: &str,
     cmds: &[String],
     cwd: &Path,
@@ -843,6 +879,7 @@ fn write_log_header(
     substitution_env: &HashMap<String, String>,
     timeout: Option<f64>,
 ) {
+    let mut writer = Vec::new();
     let _ = writeln!(writer, "=== {log_name} ===");
     let _ = writeln!(writer, "cwd: {}", cwd.display());
     if let Some(t) = timeout {
@@ -888,13 +925,13 @@ fn write_log_header(
         let _ = writeln!(writer, "  resolved: {resolved}");
     }
 
-    let _ = writer.flush();
+    write_stream(stream, &writer).await;
 }
 
 /// Write the log footer with exit code and duration.
-fn write_log_footer(writer: &mut dyn io::Write, rc: i32, elapsed: f64) {
-    let _ = writeln!(writer, "--- exit: {rc} (duration: {elapsed:.1}s) ---");
-    let _ = writer.flush();
+async fn write_log_footer(writer: &mut dyn StreamWriter, rc: i32, elapsed: f64) {
+    let footer = format!("--- exit: {rc} (duration: {elapsed:.1}s) ---\n");
+    write_stream(writer, footer.as_bytes()).await;
 }
 
 /// Sanitize a name for use as a log filename component.
@@ -2435,55 +2472,251 @@ mod tests {
         }
     }
 
+    fn stream_test_store(dir: &tempfile::TempDir) -> crate::executor::state::FileSystemStateStore {
+        std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+        crate::executor::state::FileSystemStateStore::from_path(dir.path().to_path_buf())
+    }
+
+    fn stream_text(store: &dyn crate::executor::state::contracts::StateStore) -> String {
+        String::from_utf8(store.read_stream("stream.log", 0..u64::MAX).unwrap().bytes).unwrap()
+    }
+
     #[tokio::test]
     async fn test_run_shell_async_stream_to_file() {
+        use crate::executor::state::contracts::StateStore;
         let dir = tempfile::tempdir().unwrap();
-        let log_path = dir.path().join("stream.log");
-        // Emit marker1, sleep long enough for us to observe it, then emit
-        // marker2.  This verifies that chunks are flushed to disk *during*
-        // execution, not just buffered until the command completes.
-        let cmd = "echo marker1 && sleep 2 && echo marker2";
-        let _log_path_clone = log_path.clone();
-        let stream_writer = {
-            let f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .unwrap();
-            Some(Arc::new(std::sync::Mutex::new(
-                Box::new(f) as Box<dyn io::Write + Send>
-            )))
-        };
+        let store = stream_test_store(&dir);
+        let mut writer = store.append_stream("stream.log").await.unwrap();
         let handle = tokio::spawn(async move {
-            run_shell_async(cmd, None, None, None, stream_writer, None)
-                .await
-                .unwrap()
+            let result = run_shell_async(
+                "echo marker1 && sleep 2 && echo marker2",
+                None,
+                None,
+                None,
+                Some(writer.as_mut()),
+                None,
+            )
+            .await
+            .unwrap();
+            writer.close().await.unwrap();
+            result
         });
 
-        // Wait for marker1 to appear in the log file.
-        let mut saw_marker1 = false;
-        for _ in 0..50 {
-            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let contents = stream_text(&store);
                 if contents.contains("marker1") {
-                    saw_marker1 = true;
-                    // marker2 must NOT be visible yet — the command is still
-                    // sleeping.
-                    assert!(
-                        !contents.contains("marker2"),
-                        "marker2 appeared before the command finished"
-                    );
+                    assert!(!contents.contains("marker2"));
                     break;
                 }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(saw_marker1, "marker1 never appeared in the stream log");
-
-        let r = handle.await.unwrap();
-        assert_eq!(r.returncode, 0);
-        let written = std::fs::read_to_string(&log_path).unwrap();
+        })
+        .await
+        .expect("marker1 was not published during execution");
+        assert_eq!(handle.await.unwrap().returncode, 0);
+        let written = stream_text(&store);
         assert!(written.contains("marker1"));
         assert!(written.contains("marker2"));
+    }
+
+    #[tokio::test]
+    async fn test_dropped_logged_command_drain_and_reopen() {
+        use crate::executor::state::contracts::StateStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = stream_test_store(&dir);
+        let writer = store.append_stream("stream.log").await.unwrap();
+        let cwd = dir.path().to_path_buf();
+        let handle = tokio::spawn(async move {
+            run_logged_commands(
+                "cancel",
+                &["printf 'published\\n'; sleep 1; echo late".into()],
+                &cwd,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                Some(writer),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if stream_text(&store).ends_with("published\n") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("command output was not flushed");
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        store.drain_writers().await;
+        let before = stream_text(&store);
+        assert!(!before.contains("--- exit:"));
+        let mut reopened = store.append_stream("stream.log").await.unwrap();
+        reopened.write(b"sentinel\n").await.unwrap();
+        reopened.close().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        store.drain_writers().await;
+        assert_eq!(stream_text(&store), format!("{before}sentinel\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_child_holding_stdout_drain_partial_and_reopen() {
+        use crate::executor::state::contracts::StateStore;
+        let dir = tempfile::tempdir().unwrap();
+        let store = stream_test_store(&dir);
+        let writer = store.append_stream("stream.log").await.unwrap();
+        // The background child inherits both pipes after its parent exits.
+        // Record its late attempt independently of the now-closed stdout pipe.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Exit before the instrumented script prints its newline-terminated footer.
+        let cmd = "printf 'partial-out'; printf 'partial-err' >&2; (sleep 6; touch late-attempt; echo late-output; echo late-error >&2) & exit 0";
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(9),
+            run_logged_commands(
+                "drain",
+                &[cmd.into()],
+                dir.path(),
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                Some(writer),
+                Some(tx),
+            ),
+        )
+        .await
+        .expect("pipe drain did not finish")
+        .unwrap();
+        assert_eq!(result.rc, 0);
+        assert!(result.output.ends_with("partial-outpartial-err"));
+        let mut tails = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if event.text.starts_with("partial-") {
+                tails.push((event.is_stderr, event.text));
+            }
+        }
+        tails.sort();
+        assert_eq!(
+            tails,
+            [
+                (false, "partial-out".to_string()),
+                (true, "partial-err".to_string())
+            ]
+        );
+        assert_eq!(result.stderr, "partial-err");
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        assert!(!dir.path().join("late-attempt").exists());
+        store.drain_writers().await;
+        let before = stream_text(&store);
+        let output = before.replace(cmd, "");
+        assert!(output.contains("partial-out"));
+        assert!(output.contains("partial-err"));
+        assert!(before.ends_with("s) ---\n"));
+        assert!(before.contains("--- exit: 0 (duration:"));
+        let mut reopened = store.append_stream("stream.log").await.unwrap();
+        reopened.write(b"sentinel\n").await.unwrap();
+        reopened.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !dir.path().join("late-attempt").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background child did not attempt late output");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store.drain_writers().await;
+        assert_eq!(stream_text(&store), format!("{before}sentinel\n"));
+    }
+
+    struct GatedStreamWriter {
+        pending: Vec<u8>,
+        batches: Vec<Vec<u8>>,
+        gate: Option<tokio::sync::oneshot::Sender<()>>,
+        emitted: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl StreamWriter for GatedStreamWriter {
+        async fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<(), crate::executor::state::contracts::StateError> {
+            self.pending.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+            self.batches.push(std::mem::take(&mut self.pending));
+            if let Some(gate) = self.gate.take() {
+                gate.send(()).unwrap();
+                (&mut self.emitted).await.unwrap();
+            }
+            Ok(())
+        }
+
+        async fn sync(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+            self.flush().await
+        }
+
+        async fn close(
+            self: Box<Self>,
+        ) -> Result<(), crate::executor::state::contracts::StateError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_output_during_flush_is_published_in_next_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate_path = dir.path().join("allow-second");
+        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<LineEvent>();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let (emitted_tx, emitted_rx) = tokio::sync::oneshot::channel();
+        let mut writer = GatedStreamWriter {
+            pending: Vec::new(),
+            batches: Vec::new(),
+            gate: Some(gate_tx),
+            emitted: emitted_rx,
+        };
+        let script = "echo first; while [ ! -f allow-second ]; do sleep 0.01; done; echo second";
+        let coordinator = async {
+            gate_rx.await.unwrap();
+            tokio::fs::write(gate_path, b"").await.unwrap();
+            let first = line_rx.recv().await.unwrap();
+            assert!(!first.is_stderr);
+            assert_eq!(first.text, "first");
+            let second = line_rx.recv().await.unwrap();
+            assert!(!second.is_stderr);
+            assert_eq!(second.text, "second");
+            emitted_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run_shell_async(
+                    script,
+                    Some(dir.path()),
+                    None,
+                    None,
+                    Some(&mut writer),
+                    Some(line_tx)
+                ),
+                coordinator,
+            )
+        })
+        .await
+        .expect("flush handshake deadlocked");
+        let result = result.unwrap();
+        assert_eq!(result.returncode, 0);
+        assert_eq!(result.stdout, b"first\nsecond\n");
+        assert_eq!(
+            writer.batches,
+            vec![b"first\n".to_vec(), b"second\n".to_vec()]
+        );
     }
 
     // -- pump_prefixed tests --

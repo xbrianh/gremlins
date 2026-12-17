@@ -2,7 +2,7 @@
 
 use super::{validate_gremlin_id, GremlinId, GremlinStatus};
 use crate::config;
-use crate::executor::state::{contracts::BlobMode, StateData};
+use crate::executor::state::StateData;
 use crate::executor::{str_field, RunError};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -44,13 +44,10 @@ pub(super) fn open_run_state(
     let state = StateData::open(gremlin_id.as_str())?;
     let tree = state.state_tree();
     if tree.is_empty() {
-        let blob = state
-            .store_ref()
-            .open("state.json", BlobMode::Read)
-            .map_err(|error| {
-                RunError::Message(format!("failed to read run state for {id:?}: {error}"))
-            })?;
-        let value: Value = serde_json::from_reader(blob).map_err(|error| {
+        let blob = state.store_ref().read_blob("state.json").map_err(|error| {
+            RunError::Message(format!("failed to read run state for {id:?}: {error}"))
+        })?;
+        let value: Value = serde_json::from_slice(&blob).map_err(|error| {
             RunError::Message(format!("invalid run state JSON for {id:?}: {error}"))
         })?;
         let detail = if value.is_object() {

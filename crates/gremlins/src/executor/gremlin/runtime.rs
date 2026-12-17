@@ -5,7 +5,6 @@ use serde_json::{Map, Value};
 use super::{bootstrap_script, register_stage_inputs, resolve_env, Gremlin};
 use crate::clients::client::Client;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::state;
 use crate::executor::RunError;
 
 impl Gremlin {
@@ -102,19 +101,11 @@ impl Gremlin {
             )
             .map_err(|error| RunError::Message(error.to_string()))?
         } else if self.state.read_field("definition_revision").is_some() {
-            // Read the hermetic snapshot through the store's name-validated
-            // blob path, then parse the already-expanded bytes directly.
-            let bytes = {
-                let mut blob = self
-                    .state
-                    .open_blob("definition.json", state::contracts::BlobMode::Read)
-                    .map_err(|error| RunError::Message(error.to_string()))?;
-                let mut bytes = Vec::new();
-                use std::io::Read;
-                blob.read_to_end(&mut bytes)
-                    .map_err(|error| RunError::Message(error.to_string()))?;
-                bytes
-            };
+            // Parse the committed hermetic snapshot's already-expanded bytes.
+            let bytes = self
+                .state
+                .read_definition()
+                .map_err(|error| RunError::Message(error.to_string()))?;
             StaticDefinition::from_expanded_bytes(
                 &bytes,
                 self.model_override.as_deref(),

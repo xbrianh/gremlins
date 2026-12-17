@@ -67,7 +67,6 @@ fn stage_aggregate_sanitizes_cost_without_inventing_tokens() {
 async fn real_command_stream_json_cost_only_and_plain_text_without_usage() {
     use crate::clients::backends::cmd::CmdBackend;
     use crate::executor::accounting_test_support::{records, usage_rows};
-    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
 
     for stream_json in [true, false] {
@@ -115,9 +114,11 @@ async fn real_command_stream_json_cost_only_and_plain_text_without_usage() {
         }
         let rows = std::fs::read(path.join("token_usage.jsonl")).ok();
         drop(gremlin);
-        let reopened = FileSystemStateStore::from_path(path.clone());
+        let reopened = Arc::new(FileSystemStateStore::from_path(path.clone()));
         for _ in 0..2 {
-            reopened.recover_native_accounting().unwrap();
+            crate::executor::state::usage_journal::recover(reopened.clone())
+                .await
+                .unwrap();
             assert_eq!(std::fs::read(path.join("token_usage.jsonl")).ok(), rows);
             assert_eq!(records(&path).len(), journal.len());
             let state = crate::executor::accounting_test_support::read_json(&path, "state.json");
@@ -368,6 +369,32 @@ fn assert_command_journal(
 }
 
 #[tokio::test]
+async fn standalone_resume_on_same_instance_appends_usage_for_both_invocations() {
+    use crate::executor::accounting_test_support::{records, usage_rows};
+
+    let spec = "cmd/pipeline-accounting-standalone-resume";
+    install_test_backend(
+        &ModelURI::parse(spec).unwrap().to_string(),
+        Arc::new(CommandBackend {
+            fail: false,
+            invocation: Mutex::new(None),
+        }),
+    );
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([accounting_pipeline("A", spec)])
+        .model(spec)
+        .build();
+    let path = gremlin.state.state_dir();
+
+    assert_eq!(gremlin.run(None).await.unwrap(), 0);
+    assert_eq!(gremlin.run(Some("pipeline")).await.unwrap(), 0);
+
+    let journal = records(&path);
+    assert_eq!(journal.len(), 2);
+    assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
+    assert_eq!(usage_rows(&path).len(), 2);
+}
+
+#[tokio::test]
 async fn command_pipeline_persists_invocation_aggregate_on_success_and_failure() {
     for fail in [false, true] {
         let spec = if fail {
@@ -444,7 +471,6 @@ async fn command_pipeline_persists_invocation_aggregate_on_success_and_failure()
 async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage() {
     use crate::executor::accounting::UsageRecordKind;
     use crate::executor::accounting_test_support::{read_json, records, usage_rows};
-    use crate::executor::state::contracts::StateStore;
     use crate::executor::state::FileSystemStateStore;
 
     let cmd_spec = "cmd/pipeline-accounting-recovery";
@@ -467,9 +493,11 @@ async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage(
     let original_totals = read_json(&path, "state.json")["token_usage"].clone();
     drop(gremlin);
 
-    let reopened = FileSystemStateStore::from_path(path.clone());
+    let reopened = Arc::new(FileSystemStateStore::from_path(path.clone()));
     for _ in 0..2 {
-        reopened.recover_native_accounting().unwrap();
+        crate::executor::state::usage_journal::recover(reopened.clone())
+            .await
+            .unwrap();
         assert_eq!(usage_rows(&path), original_rows);
         assert_eq!(
             read_json(&path, "state.json")["token_usage"],
@@ -535,9 +563,11 @@ async fn command_aggregate_survives_recovery_reopen_and_subsequent_native_stage(
     state.as_object_mut().unwrap().remove("token_usage");
     std::fs::write(path.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
     std::fs::remove_file(path.join("token_usage.jsonl")).unwrap();
-    FileSystemStateStore::from_path(path.clone())
-        .recover_native_accounting()
-        .unwrap();
+    crate::executor::state::usage_journal::recover(Arc::new(FileSystemStateStore::from_path(
+        path.clone(),
+    )))
+    .await
+    .unwrap();
     assert_eq!(usage_rows(&path), rows);
     assert_eq!(read_json(&path, "state.json")["token_usage"], totals);
     assert_totals(&path, &id, 200);
@@ -625,11 +655,27 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
     .await
     .expect("native pipeline stalled");
     result.unwrap();
+    use crate::executor::state::{contracts::StateStore, FileSystemStateStore};
+    let store = FileSystemStateStore::from_path(path.clone());
+    let writer = store.append_stream("log").await.unwrap();
+    writer.close().await.unwrap();
     assert_totals(&path, &id, 12800);
+    let records = crate::executor::accounting_test_support::records(&path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.usage.usage.prompt_tokens.unwrap())
+            .collect::<Vec<_>>(),
+        vec![12000, 800]
+    );
+    let state = crate::executor::accounting_test_support::read_json(&path, "state.json");
+    assert_eq!(state["token_usage"]["turns"], 2);
     let rows = crate::executor::accounting_test_support::usage_rows(&path);
     assert_eq!(rows.len(), 2);
     for (stage, tokens) in [("pipeline.A", 12000), ("pipeline.B", 800)] {
         let row = rows.iter().find(|row| row["stage"] == stage).unwrap();
         assert_eq!(row["prompt_tokens"], tokens);
+        assert_eq!(row["turns"], 1);
     }
 }

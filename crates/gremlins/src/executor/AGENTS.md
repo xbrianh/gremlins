@@ -24,6 +24,8 @@ semantics. Keep those seams intact.
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `state.rs` | `StateData`, the identity-bearing handle over a store, plus the state field table and defaults. Re-exports the public storage types from `state/`. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (store selection), `filesystem` (`FileSystemStateStore`), `durable` (locking and atomic writes), `artifacts` (the registry), `scoping` (key-restricted checkouts). |
+| `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
+| `accounting.rs` | `AccountingCollector`: lossless usage collection, collector-owned lazy `NativeJournal`, durable log appends, projections, checkpoint barriers, and sticky accounting failures. |
 | `run.rs` | The sequential stage loop. `Gremlin::run` walks `next_stage()` in declaration order, drives each through `run_stage_scoped`, and owns attempt/`loop_iter`/bail bookkeeping. `run_stage` dispatches by `ExecutorStage` variant. |
 | `parallel.rs` | Parallel fan-out/fan-in. Forks one child gremlin per child stage, launches via supervisor, awaits `RunState` channels, applies `ErrorPolicy`, merges artifacts, and cleans up children. |
 | `supervisor/` | Single-instance daemon, split into sub-modules since the `break-executor` refactor. `mod.rs` owns the accept loop and op dispatch; `run_registry.rs` owns `RunHandle`/`RunState` and the live run registry. See `supervisor/AGENTS.md` for the full sub-module map. |
@@ -58,9 +60,11 @@ metadata or `clean` never pays for the runtime.
 
 Clients inspect a persisted run through typed accessors on
 `Gremlin::from(id)`, not a store handle or private blob names. Operational log
-readers use `open_log()`, `is_finished()` and `exit_code()`. The owned generic
-`GremlinBlobReader` exposes only `Read + Seek`; there are no per-blob reader
-methods on `StateData` or `StateStore`. Keep run semantics on `Gremlin` and
+readers use `open_log()`, `is_finished()` and `exit_code()`. The generic
+`StreamReader` implements `Read + Seek` through `StateStore::read_stream`, with
+no file handle or cache. Logs exist only after the first logged record; missing
+logs are retried when following, while a failed read ends the follow.
+Keep run semantics on `Gremlin` and
 storage operations generic. Completion follows the finished-marker guarantee
 below, not bus events or inferred status.
 
@@ -97,7 +101,26 @@ mutation is rename-atomic. `StateStore` merges state I/O and the artifact
 registry into one backend seam, so tests can substitute an in-memory or
 scoped store.
 
-**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+Named blobs are whole values, never file-like handles. `read_blob(name)` blocks
+and returns all bytes; a missing blob is a NotFound I/O error.
+`publish_blob_if_absent(name, bytes)` atomically publishes a complete blob and
+returns false when the name already exists. `delete_blob` removes a blob and
+`exists` checks presence. `StateData::read_definition` returns the committed
+immutable definition revision, not the editable `definition.json` file.
+
+Command logs are append-only streams.
+Exec, bootstrap, fork, clean, and parallel join callers await
+`store.append_stream(name)` and pass `Option<Box<dyn StreamWriter>>` to
+`run_logged_commands`; failure to open the log remains nonfatal. Keep existing
+`command_logs/` names. The runner owns one stream for header → live output →
+footer, flushes output for concurrent `read_stream` byte-range readers, and
+awaits close before returning. `write` may buffer; `flush` publishes; `close`
+flushes and releases. One writer owns each stream. Drop keeps flushed bytes and
+releases ownership after any in-progress flush ends.
+Repeated invocations append without truncating. Before terminal completion,
+drain in-flight store writers, including writes whose callers were aborted.
+
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed and every stream the run started is flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
 
 The registry is URI-based (`artifact://scope/key`). `is_registered_uri`
 accepts both a bare key and its `artifact://` form because pipelines
@@ -112,10 +135,10 @@ only uses the stage's `landscape` flag to decide whether the tool is offered.
 
 The supervisor owns the accept loop and a shared `RunRegistry`. Each live
 run is a `RunHandle` (cancel token, task, abort flag, `RunState` watch,
-interactive handle, state store, owned log writer and bus subscription).
+interactive handle, state store, and shared `RunLog` handle).
 `RunRegistry::launch_child` registers a run and spawns its task;
 `handle_run_finished` removes it, publishes the terminal `RunState`, emits
-the terminal bus event, and releases the log subscription. Stop paths
+the terminal bus event, and closes the run log. Stop paths
 perform their own terminal cleanup.
 
 The lock protocol serializes daemon startup: parent CLI acquires
@@ -128,9 +151,36 @@ reconstructs the lock from the inherited fd (`crate::executor::socket`).
   explicit `lagged` records and never backpressures producers.
 - Operational `log` follow reads only through `Gremlin::open_log()` and stops
   through `Gremlin::is_finished()`. Its byte follower has no bus subscription.
-  The run-owned `LogWriter` remains a bus subscriber; session sockets explicitly
-  exclude `LogLine` without changing bus classification. Watch does not load
-  prior output or fall back to persisted tails.
+  The run-owned `RunLog` consumes nonusage bus display events; session sockets
+  explicitly exclude `LogLine` without changing bus classification. Watch does
+  not load prior output or fall back to persisted tails.
+
+`RunLog` lazily opens the run log stream on the first nonempty batch and is its
+sole owner. It batches queued appends and nonusage display records. Display-only
+batches flush for readers; batches with durable appends sync once before all
+append callers receive the batch result. Usage bus events are skipped to avoid
+duplicate persistence.
+
+Batch errors are nonsticky: drop the writer and retry opening on the next
+nonempty batch, without replaying failed bytes. Warn once until a successful
+nonempty batch resets warning suppression. Failed durable callers receive their
+batch error; close reports final stream close errors, not prior batch failures.
+
+`AccountingCollector` owns the lazy `NativeJournal`, not `RunLog`. It validates
+and prepares usage, durably appends accepted records, projects usage, and emits
+committed totals. Flush drains queued usage and checkpoints the journal. Only
+collector accounting failures are sticky at later barriers; a failure discards
+the cached journal so later work reloads persisted state.
+
+Close is clone-safe: it stops new append admission, processes admitted appends,
+unsubscribes, drains queued display events, closes the stream, and joins worker
+completion. All close callers await the same result. Shutdown and finished-marker
+ordering are unchanged; never detach this worker from terminal cleanup.
+
+An unterminated existing tail is preserved. Before appending new records,
+`RunLog` writes `!\n` to invalidate that tail. The seal shares the batch's
+flush or sync, with no separate sync. Appending only a newline could commit
+valid but previously unterminated JSON and incorrectly charge recovered usage.
 
 ## Key invariants
 

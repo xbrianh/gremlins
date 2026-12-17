@@ -1,6 +1,6 @@
 mod line_follower;
 mod log_follow;
-pub use line_follower::{LineFollower, ReadNew};
+pub use line_follower::LineFollower;
 pub use log_follow::{End, Format, LogFollow, Tick};
 pub(crate) mod chat;
 mod native_input;

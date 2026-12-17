@@ -1,18 +1,17 @@
 //! Filesystem-backed state storage and attempt lifecycle.
 use super::contracts::FINISHED_MARKER;
 use super::contracts::{
-    BlobMode, CancellationToken, Checkout, Collision, MissingArtifact, StateBlob, StateError,
-    StateStore,
+    CancellationToken, Checkout, Collision, MissingArtifact, StateError, StateStore, StreamChunk,
+    StreamWriter,
 };
 use super::contracts::{ACTIVE_INVOCATIONS, RUN_LOG_BLOB, TOKEN_USAGE_JSONL};
 use super::durable::rand_hex;
 use super::durable::{
-    acquire_lock, attempt_dir_path, copy_dir_sync, latest_attempt_dir, locked_update,
-    read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
+    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, latest_attempt_dir,
+    locked_update, read_json_map, read_state_json, strip_attempt_suffix, write_state, RemoveOnDrop,
 };
 use super::durable::{acquire_lock_async, resume_write_failure};
 use super::fields::{as_i64, default_for, now_stamp, patch_map};
-use super::usage_journal::persist_native_accounting;
 use super::{history, progress, projection, resume};
 use crate::artifacts::uri::Uri;
 use crate::config;
@@ -21,6 +20,26 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+fn cleanup_accounting_temps(root: &Path) -> Result<(), StateError> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let owned = ["state.", "usage_checkpoint.", "token_usage."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        let random = name.rsplit('.').nth(1).unwrap_or_default();
+        if owned
+            && name.ends_with(".tmp")
+            && random.len() == 24
+            && random.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
 
 pub fn resolve_state_file(gremlin_id: Option<&str>) -> Option<PathBuf> {
     let id = gremlin_id.filter(|s| !s.is_empty())?;
@@ -117,8 +136,8 @@ impl BlockingWriters {
         let (lease, owner) = tokio::sync::oneshot::channel();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            check_writer(&lease)?;
-            write(&lease)
+            // Drop the job's captures before releasing the drain permit.
+            check_writer(&lease).and_then(move |()| write(&lease))
         })
         .await
         .map_err(|error| StateError::Other(error.to_string()))?;
@@ -199,6 +218,24 @@ impl FileSystemStateStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn gated_output_write(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) -> Result<(), StateError> {
+        let path = self.root.path().join("output.log");
+        self.writers
+            .run(move |_| {
+                std::fs::write(&path, b"partial")?;
+                let _ = entered.send(());
+                release.recv().unwrap();
+                std::fs::write(path, b"complete")?;
+                Ok(())
+            })
+            .await
+    }
+
     /// The store's root (state) directory.
     ///
     /// Persistent stores live under `config::state_root()`; ephemeral stores
@@ -225,6 +262,30 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+        validate_blob_name(name)?;
+        let root = self.root.path().to_path_buf();
+        let path = root.join(name);
+        let writers = self.writers.clone();
+        let writer = self
+            .writers
+            .run(move |lease| {
+                check_writer(lease)?;
+                super::streams::AppendWriter::new(path, root, writers)
+            })
+            .await?;
+        Ok(Box::new(writer))
+    }
+
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        validate_blob_name(name)?;
+        super::streams::read(self.root.path().join(name), range)
+    }
+
     async fn drain_writers(&self) {
         drop(self.writers.0.write().await);
     }
@@ -340,33 +401,9 @@ impl StateStore for FileSystemStateStore {
         resume::recover(self.root.path())
     }
 
-    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
+    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         validate_blob_name(name)?;
-        let path = self.root.path().join(name);
-        if let Some(parent) = path.parent() {
-            // Only create parent directories for write-capable modes.
-            // Read mode must not mutate the store.
-            if !matches!(mode, BlobMode::Read) {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        match mode {
-            BlobMode::Read => {
-                opts.read(true);
-            }
-            BlobMode::ReadWrite => {
-                opts.read(true).write(true).create(false);
-            }
-            BlobMode::Write => {
-                opts.write(true).create(true).truncate(true);
-            }
-            BlobMode::Append => {
-                opts.append(true).create(true);
-            }
-        }
-        let file = opts.open(&path)?;
-        Ok(Box::new(file))
+        Ok(std::fs::read(self.root.path().join(name))?)
     }
 
     fn exists(&self, name: &str) -> bool {
@@ -477,27 +514,52 @@ impl StateStore for FileSystemStateStore {
         });
     }
 
-    fn validate_native_accounting(&self) -> Result<(), StateError> {
-        Ok(())
+    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
+        match std::fs::read(
+            self.root
+                .path()
+                .join(super::usage_journal::USAGE_CHECKPOINT),
+        ) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
-        use std::io::Write;
-        let _lock = acquire_lock(&self.state_file())?;
-        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
-        Ok(())
-    }
-
-    fn recover_native_accounting(&self) -> Result<(), StateError> {
-        persist_native_accounting(&self.state_file(), None, None).map(|_| ())
-    }
-
-    fn native_accounting_event(
+    async fn write_usage_projections(
         &self,
-        record: &crate::usage_record::UsageRecord,
-        line: &[u8],
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
     ) -> Result<crate::usage::RunUsage, StateError> {
-        persist_native_accounting(&self.state_file(), Some(record), Some(line))
+        let sf = self.state_file();
+        let root = self.root.path().to_path_buf();
+        self.writers
+            .run(move |lease| {
+                let _lock = acquire_lock(&sf)?;
+                check_writer(lease)?;
+                let mut state = read_json_map(&sf)?;
+                cleanup_accounting_temps(&root)?;
+                if let Some(bytes) = checkpoint {
+                    durable_replace(&root.join(super::usage_journal::USAGE_CHECKPOINT), &bytes)?;
+                }
+                durable_replace(&root.join(TOKEN_USAGE_JSONL), &jsonl)?;
+                state.insert("token_usage".into(), token_usage);
+                match cost {
+                    Some(cost) => {
+                        state.insert("total_cost_usd".into(), serde_json::to_value(cost)?);
+                    }
+                    None => {
+                        state.remove("total_cost_usd");
+                    }
+                }
+                state.insert("usage_revision".into(), Value::from(revision));
+                durable_replace(&sf, &serde_json::to_vec(&state)?)?;
+                Ok(crate::usage::RunUsage::from_tree(&state))
+            })
+            .await
     }
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>) {
@@ -803,33 +865,16 @@ impl StateStore for FileSystemStateStore {
             None => None,
         };
         if let Some(bytes) = selected {
-            let mut dst = child_store.open("definition.json", BlobMode::Write)?;
-            use std::io::Write;
-            dst.write_all(&bytes)?;
+            std::fs::write(tmp_dir.join("definition.json"), &bytes)?;
         }
 
-        // Carry the log forward so that `gremlins log` and `gremlins debug`
-        // see the full history across `--stage` resumes.
-        if self.exists(RUN_LOG_BLOB) {
-            let mut src = self.open(RUN_LOG_BLOB, BlobMode::Read)?;
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            src.read_to_end(&mut bytes)?;
-            let mut dst = child_store.open(RUN_LOG_BLOB, BlobMode::Write)?;
-            use std::io::Write;
-            dst.write_all(&bytes)?;
-        }
-
-        // Carry the per-stage token usage log forward so that `gremlins
-        // analyze` sees the full history across `--stage` resumes.
-        if self.exists(TOKEN_USAGE_JSONL) {
-            let mut src = self.open(TOKEN_USAGE_JSONL, BlobMode::Read)?;
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            src.read_to_end(&mut bytes)?;
-            let mut dst = child_store.open(TOKEN_USAGE_JSONL, BlobMode::Write)?;
-            use std::io::Write;
-            dst.write_all(&bytes)?;
+        // Preserve full history for log, debug, and analyze across `--stage` resumes.
+        for name in [RUN_LOG_BLOB, TOKEN_USAGE_JSONL] {
+            if self.exists(name) {
+                let mut source = std::fs::File::open(self.root.path().join(name))?;
+                let mut destination = std::fs::File::create(tmp_dir.join(name))?;
+                std::io::copy(&mut source, &mut destination)?;
+            }
         }
 
         if self.root.path().join("definition-revisions").exists() {

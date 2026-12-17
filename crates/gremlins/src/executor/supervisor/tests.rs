@@ -939,11 +939,9 @@ fn create_chat_gremlin_seeds_environment() {
     );
 }
 
-#[test]
-fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
+#[tokio::test]
+async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
     use crate::executor::gremlin::Gremlin;
-    use crate::executor::state::contracts::BlobMode;
-    use std::io::Write;
 
     let sandbox = Sandbox::new();
     let gremlin = create_chat_gremlin(
@@ -960,8 +958,14 @@ fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         crate::executor::state::attempt_dir_path("chat-persist", 1)
     );
     {
-        let mut log = gremlin.state.open_blob("log", BlobMode::Append).unwrap();
-        log.write_all(b"persisted log\n").unwrap();
+        let mut log = gremlin
+            .state
+            .store_ref()
+            .append_stream("log")
+            .await
+            .unwrap();
+        log.write(b"persisted log\n").await.unwrap();
+        log.close().await.unwrap();
     }
     std::fs::write(dir.join("artifacts/turn.json"), b"conversation").unwrap();
     drop(gremlin);

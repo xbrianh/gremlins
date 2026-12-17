@@ -21,14 +21,13 @@ use crate::config;
 
 mod backend;
 pub mod contracts;
-use contracts::{
-    BlobMode, Checkout, Collision, MissingArtifact, StateBlob, StateError, StateStore,
-};
+use contracts::{Checkout, Collision, MissingArtifact, StateError, StateStore};
 
 mod artifacts;
 mod durable;
 mod fields;
 mod filesystem;
+mod streams;
 pub use fields::{default_for, field_names, now_stamp};
 mod scoping;
 pub(crate) use durable::attempt_dir_path;
@@ -53,13 +52,8 @@ pub(crate) mod projection;
 mod publication_tests;
 mod resume;
 mod revision;
-mod usage_journal;
+pub(crate) mod usage_journal;
 pub(super) mod usage_projection;
-#[cfg(test)]
-use usage_journal::persist_native_accounting;
-pub(crate) use usage_journal::read_usage_records;
-#[cfg(test)]
-use usage_journal::{cleanup_accounting_temps, NativeJournal};
 
 // ---------------------------------------------------------------------------
 // StateData — the public handle that owns identity + store
@@ -207,27 +201,17 @@ impl StateData {
     delegate!(pub store, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
     delegate!(pub store, fn state_tree(&self) -> Map<String, Value>);
     delegate!(pub store, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
-    /// Definition reads resolve the committed immutable revision; writes target
-    /// only the compatibility alias, never mutate revisions or publish a selection.
-    pub(crate) fn open_blob(
-        &self,
-        name: &str,
-        mode: BlobMode,
-    ) -> Result<Box<dyn StateBlob>, StateError> {
-        if name == "definition.json" && matches!(mode, BlobMode::Read) {
-            let revision = self.store.read_field("definition_revision");
-            let id = revision.as_ref().and_then(Value::as_str).ok_or_else(|| {
-                StateError::Io(std::io::Error::other(
-                    "saved definition has no valid committed revision",
-                ))
-            })?;
-            let bytes = self
-                .store
-                .read_definition_revision(id)
-                .map_err(|e| StateError::Io(std::io::Error::other(e)))?;
-            return Ok(Box::new(std::io::Cursor::new(bytes)));
-        }
-        self.store.open(name, mode)
+    /// Read the committed immutable definition revision.
+    pub(crate) fn read_definition(&self) -> Result<Vec<u8>, StateError> {
+        let revision = self.store.read_field("definition_revision");
+        let id = revision.as_ref().and_then(Value::as_str).ok_or_else(|| {
+            StateError::Io(std::io::Error::other(
+                "saved definition has no valid committed revision",
+            ))
+        })?;
+        self.store
+            .read_definition_revision(id)
+            .map_err(|e| StateError::Io(std::io::Error::other(e)))
     }
     #[cfg(test)]
     delegate!(pub(crate) store, fn exists(&self, name: &str) -> bool);
@@ -420,14 +404,14 @@ pub(crate) fn stage_error_for_attempt(
     store: &dyn StateStore,
     attempt: &str,
 ) -> Result<Option<Map<String, Value>>, String> {
-    let blob = match store.open(&format!("bail_{attempt}.json"), BlobMode::Read) {
+    let blob = match store.read_blob(&format!("bail_{attempt}.json")) {
         Ok(blob) => blob,
         Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None)
         }
         Err(error) => return Err(error.to_string()),
     };
-    serde_json::from_reader(blob)
+    serde_json::from_slice(&blob)
         .map(Some)
         .map_err(|error| error.to_string())
 }
@@ -439,7 +423,7 @@ pub(crate) fn clear_stage_error(store: &dyn StateStore, attempt: &str) {
 #[cfg(test)]
 mod tests {
     use super::contracts::{
-        BlobMode, Checkout, Collision, MissingArtifact, StateBlob, StateError, StateStore,
+        Checkout, Collision, MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
         ACTIVE_INVOCATIONS,
     };
     use super::fields::{as_i64, patch_map};
@@ -654,7 +638,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
-            assert!(store.open(name, BlobMode::Read).is_err());
+            assert!(store.read_blob(name).is_err());
             assert!(store.publish_blob_if_absent(name, b"bad").is_err());
             assert!(store.delete_blob(name).is_err());
         }
@@ -702,7 +686,7 @@ mod tests {
             r"\\server\share\outside",
             r"\\?\C:\outside",
         ] {
-            assert!(store.open(name, BlobMode::Read).is_err());
+            assert!(store.read_blob(name).is_err());
             assert!(store.publish_blob_if_absent(name, b"bad").is_err());
             assert!(store.delete_blob(name).is_err());
             assert!(!store.exists(name));
@@ -1005,23 +989,6 @@ mod tests {
     }
 
     #[test]
-    fn open_creates_and_reads_blob() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            // Write through open
-            {
-                let mut blob = d.open_blob("test.txt", BlobMode::Write).unwrap();
-                blob.write_all(b"hello").unwrap();
-            }
-            // Read back
-            let state_dir = sf.parent().unwrap();
-            let content = std::fs::read_to_string(state_dir.join("test.txt")).unwrap();
-            assert_eq!(content, "hello");
-        });
-    }
-
-    #[test]
     fn write_state_writes_and_tree_reads_it() {
         with_sandbox(None, |sandbox| {
             let _sf = seed(sandbox, "gr-test");
@@ -1082,35 +1049,6 @@ mod tests {
             assert!(read_state_json(Some(&sf))
                 .get("parallel_attempts")
                 .is_none());
-        });
-    }
-
-    #[test]
-    fn append_then_read_jsonl_roundtrip() {
-        with_sandbox(None, |sandbox| {
-            let _sf = seed(sandbox, "gr-jl");
-            let d = StateData::open("gr-jl").unwrap();
-            // Write two JSONL lines via Append
-            {
-                let mut blob = d.open_blob("token_usage.jsonl", BlobMode::Append).unwrap();
-                use std::io::Write;
-                let _ = writeln!(blob, "{{\"stage\":\"a\",\"prompt_tokens\":10}}");
-                let _ = writeln!(blob, "{{\"stage\":\"b\",\"completion_tokens\":20}}");
-            }
-            // Read back via Read
-            {
-                let mut blob = d.open_blob("token_usage.jsonl", BlobMode::Read).unwrap();
-                let mut body = String::new();
-                blob.read_to_string(&mut body).unwrap();
-                let lines: Vec<&str> = body.lines().collect();
-                assert_eq!(lines.len(), 2);
-                let v0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-                assert_eq!(v0["stage"], "a");
-                assert_eq!(v0["prompt_tokens"], 10);
-                let v1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-                assert_eq!(v1["stage"], "b");
-                assert_eq!(v1["completion_tokens"], 20);
-            }
         });
     }
 
@@ -1766,12 +1704,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                let mut bytes = Vec::new();
-                forked
-                    .open("definition.json", BlobMode::Read)
-                    .unwrap()
-                    .read_to_end(&mut bytes)
-                    .unwrap();
+                let bytes = forked.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
                 assert_eq!(
                     std::fs::read(store.root_dir().join("definition.json")).unwrap(),
@@ -1789,12 +1722,7 @@ mod tests {
 
                 // The legacy entry point still copies the parent's snapshot.
                 let copied = forked.fork_to_stage(&[], &initial).await.unwrap();
-                let mut bytes = Vec::new();
-                copied
-                    .open("definition.json", BlobMode::Read)
-                    .unwrap()
-                    .read_to_end(&mut bytes)
-                    .unwrap();
+                let bytes = copied.read_blob("definition.json").unwrap();
                 assert_eq!(bytes, replacement);
             });
         });
@@ -1992,6 +1920,16 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl StateStore for StubStore {
+            async fn append_stream(&self, _: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+                Err(StateError::Other("unsupported".into()))
+            }
+            fn read_stream(
+                &self,
+                _: &str,
+                _: std::ops::Range<u64>,
+            ) -> Result<StreamChunk, StateError> {
+                Err(StateError::Other("unsupported".into()))
+            }
             fn cursor_enter(&self, _path: &[String], _frame: Value) -> Result<(), StateError> {
                 unreachable!("checkout stub does not execute stages")
             }
@@ -2026,12 +1964,10 @@ mod tests {
             fn write_state(&self, _data: &Map<String, Value>) -> Result<(), StateError> {
                 unimplemented!()
             }
-            fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
-                assert!(matches!(mode, BlobMode::Read));
-                let bytes = self.1.lock().unwrap().get(name).cloned().ok_or_else(|| {
+            fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
+                self.1.lock().unwrap().get(name).cloned().ok_or_else(|| {
                     StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))
-                })?;
-                Ok(Box::new(std::io::Cursor::new(bytes)))
+                })
             }
             fn exists(&self, name: &str) -> bool {
                 name == "state.json" || self.1.lock().unwrap().contains_key(name)
@@ -2070,6 +2006,19 @@ mod tests {
                 patch_map(&mut self.0.lock().unwrap(), key, entry_id, value);
             }
             fn accumulate_token_usage(&self, _usage: &HashMap<String, i64>) {
+                unimplemented!()
+            }
+            fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
+                unimplemented!()
+            }
+            async fn write_usage_projections(
+                &self,
+                _checkpoint: Option<Vec<u8>>,
+                _jsonl: Vec<u8>,
+                _token_usage: Value,
+                _cost: Option<f64>,
+                _revision: u64,
+            ) -> Result<crate::usage::RunUsage, StateError> {
                 unimplemented!()
             }
             fn write_terminal_state(&self, _exit_code: i32) {
@@ -2189,16 +2138,59 @@ mod native_storage_tests {
     use super::*;
 
     #[test]
-    fn accounting_cleanup_only_removes_owned_random_temps() {
+    fn cancelled_queued_projection_remains_registered_until_it_exits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
+            let state_path = dir.path().join("state.json");
+            std::fs::write(&state_path, b"{}").unwrap();
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let gate = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            started.await.unwrap();
+            let mut write = Box::pin(store.write_usage_projections(
+                Some(b"checkpoint".to_vec()),
+                b"rows".to_vec(),
+                serde_json::json!({"input_tokens": 10}),
+                Some(1.0),
+                1,
+            ));
+            assert!(futures::poll!(write.as_mut()).is_pending());
+            drop(write);
+            let mut drain = Box::pin(store.drain_writers());
+            assert!(futures::poll!(drain.as_mut()).is_pending());
+            release.send(()).unwrap();
+            drain.await;
+            gate.await.unwrap();
+            assert_eq!(std::fs::read(state_path).unwrap(), b"{}");
+            assert!(!dir.path().join("usage_checkpoint.json").exists());
+            assert!(!dir.path().join("token_usage.jsonl").exists());
+        });
+    }
+
+    #[tokio::test]
+    async fn accounting_cleanup_only_removes_owned_random_temps() {
         let dir = tempfile::tempdir().unwrap();
         let unrelated = dir.path().join("notes.0123456789abcdef01234567.tmp");
         std::fs::write(&unrelated, "keep").unwrap();
-        cleanup_accounting_temps(dir.path()).unwrap();
+        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
+        FileSystemStateStore::from_path(dir.path().to_path_buf())
+            .write_usage_projections(None, Vec::new(), serde_json::json!({}), None, 0)
+            .await
+            .unwrap();
         assert!(unrelated.exists());
     }
 
-    #[test]
-    fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
+    #[tokio::test]
+    async fn recovery_cleans_orphan_temps_and_establishes_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state.json");
         std::fs::write(&state, b"{\"cmd\":\"keep\"}").unwrap();
@@ -2212,15 +2204,19 @@ mod native_storage_tests {
         }
         let unrelated = dir.path().join("state.manual.tmp");
         std::fs::write(&unrelated, b"keep").unwrap();
-        persist_native_accounting(&state, None, None).unwrap();
+        usage_journal::recover(std::sync::Arc::new(FileSystemStateStore::from_path(
+            dir.path().to_path_buf(),
+        )))
+        .await
+        .unwrap();
         assert!(unrelated.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
-        let checkpoint: NativeJournal = serde_json::from_slice(
+        let checkpoint: serde_json::Value = serde_json::from_slice(
             &std::fs::read(dir.path().join("usage_checkpoint.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(checkpoint.log_offset, 0);
-        assert!(checkpoint.records.is_empty());
+        assert_eq!(checkpoint["log_offset"], 0);
+        assert_eq!(checkpoint["records"], serde_json::json!([]));
     }
 
     #[test]

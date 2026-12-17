@@ -3,7 +3,7 @@ use gremlins::{
     events::CorrId,
     executor::{gremlin::Gremlin, state::contracts::StateError},
     log_record::LogRecord,
-    GremlinBlobReader,
+    StreamReader,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -99,7 +99,7 @@ impl Reader {
 struct Worker {
     gremlin: Gremlin,
     corr: CorrId,
-    follower: Option<LineFollower<GremlinBlobReader>>,
+    follower: Option<LineFollower<StreamReader>>,
     cancelled: Arc<AtomicBool>,
     cut: Option<u64>,
 }

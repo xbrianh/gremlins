@@ -151,6 +151,7 @@ pub mod parallel;
 pub mod run;
 pub mod run_agent;
 pub mod run_exec;
+pub(crate) mod run_log;
 pub mod socket;
 pub(crate) mod stage_boundary;
 #[cfg(test)]

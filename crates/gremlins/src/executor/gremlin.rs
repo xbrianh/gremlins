@@ -58,7 +58,7 @@ use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
 use crate::executor::state::contracts::{
-    BlobMode, GremlinBlobReader, StateError, StateStore, FINISHED_MARKER, RUN_LOG_BLOB,
+    StateError, StateStore, StreamReader, FINISHED_MARKER, RUN_LOG_BLOB,
 };
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
@@ -353,6 +353,7 @@ pub struct Gremlin {
     pub(crate) native_definition: Option<StaticDefinition>,
     /// Shared with the supervisor so abort cannot drop queued native usage.
     pub(crate) accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
+    pub(crate) run_log: Option<super::run_log::RunLog>,
 }
 
 impl Gremlin {
@@ -375,7 +376,8 @@ impl Gremlin {
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
     pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        super::state::read_usage_records(&self.state.state_dir()).map(UsageLedger::new)
+        super::state::usage_journal::NativeJournal::snapshot(self.state.store_ref())
+            .map(|journal| UsageLedger::new(journal.into_records()))
     }
 
     /// Read active stage invocations without initializing the runtime.
@@ -429,11 +431,16 @@ impl Gremlin {
 
     /// Open the run log (append-only, newline-terminated lines) for reading.
     /// Returns `NotFound` if the run has not logged yet.
-    pub fn open_log(&self) -> Result<GremlinBlobReader, StateError> {
-        self.state
-            .store_handle()
-            .open(RUN_LOG_BLOB, BlobMode::Read)
-            .map(GremlinBlobReader)
+    pub fn open_log(&self) -> Result<StreamReader, StateError> {
+        match StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB) {
+            Err(StateError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !self.state.store_ref().exists("state.json") =>
+            {
+                Err(StateError::Other("run state no longer exists".into()))
+            }
+            result => result,
+        }
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,
@@ -467,16 +474,30 @@ impl Gremlin {
         )
     }
 
+    pub(crate) fn ensure_run_log(&mut self) -> super::run_log::RunLog {
+        self.run_log
+            .get_or_insert_with(|| {
+                super::run_log::RunLog::start(
+                    self.state.store_handle(),
+                    self.id.as_str().to_owned(),
+                    None,
+                )
+            })
+            .clone()
+    }
+
     pub(crate) fn ensure_accounting(
-        &self,
+        &mut self,
     ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::contracts::StateError>
     {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
         }
+        let log = self.ensure_run_log();
         let collector = super::accounting::AccountingCollector::start(
             self.id.as_str(),
             self.state.store_handle(),
+            log,
         )?;
         let _ = self.accounting.set(collector.clone());
         Ok(collector)
@@ -676,6 +697,7 @@ impl Gremlin {
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
             accounting: Default::default(),
+            run_log: None,
             resume_cursor: None,
         })
     }
@@ -705,17 +727,10 @@ impl Gremlin {
             )));
         }
 
-        let bytes = {
-            let mut blob = self
-                .state
-                .open_blob("definition.json", state::contracts::BlobMode::Read)
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            blob.read_to_end(&mut bytes)
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            bytes
-        };
+        let bytes = self
+            .state
+            .read_definition()
+            .map_err(|error| RunError::Message(error.to_string()))?;
 
         let definition = StaticDefinition::from_expanded_bytes(&bytes, Some("cmd/true"), None)
             .map_err(|error| RunError::Message(error.to_string()))?;
@@ -962,9 +977,9 @@ mod tests {
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
 
-    #[test]
-    fn open_log_and_finished_read_the_store() {
-        use std::io::Read;
+    #[tokio::test]
+    async fn open_log_and_finished_read_the_store() {
+        use std::io::{Read, Seek, SeekFrom};
 
         let dir = tempfile::tempdir().unwrap();
         let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
@@ -972,21 +987,29 @@ mod tests {
             None,
             dir.path().to_path_buf(),
         );
+        gremlin.state.write_state(&Map::new()).unwrap();
         assert!(matches!(gremlin.open_log(), Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound));
-        gremlin
+        let mut writer = gremlin
             .state
             .store_handle()
-            .open(RUN_LOG_BLOB, BlobMode::Write)
-            .unwrap()
-            .write_all(b"first\nsecond\n")
+            .append_stream(RUN_LOG_BLOB)
+            .await
             .unwrap();
+        writer.write(b"first\nsecond\n").await.unwrap();
+        writer.flush().await.unwrap();
         let mut reader = gremlin.open_log().unwrap();
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "first\nsecond\n");
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 13);
+        writer.write(b"third\n").await.unwrap();
+        writer.close().await.unwrap();
+        text.clear();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "third\n");
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
-        gremlin.state.write_state(&Map::new()).unwrap();
         assert!(!gremlin.is_finished());
         assert_eq!(gremlin.exit_code(), None);
         gremlin.state.write_terminal_state(17);
@@ -1318,13 +1341,7 @@ mod tests {
     }
 
     fn definition_snapshot(gremlin: &Gremlin) -> Value {
-        serde_json::from_reader(
-            gremlin
-                .state
-                .open_blob("definition.json", BlobMode::Read)
-                .unwrap(),
-        )
-        .unwrap()
+        serde_json::from_slice(&gremlin.state.read_definition().unwrap()).unwrap()
     }
 
     fn assert_definition(gremlin: &Gremlin, name: &str) {

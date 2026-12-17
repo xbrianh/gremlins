@@ -375,7 +375,33 @@ checks, and file copy) through a single trait. There is no separate
 "localized" companion trait — the filesystem-scoped operations are part of
 `StateStore` itself.
 
-**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
+Named blobs are whole values: `read_blob(name)` blocks and returns all bytes,
+with a NotFound I/O error for a missing blob. `publish_blob_if_absent(name, bytes)`
+atomically publishes a complete blob without replacing an existing name; an
+existing name returns false. `delete_blob` removes a blob and `exists` checks
+presence. Stores hand out no file-like blob handles. Definition reads use the
+committed immutable revision rather than the editable `definition.json` file.
+
+Append-only command logs use `StateStore::append_stream(name).await`, which
+returns an owned `StreamWriter`, rather than a synchronous blob writer.
+`write` buffers bytes; `flush` publishes them for `read_stream(name, start..end)`
+byte-range reads, and `close` flushes and releases the writer. Dropping a writer
+keeps flushed bytes and releases the stream after any in-progress flush ends.
+A stream only grows and has one live writer; reopening continues at its end.
+Reads block and return the requested visible bytes plus the full visible length;
+a missing stream is a NotFound I/O error, and a range beyond EOF is empty.
+Filesystem writers hold a nonblocking exclusive flock on the actual log file,
+and every append is tracked by the store's blocking-writer drain.
+
+Exec, bootstrap, fork, clean, and parallel join commands retain their
+`command_logs/` names and treat failure to open a log as nonfatal.
+`run_logged_commands` owns one stream for the header, live output, and footer,
+flushes output as it arrives, then awaits close before returning. This makes
+partial output readable while a command is still running and preserves append
+order across repeated invocations. Runs drain in-flight store writers before
+publishing terminal completion; they must not detach log-writing tasks.
+
+**Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every blob publication has completed and every stream the run started is flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
 
 The store has two consumers with different needs:
 
@@ -1092,7 +1118,9 @@ These are the architectural rules that govern every bus interaction:
 
 4. **All daemon events and logs, at every level, go through the bus.**
    Files such as a run's log and `executor.log` are bus subscribers, not
-   producer-side sinks. Messages belonging to no gremlin use `d:<subsystem>`;
+   producer-side sinks. Run accounting records reach the same single-owner
+   `RunLog` stream through acknowledged durable appends, not a second bus write.
+   Messages belonging to no gremlin use `d:<subsystem>`;
    `executor.log` receives only `d:` daemon-root records, while run logs receive only `r:` events; run-root records are excluded from `executor.log` at every level.
    The CLI/TUI is an explicit exception: its `env_logger` writes to stderr
    (redirected to `tui.log` in the TUI), without installing daemon subscribers.
@@ -1209,16 +1237,48 @@ A producer uses either its captured `EventRoute` or the `log` facade, not both
 for the same record. Existing run log emitters use `info`, except run errors,
 which use `error`.
 
-The run owns a `LogWriter` bus
-subscriber that appends stamped, newline-terminated lines to an ordinary blob,
-identified internally by crate-private `RUN_LOG_BLOB`. `LogRelay` still adds
-child prefixes, and the debug subscriber remains an independent consumer.
-The store has no log-specific API.
+The run owns a cloneable `RunLog` (`executor/run_log.rs`). Its worker lazily
+opens and solely owns the `RUN_LOG_BLOB` append stream when a nonempty batch
+arrives. It batches queued durable appends and nonusage bus display events as
+stamped, newline-terminated records. Display-only batches flush for live readers;
+batches containing durable appends sync once, then acknowledge all their callers
+with the batch result. Usage bus events are skipped: accounting supplies accepted
+records through `durable_append`, avoiding duplicate persistence.
+
+Batch errors are nonsticky: the worker drops the writer and retries opening on
+the next nonempty batch, without replaying the failed batch. It warns once per
+failure streak, resetting warning suppression after a successful nonempty batch.
+A failed batch's durable callers receive that error; close reports final stream
+close failure, not earlier batch errors.
+
+`AccountingCollector` (`executor/accounting.rs`) owns the lazily loaded
+`NativeJournal`, separate from the log worker. It validates and prepares usage
+records, sends accepted bytes through `durable_append`, then projects usage and
+emits committed totals. Its flush barrier drains queued events and checkpoints
+the journal. Only the collector retains the first accounting failure as sticky
+for later barriers; it invalidates its cached journal on failure so subsequent
+work reloads persisted state.
+
+Close is shared and clone-safe: the first caller stops append admission and
+queues shutdown after admitted appends; every caller awaits the same worker
+completion. The worker unsubscribes, drains queued bus events, closes the
+stream, and reports completion. Joining this completion before terminal
+publication preserves the existing shutdown and finished-marker ordering.
+
+On open, an existing unterminated tail is preserved, not truncated. Before
+new records, the worker writes `!\n` to invalidate that tail for recovery.
+The seal shares the batch's flush or sync; it is not synced separately.
+A bare newline could incorrectly commit valid but unterminated JSON usage.
+`LogRelay` still adds child prefixes, and the debug subscriber remains an
+independent consumer. The store has no log-specific API.
 
 Clients construct one `Gremlin::from(id)` per follow and use its typed
 `open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
-store handle or name blobs. `open_log()` returns an owned, generic
-`GremlinBlobReader` exposing only `Read + Seek`. The CLI and
+store handle or name blobs. `open_log()` returns a `StreamReader` implementing
+`Read + Seek` through `StateStore::read_stream`, without a file handle or cached
+bytes. Seeking from the end uses the current visible length. Logs are created
+only when the run first logs; before that, `open_log()` returns `NotFound`.
+Deleting a run makes the next read fail and ends its follow. The CLI and
 `daemon_client::LogFollow` share a byte-only `LineFollower` for tailing and
 incremental reads. The TUI only renders the lines returned by `LogFollow`.
 Missing logs are retried on the next tick; there is no socket fallback or
@@ -1247,7 +1307,7 @@ Global wiring lives in `gremlins::events`
   `LogLine` → `log` forwarder: subscriber output must not feed the logger again.
 - Daemon startup installs the bus logger and wires lossless daemon-root file
   subscribers when the root is available. Those subscribers write daemon files
-  such as `executor.log`; per-run `LogWriter` subscribers remain separate.
+  such as `executor.log`; per-run `RunLog` workers remain separate.
   Bootstrap buffering and CLI/TUI logging follow the exceptions in §9.1.
 - `subscribe_run_backpressured(id, bound)` — a bounded per-run subscription
   for internal consumers, not the viewer-watch forwarding contract.

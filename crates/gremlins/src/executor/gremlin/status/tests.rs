@@ -1,12 +1,10 @@
 use super::*;
 use crate::executor::gremlin::definition_read::{definition_bytes_from_store, DefinitionReadError};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::contracts::BlobMode;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::state::FileSystemStateStore;
 use crate::test_support::Sandbox;
 use serde_json::json;
-use std::io::Write;
 
 fn create(id: &str, extra: Value) -> FileSystemStateStore {
     let mut tree =
@@ -358,11 +356,7 @@ fn definition_bytes_revision_is_authoritative() {
     let gremlin = Gremlin::from("gr-definition").unwrap();
     let committed = br#"{"stages":[]}"#;
     store.initialize_definition(committed).unwrap();
-    store
-        .open("definition.json", BlobMode::Write)
-        .unwrap()
-        .write_all(b"stale")
-        .unwrap();
+    std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), committed);
     assert_eq!(definition_bytes_from_store(&store).unwrap(), committed);
     for revision in [Value::Null, json!(42), json!("missing"), json!("")] {
@@ -395,11 +389,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
     store
         .initialize_definition(&serde_json::to_vec(&saved).unwrap())
         .unwrap();
-    store
-        .open("definition.json", BlobMode::Write)
-        .unwrap()
-        .write_all(b"stale")
-        .unwrap();
+    std::fs::write(store.root_dir().join("definition.json"), b"stale").unwrap();
     let gremlin = Gremlin::from("gr-snapshot").unwrap();
     let before = store.state_tree();
     let mut definition = gremlin.definition_snapshot().unwrap();

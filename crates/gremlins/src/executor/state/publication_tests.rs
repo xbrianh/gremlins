@@ -1,22 +1,64 @@
 use super::fields::patch_map;
 use super::*;
 use crate::executor::state::contracts::{
-    BlobMode, MissingArtifact, StateBlob, StateError, StateStore,
+    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter,
 };
 
 #[path = "publication_boundary_tests.rs"]
 mod boundary;
-use std::io::{Cursor, Read};
+#[path = "stream_tests.rs"]
+mod stream_tests;
 use std::sync::{Barrier, Mutex};
 
 #[derive(Debug, Default)]
 struct MemoryData {
     state: Map<String, Value>,
     blobs: HashMap<String, Vec<u8>>,
+    stream_writers: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct MemoryStore(Arc<Mutex<MemoryData>>);
+
+struct MemoryStreamWriter {
+    store: Arc<Mutex<MemoryData>>,
+    name: String,
+    pending: Vec<u8>,
+}
+
+impl Drop for MemoryStreamWriter {
+    fn drop(&mut self) {
+        self.store.lock().unwrap().stream_writers.remove(&self.name);
+    }
+}
+
+#[async_trait::async_trait]
+impl StreamWriter for MemoryStreamWriter {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        self.pending.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), StateError> {
+        let pending = std::mem::take(&mut self.pending);
+        self.store
+            .lock()
+            .unwrap()
+            .blobs
+            .entry(self.name.clone())
+            .or_default()
+            .extend_from_slice(&pending);
+        Ok(())
+    }
+
+    async fn sync(&mut self) -> Result<(), StateError> {
+        self.flush().await
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<(), StateError> {
+        self.flush().await
+    }
+}
 
 impl MemoryStore {
     fn publish(
@@ -108,20 +150,53 @@ impl StateStore for MemoryStore {
     fn recover_resume(&self) -> Result<bool, String> {
         Ok(false)
     }
-    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError> {
-        if !matches!(mode, BlobMode::Read) {
-            return Err(StateError::Other("read-only test blob".into()));
-        }
-        let bytes = self
-            .0
+    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
+        self.0
             .lock()
             .unwrap()
             .blobs
             .get(name)
             .cloned()
-            .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
-        Ok(Box::new(Cursor::new(bytes)))
+            .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))
     }
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
+        super::filesystem::validate_blob_name(name)?;
+        let mut data = self.0.lock().unwrap();
+        if !data.stream_writers.insert(name.to_owned()) {
+            return Err(StateError::Other("stream already has a live writer".into()));
+        }
+        data.blobs.entry(name.to_owned()).or_default();
+        Ok(Box::new(MemoryStreamWriter {
+            store: self.0.clone(),
+            name: name.to_owned(),
+            pending: Vec::new(),
+        }))
+    }
+
+    fn read_stream(
+        &self,
+        name: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        super::filesystem::validate_blob_name(name)?;
+        let data = self.0.lock().unwrap();
+        let bytes = data
+            .blobs
+            .get(name)
+            .ok_or_else(|| StateError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+        let len = bytes.len() as u64;
+        let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+        let end = usize::try_from(range.end)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let bytes = if start < end {
+            bytes[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(StreamChunk { len, bytes })
+    }
+
     fn exists(&self, name: &str) -> bool {
         self.0.lock().unwrap().blobs.contains_key(name)
     }
@@ -165,6 +240,43 @@ impl StateStore for MemoryStore {
         self.0.lock().unwrap().blobs.remove(name);
         Ok(())
     }
+    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .blobs
+            .get("usage_checkpoint.json")
+            .cloned())
+    }
+    async fn write_usage_projections(
+        &self,
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
+    ) -> Result<crate::usage::RunUsage, StateError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(bytes) = checkpoint {
+            data.blobs.insert("usage_checkpoint.json".into(), bytes);
+        }
+        data.blobs
+            .insert(super::contracts::TOKEN_USAGE_JSONL.into(), jsonl);
+        data.state.insert("token_usage".into(), token_usage);
+        match cost {
+            Some(cost) => {
+                data.state
+                    .insert("total_cost_usd".into(), serde_json::to_value(cost)?);
+            }
+            None => {
+                data.state.remove("total_cost_usd");
+            }
+        }
+        data.state
+            .insert("usage_revision".into(), Value::from(revision));
+        Ok(crate::usage::RunUsage::from_tree(&data.state))
+    }
     fn accumulate_token_usage(&self, _: &HashMap<String, i64>) {}
     fn write_terminal_state(&self, _: i32) {}
     async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
@@ -205,13 +317,7 @@ impl StateStore for MemoryStore {
 }
 
 fn read_definition(state: &StateData) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    state
-        .open_blob("definition.json", BlobMode::Read)
-        .unwrap()
-        .read_to_end(&mut bytes)
-        .unwrap();
-    bytes
+    state.read_definition().unwrap()
 }
 
 struct Registration(String);

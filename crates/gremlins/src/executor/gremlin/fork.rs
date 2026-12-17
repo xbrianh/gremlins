@@ -7,7 +7,6 @@ use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, WorkDir, FORK_TRAN
 use crate::clients::client::{Client, ModelURI};
 use crate::config;
 use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::state::contracts::RUN_LOG_BLOB;
 use crate::executor::state::{self, StateData};
 use crate::executor::{str_field, RunError};
 
@@ -89,9 +88,6 @@ impl Gremlin {
             )
             .await?;
         Self::persist_fork_snapshot(&child_state, child_provider.as_ref(), &child_workdir).await?;
-        child_state
-            .open_blob(RUN_LOG_BLOB, state::contracts::BlobMode::Write)
-            .map_err(|e| RunError::Message(format!("failed to create child log: {e}")))?;
 
         log::debug!(
             "fork: child {child_id} ready (provider={}, model={} — shares client with parent {parent_id})",
@@ -127,6 +123,7 @@ impl Gremlin {
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             native_definition: None,
             accounting: Default::default(),
+            run_log: None,
             resume_cursor: None,
         })
     }

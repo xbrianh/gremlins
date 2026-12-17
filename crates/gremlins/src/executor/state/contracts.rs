@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,42 +70,84 @@ pub enum Collision {
 }
 
 // ---------------------------------------------------------------------------
-// StateBlob / BlobMode
+// Stream readers and writers
 // ---------------------------------------------------------------------------
 
-/// A general handle for named state-directory files.
-pub trait StateBlob: std::io::Read + std::io::Write + std::io::Seek + Send {}
-impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> StateBlob for T {}
+/// An uncached, seekable reader of a named stream's visible bytes.
+pub struct StreamReader {
+    store: Arc<dyn StateStore>,
+    name: String,
+    position: u64,
+}
 
-/// An owned, read-only handle to a generic state blob.
-///
-/// Dropping the reader closes the underlying handle.
-pub struct GremlinBlobReader(pub(crate) Box<dyn StateBlob>);
+impl StreamReader {
+    pub fn new(store: Arc<dyn StateStore>, name: impl Into<String>) -> Result<Self, StateError> {
+        let name = name.into();
+        store.read_stream(&name, 0..0)?;
+        Ok(Self {
+            store,
+            name,
+            position: 0,
+        })
+    }
 
-impl std::io::Read for GremlinBlobReader {
+    fn chunk(&self, range: Range<u64>) -> std::io::Result<StreamChunk> {
+        self.store
+            .read_stream(&self.name, range)
+            .map_err(|error| match error {
+                StateError::Io(error) => error,
+                error => std::io::Error::other(error),
+            })
+    }
+}
+
+impl std::io::Read for StreamReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+        let end = self.position.saturating_add(buf.len() as u64);
+        let chunk = self.chunk(self.position..end)?;
+        let len = chunk.bytes.len();
+        buf[..len].copy_from_slice(&chunk.bytes);
+        self.position += len as u64;
+        Ok(len)
     }
 }
 
-impl std::io::Seek for GremlinBlobReader {
+impl std::io::Seek for StreamReader {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(pos)
+        use std::io::{Error, ErrorKind, SeekFrom};
+        let position = match pos {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.chunk(0..0)?.len.checked_add_signed(offset),
+        };
+        self.position =
+            position.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid stream seek"))?;
+        Ok(self.position)
     }
 }
 
-/// How to open a named blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlobMode {
-    /// Open an existing file for reading only. Fails if absent.
-    Read,
-    /// Open an existing file for reading and writing. Fails if absent.
-    #[allow(dead_code)]
-    ReadWrite,
-    /// Create or truncate for writing.
-    Write,
-    /// Create or append.
-    Append,
+/// A stream only grows and has one writer at a time. `write` may only buffer;
+/// `flush` returns once all bytes written so far are visible to readers. `close`
+/// flushes, then gives up the stream. `sync` flushes and makes all prior bytes
+/// durable across power failure (including the directory entry on first sync).
+/// Memory stores treat `sync` as `flush`. Neither `flush` nor `close` promises
+/// durability. Dropping keeps flushed bytes and gives up the stream when any
+/// in-progress flush or sync ends. After a write, flush, or sync fails, every
+/// later call on that writer fails.
+#[async_trait::async_trait]
+pub trait StreamWriter: Send {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError>;
+    async fn flush(&mut self) -> Result<(), StateError>;
+    async fn sync(&mut self) -> Result<(), StateError>;
+    async fn close(self: Box<Self>) -> Result<(), StateError>;
+}
+
+/// A bounded byte range. Offsets are byte offsets, not character positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamChunk {
+    pub bytes: Vec<u8>,
+    /// Full visible stream length, independent of the requested range.
+    pub len: u64,
 }
 
 /// Name of the append-only JSONL file that records per-stage token usage.
@@ -165,6 +208,15 @@ pub struct Checkout {
 pub trait StateStore: Send + Sync + Debug {
     /// Wait for blocking writes whose calling tasks may already have been aborted.
     async fn drain_writers(&self) {}
+
+    /// Open at the end, creating the stream if missing. Reopening is normal.
+    /// Opening a stream with a live writer is an error.
+    async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError>;
+
+    /// Block to read the bytes currently visible in a half-open range and the
+    /// full visible stream length. Missing streams return an Io error of kind
+    /// NotFound. Ranges past EOF and empty ranges return empty bytes.
+    fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
 
     // --- state.json ---
 
@@ -263,12 +315,8 @@ pub trait StateStore: Send + Sync + Debug {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err("invalid definition revision ID".into());
         }
-        let mut blob = self
-            .open(&format!("definition-revisions/{id}.json"), BlobMode::Read)
-            .map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut blob, &mut bytes).map_err(|e| e.to_string())?;
-        Ok(bytes)
+        self.read_blob(&format!("definition-revisions/{id}.json"))
+            .map_err(|e| e.to_string())
     }
 
     /// Remove the terminal marker through the selected backend.
@@ -281,9 +329,9 @@ pub trait StateStore: Send + Sync + Debug {
         Err("resume recovery is unsupported by this state store".into())
     }
 
-    /// Open a named blob in the state directory. Creates parent directories
-    /// as needed. The returned handle supports Read + Write + Seek.
-    fn open(&self, name: &str, mode: BlobMode) -> Result<Box<dyn StateBlob>, StateError>;
+    /// Block and read a whole blob without mutating the store.
+    /// A missing blob is an `Io` error of kind `NotFound`.
+    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
     /// Check whether a named blob exists without creating it.
     fn exists(&self, name: &str) -> bool;
@@ -335,35 +383,18 @@ pub trait StateStore: Send + Sync + Debug {
 
     fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
 
-    /// Reject unsupported explicit native execution before dispatch.
-    fn validate_native_accounting(&self) -> Result<(), StateError> {
-        Err(StateError::Other(
-            "native accounting unsupported by this store".into(),
-        ))
-    }
+    /// Read the usage checkpoint, returning None only when it is absent.
+    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;
 
-    /// Recovery is harmless for legacy/custom stores with no native journal.
-    fn recover_native_accounting(&self) -> Result<(), StateError> {
-        Ok(())
-    }
-
-    /// Persist the originating dispatch line and return the projected usage under lock.
-    fn native_accounting_event(
+    /// Serialize projection writes with state mutations, checkpoint first when supplied.
+    async fn write_usage_projections(
         &self,
-        _record: &crate::usage_record::UsageRecord,
-        _line: &[u8],
-    ) -> Result<crate::usage::RunUsage, StateError> {
-        Err(StateError::Other(
-            "native accounting event persistence unsupported by this store".into(),
-        ))
-    }
-
-    /// Append one pre-serialized stage row, serialized with native projections.
-    fn append_stage_usage(&self, row: &str) -> Result<(), StateError> {
-        use std::io::Write;
-        writeln!(self.open(TOKEN_USAGE_JSONL, BlobMode::Append)?, "{row}")?;
-        Ok(())
-    }
+        checkpoint: Option<Vec<u8>>,
+        jsonl: Vec<u8>,
+        token_usage: Value,
+        cost: Option<f64>,
+        revision: u64,
+    ) -> Result<crate::usage::RunUsage, StateError>;
 
     /// Create the `finished` marker and patch terminal fields.
     fn write_terminal_state(&self, exit_code: i32);

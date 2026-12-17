@@ -208,12 +208,10 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
         ))
         .unwrap();
     // Attach the same writer used by a supervised parent, not a test substitute.
-    let (_interactive, writer, subscription) =
-        supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
+    let (_interactive, writer) = supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
     run(&stage, &mut gremlin).await.unwrap();
     run(&stage, &mut gremlin).await.unwrap();
-    drop(subscription);
-    writer.close().await;
+    writer.close().await.unwrap();
 
     let emitted = crate::test_support::within(5, "native child usage dispatch", async {
         loop {

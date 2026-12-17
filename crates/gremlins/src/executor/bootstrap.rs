@@ -12,7 +12,7 @@ use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, ProcError};
 use crate::core::text::{truncate, truncate_tail};
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::contracts::BlobMode;
+use crate::executor::state::contracts::StreamWriter;
 use crate::executor::RunError;
 use crate::schemas::bootstrap::substitute_bootstrap_vars;
 
@@ -34,7 +34,7 @@ pub async fn run_bootstrap(
     cmds: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    log_writer: Option<Box<dyn std::io::Write + Send>>,
+    log_writer: Option<Box<dyn StreamWriter>>,
 ) -> Result<(), RunError> {
     let cmds: Vec<String> = cmds
         .iter()
@@ -276,9 +276,10 @@ pub async fn run_definition_bootstrap(
         if !shell_cmds.is_empty() {
             let log_writer = gremlin
                 .state
-                .open_blob("command_logs/bootstrap.log", BlobMode::Append)
-                .ok()
-                .map(|b| b as Box<dyn std::io::Write + Send>);
+                .store_ref()
+                .append_stream("command_logs/bootstrap.log")
+                .await
+                .ok();
             run_bootstrap(&shell_cmds, &cwd, &env, log_writer).await?;
         }
     }
@@ -286,9 +287,10 @@ pub async fn run_definition_bootstrap(
     if !bootstrap.cmds.is_empty() {
         let log_writer = gremlin
             .state
-            .open_blob("command_logs/bootstrap.log", BlobMode::Append)
-            .ok()
-            .map(|b| b as Box<dyn std::io::Write + Send>);
+            .store_ref()
+            .append_stream("command_logs/bootstrap.log")
+            .await
+            .ok();
         run_bootstrap(&bootstrap.cmds, &cwd, &env, log_writer).await?;
     }
 
