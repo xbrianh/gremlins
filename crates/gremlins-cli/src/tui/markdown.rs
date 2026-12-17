@@ -6,8 +6,8 @@
 //! inline events (strong, emphasis, code, strikethrough, link, image) map
 //! to spans. Fenced code blocks get syntect syntax highlighting when the
 //! language is recognized; otherwise they fall back to a monochrome
-//! background/foreground style. Indented code blocks always use the
-//! monochrome style.
+//! foreground style. Indented code blocks always use the monochrome
+//! style. Block code inherits the terminal background.
 //!
 //! The renderer emits logical lines only — wrapping remains ratatui's job
 //! at render time.
@@ -30,9 +30,9 @@ const OPTIONS: Options = Options::ENABLE_TABLES
 
 /// Render `markdown` into styled lines using `base` as the default style.
 ///
-/// `rule_width` is the display width available for full-width rules (the
-/// thematic break and code-block borders). Callers pass the transcript's
-/// content width (usually `width - 1` for the one-cell margin).
+/// `rule_width` is the display width available for thematic breaks.
+/// Callers pass the transcript's content width (usually `width - 1` for
+/// the one-cell margin).
 pub fn render(markdown: &str, base: Style, rule_width: u16) -> Vec<Line<'static>> {
     render_with(markdown, base, rule_width, false)
 }
@@ -81,7 +81,7 @@ fn render_with(
 
 struct Renderer {
     base: Style,
-    /// Display width for full-width rules (thematic break, code borders).
+    /// Display width for thematic breaks.
     rule_width: u16,
     /// Whether `SoftBreak` events are hard line breaks rather than a space.
     /// The prompt renderer opts in so a user's literal newlines survive.
@@ -118,8 +118,7 @@ enum BlockKind {
 
 /// State for a code block currently being buffered.
 struct CodeBlock {
-    /// Whether this is a fenced block (vs. indented). Fenced blocks get
-    /// top/bottom borders; indented blocks keep their plain look.
+    /// Fenced blocks get a gutter; indented blocks keep their plain look.
     is_fenced: bool,
     /// The fenced language identifier, if any. `None` for indented blocks
     /// and unlabeled fences.
@@ -585,42 +584,21 @@ impl Renderer {
         // or the previous block was also a code block.
         self.blank_line_before_block(BlockKind::CodeBlock);
 
-        let indent = if is_fenced { " " } else { "" };
-
-        // Compute border width to hug the longest content line.
-        let fence_width = if is_fenced {
-            let max_content = block_lines
-                .iter()
-                .map(|line| format!("{indent}{line}").width())
-                .max()
-                .unwrap_or(0);
-            max_content.min(self.rule_width as usize) as u16
-        } else {
-            0
-        };
-
-        if is_fenced {
-            // Top border: brass groove with corner caps.
-            self.lines.push(motif::groove_rule(fence_width, ("◤", "◥")));
-        }
-
         let mut highlighted = highlighted.into_iter().flatten();
         for line in &block_lines {
-            let spans: Vec<Span<'static>> = highlighted.next().unwrap_or_else(|| {
-                vec![Span::styled(
-                    format!("{indent}{line}"),
-                    self.base
-                        .bg(DEFAULT_THEME.code_bg)
-                        .fg(DEFAULT_THEME.code_fg),
-                )]
-            });
+            let mut spans = Vec::new();
+            if is_fenced {
+                spans.push(Span::styled(
+                    "│ ",
+                    Style::default().fg(DEFAULT_THEME.subtle),
+                ));
+            }
+            spans.extend(highlighted.next().unwrap_or_else(|| {
+                let mut style = self.base.fg(DEFAULT_THEME.code_fg);
+                style.bg = None;
+                vec![Span::styled(line.clone(), style)]
+            }));
             self.lines.push(Line::from(spans));
-        }
-
-        if is_fenced {
-            // Bottom border: brass groove with corner caps and a lower bar.
-            self.lines
-                .push(motif::groove_rule_with_fill(fence_width, ("◣", "◢"), "▁"));
         }
 
         self.last_block = Some(BlockKind::CodeBlock);
@@ -705,17 +683,10 @@ fn highlight_lines(language: &Option<String>, lines: &[String]) -> Option<Vec<Ve
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
         let ranges = highlighter.highlight_line(line, syntax_set).ok()?;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(ranges.len() + 1);
-        spans.push(Span::styled(
-            " ",
-            Style::default().bg(DEFAULT_THEME.code_bg),
-        ));
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(ranges.len());
         for (style, text) in ranges {
             let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-            spans.push(Span::styled(
-                text.to_string(),
-                Style::default().fg(fg).bg(DEFAULT_THEME.code_bg),
-            ));
+            spans.push(Span::styled(text.to_string(), Style::default().fg(fg)));
         }
         out.push(spans);
     }
@@ -771,16 +742,6 @@ mod tests {
         lines.iter().map(|l| l.to_string()).collect()
     }
 
-    /// Top groove border at `width` (for code-block test expectations).
-    fn groove_top(width: u16) -> String {
-        motif::groove_rule(width, ("◤", "◥")).to_string()
-    }
-
-    /// Bottom groove border at `width`.
-    fn groove_bottom(width: u16) -> String {
-        motif::groove_rule_with_fill(width, ("◣", "◢"), "▁").to_string()
-    }
-
     #[test]
     fn renders_plain_paragraph() {
         let lines = render_default("hello world");
@@ -796,10 +757,7 @@ mod tests {
     #[test]
     fn render_preserving_breaks_still_parses_fenced_blocks_as_one_unit() {
         let lines = render_preserving_breaks("```\nlet x = 1;\n```", Style::default(), 40);
-        assert_eq!(
-            text_of(&lines),
-            vec![groove_top(11), " let x = 1;".to_string(), groove_bottom(11)]
-        );
+        assert_eq!(text_of(&lines), vec!["│ let x = 1;"]);
     }
 
     #[test]
@@ -821,26 +779,11 @@ mod tests {
     #[test]
     fn renders_fenced_code_block() {
         let lines = render_default("```\nlet x = 1;\n```");
-        // Unlabeled fence: monochrome block with borders.
         let text = text_of(&lines);
-        assert_eq!(
-            text,
-            vec![groove_top(11), " let x = 1;".to_string(), groove_bottom(11),]
-        );
-        assert!(lines[1].spans[0].style.bg.is_some());
-    }
-
-    #[test]
-    fn fenced_code_block_long_line_caps_border_at_rule_width() {
-        // Content wider than the 40-char rule width: indent + 42 'x's = 43 wide.
-        let long = "x".repeat(42);
-        let markdown = format!("```\n{long}\n```");
-        let lines = render_default(&markdown);
-        let text = text_of(&lines);
-        assert_eq!(
-            text,
-            vec![groove_top(40), format!(" {long}"), groove_bottom(40)]
-        );
+        assert_eq!(text, vec!["│ let x = 1;"]);
+        assert_eq!(lines[0].spans[0].style.fg, Some(DEFAULT_THEME.subtle));
+        assert_eq!(lines[0].spans[1].style.fg, Some(DEFAULT_THEME.code_fg));
+        assert!(lines[0].spans.iter().all(|span| span.style.bg.is_none()));
     }
 
     #[test]
@@ -886,18 +829,38 @@ mod tests {
 
     #[test]
     fn code_block_preserves_blank_lines() {
-        let lines = render_default("```\na\n\nb\n```");
-        let text = text_of(&lines);
-        assert_eq!(
-            text,
-            vec![
-                groove_top(2),
-                " a".to_string(),
-                " ".to_string(),
-                " b".to_string(),
-                groove_bottom(2),
-            ]
-        );
+        for render in [render, render_preserving_breaks] {
+            for language in ["rust", ""] {
+                let markdown =
+                    format!("before\n\n```{language}\n    let x = 1;\n\nx\n```\n\nafter");
+                let lines = render(&markdown, Style::default().bg(Color::Blue), 8);
+                assert_eq!(
+                    text_of(&lines),
+                    vec!["before", "", "│     let x = 1;", "│ ", "│ x", "", "after"]
+                );
+                for line in &lines[2..5] {
+                    assert_eq!(line.spans[0].content, "│ ");
+                    assert_eq!(line.spans[0].style.fg, Some(DEFAULT_THEME.subtle));
+                    assert!(line.spans.iter().all(|span| span.style.bg.is_none()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indented_code_uses_plain_foreground_without_a_gutter() {
+        for render in [render, render_preserving_breaks] {
+            let lines = render(
+                "    first\n\n      second\n",
+                Style::default().bg(Color::Blue),
+                8,
+            );
+            assert_eq!(text_of(&lines), vec!["first", "", "  second"]);
+            for span in lines.iter().flat_map(|line| &line.spans) {
+                assert_eq!(span.style.fg, Some(DEFAULT_THEME.code_fg));
+                assert_eq!(span.style.bg, None);
+            }
+        }
     }
 
     #[test]
@@ -947,49 +910,32 @@ mod tests {
     #[test]
     fn fenced_code_block_gets_blank_line_before_unless_first() {
         let lines = render_default("para\n\n```\ncode\n```");
-        assert_eq!(
-            text_of(&lines),
-            vec![
-                "para".to_string(),
-                "".to_string(),
-                groove_top(5),
-                " code".to_string(),
-                groove_bottom(5)
-            ]
-        );
+        assert_eq!(text_of(&lines), vec!["para", "", "│ code"]);
     }
 
     #[test]
     fn unknown_language_falls_back_to_monochrome() {
         let lines = render_default("```no-such-lang\nlet x = 1;\n```");
         let text = text_of(&lines);
-        assert_eq!(
-            text,
-            vec![groove_top(11), " let x = 1;".to_string(), groove_bottom(11)]
-        );
-        assert!(lines[1].spans[0].style.bg.is_some());
+        assert_eq!(text, vec!["│ let x = 1;"]);
+        assert_eq!(lines[0].spans[1].style.fg, Some(DEFAULT_THEME.code_fg));
+        assert!(lines[0].spans.iter().all(|span| span.style.bg.is_none()));
     }
 
     #[test]
-    fn rust_code_block_is_highlighted_with_code_bg() {
+    fn rust_code_block_has_distinct_syntax_foregrounds_after_gutter() {
         let lines = render_default("```rust\nfn main() {}\n```");
         let text = text_of(&lines);
-        assert_eq!(
-            text,
-            vec![
-                groove_top(13),
-                " fn main() {}".to_string(),
-                groove_bottom(13)
-            ]
-        );
-        // The code line is highlighted into multiple token spans, each with
-        // the code background.
-        let code_line = &lines[1];
-        assert!(code_line.spans.len() > 1, "{code_line:?}");
-        assert!(code_line
-            .spans
+        assert_eq!(text, vec!["│ fn main() {}"]);
+        let code_line = &lines[0];
+        assert_eq!(code_line.spans[0].content, "│ ");
+        assert_eq!(code_line.spans[0].style.fg, Some(DEFAULT_THEME.subtle));
+        let colors: std::collections::HashSet<_> = code_line.spans[1..]
             .iter()
-            .all(|s| s.style.bg == Some(DEFAULT_THEME.code_bg)));
+            .filter_map(|span| span.style.fg)
+            .collect();
+        assert!(colors.len() > 1, "{code_line:?}");
+        assert!(code_line.spans.iter().all(|span| span.style.bg.is_none()));
     }
 
     #[test]
@@ -1020,15 +966,8 @@ mod tests {
         // `rust,ignore` should resolve to `rust`, not fall back to mono.
         let lines = render_default("```rust,ignore\nfn main() {}\n```");
         let text = text_of(&lines);
-        assert_eq!(
-            text,
-            vec![
-                groove_top(13),
-                " fn main() {}".to_string(),
-                groove_bottom(13)
-            ]
-        );
-        let code_line = &lines[1];
+        assert_eq!(text, vec!["│ fn main() {}"]);
+        let code_line = &lines[0];
         assert!(
             code_line.spans.len() > 1,
             "comma-annotated rust fence should be highlighted: {code_line:?}"

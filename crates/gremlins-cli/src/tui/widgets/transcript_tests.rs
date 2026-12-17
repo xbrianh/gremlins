@@ -138,8 +138,6 @@ fn reconcile_response_cases() {
 
 #[test]
 fn submit_prompt_cases() {
-    let top = motif::groove_rule(11, ("◤", "◥")).to_string();
-    let bottom = motif::groove_rule_with_fill(11, ("◣", "◢"), "▁").to_string();
     for (name, prompt, expected, pinned, single) in [
         (
             "pins_turn_and_renders_markdown",
@@ -170,12 +168,12 @@ fn submit_prompt_cases() {
             false,
         ),
         (
-            "renders_fenced_code_block_as_one_bordered_block",
-            "```\nlet x = 1;\n```",
+            "renders_fenced_code_with_a_gutter",
+            "```\nlet x = 1;\n\nlet y = 2;\n```",
             vec![
-                format!("▍» {top}"),
-                "    let x = 1;".into(),
-                format!("   {bottom}"),
+                "▍» │ let x = 1;".into(),
+                "   │ ".into(),
+                "   │ let y = 2;".into(),
             ],
             false,
             false,

@@ -141,39 +141,6 @@ pub fn streamline_rule_brass(width: u16) -> Line<'static> {
     )
 }
 
-/// A brass groove rule for code-block edges, with corner caps.
-///
-/// The result is always exactly `width` cells wide: when the caps alone
-/// exceed `width`, the caps are truncated (left cap first, then right) so
-/// the rule never overflows its area.
-pub fn groove_rule(width: u16, caps: (&str, &str)) -> Line<'static> {
-    groove_rule_with_fill(width, caps, "▔")
-}
-
-/// A brass groove rule with a custom fill glyph (e.g. `▁` for a lower bar).
-pub fn groove_rule_with_fill(width: u16, caps: (&str, &str), fill_glyph: &str) -> Line<'static> {
-    let w = width as usize;
-    if w == 0 {
-        return Line::from("");
-    }
-    let (left, right) = caps;
-    let lw = left.chars().count();
-    let rw = right.chars().count();
-    let inner = if w >= lw + rw {
-        fill(fill_glyph, (w - lw - rw) as u16)
-    } else {
-        String::new()
-    };
-    let body = format!("{left}{inner}{right}");
-    // Truncate to exactly `w` cells on a char boundary (caps are single-width
-    // but may be multi-byte, so rebuild char-by-char).
-    let body: String = body.chars().take(w).collect();
-    Line::from(Span::styled(
-        body,
-        Style::default().fg(DEFAULT_THEME.code_border),
-    ))
-}
-
 /// The full startup banner: the seven-line spire plus the tagline.
 pub fn banner() -> Vec<Line<'static>> {
     let mut lines = spire_banner();
@@ -229,15 +196,6 @@ mod tests {
         let s = line.to_string();
         assert_eq!(s.chars().count(), 9);
         assert_eq!(s.chars().nth(4), Some('◆'));
-    }
-
-    #[test]
-    fn groove_rule_has_corner_caps() {
-        let line = groove_rule(8, ("◤", "◥"));
-        let s = line.to_string();
-        assert!(s.starts_with('◤'));
-        assert!(s.ends_with('◥'));
-        assert_eq!(s.chars().count(), 8);
     }
 
     #[test]

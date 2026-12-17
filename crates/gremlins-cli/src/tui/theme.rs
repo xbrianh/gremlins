@@ -13,13 +13,11 @@ pub struct Theme {
     pub text: Color,
     /// Dim secondary text (reasoning, tool events, stage/definition, etc.).
     pub subtle: Color,
-    /// Code-block background (monochrome fallback and syntect tokens).
-    pub code_bg: Color,
     /// Monochrome code-block foreground.
     pub code_fg: Color,
     /// Inline-code foreground (bright ivory).
     pub code_inline_fg: Color,
-    /// Code-block top/bottom rule line.
+    /// Shared brass decoration (table rules, banner, and info bar).
     pub code_border: Color,
     /// H1/H2 headings.
     pub heading_primary: Color,
@@ -67,7 +65,6 @@ pub struct Theme {
 pub const DEFAULT_THEME: Theme = Theme {
     text: Color::Rgb(224, 224, 228),
     subtle: Color::Rgb(122, 122, 130),
-    code_bg: Color::Rgb(26, 22, 16),
     code_fg: Color::Rgb(232, 214, 168),
     code_inline_fg: Color::Rgb(245, 224, 170),
     code_border: Color::Rgb(181, 137, 0),
