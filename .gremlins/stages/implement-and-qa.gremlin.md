@@ -14,7 +14,6 @@ artifact names consumed by downstream stages.
 # @sequence implement-until-approved
 
 ```config
-# implement
 max-iterations: 11
 skip-if-exists: artifact://{loop_iter}/implementation-approved
 ```
@@ -93,14 +92,12 @@ case "$(head -n 1 "{verdict}")" in COMPLETE) touch "{approved}" ;; RETRY) tail -
 # @use check-and-fix
 
 ```config
-# verify implementation
 options.cmds[]: {{options.verify_cmds}}
 ```
 
 # @exec compute-diff
 
 ```config
-# compute diff
 inputs.diff_base: content("{{options.diff_base}}")
 outputs.diff: artifact://{{options.artifact_ns}}diff.txt
 ```
@@ -247,7 +244,6 @@ or cargo-modules commands. Reading relevant source files is allowed.**
 # @agent address
 
 ```config
-# address review feedback
 inputs.plan: content("artifact://{{options.artifact_ns}}plan.md")
 inputs.diff: content("artifact://{{options.artifact_ns}}diff.txt")
 inputs.review_one: content("artifact://{{options.artifact_ns}}review-one.md")
@@ -304,7 +300,6 @@ After addressing the findings, write a concise summary of every fix made to `{ad
 # @use check-and-fix
 
 ```config
-# verify address fixes
 options.cmds[]: {{options.verify_cmds}}
 ```
 

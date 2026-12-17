@@ -65,7 +65,6 @@ export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 # @exec verify-chunk-format
 
 ```config
-# verify the chunk: format, then check + test with fix loop
 timeout: 300
 ```
 
@@ -136,9 +135,7 @@ git diff {base_sha}..HEAD > "{diff}"
 
 # @parallel reviews
 
-```config
-# parallel reviews: two semantic + one structural
-```
+Two semantic reviews and one structural review.
 
 ```fork
 git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
@@ -294,7 +291,6 @@ or cargo-modules commands. Reading relevant source files is allowed.**
 # @agent address
 
 ```config
-# address review feedback
 inputs.diff: content("artifact://diff.txt")
 inputs.review_one: content("artifact://review-one.md")
 inputs.review_two: content("artifact://review-two.md")
@@ -339,7 +335,6 @@ After addressing the findings, write a concise summary of every fix made to `{ad
 # @exec verify-address-format
 
 ```config
-# verify the address fixes
 timeout: 300
 ```
 
@@ -399,7 +394,6 @@ git diff --cached --quiet || git commit -m "fix checks"
 # @agent commit-message
 
 ```config
-# commit message for the squash land
 inputs.diff: content("artifact://diff.txt")
 inputs.address_summary: content("artifact://address-summary.md")
 outputs.commit_message: artifact://commit_message.txt
