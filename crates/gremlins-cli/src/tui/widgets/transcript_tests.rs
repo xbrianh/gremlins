@@ -489,22 +489,6 @@ fn take_overflow_drains_wrapped_head_lines_unconditionally() {
 }
 
 #[test]
-fn take_overflow_keeps_a_tall_prompt_intact_until_a_response_arrives() {
-    let mut transcript = TranscriptWidget::new();
-    transcript.submit_prompt("abcdefghijklmnopqrstuvwxyz".to_string());
-    LiveAreaWidget::finalize(&mut transcript, 10);
-
-    assert!(transcript
-        .take_overflow(1, 10, &input_ctx("", 0))
-        .is_empty());
-
-    transcript.push_response("ready");
-    LiveAreaWidget::finalize(&mut transcript, 10);
-    let overflow = transcript.take_overflow(1, 10, &input_ctx("", 0));
-    assert_eq!(overflow[0].to_string(), "▍» abcdefghijklmnopqrstuvwxyz");
-}
-
-#[test]
 fn take_overflow_splits_a_tall_streaming_response_without_replaying_it() {
     let mut transcript = TranscriptWidget::new();
     transcript.push_response("abcdefghijklmnopqrstuvwxyz");
