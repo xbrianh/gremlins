@@ -1267,8 +1267,11 @@ independent consumer. The store has no log-specific API.
 
 Clients construct one `Gremlin::from(id)` per follow and use its typed
 `open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
-store handle or name blobs. `open_log()` returns an owned, generic
-`GremlinBlobReader` exposing only `Read + Seek`. The CLI and
+store handle or name blobs. `open_log()` returns a `StreamReader` implementing
+`Read + Seek` through `StateStore::read_stream`, without a file handle or cached
+bytes. Seeking from the end uses the current visible length. Logs are created
+only when the run first logs; before that, `open_log()` returns `NotFound`.
+Deleting a run makes the next read fail and ends its follow. The CLI and
 `daemon_client::LogFollow` share a byte-only `LineFollower` for tailing and
 incremental reads. The TUI only renders the lines returned by `LogFollow`.
 Missing logs are retried on the next tick; there is no socket fallback or

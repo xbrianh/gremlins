@@ -77,20 +77,56 @@ pub enum Collision {
 pub trait StateBlob: std::io::Read + std::io::Write + std::io::Seek + Send {}
 impl<T: std::io::Read + std::io::Write + std::io::Seek + Send> StateBlob for T {}
 
-/// An owned, read-only handle to a generic state blob.
-///
-/// Dropping the reader closes the underlying handle.
-pub struct GremlinBlobReader(pub(crate) Box<dyn StateBlob>);
+/// An uncached, seekable reader of a named stream's visible bytes.
+pub struct StreamReader {
+    store: Arc<dyn StateStore>,
+    name: String,
+    position: u64,
+}
 
-impl std::io::Read for GremlinBlobReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+impl StreamReader {
+    pub fn new(store: Arc<dyn StateStore>, name: impl Into<String>) -> Result<Self, StateError> {
+        let name = name.into();
+        store.read_stream(&name, 0..0)?;
+        Ok(Self {
+            store,
+            name,
+            position: 0,
+        })
+    }
+
+    fn chunk(&self, range: Range<u64>) -> std::io::Result<StreamChunk> {
+        self.store
+            .read_stream(&self.name, range)
+            .map_err(|error| match error {
+                StateError::Io(error) => error,
+                error => std::io::Error::other(error),
+            })
     }
 }
 
-impl std::io::Seek for GremlinBlobReader {
+impl std::io::Read for StreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let end = self.position.saturating_add(buf.len() as u64);
+        let chunk = self.chunk(self.position..end)?;
+        let len = chunk.bytes.len();
+        buf[..len].copy_from_slice(&chunk.bytes);
+        self.position += len as u64;
+        Ok(len)
+    }
+}
+
+impl std::io::Seek for StreamReader {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(pos)
+        use std::io::{Error, ErrorKind, SeekFrom};
+        let position = match pos {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.chunk(0..0)?.len.checked_add_signed(offset),
+        };
+        self.position =
+            position.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid stream seek"))?;
+        Ok(self.position)
     }
 }
 

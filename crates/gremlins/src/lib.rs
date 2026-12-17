@@ -10,7 +10,7 @@ pub mod definition;
 pub mod events;
 pub mod executor;
 pub(crate) mod interpolation;
-pub use executor::state::contracts::GremlinBlobReader;
+pub use executor::state::contracts::StreamReader;
 pub use gremlins_landscape as landscape;
 pub use gremlins_magic_bus as magic_bus;
 pub mod log_record;

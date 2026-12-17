@@ -1,7 +1,7 @@
-use super::{LineFollower, ReadNew};
+use super::LineFollower;
 use gremlins::events::CorrId;
 use gremlins::executor::{gremlin::Gremlin, state::contracts::StateError};
-use gremlins::{log_record::LogRecord, GremlinBlobReader};
+use gremlins::{log_record::LogRecord, StreamReader};
 use std::{
     collections::VecDeque,
     io,
@@ -108,7 +108,7 @@ pub struct Tick {
 /// Owns one attempt's log reader. Consumers render lines and terminal status.
 pub struct LogFollow {
     gremlin: Gremlin,
-    follower: Option<LineFollower<GremlinBlobReader>>,
+    follower: Option<LineFollower<StreamReader>>,
     ended: bool,
     tail: Option<usize>,
     format: Format,
@@ -530,19 +530,12 @@ impl LogFollow {
         let result = if let Some(follower) = &mut self.follower {
             follower
                 .read_new()
-                .map(|read| match read {
-                    ReadNew::Lines(lines) => {
-                        let mut rendered = Vec::new();
-                        for line in lines {
-                            self.emit(&line, |line| rendered.push(line));
-                        }
-                        rendered
+                .map(|lines| {
+                    let mut rendered = Vec::new();
+                    for line in lines {
+                        self.emit(&line, |line| rendered.push(line));
                     }
-                    ReadNew::Truncated if self.format == Format::Json => {
-                        eprintln!("[log truncated; restarting]");
-                        Vec::new()
-                    }
-                    ReadNew::Truncated => vec!["[log truncated; restarting]".into()],
+                    rendered
                 })
                 .map_err(|error| error.to_string())
         } else {
@@ -910,14 +903,6 @@ mod tests {
             let appended = json_follow.tick().lines;
             assert_eq!(appended.len(), 1);
             assert!(LogRecord::decode(&appended[0]).is_ok());
-            fs::write(dir.join("log"), "").unwrap();
-            assert_eq!(follow.tick().lines, vec!["[log truncated; restarting]"]);
-            assert!(json_follow.tick().lines.is_empty());
-            writeln!(writer, "{}", log("five")).unwrap();
-            assert_eq!(follow.tick().lines, vec![text("five")]);
-            let resumed = json_follow.tick().lines;
-            assert_eq!(resumed.len(), 1);
-            assert!(LogRecord::decode(&resumed[0]).is_ok());
         });
     }
 
@@ -976,8 +961,11 @@ mod tests {
     }
 
     #[test]
-    fn follows_live_and_finished_runs_without_daemon() {
-        in_sandbox("follows_live_and_finished_runs_without_daemon", follows_run);
+    fn follows_absent_log_through_appends_and_finished_exit_code() {
+        in_sandbox(
+            "follows_absent_log_through_appends_and_finished_exit_code",
+            follows_run,
+        );
     }
 
     fn follows_run() {

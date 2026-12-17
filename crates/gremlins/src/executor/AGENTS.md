@@ -60,9 +60,11 @@ metadata or `clean` never pays for the runtime.
 
 Clients inspect a persisted run through typed accessors on
 `Gremlin::from(id)`, not a store handle or private blob names. Operational log
-readers use `open_log()`, `is_finished()` and `exit_code()`. The owned generic
-`GremlinBlobReader` exposes only `Read + Seek`; there are no per-blob reader
-methods on `StateData` or `StateStore`. Keep run semantics on `Gremlin` and
+readers use `open_log()`, `is_finished()` and `exit_code()`. The generic
+`StreamReader` implements `Read + Seek` through `StateStore::read_stream`, with
+no file handle or cache. Logs exist only after the first logged record; missing
+logs are retried when following, while a failed read ends the follow.
+Keep run semantics on `Gremlin` and
 storage operations generic. Completion follows the finished-marker guarantee
 below, not bus events or inferred status.
 

@@ -58,7 +58,7 @@ use crate::definition::{
     ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
 };
 use crate::executor::state::contracts::{
-    BlobMode, GremlinBlobReader, StateError, StateStore, FINISHED_MARKER, RUN_LOG_BLOB,
+    StateError, StateStore, StreamReader, FINISHED_MARKER, RUN_LOG_BLOB,
 };
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
@@ -431,11 +431,8 @@ impl Gremlin {
 
     /// Open the run log (append-only, newline-terminated lines) for reading.
     /// Returns `NotFound` if the run has not logged yet.
-    pub fn open_log(&self) -> Result<GremlinBlobReader, StateError> {
-        self.state
-            .store_handle()
-            .open(RUN_LOG_BLOB, BlobMode::Read)
-            .map(GremlinBlobReader)
+    pub fn open_log(&self) -> Result<StreamReader, StateError> {
+        StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB)
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,
@@ -974,14 +971,14 @@ mod tests {
     use super::*;
     use crate::executor::test_harness::GremlinBuilder;
 
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state::{contracts::BlobMode, FileSystemStateStore};
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
 
-    #[test]
-    fn open_log_and_finished_read_the_store() {
-        use std::io::Read;
+    #[tokio::test]
+    async fn open_log_and_finished_read_the_store() {
+        use std::io::{Read, Seek, SeekFrom};
 
         let dir = tempfile::tempdir().unwrap();
         let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
@@ -991,17 +988,25 @@ mod tests {
         );
         assert!(matches!(gremlin.open_log(), Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound));
-        gremlin
+        let mut writer = gremlin
             .state
             .store_handle()
-            .open(RUN_LOG_BLOB, BlobMode::Write)
-            .unwrap()
-            .write_all(b"first\nsecond\n")
+            .append_stream(RUN_LOG_BLOB)
+            .await
             .unwrap();
+        writer.write(b"first\nsecond\n").await.unwrap();
+        writer.flush().await.unwrap();
         let mut reader = gremlin.open_log().unwrap();
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "first\nsecond\n");
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 13);
+        writer.write(b"third\n").await.unwrap();
+        writer.close().await.unwrap();
+        text.clear();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "third\n");
+        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
         gremlin.state.write_state(&Map::new()).unwrap();
         assert!(!gremlin.is_finished());

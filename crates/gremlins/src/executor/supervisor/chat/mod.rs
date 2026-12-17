@@ -464,7 +464,6 @@ pub(crate) fn create_chat_gremlin(
     env: &HashMap<String, String>,
 ) -> Result<Gremlin, String> {
     use crate::executor::gremlin::RuntimeConfig;
-    use crate::executor::state::contracts::BlobMode;
     use crate::executor::state::StateData;
 
     let project_root = project_root.to_path_buf();
@@ -503,11 +502,6 @@ pub(crate) fn create_chat_gremlin(
         .map_err(|e| format!("failed to write state: {e}"))?;
 
     // Chat definitions are never serialized — skip the definition.json blob.
-
-    // Create empty log file via state blob.
-    let _ = state
-        .open_blob("log", BlobMode::Write)
-        .map_err(|e| format!("failed to create log: {e}"))?;
 
     let runtime_config = RuntimeConfig::snapshot(None);
     let client = ModelClient::from_uri(default_model.clone())
