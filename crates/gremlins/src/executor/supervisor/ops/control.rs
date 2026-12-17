@@ -222,6 +222,8 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
         Err(resp) => return resp,
     };
 
+    let _id_guard = registry.acquire_id_lock(id).await;
+
     // The registry owns the run map: it removes the entry, cancels the task,
     // publishes the terminal state and releases the log subscription. A
     // `Some` reply means the id was live and the reap below is still ours.
