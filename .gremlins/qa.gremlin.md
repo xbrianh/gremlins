@@ -3,6 +3,8 @@ description: Checks, tests, reviews and fixes a range of commits that already ex
 
 arguments.target-ref: string?
 arguments.base-ref: string?
+arguments.instructions: string?
+bind.instructions: artifact://instructions.md
 ---
 
 QA a range of commits already present in the repository — there is no
@@ -13,11 +15,14 @@ Usage:
   gremlins launch qa
   gremlins launch qa --target-ref feature-branch --base-ref main
   gremlins launch qa --target-ref <sha> --base-ref <sha>
+  gremlins launch qa --instructions "Do not support old formats."
 
 Parameters (launch-time):
   target-ref  (optional)  tip of the commit range under QA (default: HEAD)
   base-ref    (optional)  base of the commit range under QA
                           (default: the repo's default branch)
+  instructions  (optional)  guidance for the reviewers and the agents that
+                            make fixes
 
 The commits under QA are `git diff <base-ref>..<target-ref>`. The worktree
 is checked out at `target-ref`; the diff and structural report are computed
@@ -106,9 +111,11 @@ timeout: 900
 ```config
 skip-if-exists: artifact://{loop_iter}/done
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
+inputs.instructions: content("artifact://instructions.md")?
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 prompt-files[]: verify_fix.md
+prompt-files[]: run_instructions.md
 ```
 
 # @exec verify-chunk-commit
@@ -145,27 +152,33 @@ git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD
 
 ```config
 inputs.diff: content("artifact://diff.txt")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://review-one.md
 prompt-files[]: style_guide.md
 prompt-files[]: qa_review.md
+prompt-files[]: run_instructions.md
 ```
 
 ## @agent review-two
 
 ```config
 inputs.diff: content("artifact://diff.txt")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://review-two.md
 prompt-files[]: style_guide.md
 prompt-files[]: qa_review.md
+prompt-files[]: run_instructions.md
 ```
 
 ## @agent test-good
 
 ```config
 inputs.diff: artifact://diff.txt
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://test-good-review.md
 prompt-files[]: style_guide.md
 prompt-files[]: test-good.md
+prompt-files[]: run_instructions.md
 ```
 
 ## @sequence complexity-review
@@ -191,7 +204,9 @@ cargo_modules_report "{base_sha}" "artifact://complexity-report.md" "{report}" "
 ```config
 inputs.diff: content("artifact://diff.txt")
 inputs.report: content("artifact://complexity-report.md")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.filepath: artifact://complexity-review.md
+prompt-files[]: run_instructions.md
 ```
 
 # Structural complexity review
@@ -307,9 +322,11 @@ inputs.review_one: content("artifact://review-one.md")
 inputs.review_two: content("artifact://review-two.md")
 inputs.test_good_review: content("artifact://test-good-review.md")
 inputs.complexity_review: content("artifact://complexity-review.md")
+inputs.instructions: content("artifact://instructions.md")?
 outputs.address_summary: artifact://address-summary.md
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
+prompt-files[]: run_instructions.md
 ```
 
 Reviewers may not have seen all of the code, so check each finding against
@@ -403,9 +420,11 @@ timeout: 900
 ```config
 skip-if-exists: artifact://{loop_iter}/done
 inputs.verify_output: content("artifact://{loop_iter}/verify_output.txt")
+inputs.instructions: content("artifact://instructions.md")?
 prompt-files[]: style_guide.md
 prompt-files[]: dev-env-howto.md
 prompt-files[]: verify_fix.md
+prompt-files[]: run_instructions.md
 ```
 
 # @exec verify-address-commit
