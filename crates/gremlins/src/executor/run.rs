@@ -592,6 +592,15 @@ impl Gremlin {
     /// Drive every stage to the end, returning the exit code.
     /// `resume_from` names a stage to resume from (None = fresh start).
     pub async fn run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
+        self.prepare_run(resume_from).await?;
+        let outcome = self.execute_run(resume_from).await;
+        if matches!(outcome, Ok(0)) {
+            self.state.store_ref().cursor_complete(&[])?;
+        }
+        self.complete_run(outcome).await
+    }
+
+    async fn prepare_run(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
         self.state
             .store_ref()
             .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
@@ -606,6 +615,10 @@ impl Gremlin {
             self.definition.goto(name);
         }
 
+        Ok(())
+    }
+
+    async fn execute_run(&mut self, resume_from: Option<&str>) -> Result<i32, RunError> {
         let bootstrap = self.definition.bootstrap();
         let is_fork = !self.state.read_str("parent_id").is_empty();
         let has_bootstrap = !bootstrap.cmds.is_empty()
@@ -624,13 +637,10 @@ impl Gremlin {
                     "other",
                     &truncate(&format!("bootstrap failed: {error}"), 200),
                 );
-                self.finish(1).await?;
                 return Ok(1);
             }
         }
 
-        let mut exit_code = 0;
-        let mut failure: Option<RunError> = None;
         loop {
             let stage = match self.definition.next_stage().await {
                 Ok(stage) => stage,
@@ -639,21 +649,17 @@ impl Gremlin {
                         "other",
                         &truncate(&format!("definition error: {error}"), 200),
                     );
-                    exit_code = 1;
-                    failure = Some(RunError::Message(error.to_string()));
-                    break;
+                    return Err(RunError::Message(error.to_string()));
                 }
             };
 
             if matches!(stage, ExecutorStage::Done) {
-                self.state.store_ref().cursor_complete(&[])?;
-                break;
+                return Ok(0);
             }
 
             if let Some(ref ct) = self.cancel_token {
                 if ct.is_cancelled() {
                     emit_corr_event(&self.run_corr_id(), EventKind::info("cancelled"));
-                    self.finish(-1).await?;
                     return Ok(-1);
                 }
             }
@@ -663,36 +669,33 @@ impl Gremlin {
                 Err(RunError::Bail { reason }) => {
                     self.state
                         .record_stage_error("other", &truncate(&reason, 200));
-                    exit_code = 1;
-                    break;
+                    return Ok(1);
                 }
                 Err(error) => {
                     self.state.record_stage_error(
                         "other",
                         &truncate(&format!("unexpected error: {error}"), 200),
                     );
-                    exit_code = 1;
-                    failure = Some(error);
-                    break;
+                    return Err(error);
                 }
             }
         }
+    }
 
+    async fn complete_run(&mut self, outcome: Result<i32, RunError>) -> Result<i32, RunError> {
+        let exit_code = outcome.as_ref().copied().unwrap_or(1);
         let finish_result = self.finish(exit_code).await;
         // Keep stage attribution when finish repeats the same sticky duplicate error.
-        if let (Some(stage_error), Err(finish_error)) = (&failure, &finish_result) {
+        if let (Err(stage_error), Err(finish_error)) = (&outcome, &finish_result) {
             if stage_error.accounting_conflict_request_id().is_some()
                 && stage_error.accounting_conflict_request_id()
                     == finish_error.accounting_conflict_request_id()
             {
-                return Err(failure.unwrap());
+                return outcome;
             }
         }
         finish_result?;
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(exit_code),
-        }
+        outcome
     }
 
     /// Reap clients, emit projected usage, and write terminal state.

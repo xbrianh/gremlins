@@ -283,7 +283,6 @@ pub(crate) async fn run_parallel(
         enclosing_task_models,
         task_models.as_ref(),
     );
-    let enclosing_task_models = merged_task_models.as_ref();
 
     let total_children = children.len();
 
@@ -301,71 +300,19 @@ pub(crate) async fn run_parallel(
     );
 
     let usage_scope = stage_key(stage_usage_path, group_name);
-    let parent_store = gremlin.state.store_handle();
-    let cursor = gremlin.state.read_field("cursor");
-    let group_frame = cursor_path.iter().fold(cursor.as_ref(), |frame, key| {
-        frame.and_then(|frame| frame.get(key))
-    });
-    if group_frame
-        .and_then(|f| f.get("finalized"))
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
+    let group = ParallelGroup {
+        name: group_name,
+        children,
+        cursor_path,
+        usage_scope: &usage_scope,
+        model: model.as_ref().or(enclosing_model),
+        task_models: merged_task_models.as_ref(),
+        fork: fork.as_ref(),
+        registry,
+    };
+    let Some((done, pending)) = group.read_frame(gremlin)? else {
         return Ok(());
-    }
-    if group_frame
-        .and_then(|f| f.get("branches"))
-        .is_some_and(|v| !v.is_object())
-    {
-        return Err(RunError::Message("invalid parallel branches".into()));
-    }
-    let mut done = HashSet::new();
-    let mut pending = std::collections::VecDeque::new();
-    for child in children {
-        let name = child.first_stage_name();
-        let previous = group_frame
-            .and_then(|f| f.get("branches"))
-            .and_then(|f| f.get(name));
-        if let Some(frame) = previous {
-            if frame.get("type").and_then(|v| v.as_str()) != Some("branch")
-                || frame.get("name").and_then(|v| v.as_str()) != Some(name)
-                || frame.get("done").and_then(|v| v.as_bool()).is_none()
-            {
-                return Err(RunError::Message(format!(
-                    "invalid branch frame for {name}"
-                )));
-            }
-        }
-        let completed = previous
-            .and_then(|f| f.get("done"))
-            .and_then(|v| v.as_bool())
-            == Some(true);
-        let seed = rewind_seed(previous, name)?;
-        let recorded = previous.and_then(|f| f.get("cursor_run_id"));
-        let recorded = match recorded {
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        RunError::Message(format!("invalid cursor_run_id for branch {name}"))
-                    })?
-                    .to_owned(),
-            ),
-            None => None,
-        };
-        if previous.is_none() {
-            parent_store.cursor_enter(
-                &branch_cursor_path(cursor_path, name),
-                branch_cursor_frame(name, None),
-            )?;
-        }
-        if completed && recorded.is_none() {
-            done.insert(name.to_owned());
-        } else {
-            pending.push_back((child, recorded, completed, seed));
-        }
-    }
+    };
     let ordinal = resolve_try(
         gremlin.state.store_ref(),
         &usage_scope,
@@ -377,226 +324,421 @@ pub(crate) async fn run_parallel(
         .filter(|n| *n > 0)
         .map(|n| n as usize)
         .unwrap_or(usize::MAX);
-    let mut active: HashSet<String> = HashSet::new();
-    let mut futs = FuturesUnordered::new();
-    let mut child_results = Vec::new();
-    let mut first_error = None;
-    // All dispatch errors share the concurrent stop/reap path below.
-    let dispatch: Result<(), RunError> = async {
-        loop {
-            while first_error.is_none() && futs.len() < limit {
-                if gremlin
-                    .cancel_token
-                    .as_ref()
-                    .is_some_and(|token| token.is_cancelled())
+    let (mut child_results, first_error) = group
+        .schedule_pending(gremlin, pending, ordinal, limit, *cancel_on_error)
+        .await?;
+    let group_error = apply_error_policy(
+        group_name,
+        *error_policy,
+        done.len(),
+        &mut child_results,
+        first_error,
+    );
+    run_join_commands(gremlin, group_name, join.as_ref(), &child_results).await;
+    if group_error.is_none() {
+        finalize_group(gremlin, cursor_path, child_results).await?;
+    }
+    match group_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+struct PendingChild<'a> {
+    definition: &'a dyn GremlinDefinition,
+    recorded: Option<String>,
+    completed: bool,
+    seed: Option<RewindSeed>,
+}
+
+struct ParallelGroup<'a> {
+    name: &'a str,
+    children: &'a [Box<dyn GremlinDefinition>],
+    cursor_path: &'a [String],
+    usage_scope: &'a str,
+    model: Option<&'a ModelURI>,
+    task_models: Option<&'a IndexMap<String, String>>,
+    fork: Option<&'a crate::definition::ForkSpec>,
+    registry: Arc<supervisor::run_registry::RunRegistry>,
+}
+
+impl<'a> ParallelGroup<'a> {
+    #[allow(clippy::type_complexity)]
+    fn read_frame(
+        &self,
+        gremlin: &Gremlin,
+    ) -> Result<
+        Option<(
+            HashSet<String>,
+            std::collections::VecDeque<PendingChild<'a>>,
+        )>,
+        RunError,
+    > {
+        let cursor_path = self.cursor_path;
+        let parent_store = gremlin.state.store_handle();
+        let cursor = gremlin.state.read_field("cursor");
+        let group_frame = cursor_path.iter().fold(cursor.as_ref(), |frame, key| {
+            frame.and_then(|frame| frame.get(key))
+        });
+        if group_frame
+            .and_then(|f| f.get("finalized"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Ok(None);
+        }
+        if group_frame
+            .and_then(|f| f.get("branches"))
+            .is_some_and(|v| !v.is_object())
+        {
+            return Err(RunError::Message("invalid parallel branches".into()));
+        }
+        let mut done = HashSet::new();
+        let mut pending = std::collections::VecDeque::new();
+        for child in self.children {
+            let name = child.first_stage_name();
+            let previous = group_frame
+                .and_then(|f| f.get("branches"))
+                .and_then(|f| f.get(name));
+            if let Some(frame) = previous {
+                if frame.get("type").and_then(|v| v.as_str()) != Some("branch")
+                    || frame.get("name").and_then(|v| v.as_str()) != Some(name)
+                    || frame.get("done").and_then(|v| v.as_bool()).is_none()
                 {
-                    return Err(RunError::Message("parallel group cancelled".into()));
+                    return Err(RunError::Message(format!(
+                        "invalid branch frame for {name}"
+                    )));
                 }
-                let Some((child, recorded, completed, seed)) = pending.pop_front() else {
-                    break;
-                };
-                let child_name = child.first_stage_name().to_owned();
-                let branch_path = branch_cursor_path(cursor_path, &child_name);
-                let child_id = recorded.clone().unwrap_or_else(|| {
-                    child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
+            }
+            let completed = previous
+                .and_then(|f| f.get("done"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            let seed = rewind_seed(previous, name)?;
+            let recorded = previous.and_then(|f| f.get("cursor_run_id"));
+            let recorded = match recorded {
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            RunError::Message(format!("invalid cursor_run_id for branch {name}"))
+                        })?
+                        .to_owned(),
+                ),
+                None => None,
+            };
+            if previous.is_none() {
+                parent_store.cursor_enter(
+                    &branch_cursor_path(cursor_path, name),
+                    branch_cursor_frame(name, None),
+                )?;
+            }
+            if completed && recorded.is_none() {
+                done.insert(name.to_owned());
+            } else {
+                pending.push_back(PendingChild {
+                    definition: child.as_ref(),
+                    recorded,
+                    completed,
+                    seed,
                 });
-                let prepared: Result<Gremlin, RunError> = async {
-                    if recorded.is_some() {
-                        let mut child = Gremlin::from(&child_id)?;
-                        // Successful terminal runs normally have no cursor. Do not
-                        // initialize runtime or relaunch during publication recovery.
-                        if completed || (child.is_finished() && child.exit_code() == Some(0)) {
-                            return Ok(child);
-                        }
-                        if child
-                            .state
-                            .store_ref()
-                            .recover_resume()
-                            .map_err(RunError::Message)?
-                        {
-                            child = Gremlin::from(&child_id)?;
-                        }
-                        let cursor = child.state.read_field("cursor");
-                        if cursor.is_none() && !awaiting_first_stage(&child) {
-                            return Err(RunError::Message(format!(
-                                "child {child_id} has no resume cursor"
-                            )));
-                        }
-                        if cursor.as_ref().is_none_or(|f| f["done"] != true) {
-                            if let Some(selection) =
-                                &gremlin.runtime_config.resolved_model_selection
-                            {
-                                propagate_selection(&mut child, selection)?;
-                            }
-                        }
-                        child.runtime_config.registry = Some(registry.clone());
-                        // Fork snapshots need no external source path, but runtime
-                        // initialization still requires a display path.
-                        if child.definition_path.is_none()
-                            && child.state.read_field("definition_revision").is_some()
-                        {
-                            child.definition_path =
-                                Some(child.state.state_dir().join("definition.json"));
-                        }
-                        child.init_runtime(None).await?;
-                        if child
+            }
+        }
+        Ok(Some((done, pending)))
+    }
+    async fn schedule_pending(
+        &self,
+        gremlin: &mut Gremlin,
+        mut pending: std::collections::VecDeque<PendingChild<'a>>,
+        ordinal: u64,
+        limit: usize,
+        cancel_on_error: bool,
+    ) -> Result<(Vec<ChildOutcome>, Option<RunError>), RunError> {
+        let group_name = self.name;
+        let registry = &self.registry;
+        let mut active: HashSet<String> = HashSet::new();
+        let mut futs = FuturesUnordered::new();
+        let mut child_results = Vec::new();
+        let mut first_error = None;
+        // All dispatch errors share the concurrent stop/reap path below.
+        let dispatch: Result<(), RunError> = async {
+            loop {
+                while first_error.is_none() && futs.len() < limit {
+                    if gremlin
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(|token| token.is_cancelled())
+                    {
+                        return Err(RunError::Message("parallel group cancelled".into()));
+                    }
+                    let Some(PendingChild {
+                        definition: child,
+                        recorded,
+                        completed,
+                        seed,
+                    }) = pending.pop_front()
+                    else {
+                        break;
+                    };
+                    let child_name = child.first_stage_name().to_owned();
+                    let child_id = recorded.clone().unwrap_or_else(|| {
+                        child_id(gremlin.id.as_str(), group_name, ordinal, &child_name)
+                    });
+                    let child = self
+                        .prepare_child(
+                            gremlin,
+                            child,
+                            recorded.is_some(),
+                            completed,
+                            seed,
+                            &child_id,
+                            &child_name,
+                        )
+                        .await?;
+                    if completed
+                        || (child.is_finished() && child.exit_code() == Some(0))
+                        || child
                             .state
                             .read_field("cursor")
                             .and_then(|f| f.get("done").cloned())
                             .and_then(|v| v.as_bool())
-                            != Some(true)
-                        {
-                            child.state.clear_finished().map_err(RunError::Message)?;
-                        }
-                        return Ok(child);
+                            == Some(true)
+                    {
+                        self.publish_child_outputs(gremlin, &child, &child_name)
+                            .await?;
+                        child_results.push(ChildOutcome {
+                            child_name,
+                            outcome: Ok(()),
+                            gremlin: Some(child),
+                        });
+                        continue;
                     }
-                    let mut child = gremlin
-                        .fork_with_context(
-                            &child_id,
-                            gremlin.id.as_str(),
-                            group_name,
-                            &child_name,
-                            None,
-                            child.clone_box(),
-                            model.as_ref().or(enclosing_model),
-                            enclosing_task_models,
-                        )
+                    let LaunchResult {
+                        state_rx,
+                        gremlin_rx,
+                    } = registry.launch_child(child).await;
+                    active.insert(child_id.clone());
+                    futs.push(wait_child(child_name, child_id, state_rx, gremlin_rx));
+                }
+                let next = tokio::select! {
+                    result = futs.next() => result,
+                    _ = async {
+                        match &gremlin.cancel_token {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        return Err(RunError::Message("parallel group cancelled".into()));
+                    }
+                };
+                let Some((child_id, result)) = next else {
+                    break;
+                };
+                active.remove(&child_id);
+                if result.outcome.is_ok() {
+                    let child = result.gremlin.as_ref().expect("successful child handle");
+                    self.publish_child_outputs(gremlin, child, &result.child_name)
                         .await?;
-                    let prefix =
-                        stage_key(&gremlin.state.read_str("model_stage_prefix"), &usage_scope);
-                    if let Err(error) = gremlin
-                        .run_fork_cmds(
-                            &child_id,
-                            &child_name,
-                            gremlin.id.as_str(),
-                            group_name,
-                            child.workdir.as_ref().unwrap().path(),
-                            fork.as_ref().map(|f| f.cmds.as_slice()),
-                        )
-                        .await
-                    {
-                        child.state.write_terminal_state(1);
-                        cleanup_child_workspace(&child_name, Some(child)).await;
-                        return Err(error);
-                    }
-                    let admission = serde_json::json!({
-                        "parallel_admitted": seed.is_none(),
-                        "model_stage_prefix": prefix,
-                    });
-                    child
-                        .state
-                        .store_ref()
-                        .publish_resume(admission.as_object().unwrap(), None)
-                        .map_err(RunError::Message)?;
-                    if let Some(seed) = seed {
-                        if let Err(error) = seed_rewind_child(&mut child, seed).await {
-                            child.state.write_terminal_state(1);
-                            cleanup_child_workspace(&child_name, Some(child)).await;
-                            return Err(error);
-                        }
-                    }
-                    parent_store.cursor_enter(
-                        &branch_path,
-                        branch_cursor_frame(
-                            &child_name,
-                            Some(&serde_json::Value::String(child_id.clone())),
-                        ),
-                    )?;
-                    Ok(child)
                 }
-                .await;
-                let child = prepared?;
-                if completed
-                    || (child.is_finished() && child.exit_code() == Some(0))
-                    || child
-                        .state
-                        .read_field("cursor")
-                        .and_then(|f| f.get("done").cloned())
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
+                if let Some(error) = result
+                    .outcome
+                    .as_ref()
+                    .err()
+                    .filter(|_| cancel_on_error && first_error.is_none())
                 {
-                    gremlin.flush_accounting().await?;
-                    if let Err(error) = parent_store
-                        .publish_branch_outputs(child.state.store_ref(), &branch_path, &child_name)
-                        .await
-                    {
-                        return Err(error.into());
-                    }
-                    child_results.push(ChildOutcome {
-                        child_name,
-                        outcome: Ok(()),
-                        gremlin: Some(child),
+                    first_error = Some(RunError::StageFailed {
+                        stage: result.child_name.clone(),
+                        message: error.to_string(),
+                        source: None,
                     });
-                    continue;
+                    pending.clear();
+                    futures::future::join_all(active.iter().map(|id| registry.stop_and_reap(id)))
+                        .await;
                 }
-                let LaunchResult {
-                    state_rx,
-                    gremlin_rx,
-                } = registry.launch_child(child).await;
-                active.insert(child_id.clone());
-                futs.push(wait_child(child_name, child_id, state_rx, gremlin_rx));
+                child_results.push(result);
             }
-            let next = tokio::select! {
-                result = futs.next() => result,
-                _ = async {
-                    match &gremlin.cancel_token {
-                        Some(token) => token.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    return Err(RunError::Message("parallel group cancelled".into()));
-                }
-            };
-            let Some((child_id, result)) = next else {
-                break;
-            };
-            active.remove(&child_id);
-            if result.outcome.is_ok() {
-                gremlin.flush_accounting().await?;
-                let child = result.gremlin.as_ref().expect("successful child handle");
-                if let Err(error) = parent_store
-                    .publish_branch_outputs(
-                        child.state.store_ref(),
-                        &branch_cursor_path(cursor_path, &result.child_name),
-                        &result.child_name,
-                    )
-                    .await
-                {
-                    return Err(error.into());
-                }
-            }
-            if let Some(error) = result
-                .outcome
-                .as_ref()
-                .err()
-                .filter(|_| *cancel_on_error && first_error.is_none())
-            {
-                first_error = Some(RunError::StageFailed {
-                    stage: result.child_name.clone(),
-                    message: error.to_string(),
-                    source: None,
-                });
-                pending.clear();
-                futures::future::join_all(active.iter().map(|id| registry.stop_and_reap(id))).await;
-            }
-            child_results.push(result);
+
+            gremlin.flush_accounting().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = dispatch {
+            futures::future::join_all(active.iter().map(|id| registry.stop_and_reap(id))).await;
+            return Err(error);
         }
 
+        Ok((child_results, first_error))
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_child(
+        &self,
+        gremlin: &Gremlin,
+        definition: &dyn GremlinDefinition,
+        recorded: bool,
+        completed: bool,
+        seed: Option<RewindSeed>,
+        child_id: &str,
+        child_name: &str,
+    ) -> Result<Gremlin, RunError> {
+        if recorded {
+            self.restore_child(gremlin, child_id, completed).await
+        } else {
+            self.fork_child(gremlin, definition, seed, child_id, child_name)
+                .await
+        }
+    }
+    async fn restore_child(
+        &self,
+        gremlin: &Gremlin,
+        child_id: &str,
+        completed: bool,
+    ) -> Result<Gremlin, RunError> {
+        let registry = &self.registry;
+        let mut child = Gremlin::from(child_id)?;
+        // Successful terminal runs normally have no cursor. Do not
+        // initialize runtime or relaunch during publication recovery.
+        if completed || (child.is_finished() && child.exit_code() == Some(0)) {
+            return Ok(child);
+        }
+        if child
+            .state
+            .store_ref()
+            .recover_resume()
+            .map_err(RunError::Message)?
+        {
+            child = Gremlin::from(child_id)?;
+        }
+        let cursor = child.state.read_field("cursor");
+        if cursor.is_none() && !awaiting_first_stage(&child) {
+            return Err(RunError::Message(format!(
+                "child {child_id} has no resume cursor"
+            )));
+        }
+        if cursor.as_ref().is_none_or(|f| f["done"] != true) {
+            if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
+                propagate_selection(&mut child, selection)?;
+            }
+        }
+        child.runtime_config.registry = Some(registry.clone());
+        // Fork snapshots need no external source path, but runtime
+        // initialization still requires a display path.
+        if child.definition_path.is_none()
+            && child.state.read_field("definition_revision").is_some()
+        {
+            child.definition_path = Some(child.state.state_dir().join("definition.json"));
+        }
+        child.init_runtime(None).await?;
+        if child
+            .state
+            .read_field("cursor")
+            .and_then(|f| f.get("done").cloned())
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            child.state.clear_finished().map_err(RunError::Message)?;
+        }
+        Ok(child)
+    }
+    async fn fork_child(
+        &self,
+        gremlin: &Gremlin,
+        definition: &dyn GremlinDefinition,
+        seed: Option<RewindSeed>,
+        child_id: &str,
+        child_name: &str,
+    ) -> Result<Gremlin, RunError> {
+        let group_name = self.name;
+        let usage_scope = self.usage_scope;
+        let fork = self.fork;
+        let parent_store = gremlin.state.store_handle();
+        let branch_path = branch_cursor_path(self.cursor_path, child_name);
+        let mut child = gremlin
+            .fork_with_context(
+                child_id,
+                gremlin.id.as_str(),
+                group_name,
+                child_name,
+                None,
+                definition.clone_box(),
+                self.model,
+                self.task_models,
+            )
+            .await?;
+        let prefix = stage_key(&gremlin.state.read_str("model_stage_prefix"), usage_scope);
+        if let Err(error) = gremlin
+            .run_fork_cmds(
+                child_id,
+                child_name,
+                gremlin.id.as_str(),
+                group_name,
+                child.workdir.as_ref().unwrap().path(),
+                fork.map(|f| f.cmds.as_slice()),
+            )
+            .await
+        {
+            child.state.write_terminal_state(1);
+            cleanup_child_workspace(child_name, Some(child)).await;
+            return Err(error);
+        }
+        let admission = serde_json::json!({
+            "parallel_admitted": seed.is_none(),
+            "model_stage_prefix": prefix,
+        });
+        child
+            .state
+            .store_ref()
+            .publish_resume(admission.as_object().unwrap(), None)
+            .map_err(RunError::Message)?;
+        if let Some(seed) = seed {
+            if let Err(error) = seed_rewind_child(&mut child, seed).await {
+                child.state.write_terminal_state(1);
+                cleanup_child_workspace(child_name, Some(child)).await;
+                return Err(error);
+            }
+        }
+        parent_store.cursor_enter(
+            &branch_path,
+            branch_cursor_frame(
+                child_name,
+                Some(&serde_json::Value::String(child_id.to_owned())),
+            ),
+        )?;
+        Ok(child)
+    }
+    async fn publish_child_outputs(
+        &self,
+        gremlin: &mut Gremlin,
+        child: &Gremlin,
+        child_name: &str,
+    ) -> Result<(), RunError> {
         gremlin.flush_accounting().await?;
+        gremlin
+            .state
+            .store_ref()
+            .publish_branch_outputs(
+                child.state.store_ref(),
+                &branch_cursor_path(self.cursor_path, child_name),
+                child_name,
+            )
+            .await?;
         Ok(())
     }
-    .await;
-    if let Err(error) = dispatch {
-        futures::future::join_all(active.iter().map(|id| registry.stop_and_reap(id))).await;
-        return Err(error);
-    }
+}
 
+fn apply_error_policy(
+    group_name: &str,
+    error_policy: ErrorPolicy,
+    done_count: usize,
+    child_results: &mut [ChildOutcome],
+    first_error: Option<RunError>,
+) -> Option<RunError> {
     // --- Apply error policy ---
     let mut failed_names: HashSet<String> = HashSet::new();
     let mut real_errors: Vec<RunError> = Vec::new();
-    let mut success_count = done.len();
+    let mut success_count = done_count;
 
-    for outcome in &mut child_results {
+    for outcome in child_results {
         let outcome_ok = outcome.outcome.is_ok();
         if outcome_ok {
             success_count += 1;
@@ -620,7 +762,7 @@ pub(crate) async fn run_parallel(
         real_errors.iter().map(|e| e.to_string()).collect::<Vec<_>>()
     );
 
-    let group_error = match *error_policy {
+    let group_error = match error_policy {
         ErrorPolicy::Any => real_errors.into_iter().next(),
         ErrorPolicy::All => {
             if success_count == 0 && !real_errors.is_empty() {
@@ -638,6 +780,15 @@ pub(crate) async fn run_parallel(
         group_error.as_ref().map(|e| e.to_string())
     );
 
+    group_error
+}
+
+async fn run_join_commands(
+    gremlin: &Gremlin,
+    group_name: &str,
+    join: Option<&crate::definition::JoinSpec>,
+    child_results: &[ChildOutcome],
+) {
     // --- Run join commands for each child (best-effort) ---
     if let Some(ref join_spec) = join {
         let parent_workdir = gremlin
@@ -651,7 +802,7 @@ pub(crate) async fn run_parallel(
             PathBuf::from(&parent_workdir)
         };
         let cmd_strings: Vec<String> = join_spec.cmds.clone();
-        for outcome in &child_results {
+        for outcome in child_results {
             let child_workdir = match &outcome.gremlin {
                 Some(g) => g
                     .workdir
@@ -713,25 +864,26 @@ pub(crate) async fn run_parallel(
             }
         }
     }
+}
 
-    if group_error.is_none() {
-        // Publication is not finalization: retained siblings still need join.
-        let cursor = gremlin.state.read_field("cursor").unwrap_or_default();
-        let mut frame = cursor_path
-            .iter()
-            .fold(&cursor, |frame, key| &frame[key])
-            .clone();
-        frame["finalized"] = true.into();
-        parent_store.cursor_enter(cursor_path, frame)?;
-        for outcome in child_results {
-            cleanup_child_workspace(&outcome.child_name, outcome.gremlin).await;
-        }
+async fn finalize_group(
+    gremlin: &Gremlin,
+    cursor_path: &[String],
+    child_results: Vec<ChildOutcome>,
+) -> Result<(), RunError> {
+    let parent_store = gremlin.state.store_handle();
+    // Publication is not finalization: retained siblings still need join.
+    let cursor = gremlin.state.read_field("cursor").unwrap_or_default();
+    let mut frame = cursor_path
+        .iter()
+        .fold(&cursor, |frame, key| &frame[key])
+        .clone();
+    frame["finalized"] = true.into();
+    parent_store.cursor_enter(cursor_path, frame)?;
+    for outcome in child_results {
+        cleanup_child_workspace(&outcome.child_name, outcome.gremlin).await;
     }
-
-    match group_error {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// The result of one child gremlin's run.
