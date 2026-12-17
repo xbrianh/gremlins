@@ -49,6 +49,7 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`
 and is the single source of truth for running gremlins. It also owns the
 connection counter, per-id locks, chat-id sequence, and pending-output scopes.
+`stop`, `resume`, and `rm` hold the per-ID lock for the whole operation.
 Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle

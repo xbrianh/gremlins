@@ -236,6 +236,57 @@ async fn invalid_launch_log_level_has_no_side_effects() {
 }
 
 #[tokio::test]
+async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
+    use crate::definition::StaticDefinition;
+    use crate::executor::gremlin::GremlinConfig;
+
+    let sandbox = Sandbox::new();
+    let source = sandbox.join("sleep.json");
+    fs::write(
+        &source,
+        json!({
+            "default_model": "cmd/true",
+            "stages": [{"name": "wait", "type": "exec", "options": {
+                "cmds": ["sleep 60"]
+            }}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let definition = StaticDefinition::from_source_file(&source, None, None).unwrap();
+    let gremlin = Gremlin::init(
+        "sleep",
+        &source,
+        &definition,
+        &Default::default(),
+        None,
+        &GremlinConfig::default(),
+    )
+    .unwrap();
+    let id = gremlin.id.to_string();
+    gremlin
+        .state
+        .patch(&[], json!({"status": "running"}).as_object().unwrap());
+    let (registry, _shutdown) = spawn_test_actor().await;
+    let resume_guard = registry.acquire_id_lock(&id).await;
+    let request = json!({"id": id});
+    let mut stop = std::pin::pin!(supervisor::handle_stop(&request, &registry));
+    let first_poll = futures::poll!(&mut stop);
+
+    registry
+        .launch_run(gremlin, "wait".into(), None, "sleep".into(), false)
+        .await;
+    drop(resume_guard);
+
+    let response = match first_poll {
+        std::task::Poll::Ready(response) => response,
+        std::task::Poll::Pending => stop.await,
+    };
+    assert_eq!(response["status"], "stopping", "{response}");
+    assert!(!registry.contains_run(&id).await);
+}
+
+#[tokio::test]
 async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
