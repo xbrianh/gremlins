@@ -2,7 +2,6 @@
 use std::{
     os::fd::{FromRawFd, IntoRawFd},
     path::Path,
-    time::Duration,
 };
 
 use gremlins::{
@@ -10,31 +9,13 @@ use gremlins::{
     executor::socket::{self, GremlinsDaemonLock},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::UnixStream,
 };
 
 pub(super) async fn connect(ensure: bool) -> Result<UnixStream, String> {
     config::init_global().map_err(|e| e.to_string())?;
-    connect_versioned_at(&config::state_root(), ensure).await
-}
-
-const VERSION_ATTEMPTS: usize = 3;
-
-async fn connect_versioned_at(state_root: &Path, ensure: bool) -> Result<UnixStream, String> {
-    for attempt in 1..=VERSION_ATTEMPTS {
-        let mut stream = connect_at(state_root, ensure).await?;
-        match check_version(&mut stream).await {
-            Ok(()) => return Ok(stream),
-            Err(VersionError::Closed(_)) if attempt < VERSION_ATTEMPTS => {
-                // Only the read-only handshake may be replayed, never a session or operation.
-                drop(stream);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(error) => return Err(error.message()),
-        }
-    }
-    unreachable!()
+    connect_at(&config::state_root(), ensure).await
 }
 
 async fn connect_at(state_root: &Path, ensure: bool) -> Result<UnixStream, String> {
@@ -117,75 +98,31 @@ async fn spawn_and_wait(lock: GremlinsDaemonLock, state_root: &Path) -> Result<U
     }
 }
 
-enum VersionError {
-    Closed(String),
-    Invalid(String),
-}
-
-impl VersionError {
-    fn message(self) -> String {
-        match self {
-            Self::Closed(message) | Self::Invalid(message) => message,
-        }
-    }
-}
-
-impl From<std::io::Error> for VersionError {
-    fn from(error: std::io::Error) -> Self {
-        use std::io::ErrorKind;
-        let message = format!("version handshake: {error}");
-        match error.kind() {
-            ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionReset
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected => Self::Closed(message),
-            _ => Self::Invalid(message),
-        }
-    }
-}
-
-async fn version_response(stream: &mut UnixStream) -> Result<serde_json::Value, VersionError> {
-    stream.write_all(b"{\"op\":\"version\"}\n").await?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            return Err(VersionError::Closed("executor closed connection".into()));
-        }
-        if !line.trim().is_empty() {
-            return serde_json::from_str(line.trim())
-                .map_err(|error| VersionError::Invalid(format!("invalid JSON: {error}")));
-        }
-    }
-}
-
-async fn check_version(stream: &mut UnixStream) -> Result<(), VersionError> {
-    let response = version_response(stream).await?;
+pub(super) async fn check_version(stream: &mut UnixStream) -> Result<(), String> {
+    socket::write_json_line(stream, &serde_json::json!({"op":"version"})).await?;
+    let response = socket::read_json_line(&mut BufReader::new(stream))
+        .await?
+        .ok_or("executor closed connection")?;
     if response["type"] == "error" {
         let message = response["message"].as_str().unwrap_or("");
-        return Err(VersionError::Invalid(if message.contains("unknown op") {
+        return Err(if message.contains("unknown op") {
             format!(
                 "version mismatch: CLI is {}, daemon is too old to report its version",
                 gremlins::VERSION
             )
         } else {
             format!("version check failed: {message}")
-        }));
+        });
     }
-    let version = response["version"].as_str().ok_or_else(|| {
-        VersionError::Invalid(
-            "version check failed: daemon returned an unrecognized response (no version field)"
-                .into(),
-        )
-    })?;
+    let version = response["version"].as_str().ok_or(
+        "version check failed: daemon returned an unrecognized response (no version field)",
+    )?;
     if version != gremlins::VERSION {
-        return Err(VersionError::Invalid(format!(
+        return Err(format!(
             "version mismatch: CLI is {}, daemon is {}",
             gremlins::VERSION,
             version
-        )));
+        ));
     }
     Ok(())
 }
@@ -194,128 +131,11 @@ async fn check_version(stream: &mut UnixStream) -> Result<(), VersionError> {
 mod tests {
     use super::*;
 
-    async fn version_request(listener: &tokio::net::UnixListener) -> UnixStream {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = socket::read_json_line(&mut BufReader::new(&mut stream))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(request, serde_json::json!({"op":"version"}));
-        stream
-    }
-
-    #[tokio::test]
-    async fn retiring_peer_is_retried_before_any_operation() {
-        let temp = tempfile::tempdir().unwrap();
-        let listener = tokio::net::UnixListener::bind(socket::socket_path(temp.path())).unwrap();
-        let peer = tokio::spawn(async move {
-            drop(version_request(&listener).await);
-            let mut stream = version_request(&listener).await;
-            socket::write_json_line(
-                &mut stream,
-                &serde_json::json!({"version": gremlins::VERSION}),
-            )
-            .await
-            .unwrap();
-            let request = socket::read_json_line(&mut BufReader::new(stream))
-                .await
-                .unwrap();
-            assert_eq!(request.unwrap()["op"], "test_operation");
-        });
-        let mut stream = tokio::time::timeout(
-            Duration::from_secs(2),
-            connect_versioned_at(temp.path(), false),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        socket::write_json_line(&mut stream, &serde_json::json!({"op":"test_operation"}))
-            .await
-            .unwrap();
-        peer.await.unwrap();
-        assert!(!socket::lock_path(temp.path()).exists());
-    }
-
-    #[tokio::test]
-    async fn handshake_closure_retries_are_bounded() {
-        let temp = tempfile::tempdir().unwrap();
-        let listener = tokio::net::UnixListener::bind(socket::socket_path(temp.path())).unwrap();
-        let peer = tokio::spawn(async move {
-            for _ in 0..VERSION_ATTEMPTS {
-                drop(version_request(&listener).await);
-            }
-            listener
-        });
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            connect_versioned_at(temp.path(), false),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert_eq!(error, "executor closed connection");
-        let listener = peer.await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_version_responses_are_not_retried() {
-        for response in [
-            serde_json::json!({"version":"not-the-cli-version"}),
-            serde_json::json!({"type":"error", "message":"unknown op: version"}),
-            serde_json::json!({"type":"unexpected"}),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let listener =
-                tokio::net::UnixListener::bind(socket::socket_path(temp.path())).unwrap();
-            let peer = tokio::spawn(async move {
-                let mut stream = version_request(&listener).await;
-                socket::write_json_line(&mut stream, &response)
-                    .await
-                    .unwrap();
-                listener
-            });
-            let error = connect_versioned_at(temp.path(), false).await.unwrap_err();
-            assert!(
-                error.starts_with("version mismatch:")
-                    || error.starts_with("version check failed:"),
-                "{error}"
-            );
-            let listener = peer.await.unwrap();
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                    .await
-                    .is_err()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn connect_only_does_not_spawn_after_handshake_closure() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = socket::socket_path(temp.path());
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let peer = tokio::spawn(async move {
-            let stream = version_request(&listener).await;
-            drop(listener);
-            std::fs::remove_file(path).unwrap();
-            drop(stream);
-        });
-        let error = connect_versioned_at(temp.path(), false).await.unwrap_err();
-        peer.await.unwrap();
-        assert!(socket_unavailable(&error), "{error}");
-        assert!(!socket::lock_path(temp.path()).exists());
-    }
-
     #[tokio::test]
     async fn connect_only_does_not_create_state_or_lock() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("missing");
-        let error = connect_versioned_at(&root, false).await.unwrap_err();
+        let error = connect_at(&root, false).await.unwrap_err();
         assert!(socket_unavailable(&error), "{error}");
         assert!(!root.exists());
     }

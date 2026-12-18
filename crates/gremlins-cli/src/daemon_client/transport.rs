@@ -38,6 +38,7 @@ impl DedicatedReader {
 
 pub(super) async fn open_dedicated(request: Value) -> Result<DedicatedReader, String> {
     let mut stream = bootstrap::connect(true).await?;
+    bootstrap::check_version(&mut stream).await?;
     socket::write_json_line(&mut stream, &request).await?;
     Ok(DedicatedReader {
         reader: BufReader::new(stream),
@@ -187,7 +188,8 @@ impl SocketConnection {
         events: mpsc::Sender<SessionEvent>,
         ensure: bool,
     ) -> Result<(Self, String, String), String> {
-        let stream = bootstrap::connect(ensure).await?;
+        let mut stream = bootstrap::connect(ensure).await?;
+        bootstrap::check_version(&mut stream).await?;
         let connection = Self::new(stream, None, events);
         let response = connection.request(json!({"op":"create_session"})).await?;
         if response["type"] == "error" {
