@@ -1096,7 +1096,7 @@ pub struct RunsView {
 
 use super::text::truncate_str;
 
-use crate::presentation::Usage;
+use crate::presentation::{Usage, USAGE_HEADERS};
 
 fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
     Usage {
@@ -1104,11 +1104,11 @@ fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
         completion_tokens: run.completion_tokens,
         reasoning_tokens: run.reasoning_tokens,
         cached_input_tokens: run.cached_input_tokens,
-        cache_creation_input_tokens: run.cache_creation_input_tokens,
+        cache_creation_input_tokens: None,
         turns: run.turns.map(|n| n as u64),
         cost_usd: run.cost_usd,
     }
-    .cells(run.prompt_tokens)
+    .listing_cells()
 }
 
 fn run_status(run: &ActiveRun) -> String {
@@ -1145,36 +1145,60 @@ struct ColumnWidths {
     status: usize,
     stage: usize,
     definition: usize,
-    tokens_in: usize,
-    tokens_out: usize,
-    reasoning: usize,
-    cache: usize,
-    tokens_new: usize,
-    turns: usize,
-    cost: usize,
+    metrics: Vec<usize>,
+    clip_width: Option<usize>,
 }
 
 impl ColumnWidths {
+    fn line(&self, cursor: &str, identity: [&str; 4], metrics: &[String; 7]) -> String {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let widths = [self.id, self.status, self.stage, self.definition];
+        let text = identity
+            .into_iter()
+            .zip(widths)
+            .map(|(value, width)| pad_to_display_width(&truncate_str(value, width), width))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let mut line = format!("{cursor} {text}");
+        for (value, width) in metrics.iter().zip(&self.metrics) {
+            let padding =
+                width.saturating_sub(unicode_width::UnicodeWidthStr::width(value.as_str()));
+            line.push_str(&format!("  {}{value}", " ".repeat(padding)));
+        }
+        let Some(mut remaining) = self.clip_width else {
+            return line;
+        };
+        line.graphemes(true)
+            .take_while(|glyph| {
+                let width = unicode_width::UnicodeWidthStr::width(*glyph);
+                if width > remaining {
+                    return false;
+                }
+                remaining -= width;
+                true
+            })
+            .collect()
+    }
+
     fn from_runs(runs: &[(&str, &ActiveRun)]) -> Self {
         let mut w = ColumnWidths {
-            id: 2,          // "ID" header minimum
-            status: 6,      // "STATUS" minimum
-            stage: 5,       // "STAGE" minimum
-            definition: 4,  // "DEF" minimum
-            tokens_in: 9,   // "TOKENS IN" header
-            tokens_out: 10, // "TOKENS OUT" header
-            reasoning: 9,   // "REASONING" header
-            cache: 14,      // "Cached input %" header
-            tokens_new: 3,  // "NEW" header
-            turns: 5,       // "TURNS" header
-            cost: 4,        // "COST" header
+            id: 2,
+            status: 6,
+            stage: 5,
+            definition: 4,
+            metrics: USAGE_HEADERS
+                .iter()
+                .map(|s| unicode_width::UnicodeWidthStr::width(*s))
+                .collect(),
+            clip_width: None,
         };
         for (id, run) in runs {
             let raw_id = *id;
             let raw_status = run_status(run);
             let raw_stage = run.stage.as_str();
             let raw_def = run.definition.as_str();
-            let [ti, to, tr, tc, tn, tu, cd] = run_usage_cells(run);
+            let cells = run_usage_cells(run);
 
             // For text columns we measure display width, not byte length.
             w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
@@ -1187,32 +1211,25 @@ impl ColumnWidths {
             w.definition = w
                 .definition
                 .max(unicode_width::UnicodeWidthStr::width(raw_def));
-            w.tokens_in = w.tokens_in.max(ti.len());
-            w.tokens_out = w.tokens_out.max(to.len());
-            w.reasoning = w.reasoning.max(tr.len());
-            w.cache = w.cache.max(tc.len());
-            w.tokens_new = w.tokens_new.max(tn.len());
-            w.turns = w.turns.max(tu.len());
-            w.cost = w.cost.max(cd.len());
+            for (width, cell) in w.metrics.iter_mut().zip(cells) {
+                *width = (*width).max(unicode_width::UnicodeWidthStr::width(cell.as_str()));
+            }
         }
         w
     }
 
-    /// Clamp text columns so the total row fits within `max_width`.
-    /// Accounting columns (tokens/cost) are never shrunk; text columns
-    /// (id, status, stage, definition) give up space proportionally.
+    /// Retain the longest metric prefix that fits beside the identity minima.
     fn clamp(&mut self, max_width: usize) {
-        // Fixed overhead per row: "▶ " (2) + "  " separator between each of
-        // the 11 columns (10 gaps × 2 spaces = 20).
-        const OVERHEAD: usize = 2 + 10 * 2;
-        let fixed = OVERHEAD
-            + self.tokens_in
-            + self.tokens_out
-            + self.reasoning
-            + self.cache
-            + self.tokens_new
-            + self.turns
-            + self.cost;
+        const IDENTITY_MIN: usize = 2 + 6 + 5 + 4;
+        const OVERHEAD: usize = 2 + 3 * 2;
+        self.clip_width = (max_width < OVERHEAD + IDENTITY_MIN).then_some(max_width);
+        while !self.metrics.is_empty()
+            && OVERHEAD + IDENTITY_MIN + self.metrics.iter().map(|w| w + 2).sum::<usize>()
+                > max_width
+        {
+            self.metrics.pop();
+        }
+        let fixed = OVERHEAD + self.metrics.iter().map(|w| w + 2).sum::<usize>();
         let text_budget = max_width.saturating_sub(fixed);
         let text_desired = self.id + self.status + self.stage + self.definition;
         if text_desired <= text_budget {
@@ -1301,41 +1318,11 @@ impl RunsView {
         };
 
         let sel = if selected { "▶" } else { " " };
-        let id_str = truncate_str(id, w.id);
-        let raw_status = run_status(run);
-        let status_str = truncate_str(&raw_status, w.status);
-        let stage_str = truncate_str(&run.stage, w.stage);
-        let def_str = truncate_str(&run.definition, w.definition);
-        let [tokens_in, tokens_out, reasoning, cache, tokens_new, turns, cost] =
-            run_usage_cells(run);
-
-        // Build with display-width padding so Unicode stage/definition
-        // names don't misalign subsequent columns.
-        let parts = vec![
-            format!("{sel} "),
-            pad_to_display_width(&id_str, w.id),
-            "  ".to_string(),
-            pad_to_display_width(&status_str, w.status),
-            "  ".to_string(),
-            pad_to_display_width(&stage_str, w.stage),
-            "  ".to_string(),
-            pad_to_display_width(&def_str, w.definition),
-            "  ".to_string(),
-            pad_to_display_width(&tokens_in, w.tokens_in),
-            "  ".to_string(),
-            pad_to_display_width(&tokens_out, w.tokens_out),
-            "  ".to_string(),
-            pad_to_display_width(&reasoning, w.reasoning),
-            "  ".to_string(),
-            pad_to_display_width(&cache, w.cache),
-            "  ".to_string(),
-            pad_to_display_width(&tokens_new, w.tokens_new),
-            "  ".to_string(),
-            pad_to_display_width(&turns, w.turns),
-            "  ".to_string(),
-            cost,
-        ];
-        let text = parts.concat();
+        let text = w.line(
+            sel,
+            [id, &run_status(run), &run.stage, &run.definition],
+            &run_usage_cells(run),
+        );
         Line::from(Span::styled(text, style))
     }
 
@@ -1438,33 +1425,11 @@ impl RunsView {
             .add_modifier(Modifier::BOLD);
 
         // Column-header row using the same computed widths.
-        let col_header = {
-            let parts = vec![
-                "  ".to_string(),
-                pad_to_display_width("ID", widths.id),
-                "  ".to_string(),
-                pad_to_display_width("STATUS", widths.status),
-                "  ".to_string(),
-                pad_to_display_width("STAGE", widths.stage),
-                "  ".to_string(),
-                pad_to_display_width("DEF", widths.definition),
-                "  ".to_string(),
-                pad_to_display_width("TOKENS IN", widths.tokens_in),
-                "  ".to_string(),
-                pad_to_display_width("TOKENS OUT", widths.tokens_out),
-                "  ".to_string(),
-                pad_to_display_width("REASONING", widths.reasoning),
-                "  ".to_string(),
-                pad_to_display_width("Cached input %", widths.cache),
-                "  ".to_string(),
-                pad_to_display_width("NEW", widths.tokens_new),
-                "  ".to_string(),
-                pad_to_display_width("TURNS", widths.turns),
-                "  ".to_string(),
-                "COST".to_string(),
-            ];
-            parts.concat()
-        };
+        let col_header = widths.line(
+            " ",
+            ["ID", "STATUS", "STAGE", "DEF"],
+            &USAGE_HEADERS.map(str::to_string),
+        );
 
         let header_lines = vec![
             Line::from(Span::styled("  g r e m l i n s", header_style)),
@@ -2263,7 +2228,6 @@ mod tests {
         let left = (0..20).map(|x| buf[(x, 1)].symbol()).collect::<String>();
         assert!(left.contains('◈'), "{left}");
         let text = dump_buffer(&buf);
-        assert!(!text.contains("TOKENS IN"));
         assert!(!text.contains("g r e m l i n s"));
         assert!(!text.contains("STATUS"));
     }
@@ -4335,86 +4299,128 @@ mod tests {
     }
 
     #[test]
-    fn run_usage_cells_preserves_cumulative_counts_and_cache() {
-        let mut run = ActiveRun {
-            status: "running".to_string(),
-            stage: String::new(),
-            sub_stage: String::new(),
-            definition: String::new(),
-            project: String::new(),
-            usage_revision: None,
-            prompt_tokens: Some(10_000),
-            completion_tokens: Some(5_000),
-            reasoning_tokens: Some(500),
-            cached_input_tokens: Some(2_000),
-            cache_creation_input_tokens: Some(100),
-            turns: Some(1_000),
-            cost_usd: Some(0.42),
-            last_prompt_tokens: Some(1_000),
-            last_cached_input_tokens: Some(750),
-        };
-        assert_eq!(
-            run_usage_cells(&run),
-            ["10,000", "5,000", "500", "20%", "100", "1000", "$0.4200"]
-        );
-        run.last_prompt_tokens = None;
-        run.last_cached_input_tokens = None;
-        assert_eq!(run_usage_cells(&run)[3], "20%");
-        run.cached_input_tokens = Some(0);
-        assert_eq!(run_usage_cells(&run)[3], "0%");
-        run.cached_input_tokens = Some(10_000);
-        assert_eq!(run_usage_cells(&run)[3], "100%");
-        run.prompt_tokens = Some(0);
-        assert_eq!(run_usage_cells(&run)[3], "-");
-        run.prompt_tokens = Some(10_000);
-        run.cached_input_tokens = None;
-        assert_eq!(run_usage_cells(&run)[3], "-");
-        run.prompt_tokens = None;
-        run.completion_tokens = None;
-        run.reasoning_tokens = None;
-        run.cache_creation_input_tokens = None;
-        run.turns = None;
-        run.cost_usd = None;
-        assert_eq!(run_usage_cells(&run), ["-"; 7]);
-    }
+    fn watch_table_cumulative_metrics_align_wide_narrow_and_restored() {
+        use unicode_width::UnicodeWidthStr;
 
-    #[test]
-    fn watch_table_cache_column_uses_cumulative_values_not_last_turn() {
-        let mut live = new_live(140, 8);
         let mut app = App::new();
-        app.project_name = "gremlins".to_string();
-
-        app.active_runs.insert(
-            "g1".to_string(),
-            ActiveRun {
-                status: "running".to_string(),
-                stage: "build".to_string(),
-                sub_stage: String::new(),
-                definition: "def".to_string(),
-                project: "gremlins".to_string(),
-                usage_revision: None,
-                // Cumulative: 10k prompt, 2k cached → 20%
-                prompt_tokens: Some(10_000),
-                completion_tokens: Some(5_000),
-                reasoning_tokens: Some(500),
-                cached_input_tokens: Some(2_000),
-                cache_creation_input_tokens: Some(100),
-                turns: Some(3),
-                cost_usd: Some(0.42),
-                // Last-turn: 1k prompt, 750 cached → 75%
-                last_prompt_tokens: Some(1_000),
-                last_cached_input_tokens: Some(750),
-            },
-        );
-
-        app.screen = Screen::Runs;
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(visible.contains("Cached input %"), "{visible}");
-        assert!(visible.contains("20%"), "{visible}");
-        assert!(!visible.contains("75%"), "{visible}");
+        app.chat_run_id = None;
+        let stage = "構築🦀e\u{301}長いステージ".repeat(3);
+        for (id, prompt, cached, output, reasoning, turns, cost) in [
+            ("g1", 1_000, 260, 36, 5, 4, 0.25),
+            ("g2", 90_000, 90_000, 7, 123, 12, 12.5),
+        ] {
+            let mut run = ActiveRun::new("running");
+            run.stage = stage.clone();
+            run.definition = "definition".into();
+            run.prompt_tokens = Some(prompt);
+            run.cached_input_tokens = Some(cached);
+            run.completion_tokens = Some(output);
+            run.reasoning_tokens = Some(reasoning);
+            run.turns = Some(turns);
+            run.cost_usd = Some(cost);
+            // Neither cache creation nor last-turn usage belongs in listing cells.
+            run.cache_creation_input_tokens = Some(987_654);
+            run.last_prompt_tokens = Some(100);
+            run.last_cached_input_tokens = Some(75);
+            app.active_runs.insert(id.into(), run);
+        }
+        app.watch_selection = Some("g1".into());
+        let mut ctx = render_context(&app, "0");
+        ctx.watch_ids = ["g1", "g2"].map(String::from).to_vec();
+        ctx.watch_selection = Some("g1");
+        let view = RunsView::new();
+        let expected = [
+            ["740", "36", "5", "26%", "1k", "4", "$0.2500"],
+            ["0", "7", "123", "100%", "90k", "12", "$12.5000"],
+        ];
+        let mut wide = None;
+        // At 45 cells exactly the first four metrics fit beside identity minima.
+        for (width, metric_count) in [(240, 7), (45, 4), (240, 7), (4, 0)] {
+            let area = Rect::new(0, 0, width, 20);
+            let mut buf = Buffer::empty(area);
+            view.render_table(area, &mut buf, &ctx);
+            // Skip continuation cells of wide glyphs when reconstructing text.
+            let row = |y| {
+                let mut text = String::new();
+                let mut x = 0;
+                while x < width {
+                    let symbol = buf[(x, y)].symbol();
+                    text.push_str(symbol);
+                    x += UnicodeWidthStr::width(symbol).max(1) as u16;
+                }
+                text.trim_end().to_owned()
+            };
+            let header = if metric_count == 0 {
+                String::new()
+            } else {
+                row(1)
+            };
+            let first = (0..area.height)
+                .find(|&y| row(y).contains("g1"))
+                .expect("first run remains visible");
+            if metric_count > 0 {
+                assert_eq!(first, 3);
+            }
+            let rows = [row(first), row(first + 1)];
+            assert!(rows[0].starts_with("▶ "), "{rows:?}");
+            assert!(rows[0].contains("g1"), "{rows:?}");
+            assert!(rows[1].contains("g2"), "{rows:?}");
+            assert_eq!(view.viewport.borrow().heights, [1, 1]);
+            assert_eq!(row(first + 2), "");
+            for text in [&header, &rows[0], &rows[1]] {
+                assert!(UnicodeWidthStr::width(text.as_str()) <= width as usize);
+            }
+            assert_eq!(
+                header.split_whitespace().skip(4).collect::<Vec<_>>(),
+                &USAGE_HEADERS[..metric_count],
+                "{header}"
+            );
+            for (text, values) in rows.iter().zip(expected) {
+                if metric_count == 0 {
+                    assert_eq!(text, if text == &rows[0] { "▶ g1" } else { "  g2" });
+                    continue;
+                }
+                assert_eq!(
+                    text.split_whitespace()
+                        .rev()
+                        .take(metric_count)
+                        .collect::<Vec<_>>(),
+                    values[..metric_count]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    "{text}"
+                );
+                let mut before = text.len();
+                let mut header_before = header.len();
+                for index in (0..metric_count).rev() {
+                    let label = USAGE_HEADERS[index];
+                    let value = values[index];
+                    let header_start = header[..header_before].rfind(label).unwrap();
+                    let header_end = header_start + label.len();
+                    header_before = header_start;
+                    let value_start = text[..before].rfind(value).unwrap();
+                    let value_end = value_start + value.len();
+                    before = value_start;
+                    assert_eq!(
+                        UnicodeWidthStr::width(&header[..header_end]),
+                        UnicodeWidthStr::width(&text[..value_end]),
+                        "width={width}, label={label}: {text}"
+                    );
+                }
+                assert!(!text.contains("75%"), "{text}");
+                assert!(!text.contains("987"), "{text}");
+            }
+            if width == 240 {
+                assert!(rows[0].contains(&stage), "{}", rows[0]);
+                if let Some(previous) = &wide {
+                    assert_eq!(previous, &buf);
+                } else {
+                    wide = Some(buf);
+                }
+            }
+        }
     }
 
     #[test]
