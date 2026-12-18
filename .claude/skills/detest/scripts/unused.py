@@ -18,6 +18,15 @@ ITEM = re.compile(
 IMPL = re.compile(r"\bimpl\b")
 HEADER_TOKEN = re.compile(r"->|(?:r#)?[A-Za-z_]\w*|[^\s]")
 DERIVE = re.compile(r"#\[\s*derive\s*\(")
+FORMAT_CAPTURE = re.compile(
+    r"\{\{|\}\}|\{(?P<field>[A-Za-z_]\w*|[0-9]*)(?::(?P<spec>[^{}]*))?\}"
+)
+FORMAT_PARAMETER = re.compile(r"\b([A-Za-z_]\w*)\$")
+SERDE = re.compile(r"#\s*\[\s*serde\s*\(")
+SERDE_PATH = re.compile(
+    r'\b(?P<key>default|deserialize_with|serialize_with|with|skip_serializing_if|getter|'
+    r'from|try_from|into)\s*=\s*(?P<quote>")'
+)
 
 
 @dataclass(frozen=True)
@@ -125,6 +134,49 @@ def _definition_header(src: Source, start: int) -> tuple[int, int]:
     return start, pos + end.start() if end else len(src.masked)
 
 
+def _literal_references(src: Source):
+    """Treat format captures and serde paths as names, not arbitrary string words."""
+    for literal in src.literals.values():
+        for name in _format_names(literal.value):
+            yield literal.quote, name
+    for attr in SERDE.finditer(src.masked):
+        end = matching(src.masked, attr.end() - 1)
+        for value in SERDE_PATH.finditer(src.masked, attr.end(), end):
+            literal = src.literals[value.start("quote")]
+            name = _serde_name(value.group("key"), literal.value)
+            if name:
+                yield literal.quote, name
+
+
+def _format_names(value: str):
+    for capture in FORMAT_CAPTURE.finditer(value):
+        field = capture.group("field")
+        if field and IDENT.fullmatch(field):
+            yield field
+        yield from FORMAT_PARAMETER.findall(capture.group("spec") or "")
+
+
+def _serde_name(key: str, value: str) -> str | None:
+    if key in {"from", "try_from", "into"}:
+        depth, outer = 0, []
+        for char in value:
+            if char == "<":
+                depth += 1
+                outer.append(" ")
+            elif char == ">":
+                depth -= 1
+            elif depth == 0:
+                outer.append(char)
+        value = "".join(outer)
+    names = IDENT.findall(value)
+    return names[-1].removeprefix("r#") if names else None
+
+
+def _names(src: Source):
+    names = ((m.start(), m.group().removeprefix("r#")) for m in IDENT.finditer(src.masked))
+    return sorted((*names, *_literal_references(src)))
+
+
 def _references(ws: Workspace):
     production, tests = defaultdict(set), defaultdict(list)
     functions = defaultdict(list)
@@ -139,12 +191,12 @@ def _references(ws: Workspace):
             key=lambda r: r[0],
         )
         cursor, active = 0, []
-        for m in IDENT.finditer(src.masked):
-            while cursor < len(ranges) and ranges[cursor][0] <= m.start():
+        for offset, name in _names(src):
+            while cursor < len(ranges) and ranges[cursor][0] <= offset:
                 active.append(ranges[cursor])
                 cursor += 1
-            active = [r for r in active if r[1] >= m.start()]
-            name, line = m.group().removeprefix("r#"), src.line_of(m.start())
+            active = [r for r in active if r[1] >= offset]
+            line = src.line_of(offset)
             if not ws.is_test_code(path, line):
                 production[name].add((path, line))
                 continue

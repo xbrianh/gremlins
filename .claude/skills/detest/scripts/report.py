@@ -93,8 +93,9 @@ def _no_lines(tests: list[str], label) -> list[str]:
 
 def _test_only_code(groups: dict) -> list[str]:
     out = ["## Production code only tests reach", "",
-           "Static name matching: an item sharing its name with a production identifier elsewhere",
-           "is missed, and items reached only through macros may be listed falsely.", ""]
+           "Static name matching includes identifiers, inline format captures in all strings,",
+           "and serde attribute paths. An item sharing a referenced name is missed; other",
+           "macro-only references may still be listed falsely.", ""]
     for key, title in (("no_references", "No references at all"),
                        ("test_only", "Referenced only by tests")):
         items = groups[key]
