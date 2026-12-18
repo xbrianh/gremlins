@@ -69,12 +69,22 @@ build:
 release:
 	cargo build --release
 
+# The overlay tests exercise only .gremlins/bin, so a passing run is recorded
+# under the content hash of that tree (tracked and untracked files) plus the
+# bats and git versions, and skipped while that hash is unchanged.
+BATS_INPUTS_HASH = $(shell { git ls-files -co --exclude-standard -z .gremlins/bin | xargs -0 shasum 2>&1; bats --version; git --version; } | shasum | cut -c1-40)
+BATS_STAMP = $(CARGO_TARGET_DIR)/bats-passed/$(BATS_INPUTS_HASH)
+
 test-overlay-tools:
 	@command -v bats >/dev/null 2>&1 || { \
 		echo "error: bats is required for overlay tests; install bats-core (apt-get install bats or brew install bats-core)." >&2; \
 		exit 1; \
 	}
-	bats .gremlins/bin/tests/
+	@if [ -e "$(BATS_STAMP)" ]; then \
+		echo "bats: .gremlins/bin unchanged since a passing run, skipping"; \
+	else \
+		bats .gremlins/bin/tests/ && mkdir -p "$(dir $(BATS_STAMP))" && touch "$(BATS_STAMP)"; \
+	fi
 
 # --- Install ---
 
