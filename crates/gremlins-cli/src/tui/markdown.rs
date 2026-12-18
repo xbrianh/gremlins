@@ -253,8 +253,15 @@ impl<const MAPPED: bool> Assembly<MAPPED> {
         }
     }
     fn slice_runs(&self, range: Range<usize>) -> Vec<SourceRun> {
-        self.runs
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let start = self
+            .runs
+            .partition_point(|run| run.bytes.end <= range.start);
+        self.runs[start..]
             .iter()
+            .take_while(|run| run.bytes.start < range.end)
             .filter_map(|r| {
                 let start = r.bytes.start.max(range.start);
                 let end = r.bytes.end.min(range.end);
@@ -274,6 +281,74 @@ impl<const MAPPED: bool> Assembly<MAPPED> {
             })
             .collect()
     }
+    /// Map code separately: container prefixes have no rendered bytes, while
+    /// each line-ending byte becomes its own generated space.
+    fn code_payload(
+        &mut self,
+        span: Span<'static>,
+        source: Range<usize>,
+        markdown: &str,
+        quote_depth: usize,
+        indent: usize,
+    ) {
+        if !MAPPED {
+            self.spans.push(span);
+            return;
+        }
+        let raw = &markdown[source.clone()];
+        let ticks = raw.bytes().take_while(|b| *b == b'`').count();
+        let inner = source.start + ticks..source.end - ticks;
+        let mut normalized = String::new();
+        let mut mapped = Self::default();
+        let mut at = inner.start;
+        while at < inner.end {
+            let start = at;
+            while at < inner.end && !matches!(markdown.as_bytes()[at], b'\r' | b'\n') {
+                at += 1;
+            }
+            if start < at {
+                let text = &markdown[start..at];
+                mapped.payload(Span::raw(text.to_owned()), start..at, markdown);
+                normalized.push_str(text);
+            }
+            if at == inner.end {
+                break;
+            }
+            // pulldown-cmark normalizes CRLF to two spaces in code spans.
+            while at < inner.end && matches!(markdown.as_bytes()[at], b'\r' | b'\n') {
+                mapped.anchor = at;
+                mapped.push(Span::raw(" "));
+                normalized.push(' ');
+                at += 1;
+                if markdown.as_bytes()[at - 1] == b'\n' {
+                    break;
+                }
+            }
+            at += continuation_prefix(&markdown[at..inner.end], quote_depth, indent);
+        }
+        let trim = normalized.starts_with(' ')
+            && normalized.ends_with(' ')
+            && normalized.bytes().any(|b| b != b' ');
+        let range = if trim {
+            1..normalized.len() - 1
+        } else {
+            0..normalized.len()
+        };
+        if &normalized[range.clone()] == span.content.as_ref() {
+            self.runs
+                .extend(mapped.slice_runs(range).into_iter().map(|mut run| {
+                    run.bytes = run.bytes.start + self.len..run.bytes.end + self.len;
+                    run
+                }));
+            self.len += span.content.len();
+            self.spans.push(span);
+        } else {
+            // Preserve the parser's authoritative payload even for containers
+            // whose indentation cannot be reconstructed here.
+            self.payload(span, inner, markdown);
+        }
+    }
+
     fn payload(&mut self, span: Span<'static>, source: Range<usize>, markdown: &str) {
         if !MAPPED {
             self.spans.push(span);
@@ -288,37 +363,6 @@ impl<const MAPPED: bool> Assembly<MAPPED> {
                 literal: true,
                 offset: 0,
             });
-        } else if raw.replace(['\n', '\r'], " ") == text {
-            // Inline code normalizes line endings, but the remaining payload
-            // still has exact source positions on either side of each break.
-            let mut start = 0;
-            for (at, ch) in raw.char_indices() {
-                if ch == '\n' || ch == '\r' {
-                    if start < at {
-                        self.runs.push(SourceRun {
-                            bytes: self.len + start..self.len + at,
-                            source: source.start + start..source.start + at,
-                            literal: true,
-                            offset: 0,
-                        });
-                    }
-                    self.runs.push(SourceRun {
-                        bytes: self.len + at..self.len + at + 1,
-                        source: source.start + at..source.start + at + 1,
-                        literal: false,
-                        offset: 1,
-                    });
-                    start = at + 1;
-                }
-            }
-            if start < raw.len() {
-                self.runs.push(SourceRun {
-                    bytes: self.len + start..self.len + text.len(),
-                    source: source.start + start..source.end,
-                    literal: true,
-                    offset: 0,
-                });
-            }
         } else {
             self.runs.push(SourceRun {
                 bytes: self.len..self.len + text.len(),
@@ -330,6 +374,33 @@ impl<const MAPPED: bool> Assembly<MAPPED> {
         self.len += text.len();
         self.spans.push(span);
     }
+}
+
+fn continuation_prefix(text: &str, quote_depth: usize, mut indent: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    for _ in 0..quote_depth {
+        let spaces = bytes[at..].iter().take_while(|&&b| b == b' ').count();
+        if spaces > indent + 3 || bytes.get(at + spaces) != Some(&b'>') {
+            break;
+        }
+        // List padding may precede a quote rather than follow it.
+        indent = indent.saturating_sub(spaces);
+        at += spaces + 1;
+        if matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        }
+    }
+    let mut columns = 0;
+    while at < bytes.len() && columns < indent {
+        match bytes[at] {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+        at += 1;
+    }
+    at
 }
 
 use crate::tui::motif::{self, glyph};
@@ -747,20 +818,13 @@ impl<const MAPPED: bool> Renderer<'_, MAPPED> {
     fn code(&mut self, code: &str) {
         self.begin_line();
         let style = self.base.fg(DEFAULT_THEME.code_inline_fg);
-        let raw = &self.markdown[self.source.clone()];
-        let ticks = raw.bytes().take_while(|b| *b == b'`').count();
-        let mut source = self.source.start + ticks..self.source.end.saturating_sub(ticks);
-        let inner = &self.markdown[source.clone()];
-        let padding = [' ', '\n', '\r'];
-        if inner.starts_with(padding)
-            && inner.ends_with(padding)
-            && !inner.chars().all(|c| padding.contains(&c))
-        {
-            source.start += 1;
-            source.end -= 1;
-        }
-        self.current
-            .payload(Span::styled(code.to_string(), style), source, self.markdown);
+        self.current.code_payload(
+            Span::styled(code.to_string(), style),
+            self.source.clone(),
+            self.markdown,
+            self.quote_depth,
+            self.list_stack.iter().map(|item| item.bullet_width).sum(),
+        );
     }
 
     fn soft_break(&mut self) {
@@ -1055,10 +1119,7 @@ impl<const MAPPED: bool> Renderer<'_, MAPPED> {
             let row_len = row.len();
             let mut spans = Assembly::<MAPPED>::default();
             for (i, mut cell) in row.into_iter().enumerate() {
-                spans.anchor = cell
-                    .runs
-                    .first()
-                    .map_or(self.source.start, |r| r.source.start);
+                spans.anchor = cell.runs.first().map_or(cell.anchor, |r| r.source.start);
                 let w = widths[i];
                 let cell_width: usize = cell
                     .iter()

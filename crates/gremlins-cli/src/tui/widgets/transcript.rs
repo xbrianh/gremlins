@@ -1148,6 +1148,9 @@ impl LiveAreaWidget for TranscriptWidget {
     }
 
     fn finalize(&mut self, width: u16) {
+        if self.last_width != width {
+            self.response.mark_dirty();
+        }
         self.last_width = width;
         self.rebuild_separator(width);
         self.rebuild_response();

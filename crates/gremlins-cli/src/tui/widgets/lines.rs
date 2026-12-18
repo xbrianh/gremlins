@@ -164,8 +164,9 @@ pub(super) fn strip_ansi(text: &str) -> String {
 /// The byte count addresses the concatenation of `Span::styled_graphemes`
 /// symbols (not terminal cells or raw input bytes). It counts displayed bytes
 /// up to the first retained grapheme after wrap-boundary whitespace is discarded,
-/// including discarded whitespace and overwide symbols before the suffix.
-/// Control-containing graphemes filtered by ratatui are not counted.
+/// including discarded whitespace. Commits stop at a complete-row boundary
+/// before the first overwide grapheme, preserving it in the suffix for a wider
+/// viewport. Control-containing graphemes filtered by ratatui are not counted.
 /// Request fewer than the total rows to retain an uncommitted final row.
 pub(super) fn split_wrapped_line(
     line: &Line<'static>,
@@ -177,12 +178,22 @@ pub(super) fn split_wrapped_line(
     }
     let symbols = rendered_symbols(line);
     let rows = wrapped_symbol_rows(&symbols, width);
-    let count = prefix_rows.min(rows.len());
+    let blocked = symbols.iter().position(|symbol| symbol.width > width);
+    let safe_rows = blocked.map_or(rows.len(), |blocked| {
+        rows.iter()
+            .take_while(|row| row.last().is_some_and(|&index| index < blocked))
+            .count()
+    });
+    let count = prefix_rows.min(safe_rows);
+    if count == 0 {
+        return (Vec::new(), line.clone(), 0);
+    }
     let boundary = rows
         .get(count)
         .and_then(|row| row.first())
         .copied()
         .unwrap_or(symbols.len());
+    let boundary = blocked.map_or(boundary, |blocked| boundary.min(blocked));
     let consumed = symbols[..boundary]
         .iter()
         .map(|symbol| symbol.text.len())
@@ -243,9 +254,11 @@ fn symbols_to_line(
             previous_span = Some(symbol.span);
         }
     }
-    let mut result = source.clone();
-    result.spans = spans;
-    result
+    Line {
+        spans,
+        style: source.style,
+        alignment: source.alignment,
+    }
 }
 
 /// Mirrors ratatui-widgets 0.3.2 reflow::WordWrapper::process_input with
