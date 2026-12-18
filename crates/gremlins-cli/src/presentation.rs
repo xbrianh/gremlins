@@ -148,7 +148,6 @@ impl Usage {
     }
 
     /// Prompt, completion, reasoning, cache ratio, cost, using the supplied cache denominator.
-    #[cfg_attr(not(test), allow(dead_code))] // Retained summary interface; listings format separately.
     pub fn summary_cells(&self, cache_prompt: Option<u64>) -> [String; 5] {
         [
             format_token_count(self.prompt_tokens),
