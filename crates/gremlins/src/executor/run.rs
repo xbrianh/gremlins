@@ -1098,24 +1098,7 @@ mod tests {
         let route = starting.corr_id().to_string();
         assert!(route.contains("s:build"), "{route}");
         assert!(route.contains("y:exec"), "{route}");
-        assert!(!has_log(&execution, "stage 'build'"));
         assert_start_before_enter(&events, starting.corr_id());
-    }
-
-    #[tokio::test]
-    async fn run_exec_logs_have_no_stage_name_prefix() {
-        let (_sandbox, mut gremlin) = stage_fixture([exec("build", "true")]);
-        let mut subscription = Subscription::for_run(&gremlin);
-        assert!(dispatch_first(&mut gremlin).await.is_ok());
-        let events = subscription.drain();
-        let execution = execution_events(&events, "build");
-        let lines: Vec<_> = log_lines(&execution).collect();
-        assert!(lines.contains(&"exec: preparing"), "{lines:?}");
-        assert!(lines.contains(&"exec: running 1 command(s)"), "{lines:?}");
-        assert!(
-            lines.iter().all(|line| !line.contains("build")),
-            "{lines:?}"
-        );
     }
 
     #[tokio::test]

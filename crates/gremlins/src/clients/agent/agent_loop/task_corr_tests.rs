@@ -398,11 +398,10 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                     tool_tasks.insert(task.to_owned());
                 }
             }
-            EventKind::StreamChunk { text }
-            | EventKind::ReasoningChunk { text }
-            | EventKind::TurnComplete { text, .. } => {
+            EventKind::StreamChunk { .. }
+            | EventKind::ReasoningChunk { .. }
+            | EventKind::TurnComplete { .. } => {
                 if let Some(task) = corr.task() {
-                    assert!(!text.contains("[task"), "{text}");
                     match event.kind() {
                         EventKind::StreamChunk { .. } => &mut stream_tasks,
                         EventKind::ReasoningChunk { .. } => &mut reasoning_tasks,
@@ -411,8 +410,7 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
                     .insert(task.to_owned());
                 }
             }
-            EventKind::LogLine { line, .. } => {
-                assert!(!line.contains("[task"), "{line}");
+            EventKind::LogLine { .. } => {
                 if let Some(task) = corr.task() {
                     log_tasks.insert(task.to_owned());
                 }

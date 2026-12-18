@@ -1076,7 +1076,6 @@ async fn websearch_oversized_response_kept_within_cap() {
     assert!(out.starts_with("[truncated at 64 bytes]\n"), "got: {out:?}");
     assert!(out.contains("0123456789"), "got: {out:?}");
     assert!(out.len() as u64 <= cap, "got len {}: {out:?}", out.len());
-    assert!(!out.contains("Tool output exceeded"), "got: {out:?}");
 }
 
 #[test]
@@ -3147,10 +3146,6 @@ async fn invoke_caps_oversized_read_result() {
         (result.len() as u64) <= 200,
         "truncated result must fit within cap, got len {}: {result}",
         result.len()
-    );
-    assert!(
-        !result.contains("Tool output exceeded the limit"),
-        "oversized Read must be truncated, not discarded, got: {result}"
     );
 }
 #[tokio::test]

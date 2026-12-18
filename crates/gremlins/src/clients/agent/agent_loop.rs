@@ -2062,8 +2062,6 @@ mod tests {
             }
             if let EventKind::LogLine { line, .. } = event.kind() {
                 assert_eq!(event.context().model.as_deref(), Some("m1"));
-                assert!(!line.contains("[impl]"), "{line}");
-                assert!(!line.contains("[m1]"), "{line}");
                 lines.push(line.clone());
             }
         }

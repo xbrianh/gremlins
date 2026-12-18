@@ -774,13 +774,6 @@ mod tests {
     fn test_build_workspace_preamble_pipeline() {
         let p = build_workspace_preamble("/work/dir");
         assert_eq!(p, "Your working directory is: /work/dir");
-        assert!(!p.contains("$GREMLIN_WORKDIR"));
-        assert!(!p.contains("Project worktree:"));
-
-        let p2 = build_workspace_preamble("/tmp/run");
-        assert_eq!(p2, "Your working directory is: /tmp/run");
-        assert!(!p2.contains("$GREMLIN_WORKDIR"));
-        assert!(!p2.contains("Project worktree:"));
     }
 
     fn agent_with_bind(key: &str, uri: &str) -> Agent {

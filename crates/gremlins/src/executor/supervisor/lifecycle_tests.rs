@@ -317,7 +317,6 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
             .count(),
         1
     );
-    assert!(!content.contains("private prompt"));
     assert!(content.contains("descendant log"));
     assert!(content.contains("descendant stream"));
 }

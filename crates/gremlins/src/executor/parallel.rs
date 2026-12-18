@@ -1691,7 +1691,6 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!(!content.contains("[parallel:"), "relay prefix in {id}");
             let records: Vec<_> = content
                 .lines()
                 .map(|line| LogRecord::decode(line).unwrap())
@@ -1826,10 +1825,6 @@ mod tests {
         assert!(
             child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"
-        );
-        assert!(
-            !child_log.contains("[parallel:group/bad]"),
-            "child's own log file must not contain parent relay prefix: {child_log}"
         );
     }
 

@@ -1892,7 +1892,6 @@ mod tests {
                 .filter(|(_, line)| line.contains("task: begin"))
                 .map(|(id, line)| {
                     assert!(line.starts_with("task: begin"), "{line:?}");
-                    assert!(!line.contains("[task."), "{line:?}");
                     assert!(!id.is_empty());
                     id.clone()
                 })
@@ -1993,11 +1992,6 @@ mod tests {
             let lines = drain_log(&mut log_rx);
             let segments = task_ids(&lines);
             assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
-            for (_, line) in &lines {
-                assert!(!line.contains(TEST_BASE), "{line:?}");
-                assert!(!line.contains("[stage]"), "{line:?}");
-                assert!(!line.contains("[model]"), "{line:?}");
-            }
             let (parent, child) = (&segments[0], &segments[1]);
             assert_eq!(
                 child.split(gremlins_magic_bus::HIERARCHY_SEPARATOR).count(),

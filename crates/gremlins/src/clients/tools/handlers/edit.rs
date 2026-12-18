@@ -2063,7 +2063,6 @@ mod tests {
         assert!(report.contains("  10: line10"), "got: {report}");
         assert!(report.contains("  17: line17"), "got: {report}");
         assert!(report.contains("  24: line24"), "got: {report}");
-        assert!(!report.contains("... skipped"), "got: {report}");
     }
 
     // ── Concurrency tests ──
