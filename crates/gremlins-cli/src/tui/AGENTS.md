@@ -122,7 +122,15 @@ reset must not mutate the new session's count or transcript.
 Background lifecycle events are run-level and turnless. Route them before
 turn gating, only for the current chat run, even while another conversation is
 selected. They add notices and request refreshes without changing active-turn
-ownership, completing a turn, or waking the model. Background ownership remains
+ownership or completing a turn. Current-run exits (except `stopped`) mark one coalesced wake due;
+when session chat becomes idle the event loop submits `chat` with `wake: true`
+through the shared enriched prompt path. Wakes never consume composer text or
+history. The transcript shows the exact prompt `background commands finished`,
+not operator input sent to the daemon. `started: false` removes that label and
+retires only the matching tentative UI turn back to idle, without touching
+earlier transcript or drafts.
+Interrupts hold automatic wakes until an explicit operator prompt; `/clear`
+drops both due and held wake state. Background ownership remains
 chat-only; headless and nested Task execution are unchanged.
 
 ### Controls

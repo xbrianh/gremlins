@@ -90,6 +90,8 @@ pub(crate) async fn handle_chat(
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
 ) {
+    let request_writer = writer.for_request(request);
+    let writer = &request_writer;
     log::debug!("handle_chat: received chat request");
 
     if let Err(message) = input_rules::chat_preflight(request) {
@@ -261,7 +263,15 @@ pub(crate) async fn handle_chat(
     //    out of the session, installs a fresh per-turn cancel token, runs the
     //    stage, and re-parks it. A `false` reply means the task has exited —
     //    drop the stale handle and report the failure.
+    let wake = request.get("wake").and_then(Value::as_bool) == Some(true);
+    let (wake_decision, decision_rx) = if wake {
+        let (decision, decided) = tokio::sync::oneshot::channel();
+        (Some(decision), Some(decided))
+    } else {
+        (None, None)
+    };
     let prompt = PromptMsg {
+        wake_decision,
         text: text.to_string(),
         context: context.to_string(),
         turn: turn.clone(),
@@ -280,10 +290,34 @@ pub(crate) async fn handle_chat(
         return;
     }
 
+    let release = if let Some(decision_rx) = decision_rx {
+        use super::prompt_msg::WakeDecision;
+        match decision_rx.await {
+            Ok(WakeDecision::Empty) => {
+                let _ = writer
+                    .write_json_line(&ok_response(serde_json::json!({"started": false})))
+                    .await;
+                return;
+            }
+            Ok(WakeDecision::Admitted(release)) => Some(release),
+            Err(_) => {
+                let _ = writer
+                    .write_json_line(&error_response("chat gremlin stopped before wake decision"))
+                    .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     // Acknowledge enqueue only. The bus carries output correlated with this
     // caller's token; an execution identity exists only when its stage starts.
     let ack = serde_json::json!({"chat_run_id": handle.id, "enqueued": true, "turn": turn, "req_id": request.get("req_id")});
     let _ = writer.write_json_line(&ok_response(ack)).await;
+    if let Some(release) = release {
+        let _ = release.send(());
+    }
 }
 
 /// Resolve the session's chat gremlin handle — reuse, resume, or fresh.

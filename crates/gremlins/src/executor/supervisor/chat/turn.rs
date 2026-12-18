@@ -44,6 +44,7 @@ use crate::executor::stage_boundary::{stage_path, StageInvocation};
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
+use super::super::prompt_msg::WakeDecision;
 use super::super::run_registry::RunRegistry;
 use super::super::session_task::SessionTaskHandle;
 use super::payload::PromptMsg;
@@ -214,6 +215,7 @@ async fn run_turn(
     prompt: PromptMsg,
 ) {
     let PromptMsg {
+        wake_decision,
         mut text,
         context,
         turn,
@@ -227,14 +229,48 @@ async fn run_turn(
         ..
     } = prompt;
 
-    // Take the gremlin out of the session. If it was removed underneath us
-    // (a control-side `stop`), there is nothing to run — but a turn was already
-    // acknowledged as streaming, so emit a terminal event for the TUI.
+    let wake = wake_decision.is_some();
+
+    // A control-side stop can remove the gremlin before the queued prompt runs.
+    // Emit a terminal event even if a wake has not yet been acknowledged.
     let Some(mut gremlin) = session_task.take_gremlin(id).await else {
         log::debug!("chat turn {id}: gremlin gone, skipping turn");
-        publish_unstarted_end(id, turn.as_deref());
+        if wake {
+            emit_corr_event(
+                &turn_corr(id, turn.as_deref()),
+                EventKind::Error {
+                    message: "chat gremlin gone before turn started".into(),
+                    turn: turn.clone(),
+                },
+            );
+        } else {
+            publish_unstarted_end(id, turn.as_deref());
+        }
         return;
     };
+
+    let (background_notices, notice_receipt) = gremlin
+        .background_commands
+        .as_ref()
+        .map(|commands| commands.notices())
+        .unwrap_or_default();
+    if wake && notice_receipt.is_none() {
+        session_task.reinsert_gremlin(id, gremlin).await;
+        if let Some(decision) = wake_decision {
+            let _ = decision.send(WakeDecision::Empty);
+        }
+        return;
+    }
+
+    if let Some(decision) = wake_decision {
+        let (release, released) = tokio::sync::oneshot::channel();
+        match decision.send(WakeDecision::Admitted(release)) {
+            Ok(()) => {
+                let _ = released.await;
+            }
+            Err(returned_decision) => drop(returned_decision),
+        }
+    }
 
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
@@ -245,11 +281,6 @@ async fn run_turn(
     let active_skills = session_task.get_combined_skills().await.unwrap_or_default();
     let (trusted_section, unresolved_skills) =
         crate::skills::build_system_prompt_section(all_skills.as_slice(), &active_skills);
-    let (background_notices, notice_receipt) = gremlin
-        .background_commands
-        .as_ref()
-        .map(|commands| commands.notices())
-        .unwrap_or_default();
     let mut dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
         &context,
         &trusted_section,
@@ -260,7 +291,9 @@ async fn run_turn(
         }
         dynamic_preamble.push_str(&background_notices);
     }
-    if !dynamic_preamble.is_empty() {
+    if wake {
+        text = dynamic_preamble;
+    } else if !dynamic_preamble.is_empty() {
         text = format!("{dynamic_preamble}\n---\n{text}");
     }
 

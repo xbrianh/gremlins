@@ -290,21 +290,7 @@ pub(crate) async fn handle_session_op(
     session_task: &SessionTaskHandle,
 ) {
     let writer = &writer.for_request(request);
-    // Capture identity before any await in a background action: replacement may
-    // retire this table while output/stop is in flight.
-    let background_handle = if op == "background" {
-        session_task.get_chat_handle().await
-    } else {
-        None
-    };
-    let background_run_id = if let Some(handle) = &background_handle {
-        Some(handle.id.clone())
-    } else if op == "background" {
-        session_task.get_chat_run_id().await
-    } else {
-        None
-    };
-    let mut response = match op {
+    let response = match op {
         "chat" => {
             handle_chat(request, writer, registry, session_task).await;
             return;
@@ -315,14 +301,7 @@ pub(crate) async fn handle_session_op(
             return;
         }
         "compact" => handle_compact(request, session_task).await,
-        "background" => {
-            handle_session_background(
-                request,
-                registry,
-                background_handle.as_ref().map(|handle| handle.id.as_str()),
-            )
-            .await
-        }
+        "background" => handle_session_background(request, registry, session_task).await,
         "stop" => handle_session_stop(request, registry, session_task).await,
         // Keep the definition read's existing reply path explicit; unlike chat,
         // it is a single reply, not a self-writing handler.
@@ -337,13 +316,32 @@ pub(crate) async fn handle_session_op(
         },
         _ => error_response(&format!("unknown session op: {op:?}")),
     };
-    if op == "background" {
-        response["run_id"] = serde_json::json!(background_run_id);
-    }
     let _ = writer.write_json_line(&response).await;
 }
 
 async fn handle_session_background(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    session_task: &SessionTaskHandle,
+) -> Value {
+    // Capture identity once: replacement may retire this table while
+    // output/stop is in flight. Never trust a request-supplied run ID.
+    let handle = session_task.get_chat_handle().await;
+    let run_id = match &handle {
+        Some(handle) => Some(handle.id.clone()),
+        None => session_task.get_chat_run_id().await,
+    };
+    let mut response = handle_session_background_action(
+        request,
+        registry,
+        handle.as_ref().map(|handle| handle.id.as_str()),
+    )
+    .await;
+    response["run_id"] = serde_json::json!(run_id);
+    response
+}
+
+async fn handle_session_background_action(
     request: &Value,
     registry: &Arc<RunRegistry>,
     run_id: Option<&str>,

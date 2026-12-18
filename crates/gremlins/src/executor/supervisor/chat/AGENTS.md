@@ -105,9 +105,32 @@ and display gaps/reconnect, and after clear/replacement; clear resets the count,
 and stale replies/retired-run events are ignored. None of this changes turn
 ownership or enables background commands outside session chat.
 
-Before each new prompt, `run_turn` prepends running and newly finished command
-notices. Finished IDs are delivery receipts: restore notices when prompt
-setup/delivery fails, and do not generate unsolicited model turns on completion.
+Before each operator prompt, `run_turn` prepends running and newly finished command
+notices. An explicit `chat` request with literal `wake: true` rejects any `text`,
+`target`, or `nonce` field, including empty or null values. `handle_chat` queues
+an optional decision oneshot (present only for wakes) with the normal per-turn inputs; no socket
+writer enters the prompt queue. Notice receipts are reserved only inside
+`run_turn`. Without a completion receipt, `run_turn` re-parks the gremlin before
+sending `Empty`, without creating a turn or publishing events. `handle_chat`
+owns exactly one request-scoped reply: `{"type":"ok","started":false}` for
+`Empty`, or the usual enqueue acknowledgment for `Admitted`. Admission carries a
+release oneshot: the driver waits until the handler attempts its acknowledgment
+before producing turn events. Dropping the handler or release sender also releases
+this wait; admitted execution proceeds independently of client liveness. No decision
+sender is retained while waiting. Dropped undecided wakes receive a handler-owned
+request error; missing gremlins still emit a correlated Error, and queued prompts
+drained on shutdown still publish a terminal event. A successful wake uses
+the normal repository-context/skills preamble plus command notices, without a
+separator or synthetic operator text. `TurnRunner` owns receipt delivery and
+restoration once a turn proceeds.
+
+The TUI coalesces current-chat completion events (except `stopped`) into one wake
+due flag and submits a wake when session chat is idle. Interrupts hold automatic
+wakes until an explicit operator prompt; `/clear` drops both due and held state.
+Wakes preserve composer text and history. A `started: false` reply removes only
+the matching tentative turn and its `background commands finished` label, leaving
+earlier transcript and drafts intact. The daemon never starts a model turn from
+completion events alone.
 Discarding/replacing chat or closing the session stops commands through registry
 cleanup: unwind active producers, signal all groups, join pumps, flush accounting,
 drain store writers, close the run log, then write terminal state/finished marker.
@@ -123,9 +146,9 @@ process environment captured once at startup.
 - **A gremlin is in exactly one place at a time.** While a turn runs, the
   gremlin is removed from the session and held by `run_turn`. After the turn,
   `TurnRunner` re-parks it.
-- **`TurnRunner` owns the terminal path.** Every exit from `run_turn` must go
-  through a `TurnRunner` method — don't re-insert, restore the run-map token, or
-  signal done by hand.
+- **`TurnRunner` owns the terminal path.** Once a turn proceeds, every exit must
+  go through a `TurnRunner` method. A no-receipt wake re-parks before installing
+  any turn state and reports `Empty` to the handler, without a terminal event.
 - **The persistent task is the only driver.** The gremlin is never driven
   outside `chat_gremlin_task`; untargeted `handle_chat` only queues idle prompts,
   while targeted corrections go through exact execution input.

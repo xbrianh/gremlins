@@ -184,6 +184,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         handle
             .prompt_tx
             .send(PromptMsg {
+                wake_decision: None,
                 text: token.clone(),
                 context: String::new(),
                 turn: Some(token),
@@ -224,6 +225,198 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     assert!(captured[2].contains("[background finished: exit 7;"));
     assert!(captured[3].contains("[background finished: exit 7;"));
     assert!(!captured[4].contains("background finished"));
+    assert!(commands.notices().0.is_empty());
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn background_notices_follow_wake_delivery() {
+    use crate::clients::tools::command_streams::CommandStreams;
+    use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
+    use crate::clients::tools::BackgroundCommands;
+    use crate::events::{EventContext, EventRoute};
+    use crate::executor::supervisor::{
+        rpc::ReplyWriter, run_registry::RunRegistry, session::handle_session_op,
+        session_task::spawn_session_task,
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let suffix = crate::executor::state::token_hex(8);
+    let model_spec = format!("openai/notices-{suffix}");
+    let sandbox =
+        crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {model_spec}\n")));
+    let model = crate::model_uri::ModelURI::parse(&model_spec).unwrap();
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    crate::clients::client::install_test_backend(
+        &model.to_string(),
+        Arc::new(NoticeBackend {
+            script: named_mock("notices", [reply_turn("ok", "done")]),
+            prompts: prompts.clone(),
+        }),
+    );
+    let gremlin = super::super::create_chat_gremlin(
+        &format!("chat-notices-{suffix}"),
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+    )
+    .unwrap();
+    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let runtime = AgentLoopRuntime {
+        route: EventRoute::new(
+            CorrId::new().with_run(gremlin.id.to_string()),
+            EventContext::default(),
+        ),
+        cwd: Some(sandbox.path().to_path_buf()),
+        command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+        background_commands: Some(commands.clone()),
+        extra_env: None,
+        base_env: None,
+        sandbox: SandboxMode::AllowAll,
+        allowed_tools: None,
+        task_fn: None,
+        turn: 0,
+        id_prefix: String::new(),
+        event_payload_id: String::new(),
+        discovered_skills: None,
+        path_context: Default::default(),
+    };
+    let (output, _) = crate::clients::tools::handlers::bash::bash_invoke(
+        &runtime,
+        r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
+        "notice-command",
+    ).await;
+    assert!(output.contains("running in background"), "{output}");
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let handle = super::super::turn::spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        .await
+        .unwrap();
+
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, output) = server.into_split();
+    let writer = ReplyWriter::new(output);
+    let mut replies = BufReader::new(client).lines();
+
+    std::fs::write(sandbox.join("release"), "").unwrap();
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, receipt) = commands.notices();
+            if let Some(receipt) = receipt {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    receipt.restore();
+
+    // One wake consumes the completion; a second wake must not create a turn.
+    for index in 0..2 {
+        let token = format!("notice-turn-{index}");
+        let (_subscription, mut events) = subscribe_run(&handle.id);
+        let request = json!({
+            "turn": token,
+            "req_id": index,
+            "context": "NOTICE_REPOSITORY_CONTEXT",
+            "project_root": sandbox.path(),
+            "wake": true,
+        });
+        handle_session_op(
+            "chat",
+            &request,
+            &writer,
+            "wake-session",
+            &registry,
+            &session,
+        )
+        .await;
+        if index == 1 {
+            let parked = session
+                .take_gremlin(&handle.id)
+                .await
+                .expect("empty wake re-parks before replying");
+            assert!(session.reinsert_gremlin(&handle.id, parked).await);
+        }
+        {
+            let line = tokio::time::timeout(Duration::from_secs(10), replies.next_line())
+                .await
+                .expect("chat reply must arrive")
+                .unwrap()
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["type"], "ok", "{reply}");
+            assert_eq!(reply["req_id"], index, "{reply}");
+            if reply.get("started").is_some() {
+                assert_eq!(index, 1, "{reply}");
+                assert_eq!(reply["started"], false, "{reply}");
+                assert!(reply.get("enqueued").is_none(), "{reply}");
+            } else {
+                assert_eq!(reply["enqueued"], true, "{reply}");
+                assert_ne!(
+                    index, 1,
+                    "no-turn wake must not be acknowledged as enqueued"
+                );
+                assert_eq!(reply["chat_run_id"], handle.id, "{reply}");
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), replies.next_line())
+                .await
+                .is_err(),
+            "chat request received a second reply"
+        );
+        if index == 1 {
+            assert!(events.try_recv().is_err(), "no-turn wake emitted events");
+            assert!(session.get_current_turn().await.is_none());
+            assert_eq!(prompts.lock().unwrap().len(), 1);
+            continue;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let crate::events::Recv::Event(event) = events.recv().await {
+                    if matches!(
+                        event.into_kind(),
+                        EventKind::Done { .. } | EventKind::Ended { .. }
+                    ) {
+                        break;
+                    }
+                }
+            }
+            while !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("chat turn must terminate");
+    }
+    let captured = prompts.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    let wake_prompt = &captured[0];
+    let preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
+        "NOTICE_REPOSITORY_CONTEXT",
+        "",
+    );
+    assert!(wake_prompt.contains(&preamble), "{wake_prompt}");
+    assert!(
+        wake_prompt.contains("[background finished: exit 7;"),
+        "{wake_prompt}"
+    );
+    assert!(!wake_prompt.contains("notice-turn-0"), "{wake_prompt}");
+    assert!(
+        !wake_prompt.contains("---"),
+        "no synthetic operator section: {wake_prompt}"
+    );
     assert!(commands.notices().0.is_empty());
     session.teardown(true).await;
 }

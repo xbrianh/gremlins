@@ -141,6 +141,22 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
     context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
     let session_chat = app.session_chat_target();
+    if context
+        .as_ref()
+        .is_none_or(|context| context.corr_id.task().is_none())
+    {
+        match &event {
+            gremlins::events::EventKind::Done { .. }
+            | gremlins::events::EventKind::Error { .. } => {
+                app.background.resolve_retired_turn(turn.as_deref(), false);
+            }
+            gremlins::events::EventKind::Ended { reason, .. } => {
+                app.background
+                    .resolve_retired_turn(turn.as_deref(), reason == "interrupted");
+            }
+            _ => {}
+        }
+    }
     // Filter turn-scoped events, including task progress, before touching the transcript.
     let expected = app.conversations.session_chat_turn();
     if !turn
@@ -287,6 +303,9 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
         gremlins::events::EventKind::Ended { reason, .. } => {
             // Transcript absence is not owner absence: a submitted turn can end
             // before any transcript turn exists. The owner filter above is authoritative.
+            if reason == "interrupted" {
+                app.background.hold_wakes();
+            }
             let ended_turn = app.conversations.session_chat_turn().map(str::to_owned);
             finish_session_chat_request(app, live_area);
             let msg = format!("chat ended: {reason}");

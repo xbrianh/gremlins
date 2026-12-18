@@ -290,15 +290,12 @@ for background execution; do not send it in runtimes where it is absent.
 
 At the start of the next turn, you are told when a command finishes, so there
 is no need to poll. Every turn lists running commands. Use `kill -- -<pgid>` in
-Bash to stop a process group. Completion does not start a new turn automatically. Commands survive ordinary turn completion and turn
-interruptions, but discarding/replacing chat or ending the session stops them.
+Bash to stop a process group. When chat is idle, a finished command starts a
+turn whose message is the notice block. A command the operator stopped does
+not start a turn. After an interrupt, the notice waits for the operator's next
+message. Commands survive ordinary turn completion and turn interruptions,
+but discarding/replacing chat or ending the session stops them.
 Nested Task agents cannot start session-owned background commands.
-
-Operators can use `/bg` to list commands, `/bg <id>` to read output, and
-`/bg stop <id>` to stop one. These always address session chat, regardless of
-which run is selected. Use full command IDs or unique prefixes, not `bash://`
-URIs. List states are `running`, `exit N`, `killed`, or `stopped`, with elapsed
-duration while running and fixed duration after completion.
 
 ## Guidelines
 

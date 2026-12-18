@@ -6,6 +6,9 @@ pub(super) struct BackgroundState {
     count: usize,
     refresh: bool,
     generation: u64,
+    wake_due: bool,
+    wake_held: bool,
+    retired_turn: Option<String>,
 }
 
 impl Default for BackgroundState {
@@ -14,6 +17,9 @@ impl Default for BackgroundState {
             count: 0,
             refresh: true,
             generation: 0,
+            wake_due: false,
+            wake_held: false,
+            retired_turn: None,
         }
     }
 }
@@ -30,7 +36,33 @@ impl BackgroundState {
 
     pub(super) fn reset(&mut self) {
         self.count = 0;
+        self.wake_due = false;
+        self.wake_held = false;
+        self.retired_turn = None;
         self.invalidate();
+    }
+
+    pub(super) fn hold_wakes(&mut self) {
+        self.wake_held = true;
+    }
+
+    pub(super) fn retire_turn(&mut self, turn: Option<&str>) {
+        if let Some(turn) = turn {
+            self.retired_turn = Some(turn.to_owned());
+        }
+    }
+
+    pub(super) fn resolve_retired_turn(&mut self, turn: Option<&str>, interrupted: bool) {
+        if turn.is_some() && self.retired_turn.as_deref() == turn {
+            self.retired_turn = None;
+            self.wake_held |= interrupted;
+        }
+    }
+
+    pub(super) fn operator_prompt(&mut self) {
+        self.retired_turn = None;
+        self.wake_held = false;
+        self.wake_due = false;
     }
 
     fn begin_list(&mut self) {
@@ -41,6 +73,21 @@ impl BackgroundState {
     fn accepts(&self, tag: &Value) -> bool {
         !self.refresh && tag["generation"].as_u64() == Some(self.generation)
     }
+}
+
+/// Consume one coalesced wake only when session chat has no turn owner.
+pub(super) fn take_wake(app: &mut App) -> bool {
+    if app.session_recreating
+        || app.chat_run_id.is_none()
+        || app.conversations.session_chat_turn().is_some()
+        || app.background.wake_held
+        || app.background.retired_turn.is_some()
+        || !app.background.wake_due
+    {
+        return false;
+    }
+    app.background.wake_due = false;
+    true
 }
 
 pub(super) fn take_refresh_request(app: &mut App) -> Option<(Value, SessionRequest)> {
@@ -165,6 +212,9 @@ pub(super) fn event<B: ratatui::backend::Backend>(
         && context.and_then(|c| c.corr_id.run()) == app.chat_run_id.as_deref()
     {
         app.background.invalidate();
+        if matches!(event, EventKind::BackgroundExited { state, .. } if state != "stopped") {
+            app.background.wake_due = true;
+        }
         live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
             transcript.push_transcript_line(line)
         });

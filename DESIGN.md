@@ -453,7 +453,17 @@ without changing turn ownership.
 
 At each new chat prompt, running IDs and unreported finished IDs are prepended
 to the prompt. Finished notices are delivered once, with receipts restored if
-the carrying turn is discarded. Completion does not start an unsolicited model turn.
+the carrying turn is discarded. The TUI coalesces current-run completion events
+(other than operator-stopped commands) into a due wake. Once session chat is idle
+and not being replaced, it submits `chat` with `wake: true` instead of `text`,
+using the same turn reservation and request enrichment as operator messages.
+The daemon runs a turn with the preamble and notice block, without operator text.
+If no finished notice is pending, it replies `{"type":"ok","started":false}`
+without emitting turn events; the TUI removes its tentative turn and prompt.
+An interrupted turn holds automatic wakes until the operator's next message,
+which clears the hold and due flag and carries notices normally. `/clear` resets
+both flags. Only completion events make a wake due: there is no polling or retry,
+and wakes neither change the selected conversation nor consume composer drafts.
 Normal turn completion and turn interruption preserve table-owned commands.
 Session discard/replacement or run stop terminates them: unwind the active
 producer, signal all command groups before awaiting any pump, join pumps,
