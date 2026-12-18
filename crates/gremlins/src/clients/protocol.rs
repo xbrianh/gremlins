@@ -21,16 +21,6 @@ impl UsageStats {
             reasoning_tokens: add_opt(self.reasoning_tokens, other.reasoning_tokens),
         }
     }
-
-    /// Combine optional usage summaries, cloning a lone summary and returning
-    /// `None` only when neither summary is present.
-    pub fn combine(baseline: Option<&Self>, local: Option<&Self>) -> Option<Self> {
-        match (baseline, local) {
-            (Some(baseline), Some(local)) => Some(baseline.plus(local)),
-            (Some(usage), None) | (None, Some(usage)) => Some(usage.clone()),
-            (None, None) => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -113,35 +103,6 @@ mod tests {
                 reasoning_tokens: Some(55),
             },
         );
-    }
-
-    #[test]
-    fn combine_handles_all_summary_options_without_mutation() {
-        let baseline = usage(2, None);
-        let local = usage(3, Some(0));
-        let baseline_before = baseline.clone();
-        let local_before = local.clone();
-        assert!(UsageStats::combine(None, None).is_none());
-        assert_usage_eq(
-            &UsageStats::combine(Some(&baseline), None).unwrap(),
-            &baseline,
-        );
-        assert_usage_eq(&UsageStats::combine(None, Some(&local)).unwrap(), &local);
-        assert_usage_eq(
-            &UsageStats::combine(Some(&baseline), Some(&local)).unwrap(),
-            &usage(5, Some(0)),
-        );
-        // A present empty summary must not be collapsed into absence.
-        assert_usage_eq(
-            &UsageStats::combine(None, Some(&UsageStats::default())).unwrap(),
-            &UsageStats::default(),
-        );
-        let mut combined = UsageStats::combine(Some(&baseline), Some(&local)).unwrap();
-        combined.turns = 99;
-        combined.prompt_tokens = Some(99);
-        assert_eq!(combined.turns, 99);
-        assert_usage_eq(&baseline, &baseline_before);
-        assert_usage_eq(&local, &local_before);
     }
 
     #[test]

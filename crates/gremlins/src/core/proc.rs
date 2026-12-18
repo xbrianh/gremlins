@@ -285,120 +285,6 @@ impl Drop for CancelToken {
     }
 }
 
-pub async fn run_async(
-    cmd: &[String],
-    cwd: Option<&Path>,
-    check: bool,
-    timeout: Option<f64>,
-    _text: bool,
-    env: Option<&HashMap<String, String>>,
-) -> Result<ProcResult, ProcError> {
-    if cmd.is_empty() {
-        return Err(ProcError::EmptyCommand);
-    }
-    if let Some(t) = timeout {
-        if !t.is_finite() || t < 0.0 || t > Duration::MAX.as_secs_f64() {
-            return Err(ProcError::InvalidTimeout(t));
-        }
-    }
-
-    let mut command = tokio::process::Command::new(&cmd[0]);
-    command.args(&cmd[1..]);
-    command.stdout(std::process::Stdio::piped());
-    command.stderr(std::process::Stdio::piped());
-    command.kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.as_std_mut().process_group(0);
-    }
-    if let Some(dir) = cwd {
-        command.current_dir(dir);
-    }
-    if let Some(e) = env {
-        command.env_clear();
-        command.envs(e.iter());
-    }
-
-    let mut child = command.spawn().map_err(ProcError::Io)?;
-    let pid = child
-        .id()
-        .ok_or_else(|| ProcError::Io(io::Error::other("child process has no pid")))?;
-    let mut cancel = CancelToken::new(pid);
-
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-
-    let stdout_handle = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
-        buf
-    });
-
-    let stderr_handle = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
-        buf
-    });
-
-    let wait_result = match timeout {
-        Some(t) => match tokio::time::timeout(Duration::from_secs_f64(t), child.wait()).await {
-            Ok(result) => result.map_err(ProcError::Io),
-            Err(_elapsed) => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-
-                let drain = async {
-                    let stdout_buf = stdout_handle.await.unwrap_or_default();
-                    let stderr_buf = stderr_handle.await.unwrap_or_default();
-                    (stdout_buf, stderr_buf)
-                };
-                let (stdout_buf, stderr_buf): (Vec<u8>, Vec<u8>) =
-                    tokio::time::timeout(Duration::from_secs(5), drain)
-                        .await
-                        .unwrap_or_default();
-                cancel.disarm();
-                return Err(ProcError::TimeoutExpired(t, stdout_buf, stderr_buf));
-            }
-        },
-        None => child.wait().await.map_err(ProcError::Io),
-    };
-
-    let status = wait_result?;
-    cancel.disarm();
-
-    let drain = async {
-        let stdout_buf = stdout_handle.await.unwrap_or_default();
-        let stderr_buf = stderr_handle.await.unwrap_or_default();
-        (stdout_buf, stderr_buf)
-    };
-    let (stdout_buf, stderr_buf): (Vec<u8>, Vec<u8>) =
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .unwrap_or_default();
-
-    let rc = exit_code(&status);
-    let result = ProcResult {
-        returncode: rc,
-        stdout: stdout_buf,
-        stderr: stderr_buf,
-    };
-
-    if check && rc != 0 {
-        Err(ProcError::CalledProcessError(
-            rc,
-            result.stdout,
-            result.stderr,
-        ))
-    } else {
-        Ok(result)
-    }
-}
-
 type ShellPublication<'a, 'writer> = std::pin::Pin<
     Box<dyn std::future::Future<Output = &'a mut (dyn StreamWriter + 'writer)> + Send + 'a>,
 >;
@@ -1036,9 +922,6 @@ async fn poll_process_alive(pid: i32, timeout: Duration) -> bool {
     }
 }
 
-/// Grace a terminated child gets to exit on SIGTERM before the SIGKILL.
-pub const TERMINATE_GRACE: Duration = Duration::from_secs(10);
-
 /// Grace a SIGKILLed child gets to be reaped before the caller gives up.
 pub const TERMINATE_KILL_GRACE: Duration = Duration::from_millis(500);
 
@@ -1194,14 +1077,6 @@ fn wait_until_exited(child: &mut tokio::process::Child, budget: Duration) -> boo
     }
 }
 
-/// Reap `child` once it exits, giving up after `budget`; `true` if collected.
-///
-/// [`tokio::process::Child::wait`] is cancel safe, so an abandoned attempt
-/// leaves the handle exactly as it was.
-async fn reap_within(child: &mut tokio::process::Child, budget: Duration) -> bool {
-    matches!(tokio::time::timeout(budget, child.wait()).await, Ok(Ok(_)))
-}
-
 /// Where a [`pump_prefixed`] sends each record it relays.
 ///
 /// The stdout and stderr pumps share one sink and may write at any moment, so
@@ -1294,8 +1169,7 @@ impl<'a> Pumps<'a> {
     /// target it precisely, and with `kill_on_drop` so a dropped handle can
     /// never leave it running. Each log is opened freshly per pump, so the two
     /// streams never share a writer. The returned handles resolve once their
-    /// pipe reaches EOF, so the caller can [`drain_pumps`] them to be sure no
-    /// output is lost.
+    /// pipe reaches EOF; callers await the handles to finish relaying output.
     pub async fn spawn(
         self,
     ) -> io::Result<(tokio::process::Child, Vec<tokio::task::JoinHandle<()>>)> {
@@ -1369,18 +1243,6 @@ fn spawn_child_pipes(
     Ok((child, stdout, stderr))
 }
 
-/// Await every pump to completion, so the child's output is fully relayed
-/// before the caller moves on. Handles that were aborted resolve immediately.
-///
-/// The handles are borrowed rather than consumed: a caller dropped mid-drain
-/// still holds them, so it can abort the pumps on the way out instead of
-/// detaching tasks that keep the child's pipes open.
-pub async fn drain_pumps(pumps: &mut [tokio::task::JoinHandle<()>]) {
-    for pump in pumps.iter_mut() {
-        let _ = pump.await;
-    }
-}
-
 /// Open an append-mode log sink, or `None` when there is no path or it cannot
 /// be opened: a missing log must never fail the child run.
 fn open_log(path: Option<&Path>) -> Option<std::fs::File> {
@@ -1389,128 +1251,6 @@ fn open_log(path: Option<&Path>) -> Option<std::fs::File> {
         .append(true)
         .open(path?)
         .ok()
-}
-
-/// Wait for `child`, tearing it down with [`terminate_and_reap`] if `timeout_s`
-/// elapses first.
-///
-/// `None` and non-finite timeouts wait without a deadline. Zero and negative
-/// timeouts expire at once, so the child is torn down rather than waited on.
-/// Either way the child is reaped before the error is returned, so a timeout
-/// never leaves a zombie behind.
-///
-/// `child_key` is carried only so the error can name the child.
-pub async fn wait_child_proc(
-    child: &mut tokio::process::Child,
-    timeout_s: Option<f64>,
-    child_key: &str,
-) -> Result<std::process::ExitStatus, WaitChildError> {
-    let io_error = |err: io::Error| WaitChildError {
-        kind: WaitChildErrorKind::Io(err),
-        child_key: child_key.to_string(),
-        timeout_s,
-    };
-
-    let timeout_error = || WaitChildError {
-        kind: WaitChildErrorKind::Timeout,
-        child_key: child_key.to_string(),
-        timeout_s,
-    };
-
-    let budget = match timeout_s {
-        // No deadline: the child may take as long as it needs. Timers cannot
-        // represent `Duration::MAX`, so the unbounded cases skip them entirely.
-        None => return child.wait().await.map_err(io_error),
-        Some(seconds) if !seconds.is_finite() => return child.wait().await.map_err(io_error),
-        // A non-positive timeout expires at once: terminate, never wait.
-        Some(seconds) if seconds <= 0.0 => Duration::ZERO,
-        Some(seconds) => Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX),
-    };
-
-    match tokio::time::timeout(budget, child.wait()).await {
-        Ok(Ok(status)) => Ok(status),
-        Ok(Err(err)) => {
-            // The wait failed, so nothing has collected the child. Leaving it
-            // unreaped would strand a running process — `kill_on_drop` only
-            // *requests* the kill and does not wait — so tear it down the same
-            // way a timeout does before reporting the failure.
-            terminate_and_reap(child).await;
-            Err(io_error(err))
-        }
-        Err(_elapsed) => {
-            terminate_and_reap(child).await;
-            Err(timeout_error())
-        }
-    }
-}
-
-/// Give up on a child that outran its timeout: SIGTERM, then SIGKILL if it
-/// still will not leave, reaping it either way.
-///
-/// The timed-out wait left the child unreaped, so without this it would linger
-/// as a zombie for the rest of the parent's life. Reaping doubles as the
-/// liveness probe — a child too stubborn even for SIGKILL must not hang the
-/// caller — and it is the only probe used, so every signal goes to a child this
-/// process still owns rather than to whatever might inherit its pid next.
-async fn terminate_and_reap(child: &mut tokio::process::Child) {
-    if child.id().is_none() {
-        return; // reaped already: there is nothing left to signal
-    }
-    #[cfg(unix)]
-    {
-        let _ = signal_child(child, libc::SIGTERM);
-        if !reap_within(child, TERMINATE_GRACE).await {
-            let _ = signal_child(child, libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.start_kill();
-    }
-    // A no-op when the grace period already reaped the child.
-    let _ = reap_within(child, TERMINATE_KILL_GRACE).await;
-}
-
-/// How [`wait_child_proc`] failed.
-#[derive(Debug)]
-pub enum WaitChildErrorKind {
-    /// The wait itself failed — the child could not be reaped.
-    Io(io::Error),
-    /// The child outlived its timeout and was torn down.
-    Timeout,
-}
-
-/// A failed [`wait_child_proc`], carrying the context a useful message needs.
-#[derive(Debug)]
-pub struct WaitChildError {
-    pub kind: WaitChildErrorKind,
-    pub child_key: String,
-    pub timeout_s: Option<f64>,
-}
-
-impl std::fmt::Display for WaitChildError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.kind {
-            WaitChildErrorKind::Io(err) => {
-                write!(f, "failed waiting for child {:?}: {err}", self.child_key)
-            }
-            WaitChildErrorKind::Timeout => write!(
-                f,
-                "parallel child {:?} timed out after {}s",
-                self.child_key,
-                self.timeout_s.unwrap_or_default()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for WaitChildError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
-            WaitChildErrorKind::Io(err) => Some(err),
-            WaitChildErrorKind::Timeout => None,
-        }
-    }
 }
 
 /// Relay one child pipe to `stdout` and `log_file`, prefixing each record with
@@ -1878,215 +1618,6 @@ mod tests {
                 assert_eq!(e.kind(), io::ErrorKind::NotFound);
             }
             _ => panic!("expected Io error, got {err}"),
-        }
-    }
-
-    // -- run_async tests --
-
-    #[tokio::test]
-    async fn test_run_async_success() {
-        let r = run_async(&["true".to_string()], None, false, None, true, None)
-            .await
-            .unwrap();
-        assert_eq!(r.returncode, 0);
-    }
-
-    #[tokio::test]
-    async fn test_run_async_nonzero_exit() {
-        let r = run_async(&["false".to_string()], None, false, None, true, None)
-            .await
-            .unwrap();
-        assert_ne!(r.returncode, 0);
-    }
-
-    #[tokio::test]
-    async fn test_run_async_captures_stderr() {
-        let r = run_async(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo err >&2".to_string(),
-            ],
-            None,
-            false,
-            None,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(String::from_utf8_lossy(&r.stderr).contains("err"));
-    }
-
-    #[tokio::test]
-    async fn test_run_async_empty_cmd() {
-        let err = run_async(&[], None, false, None, true, None)
-            .await
-            .unwrap_err();
-        match err {
-            ProcError::EmptyCommand => {}
-            _ => panic!("expected EmptyCommand, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_invalid_timeout() {
-        let err = run_async(&["true".to_string()], None, false, Some(-1.0), true, None)
-            .await
-            .unwrap_err();
-        match err {
-            ProcError::InvalidTimeout(_) => {}
-            _ => panic!("expected InvalidTimeout, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_timeout_accumulates_partial_output() {
-        let err = run_async(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo start; sleep 10".to_string(),
-            ],
-            None,
-            false,
-            Some(0.1),
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(_, stdout, _) => {
-                assert!(
-                    stdout.windows(5).any(|w| w == b"start"),
-                    "partial stdout should contain 'start', got: {:?}",
-                    String::from_utf8_lossy(&stdout)
-                );
-            }
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_timeout_large_output() {
-        let err = run_async(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "dd if=/dev/zero bs=131072 count=1 2>/dev/null; sleep 10".to_string(),
-            ],
-            None,
-            false,
-            Some(0.2),
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(_, stdout, _) => {
-                assert!(!stdout.is_empty(), "large output should not block");
-            }
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_with_cwd() {
-        let r = run_async(
-            &["pwd".to_string()],
-            Some(Path::new("/")),
-            false,
-            None,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "/");
-    }
-
-    #[tokio::test]
-    async fn test_run_async_missing_command() {
-        let err = run_async(
-            &["_nonexistent_command_xyzzy_".to_string()],
-            None,
-            false,
-            None,
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
-        match err {
-            ProcError::Io(e) => {
-                #[cfg(unix)]
-                assert_eq!(e.kind(), io::ErrorKind::NotFound);
-            }
-            _ => panic!("expected Io error, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_async_cancel_kills_process_group() {
-        let handle = tokio::spawn(async {
-            run_async(
-                &[
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    "sleep 10 & sleep 10".to_string(),
-                ],
-                None,
-                false,
-                None,
-                true,
-                None,
-            )
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        handle.abort();
-        let result = handle.await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_run_async_text_false_returns_bytes() {
-        let r = run_async(
-            &["echo".to_string(), "hello".to_string()],
-            None,
-            false,
-            None,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(&r.stdout, b"hello\n");
-    }
-
-    #[tokio::test]
-    async fn test_run_async_text_true_returns_strings_in_error() {
-        let err = run_async(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo hi; exit 1".to_string(),
-            ],
-            None,
-            true,
-            None,
-            true,
-            None,
-        )
-        .await
-        .unwrap_err();
-        match err {
-            ProcError::CalledProcessError(_, stdout, _) => {
-                assert!(stdout.windows(2).any(|w| w == b"hi"));
-            }
-            _ => panic!("expected CalledProcessError, got {err}"),
         }
     }
 
@@ -2630,8 +2161,6 @@ mod tests {
         assert!(decoder.carry.is_empty());
     }
 
-    // -- spawn_with_pumps / wait_child_proc tests --
-
     /// A [`Sink`] that keeps every record it is handed.
     ///
     /// The records stay separate, so a test can assert exactly how the pump
@@ -2657,84 +2186,5 @@ mod tests {
             self.writes.lock().unwrap().push(record.to_string());
             Ok(())
         }
-    }
-
-    #[tokio::test]
-    async fn test_pumps_relays_prefixed_records_to_the_sink() {
-        // `echo` stands in for the interpreter: it prints its argv and exits.
-        let sink = RecordingSink::new();
-        let (mut child, mut pumps) = Pumps::new("echo", Path::new("/tmp/spec.json"), "attempt")
-            .sink(sink.clone())
-            .spawn()
-            .await
-            .unwrap();
-        drain_pumps(&mut pumps).await;
-        assert!(child.wait().await.unwrap().success());
-        assert_eq!(
-            sink.writes(),
-            vec!["[attempt] -m gremlins.spawn.child /tmp/spec.json\n"]
-        );
-    }
-
-    /// A child that will not exit on its own, for exercising the timeout paths.
-    fn sleep_child() -> tokio::process::Child {
-        tokio::process::Command::new("sleep")
-            .arg("10")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_wait_child_proc_no_timeout() {
-        let mut child = tokio::process::Command::new("true")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let status = wait_child_proc(&mut child, None, "k").await.unwrap();
-        assert!(status.success());
-    }
-
-    #[tokio::test]
-    async fn test_wait_child_proc_timeout_terminates() {
-        let mut child = sleep_child();
-        let err = wait_child_proc(&mut child, Some(0.1), "k")
-            .await
-            .unwrap_err();
-        assert!(matches!(err.kind, WaitChildErrorKind::Timeout));
-        assert!(err.to_string().contains("timed out"));
-        // The child was terminated and reaped, so it is already collectable.
-        assert!(child.try_wait().unwrap().is_some());
-    }
-
-    /// A zero timeout must expire at once — never wait, never leak a zombie.
-    #[tokio::test]
-    async fn test_wait_child_proc_zero_timeout_terminates_and_reaps() {
-        let mut child = sleep_child();
-        let started = Instant::now();
-        let err = wait_child_proc(&mut child, Some(0.0), "k")
-            .await
-            .unwrap_err();
-        assert!(matches!(err.kind, WaitChildErrorKind::Timeout));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(child.try_wait().unwrap().is_some(), "child was not reaped");
-    }
-
-    #[tokio::test]
-    async fn test_wait_child_proc_nan_timeout_waits_without_deadline() {
-        let mut child = tokio::process::Command::new("true")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let status = wait_child_proc(&mut child, Some(f64::NAN), "k")
-            .await
-            .unwrap();
-        assert!(status.success());
     }
 }

@@ -160,6 +160,7 @@ impl InteractiveSessionFactory {
         self.next_session_with_commands(true, None).unwrap()
     }
 
+    #[cfg(test)]
     pub(crate) fn next_session_with_commands(
         &mut self,
         accepts_commands: bool,

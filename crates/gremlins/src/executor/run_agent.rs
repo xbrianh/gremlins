@@ -823,25 +823,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn chat_usage_adds_delta_without_mutating_it() {
-        let baseline: UsageStats = serde_json::from_value(json!({
-            "turns": 3, "prompt_tokens": 17, "completion_tokens": 0
-        }))
-        .unwrap();
-        let local: UsageStats = serde_json::from_value(json!({
-            "turns": 1, "prompt_tokens": 5, "cached_input_tokens": 2
-        }))
-        .unwrap();
-        assert_json_eq(
-            UsageStats::combine(Some(&baseline), Some(&local)).unwrap(),
-            json!({"turns": 4, "prompt_tokens": 22, "completion_tokens": 0, "cached_input_tokens": 2}),
-        );
-        assert_eq!(local.turns, 1);
-        assert_eq!(local.prompt_tokens, Some(5));
-        assert!(UsageStats::combine(None, None).is_none());
-    }
-
     #[tokio::test]
     async fn chat_request_context_tracks_committed_history() {
         let (_sandbox, gremlin) = chat_gremlin();

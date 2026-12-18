@@ -14,16 +14,21 @@ setup() {
     git -C "$MAIN" commit -qm init
     WT="$TMPROOT/wt"
     git -C "$MAIN" worktree add -q --detach "$WT"
+    echo staged > "$WT/staged.txt"; git -C "$WT" add staged.txt
+    echo dirty >> "$WT/a.txt"
+    echo forced > "$WT/forced.log"; git -C "$WT" add -f forced.log
     cd "$WT"
-    echo staged > staged.txt; git add staged.txt
-    echo dirty >> a.txt
-    echo forced > forced.log; git add -f forced.log
     before="$(state)"
     BASE="$("$SCRIPT" capture)"
     [ "$(state)" = "$before" ]
 }
 
-teardown() { rm -rf "$TMPROOT"; }
+teardown() {
+    # Bats and subshells can retain this working directory during teardown.
+    # Removing it produces getcwd diagnostics before the next test starts.
+    cd "$BATS_TEST_DIRNAME"
+    rm -rf "$TMPROOT"
+}
 
 # Real index bytes plus a path-aware record of every worktree file.
 state() {

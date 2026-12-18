@@ -513,28 +513,6 @@ impl Gremlin {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn next_interactive_session(&mut self) -> InteractiveSession {
-        self.next_interactive_session_with_commands(true)
-            .expect("default interactive capability must match")
-    }
-
-    /// Mint the next interactive session after resolving the backend's command
-    /// capability, so the published slot never advertises stale capabilities.
-    pub(crate) fn next_interactive_session_with_commands(
-        &mut self,
-        accepts_commands: bool,
-    ) -> Result<InteractiveSession, String> {
-        self.interactive_sessions.as_mut().map_or_else(
-            || Ok(InteractiveSession::unattached()),
-            |sessions| {
-                sessions
-                    .next_session_with_commands(accepts_commands, self.cancel_token.as_deref())
-                    .map_err(str::to_owned)
-            },
-        )
-    }
-
     /// Bind a pipeline session to the stage run ID with resolved capabilities.
     pub(crate) fn next_pipeline_interactive_session(
         &mut self,
