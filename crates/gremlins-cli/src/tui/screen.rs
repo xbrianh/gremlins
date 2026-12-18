@@ -933,10 +933,12 @@ impl<B: Backend> LiveArea<B> {
         let mut view = RunsView::new();
         if let Some(ScreenView::Runs(current)) = &self.scene.screen_view {
             view.watch_pending = current.watch_pending;
+            view.legend_open = current.legend_open;
         }
         let mut info = InfoBarWidget;
         let layout = layout_widgets(&mut [&mut view, &mut info], self.cols, self.rows, ctx);
         let area = Rect::new(0, 0, self.cols, layout.heights[0]);
+        let (area, _) = view.split_legend_layout(area, ctx, id);
         let Some((_, stream_area)) = watch_panes(area) else {
             return 0;
         };
@@ -1090,6 +1092,7 @@ impl WatchViewport {
 /// Watch table in app-owned navigation order, with an optional inline stream.
 pub struct RunsView {
     pub(crate) watch_pending: bool,
+    pub(crate) legend_open: bool,
     pub(crate) watch_execution: Option<LiveExecution>,
     stream_pane: StreamPane,
     viewport: std::cell::RefCell<WatchViewport>,
@@ -1097,7 +1100,8 @@ pub struct RunsView {
 
 use super::text::truncate_str;
 
-use crate::presentation::{Usage, USAGE_HEADERS};
+use crate::presentation::{Usage, USAGE_HEADERS, USAGE_LABELS};
+use unicode_width::UnicodeWidthStr;
 
 fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
     Usage {
@@ -1281,6 +1285,7 @@ impl RunsView {
     pub fn new() -> Self {
         Self {
             watch_pending: false,
+            legend_open: false,
             watch_execution: None,
             stream_pane: StreamPane::default(),
             viewport: std::cell::RefCell::default(),
@@ -1418,6 +1423,69 @@ impl RunsView {
         };
     }
 
+    fn legend_layout(&self, area: Rect, minimum: u16) -> (Rect, Vec<Line<'static>>) {
+        let mut lines = Vec::new();
+        if !self.legend_open {
+            return (area, lines);
+        }
+        let mut line = String::new();
+        for (glyph, label) in USAGE_HEADERS.into_iter().zip(USAGE_LABELS) {
+            let entry = format!("{glyph} {label}");
+            if entry.width() > area.width as usize {
+                return (area, Vec::new());
+            }
+            if !line.is_empty() && line.width() + 2 + entry.width() > area.width as usize {
+                lines.push(Line::from(std::mem::take(&mut line)));
+            }
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(&entry);
+        }
+        lines.push(Line::from(line));
+        let height = lines.len() as u16;
+        if area.height < minimum.saturating_add(height) {
+            return (area, Vec::new());
+        }
+        (
+            Rect {
+                height: area.height - height,
+                ..area
+            },
+            lines,
+        )
+    }
+
+    fn split_legend_layout(
+        &self,
+        area: Rect,
+        ctx: &RenderContext,
+        id: &str,
+    ) -> (Rect, Vec<Line<'static>>) {
+        if !self.legend_open {
+            return (area, Vec::new());
+        }
+        let Some((_, stream)) = watch_panes(area) else {
+            return (area, Vec::new());
+        };
+        let layout = self.stream_layout(stream, ctx, id);
+        let footer = wrapped_height(&layout.footer_lines, stream.width) as u16;
+        self.legend_layout(
+            area,
+            2.max(footer.saturating_add(WATCH_STREAM_MIN_BODY_ROWS)),
+        )
+    }
+
+    fn render_legend(&self, content: Rect, lines: Vec<Line<'static>>, buf: &mut Buffer) {
+        let height = lines.len() as u16;
+        Paragraph::new(lines)
+            .style(Style::default().fg(DEFAULT_THEME.subtle))
+            .render(
+                Rect::new(content.x, content.bottom(), content.width, height),
+                buf,
+            );
+    }
+
     fn render_table(&self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
         for y in 0..area.height {
             for x in 0..area.width {
@@ -1466,13 +1534,30 @@ impl RunsView {
         let header_wrapped = wrapped_height(&header_lines, area.width) as u16;
         let running = runs.iter().filter(|(_, r)| r.status == "running").count();
         let total = runs.len();
-        let footer_line = Line::from(Span::styled(
-            format!("  {running} running · {total} total"),
+        let counts = format!("  {running} running · {total} total");
+        let hint = "? legend";
+        let gap = (area.width as usize).saturating_sub(counts.width() + hint.width());
+        let mut footer_line = Line::from(Span::styled(
+            counts,
             Style::default()
                 .fg(DEFAULT_THEME.accent_secondary)
                 .add_modifier(Modifier::BOLD),
         ));
+        if gap > 0 {
+            footer_line.spans.push(Span::raw(" ".repeat(gap)));
+            footer_line.spans.push(Span::styled(
+                hint,
+                Style::default().fg(DEFAULT_THEME.subtle),
+            ));
+        }
         let footer_wrapped = line_wrapped_height(&footer_line, area.width) as u16;
+        let (area, legend) = self.legend_layout(
+            area,
+            header_wrapped
+                .saturating_add(footer_wrapped)
+                .saturating_add(1),
+        );
+        self.render_legend(area, legend, buf);
 
         // Pin the header and footer, and give the run list the space between
         // them. On a one-row viewport the footer wins and the list disappears.
@@ -1847,6 +1932,13 @@ impl LiveAreaWidget for RunsView {
             return;
         }
 
+        let area = if let Some(id) = ctx.watch_following {
+            let (content, legend) = self.split_legend_layout(area, ctx, id);
+            self.render_legend(content, legend, buf);
+            content
+        } else {
+            area
+        };
         match (ctx.watch_following, watch_panes(area)) {
             (Some(following), Some((tree_area, stream_area))) => {
                 self.render_stage_tree(tree_area, buf, ctx);
@@ -1894,16 +1986,31 @@ mod tests {
                 for _ in 0..100 {
                     live.push_watch_line("z".into());
                 }
-                let before = live.curr.clone();
-                let measured = crate::tui::screen_app::watch_body_height(&live, &app);
-                assert_eq!(live.curr, before);
-                assert!(live.scrollback().is_empty());
-                compose(&mut live, &app, None).unwrap();
-                let buffer = live.backend().buffer();
-                let painted = (0..height)
-                    .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
-                    .count();
-                assert_eq!(measured, painted, "{width}x{height} {status}");
+                let mut closed_rows = 0;
+                for legend_open in [false, true] {
+                    live.runs_view_mut().unwrap().legend_open = legend_open;
+                    let before = live.curr.clone();
+                    let measured = crate::tui::screen_app::watch_body_height(&live, &app);
+                    assert_eq!(live.curr, before);
+                    assert!(live.scrollback().is_empty());
+                    compose(&mut live, &app, None).unwrap();
+                    let buffer = live.backend().buffer();
+                    let painted = (0..height)
+                        .filter(|&y| (width / 2..width).any(|x| buffer[(x, y)].symbol() == "z"))
+                        .count();
+                    assert_eq!(
+                        measured, painted,
+                        "{width}x{height} {status}, legend={legend_open}"
+                    );
+                    if !legend_open {
+                        closed_rows = painted;
+                    } else if (width, height, status) == (160, 45, "running") {
+                        let rendered = dump_buffer(buffer);
+                        assert!(rendered.contains("↑ uncached input (prompt minus cached)"));
+                        assert!(rendered.contains("$ cost in USD"));
+                        assert!(painted < closed_rows);
+                    }
+                }
             }
         }
     }

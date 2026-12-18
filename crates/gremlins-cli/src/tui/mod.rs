@@ -835,6 +835,7 @@ fn watch_visible_motion(app: &App, key: &crossterm::event::KeyEvent) -> Option<c
 enum CharacterKeyAction {
     Redraw,
     WatchJump(char),
+    WatchLegendToggle,
     InputChanged,
     Ignored,
 }
@@ -843,6 +844,13 @@ fn dispatch_character_key(app: &mut App, key: &crossterm::event::KeyEvent) -> Ch
     use crossterm::event::KeyModifiers;
     if key.code == KeyCode::Char('l') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return CharacterKeyAction::Redraw;
+    }
+    if key.code == KeyCode::Char('?')
+        && app.screen == Screen::Runs
+        && app.history_search.is_none()
+        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+    {
+        return CharacterKeyAction::WatchLegendToggle;
     }
     if let Some(motion) = watch_visible_motion(app, key) {
         return CharacterKeyAction::WatchJump(motion);
@@ -2512,6 +2520,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                     if let Some(row) = live_area.runs_view_mut().and_then(|view| view.jump_target(motion)) {
                                         app.watch_cursor_jump(row);
                                     }
+                                }
+                                CharacterKeyAction::WatchLegendToggle => {
+                                    if let Some(view) = live_area.runs_view_mut() {
+                                        view.legend_open = !view.legend_open;
+                                    }
+                                    live_area.invalidate();
                                 }
                                 CharacterKeyAction::InputChanged => {
                                     live_area.ensure_input_cursor_visible(

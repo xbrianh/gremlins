@@ -87,6 +87,7 @@ this section — do not try to run them yourself.
 - `Ctrl+O` — in `/watch`: open or close the selected gremlin's live log.
 - `j` / `k` / `Up` / `Down` — in `/watch`: move the gremlin selection.
 - `H` / `M` / `L` — Watch only: highlight the first / upper-middle / last visible run or tree row, without opening it or selecting a conversation.
+- `?` — Watch only: toggle the legend (closed on each entry).
 - `Enter` — in `/watch`: the only conversation-selection action; a run row opens aggregate output, and an invocation row selects that concrete invocation without pausing or opening input. Select the session chat run row to return to session chat.
 - `s` — in `/watch`: stop the selected gremlin.
 - `r` — in `/watch`: resume the selected gremlin.

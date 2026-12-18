@@ -7,6 +7,16 @@ use crate::display::ColumnSpec;
 
 pub(crate) const USAGE_HEADERS: [&str; 7] = ["↑", "↓", "∴", "%", "Σ↑", "↻", "$"];
 
+pub(crate) const USAGE_LABELS: [&str; 7] = [
+    "uncached input (prompt minus cached)",
+    "completion tokens",
+    "reasoning tokens",
+    "cached input / prompt",
+    "prompt including cached",
+    "turns",
+    "cost in USD",
+];
+
 pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
     use ColumnSpec::{ClampedLeft, Left, Right};
     [

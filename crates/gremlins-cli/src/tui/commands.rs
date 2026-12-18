@@ -346,6 +346,7 @@ fn help_text() -> Vec<String> {
             .to_string(),
         "  j/k/Up/Down      — in /watch: move the gremlin selection".to_string(),
         "  H/M/L            — Watch only: highlight the first/upper-middle/last visible run or tree row".to_string(),
+        "  ?                — Watch only: toggle the legend (closed on each entry)".to_string(),
         "  Enter            — start an idle session chat turn, or send a correction to the selected execution".to_string(),
         "  Esc              — dismiss a correction draft without interrupting its turn".to_string(),
         "  Enter             — in /watch: observe the selected gremlin's chat without pausing"
