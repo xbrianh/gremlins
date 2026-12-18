@@ -560,10 +560,13 @@ mod tests {
         let app = super::super::app::App::new();
         let mut ctx = super::super::screen_app::render_context(&app, "0");
         ctx.watch_tree = Some(&seeded);
-        // Leave room for full model labels, all five usage columns and the pinned header.
+        // Leave room for full model labels, usage columns and the pinned header.
         let area = ratatui::layout::Rect::new(0, 0, 240, seeded.rows.len() as u16 + 1);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         super::super::stage_tree::view::render(area, &mut buffer, &ctx);
+        let name_width = ("Run / stage".len() as u16..area.width)
+            .find(|&x| buffer[(x, 0)].symbol() != " ")
+            .expect("usage header follows the name column");
         for (key, expected) in [
             (RowKey::Stage("work".into()), "work (openai/stage)"),
             (
@@ -573,17 +576,13 @@ mod tests {
             (fork.key.clone(), "Fork bbbb"),
         ] {
             let y = seeded.rows.iter().position(|row| row.key == key).unwrap() as u16 + 1;
-            let line: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+            let line: String = (0..name_width).map(|x| buffer[(x, y)].symbol()).collect();
             // Drop only tree connectors, cursor spacing and the agent glyph.
             let name = line
                 .trim_start_matches([' ', '│', '├', '└', '─', '▶'])
                 .trim_start_matches(super::super::motif::glyph::KIND_AGENT)
                 .trim_start();
-            // Strip all five usage cells,
-            // regardless of whether their values are known or unreported.
-            let words = name.split_whitespace().collect::<Vec<_>>();
-            let rendered_name = words[..words.len() - 5].join(" ");
-            assert_eq!(rendered_name, expected, "{line}");
+            assert_eq!(name.trim_end(), expected, "{line}");
         }
     }
 

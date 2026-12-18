@@ -2288,7 +2288,7 @@ mod tests {
                     let header = row(area.y);
                     assert_eq!(
                         header.split_whitespace().collect::<Vec<_>>().join(" "),
-                        "Run / stage Input Output Cached input % Reasoning Turns"
+                        "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"
                     );
                     assert!(!row(area.y + 1).contains("root"));
                 } else {
@@ -2308,6 +2308,7 @@ mod tests {
     fn tree_usage_metrics_align_under_headers_in_full_and_split_layouts() {
         use crate::tui::stage_tree::{RowKey, Status};
         use gremlins::executor::gremlin::RunUsage;
+        use unicode_width::UnicodeWidthStr;
 
         let mut app = App::new();
         let mut run = ActiveRun::new("running");
@@ -2329,6 +2330,7 @@ mod tests {
                         cached_input_tokens: Some(617),
                         reasoning_tokens: Some(92),
                         turns: Some(8),
+                        cost_usd: Some(0.25),
                         ..RunUsage::default()
                     },
                 ),
@@ -2340,6 +2342,7 @@ mod tests {
                         cached_input_tokens: Some(617),
                         reasoning_tokens: Some(89),
                         turns: Some(7),
+                        cost_usd: Some(0.125),
                         ..RunUsage::default()
                     },
                 ),
@@ -2365,17 +2368,20 @@ mod tests {
             let header = row(pane.y);
             assert_eq!(
                 header.split_whitespace().collect::<Vec<_>>().join(" "),
-                "Run / stage Input Output Cached input % Reasoning Turns"
+                "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"
             );
             let selected = row(pane.bottom() - 1);
             for (label, value) in [
-                ("Input", "1,234"),
-                ("Output", "56"),
-                ("Cached input %", "50%"),
-                ("Reasoning", "89"),
-                ("Turns", "7"),
+                ("↑", "617"),
+                ("↓", "56"),
+                ("∴", "89"),
+                ("%", "50%"),
+                ("Σ↑", "1.23k"),
+                ("↻", "7"),
+                ("$", "$0.1250"),
             ] {
-                let end = header.find(label).unwrap() + label.len();
+                let end =
+                    UnicodeWidthStr::width(&header[..header.find(label).unwrap() + label.len()]);
                 let cells = selected.chars().collect::<Vec<_>>();
                 assert_eq!(
                     cells[end - value.len()..end].iter().collect::<String>(),
@@ -2384,22 +2390,25 @@ mod tests {
                 );
                 assert_eq!(cells[end - value.len() - 1], ' ');
             }
-            assert!(header.ends_with("Turns"), "{header}");
-            assert!(selected.ends_with('7'), "{selected}");
+            assert!(header.ends_with('$'), "{header}");
+            assert!(selected.ends_with("$0.1250"), "{selected}");
             assert!(selected.contains('▶'), "{selected}");
             assert!(!header.contains("Activity"), "{header}");
             let root = row(pane.y + 1);
             assert!(root.contains("root"), "{root}");
             assert!(!root.contains("stage9"), "split={split}: {root}");
-            assert!(root.ends_with('8'), "split={split}: {root}");
+            assert!(root.ends_with("$0.2500"), "split={split}: {root}");
             for (label, value) in [
-                ("Input", "2,468"),
-                ("Output", "135"),
-                ("Cached input %", "25%"),
-                ("Reasoning", "92"),
-                ("Turns", "8"),
+                ("↑", "1.85k"),
+                ("↓", "135"),
+                ("∴", "92"),
+                ("%", "25%"),
+                ("Σ↑", "2.47k"),
+                ("↻", "8"),
+                ("$", "$0.2500"),
             ] {
-                let end = header.find(label).unwrap() + label.len();
+                let end =
+                    UnicodeWidthStr::width(&header[..header.find(label).unwrap() + label.len()]);
                 let cells = root.chars().collect::<Vec<_>>();
                 assert_eq!(
                     cells[end - value.len()..end].iter().collect::<String>(),
@@ -2419,12 +2428,9 @@ mod tests {
         ctx.watch_following = Some("root");
         for split in [false, true] {
             for (pane_width, expected) in [
-                (
-                    56,
-                    "Run / stage Input Output Cached input % Reasoning Turns",
-                ),
-                (55, "Run / stage Input Output Cached input % Reasoning"),
-                (49, "Run / stage Input Output Cached input %"),
+                (27, "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"),
+                (26, "Run / stage ↑ ↓ ∴ % Σ↑ ↻"),
+                (11, "Run / stage"),
             ] {
                 let area = Rect::new(5, 2, pane_width * 2, 4);
                 let pane = if split {
@@ -2446,7 +2452,11 @@ mod tests {
                     "split={split}, pane width={pane_width}"
                 );
                 let selected = row(pane.bottom() - 1);
-                assert!(selected.contains("stage9"), "{selected}");
+                if pane_width >= 12 {
+                    assert!(selected.contains("stage9"), "{selected}");
+                } else {
+                    assert!(selected.contains("sta"), "{selected}");
+                }
             }
         }
     }

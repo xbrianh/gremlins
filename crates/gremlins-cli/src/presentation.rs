@@ -148,23 +148,6 @@ impl Usage {
     }
 }
 
-pub(crate) fn format_token_count(v: Option<u64>) -> String {
-    match v {
-        Some(n) => {
-            let s = n.to_string();
-            let mut result = String::new();
-            for (i, c) in s.chars().rev().enumerate() {
-                if i > 0 && i % 3 == 0 {
-                    result.push(',');
-                }
-                result.push(c);
-            }
-            result.chars().rev().collect()
-        }
-        None => "-".to_string(),
-    }
-}
-
 pub(crate) fn format_cache_pct(prompt: Option<u64>, cached: Option<u64>) -> String {
     match (prompt, cached) {
         (Some(p), Some(c)) if p > 0 => format!("{:.0}%", (c as f64 / p as f64) * 100.0),
@@ -533,12 +516,6 @@ mod tests {
             assert_eq!(compact_tokens(Some(value)), expected);
         }
         assert_eq!(compact_tokens(None), "-");
-        assert_eq!(format_token_count(Some(999)), "999");
-        assert_eq!(format_token_count(Some(1000)), "1,000");
-        assert_eq!(
-            format_token_count(Some(u64::MAX)),
-            "18,446,744,073,709,551,615"
-        );
         assert_eq!(format_cost_usd(Some(1.23456)), "$1.2346");
         assert_eq!(format_cost_usd(None), "-");
     }

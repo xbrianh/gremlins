@@ -1,7 +1,7 @@
 //! Presentation of the precomputed stage outline.
 
 use super::{RowKey, RowKind, StageKind, StageRow};
-use crate::presentation::{format_cache_pct, format_token_count};
+use crate::presentation::{Usage, USAGE_HEADERS};
 use crate::tui::{
     motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
 };
@@ -126,30 +126,17 @@ fn row_line(
     })
 }
 
-const USAGE_LABELS: [&str; 5] = ["Input", "Output", "Cached input %", "Reasoning", "Turns"];
-
-fn usage_cells(usage: Option<&RunUsage>) -> [String; 5] {
-    let usage = usage.copied().unwrap_or_default();
-    [
-        format_token_count(usage.prompt_tokens),
-        format_token_count(usage.completion_tokens),
-        format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
-        format_token_count(usage.reasoning_tokens),
-        format_token_count(usage.turns),
-    ]
-}
-
 /// Snapshot-formatted cells; redraws only look up visible rows.
 #[derive(Debug)]
 pub(super) struct UsageCache {
-    cells: HashMap<RowKey, [String; 5]>,
-    unknown: [String; 5],
-    widths: [usize; 5],
+    cells: HashMap<RowKey, [String; 7]>,
+    unknown: [String; 7],
+    widths: [usize; 7],
 }
 
 impl Default for UsageCache {
     fn default() -> Self {
-        let unknown = usage_cells(None);
+        let unknown = Usage::default().listing_cells();
         let widths = std::array::from_fn(|index| unknown[index].width());
         Self {
             cells: HashMap::new(),
@@ -163,7 +150,7 @@ impl UsageCache {
     pub(super) fn apply(&mut self, usage: &HashMap<RowKey, RunUsage>, rows: &[StageRow]) {
         self.cells = usage
             .iter()
-            .map(|(key, usage)| (key.clone(), usage_cells(Some(usage))))
+            .map(|(key, usage)| (key.clone(), Usage::from(*usage).listing_cells()))
             .collect();
         self.refresh_widths(rows);
     }
@@ -179,7 +166,7 @@ impl UsageCache {
         self.widths = widths;
     }
 
-    fn cells(&self, key: &RowKey) -> &[String; 5] {
+    fn cells(&self, key: &RowKey) -> &[String; 7] {
         self.cells.get(key).unwrap_or(&self.unknown)
     }
 }
@@ -188,13 +175,13 @@ const MIN_NAME_WIDTH: usize = 12;
 const COLUMN_SEPARATOR_WIDTH: usize = 1;
 
 struct UsageColumns {
-    widths: [usize; 5],
+    widths: [usize; 7],
     count: usize,
 }
 
 impl UsageColumns {
-    fn new(widths: [usize; 5], width: usize) -> Self {
-        let widths = std::array::from_fn(|i| widths[i].max(USAGE_LABELS[i].width()));
+    fn new(widths: [usize; 7], width: usize) -> Self {
+        let widths = std::array::from_fn(|i| widths[i].max(USAGE_HEADERS[i].width()));
         let mut count = widths.len();
         while count > 0 && width.saturating_sub(Self::reserved(&widths[..count])) < MIN_NAME_WIDTH {
             count -= 1;
@@ -216,7 +203,7 @@ impl UsageColumns {
         is_current: bool,
         is_cursor: bool,
         width: usize,
-        cells: &[String; 5],
+        cells: &[String; 7],
     ) -> Line<'static> {
         let widths = &self.widths[..self.count];
         let name_width = width.saturating_sub(Self::reserved(widths));
@@ -229,7 +216,7 @@ impl UsageColumns {
         self.finish_line(
             Line::from(truncate_str("Run / stage", name_width)),
             name_width,
-            &USAGE_LABELS,
+            &USAGE_HEADERS,
         )
         .style(
             Style::default()
@@ -242,7 +229,7 @@ impl UsageColumns {
         &self,
         mut line: Line<'static>,
         name_width: usize,
-        cells: &[impl AsRef<str>; 5],
+        cells: &[impl AsRef<str>; 7],
     ) -> Line<'static> {
         let widths = &self.widths[..self.count];
         if self.count > 0 {
@@ -727,24 +714,18 @@ mod tests {
     }
 
     fn buffer_row(buf: &Buffer, y: u16) -> String {
-        (0..buf.area.width)
-            .map(|x| {
-                let symbol = buf[(x, y)].symbol();
-                if symbol.is_ascii() {
-                    symbol
-                } else {
-                    "?"
-                }
-            })
-            .collect()
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
-    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; 5]) {
+    fn assert_usage_row(buf: &Buffer, y: u16, values: [&str; 7]) {
         let header = buffer_row(buf, 0);
         let row = buffer_row(buf, y);
-        for (label, value) in USAGE_LABELS.iter().zip(values) {
-            let end = header.rfind(label).unwrap() + label.len();
-            assert_eq!(&row[end - value.len()..end], value, "{label}: {row}");
+        for (label, value) in USAGE_HEADERS.iter().zip(values) {
+            let end = header[..header.find(label).unwrap() + label.len()].width();
+            let actual: String = (end - value.width()..end)
+                .map(|x| buf[(x as u16, y)].symbol())
+                .collect();
+            assert_eq!(actual, value, "{label}: {row}");
         }
     }
 
@@ -763,28 +744,31 @@ mod tests {
     fn usage_cache_refreshes_on_snapshots_and_structural_changes() {
         let mut tree = StageTree::new("root".into());
         let row = stage("later", vec![false], Status::Done);
-        assert_eq!(tree.usage_cache.cells(&row.key), &["-", "-", "-", "-", "-"]);
+        assert_eq!(
+            tree.usage_cache.cells(&row.key),
+            &["-", "-", "-", "-", "-", "-", "-"]
+        );
         tree.apply_usage(2, [(row.key.clone(), sample_usage())]);
         // Values for rows not yet attached do not widen the outline.
-        assert_eq!(tree.usage_cache.widths, [1; 5]);
+        assert_eq!(tree.usage_cache.widths, [1; 7]);
         tree.rows.push(row);
         tree.rebuild_connectors();
-        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 1]);
+        assert_eq!(tree.usage_cache.widths, [3, 2, 1, 3, 5, 1, 7]);
         assert!(!tree.apply_usage(1, []));
-        assert_eq!(tree.usage_cache.widths, [5, 2, 3, 1, 1]);
+        assert_eq!(tree.usage_cache.widths, [3, 2, 1, 3, 5, 1, 7]);
         tree.apply_usage(2, []);
-        assert_eq!(tree.usage_cache.widths, [1; 5]);
+        assert_eq!(tree.usage_cache.widths, [1; 7]);
         assert_eq!(
             tree.usage_cache.cells(&tree.rows[1].key),
-            &["-", "-", "-", "-", "-"]
+            &["-", "-", "-", "-", "-", "-", "-"]
         );
     }
 
     #[test]
     fn usage_columns_align_using_offscreen_rows_and_stay_stable_when_scrolling() {
         let mut tree = StageTree::new("root".into());
-        tree.rows.push(stage("small", vec![true], Status::Done));
-        tree.rows.push(stage("large", vec![false], Status::Done));
+        tree.rows.push(stage("large", vec![true], Status::Done));
+        tree.rows.push(stage("small", vec![false], Status::Done));
         let mut small = sample_usage();
         small.prompt_tokens = Some(1);
         small.completion_tokens = Some(2);
@@ -797,16 +781,17 @@ mod tests {
         tree.apply_usage(
             1,
             [
-                (tree.rows[1].key.clone(), small),
-                (tree.rows[2].key.clone(), large),
+                (tree.rows[1].key.clone(), large),
+                (tree.rows[2].key.clone(), small),
             ],
         );
-        let first = render_tree(&tree, 120, 3);
-        assert_usage_row(&first, 2, ["1", "2", "0%", "-", "7"]);
         tree.cursor = tree.rows[2].key.clone();
-        let scrolled = render_tree(&tree, 120, 3);
+        let first = render_tree(&tree, 120, 3);
+        assert_usage_row(&first, 2, ["1", "2", "-", "0%", "1", "7", "$0.2500"]);
+        let scrolled = render_tree(&tree, 120, 2);
         assert_eq!(buffer_row(&first, 0), buffer_row(&scrolled, 0));
-        let start = buffer_row(&first, 0).find("Input").unwrap();
+        let header = buffer_row(&first, 0);
+        let start = header[..header.find('↑').unwrap()].width();
         for x in start as u16..120 {
             assert_eq!(first[(x, 2)].symbol(), scrolled[(x, 1)].symbol());
         }
@@ -818,21 +803,14 @@ mod tests {
         tree.apply_usage(1, [(tree.rows[0].key.clone(), sample_usage())]);
         // Header labels also determine column widths.
         for (width, suffix) in [
-            (56, "1,234     56            50%         -     7"),
-            (55, "1,234     56            50%         -"),
-            (50, "1,234     56            50%         -"),
-            (49, "1,234     56            50%"),
-            (40, "1,234     56            50%"),
-            (37, "1,234     56"),
-            (25, "1,234     56"),
-            (24, "1,234"),
-            (18, "1,234"),
-            (17, ""),
+            (41, "617 56 - 50% 1.23k 7 $0.2500"),
+            (40, "617 56 - 50% 1.23k 7"),
+            (15, ""),
         ] {
             let buf = render_tree(&tree, width, 1);
             let rendered = text(&buf);
             if suffix.is_empty() {
-                assert!(!rendered.contains("1,234"));
+                assert!(!rendered.contains("617"));
             } else {
                 assert!(rendered.ends_with(suffix), "{width}: {rendered:?}");
             }
@@ -862,14 +840,14 @@ mod tests {
             )],
         );
         let buf = render_tree(&tree, 110, 3);
-        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-"]);
-        assert_usage_row(&buf, 2, ["0", "0", "-", "-", "0"]);
+        assert_usage_row(&buf, 1, ["-", "-", "-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 2, ["0", "0", "-", "-", "0", "0", "$0.0000"]);
     }
 
     #[test]
     fn usage_columns_stay_width_bounded_at_every_column_boundary() {
         let row = stage("界界界界界界界界", vec![false], Status::Running);
-        let cells = usage_cells(Some(&sample_usage()));
+        let cells = Usage::from(sample_usage()).listing_cells();
         let widths = std::array::from_fn(|index| cells[index].width());
         for width in 2..=160 {
             let columns = UsageColumns::new(widths, width);
@@ -890,17 +868,17 @@ mod tests {
             .push(stage("界界界界界界界界", vec![false], Status::Running));
         tree.cursor = tree.rows[1].key.clone();
         tree.apply_usage(1, [(tree.rows[1].key.clone(), sample_usage())]);
-        let buf = render_tree(&tree, 54, 2);
+        let buf = render_tree(&tree, 41, 2);
         assert!(text(&buf).contains('…'));
         assert_eq!(buf[(2, 1)].symbol(), "▶");
         assert_eq!(buf[(2, 1)].fg, DEFAULT_THEME.heading_primary);
         assert_eq!(buf[(6, 1)].fg, DEFAULT_THEME.sunburst);
         assert!(buf[(6, 1)].modifier.contains(Modifier::BOLD));
-        for x in [2, 6, 53] {
+        for x in [2, 6, 40] {
             assert!(buf[(x, 1)].modifier.contains(Modifier::REVERSED));
         }
-        assert_eq!(buf[(53, 1)].symbol(), "-");
-        assert_eq!(buf[(53, 1)].fg, DEFAULT_THEME.subtle);
+        assert_eq!(buf[(40, 1)].symbol(), "0");
+        assert_eq!(buf[(40, 1)].fg, DEFAULT_THEME.subtle);
     }
 
     #[test]
@@ -961,18 +939,18 @@ mod tests {
             ],
         );
         let buf = render_tree(&tree, 120, 5);
-        assert_usage_row(&buf, 1, ["1,000", "80", "26%", "19", "3"]);
-        assert_usage_row(&buf, 2, ["200", "11", "25%", "5", "1"]);
-        assert_usage_row(&buf, 3, ["0", "0", "-", "0", "0"]);
-        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-"]);
+        assert_usage_row(&buf, 1, ["740", "80", "19", "26%", "1k", "3", "$0.2500"]);
+        assert_usage_row(&buf, 2, ["150", "11", "5", "25%", "200", "1", "$0.0100"]);
+        assert_usage_row(&buf, 3, ["0", "0", "0", "-", "0", "0", "$0.0000"]);
+        assert_usage_row(&buf, 4, ["-", "-", "-", "-", "-", "-", "-"]);
         let narrow = render_tree(&tree, 25, 5);
         assert_eq!(
             buffer_row(&narrow, 0)
                 .split_whitespace()
                 .collect::<Vec<_>>(),
-            ["Run", "/", "stage", "Input", "Output"]
+            ["Run", "/", "stage", "↑", "↓", "∴"]
         );
-        assert!(buffer_row(&narrow, 1).ends_with("1,000     80"));
+        assert!(buffer_row(&narrow, 1).ends_with("740 80 19"));
     }
 
     #[test]
@@ -986,21 +964,33 @@ mod tests {
             assert_eq!(
                 buffer_row(&buf, 0),
                 format!(
-                    "{:<name_width$} Input Output Cached input % Reasoning Turns",
+                    "{:<name_width$}   ↑  ↓     ∴   %    Σ↑ ↻       $",
                     "Run / stage",
-                    name_width = width as usize - 44,
+                    name_width = width as usize - 33,
                 )
             );
-            assert_usage_row(&buf, 1, ["1,234", "56", "50%", "4,321", "7"]);
-            assert!(buffer_row(&buf, 1).ends_with("1,234     56            50%     4,321     7"));
+            assert_usage_row(
+                &buf,
+                1,
+                ["617", "56", "4.32k", "50%", "1.23k", "7", "$0.2500"],
+            );
+            assert!(buffer_row(&buf, 1).ends_with("617 56 4.32k 50% 1.23k 7 $0.2500"));
         }
     }
 
     #[test]
     fn usage_columns_change_only_at_exact_name_reservation_boundaries() {
-        for (boundary, count) in [(18, 1), (25, 2), (40, 3), (50, 4), (56, 5)] {
+        for (boundary, count) in [
+            (14, 1),
+            (16, 2),
+            (18, 3),
+            (20, 4),
+            (23, 5),
+            (25, 6),
+            (27, 7),
+        ] {
             for width in [boundary - 1, boundary, boundary + 1] {
-                let columns = UsageColumns::new([1; 5], width);
+                let columns = UsageColumns::new([1; 7], width);
                 let expected = if width < boundary { count - 1 } else { count };
                 assert_eq!(columns.count, expected, "width={width}");
                 let header = columns.header(width);
