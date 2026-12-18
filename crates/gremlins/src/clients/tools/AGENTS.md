@@ -12,6 +12,7 @@ from individual tool implementations (in `handlers/`).
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and crate-internal re-exports. Centralizes the public surface the agent loop and executor consume. |
+| `command_streams.rs` | Run-store-backed command output handles. Allocates opaque IDs and reads byte ranges without exposing store paths. |
 | `defaults.rs` | Global `ToolRegistry` singleton (`OnceLock`), plus forwarding helpers (`max_per_message`, `display_truncation`, `is_completion`, `title_detail`, `secondary_args`) that look up a tool by name and delegate to its trait method. |
 | `definitions.rs` | Produces model-facing `ToolDefinition` JSON schemas from `ToolSpec` tables. Handles tool filtering, skills-gated omission, and the `{TASK_MAX_PER_TURN}` / `{MAX_CONCURRENT_TOOLS}` placeholder substitution. |
 | `dispatch.rs` | The main tool-call pipeline: `invoke_with_conversation` is the single entry point. Sequence: skills-gated gate → tool-filter gate → JSON parse → handler auto-repair → schema validation → sandbox check → handler invoke → output cap. |
@@ -49,9 +50,7 @@ Every tool call flows through `dispatch::invoke_with_conversation`:
 8. **Output cap** — for tools with `output_cap() == true` (Grep,
    Glob, Landscape, WebSearch), dispatch truncates output to
    `max_tool_output_bytes()` with a per-tool marker suffix if it exceeds the
-   budget. Read owns its cap in its handler. Bash also owns its cap, preserving process status and
-   spilling oversized output under `AgentLoopRuntime.artifact_dir` when
-   available. Spills are ephemeral files, not registered pipeline artifacts.
+   budget. Read owns its cap in its handler. Bash also owns its cap, preserving process status and returning a head/tail preview with total size and a `bash://<id>` reference to complete run-store output. Its shared stdout/stderr pipe preserves write order; timeouts kill the process group and retain output so far. The run-store handle survives stage checkouts and is cloned into nested tasks and later chat turns.
 
 ### ToolHandler trait
 
@@ -84,6 +83,8 @@ Two layers, both in `sandbox.rs`:
   tracked (conservative). This is a heuristic — Bash subprocess I/O is not
   constrained by `io_enforce`, which only covers the file-tool handlers.
 
+- **Command references** — Read and Grep recognize `bash://<id>` before path resolution and containment checks. They read through `AgentLoopRuntime.command_streams`, never through a filesystem path. Missing, invalid, and unavailable IDs produce errors naming the ID. Read retains line pagination and continuation hints; Grep retains context, match limits, and the literal URI as its result path.
+
 - **`io_enforce`** — application-level path containment function in
   `core/paths.rs`. Each file-tool handler (Read, Write, Edit, Glob, Grep,
   Landscape) calls it during `invoke()` to canonicalize the target path and
@@ -112,7 +113,7 @@ compatibility with the old hand-written schema.
 - **Output capping is per-tool.** `Edit`, `Write`, `Done`, `Task`,
   `Mischief`, and `LoadSkill` are uncapped. Dispatch caps `Grep`,
   `Glob`, `Landscape`, and `WebSearch`; Read caps inside its handler, and Bash owns its cap and
-  ephemeral output spills.
+  stored command-output previews.
 - **The global registry is a `OnceLock`.** It initializes once and is shared
   across all agent loops in the process.
 

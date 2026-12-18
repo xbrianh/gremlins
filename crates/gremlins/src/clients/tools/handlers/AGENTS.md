@@ -18,15 +18,14 @@ the defaults.
 | File | Tool | Notes |
 |---|---|---|
 | `mod.rs` | — | Module declarations and `default_registry()` — the single place all 12 handlers are wired into a `ToolRegistry`. |
-| `bash.rs` | Bash | Shell command execution. Owns process groups and timeout enforcement, stdout/stderr live streaming with `LineScanner`, and environment injection via `apply_env_to_command`. Delegates completed-output capping and spills to `bash/spill.rs`; keeps dispatch capping disabled and returns the structured exit code unchanged. |
-| `bash/spill.rs` | Bash | Runtime-independent `finalize_output` takes an optional artifact directory, call ID, body, and exit code. Owns sanitized spill paths, descriptor-relative safe file creation, asynchronous write/flush, and 16 collision attempts with UUID fallback names. Pure formatting reserves prefix/hint/marker overhead before any file creation and uses the shared UTF-8-safe truncator. Spills under `artifact_dir/.spill` are ephemeral, not registered pipeline artifacts. |
+| `bash.rs` | Bash | Shell command execution. Owns process groups and timeout enforcement, stdout/stderr live streaming with `LineScanner`, and environment injection via `apply_env_to_command`. Persists command output through the runtime's command-stream handle and returns capped previews with `bash://<id>` references; keeps dispatch capping disabled and returns the structured exit code unchanged. |
 | `done.rs` | Done | Completion signal. Returns its `summary` argument as prose. The only handler with `completion() == true` — the loop consults this to detect turn-end. |
 | `edit.rs` | Edit | Batched file editing. `parse_edits` normalizes input formats, `apply_edits` applies chained search-and-replace with scope disambiguation, `render_success` produces context windows around changes, `edit_not_found_diagnostic` generates divergence reports for failed matches. The only handler with `repair_args()`. |
 | `glob.rs` | Glob | File globbing. Wraps the `glob` crate with sandbox-aware path resolution. |
-| `grep.rs` | Grep | Regex search. Walks directories, skips binaries, collects matches with configurable context lines, merges overlapping blocks, and separates non-contiguous results. |
+| `grep.rs` | Grep | Regex search over files or `bash://<id>` command output. Walks directories, skips binaries, collects matches with configurable context lines, merges overlapping blocks, and separates non-contiguous results. Command results retain the literal URI path. |
 | `landscape.rs` | Landscape | File/directory structural outline. Delegates to `gremlins-landscape` for the tree-formatted output. |
 | `mischief.rs` | Mischief | Gremlin Markdown definition reference. Skills-gated (`skills_gated() == true`). Returns the full DSL reference document. |
-| `read.rs` | Read | File reading with 1-based line number prefixes. Supports offset/limit pagination. Has a larger `display_truncation` (500) because its body is a focal artifact. |
+| `read.rs` | Read | File or `bash://<id>` command-output reading with 1-based line number prefixes. Supports offset/limit pagination and continuation hints for both sources. Has a larger `display_truncation` (500) because its body is a focal artifact. |
 | `skills.rs` | LoadSkill | Skill loading. Skills-gated (`skills_gated() == true`). Emits `EventKind::SkillLoaded { id, name }` on the bus; the supervisor applies the activation at the next turn boundary. |
 | `task.rs` | Task | Fan-out worker delegation. Dispatches `Fork`/`Scout`/`Implement` tasks via the `task_fn` callback, which spawns nested agent loops. Implements `max_per_message()` to return `TASK_MAX_PER_TURN` (8). |
 | `websearch.rs` | WebSearch | Web page fetching via curl. Skills-gated. Formats truncated page text. |
@@ -72,9 +71,13 @@ Done's primary summary detail is truncated to 200 characters.
   or `Some(error)` (denied). The sandbox module (`sandbox.rs`) provides the
   building blocks (`bash_check`, `within_worktree`, etc.) but the per-tool
   policy of which args to check stays with the handler.
-- **Bash is the most complex handler.** It manages process groups, live
-  stdout/stderr streaming with `LineScanner`, environment variable injection,
-  and timeout enforcement. Other handlers are straightforward single-call
+- **Command references are not paths.** Read and Grep accept `bash://<id>` before sandbox/path resolution and use `AgentLoopRuntime.command_streams` for synchronous full-range reads on the blocking pool. Invalid or unknown IDs cannot fall back to filesystem access; errors name the ID. Ordinary filesystem containment is unchanged.
+- **Bash owns its pump.** Stdout and stderr share one pipe; `LineScanner`
+  emits live lines while bytes go to a run-store stream opened before spawn.
+  Timeouts kill the process group, reap the shell, and drain queued bytes without
+  waiting for EOF. Cancellation drops the writer and kills the group. Results
+  read stream ranges for a capped head/tail preview; storage failures are reported
+  as incomplete output while the pipe continues draining. Other handlers are straightforward single-call
   operations.
 - **Edit is the second most complex.** Batched edits with scope
   disambiguation, chained application, divergence diagnostics, diff
@@ -91,8 +94,8 @@ Done's primary summary detail is truncated to 200 characters.
 | Add a new tool handler | Any simple handler as a template (e.g. `done.rs` or `glob.rs`), then register in `mod.rs::default_registry` |
 | Change Bash sandbox policy | `bash.rs::sandbox_check` and `sandbox.rs::bash_check` |
 | Change how Edit matches/disambiguates | `edit.rs` — `find_all_matches`, `apply_edits`, `edit_not_found_diagnostic` |
-| Understand live Bash output streaming | `bash.rs` — `LineScanner`, `read_both_streams`, `emit_live_lines` |
-| Change Bash output capping or spill layout | `bash/spill.rs` — `finalize_output`, `prepare_spill`, `SpillFormat::render`, `format_fallback`, `spill_path`, `write_spill` |
+| Understand live Bash output streaming | `bash.rs` — `LineScanner`, `output_pipe`, `run_bash`, `emit_live_lines` |
+| Change Bash output storage or previews | `bash.rs` and `clients/tools/command_streams.rs` |
 | Change how ProcessGroupGuard works | `bash.rs` — `ProcessGroupGuard`, `Drop` impl |
 | Change Grep context behavior | `grep.rs` — `GrepCollector::append_file_matches`, `scan_file` |
 | Understand Task fan-out | `task.rs::invoke` and `clients/agent/agent_loop.rs` |

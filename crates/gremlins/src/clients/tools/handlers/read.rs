@@ -1,7 +1,9 @@
+use std::io::{BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
+use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::tools::util::{blocking_string, parse_args, req_str, truncate_with_marker};
@@ -27,6 +29,13 @@ impl ToolHandler for ReadTool {
     }
 
     fn sandbox_check(&self, ctx: &AgentLoopRuntime, args: &serde_json::Value) -> Option<String> {
+        if args
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p.starts_with("bash://"))
+        {
+            return None;
+        }
         let roots = ctx.sandbox.roots()?;
         enforce(
             roots,
@@ -58,11 +67,25 @@ impl ToolHandler for ReadTool {
 pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
+    let streams = ctx.command_streams.clone();
     let args_json = args_json.to_string();
-    blocking_string(move || read_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
+    blocking_string(move || {
+        read_sync(
+            cwd.as_deref(),
+            roots.as_deref(),
+            streams.as_ref(),
+            &args_json,
+        )
+    })
+    .await
 }
 
-fn read_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> String {
+fn read_sync(
+    cwd: Option<&Path>,
+    roots: Option<&[PathBuf]>,
+    streams: Option<&CommandStreams>,
+    args_json: &str,
+) -> String {
     let args = match parse_args(args_json) {
         Ok(v) => v,
         Err(e) => return e,
@@ -71,47 +94,75 @@ fn read_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
         Ok(s) => s,
         Err(e) => return e,
     };
-    let path = resolve(file_path, cwd);
-    if let Some(roots) = roots {
-        if let Some(err) = io_enforce(&path, roots) {
-            return err;
+    let mut reader: Box<dyn BufRead> = if let Some(id) = file_path.strip_prefix("bash://") {
+        match CommandSnapshot::open(streams, id) {
+            Ok(reader) => Box::new(reader),
+            Err(e) => return e,
         }
-    }
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(e) => return format!("Error: {e}"),
+    } else {
+        let path = resolve(file_path, cwd);
+        if let Some(roots) = roots {
+            if let Some(err) = io_enforce(&path, roots) {
+                return err;
+            }
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Box::new(Cursor::new(text)),
+            Err(e) => return format!("Error: {e}"),
+        }
     };
-    if content.is_empty() {
-        return String::new();
-    }
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
-    let all_lines: Vec<&str> = content.split_inclusive('\n').collect();
-    let total_lines = all_lines.len();
-    let mut lines: Vec<&str> = all_lines;
-    if offset > 0 {
-        lines = lines.into_iter().skip(offset).collect();
-    }
-    let line_limited = if let Some(limit) = limit {
-        if lines.len() > limit {
-            lines.truncate(limit);
-            true
-        } else {
-            false
+    let cap = crate::config::max_tool_output_bytes();
+    let page = (|| -> std::io::Result<(String, usize, bool)> {
+        // Skip without retaining even a single oversized skipped line.
+        let mut skipped = 0;
+        while skipped < offset {
+            let bytes = reader.fill_buf()?;
+            if bytes.is_empty() {
+                return Ok((String::new(), 0, false));
+            }
+            let count = match bytes.iter().position(|&b| b == b'\n') {
+                Some(index) => {
+                    skipped += 1;
+                    index + 1
+                }
+                None => bytes.len(),
+            };
+            reader.consume(count);
         }
-    } else {
-        false
+        let mut numbered = String::new();
+        let mut emitted = 0;
+        while limit.is_none_or(|limit| emitted < limit) {
+            let mut line = Vec::new();
+            // A capped Read never allocates an entire oversized line. The
+            // extra bytes keep UTF-8 boundary repair outside the kept prefix.
+            let budget = if cap == 0 {
+                u64::MAX
+            } else {
+                cap.saturating_sub(numbered.len() as u64).saturating_add(4)
+            };
+            let count = reader.by_ref().take(budget).read_until(b'\n', &mut line)?;
+            if count == 0 {
+                break;
+            }
+            numbered.push_str(&format!("{}|", offset + emitted + 1));
+            numbered.push_str(&String::from_utf8_lossy(&line));
+            emitted += 1;
+            if cap != 0 && numbered.len() as u64 > cap {
+                break;
+            }
+        }
+        let has_more = !reader.fill_buf()?.is_empty();
+        Ok((numbered, emitted, has_more))
+    })();
+    let (mut numbered, emitted_line_count, has_more) = match page {
+        Ok(page) => page,
+        Err(e) => return format!("Error: {e}"),
     };
-    let mut numbered = String::new();
-    for (idx, line) in lines.iter().enumerate() {
-        // `offset` is a 0-indexed skip count, so the file line number is
-        // offset + window index + 1 — never the window-relative index.
-        numbered.push_str(&format!("{}|{line}", offset + idx + 1));
-    }
-    let emitted_line_count = lines.len();
 
     // Apply the global output cap here (rather than via `cap_output`) so the
     // truncation marker can carry an offset-aware continuation hint. When the
@@ -120,11 +171,10 @@ fn read_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
     // window was cut. Count complete lines in the kept prefix to derive the
     // actual number of emitted lines, so the hint never skips truncated-away
     // lines.
-    let cap = crate::config::max_tool_output_bytes();
     if cap == 0 || numbered.len() as u64 <= cap {
         // Byte budget not exceeded — but if lines were omitted due to a
         // `limit` parameter (not EOF), emit a continuation hint.
-        let more_after_line_cap = line_limited && offset + emitted_line_count < total_lines;
+        let more_after_line_cap = has_more;
         if more_after_line_cap {
             let next_offset = offset + emitted_line_count;
             numbered.push_str(&format!(
@@ -195,4 +245,51 @@ fn read_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
     }
     trunc.push_str(&marker);
     trunc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::executor::state::FileSystemStateStore;
+
+    #[tokio::test]
+    async fn command_pages_match_file_pages_across_buffer_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let streams = CommandStreams::new(Arc::new(FileSystemStateStore::from_path(
+            dir.path().join("state"),
+        )));
+        // Split a multibyte character across the first snapshot refill.
+        let mut body = "x".repeat(65535);
+        body.push_str("é\r\nhit one\r\ncontext\nhit two\nlast unterminated");
+        let file = dir.path().join("log.txt");
+        std::fs::write(&file, &body).unwrap();
+        let (id, mut writer) = streams.open().await.unwrap();
+        writer.write(body.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        for (offset, limit) in [(0, 1), (1, 2), (3, 20), (5, 1)] {
+            let read = |path: String| {
+                read_sync(
+                    None,
+                    None,
+                    Some(&streams),
+                    &serde_json::json!({
+                        "file_path": path, "offset": offset, "limit": limit,
+                    })
+                    .to_string(),
+                )
+            };
+            assert_eq!(
+                read(format!("bash://{id}")),
+                read(file.display().to_string())
+            );
+        }
+        let mut snapshot = CommandSnapshot::open(Some(&streams), &id).unwrap();
+        writer.write(b"later append").await.unwrap();
+        writer.close().await.unwrap();
+        let mut visible = String::new();
+        snapshot.read_to_string(&mut visible).unwrap();
+        assert_eq!(visible, body);
+    }
 }

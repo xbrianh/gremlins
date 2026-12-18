@@ -1,17 +1,21 @@
-mod spill;
-
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use std::io::Read;
+use std::os::fd::{AsRawFd, OwnedFd};
+use tokio::process::Command;
+
+use crate::clients::tools::command_streams::CommandStreams;
+use crate::clients::tools::util::truncate_to_bytes as truncate_bytes;
+use tokio::io::unix::AsyncFd;
 
 use crate::clients::format::format_tool_call_parts;
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::tools::sandbox::bash_check;
-use crate::clients::tools::util::{parse_args, req_str};
+use crate::clients::tools::util::{parse_args, req_str, truncate_with_marker};
 use crate::core::paths::project_root;
 
 const BASH_TIMEOUT_SECS: u64 = 120;
@@ -78,7 +82,7 @@ impl ProcessGroupGuard {
         self.pgid = None;
     }
 
-    pub(super) fn kill(&mut self) {
+    pub(super) fn kill(&self) {
         if let Some(pgid) = self.pgid {
             unsafe {
                 libc::killpg(pgid as i32, libc::SIGKILL);
@@ -160,97 +164,123 @@ pub(super) async fn emit_live_lines(
     }
 }
 
-/// Read `stdout` and `stderr` concurrently (an epoll-style `select!` loop),
-/// appending their raw bytes to `out`/`err` and mirroring completed lines to
-/// the live output pane. Returns the first I/O error encountered, otherwise
-/// `Ok(())` once both pipes reach EOF. Extracted verbatim from `bash_invoke`
-/// so the concurrent-read logic lives in one named place.
-async fn read_both_streams(
-    id: &str,
-    call: &str,
-    ctx: &AgentLoopRuntime,
-    mut stdout: Option<ChildStdout>,
-    mut stderr: Option<ChildStderr>,
-    out: &mut Vec<u8>,
-    err: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut out_buf = [0u8; 8192];
-    let mut err_buf = [0u8; 8192];
-    let mut stdout_done = stdout.is_none();
-    let mut stderr_done = stderr.is_none();
-    let mut read_error: Option<std::io::Error> = None;
-    let mut out_scanner = LineScanner::new();
-    let mut err_scanner = LineScanner::new();
-    loop {
-        if read_error.is_some() || (stdout_done && stderr_done) {
-            break;
+/// One blocking write end shared by stdout/stderr preserves kernel pipe order.
+fn output_pipe() -> std::io::Result<(AsyncFd<std::fs::File>, OwnedFd)> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    ))]
+    let (reader, writer) = {
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [-1; 2];
+        // Set close-on-exec atomically: a concurrent spawn must never inherit
+        // either descriptor, even before we configure the reader.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        tokio::select! {
-            r = async {
-                stdout.as_mut().unwrap().read(&mut out_buf).await
-            }, if !stdout_done => {
-                match r {
-                    Ok(0) => {
-                        stdout_done = true;
-                        stdout = None;
-                    }
-                    Ok(n) => {
-                        out.extend_from_slice(&out_buf[..n]);
-                        emit_live_lines(id, "Bash", call, ctx, out.as_slice(), &mut out_scanner, false)
-                            .await;
-                    }
-                    Err(e) => {
-                        stdout = None;
-                        read_error = Some(e);
-                    }
-                }
-            }
-            r = async {
-                stderr.as_mut().unwrap().read(&mut err_buf).await
-            }, if !stderr_done => {
-                match r {
-                    Ok(0) => {
-                        stderr_done = true;
-                        stderr = None;
-                    }
-                    Ok(n) => {
-                        err.extend_from_slice(&err_buf[..n]);
-                        emit_live_lines(id, "Bash", call, ctx, err.as_slice(), &mut err_scanner, false)
-                            .await;
-                    }
-                    Err(e) => {
-                        stderr = None;
-                        read_error = Some(e);
-                    }
-                }
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris"
+    )))]
+    let (reader, writer) = {
+        // Stream sockets report peer closure reliably through kqueue, unlike
+        // unlinked FIFOs. Keep the writer blocking for the child process.
+        let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+        (OwnedFd::from(reader), OwnedFd::from(writer))
+    };
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((AsyncFd::new(std::fs::File::from(reader))?, writer))
+}
+
+// The shared helper reserves the entire budget. Avoid huge reservations when
+// configuration explicitly disables the cap (represented here by usize::MAX).
+fn truncate_to_bytes(text: &str, cap: usize) -> String {
+    truncate_bytes(text, cap.min(text.len()))
+}
+
+fn cap_plain(text: String) -> String {
+    let cap = crate::config::max_tool_output_bytes();
+    if cap == 0 || text.len() as u64 <= cap {
+        text
+    } else {
+        let marker = format!("\n[...truncated at {cap} bytes...]");
+        truncate_with_marker(&text, cap as usize, &marker)
+    }
+}
+
+/// Only requested store ranges are materialized, never the entire raw output.
+fn stored_result(streams: &CommandStreams, stream_id: &str, prefix: &str) -> String {
+    let render = || -> Result<String, crate::executor::state::contracts::StateError> {
+        let len = streams.read(stream_id, 0..0)?.len;
+        let configured = crate::config::max_tool_output_bytes();
+        let cap = if configured == 0 {
+            usize::MAX
+        } else {
+            configured as usize
+        };
+        let mut text = prefix.to_owned();
+        let available = cap.saturating_sub(text.len());
+        // UTF-8 replacement can expand invalid input, so cap decoded text too.
+        if len <= available as u64 {
+            let chunk = streams.read(stream_id, 0..len)?;
+            let body = String::from_utf8_lossy(&chunk.bytes);
+            if body.len() <= available {
+                text.push_str(&body);
+                return Ok(text);
             }
         }
+        let hint = format!("[output: {len} bytes; bash://{stream_id}]\n");
+        text.push_str(&hint);
+        let remaining = cap.saturating_sub(text.len());
+        let marker = "\n[...truncated...]\n";
+        if remaining < marker.len() {
+            return Ok(text);
+        }
+        let budget = remaining - marker.len();
+        let head_budget = budget / 2;
+        let tail_budget = budget - head_budget;
+        let head = streams.read(stream_id, 0..(head_budget as u64).min(len))?;
+        let tail = streams.read(stream_id, len.saturating_sub(tail_budget as u64)..len)?;
+        text.push_str(&truncate_to_bytes(
+            &String::from_utf8_lossy(&head.bytes),
+            head_budget,
+        ));
+        text.push_str(marker);
+        // Keep the actual end even when decoding a split UTF-8 sequence expands it.
+        let tail = String::from_utf8_lossy(&tail.bytes);
+        let mut start = tail.len().saturating_sub(tail_budget);
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        text.push_str(&tail[start..]);
+        Ok(text)
+    };
+    match render() {
+        Ok(text) => text,
+        Err(e) => cap_plain(format!(
+            "{prefix}[output incomplete: {e}; bash://{stream_id}]"
+        )),
     }
-    if let Some(e) = read_error {
-        return Err(e);
-    }
-    emit_live_lines(
-        id,
-        "Bash",
-        call,
-        ctx,
-        out.as_slice(),
-        &mut out_scanner,
-        true,
-    )
-    .await;
-    emit_live_lines(
-        id,
-        "Bash",
-        call,
-        ctx,
-        err.as_slice(),
-        &mut err_scanner,
-        true,
-    )
-    .await;
-    Ok(())
 }
 
 /// Apply `ctx.base_env` / `ctx.extra_env` to `cmd`, clearing the inherited
@@ -274,23 +304,17 @@ pub(crate) async fn bash_invoke(
     args_json: &str,
     id: &str,
 ) -> (String, Option<i32>) {
-    match run_bash(ctx, args_json, id).await {
-        // Completed runs are capped (and spilled) inside `run_bash`.
-        (text, Some(code)) => (text, Some(code)),
-        // Timeouts and errors bypass spilling but must still honor the cap,
-        // since dispatch-level capping is disabled for Bash.
-        (text, None) => (spill::cap_plain(text), None),
-    }
+    run_bash(ctx, args_json, id).await
 }
 
 async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> (String, Option<i32>) {
     let args = match parse_args(args_json) {
         Ok(v) => v,
-        Err(e) => return (e, None),
+        Err(e) => return (cap_plain(e), None),
     };
     let command = match req_str(&args, "command") {
         Ok(s) => s,
-        Err(e) => return (e, None),
+        Err(e) => return (cap_plain(e), None),
     };
     let call = format_tool_call_parts("Bash", &args);
     let timeout_secs = args
@@ -298,10 +322,37 @@ async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> (String,
         .and_then(|v| v.as_u64())
         .unwrap_or(BASH_TIMEOUT_SECS)
         .clamp(1, 3600);
+    // Allocate storage before spawning: an unavailable store must not run commands.
+    let Some(streams) = ctx.command_streams.as_ref() else {
+        return (cap_plain("Error: Bash needs a run store".into()), None);
+    };
+    let (stream_id, mut writer) = match streams.open().await {
+        Ok(opened) => opened,
+        Err(e) => {
+            return (
+                cap_plain(format!("Error: opening command output: {e}")),
+                None,
+            )
+        }
+    };
+    let (reader, write_fd) = match output_pipe() {
+        Ok(pipe) => pipe,
+        Err(e) => {
+            let _ = writer.close().await;
+            return (cap_plain(format!("Error: {e}")), None);
+        }
+    };
+    let stderr_fd = match write_fd.try_clone() {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = writer.close().await;
+            return (cap_plain(format!("Error: {e}")), None);
+        }
+    };
     let mut cmd = Command::new("bash");
     cmd.arg("-c").arg(command);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    cmd.stdout(Stdio::from(write_fd));
+    cmd.stderr(Stdio::from(stderr_fd));
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     {
@@ -320,53 +371,202 @@ async fn run_bash(ctx: &AgentLoopRuntime, args_json: &str, id: &str) -> (String,
     apply_env_to_command(&mut cmd, ctx);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (format!("Error: {e}"), None),
+        Err(e) => {
+            let _ = writer.close().await;
+            return (cap_plain(format!("Error: {e}")), None);
+        }
     };
+    // Command retains its configured descriptors after spawn; close our copies.
+    drop(cmd);
     // Own the process group for the tool call. When the surrounding
     // `join_all` future is dropped on Esc, this guard is dropped too and
     // kills the whole group — not just the direct `bash` child.
     #[cfg(unix)]
     let mut process_group_guard = ProcessGroupGuard::new(child.id());
 
-    // Take the pipes explicitly so the read loop can process stdout and
-    // stderr concurrently and emit completed lines to the live pane while
-    // keeping the exact same raw stdout-then-stderr result string.
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let read_all = read_both_streams(id, &call, ctx, stdout, stderr, &mut out, &mut err);
-
-    let run = async {
-        read_all.await?;
-        child.wait().await
-    };
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), run).await {
-        Err(_) => {
-            // `process_group_guard` fires as this function returns; the
-            // direct child is also covered by `kill_on_drop` when the
-            // timed-out future was dropped.
-            ("[timeout]".into(), None)
-        }
-        Ok(Err(e)) => {
-            #[cfg(unix)]
-            process_group_guard.disarm();
-            (format!("Error: {e}"), None)
-        }
-        Ok(Ok(status)) => {
-            #[cfg(unix)]
-            process_group_guard.disarm();
-            let mut text = String::from_utf8_lossy(&out).into_owned();
-            text.push_str(&String::from_utf8_lossy(&err));
-            let code = if status.success() {
-                0
-            } else {
-                status.code().unwrap_or(1)
-            };
-            (
-                spill::finalize_output(ctx.artifact_dir.as_deref(), id, text, code).await,
-                Some(code),
-            )
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let mut wait_failed = false;
+    let mut eof = false;
+    let mut status = None;
+    let mut incomplete = None;
+    let mut storage_ok = true;
+    let mut pending = Vec::with_capacity(16384);
+    let mut scanner = LineScanner::new();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        // Keep this exact future alive across the deadline. A store write or
+        // live sink may be pending: killing the process group must not depend
+        // on that I/O completing, nor may cancellation lose its pending bytes.
+        let pump = async {
+            let mut stopping = false;
+            let mut draining = false;
+            let mut timeout_bytes = 0usize;
+            let mut buf = [0u8; 8192];
+            loop {
+                if !stopping && stop_rx.try_recv().is_ok() {
+                    stopping = true;
+                }
+                if stopping && !draining {
+                    if status.is_none() {
+                        match child.wait().await {
+                            Ok(s) => status = Some(s),
+                            Err(e) => {
+                                process_group_guard.kill();
+                                wait_failed = true;
+                                incomplete = Some(e.to_string());
+                            }
+                        }
+                    }
+                    // Drain only this bounded snapshot. Escaped descendants
+                    // may retain the writer forever, or continue writing.
+                    let mut queued: libc::c_int = 0;
+                    if unsafe {
+                        libc::ioctl(reader.get_ref().as_raw_fd(), libc::FIONREAD, &mut queued)
+                    } == 0
+                    {
+                        timeout_bytes = queued.max(0) as usize;
+                    }
+                    draining = true;
+                }
+                if draining && (timeout_bytes == 0 || eof) {
+                    break;
+                }
+                if !eof {
+                    let read_limit = if draining {
+                        timeout_bytes.min(buf.len())
+                    } else {
+                        buf.len()
+                    };
+                    match reader.try_io(tokio::io::Interest::READABLE, |mut file| {
+                        file.read(&mut buf[..read_limit])
+                    }) {
+                        Ok(0) => {
+                            eof = true;
+                            // EOF need not be preceded by WouldBlock. Publish
+                            // the last chunk even while the shell stays alive.
+                            if let Err(e) = writer.flush().await {
+                                storage_ok = false;
+                                incomplete = Some(e.to_string());
+                            }
+                        }
+                        Ok(n) => {
+                            if draining {
+                                timeout_bytes -= n;
+                            }
+                            if storage_ok {
+                                if let Err(e) = writer.write(&buf[..n]).await {
+                                    storage_ok = false;
+                                    incomplete = Some(e.to_string());
+                                }
+                            }
+                            pending.extend_from_slice(&buf[..n]);
+                            emit_live_lines(id, "Bash", &call, ctx, &pending, &mut scanner, false)
+                                .await;
+                            let consumed = scanner.scan;
+                            pending.drain(..consumed);
+                            scanner.scan = 0;
+                            scanner.searched = scanner.searched.saturating_sub(consumed);
+                            // Immediately ready reads/writes must not starve
+                            // the caller's deadline (or other async workers).
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if let Err(e) = writer.flush().await {
+                                storage_ok = false;
+                                incomplete = Some(e.to_string());
+                            }
+                            if draining {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            incomplete = Some(e.to_string());
+                            eof = true;
+                        }
+                    }
+                }
+                if eof && status.is_some() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx, if !stopping => stopping = true,
+                    result = child.wait(), if status.is_none() => {
+                        match result {
+                            Ok(s) => status = Some(s),
+                            Err(e) => {
+                                process_group_guard.kill();
+                                wait_failed = true;
+                                incomplete = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    ready = reader.readable(), if !eof => {
+                        match ready {
+                            Ok(_) => {},
+                            Err(e) => {
+                                incomplete = Some(e.to_string());
+                                eof = true;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tokio::pin!(pump);
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                // No await before the kill, even if the pump is blocked in a
+                // writer or a live sink. Then finish that same operation.
+                process_group_guard.kill();
+                timed_out = true;
+                let _ = stop_tx.send(());
+                pump.await;
+            }
+            _ = &mut pump => {}
         }
     }
+    timed_out |= wait_failed;
+    emit_live_lines(id, "Bash", &call, ctx, &pending, &mut scanner, true).await;
+    if let Err(e) = writer.flush().await {
+        incomplete = Some(e.to_string());
+    }
+    if let Err(e) = writer.close().await {
+        incomplete = Some(e.to_string());
+    }
+    if !timed_out && status.is_some() && eof {
+        process_group_guard.disarm();
+    }
+    let code = if timed_out {
+        None
+    } else {
+        status.map(|s| {
+            if s.success() {
+                0
+            } else {
+                s.code().unwrap_or(1)
+            }
+        })
+    };
+    let mut prefix = if timed_out {
+        "[timeout]\n".to_string()
+    } else if let Some(code) = code.filter(|c| *c != 0) {
+        format!("[exit {code}]\n")
+    } else {
+        String::new()
+    };
+    if let Some(error) = incomplete {
+        prefix.push_str(&format!("[output incomplete: {error}]\n"));
+    }
+    let streams = streams.clone();
+    let text = crate::clients::tools::util::blocking_string(move || {
+        stored_result(&streams, &stream_id, &prefix)
+    })
+    .await;
+    (text, code)
 }

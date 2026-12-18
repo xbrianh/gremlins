@@ -60,9 +60,9 @@ pub(super) struct ToolSpec {
 pub(super) static TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "Read",
-        description: "Read the contents of a file. Paths outside the sandbox are rejected. Use offset/limit to paginate large files — continue reading with offset until you have the whole file. Each returned line is prefixed with its true 1-based line number in the source file followed by a `|` separator (e.g. `12|content`); `offset` is a 0-indexed line skip count, so line numbers stay aligned with `Grep` results even when paging.",
+        description: "Read the contents of a file or command output at `bash://<id>`. Command IDs refer to this run's stored Bash output, not filesystem paths. Paths outside the sandbox are rejected. Use offset/limit to paginate large files — continue reading with offset until you have the whole file. Each returned line is prefixed with its true 1-based line number in the source file followed by a `|` separator (e.g. `12|content`); `offset` is a 0-indexed line skip count, so line numbers stay aligned with `Grep` results even when paging.",
         fields: &[
-            FieldSpec { name: "file_path", description: "Path to the file to read (relative or absolute)", ty: "string", required: true, validated: true },
+            FieldSpec { name: "file_path", description: "Path to the file to read (relative or absolute), or bash://<id> for stored command output", ty: "string", required: true, validated: true },
             FieldSpec { name: "limit", description: "Maximum number of lines to read", ty: "integer", required: false, validated: false },
             FieldSpec { name: "offset", description: "Number of lines to skip from the start of the file (0-indexed, default 0)", ty: "integer", required: false, validated: false },
         ],
@@ -89,7 +89,7 @@ pub(super) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Bash",
-        description: "Execute a shell command via `bash -c`. Returns combined stdout and stderr. Exit codes are reported as `[exit N]`; commands exceeding the timeout return `[timeout]`. Runs in the gremlin's working directory with no stdin. Path arguments are checked against the sandbox before execution — escapes return an error without running the command. Default timeout is 120 seconds.",
+        description: "Execute a shell command via `bash -c`. Stdout and stderr are combined in the order written. Exit codes are reported as `[exit N]`; commands exceeding the timeout are killed and return `[timeout]` followed by the output so far. Runs in the gremlin's working directory with no stdin. Path arguments are checked against the sandbox before execution — escapes return an error without running the command. Default timeout is 120 seconds. Large output is shown as a head and tail preview with its total size and a `bash://<id>` reference that Read and Grep accept for the rest of the run, including later chat turns.",
         fields: &[
             FieldSpec { name: "command", description: "Shell command to execute (run via bash -c)", ty: "string", required: true, validated: true },
             FieldSpec { name: "timeout", description: "Timeout in seconds (optional, default 120)", ty: "integer", required: false, validated: false },
@@ -107,10 +107,10 @@ pub(super) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Grep",
-        description: "Search file contents using a regular expression. Returns matches in `path:line_number:line_content` format. When `context_before`/`context_after` are nonzero, each match expands to include up to that many surrounding lines; context lines use a `-` separator instead of `:` (e.g. `path-12-context`), touching/overlapping windows merge into one block, and non-contiguous blocks are separated by a single `--` line. `max_matches` counts matches, not emitted lines. Binaries and dot-directories are skipped, as are common dependency, build, and cache directories. Results are truncated at max_matches (default 2000). The regex engine does NOT support lookahead or lookbehind.",
+        description: "Search file contents or stored command output at `bash://<id>` using a regular expression. Command references are resolved through this run's store, not the filesystem. Returns matches in `path:line_number:line_content` format. When `context_before`/`context_after` are nonzero, each match expands to include up to that many surrounding lines; context lines use a `-` separator instead of `:` (e.g. `path-12-context`), touching/overlapping windows merge into one block, and non-contiguous blocks are separated by a single `--` line. `max_matches` counts matches, not emitted lines. Binaries and dot-directories are skipped, as are common dependency, build, and cache directories. Results are truncated at max_matches (default 2000). The regex engine does NOT support lookahead or lookbehind.",
         fields: &[
             FieldSpec { name: "pattern", description: "Regex pattern to search for (no lookahead or lookbehind)", ty: "string", required: true, validated: true },
-            FieldSpec { name: "path", description: "Directory or file to search (default: current directory)", ty: "string", required: false, validated: false },
+            FieldSpec { name: "path", description: "Directory or file to search, or bash://<id> for stored command output (default: current directory)", ty: "string", required: false, validated: false },
             FieldSpec { name: "glob", description: "Glob filter for file names (e.g. `*.txt`)", ty: "string", required: false, validated: false },
             FieldSpec { name: "max_matches", description: "Maximum number of matches to return (optional, default 2000)", ty: "integer", required: false, validated: false },
             FieldSpec { name: "context_before", description: "Number of context lines to include before each match (optional, default 0)", ty: "integer", required: false, validated: true },

@@ -470,6 +470,9 @@ pub(crate) async fn run_agent_with_client(
         max_retries: 3,
         cwd: Some(gremlin.cwd()),
         artifact_dir: Some(artifact_dir.clone()),
+        command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
+            gremlin.state.store_handle(),
+        )),
         idle_timeout: None,
         extra_env: Some(stage_env),
         expected_artifact_paths: Vec::new(),

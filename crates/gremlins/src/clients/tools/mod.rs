@@ -1,3 +1,4 @@
+pub(crate) mod command_streams;
 pub(crate) mod defaults;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;

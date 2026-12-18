@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::clients::tools::command_streams::CommandStreams;
 use crate::clients::tools::definitions::tool_definitions;
 use crate::clients::tools::dispatch::invoke;
 use crate::clients::tools::handlers::{
@@ -21,6 +22,9 @@ use crate::core::paths::*;
 use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
 };
+use crate::executor::state::contracts::StateStore;
+use crate::executor::state::memory_store::MemoryStore;
+use crate::executor::state::FileSystemStateStore;
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -83,7 +87,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             EventContext::default(),
         ),
         cwd: Some(cwd.to_path_buf()),
-        artifact_dir: None,
+        command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
         extra_env: None,
         base_env: None,
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
@@ -265,6 +269,28 @@ async fn read_write_roundtrip() {
 }
 
 #[tokio::test]
+async fn command_snapshots_are_lossy() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let bytes = b"hit before\nhit \xff\n";
+
+    let (id, mut writer) = c.command_streams.as_ref().unwrap().open().await.unwrap();
+    writer.write(bytes).await.unwrap();
+    writer.close().await.unwrap();
+    let uri = format!("bash://{id}");
+    let read = serde_json::json!({"file_path": uri}).to_string();
+    assert_eq!(
+        read_invoke(&c, &read).await,
+        "1|hit before\n2|hit \u{fffd}\n"
+    );
+    let grep = serde_json::json!({"path": uri, "pattern": "hit"}).to_string();
+    assert_eq!(
+        grep_invoke(&c, &grep).await,
+        format!("{uri}:1:hit before\n{uri}:2:hit \u{fffd}")
+    );
+}
+
+#[tokio::test]
 async fn read_numbers_lines_with_true_file_line_numbers() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -419,187 +445,6 @@ async fn edit_quoted_valid_json_of_the_wrong_type_remains_a_type_error() {
 }
 
 #[tokio::test]
-async fn bash_spill_output_caps() {
-    let _env = EnvGuard::lock();
-    let worktree = tempfile::tempdir().unwrap();
-    let staging = tempfile::tempdir().unwrap();
-    let mut c = ctx(worktree.path());
-    c.artifact_dir = Some(staging.path().to_path_buf());
-    let body = "é".repeat(2000);
-    for code in [0, 7] {
-        std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
-        let args = serde_json::json!({"command": format!("printf '%s' '{body}'; exit {code}")})
-            .to_string();
-        let id = if code == 0 {
-            "call/../unsafe"
-        } else {
-            "call____unsafe"
-        };
-        let (result, exit_code) = bash_invoke(&c, &args, id).await;
-        let hint_line = result.lines().nth(if code == 0 { 0 } else { 1 }).unwrap();
-        let path = std::path::PathBuf::from(
-            hint_line
-                .split_once(" saved to ")
-                .unwrap()
-                .1
-                .strip_suffix(" — use Read to view it]")
-                .unwrap(),
-        );
-        assert!(path.starts_with(staging.path().join(".spill")));
-        assert!(result.len() <= 512);
-        assert_eq!(exit_code, Some(code));
-        let hint = format!("[output exceeded 512 bytes; raw output (4000 bytes) saved to {} — use Read to view it]", path.display());
-        assert_eq!(
-            result.lines().nth(if code == 0 { 0 } else { 1 }),
-            Some(hint.as_str())
-        );
-        if code != 0 {
-            assert_eq!(result.lines().next(), Some("[exit 7]"));
-        }
-        assert!(result.ends_with("\n[...truncated at 512 bytes...]"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
-        let original = staging.path().join(".spill/bash-call____unsafe.txt");
-        assert_eq!(std::fs::read_to_string(&original).unwrap(), body);
-        if code != 0 {
-            assert_ne!(path, original);
-        }
-    }
-    assert!(!worktree.path().join(".spill").exists());
-}
-
-#[tokio::test]
-async fn bash_spill_unchanged_and_fallback_paths() {
-    let _env = EnvGuard::lock();
-    let worktree = tempfile::tempdir().unwrap();
-    for (cap, body, code) in [
-        (512, "small".to_string(), 0),
-        (512, "small".to_string(), 9),
-        (0, "x".repeat(2000), 0),
-    ] {
-        let staging = tempfile::tempdir().unwrap();
-        let mut c = ctx(worktree.path());
-        c.artifact_dir = Some(staging.path().to_path_buf());
-        std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", cap.to_string());
-        let args = serde_json::json!({"command": format!("printf '%s' '{body}'; exit {code}")})
-            .to_string();
-        let (result, exit_code) = bash_invoke(&c, &args, "unchanged").await;
-        assert_eq!(
-            result,
-            if code == 0 {
-                body
-            } else {
-                format!("[exit {code}]\n{body}")
-            }
-        );
-        assert_eq!(exit_code, Some(code));
-        assert!(!staging.path().join(".spill").exists());
-    }
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "64");
-    let args =
-        serde_json::json!({"command": format!("printf '%s' '{}'", "x".repeat(200))}).to_string();
-    let mut c = ctx(worktree.path());
-    let expected = format!(
-        "{}\n[...truncated at 64 bytes...]",
-        "x".repeat(64 - "\n[...truncated at 64 bytes...]".len())
-    );
-    assert_eq!(
-        bash_invoke(&c, &args, "fallback").await,
-        (expected.clone(), Some(0))
-    );
-    let tiny_staging = tempfile::tempdir().unwrap();
-    c.artifact_dir = Some(tiny_staging.path().to_path_buf());
-    assert_eq!(
-        bash_invoke(&c, &args, "tiny").await,
-        (expected.clone(), Some(0))
-    );
-    assert!(!tiny_staging.path().join(".spill").exists());
-
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
-    let args =
-        serde_json::json!({"command": format!("printf '%s' '{}'", "x".repeat(2000))}).to_string();
-    c.artifact_dir = None;
-    let expected = bash_invoke(&c, &args, "baseline").await.0;
-    let staging = tempfile::tempdir().unwrap();
-    std::fs::write(staging.path().join(".spill"), "not a directory").unwrap();
-    c.artifact_dir = Some(staging.path().to_path_buf());
-    assert_eq!(
-        bash_invoke(&c, &args, "failed-write").await,
-        (expected, Some(0))
-    );
-}
-
-#[tokio::test]
-async fn bash_spill_rejects_symlinks_and_preserves_existing_files() {
-    use std::os::unix::fs::symlink;
-
-    let _env = EnvGuard::lock();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
-    let worktree = tempfile::tempdir().unwrap();
-    let staging = tempfile::tempdir().unwrap();
-    let target = worktree.path().join("protected.txt");
-    std::fs::write(&target, "untouched").unwrap();
-    let mut c = ctx(worktree.path());
-    c.artifact_dir = Some(staging.path().to_path_buf());
-    let args =
-        serde_json::json!({"command": format!("printf '%s' '{}'", "x".repeat(2000))}).to_string();
-
-    symlink(worktree.path(), staging.path().join(".spill")).unwrap();
-    let (result, code) = bash_invoke(&c, &args, "protected").await;
-    assert_eq!(code, Some(0));
-    assert!(!result.contains("saved to"));
-    assert!(!worktree.path().join("bash-protected.txt").exists());
-    std::fs::remove_file(staging.path().join(".spill")).unwrap();
-
-    std::fs::create_dir(staging.path().join(".spill")).unwrap();
-    let collision = staging.path().join(".spill/bash-protected.txt");
-    symlink(&target, &collision).unwrap();
-    let (result, _) = bash_invoke(&c, &args, "protected").await;
-    assert!(result.contains("saved to"));
-    assert!(!result.contains(&format!("saved to {} —", collision.display())));
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
-    assert!(std::fs::symlink_metadata(&collision)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-
-    let (result, _) = bash_invoke(&c, &args, "").await;
-    assert!(result.contains("bash-unknown.txt"));
-    assert_eq!(
-        std::fs::read_to_string(staging.path().join(".spill/bash-unknown.txt")).unwrap(),
-        "x".repeat(2000)
-    );
-}
-
-#[tokio::test]
-async fn bash_spill_large_output_is_readable_in_same_stage() {
-    let _env = EnvGuard::lock();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
-    let worktree = tempfile::tempdir().unwrap();
-    let staging = tempfile::tempdir().unwrap();
-    let mut c = ctx(worktree.path());
-    c.artifact_dir = Some(staging.path().to_path_buf());
-    c.sandbox = SandboxMode::Roots(vec![
-        worktree.path().to_path_buf(),
-        staging.path().to_path_buf(),
-    ]);
-    std::fs::write(
-        worktree.path().join("payload.txt"),
-        "portable payload\n".repeat(40000),
-    )
-    .unwrap();
-    let args = serde_json::json!({"command": "cat payload.txt"}).to_string();
-    let (result, code) = bash_invoke(&c, &args, "random").await;
-    let path = staging.path().join(".spill/bash-random.txt");
-    assert_eq!(code, Some(0));
-    assert!(result.contains(&format!("saved to {} — use Read", path.display())));
-    assert!(result.len() <= 1024);
-    assert!(std::fs::metadata(&path).unwrap().len() > 500000);
-    let args = serde_json::json!({"file_path": path, "limit": 2}).to_string();
-    let read = invoke("read-spill", "Read", &c, &args).await;
-    assert!(read.starts_with("1|"), "{read}");
-}
-
-#[tokio::test]
 async fn bash_echo_and_env() {
     let dir = tmp();
     let mut c = ctx(&dir);
@@ -653,27 +498,101 @@ async fn bash_streaming_emits_completed_lines_and_final_flush() {
 }
 
 #[tokio::test]
-async fn bash_interleaved_stdout_stderr_preserves_stdout_then_stderr() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    // Interleave stdout/stderr writes so completion order is not trivially
-    // the emission order; the result string must still be stdout-then-stderr.
-    let args = serde_json::json!(
-        { "command": "printf out1; printf err1 >&2; printf out2; printf err2 >&2" }
-    )
-    .to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
-    assert_eq!(out, "out1out2err1err2");
+async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
+    let _env = EnvGuard::lock();
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let stores: [Arc<dyn StateStore>; 2] = [
+        Arc::new(FileSystemStateStore::from_path(state.path().to_path_buf())),
+        Arc::new(MemoryStore::default()),
+    ];
+    for store in stores {
+        let mut c = ctx(dir.path());
+        c.command_streams = Some(CommandStreams::new(store));
+        // Delays make the observed pipe ordering deterministic.
+        let args = serde_json::json!({"command": "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'; sleep 0.1; printf 'err2\\n' >&2"}).to_string();
+        let (out, code) = bash_invoke(&c, &args, "ordering-tool-id").await;
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "out1\nerr1\nout2\nerr2\n");
+    }
 }
 
 #[tokio::test]
-async fn bash_timeout_kills_slow_command() {
+async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     let _env = EnvGuard::lock();
-    let dir = tmp();
-    let c = ctx(&dir);
-    let args = serde_json::json!({"command": "sleep 10", "timeout": 1}).to_string();
-    let out = bash_invoke(&c, &args, "tool-test-id").await.0;
-    assert_eq!(out, "[timeout]");
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "1024");
+    let worktree = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let stores: [Arc<dyn StateStore>; 2] = [
+        Arc::new(FileSystemStateStore::from_path(state.path().to_path_buf())),
+        Arc::new(MemoryStore::default()),
+    ];
+    let mut body = "HEAD sentinel\n".to_string();
+    for line in 1..=4000 {
+        body.push_str(&format!("payload line {line:04}\n"));
+    }
+    body.push_str("TAIL sentinel\n");
+    std::fs::write(worktree.path().join("payload.txt"), &body).unwrap();
+    for (index, store) in stores.into_iter().enumerate() {
+        let mut c = ctx(worktree.path());
+        c.command_streams = Some(CommandStreams::new(store.clone()));
+        let result = invoke(
+            "overcap-tool-id",
+            "Bash",
+            &c,
+            &serde_json::json!({"command": "cat payload.txt"}).to_string(),
+        )
+        .await;
+        assert!(result.len() <= 1024, "{result}");
+        assert!(result.contains("HEAD sentinel"), "{result}");
+        assert!(result.contains("TAIL sentinel"), "{result}");
+        assert!(!result.contains("payload line 2000"), "{result}");
+        let size_line = result
+            .lines()
+            .find(|line| line.contains("bytes"))
+            .expect("output size line");
+        assert!(size_line.contains(&body.len().to_string()), "{size_line}");
+        let suffix = size_line
+            .split_once("bash://")
+            .expect("command stream URI")
+            .1;
+        let id: String = suffix
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ']')
+            .collect();
+        assert!(!id.is_empty(), "{result}");
+        assert_ne!(id, "overcap-tool-id");
+        let uri = format!("bash://{id}");
+        let name = format!("command_logs/bash-{id}.log");
+        assert_eq!(
+            store.read_stream(&name, 0..u64::MAX).unwrap().bytes,
+            body.as_bytes()
+        );
+        if index == 0 {
+            assert_eq!(
+                std::fs::read(state.path().join(&name)).unwrap(),
+                body.as_bytes()
+            );
+        }
+        let mut reader = ctx(worktree.path());
+        reader.command_streams = Some(CommandStreams::new(store));
+        let read = invoke(
+            "different-read-id",
+            "Read",
+            &reader,
+            &serde_json::json!({"file_path": uri, "offset": 2000, "limit": 1}).to_string(),
+        )
+        .await;
+        assert!(read.contains("2001|payload line 2000"), "{read}");
+        let grep = invoke(
+            "different-grep-id",
+            "Grep",
+            &reader,
+            &serde_json::json!({"path": uri, "pattern": "payload line 2000"}).to_string(),
+        )
+        .await;
+        assert!(grep.contains("2001:payload line 2000"), "{grep}");
+    }
 }
 
 #[tokio::test]
@@ -681,35 +600,24 @@ async fn bash_timeout_result_honors_output_cap() {
     let _env = EnvGuard::lock();
     let dir = tmp();
     let c = ctx(&dir);
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
-    let args = serde_json::json!({"command": "sleep 10", "timeout": 1}).to_string();
+    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "256");
+    let body = format!(
+        "HEAD sentinel\n{}TAIL sentinel\n",
+        "filler output\n".repeat(100)
+    );
+    std::fs::write(dir.join("payload.txt"), &body).unwrap();
+    let args =
+        serde_json::json!({"command": "cat payload.txt; sleep 10", "timeout": 1}).to_string();
     let out = bash_invoke(&c, &args, "tool-test-id").await.0;
     std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
-    assert!(out.len() <= 5, "{out:?}");
-}
-
-#[tokio::test]
-async fn bash_spill_relative_artifact_dir_hint_is_absolute() {
-    let _env = EnvGuard::lock();
-    let worktree = tempfile::tempdir().unwrap();
-    let mut c = ctx(worktree.path());
-    let rel = format!("target/spill-rel-test-{}", uuid::Uuid::new_v4());
-    std::fs::create_dir_all(&rel).unwrap();
-    c.artifact_dir = Some(std::path::PathBuf::from(&rel));
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "512");
-    let args = serde_json::json!({"command": "head -c 4000 /dev/zero | tr '\\0' x"}).to_string();
-    let (result, _) = bash_invoke(&c, &args, "rel-id").await;
-    std::env::remove_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES");
-    let _ = std::fs::remove_dir_all(&rel);
-    let hint = result.lines().next().unwrap();
-    let path = hint
-        .split(" saved to ")
-        .nth(1)
-        .unwrap()
-        .split(" — ")
-        .next()
-        .unwrap();
-    assert!(std::path::Path::new(path).is_absolute(), "{hint}");
+    assert!(out.len() <= 256, "{out:?}");
+    assert!(out.starts_with("[timeout]\n"), "{out}");
+    assert!(out.contains(&format!("{} bytes", body.len())), "{out}");
+    assert!(out.contains("bash://"), "{out}");
+    let head = out.find("HEAD sentinel").expect("head excerpt");
+    let marker = out.find("[...truncated...]").expect("omission marker");
+    let tail = out.find("TAIL sentinel").expect("tail excerpt");
+    assert!(head < marker && marker < tail, "{out}");
 }
 
 #[tokio::test]
@@ -724,13 +632,13 @@ async fn bash_timeout_kills_descendant_process_group() {
     // then waits. On timeout both must be killed, proving the process
     // group is terminated rather than just the direct `sh` child.
     let command = format!(
-        "echo $$ > {parent}; sh -c 'echo $$ > {child}; sleep 10' & wait",
+        "printf 'before timeout\\n'; echo $$ > {parent}; sh -c 'echo $$ > {child}; sleep 10' & wait",
         parent = parent_pid.display(),
         child = child_pid.display(),
     );
     let args = serde_json::json!({ "command": command, "timeout": 1 }).to_string();
     let out = bash_invoke(&c, &args, "tool-test-id").await.0;
-    assert_eq!(out, "[timeout]");
+    assert_eq!(out, "[timeout]\nbefore timeout\n");
 
     let read_pid = |path: &std::path::Path| -> u32 {
         std::fs::read_to_string(path)
@@ -3229,33 +3137,6 @@ async fn invoke_caps_oversized_read_result() {
         "oversized Read must be truncated, not discarded, got: {result}"
     );
 }
-#[tokio::test]
-async fn invoke_truncation_preserves_content_prefix() {
-    let _env = crate::test_support::EnvGuard::lock();
-    let dir = tmp();
-    let c = ctx(&dir);
-    // 200 bytes of output with a 64-byte cap: the leading bytes must
-    // survive and the whole result (content + marker) must fit the cap.
-    let args =
-        serde_json::json!({"command": "i=0; while [ $i -lt 200 ]; do printf x; i=$((i+1)); done"})
-            .to_string();
-    std::env::set_var("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "64");
-    let result = invoke("tool-test-id", "Bash", &c, &args).await;
-    assert!(
-        result.contains("[...truncated at 64 bytes...]"),
-        "truncated Bash must carry a marker, got: {result}"
-    );
-    assert!(
-        result.contains("xxxxxxxxxx"),
-        "truncated Bash must preserve a content prefix, got: {result}"
-    );
-    assert!(
-        (result.len() as u64) <= 64,
-        "truncated result must fit within the cap, got len {}: {result}",
-        result.len()
-    );
-}
-
 #[tokio::test]
 async fn invoke_zero_cap_disables_limit() {
     let _env = crate::test_support::EnvGuard::lock();

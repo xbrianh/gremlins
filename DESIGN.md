@@ -388,6 +388,28 @@ returns an owned `StreamWriter`, rather than a synchronous blob writer.
 byte-range reads, and `close` flushes and releases the writer. Dropping a writer
 keeps flushed bytes and releases the stream after any in-progress flush ends.
 A stream only grows and has one live writer; reopening continues at its end.
+
+Bash command output is stored in `command_logs/bash-<id>.log` in the run's
+main store, separate from stage checkouts and registered pipeline artifacts.
+A random ID is allocated and the stream opened before spawning. Stdout and
+stderr share one pipe, preserving write order; the tool-owned pump persists
+bytes and emits live lines, flushing whenever the pipe is drained. Storage
+failures do not stop pipe draining and are reported as incomplete output.
+Timeout kills the process group, reaps the shell, and saves the bytes already
+queued without waiting for an escaped descendant to close the pipe. Cancelling
+the tool drops its writer and kills its process group; no writer task is detached.
+Results are read back from the stream. Oversized output gets a total-size line,
+a capped head/tail preview, and a `bash://<id>` reference to the full output.
+Timeout results retain `[timeout]` and the output so far. Streams remain readable
+through later chat turns and nested tasks for the rest of the run. Read and Grep recognize this
+reference before filesystem resolution or sandbox containment, and use the
+runtime's optional `CommandStreams` handle for a synchronous `0..u64::MAX`
+read on the blocking pool. IDs are opaque and validated; missing, invalid, or
+unavailable IDs return errors naming the ID, never a filesystem fallback.
+Read preserves numbered lines, offset/limit pagination, and continuation
+hints. Grep preserves context windows and match limits, using the literal
+`bash://<id>` as the result path. Ordinary file paths retain both sandbox
+checks.
 Reads block and return the requested visible bytes plus the full visible length;
 a missing stream is a NotFound I/O error, and a range beyond EOF is empty.
 Filesystem writers hold a nonblocking exclusive flock on the actual log file,
