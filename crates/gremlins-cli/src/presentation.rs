@@ -130,17 +130,6 @@ impl Usage {
         }
     }
 
-    /// Inclusive prompt, completion, reasoning, cache ratio using the supplied denominator, cost.
-    pub fn summary_cells(&self, cache_prompt: Option<u64>) -> [String; 5] {
-        [
-            format_token_count(self.prompt_tokens),
-            format_token_count(self.completion_tokens),
-            format_token_count(self.reasoning_tokens),
-            format_cache_pct(cache_prompt, self.cached_input_tokens),
-            format_cost_usd(self.cost_usd),
-        ]
-    }
-
     /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
     pub fn listing_cells(&self) -> [String; 7] {
         let uncached_input = self
@@ -451,10 +440,6 @@ mod tests {
         });
         let usage = Usage::from_json(Some(&value), Some(1.25));
         assert_eq!(
-            usage.summary_cells(usage.prompt_tokens),
-            ["1,000", "2,000", "3,000", "25%", "$1.2500"]
-        );
-        assert_eq!(
             usage.listing_cells(),
             ["750", "2k", "3k", "25%", "1k", "5k", "$1.2500"]
         );
@@ -464,20 +449,6 @@ mod tests {
         assert_eq!(format_cache_pct(Some(10), Some(0)), "0%");
         assert_eq!(format_cache_pct(None, Some(1)), "-");
         assert_eq!(format_cache_pct(Some(10), None), "-");
-    }
-
-    #[test]
-    fn cache_denominator_is_independent_of_displayed_prompt() {
-        let usage = Usage {
-            prompt_tokens: Some(10_000),
-            cached_input_tokens: Some(750),
-            ..Default::default()
-        };
-        for (denominator, expected) in [(Some(1_000), "75%"), (Some(0), "-"), (None, "-")] {
-            let summary = usage.summary_cells(denominator);
-            assert_eq!(summary[0], "10,000");
-            assert_eq!(summary[3], expected);
-        }
     }
 
     #[test]
