@@ -200,6 +200,24 @@ fn info_bar_renders_each_selected_conversation_status() {
 }
 
 #[test]
+fn info_bar_shows_nonzero_background_count() {
+    let mut ctx = input_ctx("", 0);
+    let area = Rect::new(0, 0, 200, 1);
+    let mut buf = Buffer::empty(area);
+    for count in [3, 0] {
+        ctx.background_count = count;
+        InfoBarWidget.render(area, &mut buf, &ctx);
+        let row = &rendered_rows(&buf, area.width, 1)[0];
+        assert_eq!(
+            row.contains("0 running  3 in background"),
+            count == 3,
+            "{row}"
+        );
+        assert_eq!(row.contains("in background"), count != 0, "{row}");
+    }
+}
+
+#[test]
 fn info_bar_shows_model_only_when_chat_model_is_some() {
     let width = 80;
     let height = 1;

@@ -1,4 +1,6 @@
 use super::running_command::{Control, RunningCommand};
+use futures::future::{BoxFuture, Shared};
+use futures::FutureExt;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,16 +11,20 @@ struct Finished {
 }
 struct Entry {
     control: Option<Arc<Control>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<Shared<BoxFuture<'static, Result<(), String>>>>,
     text: String,
     pgid: Option<u32>,
     started: Instant,
     completion: Option<Finished>,
     reported: bool,
+    stopped: bool,
+    streams: super::command_streams::CommandStreams,
+    run_id: String,
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct BackgroundCommands {
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
+    run_id: String,
 }
 impl std::fmt::Debug for BackgroundCommands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -37,7 +43,124 @@ impl NoticeReceipt {
         self.table.restore_notices(&self.ids);
     }
 }
+fn state(entry: &Entry) -> String {
+    match &entry.completion {
+        None => "running".into(),
+        Some(_) if entry.stopped => "stopped".into(),
+        Some(done) => done
+            .code
+            .map_or_else(|| "killed".into(), |code| format!("exit {code}")),
+    }
+}
+
+fn duration_secs(entry: &Entry) -> f64 {
+    entry.completion.as_ref().map_or_else(
+        || entry.started.elapsed().as_secs_f64(),
+        |done| done.duration.as_secs_f64(),
+    )
+}
+
+fn summary(id: &str, entry: &Entry) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "command": entry.text,
+        "state": state(entry), "duration_secs": duration_secs(entry),
+    })
+}
+
+fn emit(entry: &Entry, id: &str, started: bool) {
+    let kind = if started {
+        crate::events::EventKind::BackgroundStarted {
+            id: id.to_owned(),
+            command: entry.text.clone(),
+            pgid: entry.pgid,
+        }
+    } else {
+        crate::events::EventKind::BackgroundExited {
+            id: id.to_owned(),
+            command: entry.text.clone(),
+            state: state(entry),
+            duration_secs: duration_secs(entry),
+        }
+    };
+    crate::events::emit_corr_event(&crate::events::CorrId::new().with_run(&entry.run_id), kind);
+}
+
+fn resolve(entries: &BTreeMap<String, Entry>, prefix: &str) -> Result<String, String> {
+    if prefix.is_empty() {
+        return Err("command ID is required".into());
+    }
+    if entries.contains_key(prefix) {
+        return Ok(prefix.to_owned());
+    }
+    let matches: Vec<_> = entries.keys().filter(|id| id.starts_with(prefix)).collect();
+    match matches.as_slice() {
+        [] => Err(format!("unknown command: {prefix}")),
+        [id] => Ok((*id).clone()),
+        _ => Err(format!(
+            "ambiguous command ID {prefix}: {}",
+            matches.into_iter().cloned().collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 impl BackgroundCommands {
+    pub(crate) fn for_run(run_id: &str) -> Self {
+        Self {
+            entries: Default::default(),
+            run_id: run_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn list(&self) -> Vec<serde_json::Value> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<_> = entries.iter().collect();
+        rows.sort_by(|(left_id, left), (right_id, right)| {
+            left.completion
+                .is_some()
+                .cmp(&right.completion.is_some())
+                .then_with(|| right.started.cmp(&left.started))
+                .then_with(|| left_id.cmp(right_id))
+        });
+        rows.into_iter()
+            .map(|(id, entry)| summary(id, entry))
+            .collect()
+    }
+
+    pub(crate) async fn output(&self, prefix: &str) -> Result<String, String> {
+        let (id, streams, prefix) = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let id = resolve(&entries, prefix)?;
+            let entry = &entries[&id];
+            let header = format!("[{}; bash://{}]\n", state(entry), id);
+            (id, entry.streams.clone(), header)
+        };
+        Ok(super::util::blocking_string(move || {
+            super::command_output::stored_result(&streams, &id, &prefix, None)
+        })
+        .await)
+    }
+
+    pub(crate) async fn stop(&self, prefix: &str) -> Result<String, String> {
+        let (id, task) = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let id = resolve(&entries, prefix)?;
+            let entry = entries.get_mut(&id).expect("resolved command");
+            let control = entry
+                .control
+                .as_ref()
+                .ok_or_else(|| format!("background command {id} has already finished"))?;
+            entry.stopped = true;
+            control.request_stop();
+            (id, entry.task.clone())
+        };
+        if let Some(task) = task {
+            task.await
+                .map_err(|error| format!("background command {id}: {error}"))?;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(format!("background command {id}: {}", state(&entries[&id])))
+    }
+
     pub(super) fn start(&self, command: RunningCommand) {
         command.control().detach();
         let id = command.stream_id().to_owned();
@@ -47,11 +170,15 @@ impl BackgroundCommands {
             started: command.started(),
             completion: None,
             reported: false,
+            stopped: false,
+            streams: command.streams.clone(),
+            run_id: self.run_id.clone(),
             control: Some(command.control().clone()),
             task: None,
         };
         let weak = Arc::downgrade(&self.entries);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        emit(&entry, &id, true);
         entries.insert(id.clone(), entry);
         let task_id = id.clone();
         let task = tokio::spawn(async move {
@@ -69,24 +196,35 @@ impl BackgroundCommands {
                 let mut entries = entries.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = entries.get_mut(&task_id) {
                     entry.control = None;
-                    entry.task = None;
                     entry.completion = Some(finished);
+                    emit(entry, &task_id, false);
                 }
             }
         });
-        entries.get_mut(&id).expect("registered command").task = Some(task);
+        // Keep the shared join waiter even after completion publication: callers
+        // must wait for actual task termination, not just the completion record.
+        let waiter = Self::task_waiter(task);
+        entries.get_mut(&id).expect("registered command").task = Some(waiter);
+    }
+
+    fn task_waiter(
+        task: tokio::task::JoinHandle<()>,
+    ) -> Shared<BoxFuture<'static, Result<(), String>>> {
+        task.map(|result| result.map_err(|error| error.to_string()))
+            .boxed()
+            .shared()
     }
     pub(crate) async fn stop_all(&self) {
         let tasks: Vec<_> = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             for entry in entries.values() {
                 if let Some(control) = &entry.control {
                     control.request_stop();
                 }
             }
             entries
-                .values_mut()
-                .filter_map(|entry| entry.task.take())
+                .values()
+                .filter_map(|entry| entry.task.clone())
                 .collect()
         };
         for task in tasks {
@@ -112,8 +250,11 @@ impl BackgroundCommands {
                 }
                 Some(completion) if !entry.reported => {
                     let code = completion.code;
-                    let status =
-                        code.map_or_else(|| "killed".to_owned(), |code| format!("exit {code}"));
+                    let status = if entry.stopped {
+                        "stopped".to_owned()
+                    } else {
+                        code.map_or_else(|| "killed".to_owned(), |code| format!("exit {code}"))
+                    };
                     text.push_str(&format!(
                         "[background finished: {status}; command={:?}; bash://{id}; duration={:.3}s]\n",
                         entry.text,

@@ -255,6 +255,7 @@ pub(super) struct RunningCommand {
     control: Arc<Control>,
     stream_id: String,
     command: String,
+    pub(super) streams: CommandStreams,
     started: Instant,
     pgid: Option<u32>,
 }
@@ -326,7 +327,7 @@ impl RunningCommand {
             ctx,
             id: id.to_owned(),
             call,
-            streams,
+            streams: streams.clone(),
             stream_id: stream_id.clone(),
             background,
             handoff,
@@ -353,6 +354,7 @@ impl RunningCommand {
             control,
             stream_id,
             command: command.to_owned(),
+            streams,
             started,
             pgid,
         })

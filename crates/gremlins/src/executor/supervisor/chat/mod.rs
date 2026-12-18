@@ -526,7 +526,7 @@ pub(crate) fn create_chat_gremlin(
         stage_inputs: HashMap::new(),
         runtime_config,
         cancel_token: None,
-        background_commands: Some(crate::clients::tools::BackgroundCommands::default()),
+        background_commands: Some(crate::clients::tools::BackgroundCommands::for_run(id)),
         interactive_sessions: None,
         is_daemon_run: false,
         execution_inputs: Default::default(),

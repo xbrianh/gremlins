@@ -69,6 +69,9 @@ this section — do not try to run them yourself.
 | `/skills` / `/skill <name>` | list / activate operator skills |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
+| `/bg` | list session-chat background commands with state and duration |
+| `/bg <id>` | show background command output; full ID or unique prefix |
+| `/bg stop <id>` | stop a background command; full ID or unique prefix |
 | `/chat` | chat is always active (type directly) |
 | `/clear` / `/new` | restart chat |
 | `/help` | show this help |
@@ -140,6 +143,7 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 | `/watch` | `gremlins watch RUN` for read-only JSONL observation, not the TUI table |
 | `/model` | none — TUI-only |
 | `/compact` | none — TUI-only |
+| `/bg` / `/bg <id>` / `/bg stop <id>` | none — TUI-only; use Read/Grep on `bash://<id>` for output or Bash `kill -- -<pgid>` to stop |
 | `/chat` | none — TUI-only |
 | `/clear` / `/new` | none — TUI-only |
 | `/help` | none — TUI-only |
@@ -289,6 +293,12 @@ is no need to poll. Every turn lists running commands. Use `kill -- -<pgid>` in
 Bash to stop a process group. Completion does not start a new turn automatically. Commands survive ordinary turn completion and turn
 interruptions, but discarding/replacing chat or ending the session stops them.
 Nested Task agents cannot start session-owned background commands.
+
+Operators can use `/bg` to list commands, `/bg <id>` to read output, and
+`/bg stop <id>` to stop one. These always address session chat, regardless of
+which run is selected. Use full command IDs or unique prefixes, not `bash://`
+URIs. List states are `running`, `exit N`, `killed`, or `stopped`, with elapsed
+duration while running and fixed duration after completion.
 
 ## Guidelines
 

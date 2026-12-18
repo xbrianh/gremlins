@@ -87,6 +87,7 @@ pub struct App {
     parked_inputs: HashMap<Target, (InputBuffer, usize)>,
     /// Live gremlin state: id → run details.
     pub active_runs: HashMap<String, ActiveRun>,
+    pub(super) background: super::background::BackgroundState,
     pub live_executions: lifecycle::LiveExecutions,
     /// Cached project name for the info bar.
     pub project_name: String,
@@ -198,6 +199,7 @@ impl App {
             input_cursor: 0,
             parked_inputs: HashMap::new(),
             active_runs: HashMap::new(),
+            background: super::background::BackgroundState::default(),
             live_executions: HashMap::new(),
             project_name,
             chat_model: None,
@@ -234,6 +236,7 @@ impl App {
     /// Install a new session identity, retiring the previous session's ownership.
     pub fn set_chat_run_id(&mut self, run_id: String) {
         if self.chat_run_id.as_deref() != Some(&run_id) {
+            self.background.reset();
             self.retained_chat_usage = None;
         }
         self.conversations
@@ -249,6 +252,7 @@ impl App {
             return;
         }
         self.retained_chat_usage = None;
+        self.background.reset();
         let status = self.conversation_status(&old);
         self.conversation_statuses.remove(&old);
         self.conversation_statuses.insert(new.clone(), status);

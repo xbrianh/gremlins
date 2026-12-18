@@ -90,6 +90,21 @@ readable through Read/Grep, without streaming tool lines into the old turn.
 Headless and nested Task runtimes have no table. Model schemas expose the
 optional boolean `run_in_background` only when background ownership is available.
 
+The owning session can inspect/control the table via the session-only
+`background` op: `action: "list"` returns `commands` rows (`id`, `command`,
+`state`, numeric `duration_secs`); `"output"` and `"stop"` require a full ID or
+unique prefix, not a URI, and return `output` or `message`. States are `running`,
+`exit N`, `killed`, and `stopped`; duration is elapsed while running and fixed
+at completion. Request-supplied run IDs cannot select another chat's table.
+
+The table emits run-level, turnless `BackgroundStarted`/`BackgroundExited`
+events, including final state/duration on exit, without waking the model.
+TUI `/bg`, `/bg <id>`, and `/bg stop <id>` always address session chat.
+Its running count is reconciled from authoritative lists at startup, on events
+and display gaps/reconnect, and after clear/replacement; clear resets the count,
+and stale replies/retired-run events are ignored. None of this changes turn
+ownership or enables background commands outside session chat.
+
 Before each new prompt, `run_turn` prepends running and newly finished command
 notices. Finished IDs are delivery receipts: restore notices when prompt
 setup/delivery fails, and do not generate unsolicited model turns on completion.

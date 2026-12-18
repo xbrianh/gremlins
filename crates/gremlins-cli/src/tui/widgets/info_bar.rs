@@ -91,6 +91,13 @@ impl LiveAreaWidget for InfoBarWidget {
             count_style,
         )]);
 
+        if ctx.background_count > 0 {
+            segments.push(vec![Span::styled(
+                format!("  {} in background", ctx.background_count),
+                chrome,
+            )]);
+        }
+
         if !ctx.watch_screen {
             if let Some(id) = ctx.following_log {
                 let mut spans = Vec::new();

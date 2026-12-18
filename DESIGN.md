@@ -422,12 +422,34 @@ Task runtimes have no table; nested tasks retain command-output reads but
 clear background ownership. `tool_definitions` advertises Bash's optional
 boolean `run_in_background` only when the runtime has that table. Setting it
 returns immediately with `[running in background]`, the stream URI and process
-group ID. Use `kill -- -<pgid>` to stop the group.
+group ID. The operator can stop the group with `/bg stop <id>`; the agent can
+use `kill -- -<pgid>`.
 A chat command that reaches its foreground timeout is handed to the table
 rather than killed. `RunningCommand` keeps the same persistent pump and
 stream across handoff; background output is stored without emitting live tool
 lines into a completed turn. Read and Grep can inspect the current visible
 output with `bash://<id>` while the command runs.
+
+The session-only `background` op accepts `action: "list"`, `"output"`, or
+`"stop"`. Output and stop require `id`, a full command ID or unique prefix,
+not a `bash://` URI. The owning session selects its current chat table; a
+request-supplied `run_id` grants no authority. List returns `commands` rows
+with `id`, `command`, `state` (`running`, `exit N`, `killed`, or `stopped`), and
+numeric `duration_secs` (elapsed while running, fixed after completion).
+Output returns `output`; stop returns `message`. Replies carry the captured
+chat `run_id`, including an empty list before the first command.
+
+`BackgroundStarted` and `BackgroundExited` are run-level, turnless bus events,
+not output for the invocation that launched the command. They describe start
+metadata or final state/duration; they do not wake the model. The TUI exposes
+`/bg` (list), `/bg <id>` (output), and `/bg stop <id>` (stop), always for session
+chat, regardless of selection. Its running-command count comes only from an
+authoritative list, not event arithmetic. Startup, lifecycle events, display
+gaps/reconnect, and clear/replacement trigger list refreshes. Clear resets the
+count; retired-run events and replies are ignored. Superseded list replies
+cannot update the count, but explicit `/bg` replies for the current run still
+print. Notices and command results belong to the session-chat transcript
+without changing turn ownership.
 
 At each new chat prompt, running IDs and unreported finished IDs are prepended
 to the prompt. Finished notices are delivered once, with receipts restored if

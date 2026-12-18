@@ -319,6 +319,17 @@ impl RunRegistry {
             .map(|handle| handle.store.clone())
     }
 
+    pub(crate) async fn get_run_background_commands(
+        &self,
+        id: &str,
+    ) -> Option<crate::clients::tools::BackgroundCommands> {
+        self.runs
+            .read()
+            .await
+            .get(id)
+            .and_then(|run| run.background_commands.clone())
+    }
+
     pub(crate) async fn get_run_interactive(
         &self,
         id: &str,

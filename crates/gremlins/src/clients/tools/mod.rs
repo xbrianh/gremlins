@@ -1,4 +1,5 @@
 pub(crate) mod background_commands;
+mod command_output;
 pub(crate) mod command_streams;
 pub(crate) mod defaults;
 pub(crate) mod definitions;

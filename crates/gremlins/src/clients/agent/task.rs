@@ -316,7 +316,7 @@ mod tests {
     fn background_schema_availability_table() {
         let headless = depth_test_ctx();
         let mut chat = headless.clone();
-        chat.background_commands = Some(tools::BackgroundCommands::default());
+        chat.background_commands = Some(tools::BackgroundCommands::for_run("task-test"));
         let child = child_runtime(chat.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
 
         for (label, runtime, available) in [

@@ -1,5 +1,6 @@
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod app;
+mod background;
 pub mod buffer;
 mod bus_events;
 mod chat_context;
@@ -34,6 +35,8 @@ pub mod widgets;
 
 #[cfg(test)]
 mod attachment_replay_tests;
+#[cfg(test)]
+mod background_lifecycle_tests;
 #[cfg(test)]
 mod home_usage_tests;
 #[cfg(test)]
@@ -157,12 +160,16 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     route: Option<crate::daemon_client::ChatRoute>,
     context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
+    if background::event(app, live_area, &event, context.as_ref()) {
+        return Ok(());
+    }
     if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
         if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
             let target = Target::from_run(run_id.clone());
             if target != app.session_chat_target() || app.session_recreating {
                 return Ok(());
             }
+            app.background.invalidate();
             live_area.with_target_transcript(&target, |transcript, _| {
                 transcript.push_transcript_line(format!("⚠ {message}"));
             });
@@ -316,6 +323,7 @@ fn initiate_session_reset<B: ratatui::backend::Backend>(
     app.conversations.retire_session_chat_session();
     app.active_request = false;
     app.session_recreating = true;
+    app.background.reset();
     app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
@@ -1654,6 +1662,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             watch_follow_handle,
             &mut watch_follow_selector,
         ));
+        if let Some((tag, request)) = background::take_refresh_request(&mut app) {
+            client.request_async(tag, request);
+        }
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
@@ -2237,6 +2248,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         store_queries::run(&store_tx, app.selected_target.clone(), query);
                                         continue;
                                     }
+                                    CommandResult::Background { action, id } => {
+                                        if !app.session_recreating {
+                                            background::request(&client, &mut app, action, id, true);
+                                        }
+                                    }
                                     CommandResult::SocketOp { op, payload } => {
                                         let operation = match typed_socket_operation(&op, &payload) {
                                             Ok(operation) => operation,
@@ -2561,6 +2577,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
                 crate::daemon_client::SessionEvent::Request { tag, result } => {
                 match tag["kind"].as_str() {
+                Some("background") => background::reply(&mut app, live_area, &tag, result),
                 Some("cancel") => {
                     if let Err(error) = result { log::debug!("cancel_chat failed: {error}"); }
                 }

@@ -65,7 +65,7 @@ async fn wait_for_output(ctx: &AgentLoopRuntime, uri: &str, expected: &str) {
 #[tokio::test]
 async fn explicit_background_returns_before_completion_and_read_works_while_running() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::default();
+    let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.cwd = Some(dir.path().to_path_buf());
     let conv = ConversationStub::new("");
@@ -88,7 +88,7 @@ async fn explicit_background_returns_before_completion_and_read_works_while_runn
 #[tokio::test]
 async fn background_survives_dropping_turn_future() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::default();
+    let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.cwd = Some(dir.path().to_path_buf());
     let turn_ctx = ctx.clone();
@@ -123,7 +123,7 @@ async fn background_survives_dropping_turn_future() {
 #[tokio::test]
 async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::default();
+    let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.cwd = Some(dir.path().to_path_buf());
     let conv = ConversationStub::new("");

@@ -206,6 +206,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | OperatorMessage { .. }
                 | Error { .. }
                 | SystemWarning { .. } => true,
+                EventKind::BackgroundStarted { .. } | EventKind::BackgroundExited { .. } => true,
                 EventKind::ModelCallUsage { .. } | EventKind::ReportedAggregate { .. } => false,
             };
             (event, persisted)

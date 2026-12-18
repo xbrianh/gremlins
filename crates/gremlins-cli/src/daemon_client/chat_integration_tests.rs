@@ -218,6 +218,57 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
 }
 
 #[tokio::test]
+async fn turnless_background_events_follow_current_run_across_retirement() {
+    let mut f = Fixture::new();
+    let prompt = tokio::spawn(f.submit("one"));
+    let old = bounded(f.opens.recv()).await.unwrap().accept("reserved");
+    let reply = f.request("one").await;
+    let started = json!({"type":"background_started", "id":"bg-1",
+        "command":"sleep 30", "pgid":123});
+    let exited = json!({"type":"background_exited", "id":"bg-1",
+        "command":"sleep 30", "state":"stopped", "duration_secs":2.5});
+    // Both kinds are delivered before a prompt acknowledgment, with no turn.
+    for payload in [&started, &exited] {
+        old.send(json!({"ts":1, "seq":1, "corr_id":"r:reserved", "event":payload}))
+            .await
+            .unwrap();
+        let SessionEvent::Chat((event, turn, route, context)) = f.event().await else {
+            panic!("expected background chat event")
+        };
+        assert_eq!(serde_json::to_value(event).unwrap(), *payload);
+        assert!(turn.is_none());
+        assert!(route.is_none());
+        assert_eq!(context.unwrap().corr_id.to_string(), "r:reserved");
+    }
+    ack(reply, "confirmed");
+    assert_eq!(f.raw().await["id"], "confirmed");
+    let fresh = bounded(f.opens.recv()).await.unwrap().accept("confirmed");
+    bounded(prompt).await.unwrap().unwrap();
+    for payload in [&started, &exited] {
+        // A stale record on the new reader must also be discarded. The following
+        // current record is an ordered barrier, so no timing-based assertion.
+        fresh
+            .send(json!({"ts":1, "seq":3, "corr_id":"r:reserved", "event":payload}))
+            .await
+            .unwrap();
+        fresh
+            .send(json!({"ts":1, "seq":4, "corr_id":"r:confirmed", "event":payload}))
+            .await
+            .unwrap();
+        let SessionEvent::Chat((event, turn, route, context)) = f.event().await else {
+            panic!("expected current background chat event")
+        };
+        assert_eq!(serde_json::to_value(event).unwrap(), *payload);
+        assert!(turn.is_none());
+        assert!(route.is_none());
+        assert_eq!(context.unwrap().corr_id.to_string(), "r:confirmed");
+    }
+    f.no_events();
+    f.session.close().await;
+    fresh.completed().await;
+}
+
+#[tokio::test]
 async fn changed_identity_cancels_old_output_before_waiting_for_queue_capacity() {
     let mut f = Fixture::new();
     let prompt = tokio::spawn(f.submit("one"));

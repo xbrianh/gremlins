@@ -123,12 +123,39 @@ that terminal publication and cleanup.
 | `create_session` | `handle_create_session` | `ops/mod.rs` |
 | `session_stop` | `handle_session_stop` | `ops/control.rs` |
 | `replace_chat` | `SessionTaskHandle::replace_chat` (session main socket only) | `session.rs`, `session_task.rs` |
+| `background` | `handle_session_background` (session main socket only) | `session.rs` |
 
 `replace_chat` replies `{ "type": "ok", "chat_run_id": "chat-…" }` after
 retiring the old chat. It preserves the session id, main socket, listener and
 auxiliary sockets. Retirement cancels the persistent chat task, waits for the
 turn's done signal, removes/stops/reaps old run ids, then reserves a new id
 without creating a run. Closed/torn-down sessions reject replacement.
+
+### Session background control
+
+`{"op":"background","action":"list"}` returns `commands`, including an
+empty list before chat starts. Each row has `id`, `command`, `state` (`running`,
+`exit N`, `killed`, or `stopped`), and numeric `duration_secs`: elapsed while
+running, fixed at completion. `action: "output"` or `"stop"` requires `id`, a
+full command ID or unique prefix, never a URI; replies contain `output` or
+`message`. Unknown/ambiguous IDs fail rather than choosing a command.
+
+Only the owning session's current chat table is accessible. Ignore any
+request-supplied `run_id` as authority. Resolve the run via `get_chat_handle`;
+the driver owns the gremlin outside the parked map during a turn. Read the
+shared table from the registry without accessing or locking that gremlin.
+Without a handle, return the reserved chat ID with the empty startup list.
+Capture the chat identity before awaits
+and return that `run_id` even if replacement happens during the operation, so
+clients can reject stale results. This adds no global op or headless/Task
+background ownership.
+
+The table publishes run-level, turnless `BackgroundStarted` (ID, command, PGID)
+and `BackgroundExited` (ID, command, state, duration) events. These never wake
+the model or attach completion to an old turn. TUI `/bg`, `/bg <id>`, and
+`/bg stop <id>` use this op; authoritative list refreshes reconcile the running
+count after startup, lifecycle events, gaps/reconnect, and clear/replacement.
+Retired-run events and stale replies must be ignored.
 
 ### Live-only passive watch
 

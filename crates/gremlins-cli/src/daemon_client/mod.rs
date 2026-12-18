@@ -134,6 +134,10 @@ pub(crate) enum SessionRequest {
     Resume {
         id: String,
     },
+    Background {
+        action: String,
+        id: Option<String>,
+    },
     Compact,
     ClearModel,
     Remove {
@@ -538,6 +542,13 @@ impl DaemonSession {
             }
             SessionRequest::Stop { id } => (true, json!({"op":"stop","id":id})),
             SessionRequest::Resume { id } => (true, json!({"op":"resume","id":id})),
+            SessionRequest::Background { action, id } => {
+                let mut request = json!({"op":"background", "action":action});
+                if let Some(id) = id {
+                    request["id"] = json!(id);
+                }
+                (false, request)
+            }
             SessionRequest::Compact => (false, json!({"op":"compact"})),
             SessionRequest::Clear => {
                 self.clear().await?;

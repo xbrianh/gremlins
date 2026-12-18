@@ -78,6 +78,17 @@ pub enum EventKind {
     },
     #[serde(rename = "run_stopped")]
     RunStopped {},
+    BackgroundStarted {
+        id: String,
+        command: String,
+        pgid: Option<u32>,
+    },
+    BackgroundExited {
+        id: String,
+        command: String,
+        state: String,
+        duration_secs: f64,
+    },
     #[serde(rename = "run_removed")]
     RunRemoved {},
     #[serde(rename = "token_usage")]
@@ -231,6 +242,8 @@ impl EventKind {
         matches!(
             self,
             EventKind::TurnStarted { .. }
+                | EventKind::BackgroundStarted { .. }
+                | EventKind::BackgroundExited { .. }
                 | EventKind::StreamChunk { .. }
                 | EventKind::ReasoningChunk { .. }
                 | EventKind::ToolOutputChunk { .. }
