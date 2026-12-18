@@ -254,13 +254,7 @@ pub(crate) fn set_resume_write_failure(point: Option<&'static str>) {
 
 pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {
     #[cfg(test)]
-    if RESUME_WRITE_FAILURE.with(|failure| {
-        failure.get() == Some(point)
-            || (failure.get() == Some("metadata-and-rollback")
-                && matches!(point, "metadata" | "rollback"))
-            || (failure.get() == Some("journal-removal-and-rollback")
-                && matches!(point, "journal-removal" | "rollback"))
-    }) {
+    if RESUME_WRITE_FAILURE.with(|failure| failure.get() == Some(point)) {
         return Err(std::io::Error::other(format!(
             "injected resume {point} write failure"
         )));

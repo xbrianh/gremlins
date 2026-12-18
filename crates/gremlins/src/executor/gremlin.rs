@@ -387,7 +387,7 @@ impl Gremlin {
         status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
     }
 
-    /// Read the committed definition. Only runs without a revision use the legacy alias.
+    /// Read the committed definition. Only runs without a revision use the definition alias.
     pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
         definition_bytes_from_store(self.state.store_ref())
     }

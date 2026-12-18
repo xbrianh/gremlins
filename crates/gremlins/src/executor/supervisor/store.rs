@@ -37,7 +37,7 @@ pub(super) async fn read_definition(
     registry: &Arc<RunRegistry>,
 ) -> Result<StaticDefinition, Value> {
     let store = resolve_store_for_id(id, registry).await?;
-    // A committed revision is authoritative; only legacy runs use the alias.
+    // A committed revision is authoritative; runs without one use the alias.
     tokio::task::spawn_blocking(move || -> Result<StaticDefinition, String> {
         let bytes =
             definition_bytes_from_store(store.as_ref()).map_err(|error| error.to_string())?;
@@ -90,7 +90,7 @@ mod tests {
                     .unwrap(),
             );
             let error = match read_definition("gr-store-definition", &registry).await {
-                Ok(_) => panic!("invalid committed revision used the legacy alias"),
+                Ok(_) => panic!("invalid committed revision used the definition alias"),
                 Err(error) => error,
             };
             let message = error.to_string();
