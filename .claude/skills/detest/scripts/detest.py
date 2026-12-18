@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import coverage  # noqa: E402
+import derived  # noqa: E402
 import negatives  # noqa: E402
 import overlap  # noqa: E402
 import report  # noqa: E402
@@ -41,7 +42,7 @@ def main() -> None:
     found = negatives.scan(ws, args.package)
     results = None if args.negatives_only else _coverage(ws, args, out, scope)
     analysis = None if results is None else overlap.analyse(_passing(results))
-    print(report.write(ws, out, scope, found, results, analysis))
+    print(report.write(ws, out, scope, found, derived.flags(ws), results, analysis))
 
 
 def _args() -> argparse.Namespace:
@@ -55,13 +56,14 @@ def _args() -> argparse.Namespace:
 
 
 def _revision(root: Path) -> str:
+    """Names the content of the build inputs, so commits that change no Rust reuse coverage."""
     def git(*cmd: str) -> str:
         return subprocess.run(["git", *cmd], cwd=root, capture_output=True, text=True, check=True).stdout
-    head = git("rev-parse", "--short=12", "HEAD").strip()
-    build_inputs = ["*.rs", "*Cargo.toml", "Cargo.lock"]
-    changes = git("diff", "HEAD", "--", *build_inputs)
-    changes += git("ls-files", "--others", "--exclude-standard", "--", *build_inputs)
-    return head if not changes else f"{head}-{hashlib.sha1(changes.encode()).hexdigest()[:8]}"
+    inputs = ["*.rs", "*Cargo.toml", "Cargo.lock"]
+    untracked = git("ls-files", "--others", "--exclude-standard", "--", *inputs).split()
+    state = git("ls-files", "-s", "--", *inputs) + git("diff", "--", *inputs)
+    state += "".join(f"{name}\0{(root / name).read_text(errors='replace')}" for name in untracked)
+    return hashlib.sha1(state.encode()).hexdigest()[:12]
 
 
 def _coverage(ws: Workspace, args, out: Path, scope: str) -> dict:
