@@ -11,6 +11,7 @@ pub(crate) use tasks::TreeStatuses;
 use tasks::{Task, Tasks};
 pub(crate) mod view;
 
+use super::render_context::Target;
 use executions::{Execution, Executions};
 
 use gremlins::definition::r#static::StaticDefinition;
@@ -230,9 +231,7 @@ impl StageTree {
     }
 
     /// Only rows identifying one conversation can be opened with Enter.
-    pub(crate) fn cursor_target(&self) -> Option<super::app::Target> {
-        use super::app::Target;
-
+    pub(crate) fn cursor_target(&self) -> Option<Target> {
         let row = self.rows.iter().find(|row| row.key == self.cursor)?;
         let (path, stage_run_id) = match &row.key {
             RowKey::Root => return Some(Target::from_run(self.run_id.as_str())),
