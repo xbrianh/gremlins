@@ -370,7 +370,7 @@ impl App {
     }
 
     /// Insert or merge a typed persisted run listing.
-    pub fn upsert_run_from_listing(&mut self, listing: &RunListing) {
+    pub fn upsert_run_from_listing(&mut self, listing: &RunListing) -> &mut ActiveRun {
         let view = &listing.view;
         let project_name = self.project_name.clone();
         let run = self.run_with_retained_usage(&view.id);
@@ -388,7 +388,20 @@ impl App {
         } else if run.project.is_empty() {
             run.project.clone_from(&project_name);
         }
+        run.replace_timing(view);
         run.merge_usage(&view.usage);
+        run
+    }
+
+    pub fn refresh_run_from_listing(&mut self, listing: &RunListing) {
+        let run = if let Some(run) = self.active_runs.get_mut(&listing.view.id) {
+            run.status.clone_from(&listing.view.status);
+            run.replace_timing(&listing.view);
+            run
+        } else {
+            self.upsert_run_from_listing(listing)
+        };
+        run.replace_usage(&listing.view.usage);
     }
 
     /// Update state when a run starts. If a placeholder was already inserted
@@ -402,6 +415,7 @@ impl App {
             Entry::Occupied(mut e) => {
                 let run = e.get_mut();
                 run.status = "running".to_string();
+                run.ended_at.clear();
                 run.stage = stage;
                 run.definition = definition;
                 if run.project.is_empty() {
@@ -415,6 +429,8 @@ impl App {
                     sub_stage: String::new(),
                     definition,
                     project: self.project_name.clone(),
+                    started_at: String::new(),
+                    ended_at: String::new(),
                     usage_revision: None,
                     prompt_tokens: None,
                     completion_tokens: None,
@@ -528,7 +544,11 @@ impl App {
     }
 
     pub(crate) fn update_run_status(&mut self, id: &str, status: &str) {
-        self.run_with_retained_usage(id).status = status.to_string();
+        let run = self.run_with_retained_usage(id);
+        if run.status != status {
+            run.ended_at.clear();
+            run.status = status.to_owned();
+        }
         self.ensure_watch_selection();
     }
 
@@ -633,6 +653,19 @@ impl App {
 
     /// Ensure the watch selection points at a listed gremlin, choosing the
     /// first sorted id (running first) when the selection is absent or stale.
+    pub fn watch_clock_running(&self) -> bool {
+        if self.screen.is_chat() {
+            return false;
+        }
+        match self.watch_following.as_deref() {
+            None => self.active_runs.values().any(|run| run.status == "running"),
+            Some(id) => self
+                .active_runs
+                .get(id)
+                .is_some_and(|run| run.status == "running"),
+        }
+    }
+
     pub fn ensure_watch_selection(&mut self) {
         let ids = self.watch_ids();
         if ids.is_empty() {

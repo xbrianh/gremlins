@@ -310,13 +310,9 @@ pub(super) fn reconcile_store_snapshot(
         app.on_run_removed(id);
     }
     for run in runs {
-        app.update_run_status(&run.view.id, &run.view.status);
-        if let Some(active) = app.active_runs.get_mut(&run.view.id) {
-            active.replace_usage(&run.view.usage);
-        } else {
-            app.upsert_run_from_listing(run);
-        }
+        app.refresh_run_from_listing(run);
     }
+    app.ensure_watch_selection();
     removed
 }
 
@@ -612,7 +608,24 @@ mod tests {
             .unwrap()
             .iter()
             .map(|entry| {
-                let mut view = gremlin.status_view();
+                let mut view = if let Some(ended_at) = entry["ended_at"].as_str() {
+                    // Read the private recorded fields through the persisted-state API.
+                    let sandbox = Sandbox::new();
+                    sandbox.run("fixture-ended", "done", "2026-01-01", RunUsage::default());
+                    let initial = serde_json::json!({
+                        "status": entry["status"],
+                        "started_at": entry["started_at"],
+                        "ended_at": ended_at,
+                    });
+                    let state =
+                        gremlins::executor::state::StateData::open("fixture-ended").unwrap();
+                    state.patch(&[], initial.as_object().unwrap());
+                    gremlins::executor::gremlin::GremlinView::from("fixture-ended")
+                        .unwrap()
+                        .status_view()
+                } else {
+                    gremlin.status_view()
+                };
                 let text = |key: &str| entry[key].as_str().unwrap_or("").to_owned();
                 view.id = text("id");
                 view.status = text("status");
@@ -636,6 +649,108 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn reconciled_duration_ticks_in_overview_and_tree_then_freezes_at_recorded_end() {
+        use super::super::{
+            screen::RunsView, screen_app::render_context, stage_tree::StageTree,
+            widgets::LiveAreaWidget,
+        };
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let mut app = App::new();
+        let running = listing_fixture(&serde_json::json!({"gremlins": [{
+            "id": "clock-run", "status": "running", "revision": 7,
+            "started_at": "2026-01-01T12:00:00Z", "prompt_tokens": 12000
+        }]}));
+        reconcile_store_snapshot(&mut app, 0, 0, &running);
+        assert!(!app.watch_clock_running());
+        app.show_runs();
+        assert!(app.watch_clock_running());
+        app.watch_following = Some("clock-run".into());
+        assert!(app.watch_clock_running());
+        app.watch_following = Some("missing".into());
+        assert!(!app.watch_clock_running());
+        app.watch_following = None;
+        let tree = StageTree::new("clock-run".into());
+        let mut overview = RunsView::new();
+        let area = Rect::new(0, 0, 240, 8);
+        let mut assert_duration = |app: &App, now: &str, expected: &str| {
+            let mut ctx = render_context(app, "1");
+            ctx.now = chrono::DateTime::parse_from_rfc3339(now)
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+            let mut buffer = Buffer::empty(area);
+            LiveAreaWidget::render(&mut overview, area, &mut buffer, &ctx);
+            let row_text = |buffer: &Buffer, y| -> String {
+                (0..area.width).map(|x| buffer[(x, y)].symbol()).collect()
+            };
+            let overview_row = (0..area.height)
+                .map(|y| row_text(&buffer, y))
+                .find(|row| row.contains("clock-run"))
+                .expect("overview run row");
+            assert!(
+                overview_row.split_whitespace().any(|cell| cell == expected),
+                "overview at {now}: {overview_row}"
+            );
+
+            ctx.watch_tree = Some(&tree);
+            let mut buffer = Buffer::empty(area);
+            super::super::stage_tree::view::render(area, &mut buffer, &ctx);
+            let root = row_text(&buffer, 1);
+            assert!(root.contains("clock-run"), "{root}");
+            assert!(
+                root.split_whitespace().any(|cell| cell == expected),
+                "tree root at {now}: {root}"
+            );
+        };
+        assert_duration(&app, "2026-01-01T12:01:34Z", "1m34s");
+        assert_duration(&app, "2026-01-01T12:01:35Z", "1m35s");
+
+        // Lifecycle metadata must refresh even when usage has not advanced.
+        let done = listing_fixture(&serde_json::json!({"gremlins": [{
+            "id": "clock-run", "status": "done", "revision": 7,
+            "started_at": "2026-01-01T12:00:00Z",
+            "ended_at": "2026-01-01T12:01:36Z", "prompt_tokens": 12000
+        }]}));
+        reconcile_store_snapshot(&mut app, 1, 1, &done);
+        assert_eq!(app.active_runs["clock-run"].status, "done");
+        assert_eq!(app.active_runs["clock-run"].usage_revision, Some(7));
+        assert_duration(&app, "2026-01-01T12:05:00Z", "1m36s");
+
+        for (status, terminal) in [
+            ("done", App::on_run_completed as fn(&mut App, String)),
+            ("failed", App::on_run_failed),
+            ("stopped", App::on_run_stopped),
+        ] {
+            let mut terminal_listing = done.clone();
+            terminal_listing[0].view.status = status.into();
+            for listing_first in [false, true] {
+                reconcile_store_snapshot(&mut app, 2, 2, &running);
+                if listing_first {
+                    reconcile_store_snapshot(&mut app, 3, 3, &terminal_listing);
+                }
+                terminal(&mut app, "clock-run".into());
+                assert!(!app.watch_clock_running());
+                app.watch_following = Some("clock-run".into());
+                app.on_run_started("other".into(), String::new(), String::new());
+                assert!(!app.watch_clock_running());
+                app.watch_following = Some("missing".into());
+                assert!(!app.watch_clock_running());
+                app.on_run_removed("other");
+                app.watch_following = None;
+                assert_duration(
+                    &app,
+                    "2026-01-01T12:05:00Z",
+                    if listing_first { "1m36s" } else { "-" },
+                );
+                if !listing_first {
+                    reconcile_store_snapshot(&mut app, 3, 3, &terminal_listing);
+                }
+                assert_duration(&app, "2026-01-01T12:06:00Z", "1m36s");
+            }
+        }
     }
 
     #[test]

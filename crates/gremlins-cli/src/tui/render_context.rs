@@ -129,6 +129,8 @@ impl LiveExecution {
 #[derive(Debug, Clone, Default)]
 pub struct ActiveRun {
     pub status: String,
+    pub started_at: String,
+    pub ended_at: String,
     pub stage: String,
     pub sub_stage: String,
     pub definition: String,
@@ -146,6 +148,20 @@ pub struct ActiveRun {
 }
 
 impl ActiveRun {
+    pub fn duration(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        crate::presentation::listing_duration(
+            &self.started_at,
+            &self.ended_at,
+            self.status == "running",
+            now,
+        )
+    }
+
+    pub fn replace_timing(&mut self, view: &gremlins::executor::gremlin::GremlinStatus) {
+        self.started_at.clone_from(&view.started_at);
+        self.ended_at = view.ended_at_display();
+    }
+
     /// Project HOME accounting without changing the stored turn title.
     pub fn home_usage_title(&self, title: Option<&str>) -> String {
         use crate::presentation::{HomeUsageTitle, Usage, REASONING_PLACEHOLDER_TITLE};
@@ -344,6 +360,7 @@ impl ConversationIdentity {
 
 /// Shared read-only state handed to widget measurement and rendering.
 pub struct RenderContext<'a> {
+    pub now: chrono::DateTime<chrono::Utc>,
     pub input: &'a str,
     pub cursor: usize,
     pub following_log: Option<&'a str>,

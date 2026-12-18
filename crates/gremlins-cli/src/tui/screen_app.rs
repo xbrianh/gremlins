@@ -83,6 +83,7 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
             .map(|run| run.definition.clone())
     };
     RenderContext {
+        now: chrono::Utc::now(),
         input: app.input.text(),
         cursor: app.input_cursor,
         following_log: None,

@@ -1100,7 +1100,7 @@ pub struct RunsView {
 
 use super::text::truncate_str;
 
-use crate::presentation::{Usage, USAGE_HEADERS, USAGE_LABELS};
+use crate::presentation::{Usage, DURATION_HEADER, DURATION_LABEL, USAGE_HEADERS, USAGE_LABELS};
 use unicode_width::UnicodeWidthStr;
 
 fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
@@ -1149,6 +1149,7 @@ struct ColumnWidths {
     status: usize,
     stage: usize,
     definition: usize,
+    duration: Option<usize>,
     metrics: Vec<usize>,
     clip_width: Option<usize>,
 }
@@ -1158,6 +1159,7 @@ impl ColumnWidths {
         &self,
         cursor: &str,
         identity: [&str; 4],
+        duration: &str,
         metrics: &[String; 7],
     ) -> (String, Option<Range<usize>>) {
         use unicode_segmentation::UnicodeSegmentation;
@@ -1175,9 +1177,13 @@ impl ColumnWidths {
             }
             line.push_str(&pad_to_display_width(&cell, width));
         }
-        for (value, width) in metrics.iter().zip(&self.metrics) {
-            let padding =
-                width.saturating_sub(unicode_width::UnicodeWidthStr::width(value.as_str()));
+        for (value, width) in self.duration.iter().map(|width| (duration, width)).chain(
+            metrics
+                .iter()
+                .zip(&self.metrics)
+                .map(|(value, width)| (value.as_str(), width)),
+        ) {
+            let padding = width.saturating_sub(unicode_width::UnicodeWidthStr::width(value));
             line.push_str(&format!("  {}{value}", " ".repeat(padding)));
         }
         if let Some(mut remaining) = self.clip_width {
@@ -1197,12 +1203,13 @@ impl ColumnWidths {
         (line, glyph_range)
     }
 
-    fn from_runs(runs: &[(&str, &ActiveRun)]) -> Self {
+    fn from_runs(runs: &[(&str, &ActiveRun)], now: chrono::DateTime<chrono::Utc>) -> Self {
         let mut w = ColumnWidths {
             id: 2,
             status: 0,
             stage: 5,
             definition: 4,
+            duration: Some(UnicodeWidthStr::width(DURATION_HEADER)),
             metrics: USAGE_HEADERS
                 .iter()
                 .map(|s| unicode_width::UnicodeWidthStr::width(*s))
@@ -1215,6 +1222,8 @@ impl ColumnWidths {
             let raw_stage = run.stage.as_str();
             let raw_def = run.definition.as_str();
             let cells = run_usage_cells(run);
+            let duration = run.duration(now);
+            w.duration = Some(w.duration.unwrap_or_default().max(duration.width()));
 
             // For text columns we measure display width, not byte length.
             w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
@@ -1234,18 +1243,25 @@ impl ColumnWidths {
         w
     }
 
-    /// Retain the longest metric prefix that fits beside the identity minima.
+    /// Drop usage from the right, then duration, preserving the identity minima.
     fn clamp(&mut self, max_width: usize) {
         let identity_min = 2 + self.status + 5 + 4;
         const OVERHEAD: usize = 2 + 3 * 2;
         self.clip_width = (max_width < OVERHEAD + identity_min).then_some(max_width);
-        while !self.metrics.is_empty()
-            && OVERHEAD + identity_min + self.metrics.iter().map(|w| w + 2).sum::<usize>()
-                > max_width
+        while OVERHEAD
+            + identity_min
+            + self.duration.map_or(0, |w| w + 2)
+            + self.metrics.iter().map(|w| w + 2).sum::<usize>()
+            > max_width
         {
-            self.metrics.pop();
+            if self.metrics.pop().is_none() {
+                self.duration = None;
+                break;
+            }
         }
-        let fixed = OVERHEAD + self.metrics.iter().map(|w| w + 2).sum::<usize>();
+        let fixed = OVERHEAD
+            + self.duration.map_or(0, |w| w + 2)
+            + self.metrics.iter().map(|w| w + 2).sum::<usize>();
         let text_budget = max_width.saturating_sub(fixed);
         let text_desired = self.id + self.status + self.stage + self.definition;
         if text_desired <= text_budget {
@@ -1324,7 +1340,13 @@ impl RunsView {
         self.stream_pane.clear_stream();
     }
 
-    fn run_row(id: &str, run: &ActiveRun, selected: bool, w: &ColumnWidths) -> Line<'static> {
+    fn run_row(
+        id: &str,
+        run: &ActiveRun,
+        selected: bool,
+        w: &ColumnWidths,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Line<'static> {
         let style = if selected {
             Style::default()
                 .fg(DEFAULT_THEME.midnight)
@@ -1339,6 +1361,7 @@ impl RunsView {
         let (text, glyph_range) = w.line(
             sel,
             [id, glyph, &run.stage, &run.definition],
+            &run.duration(now),
             &run_usage_cells(run),
         );
         let Some(glyph_range) = glyph_range.filter(|_| !selected) else {
@@ -1429,7 +1452,9 @@ impl RunsView {
             return (area, lines);
         }
         let mut line = String::new();
-        for (glyph, label) in USAGE_HEADERS.into_iter().zip(USAGE_LABELS) {
+        for (glyph, label) in std::iter::once((DURATION_HEADER, DURATION_LABEL))
+            .chain(USAGE_HEADERS.into_iter().zip(USAGE_LABELS))
+        {
             let entry = format!("{glyph} {label}");
             if entry.width() > area.width as usize {
                 return (area, Vec::new());
@@ -1509,7 +1534,7 @@ impl RunsView {
                     .map(|run| (id.as_str(), run))
             })
             .collect();
-        let mut widths = ColumnWidths::from_runs(&runs);
+        let mut widths = ColumnWidths::from_runs(&runs, ctx.now);
         widths.clamp(area.width as usize);
 
         let header_style = Style::default()
@@ -1523,6 +1548,7 @@ impl RunsView {
         let (col_header, _) = widths.line(
             " ",
             ["ID", "", "STAGE", "DEF"],
+            DURATION_HEADER,
             &USAGE_HEADERS.map(str::to_string),
         );
 
@@ -1610,7 +1636,7 @@ impl RunsView {
                     ctx.active_runs
                         .get(id)
                         .or_else(|| (ctx.chat_run_id == Some(id.as_str())).then_some(&reserved))
-                        .map(|run| Self::run_row(id, run, selected, &widths))
+                        .map(|run| Self::run_row(id, run, selected, &widths, ctx.now))
                 }
             };
             // Validate wrapping as well as identity before retaining a window.
@@ -2422,7 +2448,7 @@ mod tests {
                     let header = row(area.y);
                     assert_eq!(
                         header.split_whitespace().collect::<Vec<_>>().join(" "),
-                        "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"
+                        "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"
                     );
                     assert!(!row(area.y + 1).contains("root"));
                 } else {
@@ -2502,7 +2528,7 @@ mod tests {
             let header = row(pane.y);
             assert_eq!(
                 header.split_whitespace().collect::<Vec<_>>().join(" "),
-                "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"
+                "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"
             );
             let selected = row(pane.bottom() - 1);
             for (label, value) in [
@@ -2562,8 +2588,8 @@ mod tests {
         ctx.watch_following = Some("root");
         for split in [false, true] {
             for (pane_width, expected) in [
-                (27, "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"),
-                (26, "Run / stage ↑ ↓ ∴ % Σ↑ ↻"),
+                (29, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻ $"),
+                (28, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"),
                 (11, "Run / stage"),
             ] {
                 let area = Rect::new(5, 2, pane_width * 2, 4);
@@ -3941,6 +3967,7 @@ mod tests {
                 cost_usd: None,
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
+                ..Default::default()
             },
         );
 
@@ -4197,6 +4224,7 @@ mod tests {
                 cost_usd: None,
                 last_prompt_tokens: None,
                 last_cached_input_tokens: None,
+                ..Default::default()
             },
         );
         (live, app)
@@ -4450,11 +4478,21 @@ mod tests {
         let mut app = App::new();
         app.chat_run_id = None;
         let stage = "構築🦀e\u{301}長いステージ".repeat(3);
-        for (id, prompt, cached, output, reasoning, turns, cost) in [
-            ("g1", 1_000, 260, 36, 5, 4, 0.25),
-            ("g2", 90_000, 90_000, 7, 123, 12, 12.5),
+        for (id, started_at, prompt, cached, output, reasoning, turns, cost) in [
+            ("g1", "2025-01-01T12:13:26Z", 1_000, 260, 36, 5, 4, 0.25),
+            (
+                "g2",
+                "2025-01-01T12:02:55Z",
+                90_000,
+                90_000,
+                7,
+                123,
+                12,
+                12.5,
+            ),
         ] {
             let mut run = ActiveRun::new("running");
+            run.started_at = started_at.into();
             run.stage = stage.clone();
             run.definition = "definition".into();
             run.prompt_tokens = Some(prompt);
@@ -4471,6 +4509,7 @@ mod tests {
         }
         app.watch_selection = Some("g1".into());
         let mut ctx = render_context(&app, "0");
+        ctx.now = "2025-01-01T12:15:00Z".parse().unwrap();
         ctx.watch_ids = ["g1", "g2"].map(String::from).to_vec();
         ctx.watch_selection = Some("g1");
         let view = RunsView::new();
@@ -4479,8 +4518,15 @@ mod tests {
             ["0", "7", "123", "100%", "90k", "12", "$12.5000"],
         ];
         let mut wide = None;
-        // At 40 cells exactly the first four metrics fit beside identity minima.
-        for (width, metric_count) in [(240, 7), (40, 4), (240, 7), (4, 0)] {
+        // Duration survives after usage is dropped, but yields to identity minima.
+        for (width, metric_count, show_duration) in [
+            (240, 7, true),
+            (42, 3, true),
+            (28, 0, true),
+            (27, 0, false),
+            (240, 7, true),
+            (4, 0, false),
+        ] {
             let area = Rect::new(0, 0, width, 20);
             let mut buf = Buffer::empty(area);
             view.render_table(area, &mut buf, &ctx);
@@ -4495,11 +4541,7 @@ mod tests {
                 }
                 text.trim_end().to_owned()
             };
-            let header = if metric_count == 0 {
-                String::new()
-            } else {
-                row(1)
-            };
+            let header = if width == 4 { String::new() } else { row(1) };
             let first = (0..area.height)
                 .find(|&y| row(y).contains("g1"))
                 .expect("first run remains visible");
@@ -4530,13 +4572,27 @@ mod tests {
             }
             assert_eq!(
                 header.split_whitespace().skip(3).collect::<Vec<_>>(),
-                &USAGE_HEADERS[..metric_count],
+                std::iter::once("◷")
+                    .take(usize::from(show_duration))
+                    .chain(USAGE_HEADERS[..metric_count].iter().copied())
+                    .collect::<Vec<_>>(),
                 "{header}"
             );
-            for (text, values) in rows.iter().zip(expected) {
-                if metric_count == 0 {
+            for ((text, values), duration) in rows.iter().zip(expected).zip(["1m34s", "12m05s"]) {
+                if width == 4 {
                     assert_eq!(text, if text == &rows[0] { "▶ g1" } else { "  g2" });
                     continue;
+                }
+                if show_duration {
+                    let duration_value = text.split_whitespace().rev().nth(metric_count).unwrap();
+                    assert_eq!(duration_value, duration, "{text}");
+                    let header_end = header.find('◷').unwrap() + '◷'.len_utf8();
+                    let duration_end = text.rfind(duration).unwrap() + duration.len();
+                    assert_eq!(
+                        UnicodeWidthStr::width(&header[..header_end]),
+                        UnicodeWidthStr::width(&text[..duration_end]),
+                        "width={width}, duration: {text}"
+                    );
                 }
                 assert_eq!(
                     text.split_whitespace()

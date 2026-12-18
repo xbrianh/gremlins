@@ -5,6 +5,9 @@ use gremlins::executor::gremlin::{GremlinStatus, RunUsage};
 
 use crate::display::ColumnSpec;
 
+pub(crate) const DURATION_HEADER: &str = "◷";
+pub(crate) const DURATION_LABEL: &str = "whole run including pauses";
+
 pub(crate) const USAGE_HEADERS: [&str; 7] = ["↑", "↓", "∴", "%", "Σ↑", "↻", "$"];
 
 pub(crate) const USAGE_LABELS: [&str; 7] = [
@@ -25,7 +28,7 @@ pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
         Left("STAGE"),
         Left("DATE"),
         Left("PROJECT"),
-        Right("◷"),
+        Right(DURATION_HEADER),
         Right(USAGE_HEADERS[0]),
         Right(USAGE_HEADERS[1]),
         Right(USAGE_HEADERS[2]),

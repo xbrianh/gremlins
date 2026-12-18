@@ -15,6 +15,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
     static EXECUTIONS: std::sync::OnceLock<HashMap<String, LiveExecution>> =
         std::sync::OnceLock::new();
     RenderContext {
+        now: chrono::Utc::now(),
         input,
         cursor,
         following_log: None,
