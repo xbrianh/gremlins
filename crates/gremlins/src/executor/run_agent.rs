@@ -26,7 +26,7 @@ use crate::executor::agent_runner::{
 #[cfg(test)]
 use crate::executor::chat_conversation::read_chat_conversation_with_context;
 use crate::executor::chat_conversation::{
-    chat_turn_from_stage_name, conversation_uri, messages_from_conversation,
+    chat_turn_from_stage_name, conversation_to_json, conversation_uri, messages_from_conversation,
     persist_chat_conversation_turn, persist_chat_conversation_turn_with_context,
     persist_compacted_conversation_with_context,
 };
@@ -160,9 +160,11 @@ pub(crate) async fn run_agent_with_client(
             // backend stops before it can save a replacement checkpoint.
             let uri = crate::artifacts::uri::Uri::parse(uri)
                 .map_err(|error| stage_failed(&agent.name, error))?;
+            let json = conversation_to_json(&[], None)
+                .map_err(|error| stage_failed(&agent.name, error))?;
             gremlin
                 .state
-                .write_into_registry(&uri, "[]")
+                .write_into_registry(&uri, &json)
                 .await
                 .map_err(|error| stage_failed(&agent.name, error))?;
         }
@@ -621,7 +623,7 @@ pub(crate) async fn run_agent_with_client(
 
         if let Some(pipeline_uri) = &pipeline_uri {
             if let Some(conversation) = &completed.conversation {
-                let json = serde_json::to_string(&conversation.messages())
+                let json = conversation_to_json(&conversation.messages(), None)
                     .map_err(|error| stage_failed(&prepared.name, error))?;
                 let uri = crate::artifacts::uri::Uri::parse(pipeline_uri)
                     .map_err(|error| stage_failed(&prepared.name, error))?;
@@ -1897,7 +1899,7 @@ mod tests {
         assert!(b_prompt.ends_with(CHAT_B));
         let b_json = conversation(gremlin, 2).await;
         assert_eq!(conversation(gremlin, 1).await, a_json);
-        let b_messages: serde_json::Value = serde_json::from_str(&b_json).unwrap();
+        let b_messages = messages_from_conversation(&b_json).unwrap();
         assert_json_eq(b_messages, [Message::user(&b_prompt)]);
 
         let (turn, prompt) = if retry { (2, CHAT_B) } else { (3, CHAT_C) };

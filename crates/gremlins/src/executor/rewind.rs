@@ -584,10 +584,15 @@ mod tests {
         });
         let target = pipeline_conversation_uri("1~parent~2~outer~1", "fan/outer/check");
         let other = pipeline_conversation_uri("1~parent~1~outer~1", "fan/outer/check");
+        let checkpoint = super::super::chat_conversation::conversation_to_json(
+            &[rig_core::completion::Message::user("original checkpoint")],
+            None,
+        )
+        .unwrap();
         for uri in [&target, &other] {
             gremlin
                 .state
-                .write_into_registry(&Uri::parse(uri).unwrap(), "original checkpoint")
+                .write_into_registry(&Uri::parse(uri).unwrap(), &checkpoint)
                 .await
                 .unwrap();
         }
@@ -597,10 +602,7 @@ mod tests {
             .unwrap();
         assert!(!rewind.keys.contains(&target));
         assert!(rewind.keys.contains(&other));
-        assert_eq!(
-            store.content(&target, None).await.unwrap(),
-            "original checkpoint"
-        );
+        assert_eq!(store.content(&target, None).await.unwrap(), checkpoint);
     }
 
     #[tokio::test]

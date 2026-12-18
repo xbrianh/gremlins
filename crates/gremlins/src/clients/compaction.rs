@@ -20,8 +20,6 @@ pub(crate) struct UsageAttribution {
 /// The resolved inputs shared by normal completion and server compaction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResolvedRequestContext {
-    /// Empty for older artifacts; unknown providers cannot use server compaction.
-    #[serde(default)]
     pub(crate) provider: String,
     #[serde(skip)]
     pub(crate) usage_attribution: Option<UsageAttribution>,

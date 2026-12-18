@@ -783,8 +783,9 @@ mod tests {
     use super::*;
     use crate::events::{CorrId, DispatchEvent};
     use crate::executor::chat_conversation::{
-        chat_turn_from_stage_name, clear_chat_turn_artifact, messages_from_conversation,
-        persist_chat_conversation_turn, persist_compacted_conversation, read_chat_conversation,
+        chat_turn_from_stage_name, clear_chat_turn_artifact, conversation_to_json,
+        messages_from_conversation, persist_chat_conversation_turn, persist_compacted_conversation,
+        read_chat_conversation,
     };
     use crate::executor::gremlin::RuntimeConfig;
     use crate::executor::run_agent::resolve_task_models;
@@ -1326,7 +1327,7 @@ mod tests {
     }
 
     /// `messages_from_conversation` must round-trip all `Message` variants.
-    /// The artifact is a JSON array of role-tagged `Message` values.
+    /// The artifact is an envelope containing role-tagged `Message` values.
     #[test]
     fn messages_from_conversation_round_trips_all_variants() {
         use rig_core::completion::message::{CallId, ToolName};
@@ -1343,9 +1344,9 @@ mod tests {
             ),
         ];
 
-        let json = serde_json::to_string(&messages).unwrap();
+        let json = conversation_to_json(&messages, None).unwrap();
         let round_tripped = messages_from_conversation(&json).expect("must parse");
-        let re_serialized = serde_json::to_string(&round_tripped).unwrap();
+        let re_serialized = conversation_to_json(&round_tripped, None).unwrap();
 
         assert_eq!(re_serialized, json, "round-trip must be byte-stable");
     }
@@ -1367,7 +1368,7 @@ mod tests {
             .content(&uri, None)
             .await
             .expect("conversation artifact must be readable");
-        serde_json::from_str(&raw).expect("conversation artifact must parse")
+        messages_from_conversation(&raw).expect("conversation artifact must parse")
     }
 
     async fn conversation_fixture(turns: &[(usize, Vec<Message>)]) -> Fixture {
