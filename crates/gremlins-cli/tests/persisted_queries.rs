@@ -257,7 +257,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     );
     fixture(
         root.path(),
-        "gr-missing-writes",
+        "gr-second-fixture",
         json!({
             "started_at": "2026-01-01T11:00:00Z",
             "token_usage": {"prompt_tokens": 60000, "cached_input_tokens": 40000}
@@ -295,7 +295,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
             "gr-zero-fixture",
             "gr-other-fixture",
             "gr-local-fixture",
-            "gr-missing-writes"
+            "gr-second-fixture"
         ]
     );
     assert_eq!(rows[1][4], "other");
@@ -306,7 +306,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     let rows: Vec<_> = here.lines().skip(1).map(cells).collect();
     assert_eq!(
         rows.iter().map(|row| row[0]).collect::<Vec<_>>(),
-        ["gr-zero-fixture", "gr-local-fixture", "gr-missing-writes"]
+        ["gr-zero-fixture", "gr-local-fixture", "gr-second-fixture"]
     );
     let project = root.path().file_name().unwrap().to_str().unwrap();
     assert_eq!(
@@ -318,7 +318,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
             "2026-01-01T10:00:00Z",
             project,
             "1m34s",
-            "10k",
+            "20k",
             "2k",
             "500",
             "67%",
@@ -336,7 +336,7 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     assert_eq!(rows[2][4], project);
     assert_eq!(
         &rows[2][5..13],
-        ["-", "-", "-", "-", "67%", "60k", "-", "-"]
+        ["-", "20k", "-", "-", "67%", "60k", "-", "-"]
     );
 }
 

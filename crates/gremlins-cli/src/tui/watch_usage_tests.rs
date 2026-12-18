@@ -766,7 +766,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         "{rows:?}"
     );
     let ls = crate::ls_row(listing, chrono::Utc::now());
-    assert_eq!(&ls[6..13], ["-", "36", "5", "26%", "1k", "4", "$0.2500"]);
+    // ls reports uncached input: 1,000 prompt tokens minus 260 cached tokens.
+    assert_eq!(&ls[6..13], ["740", "36", "5", "26%", "1k", "4", "$0.2500"]);
 }
 
 #[test]
