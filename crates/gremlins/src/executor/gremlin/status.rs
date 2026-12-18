@@ -231,6 +231,8 @@ impl GremlinStatus {
 #[derive(Debug, Clone)]
 pub struct RunListing {
     pub view: GremlinStatus,
+    /// Root cursor stage from the same snapshot as the status view.
+    pub root_stage: String,
     pub launch_cmd: String,
 }
 
@@ -258,7 +260,13 @@ pub fn list_runs() -> Vec<RunListing> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        runs.push(RunListing { view, launch_cmd });
+        let root_stage =
+            state::projection::string(state::projection::borrowed_field(&tree, "stage"));
+        runs.push(RunListing {
+            view,
+            root_stage,
+            launch_cmd,
+        });
     }
     runs.sort_by(|a, b| {
         a.view

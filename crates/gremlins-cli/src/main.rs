@@ -599,8 +599,7 @@ async fn ls(here: bool) -> Result<(), String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
 
     for listing in list_runs() {
-        let view = listing.view;
-        let project = view.project_root.to_string_lossy();
+        let project = listing.view.project_root.to_string_lossy();
         let project = project.as_ref();
         if here {
             if project.is_empty() {
@@ -614,13 +613,7 @@ async fn ls(here: bool) -> Result<(), String> {
             }
         }
 
-        rows.push(ls_row(
-            gremlins::executor::gremlin::RunListing {
-                view,
-                launch_cmd: listing.launch_cmd,
-            },
-            now,
-        ));
+        rows.push(ls_row(listing, now));
     }
 
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
@@ -632,7 +625,8 @@ fn ls_row(
     listing: gremlins::executor::gremlin::RunListing,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
-    let view = listing.view;
+    let mut view = listing.view;
+    view.stage = listing.root_stage;
     let project = view.project_root.to_string_lossy();
     let project_display = Path::new(project.as_ref())
         .file_name()
@@ -2414,6 +2408,44 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ls_shows_root_stage_with_compact_usage() {
+        let _sandbox = LandSandbox::new();
+        use gremlins::executor::state::FileSystemStateStore;
+
+        let store = FileSystemStateStore::create(
+            "gr-ls-usage",
+            json!({
+                "id": "gr-ls-usage", "status": "done",
+                "cursor": {
+                    "name": "address-2", "type": "sequence", "done": false, "iteration": 2,
+                    "child": {
+                        "name": "judged-implementation", "type": "sequence", "done": false,
+                        "child": {"name": "implement", "type": "agent", "done": false}
+                    }
+                },
+                "token_usage": {
+                    "prompt_tokens": 1000, "completion_tokens": 36,
+                    "reasoning_tokens": 5, "cached_input_tokens": 260,
+                    "cache_creation_input_tokens": 17, "turns": 4
+                },
+                "total_cost_usd": 0.25
+            })
+            .as_object()
+            .unwrap(),
+            false,
+        )
+        .unwrap();
+        let listing = list_runs()
+            .into_iter()
+            .find(|run| run.view.id == "gr-ls-usage")
+            .unwrap();
+        let row = ls_row(listing, chrono::Utc::now());
+        assert_eq!(row[2], "address-2");
+        assert_eq!(&row[6..13], ["17", "36", "5", "26%", "1k", "4", "$0.2500"]);
+        drop(store);
+    }
+
     #[test]
     fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
         use gremlins::executor::state::contracts::StateStore;

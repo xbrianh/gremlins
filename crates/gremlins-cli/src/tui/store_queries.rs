@@ -631,6 +631,7 @@ mod tests {
                     cost_usd: entry["cost_usd"].as_f64(),
                 };
                 super::RunListing {
+                    root_stage: String::new(),
                     view,
                     launch_cmd: text("launch"),
                 }
