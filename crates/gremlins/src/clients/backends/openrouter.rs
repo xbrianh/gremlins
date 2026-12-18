@@ -19,6 +19,7 @@ const TRANSIENT_SUBSTRINGS: &[&str] = &[
     "too many requests",
     "try again",
     "please retry",
+    "retry after",
     "server error",
     "service unavailable",
     "bad gateway",
@@ -149,15 +150,33 @@ mod tests {
     }
 
     #[test]
-    fn phase2_no_match_fatal() {
+    fn in_flight_credit_exhaustion_is_retryable() {
         let err = ProviderError::from_http_response(
-            StatusCode::BAD_REQUEST,
-            "invalid request: missing required field",
+            StatusCode::PAYMENT_REQUIRED,
+            r#"{"error":{"message":"This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits to continue.","code":402}}"#,
         );
         assert!(matches!(
             classify_openrouter_error(err),
-            ClientError::Runtime { .. }
+            ClientError::ApiServerError { .. }
         ));
+    }
+
+    #[test]
+    fn phase2_no_match_fatal() {
+        for (status, body) in [
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid request: missing required field",
+            ),
+            (StatusCode::PAYMENT_REQUIRED, "Insufficient credits"),
+            (StatusCode::PAYMENT_REQUIRED, "exceeded your monthly quota"),
+        ] {
+            let err = ProviderError::from_http_response(status, body);
+            assert!(matches!(
+                classify_openrouter_error(err),
+                ClientError::Runtime { .. }
+            ));
+        }
     }
 
     #[test]
