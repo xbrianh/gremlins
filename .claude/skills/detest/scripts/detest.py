@@ -25,6 +25,7 @@ import derived  # noqa: E402
 import negatives  # noqa: E402
 import overlap  # noqa: E402
 import report  # noqa: E402
+import unused  # noqa: E402
 from workspace import Workspace  # noqa: E402
 
 
@@ -42,7 +43,8 @@ def main() -> None:
     found = negatives.scan(ws, args.package)
     results = None if args.negatives_only else _coverage(ws, args, out, scope)
     analysis = None if results is None else overlap.analyse(_passing(results), ws.test_details())
-    print(report.write(ws, out, scope, found, derived.flags(ws), results, analysis))
+    print(report.write(ws, out, scope, found, derived.flags(ws), results, analysis,
+                       unused.scan(ws, args.package)))
 
 
 def _args() -> argparse.Namespace:

@@ -66,16 +66,19 @@ class Workspace:
     def test_files(self) -> set[Path]:
         seeds = {t.src_path for t in self.targets if t.kind in TEST_TARGET_KINDS}
         seeds |= {child for decls in self.children.values() for _, child, is_test in decls if is_test}
-        return self._descendants(seeds)
+        production_roots = {t.src_path for t in self.targets if t.kind in {"lib", "bin"}}
+        production_files = self._descendants(production_roots, include_tests=False)
+        return self._descendants(seeds) - production_files
 
-    def _descendants(self, seeds: set[Path]) -> set[Path]:
+    def _descendants(self, seeds: set[Path], *, include_tests: bool = True) -> set[Path]:
         found, stack = set(), list(seeds)
         while stack:
             path = stack.pop()
             if path in found:
                 continue
             found.add(path)
-            stack.extend(child for _, child, _ in self.children.get(path, []))
+            stack.extend(child for _, child, is_test in self.children.get(path, [])
+                         if include_tests or not is_test)
         return found
 
     @cached_property

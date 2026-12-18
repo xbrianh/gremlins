@@ -11,7 +11,7 @@ from workspace import Workspace
 
 
 def write(ws: Workspace, out: Path, scope: str, negatives: dict, derived: dict[str, list[str]],
-          coverage: dict | None, overlap: dict | None) -> Path:
+          coverage: dict | None, overlap: dict | None, test_only_code: dict) -> Path:
     label = _labeller(ws, negatives, derived)
     data = {
         "scope": scope,
@@ -20,6 +20,7 @@ def write(ws: Workspace, out: Path, scope: str, negatives: dict, derived: dict[s
         "negative_only": negatives["negative_only"],
         "derived": derived,
         "overlap": _overlap_json(overlap),
+        "test_only_code": test_only_code,
     }
     (out / "report.json").write_text(json.dumps(data, indent=2))
     md = _markdown(data, overlap, label)
@@ -52,8 +53,10 @@ def _markdown(data: dict, overlap: dict | None, label) -> str:
     out += _negative_only(data["negative_only"])
     if overlap is None:
         out += ["Coverage was not collected (--negatives-only).", ""]
+        out += _test_only_code(data["test_only_code"])
         return "\n".join(out)
     out += _no_lines(overlap["no_production_lines"], label)
+    out += _test_only_code(data["test_only_code"])
     out += _clusters(overlap["clusters"], label)
     out += _contained_elsewhere(overlap["contained_elsewhere"], label)
     out += _cost_ranking(overlap["cost_ranking"], label)
@@ -86,6 +89,21 @@ def _negative_only(tests: list[dict]) -> list[str]:
 def _no_lines(tests: list[str], label) -> list[str]:
     out = [f"## Tests that reach no production line ({len(tests)})", ""]
     return out + [f"- {label(t)}" for t in tests] + [""]
+
+
+def _test_only_code(groups: dict) -> list[str]:
+    out = ["## Production code only tests reach", "",
+           "Static name matching: an item sharing its name with a production identifier elsewhere",
+           "is missed, and items reached only through macros may be listed falsely.", ""]
+    for key, title in (("no_references", "No references at all"),
+                       ("test_only", "Referenced only by tests")):
+        items = groups[key]
+        out += [f"### {title} ({len(items)})", ""]
+        for item in items:
+            out.append(f"- `{item['path']}:{item['line']}` {item['kind']} `{item['name']}`")
+            out += [f"  - `{test}`" for test in item["tests"]]
+        out.append("")
+    return out
 
 
 def _clusters(clusters: list[dict], label) -> list[str]:

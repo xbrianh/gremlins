@@ -53,6 +53,8 @@ Some tests are flagged **derived: serde / clap / error text**. These exercise co
 
 **Tests that reach no production line.** These test only test code, constants or helpers: Repeats implementation, usually delete. If the test spawns a binary, first make sure it isn't a spawn whose coverage was lost.
 
+**Production code only tests reach.** An item no production code reaches is dead or test-only. Delete it with the tests that exist to test it (Repeats implementation). Confirm references with `git grep -nw` before planning: this static scan matches names, not resolved symbols. Keep items that tests use broadly as fixtures; deleting those means rewriting tests, which detest doesn't do. Treat documented public API of a library crate as the user's call.
+
 **Same-file clusters.** Tests in one file whose covered lines are identical to, or contained in, another test's. Running the same lines doesn't mean stating the same promise. Read every test in every cluster and write down the promise each one states.
 - **Same promise:** keep the test that goes through the interface callers use with the most realistic case. Delete the others, or merge their distinct inputs into it.
 - **Many tests on the same lines with different inputs:** this is a table of cases, which points to Complicated behavior. Report the function and say how it could be simpler.
