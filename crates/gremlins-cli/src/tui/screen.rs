@@ -1447,12 +1447,21 @@ impl RunsView {
     }
 
     fn legend_layout(&self, area: Rect, minimum: u16) -> (Rect, Vec<Line<'static>>) {
+        self.duration_legend_layout(area, minimum, DURATION_LABEL)
+    }
+
+    fn duration_legend_layout(
+        &self,
+        area: Rect,
+        minimum: u16,
+        duration_label: &str,
+    ) -> (Rect, Vec<Line<'static>>) {
         let mut lines = Vec::new();
         if !self.legend_open {
             return (area, lines);
         }
         let mut line = String::new();
-        for (glyph, label) in std::iter::once((DURATION_HEADER, DURATION_LABEL))
+        for (glyph, label) in std::iter::once((DURATION_HEADER, duration_label))
             .chain(USAGE_HEADERS.into_iter().zip(USAGE_LABELS))
         {
             let entry = format!("{glyph} {label}");
@@ -1495,9 +1504,10 @@ impl RunsView {
         };
         let layout = self.stream_layout(stream, ctx, id);
         let footer = wrapped_height(&layout.footer_lines, stream.width) as u16;
-        self.legend_layout(
+        self.duration_legend_layout(
             area,
             2.max(footer.saturating_add(WATCH_STREAM_MIN_BODY_ROWS)),
+            "root: whole run; attempt: elapsed",
         )
     }
 

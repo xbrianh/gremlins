@@ -84,6 +84,10 @@ pub(crate) fn listing_duration(
         };
         end.with_timezone(&Utc)
     };
+    elapsed_duration(start.with_timezone(&Utc), end)
+}
+
+pub(crate) fn elapsed_duration(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     let elapsed = end.signed_duration_since(start);
     if elapsed < chrono::Duration::zero() {
         return "-".into();

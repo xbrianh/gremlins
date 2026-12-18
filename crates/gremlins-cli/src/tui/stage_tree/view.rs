@@ -1,10 +1,11 @@
 //! Presentation of the precomputed stage outline.
 
-use super::{RowKey, RowKind, StageKind, StageRow};
-use crate::presentation::{Usage, DURATION_HEADER, USAGE_HEADERS};
+use super::{executions::RowInterval, RowKey, RowKind, StageKind, StageRow};
+use crate::presentation::{elapsed_duration, Usage, DURATION_HEADER, USAGE_HEADERS};
 use crate::tui::{
     motif::glyph, render_context::RenderContext, text::truncate_str, theme::DEFAULT_THEME,
 };
+use chrono::{DateTime, Utc};
 use gremlins::executor::gremlin::RunUsage;
 use ratatui::{
     buffer::Buffer,
@@ -275,6 +276,42 @@ impl UsageColumns {
     }
 }
 
+fn execution_duration(interval: RowInterval, running: bool, now: DateTime<Utc>) -> String {
+    let timestamp = |millis: u64| {
+        i64::try_from(millis)
+            .ok()
+            .and_then(DateTime::from_timestamp_millis)
+    };
+    let Some(start) = interval.start.and_then(timestamp) else {
+        return "-".into();
+    };
+    let end = match interval.end {
+        Some(end) => timestamp(end),
+        None if interval.running && running => Some(now),
+        None => None,
+    };
+    end.map(|end| elapsed_duration(start, end))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn durations(ctx: &RenderContext, tree: &super::StageTree) -> HashMap<RowKey, String> {
+    let run = ctx.active_runs.get(&tree.run_id);
+    let mut durations = HashMap::from([(
+        RowKey::Root,
+        run.map(|run| run.duration(ctx.now))
+            .unwrap_or_else(|| "-".into()),
+    )]);
+    for (key, interval) in tree.executions.row_intervals() {
+        let duration = execution_duration(
+            interval,
+            run.is_some_and(|run| run.status == "running"),
+            ctx.now,
+        );
+        durations.insert(key, duration);
+    }
+    durations
+}
+
 fn scroll_window(selected: usize, height: usize, len: usize) -> Range<usize> {
     if height == 0 || len == 0 {
         return 0..0;
@@ -307,12 +344,13 @@ pub(crate) fn render_window(
     }
     // Cached maxima include off-screen rows, keeping columns stable when scrolling.
     // Duration is live, separate from cached usage, and sized even off screen.
-    let duration = ctx
-        .active_runs
-        .get(&tree.run_id)
-        .map(|run| run.duration(ctx.now))
-        .unwrap_or_else(|| "-".into());
-    let columns = UsageColumns::new(tree.usage_cache.widths, &duration, area.width as usize);
+    let durations = durations(ctx, tree);
+    let widest = durations.values().max_by_key(|value| value.width());
+    let columns = UsageColumns::new(
+        tree.usage_cache.widths,
+        widest.map(String::as_str).unwrap_or("-"),
+        area.width as usize,
+    );
     let current = tree.current_stage();
     let header_height = u16::from(area.height > 1);
     if header_height > 0 {
@@ -356,11 +394,7 @@ pub(crate) fn render_window(
             row.key == tree.cursor,
             area.width as usize,
             (
-                if row.key == RowKey::Root {
-                    &duration
-                } else {
-                    "-"
-                },
+                durations.get(&row.key).map(String::as_str).unwrap_or("-"),
                 tree.usage_cache.cells(&row.key),
             ),
         ))

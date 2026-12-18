@@ -7,7 +7,6 @@ mod executions;
 mod models;
 mod tasks;
 mod usage;
-pub(crate) use tasks::TreeStatuses;
 use tasks::{Task, Tasks};
 pub(crate) mod view;
 
@@ -173,6 +172,47 @@ pub(crate) struct StageRow {
     pub status: Status,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TreeStatuses {
+    statuses: Vec<(RowKey, Status)>,
+    executions: Vec<Execution>,
+    tasks: Vec<Task>,
+    models: models::StageModels,
+}
+
+#[cfg(test)]
+impl TreeStatuses {
+    pub(crate) fn flat_statuses(&self) -> Vec<(RowKey, Status)> {
+        self.statuses
+            .iter()
+            .cloned()
+            .chain(
+                self.executions
+                    .iter()
+                    .map(|entry| (entry.key(), entry.status)),
+            )
+            .collect()
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<(RowKey, Status)>> for TreeStatuses {
+    fn from(statuses: Vec<(RowKey, Status)>) -> Self {
+        let mut snapshot = Self::default();
+        for (key, status) in statuses {
+            match key {
+                RowKey::Execution { path, stage_run_id } => {
+                    snapshot
+                        .executions
+                        .push(Execution::new(path, stage_run_id, status));
+                }
+                key => snapshot.statuses.push((key, status)),
+            }
+        }
+        snapshot
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StageTree {
     pub run_id: String,
@@ -278,20 +318,13 @@ impl StageTree {
                 .drain_pending()
                 .filter(|(entry, _)| tree.accepts_execution(&entry.path))
                 .collect();
-            if tree
-                .executions
-                .seed(pending.iter().map(|(entry, _)| entry.clone()))
-            {
-                tree.executions_changed();
-            }
             for (entry, is_live) in pending {
-                // Preserve completion tombstones before replay consumes pending history.
+                // Preserve completion tombstones while promoting buffered attempts.
                 if entry.status == Status::Done {
                     tree.close_execution_tasks(&entry.path, &entry.stage_run_id);
                 }
-                if is_live {
-                    tree.observe_execution(entry.path, entry.stage_run_id, entry.status, true);
-                }
+                tree.executions.promote(entry, is_live);
+                tree.executions_changed();
             }
         });
     }
@@ -383,10 +416,15 @@ impl StageTree {
                     && row.status != Status::Pending
             })
             .map(|row| (row.key.clone(), row.status))
-            .chain(self.executions.statuses())
             .collect();
         TreeStatuses {
             statuses,
+            executions: self
+                .executions
+                .entries()
+                .chain(self.executions.pending())
+                .cloned()
+                .collect(),
             tasks: self.tasks.entries().to_vec(),
             models: self.models.clone(),
         }
@@ -416,29 +454,21 @@ impl StageTree {
                 .buffer_seed(tasks, self.pending_total() - self.tasks.pending_len());
         }
         self.executions_changed();
-        let mut entries = Vec::new();
         for (key, status) in statuses.statuses {
-            match key {
-                RowKey::Execution { path, stage_run_id } => {
-                    reconcile.insert((path.clone(), stage_run_id.clone()));
-                    let entry = Execution {
-                        path,
-                        stage_run_id,
-                        status,
-                    };
-                    if !self.loaded {
-                        self.executions.buffer_seed(
-                            entry,
-                            self.pending_total() - self.executions.pending().len(),
-                        );
-                    } else if self.accepts_execution(&entry.path) {
-                        entries.push(entry);
-                    }
-                }
-                key if !self.live.contains(&key) => {
-                    self.apply_status(key, status, true);
-                }
-                _ => {}
+            if !self.live.contains(&key) {
+                self.apply_status(key, status, true);
+            }
+        }
+        let mut entries = Vec::new();
+        for entry in statuses.executions {
+            reconcile.insert((entry.path.clone(), entry.stage_run_id.clone()));
+            if !self.loaded {
+                self.executions.buffer_seed(
+                    entry,
+                    self.pending_total() - self.executions.pending().len(),
+                );
+            } else if self.accepts_execution(&entry.path) {
+                entries.push(entry);
             }
         }
         if self.executions.seed(entries) {
@@ -472,7 +502,7 @@ impl StageTree {
         };
         if run == self.run_id {
             self.models.observe(record);
-            self.observe_boundary(&record.event);
+            self.observe_boundary(&record.event, record.ts);
             self.observe_task(record);
         } else if is_descendant(run, &self.run_id) {
             self.observe_child(run, &record.event);
@@ -547,7 +577,7 @@ impl StageTree {
         );
     }
 
-    fn observe_boundary(&mut self, event: &EventKind) {
+    fn observe_boundary(&mut self, event: &EventKind, ts: u64) {
         if let EventKind::StageBoundary {
             stage,
             stage_run_id,
@@ -579,6 +609,7 @@ impl StageTree {
                         Status::Done
                     },
                     true,
+                    Some((*active, ts)),
                 );
             }
             if !active {
@@ -681,17 +712,27 @@ impl StageTree {
         })
     }
 
-    fn observe_execution(&mut self, path: String, id: String, status: Status, overwrite: bool) {
+    fn observe_execution(
+        &mut self,
+        path: String,
+        id: String,
+        status: Status,
+        overwrite: bool,
+        boundary: Option<(bool, u64)>,
+    ) {
         if !self.loaded {
             self.executions.buffer(
                 path,
                 id,
                 status,
                 overwrite,
+                boundary,
                 self.pending_total() - self.executions.pending().len(),
             );
         } else if self.accepts_execution(&path)
-            && self.executions.record(path, id, status, overwrite)
+            && self
+                .executions
+                .record(path, id, status, overwrite, boundary)
         {
             self.executions_changed();
         }
@@ -1046,11 +1087,7 @@ mod tests {
             } else {
                 // Exercise historical pending replay independently of seed reconciliation.
                 tree.executions.buffer_seed(
-                    Execution {
-                        path: "loop.work".into(),
-                        stage_run_id: "a".into(),
-                        status: Status::Done,
-                    },
+                    Execution::new("loop.work".into(), "a".into(), Status::Done),
                     tree.tasks.pending_len(),
                 );
             }
