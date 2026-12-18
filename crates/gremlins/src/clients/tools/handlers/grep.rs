@@ -1,8 +1,11 @@
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Cursor};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use regex::Regex;
 
+use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_str_arg, push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::tools::util::{blocking_string, parse_args, req_str};
@@ -30,6 +33,13 @@ impl ToolHandler for GrepTool {
     }
 
     fn sandbox_check(&self, ctx: &AgentLoopRuntime, args: &serde_json::Value) -> Option<String> {
+        if args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|p| p.starts_with("bash://"))
+        {
+            return None;
+        }
         let roots = ctx.sandbox.roots()?;
         enforce(
             roots,
@@ -99,88 +109,65 @@ struct GrepCollector {
 /// semantics cannot drift between the two.
 fn append_file_matches(
     path: &Path,
-    content: &str,
+    mut reader: impl BufRead,
     pattern: &Regex,
     options: &GrepOptions,
     out: &mut GrepCollector,
-) {
-    // Zero context keeps the exact legacy format: one `path:line:content`
-    // entry per match and no block separators.
-    if options.context_before == 0 && options.context_after == 0 {
-        for (idx, line) in content.lines().enumerate() {
-            if pattern.is_match(line) {
-                if out.match_count >= options.max_matches {
-                    out.truncated = true;
-                    return;
-                }
-                out.matches
-                    .push(format!("{}:{}:{line}", path.display(), idx + 1));
-                out.match_count += 1;
+) -> io::Result<()> {
+    let context = options.context_before > 0 || options.context_after > 0;
+    let mut before = VecDeque::new();
+    let mut last_emitted = 0usize;
+    let mut after_end = 0usize;
+    let mut line_no = 0usize;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            return Ok(());
+        }
+        line_no += 1;
+        // Match str::lines: remove LF and its optional preceding CR, but
+        // retain a bare CR on an unterminated final line.
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
             }
         }
-        return;
-    }
-
-    let lines: Vec<&str> = content.lines().collect();
-    let last_line = lines.len();
-
-    let mut match_lines = Vec::new();
-    let mut first_excluded: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        if pattern.is_match(line) {
+        let line = String::from_utf8_lossy(&bytes);
+        let matched = pattern.is_match(&line);
+        if matched {
+            // Only an additional match proves truncation. In particular it
+            // must not leak into an admitted match's after-context.
             if out.match_count >= options.max_matches {
                 out.truncated = true;
-                first_excluded = Some(idx + 1);
-                break;
+                return Ok(());
             }
-            match_lines.push(idx + 1);
             out.match_count += 1;
-        }
-    }
-    if match_lines.is_empty() {
-        return;
-    }
-
-    // Expand each match into a 1-based inclusive [start, end] window and
-    // merge windows that touch or overlap. A match past `max_matches` that
-    // would otherwise fall inside an admitted window is never emitted:
-    // truncation caps the window before that line, so it is not mislabeled
-    // as context.
-    let mut windows: Vec<(usize, usize)> = Vec::new();
-    for &line_no in &match_lines {
-        let start = line_no.saturating_sub(options.context_before).max(1);
-        let mut end = line_no.saturating_add(options.context_after).min(last_line);
-        if let Some(excluded) = first_excluded {
-            end = end.min(excluded - 1);
-        }
-        match windows.last_mut() {
-            Some((_, last_end)) if start <= last_end.saturating_add(1) => {
-                *last_end = (*last_end).max(end);
+            if context {
+                let start = before.front().map_or(line_no, |(number, _)| *number);
+                if out.blocked && (last_emitted == 0 || start > last_emitted + 1) {
+                    out.matches.push("--".to_owned());
+                }
+                for (number, text) in before.drain(..) {
+                    out.matches
+                        .push(format!("{}-{number}-{text}", path.display()));
+                }
+                out.blocked = true;
             }
-            _ => windows.push((start, end)),
-        }
-    }
-
-    // Emit each merged window as one context block. Context lines use `-`
-    // where match lines use `:`; non-contiguous blocks are separated by `--`.
-    // Since windows are capped to exclude any match past `max_matches`, every
-    // emitted line that matches the pattern is a genuine admitted match.
-    for (block_idx, &(start, end)) in windows.iter().enumerate() {
-        if out.blocked || block_idx > 0 {
-            out.matches.push("--".to_string());
-        }
-        out.blocked = true;
-        for line_no in start..=end {
-            let line = lines[line_no - 1];
-            let separator = if pattern.is_match(line) { ':' } else { '-' };
-            out.matches.push(format!(
-                "{}{}{}{}{}",
-                path.display(),
-                separator,
-                line_no,
-                separator,
-                line
-            ));
+            out.matches
+                .push(format!("{}:{line_no}:{line}", path.display()));
+            last_emitted = line_no;
+            after_end = line_no.saturating_add(options.context_after);
+        } else if context && line_no <= after_end {
+            out.matches
+                .push(format!("{}-{line_no}-{line}", path.display()));
+            last_emitted = line_no;
+        } else if options.context_before > 0 {
+            if before.len() == options.context_before {
+                before.pop_front();
+            }
+            before.push_back((line_no, line.into_owned()));
         }
     }
 }
@@ -202,11 +189,11 @@ fn scan_file(
     if is_binary_prefix(path) {
         return;
     }
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
         Err(_) => return,
     };
-    append_file_matches(path, &content, pattern, options, out);
+    let _ = append_file_matches(path, Cursor::new(text), pattern, options, out);
 }
 
 fn walk_grep(
@@ -268,11 +255,25 @@ fn walk_grep(
 pub(crate) async fn grep_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> String {
     let cwd = ctx.cwd.clone();
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
+    let streams = ctx.command_streams.clone();
     let args_json = args_json.to_string();
-    blocking_string(move || grep_sync(cwd.as_deref(), roots.as_deref(), &args_json)).await
+    blocking_string(move || {
+        grep_sync(
+            cwd.as_deref(),
+            roots.as_deref(),
+            streams.as_ref(),
+            &args_json,
+        )
+    })
+    .await
 }
 
-fn grep_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> String {
+fn grep_sync(
+    cwd: Option<&Path>,
+    roots: Option<&[PathBuf]>,
+    streams: Option<&CommandStreams>,
+    args_json: &str,
+) -> String {
     let args = match parse_args(args_json) {
         Ok(v) => v,
         Err(e) => return e,
@@ -286,10 +287,6 @@ fn grep_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
         Err(e) => return format!("Error: invalid regex: {e}"),
     };
     let search_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let base = resolve(search_path, cwd);
-    if !base.exists() {
-        return format!("Error: path does not exist: {}", base.display());
-    }
     let glob_filter = args
         .get("glob")
         .and_then(|v| v.as_str())
@@ -315,6 +312,24 @@ fn grep_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
         blocked: false,
         truncated: false,
     };
+    if let Some(id) = search_path.strip_prefix("bash://") {
+        let reader = match CommandSnapshot::open(streams, id) {
+            Ok(reader) => reader,
+            Err(e) => return e,
+        };
+        if glob_filter.is_none_or(|g| fnmatch_name(id, g)) {
+            if let Err(e) =
+                append_file_matches(Path::new(search_path), reader, &pattern, &options, &mut out)
+            {
+                return format!("Error: {e}");
+            }
+        }
+        return render_matches(out, &options);
+    }
+    let base = resolve(search_path, cwd);
+    if !base.exists() {
+        return format!("Error: path does not exist: {}", base.display());
+    }
     if base.is_file() {
         let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if let Some(roots) = roots {
@@ -326,15 +341,23 @@ fn grep_sync(cwd: Option<&Path>, roots: Option<&[PathBuf]>, args_json: &str) -> 
             if is_binary_prefix(&base) {
                 return "(no matches)".into();
             }
-            let content = match std::fs::read_to_string(&base) {
-                Ok(content) => content,
+            let text = match std::fs::read_to_string(&base) {
+                Ok(text) => text,
                 Err(e) => return format!("Error: {e}"),
             };
-            append_file_matches(&base, &content, &pattern, &options, &mut out);
+            if let Err(e) =
+                append_file_matches(&base, Cursor::new(text), &pattern, &options, &mut out)
+            {
+                return format!("Error: {e}");
+            }
         }
     } else {
         walk_grep(&base, roots, &pattern, glob_filter, &options, &mut out);
     }
+    render_matches(out, &options)
+}
+
+fn render_matches(out: GrepCollector, options: &GrepOptions) -> String {
     if out.matches.is_empty() {
         return "(no matches)".into();
     }
@@ -365,8 +388,52 @@ mod tests {
             blocked: false,
             truncated: false,
         };
-        append_file_matches(std::path::Path::new("f.txt"), content, &re, &opts, &mut out);
+        append_file_matches(
+            std::path::Path::new("f.txt"),
+            content.as_bytes(),
+            &re,
+            &opts,
+            &mut out,
+        )
+        .unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn command_context_matches_file_context_across_buffer_boundaries() {
+        use crate::executor::state::FileSystemStateStore;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let streams = CommandStreams::new(Arc::new(FileSystemStateStore::from_path(
+            dir.path().join("state"),
+        )));
+        let mut body = "x".repeat(65535);
+        body.push_str("é\r\nhit one\r\ncontext\nhit two\ntail\nhit three");
+        let file = dir.path().join("log.txt");
+        std::fs::write(&file, &body).unwrap();
+        let (id, mut writer) = streams.open().await.unwrap();
+        writer.write(body.as_bytes()).await.unwrap();
+        writer.close().await.unwrap();
+        let uri = format!("bash://{id}");
+        for max_matches in [1, 2, 3] {
+            let grep = |path: &str| {
+                grep_sync(
+                    None,
+                    None,
+                    Some(&streams),
+                    &serde_json::json!({
+                        "path": path, "pattern": "hit|é", "context_before": 1,
+                        "context_after": 1, "max_matches": max_matches,
+                    })
+                    .to_string(),
+                )
+            };
+            assert_eq!(
+                grep(&uri).replace(&uri, "log"),
+                grep(file.to_str().unwrap()).replace(file.to_str().unwrap(), "log")
+            );
+        }
     }
 
     #[test]

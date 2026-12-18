@@ -377,6 +377,7 @@ pub struct RenderContext<'a> {
     pub cursor: usize,
     pub following_log: Option<&'a str>,
     pub gremlin_count: &'a str,
+    pub background_count: usize,
     /// Whether the daemon run table contains a running gremlin.
     /// Computed by the screen without allocating a display collection.
     pub has_running_runs: bool,

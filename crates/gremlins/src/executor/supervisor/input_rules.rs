@@ -11,6 +11,15 @@ fn is_chat(request: &Value) -> bool {
 }
 
 pub(super) fn chat_preflight(request: &Value) -> Result<(), String> {
+    if request.get("wake").and_then(Value::as_bool) == Some(true) {
+        if request.get("target").is_some() || request.get("nonce").is_some() {
+            return Err("wake cannot target an execution".into());
+        }
+        if request.get("text").is_some() {
+            return Err("wake cannot include text".into());
+        }
+        return Ok(());
+    }
     if request
         .get("target")
         .is_some_and(|target| !target.is_string())
@@ -231,6 +240,14 @@ mod tests {
         }
         assert!(chat_preflight(&json!({"op":"chat", "text":" \n "})).is_ok());
         assert!(chat_preflight(&json!({"op":"chat", "text":"fix", "context":"x"})).is_ok());
+        for (request, accepted) in [
+            (json!({"op":"chat", "wake":true}), true),
+            (json!({"op":"chat", "wake":false}), false),
+            (json!({"op":"chat", "wake":true, "text":""}), false),
+            (json!({"op":"chat", "wake":true, "text":"hello"}), false),
+        ] {
+            assert_eq!(chat_preflight(&request).is_ok(), accepted, "{request}");
+        }
     }
 
     #[test]

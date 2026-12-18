@@ -1,5 +1,6 @@
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod app;
+mod background;
 pub mod buffer;
 mod bus_events;
 mod chat_context;
@@ -34,6 +35,8 @@ pub mod widgets;
 
 #[cfg(test)]
 mod attachment_replay_tests;
+#[cfg(test)]
+mod background_lifecycle_tests;
 #[cfg(test)]
 mod home_usage_tests;
 #[cfg(test)]
@@ -157,12 +160,16 @@ fn apply_routed_chat_event<B: ratatui::backend::Backend>(
     route: Option<crate::daemon_client::ChatRoute>,
     context: Option<crate::daemon_client::ChatContext>,
 ) -> io::Result<()> {
+    if background::event(app, live_area, &event, context.as_ref()) {
+        return Ok(());
+    }
     if let Some(crate::daemon_client::ChatRoute::Discontinuity { run_id }) = &route {
         if let gremlins::events::EventKind::SystemWarning { message, .. } = &event {
             let target = Target::from_run(run_id.clone());
             if target != app.session_chat_target() || app.session_recreating {
                 return Ok(());
             }
+            app.background.invalidate();
             live_area.with_target_transcript(&target, |transcript, _| {
                 transcript.push_transcript_line(format!("⚠ {message}"));
             });
@@ -316,6 +323,7 @@ fn initiate_session_reset<B: ratatui::backend::Backend>(
     app.conversations.retire_session_chat_session();
     app.active_request = false;
     app.session_recreating = true;
+    app.background.reset();
     app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
@@ -1193,6 +1201,8 @@ fn hard_cancel_active_turn<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
     session: &Arc<DaemonSession>,
 ) {
+    app.background
+        .retire_turn(app.conversations.session_chat_turn());
     send_cancel_chat(session, app.conversations.session_chat_turn(), "hard");
     clear_active_turn_ui(app, live_area);
 }
@@ -1314,19 +1324,51 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     session: &Arc<crate::daemon_client::DaemonSession>,
     input: String,
 ) -> io::Result<()> {
+    app.background.operator_prompt();
+    send_chat_submission(live_area, app, session, Some(input))
+}
+
+/// Both operator prompts and completion wakes use the same enriched transport.
+fn send_chat_submission<B: ratatui::backend::Backend>(
+    live_area: &mut LiveArea<B>,
+    app: &mut App,
+    session: &Arc<DaemonSession>,
+    input: Option<String>,
+) -> io::Result<()> {
+    let wake = input.is_none();
     let turn = session.reserve_chat_turn();
     app.conversations.begin_session_chat_turn(turn.clone());
     // Start a new turn with the prompt.
-    live_area.clear_tool_output();
-    live_area.submit_prompt(input.clone());
-    live_area.set_reasoning_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
+    let target = app.session_chat_target();
+    if app.is_session_chat(&app.selected_target) {
+        live_area.clear_tool_output();
+        live_area.submit_prompt(
+            input
+                .clone()
+                .unwrap_or_else(|| "background commands finished".into()),
+        );
+    } else {
+        live_area.with_target_transcript(&target, |transcript, reasoning| {
+            *reasoning = screen::new_reasoning_band();
+            if let Some(input) = &input {
+                transcript.submit_prompt(input.clone());
+            } else {
+                transcript.submit_wake();
+            }
+        });
+    }
+    live_area.with_target_transcript(&target, |_, reasoning| {
+        reasoning.set_title(crate::presentation::REASONING_PLACEHOLDER_TITLE);
+    });
 
     // Force an immediate frame so the pinned prompt appears without waiting
     // for the first daemon event.
     screen_app::compose(live_area, app, None)?;
 
-    app.active_request = true;
-    let target = app.session_chat_target();
+    if app.is_session_chat(&app.selected_target) {
+        app.active_request = true;
+    }
+    live_area.set_target_active_request(&target, true);
     app.set_conversation_status(target.clone(), ConversationStatus::Running);
     // Ownership is established before asynchronous context enrichment.
     let session = Arc::clone(session);
@@ -1335,10 +1377,11 @@ fn send_chat_input<B: ratatui::backend::Backend>(
         .into_owned();
     let skills = app.active_skills.clone();
     session.request_async(
-        serde_json::json!({"kind":"chat","turn":turn.clone(),"target":target.to_string()}),
+        serde_json::json!({"kind":"chat","turn":turn.clone(),"target":target.to_string(),"wake":wake}),
         SessionRequest::Chat {
             request: Box::pin(async move {
-                let mut request = enrich_chat_request(input, project_root, skills).await;
+                let mut request = enrich_chat_request(input.unwrap_or_default(), project_root, skills).await;
+                mark_wake_request(&mut request, wake);
                 request["turn"] = serde_json::json!(turn);
                 request
             }),
@@ -1346,6 +1389,63 @@ fn send_chat_input<B: ratatui::backend::Backend>(
     );
 
     Ok(())
+}
+
+fn mark_wake_request(request: &mut serde_json::Value, wake: bool) {
+    if wake {
+        request["wake"] = serde_json::json!(true);
+        request.as_object_mut().unwrap().remove("text");
+    }
+}
+
+fn handle_chat_reply<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    interrupt: &mut SessionChatInterrupt,
+    turn: Option<String>,
+    wake: bool,
+    result: Result<serde_json::Value, String>,
+) -> io::Result<()> {
+    let empty = wake
+        && result
+            .as_ref()
+            .is_ok_and(|v| v["type"] == "ok" && v["started"] == false);
+    if empty && !app.session_recreating {
+        app.background.resolve_retired_turn(turn.as_deref(), false);
+        finish_empty_wake(app, live, turn.as_deref());
+    }
+    if let Err(error) = result {
+        apply_session_chat_event(
+            app,
+            live,
+            interrupt,
+            gremlins::events::EventKind::Error {
+                message: error,
+                turn: None,
+            },
+            turn,
+            None,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// A wake without receipts creates no daemon turn and leaves no UI turn either.
+fn finish_empty_wake<B: ratatui::backend::Backend>(
+    app: &mut App,
+    live: &mut LiveArea<B>,
+    turn: Option<&str>,
+) {
+    if app.session_recreating || turn.is_none() || app.conversations.session_chat_turn() != turn {
+        return;
+    }
+    let target = app.session_chat_target();
+    live.with_target_transcript(&target, |transcript, reasoning| {
+        transcript.clear_current_turn();
+        *reasoning = screen::new_reasoning_band();
+    });
+    finish_session_chat_request(app, live);
 }
 
 /// Parse the daemon's active chat model response.
@@ -1654,6 +1754,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             watch_follow_handle,
             &mut watch_follow_selector,
         ));
+        if let Some((tag, request)) = background::take_refresh_request(&mut app) {
+            client.request_async(tag, request);
+        }
+        if background::take_wake(&mut app) {
+            send_chat_submission(live_area, &mut app, &client, None)?;
+        }
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
@@ -2237,6 +2343,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                         store_queries::run(&store_tx, app.selected_target.clone(), query);
                                         continue;
                                     }
+                                    CommandResult::Background { action, id } => {
+                                        if !app.session_recreating {
+                                            background::request(&client, &mut app, action, id, true);
+                                        }
+                                    }
                                     CommandResult::SocketOp { op, payload } => {
                                         let operation = match typed_socket_operation(&op, &payload) {
                                             Ok(operation) => operation,
@@ -2561,6 +2672,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
                 crate::daemon_client::SessionEvent::Request { tag, result } => {
                 match tag["kind"].as_str() {
+                Some("background") => background::reply(&mut app, live_area, &tag, result),
                 Some("cancel") => {
                     if let Err(error) = result { log::debug!("cancel_chat failed: {error}"); }
                 }
@@ -2572,13 +2684,10 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
                 Some("chat") => {
                     let Some(_) = request_tag_target(&tag) else { continue; };
-                    if let Err(error) = result {
-                        apply_session_chat_event(
-                            &mut app, live_area, &mut interrupt,
-                            gremlins::events::EventKind::Error { message: error, turn: None },
-                            tag["turn"].as_str().map(str::to_owned), None, None,
-                        )?;
-                    }
+                    handle_chat_reply(
+                        &mut app, live_area, &mut interrupt,
+                        tag["turn"].as_str().map(str::to_owned), tag["wake"] == true, result,
+                    )?;
                 }
                 Some("model") => {
                 let Some(query_target) = request_tag_target(&tag) else { continue; };

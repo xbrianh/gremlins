@@ -46,6 +46,8 @@ pub(crate) use filesystem::validate_gremlin_id_format;
 pub use filesystem::{resolve_state_file, FileSystemStateStore};
 use scoping::delegate;
 mod history;
+#[cfg(test)]
+pub(crate) mod memory_store;
 pub(crate) mod progress;
 pub(crate) mod projection;
 #[cfg(test)]

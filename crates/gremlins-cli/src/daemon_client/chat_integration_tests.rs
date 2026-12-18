@@ -164,6 +164,36 @@ fn ack(reply: oneshot::Sender<Result<ReplyEnvelope, String>>, run: &str) {
 }
 
 #[tokio::test]
+async fn empty_wake_skips_enqueue_confirmation_only_for_wake_requests() {
+    let mut f = Fixture::new();
+    let wake = tokio::spawn(
+        f.session
+            .submit_chat_request(async { json!({"wake":true, "turn":"wake-one"}) }),
+    );
+    let _reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
+    let (request, reply) = bounded(f.requests.recv()).await.unwrap();
+    assert_eq!(request["wake"], true);
+    let empty = || ReplyEnvelope {
+        value: json!({"type":"ok", "started":false, "__client_reply_order":99}),
+        order: 1,
+    };
+    reply.send(Ok(empty())).unwrap();
+    assert_eq!(
+        bounded(wake).await.unwrap().unwrap(),
+        json!({"type":"ok", "started":false})
+    );
+    f.no_events();
+
+    let prompt = tokio::spawn(f.submit("ordinary"));
+    f.request("ordinary").await.send(Ok(empty())).unwrap();
+    assert_eq!(
+        bounded(prompt).await.unwrap().unwrap_err(),
+        "unexpected session_chat enqueue acknowledgment"
+    );
+    f.session.close().await;
+}
+
+#[tokio::test]
 async fn prompts_reuse_watch_and_deliver_output_before_ack() {
     let mut f = Fixture::new();
     let first = tokio::spawn(f.submit("one"));
@@ -215,6 +245,57 @@ async fn prompts_reuse_watch_and_deliver_output_before_ack() {
     assert!(reader.is_closed());
     reader.completed().await;
     assert!(f.transport.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn turnless_background_events_follow_current_run_across_retirement() {
+    let mut f = Fixture::new();
+    let prompt = tokio::spawn(f.submit("one"));
+    let old = bounded(f.opens.recv()).await.unwrap().accept("reserved");
+    let reply = f.request("one").await;
+    let started = json!({"type":"background_started", "id":"bg-1",
+        "command":"sleep 30", "pgid":123});
+    let exited = json!({"type":"background_exited", "id":"bg-1",
+        "command":"sleep 30", "state":"stopped", "duration_secs":2.5});
+    // Both kinds are delivered before a prompt acknowledgment, with no turn.
+    for payload in [&started, &exited] {
+        old.send(json!({"ts":1, "seq":1, "corr_id":"r:reserved", "event":payload}))
+            .await
+            .unwrap();
+        let SessionEvent::Chat((event, turn, route, context)) = f.event().await else {
+            panic!("expected background chat event")
+        };
+        assert_eq!(serde_json::to_value(event).unwrap(), *payload);
+        assert!(turn.is_none());
+        assert!(route.is_none());
+        assert_eq!(context.unwrap().corr_id.to_string(), "r:reserved");
+    }
+    ack(reply, "confirmed");
+    assert_eq!(f.raw().await["id"], "confirmed");
+    let fresh = bounded(f.opens.recv()).await.unwrap().accept("confirmed");
+    bounded(prompt).await.unwrap().unwrap();
+    for payload in [&started, &exited] {
+        // A stale record on the new reader must also be discarded. The following
+        // current record is an ordered barrier, so no timing-based assertion.
+        fresh
+            .send(json!({"ts":1, "seq":3, "corr_id":"r:reserved", "event":payload}))
+            .await
+            .unwrap();
+        fresh
+            .send(json!({"ts":1, "seq":4, "corr_id":"r:confirmed", "event":payload}))
+            .await
+            .unwrap();
+        let SessionEvent::Chat((event, turn, route, context)) = f.event().await else {
+            panic!("expected current background chat event")
+        };
+        assert_eq!(serde_json::to_value(event).unwrap(), *payload);
+        assert!(turn.is_none());
+        assert!(route.is_none());
+        assert_eq!(context.unwrap().corr_id.to_string(), "r:confirmed");
+    }
+    f.no_events();
+    f.session.close().await;
+    fresh.completed().await;
 }
 
 #[tokio::test]

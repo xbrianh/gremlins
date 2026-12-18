@@ -134,6 +134,10 @@ pub(crate) enum SessionRequest {
     Resume {
         id: String,
     },
+    Background {
+        action: String,
+        id: Option<String>,
+    },
     Compact,
     ClearModel,
     Remove {
@@ -364,6 +368,7 @@ impl DaemonSession {
             {
                 return Err(chat::RETIRED.into());
             }
+            let wake = request["wake"] == true;
             let mut response = session.transport.send(request, epoch).await?;
             drop(send_guard);
             if session.epoch.load(Ordering::SeqCst) != epoch
@@ -372,7 +377,9 @@ impl DaemonSession {
             {
                 return Err(chat::RETIRED.into());
             }
-            if response.value["type"] != "error" {
+            let empty_wake =
+                wake && response.value["type"] == "ok" && response.value["started"] == false;
+            if response.value["type"] != "error" && !empty_wake {
                 session
                     .chat
                     .confirmed_ordered(
@@ -538,6 +545,13 @@ impl DaemonSession {
             }
             SessionRequest::Stop { id } => (true, json!({"op":"stop","id":id})),
             SessionRequest::Resume { id } => (true, json!({"op":"resume","id":id})),
+            SessionRequest::Background { action, id } => {
+                let mut request = json!({"op":"background", "action":action});
+                if let Some(id) = id {
+                    request["id"] = json!(id);
+                }
+                (false, request)
+            }
             SessionRequest::Compact => (false, json!({"op":"compact"})),
             SessionRequest::Clear => {
                 self.clear().await?;

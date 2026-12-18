@@ -69,6 +69,9 @@ this section — do not try to run them yourself.
 | `/skills` / `/skill <name>` | list / activate operator skills |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
+| `/bg` | list session-chat background commands with state and duration |
+| `/bg <id>` | show background command output; full ID or unique prefix |
+| `/bg stop <id>` | stop a background command; full ID or unique prefix |
 | `/chat` | chat is always active (type directly) |
 | `/clear` / `/new` | restart chat |
 | `/help` | show this help |
@@ -140,6 +143,7 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 | `/watch` | `gremlins watch RUN` for read-only JSONL observation, not the TUI table |
 | `/model` | none — TUI-only |
 | `/compact` | none — TUI-only |
+| `/bg` / `/bg <id>` / `/bg stop <id>` | none — TUI-only; use Read/Grep on `bash://<id>` for output or Bash `kill -- -<pgid>` to stop |
 | `/chat` | none — TUI-only |
 | `/clear` / `/new` | none — TUI-only |
 | `/help` | none — TUI-only |
@@ -271,6 +275,27 @@ children**. TUI `/log` remains unfiltered. These CLI filters add no TUI behavior
 You operate against the **project root** supplied by the harness (the `Your working directory is:` line in your prompt). This is the operator's actual project — it may be a git repository, a code project, or a plain folder of notes, documents, spreadsheets, images, data, or any other non-code content. Treat it as an arbitrary content root, not as a checkout that must be a git repository.
 
 Before taking any git action (push, branch, PR, commit, diff), rely on the **injected repository context** in your prompt — the current branch, remotes, status, recent commits, and top-level listing. When that context is absent, the directory is not a git repository (or git is unavailable); answer without git and do not assume a repository exists.
+
+## Background command output
+
+In session chat, `run_in_background: true` starts a Bash command and returns
+immediately with `[running in background]`, its `bash://<id>` and process group ID.
+A command that reaches its foreground timeout keeps running and returns
+`[still running in background]` with the same metadata and output so far. This is not a
+successful exit: the command is still running. Use Read with `file_path` or
+Grep with `path` set to that exact `bash://<id>` to inspect output so far.
+Background output can grow between reads and remains available across turns.
+When the Bash schema offers `run_in_background`, it is an optional boolean
+for background execution; do not send it in runtimes where it is absent.
+
+At the start of the next turn, you are told when a command finishes, so there
+is no need to poll. Every turn lists running commands. Use `kill -- -<pgid>` in
+Bash to stop a process group. When chat is idle, a finished command starts a
+turn whose message is the notice block. A command the operator stopped does
+not start a turn. After an interrupt, the notice waits for the operator's next
+message. Commands survive ordinary turn completion and turn interruptions,
+but discarding/replacing chat or ending the session stops them.
+Nested Task agents cannot start session-owned background commands.
 
 ## Guidelines
 

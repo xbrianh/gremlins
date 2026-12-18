@@ -13,6 +13,11 @@ use std::sync::Arc;
 use crate::clients::client::ModelURI;
 use crate::skills::LoadedSkill;
 
+pub(crate) enum WakeDecision {
+    Empty,
+    Admitted(tokio::sync::oneshot::Sender<()>),
+}
+
 /// One operator turn queued to a
 /// [`super::chat_handle::ChatGremlinHandle`]'s task.
 ///
@@ -22,6 +27,9 @@ use crate::skills::LoadedSkill;
 /// system prompt for the turn, the operator environment, and the skill set. The gremlin
 /// itself is taken out of the session by the task at turn start.
 pub(crate) struct PromptMsg {
+    /// Present only for wakes, which require a completion receipt.
+    /// The handler owns replies; admission waits for its release before events.
+    pub(crate) wake_decision: Option<tokio::sync::oneshot::Sender<WakeDecision>>,
     /// The operator's raw prompt text (before the dynamic preamble is added).
     pub(crate) text: String,
     /// The TUI-captured repository-context snapshot for this turn.

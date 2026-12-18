@@ -96,7 +96,9 @@ pub(super) fn watch_record_visible(record: &gremlins::log_record::LogRecord) -> 
         | EventKind::OperatorMessage { .. }
         | EventKind::Error { .. }
         | EventKind::SystemWarning { .. } => true,
-        EventKind::TaskFinished { .. }
+        EventKind::BackgroundStarted { .. }
+        | EventKind::BackgroundExited { .. }
+        | EventKind::TaskFinished { .. }
         | EventKind::Ended { .. }
         | EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }

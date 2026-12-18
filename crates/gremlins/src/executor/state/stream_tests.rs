@@ -1,4 +1,30 @@
+use super::contracts::STREAM_PART_SIZE;
 use super::{FileSystemStateStore, MemoryStore, StateStore};
+
+#[tokio::test]
+async fn stream_writes_publish_a_part_for_filesystem_and_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+    let memory = MemoryStore::default();
+    for store in [&filesystem as &dyn StateStore, &memory] {
+        let name = "command_logs/output.log";
+        let mut writer = store.append_stream(name).await.unwrap();
+        let mut expected = vec![b'a'; STREAM_PART_SIZE - 1];
+        writer.write(&expected).await.unwrap();
+        assert!(store
+            .read_stream(name, 0..u64::MAX)
+            .unwrap()
+            .bytes
+            .is_empty());
+
+        writer.write(b"bc").await.unwrap();
+        expected.extend_from_slice(b"bc");
+        let chunk = store.read_stream(name, 0..u64::MAX).unwrap();
+        assert_eq!(chunk.bytes, expected);
+        assert_eq!(chunk.len, expected.len() as u64);
+        writer.close().await.unwrap();
+    }
+}
 
 #[tokio::test]
 async fn stream_contract_for_filesystem_and_memory() {

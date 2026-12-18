@@ -113,6 +113,7 @@ impl Gremlin {
             stage_inputs: self.stage_inputs.clone(),
             runtime_config: self.runtime_config.clone(),
             cancel_token: self.cancel_token.clone(),
+            background_commands: None,
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: self.execution_inputs.clone(),

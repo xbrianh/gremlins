@@ -1,5 +1,4 @@
 //! Publication-boundary coverage using the directoryless backend.
-//! Included as a child of `publication_tests` so its backend stays test-private.
 use super::*;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::supervisor::{handle_resume, run_registry::RunRegistry};
@@ -49,11 +48,8 @@ fn registered_memory() -> (String, MemoryStore, Registration) {
     let state = StateData::open(&id).unwrap();
     initialize_resume_definition(state.store_ref());
     memory
-        .0
-        .lock()
-        .unwrap()
-        .blobs
-        .insert("finished".into(), b"original".to_vec());
+        .publish_blob_if_absent("finished", b"original")
+        .unwrap();
     (id, memory, registration)
 }
 
@@ -123,7 +119,7 @@ fn handle_resume_memory_invalid_profile_and_publication_failure_do_not_dispatch(
                         reopened.read_definition_revision(revision).unwrap(),
                         definition
                     );
-                    assert_eq!(memory.0.lock().unwrap().blobs["finished"], b"original");
+                    assert_eq!(memory.read_blob("finished").unwrap(), b"original");
                 }
             });
     });
@@ -144,15 +140,16 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                 ] {
                     let (id, memory, _registration) = registered_memory();
                     {
-                        let mut data = memory.0.lock().unwrap();
+                        let mut state = memory.state_tree();
                         match cursor {
                             Some(cursor) => {
-                                data.state.insert("cursor".into(), cursor);
+                                state.insert("cursor".into(), cursor);
                             }
                             None => {
-                                data.state.remove("cursor");
+                                state.remove("cursor");
                             }
                         }
+                        memory.write_state(&state).unwrap();
                     }
                     let state = StateData::open(&id).unwrap();
                     let original = state.state_tree();
@@ -177,7 +174,7 @@ fn handle_resume_memory_missing_or_corrupt_cursor_does_not_dispatch() {
                         reopened.read_definition_revision(revision).unwrap(),
                         definition
                     );
-                    assert_eq!(memory.0.lock().unwrap().blobs["finished"], b"original");
+                    assert_eq!(memory.read_blob("finished").unwrap(), b"original");
                 }
             });
     });

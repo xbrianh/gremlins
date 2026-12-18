@@ -8,10 +8,14 @@ use super::tool_specs::{
 
 /// Build the JSON-schema `parameters` object for a tool from its [`ToolSpec`].
 /// Field names, descriptions and the `required` set all come from the table;
-/// only Edit's nested `edits` item schema and Task's `kind` enum are bespoke.
-fn tool_parameters(spec: &ToolSpec) -> serde_json::Value {
+/// Edit's nested `edits` item schema and Task's `kind` enum are bespoke;
+/// Bash's background flag is advertised only with a session command table.
+fn tool_parameters(spec: &ToolSpec, background_available: bool) -> serde_json::Value {
     let mut properties = serde_json::Map::new();
     for field in spec.fields {
+        if spec.name == "Bash" && field.name == "run_in_background" && !background_available {
+            continue;
+        }
         let value = match (spec.name, field.name) {
             ("Edit", "edits") => serde_json::json!({
                 "type": "array",
@@ -72,6 +76,7 @@ pub(crate) fn tool_definitions(
     filter: Option<&[String]>,
     skills_available: bool,
     mode: super::tool_specs::ToolMode,
+    background_available: bool,
 ) -> Vec<ToolDefinition> {
     if mode == super::tool_specs::ToolMode::NoTools {
         return Vec::new();
@@ -92,7 +97,7 @@ pub(crate) fn tool_definitions(
         all.push(ToolDefinition {
             name: ToolName::new(spec.name.to_string()).expect("tool name must not be empty"),
             description,
-            parameters: tool_parameters(spec),
+            parameters: tool_parameters(spec, background_available),
             annotations: Default::default(),
         });
     }

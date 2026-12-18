@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
+use crate::clients::tools::background_commands::NoticeReceipt;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
 use crate::executor::chat_conversation;
@@ -44,6 +45,7 @@ pub(super) struct TurnRunner {
     corr_id: CorrId,
     done: Arc<watch::Sender<bool>>,
     hard: Arc<AtomicBool>,
+    notice_receipt: Option<NoticeReceipt>,
 }
 
 pub(super) struct TurnRunnerCfg {
@@ -56,6 +58,7 @@ pub(super) struct TurnRunnerCfg {
     pub corr_id: CorrId,
     pub done: Arc<watch::Sender<bool>>,
     pub hard: Arc<AtomicBool>,
+    pub notice_receipt: Option<NoticeReceipt>,
 }
 
 impl TurnRunner {
@@ -70,6 +73,7 @@ impl TurnRunner {
             corr_id: cfg.corr_id,
             done: cfg.done,
             hard: cfg.hard,
+            notice_receipt: cfg.notice_receipt,
         }
     }
 
@@ -78,13 +82,15 @@ impl TurnRunner {
     }
 
     pub(super) async fn stop_before_stage(
-        &self,
+        &mut self,
         mut gremlin: Gremlin,
         checkpoint: Box<dyn GremlinDefinition>,
     ) {
+        self.restore_notices();
         // Restore both the consumed slot and any prior interruption notice.
         gremlin.definition = checkpoint;
-        if self.hard.load(Ordering::Relaxed) {
+        let hard = self.hard.load(Ordering::Relaxed);
+        if hard {
             if let Some(chat) = gremlin
                 .definition
                 .as_any_mut()
@@ -94,15 +100,20 @@ impl TurnRunner {
             }
         }
         self.reinsert(gremlin).await;
+        let reason = if hard || self.persistent.is_cancelled() {
+            "cancelled before stage started"
+        } else {
+            "interrupted"
+        };
         self.write_event(EventKind::Ended {
-            reason: "cancelled before stage started".into(),
+            reason: reason.into(),
         })
         .await;
         self.clear_turn_and_signal().await;
     }
 
     pub(super) async fn run(
-        &self,
+        &mut self,
         stage: ExecutorStage,
         mut gremlin: Gremlin,
         invocation: StageInvocation,
@@ -174,6 +185,9 @@ impl TurnRunner {
             } => *discard_artifact,
             TurnEnd::Failed(_) => true,
         };
+        if discard {
+            self.restore_notices();
+        }
         if let Some(gremlin) = gremlin {
             if discard {
                 if let Some(turn_num) = turn_num {
@@ -266,7 +280,8 @@ impl TurnRunner {
         }
     }
 
-    pub(super) async fn abort(&self, mut gremlin: Gremlin, message: &str) {
+    pub(super) async fn abort(&mut self, mut gremlin: Gremlin, message: &str) {
+        self.restore_notices();
         gremlin.discard_prepared_interactive_session();
         let message = match gremlin.flush_accounting().await {
             Ok(()) => message.to_string(),
@@ -311,6 +326,14 @@ impl TurnRunner {
             .clear_current_turn(self.turn_cancel.clone())
             .await;
         let _ = self.done.send(true);
+    }
+
+    // Only roll back receipts carried by this prompt. Commands completing while
+    // the turn ran must remain eligible for their first notice next turn.
+    fn restore_notices(&mut self) {
+        if let Some(receipt) = self.notice_receipt.take() {
+            receipt.restore();
+        }
     }
 
     async fn restore_run_cancel(&self) {

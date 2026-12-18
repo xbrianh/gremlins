@@ -695,6 +695,11 @@ impl TranscriptWidget {
         self.response.reset();
     }
 
+    /// Label a completion wake without consuming an operator draft.
+    pub fn submit_wake(&mut self) {
+        self.submit_prompt("background commands finished".into());
+    }
+
     /// Append streaming response text.
     pub fn push_response(&mut self, text: &str) {
         self.invalidate_desired_cache();

@@ -322,6 +322,7 @@ pub struct Gremlin {
     /// Supervisor-owned cancel token. When set, the run loop passes it to the
     /// backend so `gremlins stop` cancels in-flight agent loops.
     pub(crate) cancel_token: Option<Arc<CancelToken>>,
+    pub(crate) background_commands: Option<crate::clients::tools::BackgroundCommands>,
     /// Installed by the supervisor for this run only (never inherited by forks).
     pub(crate) interactive_sessions: Option<InteractiveSessionFactory>,
     pub(crate) is_daemon_run: bool,
@@ -688,6 +689,7 @@ impl Gremlin {
             stage_inputs,
             runtime_config,
             cancel_token: None,
+            background_commands: None,
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),

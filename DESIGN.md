@@ -384,14 +384,94 @@ committed immutable revision rather than the editable `definition.json` file.
 
 Append-only command logs use `StateStore::append_stream(name).await`, which
 returns an owned `StreamWriter`, rather than a synchronous blob writer.
-`write` buffers bytes; `flush` publishes them for `read_stream(name, start..end)`
+`write` may buffer bytes; once a writer holds at least one part (1 MiB) of
+unflushed bytes, it flushes them before returning. Flushing early only makes
+bytes visible sooner. `flush` publishes them for `read_stream(name, start..end)`
 byte-range reads, and `close` flushes and releases the writer. Dropping a writer
 keeps flushed bytes and releases the stream after any in-progress flush ends.
 A stream only grows and has one live writer; reopening continues at its end.
+
+Bash command output is stored in `command_logs/bash-<id>.log` in the run's
+main store, separate from stage checkouts and registered pipeline artifacts.
+A random ID is allocated and the stream opened before spawning. Stdout and
+stderr share one pipe, preserving write order; the tool-owned pump persists
+bytes and emits live lines, flushing whenever the pipe is drained. Storage
+failures do not stop pipe draining and are reported as incomplete output.
+Without background ownership, timeout kills the process group, reaps the shell,
+and saves the bytes already
+queued without waiting for an escaped descendant to close the pipe. Cancelling
+a foreground tool drops its writer and kills its process group; no writer task is detached.
+Results are read back from the stream. Oversized output gets a total-size line,
+a capped head/tail preview, and a `bash://<id>` reference to the full output.
+Without a background table, timeout results retain `[timeout]` and the output so far. Streams remain readable
+through later chat turns and nested tasks for the rest of the run. Read and Grep recognize this
+reference before filesystem resolution or sandbox containment, and use the
+runtime's optional `CommandStreams` handle for a synchronous `0..u64::MAX`
+read on the blocking pool. IDs are opaque and validated; missing, invalid, or
+unavailable IDs return errors naming the ID, never a filesystem fallback.
+Read preserves numbered lines, offset/limit pagination, and continuation
+hints. Grep preserves context windows and match limits, using the literal
+`bash://<id>` as the result path. Ordinary file paths retain both sandbox
+checks.
 Reads block and return the requested visible bytes plus the full visible length;
 a missing stream is a NotFound I/O error, and a range beyond EOF is empty.
 Filesystem writers hold a nonblocking exclusive flock on the actual log file,
 and every append is tracked by the store's blocking-writer drain.
+
+Session chat installs an optional shared `BackgroundCommands` table on the
+gremlin, backend parameters, runtime, and run handle. Headless and nested
+Task runtimes have no table; nested tasks retain command-output reads but
+clear background ownership. `tool_definitions` advertises Bash's optional
+boolean `run_in_background` only when the runtime has that table. Setting it
+returns immediately with `[running in background]`, the stream URI and process
+group ID. The operator can stop the group with `/bg stop <id>`; the agent can
+use `kill -- -<pgid>`.
+A chat command that reaches its foreground timeout is handed to the table
+rather than killed. `RunningCommand` keeps the same persistent pump and
+stream across handoff; background output is stored without emitting live tool
+lines into a completed turn. Read and Grep can inspect the current visible
+output with `bash://<id>` while the command runs.
+
+The session-only `background` op accepts `action: "list"`, `"output"`, or
+`"stop"`. Output and stop require `id`, a full command ID or unique prefix,
+not a `bash://` URI. The owning session selects its current chat table; a
+request-supplied `run_id` grants no authority. List returns `commands` rows
+with `id`, `command`, `state` (`running`, `exit N`, `killed`, or `stopped`), and
+numeric `duration_secs` (elapsed while running, fixed after completion).
+Output returns `output`; stop returns `message`. Replies carry the captured
+chat `run_id`, including an empty list before the first command.
+
+`BackgroundStarted` and `BackgroundExited` are run-level, turnless bus events,
+not output for the invocation that launched the command. They describe start
+metadata or final state/duration; they do not wake the model. The TUI exposes
+`/bg` (list), `/bg <id>` (output), and `/bg stop <id>` (stop), always for session
+chat, regardless of selection. Its running-command count comes only from an
+authoritative list, not event arithmetic. Startup, lifecycle events, display
+gaps/reconnect, and clear/replacement trigger list refreshes. Clear resets the
+count; retired-run events and replies are ignored. Superseded list replies
+cannot update the count, but explicit `/bg` replies for the current run still
+print. Notices and command results belong to the session-chat transcript
+without changing turn ownership.
+
+At each new chat prompt, running IDs and unreported finished IDs are prepended
+to the prompt. Finished notices are delivered once, with receipts restored if
+the carrying turn is discarded. The TUI coalesces current-run completion events
+(other than operator-stopped commands) into a due wake. Once session chat is idle
+and not being replaced, it submits `chat` with `wake: true` instead of `text`,
+using the same turn reservation and request enrichment as operator messages.
+The daemon runs a turn with the preamble and notice block, without operator text.
+If no finished notice is pending, it replies `{"type":"ok","started":false}`
+without emitting turn events; the TUI removes its tentative turn and prompt.
+An interrupted turn holds automatic wakes until the operator's next message,
+which clears the hold and due flag and carries notices normally. `/clear` resets
+both flags. Only completion events make a wake due: there is no polling or retry,
+and wakes neither change the selected conversation nor consume composer drafts.
+Normal turn completion and turn interruption preserve table-owned commands.
+Session discard/replacement or run stop terminates them: unwind the active
+producer, signal all command groups before awaiting any pump, join pumps,
+flush accounting, drain store writers, close the run log, then publish terminal
+state and the finished marker. A discarded chat never hands commands to its
+replacement.
 
 Exec, bootstrap, fork, clean, and parallel join commands retain their
 `command_logs/` names and treat failure to open a log as nonfatal.

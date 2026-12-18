@@ -409,7 +409,7 @@ async fn delegated_run(
             "delegate",
             None,
             &runtime,
-            &tools::tool_definitions(None, false, ToolMode::Full),
+            &tools::tool_definitions(None, false, ToolMode::Full, false),
             &cancel,
             &loop_opts(None),
             "[plan]",

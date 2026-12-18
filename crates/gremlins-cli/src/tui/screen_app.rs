@@ -87,6 +87,7 @@ pub(super) fn render_context<'a>(app: &'a App, gremlin_count: &'a str) -> Render
         cursor: app.input_cursor,
         following_log: None,
         gremlin_count,
+        background_count: app.background.count(),
         has_running_runs: app.active_runs.values().any(|run| run.status == "running"),
         project_name: app.project_name_str(),
         chat_model: app.chat_model.as_deref(),

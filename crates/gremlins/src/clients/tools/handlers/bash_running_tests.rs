@@ -1,0 +1,171 @@
+use super::*;
+use crate::clients::conversation::ConversationStub;
+use crate::clients::tools::background_commands::BackgroundCommands;
+use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
+use crate::clients::tools::runtime::SandboxMode;
+use crate::events::{CorrId, EventContext, EventRoute};
+use crate::executor::state::memory_store::MemoryStore;
+use std::sync::Arc;
+
+fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
+    AgentLoopRuntime {
+        route: EventRoute::new(
+            CorrId::new().with_run("bash-running-test"),
+            EventContext::default(),
+        ),
+        cwd: Some(std::env::temp_dir()),
+        command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+        background_commands,
+        extra_env: None,
+        base_env: None,
+        sandbox: SandboxMode::AllowAll,
+        allowed_tools: None,
+        task_fn: None,
+        turn: 0,
+        id_prefix: String::new(),
+        event_payload_id: String::new(),
+        discovered_skills: None,
+        path_context: Default::default(),
+    }
+}
+
+const GATED_COMMAND: &str =
+    "printf 'before\\n'; while [ ! -f release ]; do sleep 0.01; done; printf 'after\\n'";
+
+fn stream_uri(output: &str) -> &str {
+    output
+        .lines()
+        .find(|line| line.starts_with("bash://"))
+        .expect("Bash should return a stream URI")
+}
+
+async fn read_stream(ctx: &AgentLoopRuntime, uri: &str) -> String {
+    invoke(
+        "read-output",
+        "Read",
+        ctx,
+        &serde_json::json!({"file_path": uri}).to_string(),
+    )
+    .await
+}
+
+async fn wait_for_output(ctx: &AgentLoopRuntime, uri: &str, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if read_stream(ctx, uri).await == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected command output should become readable");
+}
+
+#[tokio::test]
+async fn background_survives_dropping_turn_future() {
+    let dir = tempfile::tempdir().unwrap();
+    let commands = BackgroundCommands::for_run("bash-running-test");
+    let mut ctx = runtime(Some(commands.clone()));
+    ctx.cwd = Some(dir.path().to_path_buf());
+    let turn_ctx = ctx.clone();
+    let (sender, receiver) = oneshot::channel();
+    let mut turn = Box::pin(async move {
+        let conv = ConversationStub::new("");
+        let result = invoke_with_conversation(
+            "turn-bash",
+            "Bash",
+            &turn_ctx,
+            &serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string(),
+            &conv,
+        )
+        .await;
+        assert!(result.output.starts_with("[running in background]\n"));
+        assert_eq!(result.exit_code, None);
+        sender.send(result.output).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = receiver => result.unwrap(),
+            _ = &mut turn => panic!("turn should remain pending"),
+        }
+    })
+    .await
+    .expect("turn should hand off the command");
+    let uri = stream_uri(&output);
+    wait_for_output(&ctx, uri, "1|before\n").await;
+    drop(turn);
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    wait_for_output(&ctx, uri, "1|before\n2|after\n").await;
+    commands.stop_all().await;
+}
+
+#[tokio::test]
+async fn background_output_is_readable_after_pipe_closure_before_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let commands = BackgroundCommands::for_run("bash-running-test");
+    let mut ctx = runtime(Some(commands.clone()));
+    ctx.cwd = Some(dir.path().to_path_buf());
+    ctx.command_streams = Some(CommandStreams::new(Arc::new(
+        crate::executor::state::FileSystemStateStore::from_path(dir.path().join("store")),
+    )));
+    let (output, code) = bash_invoke(
+        &ctx,
+        &serde_json::json!({
+            "command": "printf 'marker\\n'; exec 1>&- 2>&-; while [ ! -f release ]; do sleep 0.01; done",
+            "run_in_background": true,
+        })
+        .to_string(),
+        "closed-output",
+    )
+    .await;
+    assert_eq!(code, None);
+    let uri = stream_uri(&output);
+    wait_for_output(&ctx, uri, "1|marker\n").await;
+    assert_eq!(commands.list()[0]["state"], "running");
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    commands.stop_all().await;
+    assert_eq!(read_stream(&ctx, uri).await, "1|marker\n");
+}
+
+#[tokio::test]
+async fn explicit_background_metadata_honors_five_byte_budget() {
+    let mut env = crate::test_support::EnvGuard::lock();
+    env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
+    let commands = BackgroundCommands::for_run("bash-running-test");
+    let ctx = runtime(Some(commands.clone()));
+    let (output, code) = bash_invoke(
+        &ctx,
+        r#"{"command":"sleep 10","run_in_background":true}"#,
+        "tiny-cap",
+    )
+    .await;
+    assert!(output.len() <= 5, "{output:?}");
+    assert_eq!(code, None);
+    commands.stop_all().await;
+}
+
+#[tokio::test]
+async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let commands = BackgroundCommands::for_run("bash-running-test");
+    let mut ctx = runtime(Some(commands.clone()));
+    ctx.cwd = Some(dir.path().to_path_buf());
+    let conv = ConversationStub::new("");
+    let args = serde_json::json!({"command": GATED_COMMAND, "timeout": 1}).to_string();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        invoke_with_conversation("chat-timeout", "Bash", &ctx, &args, &conv),
+    )
+    .await
+    .expect("chat timeout should hand off without waiting for release");
+    assert!(result.output.starts_with("[still running in background]\n"));
+    assert!(result.output.ends_with("]\nbefore\n"), "{}", result.output);
+    assert_eq!(result.exit_code, None);
+    let uri = stream_uri(&result.output);
+    assert_eq!(read_stream(&ctx, uri).await, "1|before\n");
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    wait_for_output(&ctx, uri, "1|before\n2|after\n").await;
+    commands.stop_all().await;
+}

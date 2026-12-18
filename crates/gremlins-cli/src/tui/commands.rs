@@ -29,6 +29,8 @@ pub enum CommandResult {
     ActivateSkill(String),
     /// List discovered skills grouped by source.
     ListSkills,
+    /// Manage Bash background jobs in the current chat session.
+    Background { action: String, id: Option<String> },
 }
 
 /// Parse `input` (minus the leading `/`) and dispatch.
@@ -56,6 +58,24 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
         "quit" => Some(CommandResult::Quit),
         "help" => Some(CommandResult::Lines(help_text())),
         "ls" => Some(CommandResult::StoreQuery(StoreQuery::List)),
+        "bg" => Some(match args.as_slice() {
+            [] => CommandResult::Background {
+                action: "list".to_string(),
+                id: None,
+            },
+            [id] if !id.trim().is_empty() && *id != "stop" => CommandResult::Background {
+                action: "output".to_string(),
+                id: Some((*id).to_string()),
+            },
+            ["stop", id] if !id.trim().is_empty() => CommandResult::Background {
+                action: "stop".to_string(),
+                id: Some((*id).to_string()),
+            },
+            _ => CommandResult::Lines(vec![
+                "> /bg".to_string(),
+                "usage: /bg | /bg <id> | /bg stop <id>".to_string(),
+            ]),
+        }),
         "launch" => {
             let definition = args.first().copied().unwrap_or("");
             if definition.is_empty() {
@@ -295,6 +315,9 @@ fn help_text() -> Vec<String> {
         "  /skill <name>    — activate a skill for the chat session".to_string(),
         "  /compact         — compact conversation history to reduce context usage".to_string(),
         "  /chat            — chat is always active (type directly)".to_string(),
+        "  /bg              — list this session's background commands".to_string(),
+        "  /bg <id>         — show captured output (full ID or unique prefix)".to_string(),
+        "  /bg stop <id>    — stop a background command".to_string(),
         "selected conversation:".to_string(),
         "  Watch Enter is the only selection path; it observes a concrete invocation without pausing.".to_string(),
         "  Bus selection does not pause or open input; an exact agent invocation enables the composer.".to_string(),
@@ -353,6 +376,25 @@ mod tests {
     }
 
     #[test]
+    fn background_dispatches_only_planned_forms() {
+        assert!(matches!(
+            dispatch("/bg"),
+            Some(CommandResult::Background { action, id: None }) if action == "list"
+        ));
+        for (input, action) in [("/bg abc-12", "output"), ("/bg stop abc-12", "stop")] {
+            assert!(matches!(
+                dispatch(input),
+                Some(CommandResult::Background { action: actual, id: Some(id) })
+                    if actual == action && id == "abc-12"
+            ));
+        }
+        assert!(!matches!(
+            dispatch("/bg stop"),
+            Some(CommandResult::Background { .. })
+        ));
+    }
+
+    #[test]
     fn ls_builds_local_store_query() {
         assert!(matches!(
             dispatch("/ls"),
@@ -391,6 +433,7 @@ mod tests {
             "/launch",
             "/info",
             "/artifact",
+            "/bg",
             "/stop",
             "/resume",
             "/log",

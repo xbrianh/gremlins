@@ -44,6 +44,7 @@ use crate::executor::stage_boundary::{stage_path, StageInvocation};
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
+use super::super::prompt_msg::WakeDecision;
 use super::super::run_registry::RunRegistry;
 use super::super::session_task::SessionTaskHandle;
 use super::payload::PromptMsg;
@@ -180,6 +181,7 @@ async fn chat_gremlin_task(
     while let Some(prompt) = prompt_rx.recv().await {
         publish_unstarted_end(&id, prompt.turn.as_deref());
     }
+    // Task cancellation also supports redrive; retirement belongs to the caller.
     finished.store(true, Ordering::Relaxed);
     log::debug!("chat gremlin task {id} exiting");
 }
@@ -213,6 +215,7 @@ async fn run_turn(
     prompt: PromptMsg,
 ) {
     let PromptMsg {
+        wake_decision,
         mut text,
         context,
         turn,
@@ -226,14 +229,48 @@ async fn run_turn(
         ..
     } = prompt;
 
-    // Take the gremlin out of the session. If it was removed underneath us
-    // (a control-side `stop`), there is nothing to run — but a turn was already
-    // acknowledged as streaming, so emit a terminal event for the TUI.
+    let wake = wake_decision.is_some();
+
+    // A control-side stop can remove the gremlin before the queued prompt runs.
+    // Emit a terminal event even if a wake has not yet been acknowledged.
     let Some(mut gremlin) = session_task.take_gremlin(id).await else {
         log::debug!("chat turn {id}: gremlin gone, skipping turn");
-        publish_unstarted_end(id, turn.as_deref());
+        if wake {
+            emit_corr_event(
+                &turn_corr(id, turn.as_deref()),
+                EventKind::Error {
+                    message: "chat gremlin gone before turn started".into(),
+                    turn: turn.clone(),
+                },
+            );
+        } else {
+            publish_unstarted_end(id, turn.as_deref());
+        }
         return;
     };
+
+    let (background_notices, notice_receipt) = gremlin
+        .background_commands
+        .as_ref()
+        .map(|commands| commands.notices())
+        .unwrap_or_default();
+    if wake && notice_receipt.is_none() {
+        session_task.reinsert_gremlin(id, gremlin).await;
+        if let Some(decision) = wake_decision {
+            let _ = decision.send(WakeDecision::Empty);
+        }
+        return;
+    }
+
+    if let Some(decision) = wake_decision {
+        let (release, released) = tokio::sync::oneshot::channel();
+        match decision.send(WakeDecision::Admitted(release)) {
+            Ok(()) => {
+                let _ = released.await;
+            }
+            Err(returned_decision) => drop(returned_decision),
+        }
+    }
 
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
@@ -244,11 +281,19 @@ async fn run_turn(
     let active_skills = session_task.get_combined_skills().await.unwrap_or_default();
     let (trusted_section, unresolved_skills) =
         crate::skills::build_system_prompt_section(all_skills.as_slice(), &active_skills);
-    let dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
+    let mut dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
         &context,
         &trusted_section,
     );
-    if !dynamic_preamble.is_empty() {
+    if !background_notices.is_empty() {
+        if !dynamic_preamble.is_empty() {
+            dynamic_preamble.push('\n');
+        }
+        dynamic_preamble.push_str(&background_notices);
+    }
+    if wake {
+        text = dynamic_preamble;
+    } else if !dynamic_preamble.is_empty() {
         text = format!("{dynamic_preamble}\n---\n{text}");
     }
 
@@ -291,6 +336,7 @@ async fn run_turn(
         corr_id,
         done: done_tx,
         hard: hard.clone(),
+        notice_receipt,
     });
 
     // Rebuild the parsed model handle for the reused gremlin so a `/model`
@@ -435,6 +481,7 @@ pub(crate) async fn handle_cancel_chat(
     request: &Value,
     writer: &SharedWriter,
     session_task: &SessionTaskHandle,
+    registry: &Arc<RunRegistry>,
 ) {
     let turn = request
         .get("turn")
@@ -455,6 +502,7 @@ pub(crate) async fn handle_cancel_chat(
                 let _ = session_task.cancel_turn(Some(&handle.id)).await;
             }
             handle.cancel.cancel();
+            let _ = registry.stop_run(&handle.id).await;
         }
         let _ = writer
             .write_json_line(&ok_response(serde_json::json!({})))
@@ -527,6 +575,50 @@ mod tests {
                 .with_turn(1),
             EventKind::ModelCallUsage { usage },
         );
+    }
+
+    #[tokio::test]
+    async fn permanent_cancel_retires_run() {
+        let _sandbox = crate::test_support::Sandbox::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::create_chat_gremlin(
+            "chat-permanent-cancel",
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = crate::executor::supervisor::session_task::spawn_session_task(
+            tmp.path().to_path_buf(),
+            "sess-permanent-cancel".into(),
+            registry.clone(),
+            None,
+        );
+        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+            .await
+            .unwrap();
+        let (_client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (_, write) = server.into_split();
+        let writer = SharedWriter::new(write);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_cancel_chat(
+                &serde_json::json!({"mode": "permanent"}),
+                &writer,
+                &session,
+                &registry,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!registry.contains_run(&handle.id).await);
+        assert!(session.get_chat_handle().await.is_none());
+        session.teardown(true).await;
     }
 
     #[tokio::test]

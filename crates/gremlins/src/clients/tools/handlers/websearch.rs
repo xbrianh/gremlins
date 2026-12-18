@@ -9,7 +9,9 @@ use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome};
 use crate::clients::tools::util::{parse_args, req_str};
 
-use super::bash::{apply_env_to_command, emit_live_lines, LineScanner, ProcessGroupGuard};
+use crate::clients::tools::running_command::{
+    apply_env_to_command, emit_live_lines, LineScanner, ProcessGroupGuard,
+};
 
 const WEBSEARCH_TIMEOUT_SECS: u64 = 30;
 

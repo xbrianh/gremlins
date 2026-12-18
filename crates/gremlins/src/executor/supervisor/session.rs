@@ -297,10 +297,11 @@ pub(crate) async fn handle_session_op(
         }
         "chat_model" => handle_chat_model(request, session_task).await,
         "cancel_chat" => {
-            handle_cancel_chat(request, writer, session_task).await;
+            handle_cancel_chat(request, writer, session_task, registry).await;
             return;
         }
         "compact" => handle_compact(request, session_task).await,
+        "background" => handle_session_background(request, registry, session_task).await,
         "stop" => handle_session_stop(request, registry, session_task).await,
         // Keep the definition read's existing reply path explicit; unlike chat,
         // it is a single reply, not a self-writing handler.
@@ -316,6 +317,68 @@ pub(crate) async fn handle_session_op(
         _ => error_response(&format!("unknown session op: {op:?}")),
     };
     let _ = writer.write_json_line(&response).await;
+}
+
+async fn handle_session_background(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    session_task: &SessionTaskHandle,
+) -> Value {
+    // Capture identity once: replacement may retire this table while
+    // output/stop is in flight. Never trust a request-supplied run ID.
+    let handle = session_task.get_chat_handle().await;
+    let run_id = match &handle {
+        Some(handle) => Some(handle.id.clone()),
+        None => session_task.get_chat_run_id().await,
+    };
+    let mut response = handle_session_background_action(
+        request,
+        registry,
+        handle.as_ref().map(|handle| handle.id.as_str()),
+    )
+    .await;
+    response["run_id"] = serde_json::json!(run_id);
+    response
+}
+
+async fn handle_session_background_action(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    run_id: Option<&str>,
+) -> Value {
+    let action = request.get("action").and_then(Value::as_str).unwrap_or("");
+    if !matches!(action, "list" | "output" | "stop") {
+        return error_response("background action must be list, output, or stop");
+    }
+    let id = request.get("id").and_then(Value::as_str).unwrap_or("");
+    if action != "list" && id.is_empty() {
+        return error_response("background output and stop require a command ID");
+    }
+
+    // Never accept a request-supplied run id as authority over a command table.
+    let commands = match run_id {
+        Some(run_id) => registry.get_run_background_commands(run_id).await,
+        None => None,
+    };
+    if action == "list" {
+        return ok_response(serde_json::json!({
+            "commands": commands.map(|commands| commands.list()).unwrap_or_default()
+        }));
+    }
+    let Some(commands) = commands else {
+        return error_response(&format!("unknown command: {id}"));
+    };
+    match action {
+        "output" => match commands.output(id).await {
+            Ok(output) => ok_response(serde_json::json!({"output": output})),
+            Err(error) => error_response(&error),
+        },
+        "stop" => match commands.stop(id).await {
+            Ok(message) => ok_response(serde_json::json!({"message": message})),
+            Err(error) => error_response(&error),
+        },
+        _ => unreachable!(),
+    }
 }
 
 async fn handle_session_aux_owned(
@@ -404,6 +467,10 @@ pub(crate) fn verify_session_id(request: &Value, expected: &str) -> Result<(), V
         None => Err(error_response("missing 'session_id' field")),
     }
 }
+
+#[cfg(test)]
+#[path = "session_bash_tests.rs"]
+mod background_tests;
 
 #[cfg(test)]
 mod response_boundary_tests {

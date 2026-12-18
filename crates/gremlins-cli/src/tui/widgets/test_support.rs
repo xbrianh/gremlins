@@ -19,6 +19,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
         cursor,
         following_log: None,
         gremlin_count: "0",
+        background_count: 0,
         has_running_runs: false,
         project_name: "",
         chat_model: None,

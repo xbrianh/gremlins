@@ -87,6 +87,7 @@ impl Gremlin {
             stage_inputs: stage_inputs.clone(),
             runtime_config,
             cancel_token: None,
+            background_commands: None,
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
