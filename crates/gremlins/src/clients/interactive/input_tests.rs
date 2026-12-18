@@ -35,8 +35,8 @@ fn receive(session: &mut InteractiveSession) -> crate::clients::execution_input:
 #[test]
 fn cross_factory_handles_route_by_exact_identity() {
     let registry = InputRegistry::default();
-    let (mut factory_a, handle_a) = InteractiveSessionFactory::for_pipeline();
-    let (mut factory_b, handle_b) = InteractiveSessionFactory::for_pipeline();
+    let (mut factory_a, handle_a) = InteractiveSessionFactory::new();
+    let (mut factory_b, handle_b) = InteractiveSessionFactory::new();
     handle_a.set_input_registry(registry.clone());
     handle_b.set_input_registry(registry.clone());
     let a = identity("A", "a-1");
@@ -128,26 +128,20 @@ fn nonaccepting_binding_cases() {
 
 #[test]
 fn late_bind_after_factory_drop_never_publishes_accepting_input() {
-    for chat in [false, true] {
-        let registry = InputRegistry::default();
-        let (mut factory, handle) = if chat {
-            InteractiveSessionFactory::for_chat()
-        } else {
-            InteractiveSessionFactory::for_pipeline()
-        };
-        handle.set_input_registry(registry.clone());
-        let id = identity("A", "a-1");
-        let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
-        drop(factory);
+    let registry = InputRegistry::default();
+    let (mut factory, handle) = InteractiveSessionFactory::new();
+    handle.set_input_registry(registry.clone());
+    let id = identity("A", "a-1");
+    let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
+    drop(factory);
 
-        assert!(session.lifetime.end.is_ended());
-        session.bind_input(&registry, id.clone(), true, None);
-        assert!(handle.input_sender(&id).is_none());
-        assert!(matches!(
-            session.try_recv_input(),
-            Err(TryRecvError::Disconnected)
-        ));
-    }
+    assert!(session.lifetime.end.is_ended());
+    session.bind_input(&registry, id.clone(), true, None);
+    assert!(handle.input_sender(&id).is_none());
+    assert!(matches!(
+        session.try_recv_input(),
+        Err(TryRecvError::Disconnected)
+    ));
 }
 
 #[test]
@@ -241,7 +235,7 @@ async fn paused_next_input_ends(name: &str, drop_factory: bool) {
     use std::time::Duration;
 
     let registry = InputRegistry::default();
-    let (mut factory, _handle) = InteractiveSessionFactory::for_pipeline();
+    let (mut factory, _handle) = InteractiveSessionFactory::new();
     let mut session = bound_session(&mut factory, &registry, &identity("A", "a-1"), None);
     session.set_inbox_paused(true);
     {
@@ -280,7 +274,7 @@ async fn stream_wait_wakes_on_cancel_replacement_and_teardown() {
 
     for ending in 0..3 {
         let registry = InputRegistry::default();
-        let (mut factory, _) = InteractiveSessionFactory::for_pipeline();
+        let (mut factory, _) = InteractiveSessionFactory::new();
         let cancel = CancelToken::new();
         let session = bound_session(
             &mut factory,
@@ -338,7 +332,7 @@ fn replacement_revokes_previous_input_even_while_previous_session_is_alive() {
 
 fn pipeline() -> (InputRegistry, InteractiveSessionFactory, InteractiveHandle) {
     let registry = InputRegistry::default();
-    let (factory, handle) = InteractiveSessionFactory::for_pipeline();
+    let (factory, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(registry.clone());
     (registry, factory, handle)
 }

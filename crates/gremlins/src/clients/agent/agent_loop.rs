@@ -2128,8 +2128,10 @@ mod tests {
             .with_stage("implement")
             .with_stage_run_id("invocation-execution");
         let (_subscription, mut rx) = subscribe_run(&run);
-        let (mut sessions, _) = InteractiveSessionFactory::for_chat();
-        let current_target = sessions.next_session();
+        let (mut sessions, _) = InteractiveSessionFactory::new();
+        let current_target = sessions
+            .next_session_for_stage("current", true, None)
+            .unwrap();
         assert_ne!(
             current_target.snapshot().stage_run_id(),
             route.stage_run_id()
@@ -2167,7 +2169,9 @@ mod tests {
             saw_retry =
                 matches!(event.kind(), EventKind::LogLine { line, .. } if line.contains("retry:"));
         }
-        let successor = sessions.next_session();
+        let successor = sessions
+            .next_session_for_stage("successor", true, None)
+            .unwrap();
         assert_ne!(successor.snapshot().stage_run_id(), route.stage_run_id());
         assert_text(&advance_loop(handle, 3).await.unwrap(), "after retry");
         assert_eq!(fixture.model.requests().len(), 3);

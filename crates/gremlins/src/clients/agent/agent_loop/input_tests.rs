@@ -99,7 +99,7 @@ impl Fixture {
     fn new(run: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let registry = InputRegistry::default();
-        let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
+        let (mut factory, handle) = InteractiveSessionFactory::new();
         handle.set_input_registry(registry.clone());
         let id = ExecutionIdentity {
             run_id: run.into(),

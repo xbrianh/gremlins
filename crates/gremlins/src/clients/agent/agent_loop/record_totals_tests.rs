@@ -96,7 +96,7 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
     let run = uuid::Uuid::new_v4().to_string();
     let (_subscription, mut events) = crate::events::subscribe_run(&run);
     let registry = InputRegistry::default();
-    let (mut factory, handle) = InteractiveSessionFactory::for_pipeline();
+    let (mut factory, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(registry.clone());
     let id = ExecutionIdentity {
         run_id: run.clone(),

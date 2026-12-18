@@ -136,7 +136,7 @@ impl Drop for InteractiveSessionFactory {
 }
 
 impl InteractiveSessionFactory {
-    pub(crate) fn for_pipeline() -> (Self, InteractiveHandle) {
+    pub(crate) fn new() -> (Self, InteractiveHandle) {
         let handle = InteractiveHandle::default();
         (
             Self {
@@ -146,27 +146,6 @@ impl InteractiveSessionFactory {
             },
             handle,
         )
-    }
-
-    pub(crate) fn for_chat() -> (Self, InteractiveHandle) {
-        Self::for_pipeline()
-    }
-
-    /// Run identity is supplied separately when binding exact execution input.
-    pub(crate) fn set_run_id(&self, _id: String) {}
-
-    #[cfg(test)]
-    pub(crate) fn next_session(&mut self) -> InteractiveSession {
-        self.next_session_with_commands(true, None).unwrap()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_session_with_commands(
-        &mut self,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> Result<InteractiveSession, &'static str> {
-        Ok(self.mint(None, accepts_commands, cancel))
     }
 
     pub(crate) fn next_session_for_stage(

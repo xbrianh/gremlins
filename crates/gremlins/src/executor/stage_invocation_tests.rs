@@ -107,7 +107,7 @@ impl Fixture {
         let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
         let node = Arc::new(g.definition.next_stage().await.unwrap());
         let handle = if chat {
-            let (sessions, handle) = Sessions::for_chat();
+            let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
             g.interactive_sessions = Some(sessions);
             patch(&mut g, "kind", "chat");
@@ -132,7 +132,7 @@ impl Fixture {
         }
     }
     fn pipeline_sessions(&mut self) -> InteractiveHandle {
-        let (sessions, handle) = Sessions::for_pipeline();
+        let (sessions, handle) = Sessions::new();
         self.gremlin.as_mut().unwrap().interactive_sessions = Some(sessions);
         handle
     }
