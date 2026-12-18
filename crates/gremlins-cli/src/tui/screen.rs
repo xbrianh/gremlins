@@ -1146,7 +1146,7 @@ struct ColumnWidths {
     stage: usize,
     definition: usize,
     metrics: Vec<usize>,
-    table: usize,
+    clip_width: Option<usize>,
 }
 
 impl ColumnWidths {
@@ -1166,7 +1166,9 @@ impl ColumnWidths {
                 width.saturating_sub(unicode_width::UnicodeWidthStr::width(value.as_str()));
             line.push_str(&format!("  {}{value}", " ".repeat(padding)));
         }
-        let mut remaining = self.table;
+        let Some(mut remaining) = self.clip_width else {
+            return line;
+        };
         line.graphemes(true)
             .take_while(|glyph| {
                 let width = unicode_width::UnicodeWidthStr::width(*glyph);
@@ -1189,7 +1191,7 @@ impl ColumnWidths {
                 .iter()
                 .map(|s| unicode_width::UnicodeWidthStr::width(*s))
                 .collect(),
-            table: 0,
+            clip_width: None,
         };
         for (id, run) in runs {
             let raw_id = *id;
@@ -1218,9 +1220,9 @@ impl ColumnWidths {
 
     /// Retain the longest metric prefix that fits beside the identity minima.
     fn clamp(&mut self, max_width: usize) {
-        self.table = max_width;
         const IDENTITY_MIN: usize = 2 + 6 + 5 + 4;
         const OVERHEAD: usize = 2 + 3 * 2;
+        self.clip_width = (max_width < OVERHEAD + IDENTITY_MIN).then_some(max_width);
         while !self.metrics.is_empty()
             && OVERHEAD + IDENTITY_MIN + self.metrics.iter().map(|w| w + 2).sum::<usize>()
                 > max_width

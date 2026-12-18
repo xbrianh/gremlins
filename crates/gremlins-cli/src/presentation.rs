@@ -132,7 +132,6 @@ impl Usage {
 
     /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
     pub fn listing_cells(&self) -> [String; 7] {
-        let [_, _, _, cache, cost] = self.summary_cells(self.prompt_tokens);
         let uncached_input = self
             .prompt_tokens
             .zip(self.cached_input_tokens)
@@ -141,14 +140,15 @@ impl Usage {
             listing_tokens(uncached_input),
             listing_tokens(self.completion_tokens),
             listing_tokens(self.reasoning_tokens),
-            cache,
+            format_cache_pct(self.prompt_tokens, self.cached_input_tokens),
             listing_tokens(self.prompt_tokens),
             listing_tokens(self.turns),
-            cost,
+            format_cost_usd(self.cost_usd),
         ]
     }
 
     /// Prompt, completion, reasoning, cache ratio, cost, using the supplied cache denominator.
+    #[cfg_attr(not(test), allow(dead_code))] // Retained summary interface; listings format separately.
     pub fn summary_cells(&self, cache_prompt: Option<u64>) -> [String; 5] {
         [
             format_token_count(self.prompt_tokens),
