@@ -318,6 +318,8 @@ pub(crate) struct HomeUsageTitle {
     pub total_input: String,
 }
 
+const HOME_USAGE_SEPARATOR: &str = " · ↑";
+
 impl HomeUsageTitle {
     pub fn from_usage(usage: &Usage) -> Self {
         Self {
@@ -332,6 +334,32 @@ impl HomeUsageTitle {
             cache: format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
             total_input: compact_tokens(usage.prompt_tokens),
         }
+    }
+
+    pub fn split_title(title: &str) -> (&str, Self) {
+        let (prefix, stats) = title
+            .split_once(HOME_USAGE_SEPARATOR)
+            .unwrap_or((title, ""));
+        let field = |marker: &str| {
+            stats
+                .split(" · ")
+                .find_map(|field| field.strip_prefix(marker))
+                .unwrap_or("-")
+                .to_owned()
+        };
+        let suffix = Self {
+            input: stats
+                .split(" · ")
+                .next()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("-")
+                .to_owned(),
+            completion: field("↓"),
+            reasoning: field("∴"),
+            cache: field("Cached input % "),
+            total_input: field("Σ↑"),
+        };
+        (prefix, suffix)
     }
 }
 

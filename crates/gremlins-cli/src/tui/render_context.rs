@@ -145,8 +145,6 @@ pub struct ActiveRun {
     pub last_cached_input_tokens: Option<u64>,
 }
 
-const HOME_USAGE_SEPARATOR: &str = " · ↑";
-
 impl ActiveRun {
     /// Project HOME accounting without changing the stored turn title.
     pub fn home_usage_title(&self, title: Option<&str>) -> String {
@@ -157,9 +155,7 @@ impl ActiveRun {
         let title = title
             .filter(|title| !title.trim().is_empty())
             .unwrap_or(REASONING_PLACEHOLDER_TITLE);
-        let (prefix, stats) = title
-            .split_once(HOME_USAGE_SEPARATOR)
-            .unwrap_or((title, ""));
+        let (prefix, suffix) = HomeUsageTitle::split_title(title);
         let mut usage = HomeUsageTitle::from_usage(&Usage {
             prompt_tokens: self.prompt_tokens,
             cached_input_tokens: self.cached_input_tokens,
@@ -167,30 +163,18 @@ impl ActiveRun {
             reasoning_tokens: self.reasoning_tokens,
             ..Default::default()
         });
-        let retained = |marker: &str| {
-            stats
-                .split(" · ")
-                .find_map(|field| field.strip_prefix(marker))
-                .unwrap_or("-")
-                .to_owned()
-        };
         if self.prompt_tokens.is_none() && self.cached_input_tokens.is_none() {
-            usage.input = stats
-                .split(" · ")
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("-")
-                .to_owned();
-            usage.total_input = retained("Σ↑");
+            usage.input = suffix.input;
+            usage.total_input = suffix.total_input;
         }
         if self.prompt_tokens.is_none() || self.cached_input_tokens.is_none() {
-            usage.cache = retained("Cached input % ");
+            usage.cache = suffix.cache;
         }
         if self.completion_tokens.is_none() {
-            usage.completion = retained("↓");
+            usage.completion = suffix.completion;
         }
         if self.reasoning_tokens.is_none() {
-            usage.reasoning = retained("∴");
+            usage.reasoning = suffix.reasoning;
         }
         format!("{prefix} · {usage}")
     }
