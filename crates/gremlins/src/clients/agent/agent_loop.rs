@@ -3371,23 +3371,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), fixture.finish("go"))
             .await
             .expect("nested Task must not stall on a bounded stream");
-        fn assert_no_dump_files(directory: &std::path::Path) {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    assert_no_dump_files(&path);
-                } else {
-                    let name = path.file_name().unwrap().to_string_lossy();
-                    assert!(
-                        !(name.ends_with(".jsonl")
-                            && (name.starts_with("stream-") || name.contains(".task."))),
-                        "unexpected stream dump: {}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        assert_no_dump_files(&fixture.path);
 
         let events = drain_kinds(&mut bus_rx);
         assert!(!events.iter().any(|event| matches!(

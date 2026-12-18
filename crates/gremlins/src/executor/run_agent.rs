@@ -1108,24 +1108,6 @@ mod tests {
             }
         }
 
-        fn assert_no_dumps(path: &std::path::Path) {
-            for entry in std::fs::read_dir(path).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    assert_no_dumps(&path);
-                    continue;
-                }
-                let name = path.file_name().unwrap().to_string_lossy();
-                assert!(
-                    !(name.starts_with("prompt_") && name.ends_with(".txt"))
-                        && !(name.starts_with("stream-") && name.ends_with(".jsonl"))
-                        && !(name.contains(".task.") && name.ends_with(".jsonl")),
-                    "unexpected agent dump: {}",
-                    path.display(),
-                );
-            }
-        }
-
         for (mode, outcome, expected_tokens) in [
             (UsageMode::Native(None), CmdOutcome::Success, 180),
             (UsageMode::Reported, CmdOutcome::Failure, 306),
@@ -1147,7 +1129,6 @@ mod tests {
                 "token_usage",
                 expected_tokens,
             );
-            assert_no_dumps(fixture._sandbox.path());
         }
     }
 

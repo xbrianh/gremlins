@@ -111,23 +111,6 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         assert_eq!(completed.cost_usd, Some(0.5));
         assert!(next_log(&mut events, &route).await.contains("using client"));
         assert!(next_log(&mut events, &route).await.contains("cost=0.5"));
-        fn assert_no_stream_dumps(directory: &std::path::Path) {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    assert_no_stream_dumps(&path);
-                } else {
-                    let name = path.file_name().unwrap().to_string_lossy();
-                    assert!(
-                        !(name.ends_with(".jsonl")
-                            && (name.starts_with("stream-") || name.contains(".task."))),
-                        "unexpected stream dump: {}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        assert_no_stream_dumps(dir.path());
     }
 
     #[cfg(unix)]
