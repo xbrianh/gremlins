@@ -1,12 +1,10 @@
 MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || nproc)
 
-# sccache writes root-owned files that break subsequent builds; clear it
-# by default. /../cargo-target is not writable by the current user and
+# Default to a local target directory unless the caller supplies one.
 # /usr/local/cargo/registry/cache has root-owned .crate files, so force
-# local, writable paths. Plain `=` still lets callers override these on
-# the command line (e.g. `make test CARGO_HOME=/elsewhere`).
-RUSTC_WRAPPER =
-CARGO_TARGET_DIR = $(shell pwd)/target
+# CARGO_HOME to a writable local path. To override it on the command line,
+# use e.g. `make test CARGO_HOME=/elsewhere`.
+CARGO_TARGET_DIR ?= $(shell pwd)/target
 CARGO_HOME = $(shell pwd)/.cargo-home
 
 .PHONY: test test-rust test-drag test-cli test-bus check fmt fmt-check clippy build release autoformat test-overlay-tools
