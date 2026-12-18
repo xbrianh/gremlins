@@ -73,9 +73,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
 #[cfg(test)]
-use crate::presentation::{
-    compact_tokens, format_cache_pct, format_cost_usd, format_token_count, usage_field,
-};
+use crate::presentation::{compact_tokens, format_cache_pct, format_cost_usd, usage_field};
 use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
 use gremlins::executor::gremlin::RunListing;
 
@@ -3594,8 +3592,8 @@ mod tests {
 
     use super::{
         build_chat_request, compact_tokens, ctrl_c_should_quit, format_cache_pct, format_cost_usd,
-        format_socket_response, format_token_count, interrupt_press, screen_app, stats_title,
-        usage_field, watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
+        format_socket_response, interrupt_press, screen_app, stats_title, usage_field,
+        watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -4248,22 +4246,6 @@ mod tests {
         );
         assert_eq!(count, 1);
         assert!(window.is_some());
-    }
-
-    // ── format_token_count ──
-
-    #[test]
-    fn format_token_count_renders_int_with_thousands_separators() {
-        assert_eq!(format_token_count(Some(0)), "0");
-        assert_eq!(format_token_count(Some(999)), "999");
-        assert_eq!(format_token_count(Some(1_000)), "1,000");
-        assert_eq!(format_token_count(Some(46_884)), "46,884");
-        assert_eq!(format_token_count(Some(1_000_000)), "1,000,000");
-    }
-
-    #[test]
-    fn format_token_count_renders_dash_for_none() {
-        assert_eq!(format_token_count(None), "-");
     }
 
     // ── format_cache_pct ──

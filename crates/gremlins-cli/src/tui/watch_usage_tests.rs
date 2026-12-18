@@ -722,14 +722,14 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     let rows = rendered_usage(&f.app, 320);
     // The pinned header precedes the root; narrow names may omit the full run ID.
     let root = &rows[1];
-    let root_cells = ["1,000", "36", "26%", "5", "4"];
+    let root_cells = ["740", "36", "5", "26%", "1k", "4", "$0.2500"];
     assert!(
         root.split('◆')
             .next()
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>()
-            .windows(5)
+            .windows(7)
             .any(|cells| cells == root_cells),
         "{rows:?}"
     );
@@ -737,19 +737,19 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     assert!(
         task.split_whitespace()
             .collect::<Vec<_>>()
-            .windows(5)
-            .any(|cells| cells == ["900", "24", "20%", "3", "3"]),
+            .windows(7)
+            .any(|cells| cells == ["720", "24", "3", "20%", "900", "3", "$0.1250"]),
         "{rows:?}"
     );
 
-    // Widths lose usage columns from the right, never the inclusive input total.
+    // Widths lose usage columns from the right, never the uncached input total.
     for width in [120, 80, 60, 50, 40, 36] {
         let rows = rendered_usage(&f.app, width);
         // The side-pane marker is on the header, not on each data row.
         let tree_width = rows[0].chars().position(|ch| ch == '◆').unwrap();
         let root: String = rows[1].chars().take(tree_width).collect();
         assert!(
-            root.split_whitespace().any(|cell| cell == "1,000"),
+            root.split_whitespace().any(|cell| cell == "740"),
             "width {width}: {rows:?}"
         );
     }
