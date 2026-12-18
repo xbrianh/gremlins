@@ -27,14 +27,6 @@ impl<'a> StreamFrame<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Invocation {
-    pub run_id: String,
-    pub stage: String,
-    pub stage_type: String,
-    pub stage_run_id: String,
-}
-
 struct Identity<'a> {
     run_id: &'a str,
     stage: Option<&'a str>,
@@ -106,12 +98,10 @@ mod tests {
     }
 
     #[test]
-    fn identity_projections_preserve_their_distinct_requirements() {
+    fn stream_identity_preserves_optional_stage() {
         for (corr_id, stage) in [
             ("r:run:x:exact", None),
-            ("r:run:x:exact:y:agent", None),
             ("r:run:s:chat:x:exact", Some("chat")),
-            ("r:run:s:chat:x:exact:y:agent", Some("chat")),
         ] {
             let frame = json!({"ts": 1, "seq": 1, "corr_id": corr_id,
                 "event": {"type": "stream_chunk", "text": "hello"}});
@@ -123,13 +113,6 @@ mod tests {
                     stage.unwrap_or_default().into(),
                     "exact".into()
                 ))
-            );
-            assert_eq!(
-                watch_target_from_record(&record),
-                Some(match stage {
-                    Some(stage) => Target::invocation("run", stage, "exact"),
-                    None => Target::project(&"r:run:x:exact".parse().unwrap()).unwrap(),
-                })
             );
         }
     }

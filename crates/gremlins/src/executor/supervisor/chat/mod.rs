@@ -12,12 +12,11 @@
 //! [`RunRegistry`]. There is no shared session handle and no `RUN_MAP`
 //! lock — the session task serializes every session-scoped transition.
 
-mod payload;
 mod turn;
 mod turn_runner;
 
-pub(crate) use self::payload::PromptMsg;
 pub(crate) use super::chat_handle::ChatGremlinHandle;
+use super::prompt_msg::PromptMsg;
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;

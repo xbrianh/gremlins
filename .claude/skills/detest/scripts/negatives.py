@@ -42,20 +42,28 @@ class Counts:
     negative: int = 0
 
 
-def scan(ws: Workspace, packages: list[str]) -> dict:
+def scan(ws: Workspace, packages: list[str], selected_ids: set[str],
+         *, name_filter: bool = False) -> dict:
     dirs = [ws.packages[p] for p in packages] or list(ws.packages.values())
     sources = [s for p, s in ws.sources.items() if p in ws.test_files or ws.test_lines(p)]
     sources = [s for s in sources if any(d in s.path.parents for d in dirs)]
-    checks, counts = [], {}
+    locations = ({(fn.path, fn.line) for fn in ws.test_fns()
+                  if selected_ids.intersection(fn.ids)}
+                 if name_filter else None)
+    checks, reference_checks, counts = [], [], {}
     for src in sources:
         file_checks, file_counts = _scan_file(ws, src)
+        reference_checks += file_checks
+        if locations is not None:
+            file_checks, file_counts = _scan_file(ws, src, locations)
         checks += file_checks
         counts.update(file_counts)
-    _classify(ws, checks)
-    return {"checks": checks, "negative_only": _negative_only(ws, counts)}
+    _classify(ws, checks, reference_checks)
+    return {"checks": checks, "negative_only": _negative_only(ws, counts, selected_ids)}
 
 
-def _scan_file(ws: Workspace, src: Source) -> tuple[list[Check], dict]:
+def _scan_file(ws: Workspace, src: Source,
+               locations: set[tuple[Path, int]] | None = None) -> tuple[list[Check], dict]:
     test_lines = ws.test_lines(src.path)
     spans = _fn_spans(src)
     checks, counts = [], defaultdict(Counts)
@@ -63,6 +71,8 @@ def _scan_file(ws: Workspace, src: Source) -> tuple[list[Check], dict]:
         if src.line_of(m.start()) not in test_lines:
             continue
         fn = _innermost(spans, m.start())
+        if locations is not None and (fn is None or (src.path, fn[0]) not in locations):
+            continue
         negative, literals = _assertion(src, m, fn)
         if fn is not None:
             tally = counts[(src.path, fn[0])]
@@ -129,23 +139,26 @@ def _loop_literals(src: Source, fn, name: str) -> list[tuple[int, str]]:
     return []
 
 
-def _negative_only(ws: Workspace, counts: dict) -> list[dict]:
+def _negative_only(ws: Workspace, counts: dict,
+                   selected_ids: set[str]) -> list[dict]:
     tests = {(fn.path, fn.line): fn for fn in ws.test_fns()}
     out = []
     for (path, line), tally in sorted(counts.items()):
         fn = tests.get((path, line))
-        if fn and tally.negative and not tally.positive:
-            out.append({"path": ws.rel(path), "line": line, "name": fn.name, "ids": fn.ids,
+        ids = [i for i in fn.ids if i in selected_ids] if fn else []
+        if ids and tally.negative and not tally.positive:
+            out.append({"path": ws.rel(path), "line": line, "name": fn.name, "ids": ids,
                         "negative_assertions": tally.negative})
     return out
 
 
-def _classify(ws: Workspace, checks: list[Check]) -> None:
+def _classify(ws: Workspace, checks: list[Check],
+              reference_checks: list[Check]) -> None:
     production = _production_corpus(ws)
     inputs: dict[Path, str] = {}
     for check in checks:
         if check.path not in inputs:
-            inputs[check.path] = _input_corpus(ws, check.path, checks)
+            inputs[check.path] = _input_corpus(ws, check.path, reference_checks)
         check.kind = _kind(check.literal, inputs[check.path], production)
 
 

@@ -180,10 +180,6 @@ mod tests {
         persist_chat_conversation_turn(&store, 1, &messages)
             .await
             .unwrap();
-        assert_eq!(
-            store.content(&conversation_uri(1), None).await.unwrap(),
-            conversation_to_json(&messages, None).unwrap(),
-        );
         persist_chat_conversation_turn(&store, 1001, &messages)
             .await
             .unwrap();

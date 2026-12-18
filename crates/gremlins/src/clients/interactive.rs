@@ -153,15 +153,6 @@ impl InteractiveSessionFactory {
         stage_run_id: &str,
         accepts_commands: bool,
         cancel: Option<&CancelToken>,
-    ) -> Result<InteractiveSession, &'static str> {
-        Ok(self.mint(Some(stage_run_id), accepts_commands, cancel))
-    }
-
-    fn mint(
-        &mut self,
-        stage_run_id: Option<&str>,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
     ) -> InteractiveSession {
         self.handle.target().end_signal.signal();
         if let Some(previous) = self.current.take() {
@@ -170,11 +161,7 @@ impl InteractiveSessionFactory {
         let lifetime = Arc::new(ExecutionLifetime::default());
         let target = DebugTarget {
             nonce: self.next_nonce,
-            stage_run_id: Some(
-                stage_run_id
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("exec-{}", uuid::Uuid::new_v4())),
-            ),
+            stage_run_id: Some(stage_run_id.to_owned()),
             commands_supported: accepts_commands,
             end_signal: lifetime.end.clone(),
         };

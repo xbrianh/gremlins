@@ -193,12 +193,8 @@ pub(crate) async fn run_agent_with_client(
         .map_err(|error| stage_failed(&agent.name, error))?;
     let accepts_commands = backend.accepts_commands();
     // Input and output share the actual invocation identity.
-    let session =
+    let mut interactive =
         gremlin.next_pipeline_interactive_session(&invocation.stage_run_id, accepts_commands);
-    let mut interactive = match session {
-        Ok(session) => session,
-        Err(error) => return Err(stage_failed(&agent.name, error)),
-    };
     interactive.bind_input(
         &gremlin.execution_inputs,
         invocation.input_identity(),

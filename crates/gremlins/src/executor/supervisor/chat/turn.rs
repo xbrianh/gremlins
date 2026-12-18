@@ -44,10 +44,9 @@ use crate::executor::stage_boundary::{stage_path, StageInvocation};
 use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
-use super::super::prompt_msg::WakeDecision;
+use super::super::prompt_msg::{PromptMsg, WakeDecision};
 use super::super::run_registry::RunRegistry;
 use super::super::session_task::SessionTaskHandle;
-use super::payload::PromptMsg;
 use super::turn_runner::{TurnRunner, TurnRunnerCfg};
 use super::{ok_response, CurrentTurn};
 

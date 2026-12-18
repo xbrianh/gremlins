@@ -726,7 +726,7 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
 /// This test verifies the flag is independent of the channel state.
 #[tokio::test]
 async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
-    let (prompt_tx, prompt_rx) = mpsc::channel::<super::chat::PromptMsg>(1);
+    let (prompt_tx, prompt_rx) = mpsc::channel::<super::prompt_msg::PromptMsg>(1);
     let finished = Arc::new(AtomicBool::new(false));
     let handle = super::chat::ChatGremlinHandle {
         id: "chat-finished".to_string(),

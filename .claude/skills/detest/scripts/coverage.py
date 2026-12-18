@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -124,9 +125,12 @@ def _artifacts(ws: Workspace, cargo_json: str) -> tuple[list[TestBinary], list[s
 
 def list_tests(binary: TestBinary) -> list[str]:
     def names(*extra: str) -> set[str]:
-        out = subprocess.run([binary.executable, "--list", "--format", "terse", *extra],
-                             cwd=binary.target.manifest_dir, capture_output=True, text=True).stdout
-        return {l.removesuffix(": test") for l in out.splitlines() if l.endswith(": test")}
+        cmd = [binary.executable, "--list", "--format", "terse", *extra]
+        proc = subprocess.run(cmd, cwd=binary.target.manifest_dir, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"test listing failed for {binary.executable}: {shlex.join(cmd)} "
+                               f"(exit {proc.returncode})\nstderr:\n{proc.stderr}")
+        return {l.removesuffix(": test") for l in proc.stdout.splitlines() if l.endswith(": test")}
     return sorted(names() - names("--ignored"))
 
 
@@ -142,7 +146,7 @@ def run_one(ws: Workspace, job: Job, objects: list[str], tools: dict, timeout: i
         for raw in orphans.glob("*.profraw"):
             shutil.move(raw, work / raw.name)
     raws = sorted(work.glob("*.profraw"))
-    lines = _covered_lines(ws, job, raws, objects, tools, work) if raws else []
+    lines = _covered_lines(ws, job, raws, objects, tools, work) if raws else None
     shutil.rmtree(work, ignore_errors=True)
     return job.binary.target.test_id(job.name), {"status": status, "lines": lines}
 
@@ -187,8 +191,12 @@ def _covered_lines(ws: Workspace, job: Job, raws: list[Path], objects: list[str]
     extra = objects if len({r.name.split("-", 1)[1] for r in raws}) > 1 else []
     cmd = [tools["cov"], "export", "-format=lcov", "-skip-functions", f"-instr-profile={profile}",
            job.binary.executable, *(a for o in extra for a in ("-object", o))]
-    lcov = subprocess.run(cmd, capture_output=True, text=True).stdout
-    return sorted(_production_lines(ws, lcov))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        test_id = job.binary.target.test_id(job.name)
+        raise RuntimeError(f"coverage export failed for {test_id} (exit {proc.returncode}): "
+                           f"{shlex.join(cmd)}\nstderr:\n{proc.stderr}")
+    return sorted(_production_lines(ws, proc.stdout))
 
 
 def _production_lines(ws: Workspace, lcov: str):

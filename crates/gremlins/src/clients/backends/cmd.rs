@@ -86,7 +86,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
 "#,
         );
         let (mut factory, _handle) = InteractiveSessionFactory::new();
-        let session = factory.next_session_for_stage("cmd", false, None).unwrap();
+        let session = factory.next_session_for_stage("cmd", false, None);
         let route = CorrId::new()
             .with_run(run_id)
             .with_stage("implement")
@@ -126,7 +126,7 @@ printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","is_er
 "#,
         );
         let (mut factory, _handle) = InteractiveSessionFactory::new();
-        let session = factory.next_session_for_stage("cmd", false, None).unwrap();
+        let session = factory.next_session_for_stage("cmd", false, None);
         let mut params = RunParams::empty(CorrId::new().with_run(run_id));
         params.gremlin_id = Some(run_id.into());
 
@@ -172,7 +172,7 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 "#,
         );
         let (mut factory, _handle) = InteractiveSessionFactory::new();
-        let session = factory.next_session_for_stage("cmd", false, None).unwrap();
+        let session = factory.next_session_for_stage("cmd", false, None);
         let corr_id = CorrId::new()
             .with_run(run_id)
             .with_stage("implement")

@@ -4,15 +4,18 @@
 Runs every test in scope alone with llvm-cov instrumentation, records the production lines each
 reaches, groups tests whose coverage another test contains, and scans test code for checks that
 text is absent. Writes report.md and report.json under target/detest/<commit>/ and prints the
-report path. Coverage is cached per commit and scope.
+report path. Coverage is cached by working-tree inputs, packages, filter and timeout.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -40,10 +43,17 @@ def main() -> None:
         scope += f" /{args.filter}/"
     out = ws.root / "target" / "detest" / _revision(ws.root)
     out.mkdir(parents=True, exist_ok=True)
-    found = negatives.scan(ws, args.package)
     results = None if args.negatives_only else _coverage(ws, args, out, scope)
+    pattern = re.compile(args.filter) if args.filter else None
+    selected = set(results) if results is not None else {
+        test for fn in ws.test_fns() for test in fn.ids
+        if (not args.package or test.split('/', 1)[0] in args.package)
+        and (pattern is None or pattern.search(test.split('::', 1)[1]))
+    }
+    found = negatives.scan(ws, args.package, selected, name_filter=bool(args.filter))
+    flags = {test: flags for test, flags in derived.flags(ws).items() if test in selected}
     analysis = None if results is None else overlap.analyse(_passing(results), ws.test_details())
-    print(report.write(ws, out, scope, found, derived.flags(ws), results, analysis,
+    print(report.write(ws, out, scope, found, flags, results, analysis,
                        unused.scan(ws, args.package)))
 
 
@@ -58,29 +68,56 @@ def _args() -> argparse.Namespace:
 
 
 def _revision(root: Path) -> str:
-    """Names the content of the build inputs, so commits that change no Rust reuse coverage."""
-    def git(*cmd: str) -> str:
-        return subprocess.run(["git", *cmd], cwd=root, capture_output=True, text=True, check=True).stdout
-    inputs = ["*.rs", "*Cargo.toml", "Cargo.lock"]
-    untracked = git("ls-files", "--others", "--exclude-standard", "--", *inputs).split()
-    state = git("ls-files", "-s", "--", *inputs) + git("diff", "--", *inputs)
-    state += "".join(f"{name}\0{(root / name).read_text(errors='replace')}" for name in untracked)
-    return hashlib.sha1(state.encode()).hexdigest()[:12]
+    """Hash tracked and nonignored untracked paths and their working-tree bytes."""
+    paths = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root, capture_output=True, check=True,
+    ).stdout.split(b"\0")
+    digest = hashlib.sha256()
+
+    def frame(value: bytes) -> None:
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+
+    for name in sorted(set(paths) - {b""}):
+        frame(name)
+        path = root / os.fsdecode(name)
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            frame(b"missing")
+            continue
+        if stat.S_ISLNK(mode):
+            frame(b"symlink")
+            frame(os.fsencode(os.readlink(path)))
+        elif stat.S_ISREG(mode):
+            frame(b"executable" if mode & 0o111 else b"file")
+            frame(path.read_bytes())
+        else:
+            frame(b"directory")
+    return digest.hexdigest()[:12]
 
 
 def _coverage(ws: Workspace, args, out: Path, scope: str) -> dict:
-    cache = out / f"coverage-{hashlib.sha1(scope.encode()).hexdigest()[:8]}.json"
-    if cache.exists():
-        coverage.log(f"reusing {cache}")
-        return json.loads(cache.read_text())
-    results = coverage.collect(ws, args.package, args.filter, args.jobs, args.timeout,
-                               ws.root / "target" / "detest" / "build", out / "raw")
-    cache.write_text(json.dumps(results))
-    return results
+    identity = json.dumps({"packages": sorted(set(args.package)), "filter": args.filter,
+                           "timeout": args.timeout}, sort_keys=True).encode()
+    cache = out / f"coverage-{hashlib.sha256(identity).hexdigest()[:12]}.json"
+    shared = ws.root / "target" / "detest"
+    shared.mkdir(parents=True, exist_ok=True)
+    with (shared / "coverage.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cache.exists():
+            coverage.log(f"reusing {cache}")
+            return json.loads(cache.read_text())
+        results = coverage.collect(ws, args.package, args.filter, args.jobs, args.timeout,
+                                   shared / "build", out / "raw")
+        cache.write_text(json.dumps(results))
+        return results
 
 
 def _passing(results: dict) -> dict[str, frozenset[str]]:
-    return {t: frozenset(r["lines"]) for t, r in results.items() if r["status"] == "pass"}
+    return {t: frozenset(r["lines"]) for t, r in results.items()
+            if r["status"] == "pass" and r["lines"] is not None}
 
 
 if __name__ == "__main__":

@@ -31,11 +31,12 @@ def analyse(coverage: dict[str, frozenset[str]], tests: dict[str, dict]) -> dict
     weight = {line: math.log(len(reached) / len(tests)) for line, tests in index.items()}
     neighbours = [n for t in reached if (n := _nearest(t, reached, index, weight))]
     local = [n for t in reached if (n := _local_container(t, reached, index, weight, tests))]
+    elsewhere = [n for t in reached
+                 if (n := _local_container(t, reached, index, weight, tests, same_file=False))]
     return {
         "no_production_lines": sorted(t for t, lines in coverage.items() if not lines),
         "clusters": _clusters(local),
-        "contained_elsewhere": [n for n in neighbours if n.relation != "partial"
-                                and _elsewhere(n, tests)],
+        "contained_elsewhere": elsewhere,
         "cost_ranking": _cost_ranking(coverage, neighbours, weight, tests),
         "partial": sorted((n for n in neighbours if n.relation == "partial"),
                           key=lambda n: (-n.containment, n.test)),
@@ -48,13 +49,15 @@ def _candidates(test: str, reached, index) -> set[str]:
     return set().union(*(index[l] for l in lines if len(index[l]) == rarest)) - {test}
 
 
-def _local_container(test: str, reached, index, weight, tests) -> Neighbour | None:
+def _local_container(test: str, reached, index, weight, tests,
+                     *, same_file: bool = True) -> Neighbour | None:
     file = tests.get(test, {}).get("file")
     if file is None:
         return None
     lines = reached[test]
     candidates = [c for c in _candidates(test, reached, index)
-                  if tests.get(c, {}).get("file") == file and lines <= reached[c]]
+                  if tests.get(c, {}).get("file") is not None
+                  and (tests[c]["file"] == file) == same_file and lines <= reached[c]]
     if not candidates:
         return None
     best = max(candidates, key=lambda c: (-len(reached[c]), c))
@@ -80,11 +83,6 @@ def _neighbour(test, best, lines, other, weight, total) -> Neighbour:
     relation = "identical" if lines == other else "subset" if lines < other else "partial"
     return Neighbour(test, best, relation, round(_containment(lines, other, weight, total), 3),
                      sorted(lines - other))
-
-
-def _elsewhere(n: Neighbour, tests: dict[str, dict]) -> bool:
-    return (n.test in tests and n.neighbour in tests
-            and tests[n.test]["file"] != tests[n.neighbour]["file"])
 
 
 def _cost_ranking(coverage, neighbours, weight, tests) -> list[dict]:

@@ -107,9 +107,7 @@ impl Fixture {
             stage_run_id: "first".into(),
         };
         let cancel = CancelToken::new();
-        let mut session = factory
-            .next_session_for_stage(&id.stage_run_id, true, Some(&cancel))
-            .unwrap();
+        let mut session = factory.next_session_for_stage(&id.stage_run_id, true, Some(&cancel));
         session.bind_input(&registry, id.clone(), true, Some(&cancel));
         Self {
             dir,
@@ -268,11 +266,7 @@ async fn held_tool_cancellation_and_retirement_wake_with_queued_correction() {
                 drop(f.factory);
                 None
             }
-            _ => Some(
-                f.factory
-                    .next_session_for_stage("replacement", true, None)
-                    .unwrap(),
-            ),
+            _ => Some(f.factory.next_session_for_stage("replacement", true, None)),
         };
         assert!(matches!(
             timeout(WAIT, agent).await.unwrap().unwrap(),

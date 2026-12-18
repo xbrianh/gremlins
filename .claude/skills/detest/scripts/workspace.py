@@ -10,11 +10,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
-from rustsrc import Source, item_end, matching
+from rustsrc import Source, item_end, matching, split_top_level
 
 MOD_DECL = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+((?:r#)?\w+)\s*;")
 INLINE_MOD = re.compile(r"\bmod\s+(\w+)\s*\{")
-CFG_TEST = re.compile(r"#\[cfg\((?:(?:all|any)\(\s*)?test\b[^\]]*\]")
+CFG_TEST = re.compile(r"#\[\s*cfg\s*\(([^\]]*)\)\s*\]")
 TEST_ATTR = re.compile(r"#\[\s*(?:\w+::)*test\b[^\]]*\]")
 PATH_ATTR = re.compile(r'path\s*=\s*"')
 FN_NAME = re.compile(r"\bfn\s+(\w+)")
@@ -166,7 +166,7 @@ def _module_decls(src: Source, is_root: bool):
         chain = _inline_mod_chain(src, m.start())
         child = _resolve_child(src, m, base, chain)
         if child is not None:
-            is_test = bool(CFG_TEST.search(m.group(1))) or src.line_of(m.start(2)) in test_lines
+            is_test = src.line_of(m.start(2)) in test_lines
             yield chain + [m.group(2)], child, is_test
 
 
@@ -183,12 +183,29 @@ def _resolve_child(src: Source, m: re.Match, base: Path, chain: list[str]) -> Pa
     return None
 
 
+def _test_cfg(predicate: str) -> bool:
+    """Only an explicit top-level test requirement makes code test-only."""
+    predicate = predicate.strip()
+    if predicate == "test":
+        return True
+    call = re.fullmatch(r"all\s*\((.*)\)", predicate, re.DOTALL)
+    if call is None:
+        return False
+    opening = predicate.index("(")
+    if matching(predicate, opening) != len(predicate) - 1:
+        return False
+    args = split_top_level(predicate, opening + 1, len(predicate) - 1, (",",))
+    return any(predicate[a:b].strip() == "test" for a, b in args)
+
+
 def _test_regions(src: Source, whole_file: bool) -> set[int]:
     if whole_file:
         return set(range(1, src.line_count() + 1))
     lines: set[int] = set()
     for pattern in (CFG_TEST, TEST_ATTR):
         for m in pattern.finditer(src.masked):
+            if pattern is CFG_TEST and not _test_cfg(m.group(1)):
+                continue
             lines.update(src.lines_between(m.start(), item_end(src.masked, m.end())))
     return lines
 

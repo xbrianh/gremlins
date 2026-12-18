@@ -518,19 +518,16 @@ impl Gremlin {
         &mut self,
         stage_run_id: &str,
         accepts_commands: bool,
-    ) -> Result<InteractiveSession, String> {
-        self.interactive_sessions.as_mut().map_or_else(
-            || Ok(InteractiveSession::unattached()),
-            |sessions| {
-                sessions
-                    .next_session_for_stage(
-                        stage_run_id,
-                        accepts_commands,
-                        self.cancel_token.as_deref(),
-                    )
-                    .map_err(str::to_owned)
-            },
-        )
+    ) -> InteractiveSession {
+        self.interactive_sessions
+            .as_mut()
+            .map_or_else(InteractiveSession::unattached, |sessions| {
+                sessions.next_session_for_stage(
+                    stage_run_id,
+                    accepts_commands,
+                    self.cancel_token.as_deref(),
+                )
+            })
     }
 
     /// Reconstruct a handle from a persisted state directory, without touching

@@ -16,11 +16,14 @@ def write(ws: Workspace, out: Path, scope: str, negatives: dict, derived: dict[s
     data = {
         "scope": scope,
         "failed_alone": sorted(t for t, r in (coverage or {}).items() if r["status"] != "pass"),
+        "unmeasured_coverage": sorted(t for t, r in (coverage or {}).items()
+                                      if r["status"] == "pass" and r["lines"] is None),
         "negative_checks": [dict(asdict(c), path=ws.rel(c.path)) for c in negatives["checks"]],
         "negative_only": negatives["negative_only"],
         "derived": derived,
         "overlap": _overlap_json(overlap),
         "test_only_code": test_only_code,
+        "test_only_code_scope": "package-wide static scan; not restricted by the test-name filter",
     }
     (out / "report.json").write_text(json.dumps(data, indent=2))
     md = _markdown(data, overlap, label)
@@ -49,6 +52,7 @@ def _labeller(ws: Workspace, negatives: dict, derived: dict[str, list[str]]):
 def _markdown(data: dict, overlap: dict | None, label) -> str:
     out = [f"# detest report: {data['scope']}", ""]
     out += _failed(data["failed_alone"])
+    out += _unmeasured(data["unmeasured_coverage"])
     out += _checks(data["negative_checks"])
     out += _negative_only(data["negative_only"])
     if overlap is None:
@@ -68,6 +72,15 @@ def _failed(tests: list[str]) -> list[str]:
     if not tests:
         return []
     return ["## Did not pass when run alone (excluded from overlap)", "", *[f"- `{t}`" for t in tests], ""]
+
+
+def _unmeasured(tests: list[str]) -> list[str]:
+    if not tests:
+        return []
+    return [f"## Passed but coverage was not measured ({len(tests)})", "",
+            "No raw profiles were produced. These tests are excluded from overlap,",
+            "no-production-line findings, clusters, and cost ranking; they are not failures.",
+            "", *[f"- `{t}`" for t in tests], ""]
 
 
 def _checks(checks: list[dict]) -> list[str]:
@@ -93,6 +106,7 @@ def _no_lines(tests: list[str], label) -> list[str]:
 
 def _test_only_code(groups: dict) -> list[str]:
     out = ["## Production code only tests reach", "",
+           "Scope: package-wide static scan, not restricted by the test-name filter.", "",
            "Static name matching includes identifiers, inline format captures in all strings,",
            "and serde attribute paths. An item sharing a referenced name is missed; other",
            "macro-only references may still be listed falsely.", ""]

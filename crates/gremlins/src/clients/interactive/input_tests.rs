@@ -16,9 +16,7 @@ fn bound_session(
     id: &ExecutionIdentity,
     cancel: Option<&CancelToken>,
 ) -> InteractiveSession {
-    let mut session = factory
-        .next_session_for_stage(&id.stage_run_id, true, cancel)
-        .unwrap();
+    let mut session = factory.next_session_for_stage(&id.stage_run_id, true, cancel);
     session.bind_input(registry, id.clone(), true, cancel);
     session
 }
@@ -102,9 +100,7 @@ fn nonaccepting_binding_cases() {
             cancel.cancel();
         }
         let token = cancelled.map(|_| cancel.as_ref());
-        let mut session = factory
-            .next_session_for_stage("a-1", accepts, token)
-            .unwrap();
+        let mut session = factory.next_session_for_stage("a-1", accepts, token);
         if ended {
             session.lifetime.end();
         }
@@ -132,7 +128,7 @@ fn late_bind_after_factory_drop_never_publishes_accepting_input() {
     let (mut factory, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(registry.clone());
     let id = identity("A", "a-1");
-    let mut session = factory.next_session_for_stage("a-1", true, None).unwrap();
+    let mut session = factory.next_session_for_stage("a-1", true, None);
     drop(factory);
 
     assert!(session.lifetime.end.is_ended());
@@ -251,7 +247,7 @@ async fn paused_next_input_ends(name: &str, drop_factory: bool) {
             drop(factory);
             None
         } else {
-            Some(factory.next_session_for_stage("a-2", true, None).unwrap())
+            Some(factory.next_session_for_stage("a-2", true, None))
         };
         assert!(
             tokio::time::timeout(Duration::from_secs(1), next)
@@ -288,7 +284,7 @@ async fn stream_wait_wakes_on_cancel_replacement_and_teardown() {
         match ending {
             0 => cancel.cancel(),
             1 => {
-                let _successor = factory.next_session_for_stage("a-2", true, None).unwrap();
+                let _successor = factory.next_session_for_stage("a-2", true, None);
             }
             _ => drop(factory),
         }
