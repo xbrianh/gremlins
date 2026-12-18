@@ -89,10 +89,11 @@ pub(super) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Bash",
-        description: "Execute a shell command via `bash -c`. Stdout and stderr are combined in the order written. Exit codes are reported as `[exit N]`; commands exceeding the timeout are killed and return `[timeout]` followed by the output so far. Runs in the gremlin's working directory with no stdin. Path arguments are checked against the sandbox before execution — escapes return an error without running the command. Default timeout is 120 seconds. Large output is shown as a head and tail preview with its total size and a `bash://<id>` reference that Read and Grep accept for the rest of the run, including later chat turns.",
+        description: "Execute a shell command via `bash -c`. Stdout and stderr are combined in the order written. Exit codes are reported as `[exit N]`. In chat, `run_in_background: true` starts a command and returns at once; a chat command that reaches its timeout also keeps running in the background. Read or Grep its `bash://<id>` output while it runs. Finished commands are announced at the start of the next turn, so there is no need to poll. Use `kill -- -<pgid>` to stop a process group. Outside chat, commands exceeding the timeout are killed and return `[timeout]` followed by the output so far. Runs in the gremlin's working directory with no stdin. Path arguments are checked against the sandbox before execution — escapes return an error without running the command. Default timeout is 120 seconds. Large output is shown as a head and tail preview with its total size and a `bash://<id>` reference that Read and Grep accept for the rest of the run, including later chat turns.",
         fields: &[
             FieldSpec { name: "command", description: "Shell command to execute (run via bash -c)", ty: "string", required: true, validated: true },
             FieldSpec { name: "timeout", description: "Timeout in seconds (optional, default 120)", ty: "integer", required: false, validated: false },
+            FieldSpec { name: "run_in_background", description: "Run the command in the background with a bash://<id> reference for Read or Grep to inspect output across chat turns. Only available in session chat.", ty: "boolean", required: false, validated: true },
         ],
         skills_gated: false,
     },

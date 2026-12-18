@@ -57,6 +57,14 @@ Each `RunHandle` carries:
 - A cloneable `RunLog` handle for persisted log completion
 - An `InteractiveHandle` for observation and exact execution inbox lookup
 - The gremlin's `StateStore`
+- An optional shared `BackgroundCommands` table (session chat only)
+
+Stop cleanup first cancels/joins the active run task and chat producers, then
+stops table-owned commands. The table signals every process group before
+awaiting any pump; pumps reap, drain output, and close streams. Only then flush
+accounting, drain store writers, close the run log, and write terminal state and
+the finished marker. Session teardown and chat replacement use this same stop
+path, so old commands cannot survive into a replacement chat.
 
 The `RunLog` worker owns the lossless bus subscription and lazily opens the sole
 run log append stream for a nonempty batch. It batches queued durable appends

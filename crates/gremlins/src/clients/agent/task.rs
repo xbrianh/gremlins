@@ -22,6 +22,7 @@ fn child_runtime(
 ) -> AgentLoopRuntime {
     // The parent's prompt-specific path cache must not short-circuit child discovery.
     ctx.path_context = PathContext::default();
+    ctx.background_commands = None;
     ctx.route.context = EventContext {
         model: model.map(str::to_owned),
         task_kind: Some(kind.to_string()),
@@ -308,6 +309,46 @@ mod tests {
             max_tokens: None,
             extra: None,
             preserve_reasoning: None,
+        }
+    }
+
+    #[test]
+    fn background_schema_availability_table() {
+        let headless = depth_test_ctx();
+        let mut chat = headless.clone();
+        chat.background_commands = Some(tools::BackgroundCommands::default());
+        let child = child_runtime(chat.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
+
+        for (label, runtime, available) in [
+            ("session chat", &chat, true),
+            ("headless", &headless, false),
+            ("nested runtime", &child, false),
+        ] {
+            assert_eq!(runtime.background_commands.is_some(), available, "{label}");
+            let defs = tools::tool_definitions(
+                None,
+                false,
+                crate::clients::tools::tool_specs::ToolMode::Full,
+                runtime.background_commands.is_some(),
+            );
+            let bash = defs
+                .iter()
+                .find(|tool| tool.name.as_str() == "Bash")
+                .unwrap();
+            assert_eq!(
+                bash.parameters["properties"]
+                    .get("run_in_background")
+                    .is_some(),
+                available,
+                "{label}"
+            );
+            assert_eq!(bash.parameters["required"], serde_json::json!(["command"]));
+            if available {
+                assert_eq!(
+                    bash.parameters["properties"]["run_in_background"]["type"],
+                    "boolean"
+                );
+            }
         }
     }
 

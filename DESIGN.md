@@ -395,12 +395,13 @@ A random ID is allocated and the stream opened before spawning. Stdout and
 stderr share one pipe, preserving write order; the tool-owned pump persists
 bytes and emits live lines, flushing whenever the pipe is drained. Storage
 failures do not stop pipe draining and are reported as incomplete output.
-Timeout kills the process group, reaps the shell, and saves the bytes already
+Without background ownership, timeout kills the process group, reaps the shell,
+and saves the bytes already
 queued without waiting for an escaped descendant to close the pipe. Cancelling
-the tool drops its writer and kills its process group; no writer task is detached.
+a foreground tool drops its writer and kills its process group; no writer task is detached.
 Results are read back from the stream. Oversized output gets a total-size line,
 a capped head/tail preview, and a `bash://<id>` reference to the full output.
-Timeout results retain `[timeout]` and the output so far. Streams remain readable
+Without a background table, timeout results retain `[timeout]` and the output so far. Streams remain readable
 through later chat turns and nested tasks for the rest of the run. Read and Grep recognize this
 reference before filesystem resolution or sandbox containment, and use the
 runtime's optional `CommandStreams` handle for a synchronous `0..u64::MAX`
@@ -414,6 +415,29 @@ Reads block and return the requested visible bytes plus the full visible length;
 a missing stream is a NotFound I/O error, and a range beyond EOF is empty.
 Filesystem writers hold a nonblocking exclusive flock on the actual log file,
 and every append is tracked by the store's blocking-writer drain.
+
+Session chat installs an optional shared `BackgroundCommands` table on the
+gremlin, backend parameters, runtime, and run handle. Headless and nested
+Task runtimes have no table; nested tasks retain command-output reads but
+clear background ownership. `tool_definitions` advertises Bash's optional
+boolean `run_in_background` only when the runtime has that table. Setting it
+returns immediately with `[running in background]`, the stream URI and process
+group ID. Use `kill -- -<pgid>` to stop the group.
+A chat command that reaches its foreground timeout is handed to the table
+rather than killed. `RunningCommand` keeps the same persistent pump and
+stream across handoff; background output is stored without emitting live tool
+lines into a completed turn. Read and Grep can inspect the current visible
+output with `bash://<id>` while the command runs.
+
+At each new chat prompt, running IDs and unreported finished IDs are prepended
+to the prompt. Finished notices are delivered once, with receipts restored if
+the carrying turn is discarded. Completion does not start an unsolicited model turn.
+Normal turn completion and turn interruption preserve table-owned commands.
+Session discard/replacement or run stop terminates them: unwind the active
+producer, signal all command groups before awaiting any pump, join pumps,
+flush accounting, drain store writers, close the run log, then publish terminal
+state and the finished marker. A discarded chat never hands commands to its
+replacement.
 
 Exec, bootstrap, fork, clean, and parallel join commands retain their
 `command_logs/` names and treat failure to open a log as nonfatal.

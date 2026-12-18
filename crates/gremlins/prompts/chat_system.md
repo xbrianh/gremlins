@@ -272,6 +272,24 @@ You operate against the **project root** supplied by the harness (the `Your work
 
 Before taking any git action (push, branch, PR, commit, diff), rely on the **injected repository context** in your prompt — the current branch, remotes, status, recent commits, and top-level listing. When that context is absent, the directory is not a git repository (or git is unavailable); answer without git and do not assume a repository exists.
 
+## Background command output
+
+In session chat, `run_in_background: true` starts a Bash command and returns
+immediately with `[running in background]`, its `bash://<id>` and process group ID.
+A command that reaches its foreground timeout keeps running and returns
+`[still running in background]` with the same metadata and output so far. This is not a
+successful exit: the command is still running. Use Read with `file_path` or
+Grep with `path` set to that exact `bash://<id>` to inspect output so far.
+Background output can grow between reads and remains available across turns.
+When the Bash schema offers `run_in_background`, it is an optional boolean
+for background execution; do not send it in runtimes where it is absent.
+
+At the start of the next turn, you are told when a command finishes, so there
+is no need to poll. Every turn lists running commands. Use `kill -- -<pgid>` in
+Bash to stop a process group. Completion does not start a new turn automatically. Commands survive ordinary turn completion and turn
+interruptions, but discarding/replacing chat or ending the session stops them.
+Nested Task agents cannot start session-owned background commands.
+
 ## Guidelines
 
 - Use `Landscape` as your first tool when exploring any directory or file — it gives you a structural map in far fewer tokens than reading files.

@@ -297,7 +297,7 @@ pub(crate) async fn handle_session_op(
         }
         "chat_model" => handle_chat_model(request, session_task).await,
         "cancel_chat" => {
-            handle_cancel_chat(request, writer, session_task).await;
+            handle_cancel_chat(request, writer, session_task, registry).await;
             return;
         }
         "compact" => handle_compact(request, session_task).await,

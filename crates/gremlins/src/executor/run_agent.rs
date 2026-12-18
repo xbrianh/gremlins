@@ -483,6 +483,7 @@ pub(crate) async fn run_agent_with_client(
         allow_all: prepared.allow_all,
         task_models,
         cancel_token: gremlin.cancel_token.clone(),
+        background_commands: gremlin.background_commands.clone(),
         prepopulated_conversation,
         discovered_skills: gremlin.discovered_skills.clone(),
         extra_sandbox_roots: gremlin.extra_sandbox_roots.clone(),

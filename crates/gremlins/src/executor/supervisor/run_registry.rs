@@ -88,6 +88,7 @@ pub(crate) struct RunHandle {
     /// First launch outcome only; never transferred to a resumed attempt.
     launch_outcome: Option<oneshot::Sender<LaunchOutcome>>,
     pub cancel: Arc<CancelToken>,
+    pub background_commands: Option<crate::clients::tools::BackgroundCommands>,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub aborted: Arc<AtomicBool>,
     pub accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
@@ -457,6 +458,9 @@ impl RunRegistry {
         for producer in handle.producer_done.drain(..) {
             let _ = producer.await;
         }
+        if let Some(commands) = &handle.background_commands {
+            commands.stop_all().await;
+        }
         if let Some(collector) = handle.accounting.get() {
             if let Err(error) = collector.flush().await {
                 super::lifecycle::record_run_error(
@@ -550,6 +554,7 @@ impl RunRegistry {
             common.store,
             common.accounting,
             common.run_log,
+            common.background_commands,
             initial,
             outcome,
         )
@@ -605,6 +610,7 @@ impl RunRegistry {
                 common.store,
                 common.accounting,
                 common.run_log,
+                common.background_commands,
                 initial,
                 None,
             )
@@ -659,6 +665,7 @@ impl RunRegistry {
                 common.store,
                 common.accounting,
                 common.run_log,
+                common.background_commands,
                 RunState {
                     id: id.clone(),
                     status: "running".to_string(),
@@ -762,6 +769,7 @@ impl RunRegistry {
         store: StoreHandle,
         accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
         run_log: Option<RunLog>,
+        background_commands: Option<crate::clients::tools::BackgroundCommands>,
         initial_state: RunState,
         outcome: Option<oneshot::Sender<LaunchOutcome>>,
     ) -> watch::Receiver<RunState> {
@@ -776,6 +784,7 @@ impl RunRegistry {
             store,
             accounting,
             run_log,
+            background_commands,
             initial_state,
         );
         runs.get_mut(id).expect("registered launch").launch_outcome = outcome;
@@ -792,6 +801,7 @@ struct LaunchCommon {
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
     run_log: Option<RunLog>,
+    background_commands: Option<crate::clients::tools::BackgroundCommands>,
 }
 
 async fn close_run_log(handle: &mut RunHandle, id: &str) {
@@ -830,6 +840,7 @@ fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCo
         store,
         accounting,
         run_log: Some(run_log),
+        background_commands: gremlin.background_commands.clone(),
     }
 }
 
@@ -893,6 +904,7 @@ fn insert_run_entry_inner(
     store: StoreHandle,
     accounting: Arc<OnceLock<Arc<AccountingCollector>>>,
     run_log: Option<RunLog>,
+    background_commands: Option<crate::clients::tools::BackgroundCommands>,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
     let (state_tx, state_rx) = watch::channel(initial_state);
@@ -908,6 +920,7 @@ fn insert_run_entry_inner(
             store,
             accounting,
             producer_done: Vec::new(),
+            background_commands,
             run_log,
         },
     );

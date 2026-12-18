@@ -837,6 +837,7 @@ pub(crate) async fn run_agent_loop(
     let mut tool_ctx = AgentLoopRuntime {
         cwd: cwd.clone(),
         command_streams: ctx.params.command_streams.clone(),
+        background_commands: ctx.params.background_commands.clone(),
         extra_env,
         base_env: ctx.params.base_env.clone(),
         sandbox,
@@ -859,6 +860,7 @@ pub(crate) async fn run_agent_loop(
         opts.tool_filter,
         ctx.params.discovered_skills.is_some(),
         opts.tool_mode,
+        tool_ctx.background_commands.is_some(),
     );
 
     // Keep ordinary tool events on their existing backend context. Only the Task
@@ -983,9 +985,10 @@ pub(crate) async fn run_agent_loop_nested(
     // schema entirely; clearing `discovered_skills` is defense-in-depth at
     // the dispatch/handler layers so a sub-agent cannot emit SkillLoaded
     // attributed to the parent run.
-    let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full);
+    let tool_defs = tools::tool_definitions(tool_filter, false, ToolMode::Full, false);
     let mut nested_tool_ctx = tool_ctx.clone();
     nested_tool_ctx.discovered_skills = None;
+    nested_tool_ctx.background_commands = None;
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
@@ -1389,6 +1392,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     crate::clients::tools::AgentLoopRuntime {
         cwd: None,
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+        background_commands: None,
         extra_env: None,
         base_env: None,
         sandbox: crate::clients::tools::SandboxMode::Roots(vec![]),

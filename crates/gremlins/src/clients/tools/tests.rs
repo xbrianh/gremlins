@@ -88,6 +88,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
         ),
         cwd: Some(cwd.to_path_buf()),
         command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+        background_commands: None,
         extra_env: None,
         base_env: None,
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
@@ -1080,13 +1081,18 @@ async fn websearch_oversized_response_kept_within_cap() {
 
 #[test]
 fn tool_definitions_filter() {
-    let all = tool_definitions(None, false, ToolMode::Full);
+    let all = tool_definitions(None, false, ToolMode::Full, false);
     // Read, Landscape, Edit, Bash, Write, Grep, Glob, Done, Task = 9
     // (skills-gated: WebSearch, Mischief, LoadSkill are excluded when skills unavailable)
     assert_eq!(all.len(), 9);
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
-    let filtered = tool_definitions(Some(&["Read".into(), "Bash".into()]), false, ToolMode::Full);
+    let filtered = tool_definitions(
+        Some(&["Read".into(), "Bash".into()]),
+        false,
+        ToolMode::Full,
+        false,
+    );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     // Task and Done are always available regardless of the filter.
     // Mischief and WebSearch are skills-gated, absent from filters when skills are unavailable.
@@ -1097,7 +1103,7 @@ fn tool_definitions_filter() {
 
 #[test]
 fn task_and_done_always_available() {
-    let filtered = tool_definitions(Some(&["Read".to_string()]), false, ToolMode::Full);
+    let filtered = tool_definitions(Some(&["Read".to_string()]), false, ToolMode::Full, false);
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"Task"), "got: {names:?}");
     assert!(names.contains(&"Done"), "got: {names:?}");
@@ -1109,7 +1115,12 @@ fn task_and_done_always_available() {
 fn mischief_passes_filter_when_skills_available() {
     // Mischief and WebSearch are always available when skills are available
     // even when the default native_block filter does not list them.
-    let filtered = tool_definitions(Some(&["Read".into(), "Bash".into()]), true, ToolMode::Full);
+    let filtered = tool_definitions(
+        Some(&["Read".into(), "Bash".into()]),
+        true,
+        ToolMode::Full,
+        false,
+    );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"Mischief"), "got: {names:?}");
     assert!(names.contains(&"WebSearch"), "got: {names:?}");
@@ -1224,7 +1235,7 @@ async fn mischief_invoke_allowed_when_skills_available() {
 #[test]
 fn load_skill_in_tool_definitions_when_skills_available() {
     // With skills available, LoadSkill must be emitted in the definitions.
-    let defs = tool_definitions(None, true, ToolMode::Full);
+    let defs = tool_definitions(None, true, ToolMode::Full, false);
     assert_eq!(defs.len(), 12);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
@@ -1233,7 +1244,7 @@ fn load_skill_in_tool_definitions_when_skills_available() {
 #[test]
 fn load_skill_not_in_tool_definitions_when_skills_unavailable() {
     // When skills are unavailable, LoadSkill must be omitted entirely.
-    let defs = tool_definitions(None, false, ToolMode::Full);
+    let defs = tool_definitions(None, false, ToolMode::Full, false);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(!names.contains(&"LoadSkill"), "got: {names:?}");
 }
@@ -1242,7 +1253,12 @@ fn load_skill_not_in_tool_definitions_when_skills_unavailable() {
 fn load_skill_passes_filter_when_skills_available() {
     // restrictive filter is active — the default native_block filter
     // does not include LoadSkill, and sessions with skills must always expose it.
-    let filtered = tool_definitions(Some(&["Read".into(), "Bash".into()]), true, ToolMode::Full);
+    let filtered = tool_definitions(
+        Some(&["Read".into(), "Bash".into()]),
+        true,
+        ToolMode::Full,
+        false,
+    );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
     assert!(names.contains(&"Read"), "got: {names:?}");

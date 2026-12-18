@@ -75,10 +75,17 @@ Done's primary summary detail is truncated to 200 characters.
 - **Bash owns its pump.** Stdout and stderr share one pipe; `LineScanner`
   emits live lines while bytes go to a run-store stream opened before spawn.
   Timeouts kill the process group, reap the shell, and drain queued bytes without
-  waiting for EOF. Cancellation drops the writer and kills the group. Results
-  read stream ranges for a capped head/tail preview; storage failures are reported
-  as incomplete output while the pipe continues draining. Other handlers are straightforward single-call
-  operations.
+  waiting for EOF in runtimes without background ownership. `RunningCommand`
+  owns a persistent pump: foreground cancellation drops the writer and kills the
+  process group; it does not reap or drain the command. Session chat's optional
+  `BackgroundCommands` table takes ownership at the foreground timeout,
+  preserving the same pump and stream
+  across turns. Background output is persisted without live tool-line emission.
+  `run_in_background` is an optional boolean advertised only with a table;
+  nested Task runtimes clear the table but keep command-output reads. Results
+  read stream ranges for capped head/tail previews; storage failures are reported
+  as incomplete output while the pipe continues draining. Session discard/stop
+  signals every command before joining pumps and draining store writers.
 - **Edit is the second most complex.** Batched edits with scope
   disambiguation, chained application, divergence diagnostics, diff
   rendering, and legacy format repair. It's also the only handler with

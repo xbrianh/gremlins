@@ -180,6 +180,7 @@ async fn chat_gremlin_task(
     while let Some(prompt) = prompt_rx.recv().await {
         publish_unstarted_end(&id, prompt.turn.as_deref());
     }
+    // Task cancellation also supports redrive; retirement belongs to the caller.
     finished.store(true, Ordering::Relaxed);
     log::debug!("chat gremlin task {id} exiting");
 }
@@ -244,10 +245,21 @@ async fn run_turn(
     let active_skills = session_task.get_combined_skills().await.unwrap_or_default();
     let (trusted_section, unresolved_skills) =
         crate::skills::build_system_prompt_section(all_skills.as_slice(), &active_skills);
-    let dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
+    let (background_notices, notice_receipt) = gremlin
+        .background_commands
+        .as_ref()
+        .map(|commands| commands.notices())
+        .unwrap_or_default();
+    let mut dynamic_preamble = crate::executor::supervisor::chat_system_prompt::build_chat_preamble(
         &context,
         &trusted_section,
     );
+    if !background_notices.is_empty() {
+        if !dynamic_preamble.is_empty() {
+            dynamic_preamble.push('\n');
+        }
+        dynamic_preamble.push_str(&background_notices);
+    }
     if !dynamic_preamble.is_empty() {
         text = format!("{dynamic_preamble}\n---\n{text}");
     }
@@ -291,6 +303,7 @@ async fn run_turn(
         corr_id,
         done: done_tx,
         hard: hard.clone(),
+        notice_receipt,
     });
 
     // Rebuild the parsed model handle for the reused gremlin so a `/model`
@@ -435,6 +448,7 @@ pub(crate) async fn handle_cancel_chat(
     request: &Value,
     writer: &SharedWriter,
     session_task: &SessionTaskHandle,
+    registry: &Arc<RunRegistry>,
 ) {
     let turn = request
         .get("turn")
@@ -455,6 +469,7 @@ pub(crate) async fn handle_cancel_chat(
                 let _ = session_task.cancel_turn(Some(&handle.id)).await;
             }
             handle.cancel.cancel();
+            let _ = registry.stop_run(&handle.id).await;
         }
         let _ = writer
             .write_json_line(&ok_response(serde_json::json!({})))
@@ -527,6 +542,50 @@ mod tests {
                 .with_turn(1),
             EventKind::ModelCallUsage { usage },
         );
+    }
+
+    #[tokio::test]
+    async fn permanent_cancel_retires_run() {
+        let _sandbox = crate::test_support::Sandbox::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let model = crate::model_uri::ModelURI::parse("cmd/echo").unwrap();
+        let gremlin = super::super::create_chat_gremlin(
+            "chat-permanent-cancel",
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = crate::executor::supervisor::session_task::spawn_session_task(
+            tmp.path().to_path_buf(),
+            "sess-permanent-cancel".into(),
+            registry.clone(),
+            None,
+        );
+        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+            .await
+            .unwrap();
+        let (_client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (_, write) = server.into_split();
+        let writer = SharedWriter::new(write);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_cancel_chat(
+                &serde_json::json!({"mode": "permanent"}),
+                &writer,
+                &session,
+                &registry,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!registry.contains_run(&handle.id).await);
+        assert!(session.get_chat_handle().await.is_none());
+        session.teardown(true).await;
     }
 
     #[tokio::test]

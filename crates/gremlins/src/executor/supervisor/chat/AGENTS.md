@@ -80,6 +80,23 @@ Two cancel tokens govern a chat gremlin:
   the per-turn artifact, hard clears both. Execution teardown revokes input;
   terminal display remains on the event bus.
 
+### Background Bash commands
+
+`create_chat_gremlin` installs a shared optional `BackgroundCommands` table.
+A Bash command reaching its foreground timeout can transfer its
+`RunningCommand` to this table. The persistent pump and `bash://<id>` stream
+survive normal turns and soft/hard turn cancellation; background bytes remain
+readable through Read/Grep, without streaming tool lines into the old turn.
+Headless and nested Task runtimes have no table. Model schemas expose the
+optional boolean `run_in_background` only when background ownership is available.
+
+Before each new prompt, `run_turn` prepends running and newly finished command
+notices. Finished IDs are delivery receipts: restore notices when prompt
+setup/delivery fails, and do not generate unsolicited model turns on completion.
+Discarding/replacing chat or closing the session stops commands through registry
+cleanup: unwind active producers, signal all groups, join pumps, flush accounting,
+drain store writers, close the run log, then write terminal state/finished marker.
+
 ### Env resolution
 
 `resolve_chat_env` prefers the TUI-supplied `env` object from the request.

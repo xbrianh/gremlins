@@ -89,6 +89,179 @@ use crate::clients::protocol::CompletedRun;
 
 struct ChatScriptBackend(ScriptedModel);
 
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn background_notices_follow_chat_turn_delivery_and_discard() {
+    use crate::clients::tools::command_streams::CommandStreams;
+    use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
+    use crate::clients::tools::BackgroundCommands;
+    use crate::events::{EventContext, EventRoute};
+    use crate::executor::supervisor::{
+        prompt_msg::PromptMsg, run_registry::RunRegistry, session_task::spawn_session_task,
+    };
+
+    let sandbox = crate::test_support::Sandbox::new();
+    let suffix = crate::executor::state::token_hex(8);
+    let model = crate::model_uri::ModelURI::parse(&format!("openai/notices-{suffix}")).unwrap();
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    crate::clients::client::install_test_backend(
+        &model.to_string(),
+        Arc::new(NoticeBackend {
+            script: named_mock("notices", (0..4).map(|_| reply_turn("ok", "done"))),
+            prompts: prompts.clone(),
+        }),
+    );
+    let gremlin = super::super::create_chat_gremlin(
+        &format!("chat-notices-{suffix}"),
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+    )
+    .unwrap();
+    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let runtime = AgentLoopRuntime {
+        route: EventRoute::new(
+            CorrId::new().with_run(gremlin.id.to_string()),
+            EventContext::default(),
+        ),
+        cwd: Some(sandbox.path().to_path_buf()),
+        command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+        background_commands: Some(commands.clone()),
+        extra_env: None,
+        base_env: None,
+        sandbox: SandboxMode::AllowAll,
+        allowed_tools: None,
+        task_fn: None,
+        turn: 0,
+        id_prefix: String::new(),
+        event_payload_id: String::new(),
+        discovered_skills: None,
+        path_context: Default::default(),
+    };
+    let (output, _) = crate::clients::tools::handlers::bash::bash_invoke(
+        &runtime,
+        r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
+        "notice-command",
+    ).await;
+    assert!(output.contains("running in background"), "{output}");
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let handle = super::super::turn::spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        .await
+        .unwrap();
+
+    for index in 0..6 {
+        if index == 2 {
+            std::fs::write(sandbox.join("release"), "").unwrap();
+            let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let (_, receipt) = commands.notices();
+                    if let Some(receipt) = receipt {
+                        break receipt;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            receipt.restore();
+        }
+        // Backend setup failure discards a prompt carrying a finished receipt.
+        let turn_model = if index == 2 {
+            crate::model_uri::ModelURI::parse(&format!("unknown/notices-{suffix}")).unwrap()
+        } else {
+            model.clone()
+        };
+        let token = format!("notice-turn-{index}");
+        let (_subscription, mut events) = subscribe_run(&handle.id);
+        handle
+            .prompt_tx
+            .send(PromptMsg {
+                text: token.clone(),
+                context: String::new(),
+                turn: Some(token),
+                chat_model: turn_model,
+                task_models: None,
+                system_prompt: String::new(),
+                project_root: sandbox.path().to_path_buf(),
+                env: Default::default(),
+                requested_skills: Vec::new(),
+                all_skills: Arc::new(Vec::new()),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let crate::events::Recv::Event(event) = events.recv().await {
+                    if matches!(
+                        event.into_kind(),
+                        EventKind::Done { .. } | EventKind::Ended { .. }
+                    ) {
+                        break;
+                    }
+                }
+            }
+            while !session.is_idle_for_chat().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("chat turn must terminate");
+    }
+    let captured = prompts.lock().unwrap().clone();
+    assert_eq!(captured.len(), 5);
+    for prompt in &captured[..2] {
+        assert!(prompt.contains("[background running;"), "{prompt}");
+        assert!(!prompt.contains("background finished"));
+    }
+    assert!(captured[2].contains("[background finished: exit 7;"));
+    assert!(captured[3].contains("[background finished: exit 7;"));
+    assert!(!captured[4].contains("background finished"));
+    assert!(commands.notices().0.is_empty());
+    session.teardown(true).await;
+}
+
+struct NoticeBackend {
+    script: ScriptedModel,
+    prompts: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Backend for NoticeBackend {
+    async fn run(
+        &self,
+        params: RunParams,
+        interactive: InteractiveSession,
+    ) -> Result<CompletedRun, ClientError> {
+        self.prompts.lock().unwrap().push(params.prompt.clone());
+        // Fail after prompt preparation too: the artifact and its notice
+        // receipt must both be discarded, then delivered again next turn.
+        if params.prompt.contains("notice-turn-3") {
+            return Err(ClientError::Bail {
+                reason: "discard notice turn".into(),
+            });
+        }
+        ChatScriptBackend(self.script.clone())
+            .run(params, interactive)
+            .await
+    }
+
+    fn model(&self) -> &str {
+        "notice-test"
+    }
+
+    fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+        Some(Default::default())
+    }
+}
+
 #[async_trait::async_trait]
 impl Backend for ChatScriptBackend {
     async fn run(

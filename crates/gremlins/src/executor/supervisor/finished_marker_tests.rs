@@ -28,6 +28,53 @@ use super::{chat::create_chat_gremlin, ops::control::handle_stop, run_registry::
 struct CountingStore {
     inner: Arc<dyn StateStore + Send + Sync>,
     terminal_writes: Arc<AtomicUsize>,
+    command_probe: Option<Arc<CommandProbe>>,
+}
+
+#[derive(Debug, Default)]
+struct CommandProbe {
+    pid: AtomicUsize,
+    closing: tokio::sync::Notify,
+    release_close: tokio::sync::Notify,
+    closed: AtomicUsize,
+    drains: AtomicUsize,
+}
+
+impl CommandProbe {
+    fn assert_reaped(&self) {
+        let pid = self.pid.load(Ordering::SeqCst) as libc::pid_t;
+        assert!(pid > 0);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "command still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
+struct GatedCommandWriter {
+    inner: Box<dyn crate::executor::state::contracts::StreamWriter>,
+    probe: Arc<CommandProbe>,
+}
+
+#[async_trait::async_trait]
+impl crate::executor::state::contracts::StreamWriter for GatedCommandWriter {
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        self.inner.write(bytes).await
+    }
+    async fn flush(&mut self) -> Result<(), StateError> {
+        self.inner.flush().await
+    }
+    async fn sync(&mut self) -> Result<(), StateError> {
+        self.inner.sync().await
+    }
+    async fn close(self: Box<Self>) -> Result<(), StateError> {
+        self.probe.closing.notify_one();
+        self.probe.release_close.notified().await;
+        self.inner.close().await?;
+        self.probe.closed.store(1, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 // The state module's private delegation macro, limited to the sync form needed here.
@@ -45,7 +92,16 @@ impl StateStore for CountingStore {
         &self,
         name: &str,
     ) -> Result<Box<dyn crate::executor::state::contracts::StreamWriter>, StateError> {
-        self.inner.append_stream(name).await
+        let writer = self.inner.append_stream(name).await?;
+        if name.starts_with("command_logs/") {
+            if let Some(probe) = &self.command_probe {
+                return Ok(Box::new(GatedCommandWriter {
+                    inner: writer,
+                    probe: probe.clone(),
+                }));
+            }
+        }
+        Ok(writer)
     }
     fn read_stream(
         &self,
@@ -56,6 +112,15 @@ impl StateStore for CountingStore {
     }
 
     async fn drain_writers(&self) {
+        if let Some(probe) = &self.command_probe {
+            probe.assert_reaped();
+            assert_eq!(
+                probe.closed.load(Ordering::SeqCst),
+                1,
+                "pump not joined before drain"
+            );
+            probe.drains.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.drain_writers().await;
     }
 
@@ -239,6 +304,7 @@ async fn race(stop: bool) {
         Box::new(CountingStore {
             inner: gremlin.state.store_handle(),
             terminal_writes: terminal_writes.clone(),
+            command_probe: None,
         }),
     );
     let store = gremlin.state.store_handle();
@@ -311,4 +377,125 @@ async fn success_marker_race() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_marker_race() {
     race(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_joins_background_command_before_drain_and_finished_marker() {
+    use crate::clients::tools::{
+        command_streams::CommandStreams, handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode,
+    };
+    use crate::events::{EventContext, EventRoute};
+
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let sandbox = Sandbox::new();
+        let id = format!("background-marker-{}", crate::executor::state::token_hex(8));
+        let mut gremlin = create_chat_gremlin(
+            &id,
+            &ModelURI::parse("cmd/true").unwrap(),
+            "helpful",
+            sandbox.path(),
+            &Default::default(),
+        )
+        .unwrap();
+        let commands = gremlin.background_commands.clone().unwrap();
+        let probe = Arc::new(CommandProbe::default());
+        let terminal_writes = Arc::new(AtomicUsize::new(0));
+        let marker = gremlin.state.state_dir().join("finished");
+        gremlin.state = StateData::from_store(
+            gremlin.state.gremlin_id.clone(),
+            Box::new(CountingStore {
+                inner: gremlin.state.store_handle(),
+                terminal_writes: terminal_writes.clone(),
+                command_probe: Some(probe.clone()),
+            }),
+        );
+        let store = gremlin.state.store_handle();
+        let streams = CommandStreams::new(store.clone());
+        let runtime = AgentLoopRuntime {
+            route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
+            cwd: Some(sandbox.path().to_path_buf()),
+            command_streams: Some(streams.clone()),
+            background_commands: Some(commands.clone()),
+            extra_env: None,
+            base_env: None,
+            sandbox: SandboxMode::AllowAll,
+            allowed_tools: None,
+            task_fn: None,
+            turn: 0,
+            id_prefix: String::new(),
+            event_payload_id: String::new(),
+            discovered_skills: None,
+            path_context: Default::default(),
+        };
+        // exec preserves the printed PID, so ESRCH proves the direct child was
+        // killed AND reaped, rather than merely left as a zombie.
+        let (text, code) = bash_invoke(
+            &runtime,
+            r#"{"command":"printf '%s\\n' \"$$\"; exec sleep 300","timeout":1}"#,
+            "background-marker",
+        )
+        .await;
+        assert_eq!(code, None);
+        assert!(
+            text.starts_with("[still running in background]\nbash://"),
+            "{text}"
+        );
+        let stream_id = text
+            .split("bash://")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        let output = streams.read(stream_id, 0..u64::MAX).unwrap().bytes;
+        let pid = String::from_utf8(output.clone())
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap();
+        probe.pid.store(pid, Ordering::SeqCst);
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+
+        let accepted = Arc::new(AtomicUsize::new(0));
+        gremlin.definition = Box::new(WritingDefinition {
+            inner: gremlin.definition,
+            id: id.clone(),
+            store: store.clone(),
+            stop: true,
+            accepted: accepted.clone(),
+        });
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        registry
+            .launch_run(gremlin, "starting".into(), None, "race".into(), false)
+            .await;
+        while accepted.load(Ordering::SeqCst) < 10 {
+            tokio::task::yield_now().await;
+        }
+        let stopping = tokio::spawn({
+            let registry = registry.clone();
+            async move { handle_stop(&serde_json::json!({"id": id}), &registry).await }
+        });
+
+        // Hold the pump's final close after child.wait(). stop_run must join
+        // this pump, not just signal it or rely on dropping the command table.
+        probe.closing.notified().await;
+        probe.assert_reaped();
+        assert!(!stopping.is_finished());
+        assert!(!marker.exists());
+        assert_eq!(terminal_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.drains.load(Ordering::SeqCst), 0);
+        probe.release_close.notify_one();
+
+        assert_eq!(stopping.await.unwrap()["type"], "ok");
+        assert!(marker.exists());
+        probe.assert_reaped();
+        assert_eq!(probe.closed.load(Ordering::SeqCst), 1);
+        assert!(probe.drains.load(Ordering::SeqCst) > 0);
+        assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(streams.read(stream_id, 0..u64::MAX).unwrap().bytes, output);
+        assert!(commands.notices().0.contains("background finished: killed"));
+    })
+    .await
+    .expect("background stop did not finish");
 }
