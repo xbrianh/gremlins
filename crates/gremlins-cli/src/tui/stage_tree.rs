@@ -11,6 +11,7 @@ pub(crate) use tasks::TreeStatuses;
 use tasks::{Task, Tasks};
 pub(crate) mod view;
 
+use super::render_context::Target;
 use executions::{Execution, Executions};
 
 use gremlins::definition::r#static::StaticDefinition;
@@ -227,6 +228,31 @@ impl StageTree {
             usage_cache: view::UsageCache::default(),
             cached_row_scopes: vec![(RowKey::Root, vec![CorrId::new().with_run(run_id.as_str())])],
         }
+    }
+
+    /// Only rows identifying one conversation can be opened with Enter.
+    pub(crate) fn cursor_target(&self) -> Option<Target> {
+        let row = self.rows.iter().find(|row| row.key == self.cursor)?;
+        let (path, stage_run_id) = match &row.key {
+            RowKey::Root => return Some(Target::from_run(self.run_id.as_str())),
+            RowKey::Execution { path, stage_run_id } => (path.clone(), stage_run_id.clone()),
+            RowKey::Stage(path) => {
+                let mut attempts = self.executions.statuses().filter_map(|(key, _)| match key {
+                    RowKey::Execution {
+                        path: recorded_path,
+                        stage_run_id,
+                    } if recorded_path == *path => Some(stage_run_id),
+                    _ => None,
+                });
+                let stage_run_id = attempts.next()?;
+                if attempts.next().is_some() {
+                    return None;
+                }
+                (path.clone(), stage_run_id)
+            }
+            RowKey::Task { .. } | RowKey::Child(_) => return None,
+        };
+        Some(Target::invocation(self.run_id.as_str(), path, stage_run_id))
     }
 
     pub(crate) fn load(&mut self, definition: &StaticDefinition) {
@@ -1319,6 +1345,67 @@ mod tests {
             json!({"type": "stage_boundary", "stage": path,
             "stage_run_id": id, "stage_type": "agent", "active": active}),
         )
+    }
+
+    #[test]
+    fn watch_enter_resolves_exact_tree_conversations() {
+        use crate::tui::app::{ActiveRun, App, Target};
+
+        let mut app = App::new();
+        app.active_runs
+            .insert("run".into(), ActiveRun::new("running"));
+        app.watch_selection = Some("run".into());
+        app.watch_following = Some("run".into());
+        let mut tree = StageTree::new("run".into());
+        tree.load(&repeated_definition());
+        app.watch_tree = Some(tree);
+        for (path, id) in [("loop.work", "a"), ("loop.check", "sibling")] {
+            let start = execution_boundary(path, id, true);
+            app.observe_lifecycle_frame(&start);
+            app.watch_tree.as_mut().unwrap().observe(&start);
+        }
+        app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("loop.work".into());
+        assert_eq!(
+            app.watch_target(),
+            Some(Target::invocation("run", "loop.work", "a"))
+        );
+
+        for (id, active) in [("a", false), ("b", true)] {
+            let boundary = execution_boundary("loop.work", id, active);
+            app.observe_lifecycle_frame(&boundary);
+            app.watch_tree.as_mut().unwrap().observe(&boundary);
+        }
+        assert_eq!(app.watch_target(), None);
+        for id in ["a", "b"] {
+            app.watch_tree.as_mut().unwrap().cursor = execution_key("loop.work", id);
+            assert_eq!(
+                app.watch_target(),
+                Some(Target::invocation("run", "loop.work", id))
+            );
+        }
+
+        app.watch_selection = Some(
+            app.live_executions
+                .values()
+                .find(|execution| execution.stage_run_id == "b")
+                .unwrap()
+                .key(),
+        );
+        app.watch_tree.as_mut().unwrap().cursor = RowKey::Root;
+        assert_eq!(app.watch_target(), Some(Target::from_run("run")));
+
+        let mut history = StageTree::new("run".into());
+        history.load(&repeated_definition());
+        history.observe(&execution_boundary("loop.work", "historical", false));
+        let mut seeded = StageTree::new("run".into());
+        seeded.load(&repeated_definition());
+        seeded.seed(history.statuses());
+        seeded.cursor = RowKey::Stage("loop.work".into());
+        app.watch_tree = Some(seeded);
+        assert_eq!(
+            app.watch_target(),
+            Some(Target::invocation("run", "loop.work", "historical"))
+        );
     }
 
     #[test]

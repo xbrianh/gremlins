@@ -2533,6 +2533,7 @@ mod tests {
             live.show_runs();
             app.watch_selection = Some("run-b".into());
             app.watch_following = Some("run-b".into());
+            app.watch_tree = Some(crate::tui::stage_tree::StageTree::new("run-b".into()));
             for _ in 0..100 {
                 live.push_watch_line("B_ONLY_PREVIEW".into());
             }
