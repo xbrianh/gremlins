@@ -102,7 +102,7 @@ enum Cmds {
     },
     /// List gremlins from the state root as a plain-column table.
     #[command(
-        after_help = "Listing metrics (run totals):\n  ◷  Duration: whole-run wall time, including pauses\n  ↑  Tokens up: cache writes (cache creation input tokens only)\n  ↓  Tokens down: completion tokens\n  ∴  Reasoning: reasoning tokens\n  %  Cached input: cached input tokens / prompt tokens, rounded to a whole percent\n  Σ↑ Total tokens up: all prompt input, including cached tokens\n  ↻  Turns: total turns\n  $  Cost: total USD, to four decimal places"
+        after_help = "Listing metrics (run totals):\n  ◷  Duration: whole-run wall time, including pauses\n  ↑  Uncached input: total prompt tokens minus cached input tokens\n  ↓  Tokens down: completion tokens\n  ∴  Reasoning: reasoning tokens\n  %  Cached input: cached input tokens / prompt tokens, rounded to a whole percent\n  Σ↑ Total tokens up: all prompt input, including cached tokens\n  ↻  Turns: total turns\n  $  Cost: total USD, to four decimal places"
     )]
     Ls {
         /// Only list gremlins whose `project_root` is the current directory.
@@ -2427,7 +2427,7 @@ mod tests {
                 "token_usage": {
                     "prompt_tokens": 1000, "completion_tokens": 36,
                     "reasoning_tokens": 5, "cached_input_tokens": 260,
-                    "cache_creation_input_tokens": 17, "turns": 4
+                    "cache_creation_input_tokens": 0, "turns": 4
                 },
                 "total_cost_usd": 0.25
             })
@@ -2442,7 +2442,7 @@ mod tests {
             .unwrap();
         let row = ls_row(listing, chrono::Utc::now());
         assert_eq!(row[2], "address-2");
-        assert_eq!(&row[6..13], ["17", "36", "5", "26%", "1k", "4", "$0.2500"]);
+        assert_eq!(&row[6..13], ["740", "36", "5", "26%", "1k", "4", "$0.2500"]);
         drop(store);
     }
 

@@ -128,10 +128,14 @@ impl Usage {
         }
     }
 
-    /// Writes, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
+    /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
     pub fn listing_cells(&self) -> [String; 7] {
+        let uncached_input = self
+            .prompt_tokens
+            .zip(self.cached_input_tokens)
+            .and_then(|(prompt, cached)| prompt.checked_sub(cached));
         [
-            listing_tokens(self.cache_creation_input_tokens),
+            listing_tokens(uncached_input),
             listing_tokens(self.completion_tokens),
             listing_tokens(self.reasoning_tokens),
             format_cache_pct(self.prompt_tokens, self.cached_input_tokens),

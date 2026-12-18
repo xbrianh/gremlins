@@ -1145,7 +1145,7 @@ mod tests {
             },
         );
         sandbox.run(
-            "gr-missing-writes",
+            "gr-missing-reads",
             "done",
             "2025-04-01",
             RunUsage {
@@ -1157,7 +1157,7 @@ mod tests {
             ("gr-old", Some("2025-01-01T01:02:00Z"), Some(1.25)),
             ("gr-new", None, None),
             ("gr-zero", None, Some(0.0)),
-            ("gr-missing-writes", None, None),
+            ("gr-missing-reads", None, None),
         ] {
             let path = gremlins::config::state_root().join(format!("{id}-0001/state.json"));
             let mut state: serde_json::Value =
@@ -1172,19 +1172,19 @@ mod tests {
         let mut runs = list_runs();
         runs.reverse(); // Formatting, not discovery, must impose date order.
         let expected = [
-            "ID                 STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH                                                  ",
-            "gr-old             done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  10k  2k  500  67%  60k  3  $1.2500  gremlins launch a-very-long-definition.json --model test",
-            "gr-new             done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-very-long-definition.json --model test",
-            "gr-zero            done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-very-long-definition.json --model test",
-            "gr-missing-writes  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-very-long-definition.json --model test",
+            "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH                                                  ",
+            "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  $1.2500  gremlins launch a-very-long-definition.json --model test",
+            "gr-new            done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-very-long-definition.json --model test",
+            "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-very-long-definition.json --model test",
+            "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-very-long-definition.json --model test",
         ];
         assert_eq!(format_listings_with_width(&runs, None), expected);
         let narrow = [
-            "ID                 STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH             ",
-            "gr-old             done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  10k  2k  500  67%  60k  3  $1.2500  gremlins launch a-…",
-            "gr-new             done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-…",
-            "gr-zero            done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-…",
-            "gr-missing-writes  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-…",
+            "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻        $  LAUNCH              ",
+            "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  $1.2500  gremlins launch a-v…",
+            "gr-new            done    finish  2025-02-01            /tmp/项目      -    -   -    -    -    -  -        -  gremlins launch a-v…",
+            "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  $0.0000  gremlins launch a-v…",
+            "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -        -  gremlins launch a-v…",
         ];
         assert_eq!(format_listings_with_width(&runs, Some(130)), narrow);
         assert_eq!(format_listings(&[]).len(), 1);
