@@ -189,7 +189,7 @@ impl Home {
     fn assert_cumulative(&mut self) {
         let text = self.rendered();
         assert!(
-            text.contains("↑1.0k · ↓36 · ∴5 · Cached input % 26%"),
+            text.contains("↑740 · ↓36 · ∴5 · Cached input % 26% · Σ↑1.0k"),
             "{text}"
         );
         self.assert_cumulative_accounting();
@@ -245,7 +245,7 @@ fn plain_and_stats_titles_preserve_only_the_turn_prefix() {
     for title in [
         "Working",
         "Working · turn 1",
-        "Working · turn 1 · ↑100 · ↓12",
+        "Working · turn 1 · ↑20 · ↓12 · ∴2 · Cached input % 80% · Σ↑100",
     ] {
         let projected = run.home_usage_title(Some(title));
         let prefix = title.split_once(" · ↑").map_or(title, |(prefix, _)| prefix);
@@ -254,7 +254,7 @@ fn plain_and_stats_titles_preserve_only_the_turn_prefix() {
         } else {
             assert_eq!(
                 projected,
-                format!("{prefix} · ↑- · ↓- · ∴- · Cached input % -")
+                format!("{prefix} · ↑- · ↓- · ∴- · Cached input % - · Σ↑-")
             );
         }
     }
@@ -268,7 +268,7 @@ fn committed_usage_renders_while_outer_turn_is_open_without_mutating_its_title()
     home.commit(&id, first_usage());
     let text = home.rendered();
     assert!(
-        text.contains("Working · ↑100 · ↓12 · ∴2 · Cached input % 80%"),
+        text.contains("Working · ↑20 · ↓12 · ∴2 · Cached input % 80% · Σ↑100"),
         "{text}"
     );
     home.commit(&id, cumulative_usage());
@@ -368,7 +368,7 @@ fn absent_snapshot_preserves_the_current_chat_balance() {
     assert!(store_queries::reconcile_store_snapshot(&mut home.app, 2, 2, &[]).is_empty());
     let text = home.rendered();
     assert!(
-        text.contains("↑1.0k · ↓36 · ∴5 · Cached input % 26%"),
+        text.contains("↑740 · ↓36 · ∴5 · Cached input % 26% · Σ↑1.0k"),
         "{text}"
     );
     home.snapshot(first_usage(), 3);
@@ -397,7 +397,7 @@ fn conversation_switch_and_replacement_identity_isolate_late_old_usage() {
     assert_eq!(home.id(), "replacement");
     let unknown = home.rendered();
     assert!(
-        unknown.contains("↑- · ↓- · ∴- · Cached input % -"),
+        unknown.contains("↑- · ↓- · ∴- · Cached input % - · Σ↑-"),
         "{unknown}"
     );
     home.commit("replacement", first_usage());
@@ -407,10 +407,10 @@ fn conversation_switch_and_replacement_identity_isolate_late_old_usage() {
     );
     let text = home.rendered();
     assert!(
-        text.contains("↑100 · ↓12 · ∴2 · Cached input % 80%"),
+        text.contains("↑20 · ↓12 · ∴2 · Cached input % 80% · Σ↑100"),
         "{text}"
     );
-    assert!(!text.contains("↑9.0k"), "{text}");
+    assert!(!text.contains("Σ↑9.0k"), "{text}");
     assert_eq!(home.app.active_runs[&old_id].prompt_tokens, Some(9000));
     assert_eq!(home.app.active_runs["replacement"].prompt_tokens, Some(100));
 }
@@ -427,8 +427,8 @@ fn lifecycle_header_enriches_in_place_and_only_done_commits_success() {
     home.event(json!({
         "type":"turn_complete", "turn":3, "text":"checking",
         "tool_calls":["Bash(echo checked)"],
-        "stats":{"turn":3,"prompt_tokens":100},
-        "totals":{"turns":3,"prompt_tokens":100}
+        "stats":{"turn":3,"prompt_tokens":30,"cached_input_tokens":10,"completion_tokens":4,"reasoning_tokens":1},
+        "totals":{"turns":3,"prompt_tokens":100,"cached_input_tokens":80,"completion_tokens":12,"reasoning_tokens":2}
     }));
     let intermediate = home.rendered();
     assert_eq!(
@@ -437,7 +437,7 @@ fn lifecycle_header_enriches_in_place_and_only_done_commits_success() {
         "{intermediate}"
     );
     assert!(
-        intermediate.contains("clanking · turn 3 · ↑100"),
+        intermediate.contains("clanking · turn 3 · ↑20 · ↓12 · ∴2 · Cached input % 80% · Σ↑100"),
         "{intermediate}"
     );
     assert!(!intermediate.contains("clawnked"), "{intermediate}");
@@ -445,20 +445,40 @@ fn lifecycle_header_enriches_in_place_and_only_done_commits_success() {
 
     let id = home.id();
     home.commit(&id, cumulative_usage());
-    home.assert_cumulative();
+    let original_title = home.title();
+    let suffix = "↑740 · ↓36 · ∴5 · Cached input % 26% · Σ↑1.0k";
+    for _ in 0..2 {
+        let refreshed = home.rendered();
+        assert!(
+            refreshed.contains(&format!("clanking · turn 3 · {suffix}")),
+            "{refreshed}"
+        );
+        assert_eq!(refreshed.matches("Σ↑1.0k").count(), 1, "{refreshed}");
+        assert_eq!(home.title(), original_title);
+        home.assert_cumulative_accounting();
+    }
     home.event(json!({"type":"done","text":"first answer","summary":"finished"}));
     for _ in 0..2 {
         let finished = home.rendered();
         assert_eq!(finished.matches("clawnked").count(), 1, "{finished}");
         assert!(!finished.contains("clanking"), "{finished}");
-        assert!(finished.contains("clawnked · turn 3"), "{finished}");
+        assert!(
+            finished.contains(&format!("clawnked · turn 3 · {suffix}")),
+            "{finished}"
+        );
+        assert_eq!(finished.matches("Σ↑1.0k").count(), 1, "{finished}");
         assert!(finished.contains("first answer"), "{finished}");
         home.assert_cumulative();
         assert_eq!(home.title(), None);
     }
 
     home.begin("second", "second question");
+    home.commit(&id, usage(3, 2000, 500, 60, 8));
     let second = home.rendered();
+    assert!(
+        second.contains(&format!("clawnked · turn 3 · {suffix}")),
+        "{second}"
+    );
     assert_eq!(second.matches("clanking").count(), 1, "{second}");
     assert_eq!(second.matches("clawnked").count(), 1, "{second}");
     assert!(!second.contains("clanking ·"), "{second}");
@@ -468,6 +488,10 @@ fn lifecycle_header_enriches_in_place_and_only_done_commits_success() {
         assert_eq!(finished.matches("clawnked").count(), 2, "{finished}");
         assert!(!finished.contains("clanking"), "{finished}");
         assert!(finished.contains("second answer"), "{finished}");
+        assert!(
+            finished.contains(&format!("clawnked · turn 3 · {suffix}")),
+            "{finished}"
+        );
         assert_eq!(home.title(), None);
     }
 }
@@ -481,7 +505,7 @@ fn partial_run_usage_preserves_turn_suffix_in_live_and_done_headers() {
                 prompt_tokens: Some(1000),
                 ..Default::default()
             },
-            "↑1.0k · ↓12 · ∴2 · Cached input % 80%",
+            "↑- · ↓12 · ∴2 · Cached input % 80% · Σ↑1.0k",
         ),
         (
             RunUsage {
@@ -489,7 +513,7 @@ fn partial_run_usage_preserves_turn_suffix_in_live_and_done_headers() {
                 cached_input_tokens: Some(260),
                 ..Default::default()
             },
-            "↑100 · ↓12 · ∴2 · Cached input % 80%",
+            "↑- · ↓12 · ∴2 · Cached input % 80% · Σ↑-",
         ),
         (
             RunUsage {
@@ -498,7 +522,7 @@ fn partial_run_usage_preserves_turn_suffix_in_live_and_done_headers() {
                 cached_input_tokens: Some(260),
                 ..Default::default()
             },
-            "↑1.0k · ↓12 · ∴2 · Cached input % 26%",
+            "↑740 · ↓12 · ∴2 · Cached input % 26% · Σ↑1.0k",
         ),
         (
             RunUsage {
@@ -507,7 +531,25 @@ fn partial_run_usage_preserves_turn_suffix_in_live_and_done_headers() {
                 reasoning_tokens: Some(0),
                 ..Default::default()
             },
-            "↑100 · ↓0 · ∴0 · Cached input % 80%",
+            "↑20 · ↓0 · ∴0 · Cached input % 80% · Σ↑100",
+        ),
+        (
+            RunUsage {
+                revision: 1,
+                prompt_tokens: Some(100),
+                cached_input_tokens: Some(100),
+                ..Default::default()
+            },
+            "↑0 · ↓12 · ∴2 · Cached input % 100% · Σ↑100",
+        ),
+        (
+            RunUsage {
+                revision: 1,
+                prompt_tokens: Some(0),
+                cached_input_tokens: Some(0),
+                ..Default::default()
+            },
+            "↑0 · ↓12 · ∴2 · Cached input % - · Σ↑0",
         ),
     ] {
         let mut home = Home::idle();
@@ -515,8 +557,8 @@ fn partial_run_usage_preserves_turn_suffix_in_live_and_done_headers() {
         home.event(json!({
             "type":"turn_complete", "turn":3, "text":"checking",
             "tool_calls":["Bash(echo checked)"],
-            "stats":{"turn":3,"prompt_tokens":100,"cached_input_tokens":80,"completion_tokens":12,"reasoning_tokens":2},
-            "totals":{"turns":3,"prompt_tokens":100,"cached_input_tokens":80,"completion_tokens":12,"reasoning_tokens":2}
+            "stats":{"turn":3,"prompt_tokens":30,"cached_input_tokens":10,"completion_tokens":12,"reasoning_tokens":2},
+            "totals":{"turns":3,"prompt_tokens":100,"cached_input_tokens":80}
         }));
         let id = home.id();
         home.commit(&id, partial);
