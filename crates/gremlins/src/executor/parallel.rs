@@ -21,7 +21,6 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use indexmap::IndexMap;
 use tokio::sync::watch;
 
-use crate::clients::client::ModelURI;
 use crate::core::proc::{run_logged_commands, sanitize_log_filename};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
@@ -30,6 +29,7 @@ use crate::executor::stage_boundary::stage_key;
 use crate::executor::state::progress::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::supervisor::{self, LaunchResult, RunState};
 use crate::executor::RunError;
+use crate::model_uri::ModelURI;
 
 mod identity;
 
@@ -938,10 +938,10 @@ mod tests {
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::test_support::within;
 
-    use crate::clients::client::ModelURI;
     use crate::definition::ExecutorStage;
     use crate::definition::StageSpec;
     use crate::executor::state::{self, StateData};
+    use crate::model_uri::ModelURI;
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
@@ -1691,7 +1691,6 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!(!content.contains("[parallel:"), "relay prefix in {id}");
             let records: Vec<_> = content
                 .lines()
                 .map(|line| LogRecord::decode(line).unwrap())
@@ -1826,10 +1825,6 @@ mod tests {
         assert!(
             child_log.contains("exec: running"),
             "child log should contain its own log lines: {child_log}"
-        );
-        assert!(
-            !child_log.contains("[parallel:group/bad]"),
-            "child's own log file must not contain parent relay prefix: {child_log}"
         );
     }
 

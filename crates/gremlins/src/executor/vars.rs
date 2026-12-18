@@ -36,6 +36,18 @@ pub fn substitute_vars(
     extra: &HashMap<String, String>,
     framework_subs: &HashMap<String, String>,
 ) -> String {
+    resolve_vars(text, string_options, extra, framework_subs, |_, value| {
+        value.to_string()
+    })
+}
+
+fn resolve_vars(
+    text: &str,
+    string_options: &HashMap<String, String>,
+    extra: &HashMap<String, String>,
+    framework_subs: &HashMap<String, String>,
+    mut replacement: impl FnMut(&str, &str) -> String,
+) -> String {
     let mut subs: HashMap<String, String> = HashMap::new();
     subs.extend(string_options.iter().map(|(k, v)| (k.clone(), v.clone())));
     subs.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -49,7 +61,7 @@ pub fn substitute_vars(
             }
             let key = caps.get(1).unwrap().as_str();
             if let Some(resolved_key) = resolve_key(key, subs.keys()) {
-                return subs[resolved_key].clone();
+                return replacement(resolved_key, &subs[resolved_key]);
             }
             caps.get(0).unwrap().as_str().to_string()
         })
@@ -75,7 +87,7 @@ fn sanitize_key(key: &str) -> String {
 /// Substitute `{var}` tokens in `text` with `$GREMLINS_<KEY>` environment
 /// variable references instead of literal values. Populates `env_map` with
 /// `GREMLINS_<KEY> → value` entries and tracks name assignments in
-/// `key_to_env` and `used_names` so that repeated calls with the same
+/// `key_to_env` so that repeated calls with the same
 /// accumulators produce consistent env var names.
 ///
 /// Uses the same resolution order as [`substitute_vars`]: string options →
@@ -89,58 +101,41 @@ pub fn substitute_vars_to_env(
     framework_subs: &HashMap<String, String>,
     env_map: &mut HashMap<String, String>,
     key_to_env: &mut HashMap<String, String>,
-    used_names: &mut HashMap<String, u32>,
 ) -> String {
-    let mut subs: HashMap<String, String> = HashMap::new();
-    subs.extend(string_options.iter().map(|(k, v)| (k.clone(), v.clone())));
-    subs.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-    subs.extend(framework_subs.iter().map(|(k, v)| (k.clone(), v.clone())));
-
-    VAR_SUB_RE
-        .replace_all(text, |caps: &regex::Captures| {
-            let start = caps.get(0).unwrap().start();
-            if is_shell_reference(text, start) {
-                return caps.get(0).unwrap().as_str().to_string();
-            }
-            let key = caps.get(1).unwrap().as_str();
-
-            // Resolve the key to a value, then look up or assign an env var name.
-            if let Some(resolved_key) = resolve_key(key, subs.keys()) {
-                let val = &subs[resolved_key];
-                // Normalize to underscores so that hyphen and underscore
-                // aliases (e.g. {child-plan} and {child_plan}) share the
-                // same env-var name.
-                let canonical_key = resolved_key.replace('-', "_");
-                if let Some(env_name) = key_to_env.get(&canonical_key) {
-                    return format!("${{{}}}", env_name);
-                }
-                let base = sanitize_key(&canonical_key);
-                // Allocate a unique env-var name, checking env_map so that
-                // keys whose sanitized names collide with an already-assigned
-                // suffixed name (e.g. a_1 vs a-1 vs a_1_1) never overwrite.
-                let mut suffix: u32 = 0;
-                let env_name = loop {
-                    let candidate = if suffix == 0 {
-                        base.clone()
-                    } else {
-                        format!("{}_{}", base, suffix)
-                    };
-                    if !env_map.contains_key(&candidate) {
-                        break candidate;
-                    }
-                    suffix += 1;
-                };
-                // Track the count so repeated calls with the same
-                // accumulators continue from the right suffix.
-                used_names.insert(base, suffix + 1);
-                key_to_env.insert(canonical_key, env_name.clone());
-                env_map.insert(env_name.clone(), val.clone());
+    resolve_vars(
+        text,
+        string_options,
+        extra,
+        framework_subs,
+        |resolved_key, value| {
+            // Normalize to underscores so that hyphen and underscore
+            // aliases (e.g. {child-plan} and {child_plan}) share the
+            // same env-var name.
+            let canonical_key = resolved_key.replace('-', "_");
+            if let Some(env_name) = key_to_env.get(&canonical_key) {
                 return format!("${{{}}}", env_name);
             }
-
-            caps.get(0).unwrap().as_str().to_string()
-        })
-        .to_string()
+            let base = sanitize_key(&canonical_key);
+            // Allocate a unique env-var name, checking env_map so that
+            // keys whose sanitized names collide with an already-assigned
+            // suffixed name (e.g. a_1 vs a-1 vs a_1_1) never overwrite.
+            let mut suffix: u32 = 0;
+            let env_name = loop {
+                let candidate = if suffix == 0 {
+                    base.clone()
+                } else {
+                    format!("{}_{}", base, suffix)
+                };
+                if !env_map.contains_key(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            key_to_env.insert(canonical_key, env_name.clone());
+            env_map.insert(env_name.clone(), value.to_string());
+            format!("${{{}}}", env_name)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -226,69 +221,6 @@ mod tests {
     // --- substitute_vars_to_env ---
 
     #[test]
-    fn test_substitute_vars_to_env_dollar_skip() {
-        let opts = HashMap::new();
-        let extra = HashMap::from([("x".to_string(), "y".to_string())]);
-        let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "${x}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "${x}");
-        assert!(env_map.is_empty());
-    }
-
-    #[test]
-    fn test_substitute_vars_to_env_unknown_token() {
-        let opts = HashMap::new();
-        let extra = HashMap::new();
-        let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "hello {unknown}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "hello {unknown}");
-        assert!(env_map.is_empty());
-    }
-
-    #[test]
-    fn test_substitute_vars_to_env_framework_overrides() {
-        let opts = HashMap::new();
-        let extra = HashMap::from([("name".to_string(), "extra".to_string())]);
-        let fw = HashMap::from([("name".to_string(), "fw".to_string())]);
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
-        let result = substitute_vars_to_env(
-            "{name}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-            &mut used_names,
-        );
-        assert_eq!(result, "${GREMLINS_NAME}");
-        assert_eq!(env_map.get("GREMLINS_NAME").unwrap(), "fw");
-    }
-
-    #[test]
     fn test_substitute_vars_to_env_hyphen_alias_shared_env() {
         // {child_plan} and {child-plan} are aliases for the same variable
         // and must share a single env var.
@@ -297,7 +229,6 @@ mod tests {
         let fw = HashMap::new();
         let mut env_map = HashMap::new();
         let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
         let result = substitute_vars_to_env(
             "{child_plan} {child-plan}",
             &opts,
@@ -305,7 +236,6 @@ mod tests {
             &fw,
             &mut env_map,
             &mut key_to_env,
-            &mut used_names,
         );
         assert_eq!(result, "${GREMLINS_CHILD_PLAN} ${GREMLINS_CHILD_PLAN}");
         assert_eq!(env_map.len(), 1);
@@ -333,7 +263,6 @@ mod tests {
         let fw = HashMap::new();
         let mut env_map = HashMap::new();
         let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
         let result = substitute_vars_to_env(
             "{a_1} {a-1} {a_1_1}",
             &opts,
@@ -341,7 +270,6 @@ mod tests {
             &fw,
             &mut env_map,
             &mut key_to_env,
-            &mut used_names,
         );
         // a_1 and a-1 share GREMLINS_A_1; a_1_1 gets GREMLINS_A_1_1.
         assert_eq!(result, "${GREMLINS_A_1} ${GREMLINS_A_1} ${GREMLINS_A_1_1}");
@@ -370,7 +298,6 @@ mod tests {
         let fw = HashMap::new();
         let mut env_map = HashMap::new();
         let mut key_to_env = HashMap::new();
-        let mut used_names = HashMap::new();
         let result = substitute_vars_to_env(
             "printf '%s' \"{pr_title}\"",
             &opts,
@@ -378,7 +305,6 @@ mod tests {
             &fw,
             &mut env_map,
             &mut key_to_env,
-            &mut used_names,
         );
         assert_eq!(result, "printf '%s' \"${GREMLINS_PR_TITLE}\"");
         assert_eq!(

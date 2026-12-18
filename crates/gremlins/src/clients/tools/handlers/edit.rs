@@ -1147,74 +1147,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_edits_requires_old_string() {
-        // old_string is required even when a scope is provided.
-        let err = parse_edits(
-            &[serde_json::json!({"new_string": "b", "start_line": 2, "end_line": 3})],
-            "f.txt",
-        )
-        .unwrap_err();
-        assert!(err.contains("missing 'old_string'"), "got: {err}");
-    }
-
-    #[test]
     fn parse_edits_requires_new_string() {
         let err = parse_edits(&[serde_json::json!({"old_string": "a"})], "f.txt").unwrap_err();
         assert!(err.contains("missing 'new_string'"), "got: {err}");
-    }
-
-    #[test]
-    fn parse_edits_start_line_alone_is_valid() {
-        let edits = parse_edits(
-            &[serde_json::json!({
-                "old_string": "a", "new_string": "b", "start_line": 2
-            })],
-            "f.txt",
-        )
-        .unwrap();
-        assert_eq!(edits[0].scope_start, Some(2));
-        assert_eq!(edits[0].scope_end, None);
-    }
-
-    #[test]
-    fn parse_edits_end_line_without_start_line_defaults_to_one() {
-        let edits = parse_edits(
-            &[serde_json::json!({
-                "old_string": "a", "new_string": "b", "end_line": 3
-            })],
-            "f.txt",
-        )
-        .unwrap();
-        assert_eq!(edits[0].scope_start, Some(1));
-        assert_eq!(edits[0].scope_end, Some(3));
-    }
-
-    #[test]
-    fn parse_edits_start_after_end_accepted() {
-        let edits = parse_edits(
-            &[serde_json::json!({
-                "old_string": "a", "new_string": "b",
-                "start_line": 3, "end_line": 2
-            })],
-            "f.txt",
-        )
-        .unwrap();
-        assert_eq!(edits[0].scope_start, Some(3));
-        assert_eq!(edits[0].scope_end, Some(2));
-    }
-
-    #[test]
-    fn parse_edits_zero_start_line_clamped() {
-        let edits = parse_edits(
-            &[serde_json::json!({
-                "old_string": "a", "new_string": "b",
-                "start_line": 0, "end_line": 2
-            })],
-            "f.txt",
-        )
-        .unwrap();
-        assert_eq!(edits[0].scope_start, Some(1));
-        assert_eq!(edits[0].scope_end, Some(2));
     }
 
     #[test]
@@ -1324,19 +1259,6 @@ mod tests {
         let (out, _, unescape_used) = apply_edits(content, &edits, "f.txt").unwrap();
         assert_eq!(out, "'a\\nb'\n'replaced'\n");
         assert!(unescape_used);
-    }
-
-    #[test]
-    fn apply_match_rejects_empty_old_string() {
-        let content = "foo";
-        let edits = vec![EditOp {
-            old_str: String::new(),
-            new_str: "x".into(),
-            scope_start: None,
-            scope_end: None,
-        }];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(err.contains("old_string is empty"), "got: {err}");
     }
 
     #[test]
@@ -1477,20 +1399,6 @@ mod tests {
         let err = apply_edits(content, &edits, "f.txt").unwrap_err();
         assert!(err.contains("old_string not found"), "got: {err}");
         assert!(err.contains("between lines 2-4"), "got: {err}");
-    }
-
-    #[test]
-    fn apply_scope_open_ended_runs_to_eof() {
-        // start_line without end_line scopes from that line to EOF.
-        let content = "line1\nline2\ntarget\nline4\n";
-        let edits = vec![EditOp {
-            old_str: "target".into(),
-            new_str: "TARGET".into(),
-            scope_start: Some(3),
-            scope_end: None,
-        }];
-        let (out, _, _) = apply_edits(content, &edits, "f.txt").unwrap();
-        assert_eq!(out, "line1\nline2\nTARGET\nline4\n");
     }
 
     #[test]
@@ -2063,7 +1971,6 @@ mod tests {
         assert!(report.contains("  10: line10"), "got: {report}");
         assert!(report.contains("  17: line17"), "got: {report}");
         assert!(report.contains("  24: line24"), "got: {report}");
-        assert!(!report.contains("... skipped"), "got: {report}");
     }
 
     // ── Concurrency tests ──

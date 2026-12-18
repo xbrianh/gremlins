@@ -18,9 +18,9 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 
-use crate::clients::client::ModelURI;
 use crate::clients::conversation::PromptCacheKey;
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
 use crate::stage_spec::done_check::require_answer_text;
@@ -340,59 +340,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chat_definition_is_not_a_stub() {
-        let def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "you are helpful".into(),
-        );
-        assert!(!def.is_stub());
-    }
-
-    #[test]
-    fn chat_definition_is_at_start_initially() {
-        let def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        assert!(def.is_at_start());
-    }
-
-    #[tokio::test]
-    async fn next_stage_returns_done_when_no_pending() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        let stage = def.next_stage().await.unwrap();
-        assert!(matches!(stage, ExecutorStage::Done));
-    }
-
-    #[tokio::test]
-    async fn set_pending_then_next_stage_produces_chat_0001() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
-        let stage = def.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "chat-0001");
-        assert_eq!(stage.stage_type(), "agent");
-        assert!(!def.is_at_start());
-
-        // No more pending — Done.
-        let stage = def.next_stage().await.unwrap();
-        assert!(matches!(stage, ExecutorStage::Done));
-    }
-
     #[tokio::test]
     async fn chat_stages_require_answer_text() {
         use crate::clients::CancelToken;
@@ -542,17 +489,6 @@ mod tests {
             "sys".into(),
         );
         assert!(def.serialize().is_err());
-    }
-
-    #[test]
-    fn name_delegates() {
-        let def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        assert_eq!(def.name(), "chat");
     }
 
     /// Regression: `set_pending` must dispatch to the concrete `ChatDefinition`

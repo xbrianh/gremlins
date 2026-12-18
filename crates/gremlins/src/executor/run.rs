@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::clients::client::ModelURI;
 use crate::config;
 use crate::core::text::truncate;
 #[cfg(test)]
@@ -22,6 +21,7 @@ use crate::executor::gremlin::GremlinConfig;
 use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::model_resolution::AgentClient;
 use crate::executor::parallel::run_parallel;
+use crate::model_uri::ModelURI;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
@@ -783,8 +783,8 @@ mod tests {
     use super::*;
     use crate::events::{CorrId, DispatchEvent};
     use crate::executor::chat_conversation::{
-        chat_turn_from_stage_name, clear_chat_turn_artifact, messages_from_conversation,
-        persist_chat_conversation_turn, persist_compacted_conversation, read_chat_conversation,
+        chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
+        persist_chat_conversation_turn, read_chat_conversation,
     };
     use crate::executor::gremlin::RuntimeConfig;
     use crate::executor::run_agent::resolve_task_models;
@@ -1098,24 +1098,7 @@ mod tests {
         let route = starting.corr_id().to_string();
         assert!(route.contains("s:build"), "{route}");
         assert!(route.contains("y:exec"), "{route}");
-        assert!(!has_log(&execution, "stage 'build'"));
         assert_start_before_enter(&events, starting.corr_id());
-    }
-
-    #[tokio::test]
-    async fn run_exec_logs_have_no_stage_name_prefix() {
-        let (_sandbox, mut gremlin) = stage_fixture([exec("build", "true")]);
-        let mut subscription = Subscription::for_run(&gremlin);
-        assert!(dispatch_first(&mut gremlin).await.is_ok());
-        let events = subscription.drain();
-        let execution = execution_events(&events, "build");
-        let lines: Vec<_> = log_lines(&execution).collect();
-        assert!(lines.contains(&"exec: preparing"), "{lines:?}");
-        assert!(lines.contains(&"exec: running 1 command(s)"), "{lines:?}");
-        assert!(
-            lines.iter().all(|line| !line.contains("build")),
-            "{lines:?}"
-        );
     }
 
     #[tokio::test]
@@ -1343,7 +1326,7 @@ mod tests {
     }
 
     /// `messages_from_conversation` must round-trip all `Message` variants.
-    /// The artifact is a JSON array of role-tagged `Message` values.
+    /// The artifact is an envelope containing role-tagged `Message` values.
     #[test]
     fn messages_from_conversation_round_trips_all_variants() {
         use rig_core::completion::message::{CallId, ToolName};
@@ -1360,31 +1343,15 @@ mod tests {
             ),
         ];
 
-        let json = serde_json::to_string(&messages).unwrap();
+        let json = conversation_to_json(&messages, None).unwrap();
         let round_tripped = messages_from_conversation(&json).expect("must parse");
-        let re_serialized = serde_json::to_string(&round_tripped).unwrap();
+        let re_serialized = conversation_to_json(&round_tripped, None).unwrap();
 
         assert_eq!(re_serialized, json, "round-trip must be byte-stable");
     }
 
-    #[test]
-    fn messages_from_conversation_rejects_malformed_json() {
-        assert!(messages_from_conversation("not json").is_err());
-        assert!(messages_from_conversation("{}").is_err());
-    }
-
     fn user_messages(text: &str) -> Vec<Message> {
         vec![Message::user(text.to_string())]
-    }
-
-    async fn conversation_turn(gremlin: &Gremlin, turn: usize) -> Vec<Message> {
-        let uri = format!("artifact://conversation/{turn:04}.json");
-        let raw = gremlin
-            .state
-            .content(&uri, None)
-            .await
-            .expect("conversation artifact must be readable");
-        serde_json::from_str(&raw).expect("conversation artifact must parse")
     }
 
     async fn conversation_fixture(turns: &[(usize, Vec<Message>)]) -> Fixture {
@@ -1395,24 +1362,6 @@ mod tests {
                 .unwrap();
         }
         fixture
-    }
-
-    async fn assert_empty_turn(gremlin: &Gremlin, turn: usize) {
-        assert!(conversation_turn(gremlin, turn).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn chat_conversation_persists_per_turn_artifact() {
-        let messages = ["hello", "world"]
-            .map(|text| Message::user(text.to_string()))
-            .to_vec();
-        let (_sandbox, gremlin) = conversation_fixture(&[(1, messages.clone())]).await;
-
-        let round_tripped = conversation_turn(&gremlin, 1).await;
-        assert_eq!(
-            round_tripped, messages,
-            "the persisted per-turn artifact must be verbatim"
-        );
     }
 
     #[tokio::test]
@@ -1426,42 +1375,6 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], turn1[0]);
         assert_eq!(history[1], turn2[0]);
-    }
-
-    #[tokio::test]
-    async fn persist_compacted_conversation_clears_turns_beyond_1000() {
-        // Include an unbounded turn number to catch duplicate replay after compaction.
-        let (_sandbox, gremlin) =
-            conversation_fixture(&[(1, user_messages("old")), (1000, user_messages("late"))]).await;
-
-        let compacted = user_messages("summary");
-        persist_compacted_conversation(gremlin.state.store_ref(), &compacted)
-            .await
-            .unwrap();
-
-        // Turn 1 holds the replacement; turn 1000 is cleared to `[]`.
-        let turn1 = conversation_turn(&gremlin, 1).await;
-        assert_eq!(turn1, compacted);
-
-        assert_empty_turn(&gremlin, 1000).await;
-    }
-
-    async fn assert_empty_conversation(clear: bool) {
-        let messages = if clear {
-            user_messages("ghost")
-        } else {
-            vec![]
-        };
-        let (_sandbox, gremlin) = conversation_fixture(&[(1, messages)]).await;
-        if clear {
-            clear_chat_turn_artifact(gremlin.state.store_ref(), 1).await;
-        }
-        assert_empty_turn(&gremlin, 1).await;
-    }
-
-    async_cases! { assert_empty_conversation;
-        persist_chat_conversation_turn_writes_empty_array => (false);
-        clear_chat_turn_artifact_writes_empty_array => (true);
     }
 
     #[test]

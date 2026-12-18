@@ -3087,8 +3087,6 @@ mod attachment_tests {
             watch_frame_target(&frame),
             Some(Target::invocation("run", "review", "execution"))
         );
-        let parsed = gremlins::log_record::LogRecord::from_value(&frame).unwrap();
-        assert!(protocol::invocation_from_record(&parsed).is_none());
         for corr in ["r:run:x:execution", "r:run:x:execution:y:agent"] {
             frame["corr_id"] = serde_json::json!(corr);
             assert_eq!(

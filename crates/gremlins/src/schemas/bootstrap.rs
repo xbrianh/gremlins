@@ -222,17 +222,6 @@ impl InputSources {
         keys.sort();
         keys
     }
-
-    pub fn required_sources(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self
-            .sources
-            .iter()
-            .filter(|(_, src)| !src.optional)
-            .map(|(k, _)| k.clone())
-            .collect();
-        keys.sort();
-        keys
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -495,7 +484,6 @@ mod tests {
 
         let result = InputSources::from_json(&raw).unwrap();
         assert_eq!(result.all_sources(), vec!["my_input"]);
-        assert!(result.required_sources().is_empty());
     }
 
     #[test]

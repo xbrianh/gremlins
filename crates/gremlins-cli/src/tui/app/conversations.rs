@@ -173,11 +173,6 @@ impl Conversations {
         self.retire_session_chat_turn();
     }
 
-    /// Ignore late receipts after detach.
-    pub fn retire_pending(&mut self, target: &Target) {
-        self.pending.retain(|_, pending| &pending.target != target);
-    }
-
     /// Fail target-scoped commands whose error carries no request ID.
     pub fn fail_pending(&mut self, target: &Target, reason: &str) -> Vec<Receipt> {
         let ids: Vec<_> = self
@@ -328,32 +323,6 @@ mod tests {
         assert!(state.finish(id, Ok(())).is_none());
         correction(&mut state, &stage(), &text, &execution(1));
         assert!(state.finish(session_chat_id, Ok(())).is_some());
-    }
-
-    #[test]
-    fn pending_retirement_is_scoped_and_late_receipts_cannot_finish_a_retry() {
-        let mut state = Conversations::default();
-        let text = input("edit");
-        state.set_execution(stage(), Some(execution(1)));
-        let detached_id = correction(&mut state, &stage(), &text, &execution(1));
-        state.begin_session_chat_turn("next-turn".into());
-        state.session_chat_turn_started("next-turn", Some(execution(2)));
-        let concurrent_id = correction(&mut state, &session_chat(), &text, &execution(2));
-        state.retire_pending(&stage());
-        let next = correction(&mut state, &stage(), &text, &execution(1));
-        for result in [Ok(()), Err("late failure".into())] {
-            assert!(state.finish(detached_id, result).is_none());
-            assert_eq!(
-                state.submit(&stage(), &text),
-                ComposerAction::Blocked("delivery is pending for this execution")
-            );
-        }
-        assert!(state.finish(next, Ok(())).is_some());
-        correction(&mut state, &stage(), &text, &execution(1));
-        let receipt = state.finish(concurrent_id, Ok(())).unwrap();
-        assert_eq!(receipt.target, session_chat());
-        assert_eq!(receipt.result, Ok(()));
-        assert!(next > concurrent_id && concurrent_id > detached_id);
     }
 
     #[test]

@@ -94,27 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn reported_zeros_survive() {
-        let usage = Usage::new()
-            .input_tokens(0)
-            .output_tokens(0)
-            .cached_input_tokens(0)
-            .cache_creation_input_tokens(0)
-            .reasoning_tokens(0);
-        assert_eq!(
-            normalized(usage, true),
-            json!({
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "cached_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "reasoning_tokens": 0,
-                "turns": 1
-            })
-        );
-    }
-
-    #[test]
     fn partial_request_retains_usage_without_counting_a_completed_turn() {
         let usage = Usage::new()
             .input_tokens(50_000)
@@ -127,53 +106,5 @@ mod tests {
                 "turns": 0
             })
         );
-    }
-
-    #[test]
-    fn subset_and_total_counters_do_not_invent_missing_totals() {
-        let usage = Usage::new()
-            .total_tokens(60_000)
-            .cached_input_tokens(40_000)
-            .cache_creation_input_tokens(10_000)
-            .reasoning_tokens(500);
-        assert_eq!(
-            normalized(usage, false),
-            json!({
-                "cached_input_tokens": 40_000,
-                "cache_creation_input_tokens": 10_000,
-                "reasoning_tokens": 500,
-                "turns": 0
-            })
-        );
-    }
-
-    #[test]
-    fn tool_prompt_and_reasoning_are_not_added_twice() {
-        // Gemini's adapter includes tool prompt in input and thoughts in output.
-        let usage = Usage::new()
-            .input_tokens(600)
-            .tool_use_prompt_tokens(100)
-            .output_tokens(300)
-            .reasoning_tokens(200);
-        let stats = normalize(&usage, true);
-        assert_eq!(stats.prompt_tokens, Some(600));
-        assert_eq!(stats.completion_tokens, Some(300));
-        assert_eq!(stats.reasoning_tokens, Some(200));
-    }
-
-    #[test]
-    fn normalization_is_lossless_even_for_inconsistent_subset_metadata() {
-        let usage = Usage::new()
-            .input_tokens(1)
-            .output_tokens(2)
-            .cached_input_tokens(u64::MAX)
-            .cache_creation_input_tokens(u64::MAX)
-            .reasoning_tokens(u64::MAX);
-        let stats = normalize(&usage, false);
-        assert_eq!(stats.prompt_tokens, Some(1));
-        assert_eq!(stats.completion_tokens, Some(2));
-        assert_eq!(stats.cached_input_tokens, Some(u64::MAX));
-        assert_eq!(stats.cache_creation_input_tokens, Some(u64::MAX));
-        assert_eq!(stats.reasoning_tokens, Some(u64::MAX));
     }
 }

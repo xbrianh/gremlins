@@ -299,7 +299,6 @@ impl Backend for AzureOpenAiBackend {
 
 #[cfg(test)]
 mod tests {
-    use crate::clients::cancel::CancelToken;
     use super::*;
     use crate::test_support::EnvGuard;
 
@@ -492,41 +491,6 @@ mod tests {
         assert!(obj.get("max_tokens").is_none());
         assert!(obj.get("temperature").is_none());
         assert_eq!(obj["parallel_tool_calls"], true);
-    }
-
-    #[test]
-    fn reap_all_cancels_only_own_tokens() {
-        let mut guard = isolated_env();
-        guard.set("GREMLINS_AZURE_OPENAI_ENDPOINT", "https://example.openai.azure.com");
-        guard.set("GREMLINS_AZURE_OPENAI_API_KEY", "fake-key");
-
-        let client = OpenAIConfig::with_key(&AZURE, "fake-key")
-            .with_route(Route::Responses)
-            .with_api_version(DEFAULT_API_VERSION)
-            .with_base_url("https://example.openai.azure.com")
-            .client();
-
-        let backend = AzureOpenAiBackend {
-            state: NativeRunState::new(
-                AzureOpenAiClientState::Static(Box::new(client)),
-                "gpt-4o".into(),
-                None,
-                ResolvedParams::default(),
-                "test",
-                "azure-openai",
-            ),
-        };
-        let a = CancelToken::new();
-        let b = CancelToken::new();
-        let sibling = CancelToken::new();
-        let cancels = &backend.state.cancels;
-        cancels.insert("gr-test", 1, a.clone()).unwrap();
-        cancels.insert("gr-test", 2, b.clone()).unwrap();
-        cancels.insert("gr-sibling", 3, sibling.clone()).unwrap();
-        backend.reap_all("gr-test");
-        assert!(a.is_cancelled());
-        assert!(b.is_cancelled());
-        assert!(!sibling.is_cancelled());
     }
 
     // ── auth method tests ─────────────────────────────────────────────

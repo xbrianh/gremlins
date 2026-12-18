@@ -19,7 +19,7 @@ use crate::{
     clients::{
         backend::{Backend, ClientError, RunParams},
         cancel::CancelToken,
-        client::{install_test_backend, ModelURI},
+        client::install_test_backend,
         execution_input::{Delivery, InputRejected, INPUT_CAPACITY},
         interactive::{
             InteractiveHandle, InteractiveSession, InteractiveSessionFactory as Sessions,
@@ -28,6 +28,7 @@ use crate::{
     },
     definition::{ExecutorStage, StageSpec},
     events::{CorrId, DispatchEvent, EventKind, EventKind::*},
+    model_uri::ModelURI,
     test_support::{assert_contains, position, within, Sandbox, Subscription},
 };
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;
@@ -106,7 +107,7 @@ impl Fixture {
         let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
         let node = Arc::new(g.definition.next_stage().await.unwrap());
         let handle = if chat {
-            let (sessions, handle) = Sessions::for_chat();
+            let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
             g.interactive_sessions = Some(sessions);
             patch(&mut g, "kind", "chat");
@@ -131,7 +132,7 @@ impl Fixture {
         }
     }
     fn pipeline_sessions(&mut self) -> InteractiveHandle {
-        let (sessions, handle) = Sessions::for_pipeline();
+        let (sessions, handle) = Sessions::new();
         self.gremlin.as_mut().unwrap().interactive_sessions = Some(sessions);
         handle
     }
@@ -378,10 +379,8 @@ impl Backend for ChatBackend {
         params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
-        let commands = interactive.accepts_commands();
-        assert_eq!(commands, !self.readonly);
         let session = interactive.snapshot();
-        assert_eq!(session.accepts_commands(), commands);
+        assert_eq!(session.accepts_commands(), !self.readonly);
         let (kind, line) = match &self.release {
             Some(_) => {
                 let id = session.stage_run_id().unwrap();
@@ -706,34 +705,6 @@ async fn chat_input_and_output_use_invocation_identity() {
             assert_eq!(target.stage_run_id(), Some(leaf_id));
         }
     }
-}
-#[tokio::test]
-async fn incompatible_prepared_identity_is_rejected_and_cleared_by_run_agent() {
-    let (stage, _release) = backend(TURN, Success, false, true);
-    let mut fx = Fixture::new(stage, true).await;
-    let handle = fx.handle.as_ref().unwrap().clone();
-    let gremlin = fx.gremlin.as_mut().unwrap();
-    let target = gremlin
-        .prepare_interactive_target_with_commands(true)
-        .unwrap();
-    let prepared_id = target.stage_run_id().unwrap().to_owned();
-    let execution_end = target.end_signal();
-    assert!(!execution_end.is_ended());
-    let context = "incompatible identity must fail before backend dispatch";
-    let (result, events) = within(10, context, fx.dispatch()).await;
-    let expected = "interactive session identity disagrees with stage invocation";
-    assert_contains(result.unwrap_err(), expected);
-    let pair = events.stage_pair(TURN, "agent");
-    let invocation_id = stage_run(pair[0]);
-    assert_ne!(invocation_id, prepared_id);
-    assert!(events.select(chat_session).is_empty());
-    assert!(events.select(chat_marker).is_empty());
-    assert!(execution_end.is_ended());
-    for invocation in [&prepared_id, invocation_id] {
-        let run = &fx.trace.run;
-        assert!(handle.resolve_input(run, invocation, None).is_none());
-    }
-    assert!(handle.target().end_signal().is_ended());
 }
 #[tokio::test]
 async fn backend_setup_failure_closes_both_pairs_without_publishing_a_session() {

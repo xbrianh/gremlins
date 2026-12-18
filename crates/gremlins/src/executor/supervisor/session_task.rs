@@ -903,15 +903,6 @@ impl SessionTaskHandle {
         let _ = rx.await;
     }
 
-    /// `true` while the session task's mailbox receiver is still alive.
-    /// Unlike [`Self::is_closed`], this reports the task's existence rather
-    /// than the session's `closed` flag (EOF marks a session closed without
-    /// ending its task until teardown drains).
-    #[allow(dead_code)]
-    pub(crate) fn is_alive(&self) -> bool {
-        !self.tx.is_closed()
-    }
-
     pub(crate) async fn get_chat_model(&self) -> Option<String> {
         let (respond, rx) = oneshot::channel();
         if self

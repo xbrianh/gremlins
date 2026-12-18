@@ -94,17 +94,6 @@ impl<P: Clone> SubscriberMailbox<P> {
         }
     }
 
-    /// Await capacity for backpressured subscribers; otherwise delegate to
-    /// [`Self::try_send`].
-    pub(crate) async fn send(&self, event: DispatchEvent<P>) {
-        match self {
-            Self::Backpressured(tx) => {
-                let _ = tx.send(event).await;
-            }
-            _ => self.try_send(event),
-        }
-    }
-
     /// Whether the receiver half has been dropped. Subscribers with a
     /// closed receiver are dead weight in the registry — their events are
     /// silently discarded and they can be pruned.
@@ -160,11 +149,6 @@ impl<P: Clone> Subscriber<P> {
     /// for producers that already know the match.
     pub fn send(&self, event: DispatchEvent<P>) {
         self.mailbox.try_send(event);
-    }
-
-    /// Async send that awaits capacity for backpressured delivery.
-    pub async fn send_async(&self, event: DispatchEvent<P>) {
-        self.mailbox.send(event).await;
     }
 }
 

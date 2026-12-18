@@ -8,13 +8,12 @@ mod resume_model;
 mod resume_runtime_default;
 mod run_log_level;
 
-use super::chat::{add_usage_stats, usage_stats_from_state};
 use super::{
     create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
     handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
 };
-use crate::clients::client::{Client, ModelURI};
-use crate::events::UsageStats;
+use crate::clients::client::Client;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
 use serde_json::Value;
@@ -145,123 +144,6 @@ fn parallel_runtime_keys_classifies_markers_relative_to_target() {
     assert!(!at_last.is_rerun("artifact://1/group/done/child-a"));
     assert!(!at_last.is_rerun("artifact://child-a/report.md"));
     assert!(!at_last.is_rerun("artifact://project/README.md"));
-}
-
-#[test]
-fn add_usage_stats_sums_baseline_and_prompt_totals() {
-    let baseline = UsageStats {
-        prompt_tokens: Some(10),
-        completion_tokens: Some(20),
-        cached_input_tokens: Some(30),
-        cache_creation_input_tokens: Some(40),
-        reasoning_tokens: Some(50),
-        turns: 2,
-    };
-    let delta = UsageStats {
-        prompt_tokens: Some(5),
-        completion_tokens: Some(6),
-        cached_input_tokens: Some(7),
-        cache_creation_input_tokens: Some(8),
-        reasoning_tokens: Some(9),
-        turns: 1,
-    };
-
-    let total = add_usage_stats(&baseline, &delta);
-
-    assert_eq!(total.prompt_tokens, Some(15));
-    assert_eq!(total.completion_tokens, Some(26));
-    assert_eq!(total.cached_input_tokens, Some(37));
-    assert_eq!(total.cache_creation_input_tokens, Some(48));
-    assert_eq!(total.reasoning_tokens, Some(59));
-    assert_eq!(total.turns, 3);
-}
-
-#[test]
-fn add_usage_stats_propagates_mixed_absence_and_presence() {
-    let baseline = UsageStats {
-        prompt_tokens: Some(10),
-        completion_tokens: None,
-        cached_input_tokens: Some(0),
-        cache_creation_input_tokens: None,
-        reasoning_tokens: Some(50),
-        turns: 1,
-    };
-    let delta = UsageStats {
-        prompt_tokens: None,
-        completion_tokens: Some(6),
-        cached_input_tokens: None,
-        cache_creation_input_tokens: Some(8),
-        reasoning_tokens: Some(0),
-        turns: 1,
-    };
-
-    let total = add_usage_stats(&baseline, &delta);
-
-    assert_eq!(total.prompt_tokens, Some(10));
-    assert_eq!(total.completion_tokens, Some(6));
-    assert_eq!(total.cached_input_tokens, Some(0));
-    assert_eq!(total.cache_creation_input_tokens, Some(8));
-    assert_eq!(total.reasoning_tokens, Some(50));
-    assert_eq!(total.turns, 2);
-}
-
-#[test]
-fn add_usage_stats_none_plus_none_stays_none() {
-    let baseline = UsageStats {
-        prompt_tokens: None,
-        completion_tokens: None,
-        cached_input_tokens: None,
-        cache_creation_input_tokens: None,
-        reasoning_tokens: None,
-        turns: 1,
-    };
-    let delta = UsageStats {
-        prompt_tokens: None,
-        completion_tokens: None,
-        cached_input_tokens: None,
-        cache_creation_input_tokens: None,
-        reasoning_tokens: None,
-        turns: 2,
-    };
-
-    let total = add_usage_stats(&baseline, &delta);
-
-    assert_eq!(total.prompt_tokens, None);
-    assert_eq!(total.completion_tokens, None);
-    assert_eq!(total.cached_input_tokens, None);
-    assert_eq!(total.cache_creation_input_tokens, None);
-    assert_eq!(total.reasoning_tokens, None);
-    assert_eq!(total.turns, 3);
-}
-
-#[test]
-fn usage_stats_from_state_reads_persisted_usage_and_defaults_missing_state() {
-    let state = serde_json::json!({
-        "prompt_tokens": 11,
-        "completion_tokens": 12,
-        "cached_input_tokens": 13,
-        "cache_creation_input_tokens": 14,
-        "reasoning_tokens": 15,
-        "turns": 3
-    });
-
-    let stats = usage_stats_from_state(Some(&state));
-
-    assert_eq!(stats.prompt_tokens, Some(11));
-    assert_eq!(stats.completion_tokens, Some(12));
-    assert_eq!(stats.cached_input_tokens, Some(13));
-    assert_eq!(stats.cache_creation_input_tokens, Some(14));
-    assert_eq!(stats.reasoning_tokens, Some(15));
-    assert_eq!(stats.turns, 3);
-
-    let stats = usage_stats_from_state(None);
-
-    assert_eq!(stats.prompt_tokens, None);
-    assert_eq!(stats.completion_tokens, None);
-    assert_eq!(stats.cached_input_tokens, None);
-    assert_eq!(stats.cache_creation_input_tokens, None);
-    assert_eq!(stats.reasoning_tokens, None);
-    assert_eq!(stats.turns, 0);
 }
 
 #[test]
@@ -844,7 +726,7 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
 /// This test verifies the flag is independent of the channel state.
 #[tokio::test]
 async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
-    let (prompt_tx, prompt_rx) = mpsc::channel::<super::chat::PromptMsg>(1);
+    let (prompt_tx, prompt_rx) = mpsc::channel::<super::prompt_msg::PromptMsg>(1);
     let finished = Arc::new(AtomicBool::new(false));
     let handle = super::chat::ChatGremlinHandle {
         id: "chat-finished".to_string(),
@@ -1260,47 +1142,6 @@ fn log_level_dispatch_wraps_query_and_rejection() {
                 assert_eq!(response, expected);
             }
         });
-}
-
-#[tokio::test]
-async fn global_socket_rejects_removed_query_ops() {
-    use crate::executor::socket;
-    use tokio::io::BufReader;
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (registry, _shutdown) = spawn_test_actor().await;
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let sessions = Arc::new(Mutex::new(HashMap::new()));
-        let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
-        let (read, mut write) = client.into_split();
-        let mut read = BufReader::new(read);
-        for request in [
-            serde_json::json!({"op": "ls"}),
-            serde_json::json!({"op": "info", "id": "gr-x"}),
-            serde_json::json!({"op": "definition", "id": "gr-x"}),
-        ] {
-            let op = request["op"].as_str().unwrap();
-            socket::write_json_line(&mut write, &request).await.unwrap();
-            // After the first reply, the global socket also streams bus events
-            // emitted by concurrently running tests. They may precede a reply.
-            let response = loop {
-                let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
-                if frame.get("event").is_some() || frame["type"] == "event_lagged" {
-                    continue;
-                }
-                break frame;
-            };
-            assert_eq!(
-                response,
-                super::error_response(&format!("unknown op: {op:?}"))
-            );
-        }
-        drop(write);
-        drop(read);
-        connection.await.unwrap();
-    })
-    .await
-    .expect("removed query ops must return unknown op errors");
 }
 
 #[tokio::test]

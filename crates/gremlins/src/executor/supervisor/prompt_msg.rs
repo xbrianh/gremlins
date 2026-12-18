@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::clients::client::ModelURI;
+use crate::model_uri::ModelURI;
 use crate::skills::LoadedSkill;
 
 pub(crate) enum WakeDecision {

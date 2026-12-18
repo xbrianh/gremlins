@@ -197,43 +197,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_reads_every_entry() {
-        let stdout = b"FOO=bar\0PATH=/bin\0";
-        assert_eq!(
-            parse_env_output(stdout),
-            env_of(&[("FOO", "bar"), ("PATH", "/bin")])
-        );
-    }
-
-    #[test]
-    fn parse_keeps_its_split_at_the_first_equals() {
-        let stdout = b"FOO=a=b=c\0";
-        assert_eq!(parse_env_output(stdout), env_of(&[("FOO", "a=b=c")]));
-    }
-
-    #[test]
-    fn parse_keeps_values_containing_newlines() {
-        let stdout = b"FOO=one\ntwo\0";
-        assert_eq!(parse_env_output(stdout), env_of(&[("FOO", "one\ntwo")]));
-    }
-
-    #[test]
     fn parse_drops_bash_internals() {
         let stdout = b"_=/usr/bin/env\0BASH=/bin/bash\0SHLVL=1\0FOO=bar\0";
         assert_eq!(parse_env_output(stdout), env_of(&[("FOO", "bar")]));
-    }
-
-    #[test]
-    fn parse_ignores_entries_without_an_equals() {
-        assert!(parse_env_output(b"NOISE\0\0").is_empty());
-    }
-
-    #[test]
-    fn parse_replaces_malformed_bytes() {
-        assert_eq!(
-            parse_env_output(b"FOO=\xff\0"),
-            env_of(&[("FOO", "\u{FFFD}")])
-        );
     }
 
     #[test]

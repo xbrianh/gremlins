@@ -5,8 +5,9 @@ use super::{
     supervisor::run_registry::RunRegistry,
 };
 use crate::{
-    clients::client::{Client, ModelURI},
+    clients::client::Client,
     definition::{StageSpec, StaticDefinition},
+    model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
 };

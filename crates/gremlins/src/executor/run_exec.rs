@@ -6,7 +6,6 @@
 use indexmap::IndexMap;
 
 use crate::artifacts::resolve::collect_checkout_keys;
-use crate::clients::client::ModelURI;
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, EventKind};
 use crate::executor::exec_runner::{
@@ -16,6 +15,7 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::state::contracts::Checkout;
 use crate::executor::RunError;
+use crate::model_uri::ModelURI;
 
 // ---------------------------------------------------------------------------
 // Exec

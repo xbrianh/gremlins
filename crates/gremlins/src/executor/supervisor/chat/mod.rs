@@ -12,16 +12,11 @@
 //! [`RunRegistry`]. There is no shared session handle and no `RUN_MAP`
 //! lock — the session task serializes every session-scoped transition.
 
-mod payload;
 mod turn;
 mod turn_runner;
 
-// Re-exported for the supervisor test module, which reaches these leaf
-// helpers as `super::chat::{add_usage_stats, usage_stats_from_state}`.
-pub(crate) use self::payload::PromptMsg;
 pub(crate) use super::chat_handle::ChatGremlinHandle;
-#[cfg(test)]
-pub(crate) use payload::{add_usage_stats, usage_stats_from_state};
+use super::prompt_msg::PromptMsg;
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
@@ -31,11 +26,12 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 
-use crate::clients::client::{Client as ModelClient, ModelURI};
+use crate::clients::client::Client as ModelClient;
 use crate::config;
 use crate::definition::ChatDefinition;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::state;
+use crate::model_uri::ModelURI;
 
 use super::input_rules;
 use super::rpc::ReplyWriter as SharedWriter;

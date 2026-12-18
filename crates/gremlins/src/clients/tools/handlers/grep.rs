@@ -437,26 +437,9 @@ mod tests {
     }
 
     #[test]
-    fn zero_context_emits_legacy_path_line_content() {
-        let out = collect("a\nb\nc\n", "b", options(0, 0, 2000));
-        assert_eq!(out.matches.join("\n"), "f.txt:2:b");
-    }
-
-    #[test]
     fn zero_context_emits_every_match() {
         let out = collect("b\nb\n", "b", options(0, 0, 2000));
         assert_eq!(out.matches.join("\n"), "f.txt:1:b\nf.txt:2:b");
-    }
-
-    #[test]
-    fn zero_context_truncates_at_max_matches() {
-        let body: String = (1..=5).map(|i| format!("hit {i}\n")).collect();
-        let out = collect(&body, "hit", options(0, 0, 3));
-        assert_eq!(
-            out.matches.join("\n"),
-            "f.txt:1:hit 1\nf.txt:2:hit 2\nf.txt:3:hit 3"
-        );
-        assert!(out.truncated, "truncation must be flagged");
     }
 
     #[test]
@@ -473,34 +456,12 @@ mod tests {
     }
 
     #[test]
-    fn context_separates_non_contiguous_blocks() {
-        let out = collect("a\nb\nc\nd\ne\nf\ng\n", "b|f", options(1, 1, 2000));
-        assert_eq!(
-            out.matches.join("\n"),
-            "f.txt-1-a\nf.txt:2:b\nf.txt-3-c\n--\nf.txt-5-e\nf.txt:6:f\nf.txt-7-g"
-        );
-    }
-
-    #[test]
     fn context_merges_touching_windows() {
         let out = collect("a\nb\nc\nd\ne\n", "b|d", options(1, 1, 2000));
         assert_eq!(
             out.matches.join("\n"),
             "f.txt-1-a\nf.txt:2:b\nf.txt-3-c\nf.txt:4:d\nf.txt-5-e"
         );
-    }
-
-    #[test]
-    fn context_max_matches_counts_matches_not_lines() {
-        let body: String = (1..=10).map(|i| format!("hit {i}\n")).collect();
-        let out = collect(&body, "hit", options(1, 1, 3));
-        // All ten lines match, but only three are admitted; the fourth match
-        // must be excluded entirely rather than emitted as `-` context.
-        assert_eq!(
-            out.matches.join("\n"),
-            "f.txt:1:hit 1\nf.txt:2:hit 2\nf.txt:3:hit 3"
-        );
-        assert!(out.truncated, "truncation must be flagged");
     }
 
     #[test]

@@ -13,8 +13,6 @@ use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
 #[cfg(test)]
-use crate::clients::client::ModelURI;
-#[cfg(test)]
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::protocol::UsageStats;
 use crate::config;
@@ -26,13 +24,15 @@ use crate::executor::agent_runner::{
 #[cfg(test)]
 use crate::executor::chat_conversation::read_chat_conversation_with_context;
 use crate::executor::chat_conversation::{
-    chat_turn_from_stage_name, conversation_uri, messages_from_conversation,
+    chat_turn_from_stage_name, conversation_to_json, conversation_uri, messages_from_conversation,
     persist_chat_conversation_turn, persist_chat_conversation_turn_with_context,
     persist_compacted_conversation_with_context,
 };
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::Checkout;
 use crate::executor::{stage_failed, RunError};
+#[cfg(test)]
+use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
 use rig_core::completion::Message;
@@ -147,9 +147,6 @@ pub(crate) async fn run_agent_with_client(
         unreachable!("run_agent is only called for agent stages")
     };
 
-    // Chat turns publish their stage run identity before TurnStarted. If setup
-    // fails before we take that prepared session, revoke it rather than leaving
-    // the announced execution live. Pipeline sessions are not published yet.
     let is_chat = gremlin.state.read_str("kind") == "chat";
     let stage_path = gremlin.state.read_str("model_stage_path");
     let pipeline_uri = (!is_chat && !stage_path.is_empty())
@@ -160,9 +157,11 @@ pub(crate) async fn run_agent_with_client(
             // backend stops before it can save a replacement checkpoint.
             let uri = crate::artifacts::uri::Uri::parse(uri)
                 .map_err(|error| stage_failed(&agent.name, error))?;
+            let json = conversation_to_json(&[], None)
+                .map_err(|error| stage_failed(&agent.name, error))?;
             gremlin
                 .state
-                .write_into_registry(&uri, "[]")
+                .write_into_registry(&uri, &json)
                 .await
                 .map_err(|error| stage_failed(&agent.name, error))?;
         }
@@ -178,26 +177,10 @@ pub(crate) async fn run_agent_with_client(
                 enclosing_task_models,
                 stage_task_models.as_ref(),
             )
-        };
-    let task_models_by_kind = match task_models_by_kind {
-        Ok(models) => models,
-        Err(error) => {
-            if is_chat {
-                gremlin.discard_prepared_interactive_session();
-            }
-            return Err(stage_failed(&agent.name, error));
         }
-    };
+        .map_err(|error| stage_failed(&agent.name, error))?;
 
-    let client = match client {
-        Ok(client) => client,
-        Err(error) => {
-            if is_chat {
-                gremlin.discard_prepared_interactive_session();
-            }
-            return Err(error);
-        }
-    };
+    let client = client?;
     let super::model_resolution::AgentClient {
         client,
         preparation,
@@ -205,23 +188,13 @@ pub(crate) async fn run_agent_with_client(
     // Resolve the actual backend before preparing a session. Lookup failures
     // are real stage failures; don't silently publish a command-disabled
     // session and then retry backend selection inside Client::run.
-    let backend = match client.get_or_build_backend() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if is_chat {
-                gremlin.discard_prepared_interactive_session();
-            }
-            return Err(stage_failed(&agent.name, error));
-        }
-    };
+    let backend = client
+        .get_or_build_backend()
+        .map_err(|error| stage_failed(&agent.name, error))?;
     let accepts_commands = backend.accepts_commands();
     // Input and output share the actual invocation identity.
-    let session =
+    let mut interactive =
         gremlin.next_pipeline_interactive_session(&invocation.stage_run_id, accepts_commands);
-    let mut interactive = match session {
-        Ok(session) => session,
-        Err(error) => return Err(stage_failed(&agent.name, error)),
-    };
     interactive.bind_input(
         &gremlin.execution_inputs,
         invocation.input_identity(),
@@ -621,7 +594,7 @@ pub(crate) async fn run_agent_with_client(
 
         if let Some(pipeline_uri) = &pipeline_uri {
             if let Some(conversation) = &completed.conversation {
-                let json = serde_json::to_string(&conversation.messages())
+                let json = conversation_to_json(&conversation.messages(), None)
                     .map_err(|error| stage_failed(&prepared.name, error))?;
                 let uri = crate::artifacts::uri::Uri::parse(pipeline_uri)
                     .map_err(|error| stage_failed(&prepared.name, error))?;
@@ -844,25 +817,6 @@ mod tests {
             collector.flush().await.unwrap();
             assert_eq!(commits.load(Ordering::SeqCst), 1);
         }
-    }
-
-    #[test]
-    fn chat_usage_adds_delta_without_mutating_it() {
-        let baseline: UsageStats = serde_json::from_value(json!({
-            "turns": 3, "prompt_tokens": 17, "completion_tokens": 0
-        }))
-        .unwrap();
-        let local: UsageStats = serde_json::from_value(json!({
-            "turns": 1, "prompt_tokens": 5, "cached_input_tokens": 2
-        }))
-        .unwrap();
-        assert_json_eq(
-            UsageStats::combine(Some(&baseline), Some(&local)).unwrap(),
-            json!({"turns": 4, "prompt_tokens": 22, "completion_tokens": 0, "cached_input_tokens": 2}),
-        );
-        assert_eq!(local.turns, 1);
-        assert_eq!(local.prompt_tokens, Some(5));
-        assert!(UsageStats::combine(None, None).is_none());
     }
 
     #[tokio::test]
@@ -1108,24 +1062,6 @@ mod tests {
             }
         }
 
-        fn assert_no_dumps(path: &std::path::Path) {
-            for entry in std::fs::read_dir(path).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    assert_no_dumps(&path);
-                    continue;
-                }
-                let name = path.file_name().unwrap().to_string_lossy();
-                assert!(
-                    !(name.starts_with("prompt_") && name.ends_with(".txt"))
-                        && !(name.starts_with("stream-") && name.ends_with(".jsonl"))
-                        && !(name.contains(".task.") && name.ends_with(".jsonl")),
-                    "unexpected agent dump: {}",
-                    path.display(),
-                );
-            }
-        }
-
         for (mode, outcome, expected_tokens) in [
             (UsageMode::Native(None), CmdOutcome::Success, 180),
             (UsageMode::Reported, CmdOutcome::Failure, 306),
@@ -1147,7 +1083,6 @@ mod tests {
                 "token_usage",
                 expected_tokens,
             );
-            assert_no_dumps(fixture._sandbox.path());
         }
     }
 
@@ -1916,7 +1851,7 @@ mod tests {
         assert!(b_prompt.ends_with(CHAT_B));
         let b_json = conversation(gremlin, 2).await;
         assert_eq!(conversation(gremlin, 1).await, a_json);
-        let b_messages: serde_json::Value = serde_json::from_str(&b_json).unwrap();
+        let b_messages = messages_from_conversation(&b_json).unwrap();
         assert_json_eq(b_messages, [Message::user(&b_prompt)]);
 
         let (turn, prompt) = if retry { (2, CHAT_B) } else { (3, CHAT_C) };

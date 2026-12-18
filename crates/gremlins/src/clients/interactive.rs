@@ -124,7 +124,6 @@ pub(crate) struct InteractiveSessionFactory {
     handle: InteractiveHandle,
     current: Option<Arc<ExecutionLifetime>>,
     next_nonce: u64,
-    prepared: Option<InteractiveSession>,
 }
 
 impl Drop for InteractiveSessionFactory {
@@ -137,97 +136,21 @@ impl Drop for InteractiveSessionFactory {
 }
 
 impl InteractiveSessionFactory {
-    pub(crate) fn for_pipeline() -> (Self, InteractiveHandle) {
+    pub(crate) fn new() -> (Self, InteractiveHandle) {
         let handle = InteractiveHandle::default();
         (
             Self {
                 handle: handle.clone(),
                 current: None,
                 next_nonce: 1,
-                prepared: None,
             },
             handle,
         )
     }
 
-    pub(crate) fn for_chat() -> (Self, InteractiveHandle) {
-        Self::for_pipeline()
-    }
-
-    /// Run identity is supplied separately when binding exact execution input.
-    pub(crate) fn set_run_id(&self, _id: String) {}
-
-    #[cfg(test)]
-    pub(crate) fn next_session(&mut self) -> InteractiveSession {
-        self.next_session_with_commands(true, None).unwrap()
-    }
-
-    pub(crate) fn next_session_with_commands(
-        &mut self,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> Result<InteractiveSession, &'static str> {
-        self.next_session_with_identity(None, accepts_commands, cancel)
-    }
-
     pub(crate) fn next_session_for_stage(
         &mut self,
         stage_run_id: &str,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> Result<InteractiveSession, &'static str> {
-        self.next_session_with_identity(Some(stage_run_id), accepts_commands, cancel)
-    }
-
-    fn next_session_with_identity(
-        &mut self,
-        stage_run_id: Option<&str>,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> Result<InteractiveSession, &'static str> {
-        if let Some(session) = self.prepared.take() {
-            if stage_run_id.is_some_and(|id| session.target.stage_run_id() != Some(id)) {
-                return Err("interactive session identity disagrees with stage invocation");
-            }
-            if session.accepts_commands() != accepts_commands {
-                return Err("prepared interactive session capability disagrees with backend");
-            }
-            if let Some(cancel) = cancel {
-                cancel.listen(session.lifetime.clone());
-            }
-            return Ok(session);
-        }
-        Ok(self.mint(stage_run_id, accepts_commands, cancel))
-    }
-
-    pub(crate) fn discard_prepared(&mut self) {
-        drop(self.prepared.take());
-    }
-
-    pub(crate) fn prepare_next_with_commands(
-        &mut self,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> String {
-        let session = self.mint(None, accepts_commands, cancel);
-        let id = session.target.stage_run_id.clone().unwrap();
-        self.prepared = Some(session);
-        id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_target_with_commands(
-        &mut self,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> DebugTarget {
-        self.prepare_next_with_commands(accepts_commands, cancel);
-        self.handle.target()
-    }
-
-    fn mint(
-        &mut self,
-        stage_run_id: Option<&str>,
         accepts_commands: bool,
         cancel: Option<&CancelToken>,
     ) -> InteractiveSession {
@@ -238,11 +161,7 @@ impl InteractiveSessionFactory {
         let lifetime = Arc::new(ExecutionLifetime::default());
         let target = DebugTarget {
             nonce: self.next_nonce,
-            stage_run_id: Some(
-                stage_run_id
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("exec-{}", uuid::Uuid::new_v4())),
-            ),
+            stage_run_id: Some(stage_run_id.to_owned()),
             commands_supported: accepts_commands,
             end_signal: lifetime.end.clone(),
         };
@@ -396,9 +315,6 @@ impl InteractiveSession {
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> DebugTarget {
         self.target.clone()
-    }
-    pub(crate) fn accepts_commands(&self) -> bool {
-        self.target.commands_supported
     }
 }
 

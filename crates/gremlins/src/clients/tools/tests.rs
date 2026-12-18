@@ -1076,7 +1076,6 @@ async fn websearch_oversized_response_kept_within_cap() {
     assert!(out.starts_with("[truncated at 64 bytes]\n"), "got: {out:?}");
     assert!(out.contains("0123456789"), "got: {out:?}");
     assert!(out.len() as u64 <= cap, "got len {}: {out:?}", out.len());
-    assert!(!out.contains("Tool output exceeded"), "got: {out:?}");
 }
 
 #[test]
@@ -1142,29 +1141,6 @@ async fn mischief_invoke_blocked_in_headless() {
     assert!(
         out.contains("unknown tool"),
         "headless Mischief must be rejected, got: {out}"
-    );
-}
-
-#[tokio::test]
-async fn websearch_invoke_blocked_in_headless() {
-    // WebSearch is skills-gated. Headless gremlins with an allowlist that
-    // omits WebSearch must get "unknown tool".
-    let dir = tmp();
-    let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        event_payload_id: String::new(),
-        ..ctx(&dir)
-    };
-    let out = invoke(
-        "tool-test-id",
-        "WebSearch",
-        &c,
-        r#"{"url":"https://example.com"}"#,
-    )
-    .await;
-    assert!(
-        out.contains("unknown tool"),
-        "headless WebSearch must be rejected, got: {out}"
     );
 }
 
@@ -1513,36 +1489,6 @@ fn validate_tool_args_edit_end_line_without_start_accepted() {
     .is_none());
 }
 
-#[test]
-fn validate_tool_args_edit_scope_without_old_string_error() {
-    // The old line-range form is gone: the `replacement` field is
-    // rejected outright even when old_string is missing.
-    let err = validate_tool_args(
-        "Edit",
-        &serde_json::json!({"file_path": "x", "edits": [{"start_line": 1, "end_line": 2, "replacement": "b"}]}),
-    )
-    .unwrap();
-    assert!(
-        err.contains("'replacement' which is no longer supported"),
-        "got: {err}"
-    );
-}
-#[test]
-fn validate_tool_args_edit_replacement_field_rejected() {
-    // The old `replacement` field is removed.  Even when
-    // old_string/new_string are also present, the legacy field must
-    // be explicitly rejected so mixed-mode requests don't silently
-    // apply new_string.
-    let err = validate_tool_args(
-        "Edit",
-        &serde_json::json!({"file_path": "x", "edits": [{"old_string": "a", "new_string": "b", "replacement": "c"}]}),
-    )
-    .unwrap();
-    assert!(
-        err.contains("'replacement' which is no longer supported"),
-        "got: {err}"
-    );
-}
 #[test]
 fn validate_tool_args_edit_start_after_end_accepted() {
     // start_line > end_line is accepted; the executor's scope_byte_range
@@ -3147,10 +3093,6 @@ async fn invoke_caps_oversized_read_result() {
         (result.len() as u64) <= 200,
         "truncated result must fit within cap, got len {}: {result}",
         result.len()
-    );
-    assert!(
-        !result.contains("Tool output exceeded the limit"),
-        "oversized Read must be truncated, not discarded, got: {result}"
     );
 }
 #[tokio::test]

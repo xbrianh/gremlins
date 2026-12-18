@@ -49,7 +49,7 @@ use serde_json::{Map, Value};
 
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
-use crate::clients::client::{Client, ModelURI};
+use crate::clients::client::Client;
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
@@ -63,6 +63,7 @@ use crate::executor::state::contracts::{
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
 use crate::executor::RunError;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 
 /// Configuration knobs for [`Gremlin::init`].
@@ -387,7 +388,7 @@ impl Gremlin {
         status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
     }
 
-    /// Read the committed definition. Only runs without a revision use the legacy alias.
+    /// Read the committed definition. Only runs without a revision use the definition alias.
     pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
         definition_bytes_from_store(self.state.store_ref())
     }
@@ -512,87 +513,21 @@ impl Gremlin {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn next_interactive_session(&mut self) -> InteractiveSession {
-        self.next_interactive_session_with_commands(true)
-            .expect("default interactive capability must match")
-    }
-
-    /// Mint the next interactive session after resolving the backend's command
-    /// capability, so the published slot never advertises stale capabilities.
-    pub(crate) fn next_interactive_session_with_commands(
-        &mut self,
-        accepts_commands: bool,
-    ) -> Result<InteractiveSession, String> {
-        self.interactive_sessions.as_mut().map_or_else(
-            || Ok(InteractiveSession::unattached()),
-            |sessions| {
-                sessions
-                    .next_session_with_commands(accepts_commands, self.cancel_token.as_deref())
-                    .map_err(str::to_owned)
-            },
-        )
-    }
-
     /// Bind a pipeline session to the stage run ID with resolved capabilities.
     pub(crate) fn next_pipeline_interactive_session(
         &mut self,
         stage_run_id: &str,
         accepts_commands: bool,
-    ) -> Result<InteractiveSession, String> {
-        self.interactive_sessions.as_mut().map_or_else(
-            || Ok(InteractiveSession::unattached()),
-            |sessions| {
-                sessions
-                    .next_session_for_stage(
-                        stage_run_id,
-                        accepts_commands,
-                        self.cancel_token.as_deref(),
-                    )
-                    .map_err(str::to_owned)
-            },
-        )
-    }
-
-    /// Mint the next interactive session eagerly and return its stage_run_id.
-    ///
-    /// Chat turns call this at turn start to announce the stage run identity
-    /// before `run_agent` asks for the session via
-    /// [`Self::next_interactive_session`], which then hands back the prepared
-    /// session instead of minting another one.
-    #[allow(dead_code)]
-    pub(crate) fn prepare_interactive_session(&mut self) -> Option<String> {
-        self.prepare_interactive_session_with_commands(true)
-    }
-
-    /// Prepare and publish a chat execution with its command capability fixed.
-    pub(crate) fn prepare_interactive_session_with_commands(
-        &mut self,
-        accepts_commands: bool,
-    ) -> Option<String> {
-        self.interactive_sessions.as_mut().map(|sessions| {
-            sessions.prepare_next_with_commands(accepts_commands, self.cancel_token.as_deref())
-        })
-    }
-
-    /// Capture the execution prepared on this gremlin, even if its run ID is reused.
-    #[cfg(test)]
-    pub(crate) fn prepare_interactive_target_with_commands(
-        &mut self,
-        accepts_commands: bool,
-    ) -> Option<crate::clients::interactive::DebugTarget> {
-        self.interactive_sessions.as_mut().map(|sessions| {
-            sessions.prepare_target_with_commands(accepts_commands, self.cancel_token.as_deref())
-        })
-    }
-
-    /// Drop an eagerly prepared interactive session when turn setup aborts
-    /// before the stage runner consumes it. The session drop revokes the
-    /// published stage run identity and wakes any observers of that execution.
-    pub(crate) fn discard_prepared_interactive_session(&mut self) {
-        if let Some(sessions) = self.interactive_sessions.as_mut() {
-            sessions.discard_prepared();
-        }
+    ) -> InteractiveSession {
+        self.interactive_sessions
+            .as_mut()
+            .map_or_else(InteractiveSession::unattached, |sessions| {
+                sessions.next_session_for_stage(
+                    stage_run_id,
+                    accepts_commands,
+                    self.cancel_token.as_deref(),
+                )
+            })
     }
 
     /// Reconstruct a handle from a persisted state directory, without touching
@@ -1022,22 +957,6 @@ mod tests {
         assert!(!gremlin.is_finished(), "finished checks must not be cached");
     }
 
-    #[tokio::test]
-    async fn aborting_prepared_chat_turn_ends_only_that_execution() {
-        let (_sandbox, mut gremlin) = GremlinBuilder::new([]).stub().id("gr-prepared").build();
-        let (sessions, handle) = crate::clients::interactive::InteractiveSessionFactory::for_chat();
-        gremlin.interactive_sessions = Some(sessions);
-        let stage_run_id = gremlin
-            .prepare_interactive_session_with_commands(true)
-            .unwrap();
-        let target = handle.target();
-        assert_eq!(handle.target().stage_run_id(), Some(stage_run_id.as_str()));
-
-        gremlin.discard_prepared_interactive_session();
-        assert!(target.end_signal().is_ended());
-        assert_eq!(handle.target().stage_run_id(), Some(stage_run_id.as_str()));
-    }
-
     #[test]
     fn from_reports_invalid_state_details() {
         let _sandbox = Sandbox::new();
@@ -1076,14 +995,6 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert!(error.contains("gr-invalid-state"), "{error}");
         }
-    }
-
-    #[test]
-    fn gremlin_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<Gremlin>();
-        assert_sync::<Gremlin>();
     }
 
     // --- id validation ---

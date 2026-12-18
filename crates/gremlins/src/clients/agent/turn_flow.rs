@@ -49,25 +49,6 @@ pub(super) struct RunResolution<'a> {
     pub(super) prefix: &'a str,
 }
 
-#[cfg(test)]
-fn usage_stats(
-    turns: usize,
-    prompt: Option<u64>,
-    completion: Option<u64>,
-    cached: Option<u64>,
-    cache_creation: Option<u64>,
-    reasoning: Option<u64>,
-) -> UsageStats {
-    UsageStats {
-        prompt_tokens: prompt,
-        completion_tokens: completion,
-        cached_input_tokens: cached,
-        cache_creation_input_tokens: cache_creation,
-        reasoning_tokens: reasoning,
-        turns,
-    }
-}
-
 fn completed_run(
     text: Option<String>,
     summary: Option<String>,
@@ -517,28 +498,4 @@ pub(super) async fn emit_turn_artifacts(
         turn.turn_usage.as_ref(),
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{usage_stats, UsageStats};
-
-    #[test]
-    fn event_baseline_preserves_missing_counters_and_reported_zero() {
-        let local = usage_stats(1, None, Some(0), Some(3), None, None);
-        let baseline = usage_stats(2, Some(9), None, Some(4), None, None);
-        let combined = UsageStats::combine(Some(&baseline), Some(&local)).unwrap();
-        assert_eq!(combined.turns, 3);
-        assert_eq!(combined.prompt_tokens, Some(9));
-        assert_eq!(combined.completion_tokens, Some(0));
-        assert_eq!(combined.cached_input_tokens, Some(7));
-        assert_eq!(combined.cache_creation_input_tokens, None);
-        assert_eq!(combined.reasoning_tokens, None);
-        assert_eq!(
-            serde_json::to_value(UsageStats::combine(None, Some(&local))).unwrap(),
-            serde_json::to_value(&local).unwrap(),
-        );
-        assert_eq!(local.turns, 1);
-        assert_eq!(local.prompt_tokens, None);
-    }
 }

@@ -8,10 +8,10 @@ use indexmap::IndexMap;
 
 use super::key_referenced_in_text;
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
-use crate::clients::client::ModelURI;
 use crate::definition::r#static::error::StageError;
 use crate::definition::r#static::loader::{self, StageEntry, StageNode};
 use crate::definition::r#static::StaticDefinition;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
 use crate::schemas::error::SchemaError;
 use crate::stage_spec::constants::FRAMEWORK_KEYS;

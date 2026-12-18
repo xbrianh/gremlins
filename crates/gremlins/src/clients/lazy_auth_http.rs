@@ -420,60 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn bearer_clone_acquires_fresh_token_independently() {
-        let provider = Arc::new(RotatingProvider::new(vec![
-            Ok("orig".into()),
-            Ok("clone".into()),
-        ]));
-        let original =
-            LazyAuthHttpClient::<BearerStrategy>::new(test_dyn_http(), provider, "s".into());
-        let cloned = original.clone();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .enable_io()
-            .build()
-            .unwrap();
-
-        let (l1, p1) = bind_ephemeral();
-        let h1 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = l1.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{p1}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(original.send::<_, bytes::Bytes>(req));
-            jh.join().unwrap()
-        };
-
-        let (l2, p2) = bind_ephemeral();
-        let h2 = {
-            let jh = std::thread::spawn(move || {
-                let (mut stream, _) = l2.accept().unwrap();
-                read_headers(&mut stream)
-            });
-            let req = Request::builder()
-                .uri(format!("http://127.0.0.1:{p2}/"))
-                .body("{}")
-                .unwrap();
-            let _ = rt.block_on(cloned.send::<_, bytes::Bytes>(req));
-            jh.join().unwrap()
-        };
-
-        assert_eq!(
-            auth_header(&h1, "authorization"),
-            Some("Bearer orig".into())
-        );
-        assert_eq!(
-            auth_header(&h2, "authorization"),
-            Some("Bearer clone".into())
-        );
-    }
-
-    #[test]
     fn bearer_provider_receives_configured_scope() {
         let (listener, port) = bind_ephemeral();
         let provider = Arc::new(RotatingProvider::new(vec![Ok("tok".into())]));

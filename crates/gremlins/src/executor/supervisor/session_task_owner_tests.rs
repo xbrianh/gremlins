@@ -1,6 +1,6 @@
 use super::super::create_chat_gremlin;
 use super::*;
-use crate::clients::client::ModelURI;
+use crate::model_uri::ModelURI;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -370,7 +370,6 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
     assert_eq!(session.get_chat_run_id().await, Some(new_id));
     assert!(session.get_chat_gremlin_keys().await.is_empty());
     assert!(session.get_current_turn().await.is_none());
-    assert!(session.is_alive());
     assert!(!session.is_closed().await);
     session.teardown(true).await;
 }

@@ -20,7 +20,7 @@ pub struct UsageStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCallUsage {
     pub request_id: String,
-    /// Empty for conversational requests and legacy records.
+    /// Empty for ordinary conversational requests.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub request_kind: String,
     pub provider: String,

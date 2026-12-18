@@ -1,31 +1,5 @@
 use super::tool_specs::tool_param_schema;
 
-/// Build a short summary of the fields present in a mixed-mode edit object,
-/// so the error message shows what the model actually sent.
-fn describe_edit_provided_fields(obj: &serde_json::Map<String, serde_json::Value>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for key in &["start_line", "end_line", "old_string", "new_string"] {
-        if let Some(v) = obj.get(*key) {
-            let display = match v {
-                serde_json::Value::String(s) => {
-                    if s.len() > 40 {
-                        format!("{}<{} chars>", key, s.len())
-                    } else {
-                        format!("{key}={s:?}")
-                    }
-                }
-                other => format!("{key}={other}"),
-            };
-            parts.push(display);
-        }
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" (provided: {})", parts.join(", "))
-    }
-}
-
 /// Check that all required tool arguments are present and have the correct types.
 /// Returns an error message string on failure, or `None` if valid.
 pub(crate) fn validate_tool_args(name: &str, args: &serde_json::Value) -> Option<String> {
@@ -123,17 +97,6 @@ pub(crate) fn validate_tool_args(name: &str, args: &serde_json::Value) -> Option
                         ));
                     }
                 };
-                // 'replacement' (the old range-mode field) is removed — reject it
-                // explicitly even when old_string/new_string are also present,
-                // so legacy mixed-mode requests don't silently apply new_string.
-                if obj.contains_key("replacement") {
-                    let provided = describe_edit_provided_fields(obj);
-                    return Some(format!(
-                        "Error: edit {} has 'replacement' which is no longer supported — use 'new_string' instead{}",
-                        i + 1,
-                        provided
-                    ));
-                }
                 if !obj.contains_key("old_string") {
                     return Some(format!(
                         "Error: edit {} missing 'old_string' for Edit tool",

@@ -139,11 +139,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
             serde_json::json!({"kind": "chat"}).as_object().unwrap(),
         );
     }
-    let (sessions, handle) = if chat {
-        InteractiveSessionFactory::for_chat()
-    } else {
-        InteractiveSessionFactory::for_pipeline()
-    };
+    let (sessions, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(gremlin.execution_inputs.clone());
     gremlin.interactive_sessions = Some(sessions);
     // Finish startup recovery before the backend replaces the checkpoint with

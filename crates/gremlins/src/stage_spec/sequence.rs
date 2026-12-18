@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::clients::client::ModelURI;
+use crate::model_uri::ModelURI;
 use crate::stage_spec::composite::StageAttrs;
 
 #[derive(Debug, Clone)]

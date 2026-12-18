@@ -289,7 +289,6 @@ impl Gremlin {
         // command, so injection payloads like $(...) are not executed.
         let mut substitution_env: HashMap<String, String> = HashMap::new();
         let mut key_to_env: HashMap<String, String> = HashMap::new();
-        let mut used_names: HashMap<String, u32> = HashMap::new();
         let empty_subs = HashMap::new();
         let substituted: Vec<String> = cmds
             .iter()
@@ -301,7 +300,6 @@ impl Gremlin {
                     &empty_subs,
                     &mut substitution_env,
                     &mut key_to_env,
-                    &mut used_names,
                 )
             })
             .collect();

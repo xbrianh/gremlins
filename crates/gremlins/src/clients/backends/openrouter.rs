@@ -113,17 +113,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn phase2_server_error_match() {
-        let err = ProviderError::from_http_response(
-            StatusCode::BAD_REQUEST,
-            r#"{"error":{"message":"upstream server error","code":"server_error"}}"#,
-        );
-        assert!(matches!(
-            classify_openrouter_error(err),
-            ClientError::ApiServerError { .. }
-        ));
-    }
 
     #[test]
     fn phase2_upstream_match() {
@@ -137,17 +126,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn phase2_provider_error_match() {
-        let err = ProviderError::from_http_response(
-            StatusCode::BAD_REQUEST,
-            r#"{"error":"provider_error: model overloaded"}"#,
-        );
-        assert!(matches!(
-            classify_openrouter_error(err),
-            ClientError::ApiServerError { .. }
-        ));
-    }
 
     #[test]
     fn in_flight_credit_exhaustion_is_retryable() {

@@ -5,7 +5,7 @@ use crate::clients::compaction::ResolvedRequestContext;
 use crate::executor::state::contracts::{MissingArtifact, StateStore};
 use rig_core::completion::Message;
 
-/// Deserialize a legacy message array or a context-bearing conversation envelope.
+/// Deserialize messages from a conversation envelope.
 pub(crate) fn messages_from_conversation(json: &str) -> Result<Vec<Message>, String> {
     conversation_from_json(json).map(|(messages, _)| messages)
 }
@@ -13,26 +13,29 @@ pub(crate) fn messages_from_conversation(json: &str) -> Result<Vec<Message>, Str
 fn conversation_from_json(
     json: &str,
 ) -> Result<(Vec<Message>, Option<ResolvedRequestContext>), String> {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum ConversationArtifact {
-        Legacy(Vec<Message>),
-        Envelope {
-            messages: Vec<Message>,
-            #[serde(default)]
-            request_context: Option<Box<ResolvedRequestContext>>,
-        },
+    if !json.trim_start().starts_with('{') {
+        return Err("chat: failed to parse conversation artifact: expected JSON object".into());
     }
+    let artifact: ConversationArtifact<Vec<Message>> = serde_json::from_str(json)
+        .map_err(|e| format!("chat: failed to parse conversation artifact: {e}"))?;
+    Ok((artifact.messages, artifact.request_context))
+}
 
-    match serde_json::from_str(json)
-        .map_err(|e| format!("chat: failed to parse conversation artifact: {e}"))?
-    {
-        ConversationArtifact::Legacy(messages) => Ok((messages, None)),
-        ConversationArtifact::Envelope {
-            messages,
-            request_context,
-        } => Ok((messages, request_context.map(|context| *context))),
-    }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConversationArtifact<M> {
+    messages: M,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_context: Option<ResolvedRequestContext>,
+}
+
+pub(crate) fn conversation_to_json(
+    messages: &[Message],
+    context: Option<ResolvedRequestContext>,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&ConversationArtifact {
+        messages,
+        request_context: context,
+    })
 }
 
 /// Persist messages to `artifact://conversation/{turn:04}.json`.
@@ -52,11 +55,7 @@ pub(crate) async fn persist_chat_conversation_turn_with_context(
     messages: &[Message],
     context: Option<ResolvedRequestContext>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let value = match context {
-        Some(context) => serde_json::json!({"messages": messages, "request_context": context}),
-        None => serde_json::to_value(messages)?,
-    };
-    let json = serde_json::to_string(&value).map_err(|e| {
+    let json = conversation_to_json(messages, context).map_err(|e| {
         format!("chat: failed to serialize conversation artifact for turn {turn}: {e}")
     })?;
     let uri = Uri::parse(&conversation_uri(turn))?;
@@ -75,7 +74,9 @@ pub(crate) fn chat_turn_from_stage_name(name: &str) -> Option<usize> {
 /// Best-effort clearing of partial messages from a cancelled turn.
 pub(crate) async fn clear_chat_turn_artifact(store: &dyn StateStore, turn: usize) {
     if let Ok(uri) = Uri::parse(&conversation_uri(turn)) {
-        let _ = store.write_into_registry(&uri, "[]").await;
+        if let Ok(json) = conversation_to_json(&[], None) {
+            let _ = store.write_into_registry(&uri, &json).await;
+        }
     }
 }
 
@@ -88,7 +89,7 @@ pub(crate) async fn read_chat_conversation(
 }
 
 /// The last nonempty committed turn owns the context; never inherit context
-/// across a newer legacy/context-free turn. Empty cleared turns do not own it.
+/// across a newer context-free turn. Empty cleared turns do not own it.
 pub(crate) async fn read_chat_conversation_with_context(
     store: &dyn StateStore,
     max_turn: Option<usize>,
@@ -157,7 +158,8 @@ pub(crate) async fn persist_compacted_conversation_with_context(
         let Ok(uri) = Uri::parse(&key) else {
             continue;
         };
-        store.write_into_registry(&uri, "[]").await?;
+        let json = conversation_to_json(&[], None)?;
+        store.write_into_registry(&uri, &json).await?;
     }
     Ok(())
 }
@@ -178,10 +180,6 @@ mod tests {
         persist_chat_conversation_turn(&store, 1, &messages)
             .await
             .unwrap();
-        assert_eq!(
-            store.content(&conversation_uri(1), None).await.unwrap(),
-            serde_json::to_string(&serde_json::to_value(&messages).unwrap()).unwrap(),
-        );
         persist_chat_conversation_turn(&store, 1001, &messages)
             .await
             .unwrap();
@@ -196,7 +194,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.content(&conversation_uri(1001), None).await.unwrap(),
-            "[]"
+            r#"{"messages":[]}"#
         );
         assert_eq!(
             store
@@ -212,33 +210,8 @@ mod tests {
         clear_chat_turn_artifact(&store, 1).await;
         assert_eq!(
             store.content(&conversation_uri(1), None).await.unwrap(),
-            "[]"
+            r#"{"messages":[]}"#
         );
-    }
-
-    #[test]
-    fn conversation_decoder_accepts_legacy_arrays_and_envelopes() {
-        let messages = vec![Message::user("saved history")];
-        let value = serde_json::to_value(&messages).unwrap();
-        for artifact in [value.clone(), serde_json::json!({"messages": value})] {
-            let (restored, context) = conversation_from_json(&artifact.to_string()).unwrap();
-            assert_eq!(serde_json::to_value(restored).unwrap(), value);
-            assert!(context.is_none());
-        }
-        // Older envelopes have no provider and must remain readable.
-        let artifact = serde_json::json!({
-            "messages": value,
-            "request_context": {
-                "model": "old-model", "system": null, "tools": [],
-                "extra": null, "temperature": null, "max_tokens": null
-            }
-        });
-        let (restored, context) = conversation_from_json(&artifact.to_string()).unwrap();
-        assert_eq!(serde_json::to_value(restored).unwrap(), value);
-        let context = context.unwrap();
-        assert!(context.provider.is_empty());
-        assert!(context.system.is_none());
-        assert_eq!(context.model, "old-model");
     }
 
     #[test]

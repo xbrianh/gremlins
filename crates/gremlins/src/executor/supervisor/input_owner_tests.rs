@@ -1,11 +1,9 @@
 use super::*;
-use crate::clients::{
-    client::ModelURI,
-    execution_input::{
-        ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
-    },
+use crate::clients::execution_input::{
+    ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
 };
 use crate::executor::supervisor::{chat, session_task::spawn_session_task, CancelToken};
+use crate::model_uri::ModelURI;
 use serde_json::json;
 
 struct Fixture {

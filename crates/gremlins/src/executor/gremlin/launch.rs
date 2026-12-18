@@ -147,12 +147,6 @@ fn reserve_launch(definition_name: &str, config: &GremlinConfig) -> Result<Greml
         loop {
             let hex = state::token_hex(2);
             let candidate = format!("{definition_name}-{hex}");
-            // Reject candidates whose legacy (non-padded) directory
-            // already exists so that a new run never reuses a stale id.
-            let legacy = config::state_root().join(&candidate);
-            if legacy.is_dir() {
-                continue;
-            }
             match std::fs::create_dir(state::attempt_dir_path(&candidate, 1)) {
                 Ok(()) => break GremlinId(candidate),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

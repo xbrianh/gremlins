@@ -185,15 +185,6 @@ impl GitHubAppTokenProvider {
         )
     }
 
-    /// Create a provider that does NOT persist refreshed tokens — useful for
-    /// read-only validation commands.
-    pub fn new_without_persister(
-        client_id: impl Into<String>,
-        refresh_token: impl Into<String>,
-    ) -> Self {
-        Self::with_parts(client_id.into(), refresh_token.into(), None, refresh_url())
-    }
-
     /// Full constructor for tests and internal wiring.
     pub(crate) fn with_parts(
         client_id: String,

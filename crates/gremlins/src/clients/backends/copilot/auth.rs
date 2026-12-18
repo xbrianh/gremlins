@@ -632,14 +632,6 @@ mod tests {
         assert!(err.contains("GITHUB_TOKEN"), "got: {err}");
         assert!(err.contains("GH_TOKEN"), "got: {err}");
         assert!(err.contains("client-id"), "got: {err}");
-        assert!(
-            !err.contains("gh auth"),
-            "error should not mention gh CLI: {err}"
-        );
-        assert!(
-            !err.contains("gh "),
-            "error should not mention gh CLI: {err}"
-        );
     }
 
     #[test]

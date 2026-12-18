@@ -11,34 +11,10 @@ use super::durable::{acquire_lock, resume_write_failure};
 const JOURNAL: &str = ".resume-model-recovery.json";
 const PUBLICATION_ID: &str = "resume_publication_id";
 
-// Read legacy byte-array journals, but always write UTF-8 strings.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Backup {
-    Text(String),
-    Legacy(Vec<u8>),
-}
-impl Backup {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Text(text) => text.as_bytes(),
-            Self::Legacy(bytes) => bytes,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct Journal {
-    state: Backup,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    definition: Option<Backup>,
-    #[serde(default)]
-    remove_definition: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    committed_state: Option<Backup>,
-    #[serde(default)]
+    committed_state: String,
     committed: bool,
-    #[serde(default)]
     invalidate_finished: bool,
 }
 
@@ -182,17 +158,7 @@ pub(super) fn publish_definition(
     let metadata = stage(dir, target_state.as_bytes())?;
     let snapshot = definition.map(|bytes| stage(dir, bytes)).transpose()?;
     let mut journal = Journal {
-        state: Backup::Text(original_state),
-        definition: if definition.is_some() {
-            old_definition.map(|bytes| match String::from_utf8(bytes) {
-                Ok(text) => Backup::Text(text),
-                Err(e) => Backup::Legacy(e.into_bytes()),
-            })
-        } else {
-            None
-        },
-        remove_definition: definition.is_some() && !dir.join("definition.json").exists(),
-        committed_state: Some(Backup::Text(target_state)),
+        committed_state: target_state,
         committed: false,
         invalidate_finished: invalidate_terminal,
     };
@@ -202,7 +168,7 @@ pub(super) fn publish_definition(
     }
     replace(dir, JOURNAL, &journal_bytes)?;
     let publication = (|| {
-        // The undo record must be durable before either target is replaced.
+        // The recovery journal must be durable before state is replaced.
         sync_dir(dir)?;
         #[cfg(test)]
         publication_boundary(dir, "before-commit");
@@ -213,14 +179,14 @@ pub(super) fn publish_definition(
         Ok::<(), String>(())
     })();
     if let Err(error) = publication {
-        // A failed precommit publication retains undo data until recovery succeeds.
+        // A failed precommit publication retains its journal until recovery succeeds.
         if !dir.join(JOURNAL).exists() {
             replace(dir, JOURNAL, &journal_bytes).and_then(|()| sync_dir(dir)).map_err(|e| {
                 format!("failed to publish resume state: {error}; preserving recovery journal failed: {e}")
             })?;
         }
-        recover_unlocked(dir).map_err(|rollback| {
-            format!("failed to publish resume state: {error}; snapshot rollback failed: {rollback}")
+        recover_unlocked(dir).map_err(|recovery| {
+            format!("failed to publish resume state: {error}; recovery failed: {recovery}")
         })?;
         return Err(format!("failed to publish resume state: {error}"));
     }
@@ -239,7 +205,6 @@ pub(super) fn publish_definition(
     let cleanup = (|| {
         #[cfg(test)]
         publication_boundary(dir, "after-commit");
-        // The flag also supports recovery of journals written by older versions.
         resume_write_failure("journal-commit").map_err(|e| e.to_string())?;
         replace(
             dir,
@@ -247,8 +212,8 @@ pub(super) fn publish_definition(
             &serde_json::to_vec(&journal).map_err(|e| e.to_string())?,
         )?;
         sync_dir(dir)?;
-        // Legacy readers keep the old alias until commit; revision-backed
-        // readers use the durable archive even while this alias is still old.
+        // Update the definition alias only after commit; revision-backed
+        // readers use the durable archive while the alias is still unchanged.
         if let Some(snapshot) = snapshot {
             resume_write_failure("alias").map_err(|e| e.to_string())?;
             snapshot
@@ -278,32 +243,26 @@ fn journal_is_committed(dir: &Path, journal: &Journal) -> bool {
     let Ok(current) = fs::read(dir.join("state.json")) else {
         return false;
     };
-    if let Some(target) = &journal.committed_state {
-        if current == target.bytes() {
-            return true;
-        }
-        let publication_id = |bytes: &[u8]| {
-            serde_json::from_slice::<Map<String, Value>>(bytes)
-                .ok()?
-                .get(PUBLICATION_ID)?
-                .as_str()
-                .map(str::to_owned)
-        };
-        if let Some(id) = publication_id(target.bytes()) {
-            return publication_id(&current).as_ref() == Some(&id);
-        }
+    let target = journal.committed_state.as_bytes();
+    if current == target {
+        return true;
     }
-    // A generic writer may have changed state during an interrupted legacy
-    // publication. Without an explicit target, only the backup pair is known.
+    let publication_id = |bytes: &[u8]| {
+        serde_json::from_slice::<Map<String, Value>>(bytes)
+            .ok()?
+            .get(PUBLICATION_ID)?
+            .as_str()
+            .map(str::to_owned)
+    };
+    if let Some(id) = publication_id(target) {
+        return publication_id(&current).as_ref() == Some(&id);
+    }
     false
 }
 
 fn restore_committed_alias(dir: &Path, journal: &Journal) -> Result<(), String> {
-    let Some(target) = &journal.committed_state else {
-        return Ok(());
-    };
     let state: Map<String, Value> =
-        serde_json::from_slice(target.bytes()).map_err(|e| e.to_string())?;
+        serde_json::from_str(&journal.committed_state).map_err(|e| e.to_string())?;
     if let Some(Value::String(id)) = state.get("definition_revision") {
         if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("invalid definition revision in recovery journal".into());
@@ -333,7 +292,7 @@ fn publication_boundary(dir: &Path, boundary: &str) {
     });
 }
 
-// Caller owns state.json.lock, including when invoked during publication rollback.
+// Caller owns state.json.lock, including when invoked after publication failure.
 pub(super) fn recover_unlocked(dir: &Path) -> Result<bool, String> {
     let bytes = match fs::read(dir.join(JOURNAL)) {
         Ok(bytes) => bytes,
@@ -352,48 +311,9 @@ pub(super) fn recover_unlocked(dir: &Path) -> Result<bool, String> {
         sync_dir(dir)?;
         return Ok(true);
     }
-    // New-format publication never changes either backup before the state
-    // commit. An unmatched target must not overwrite unrelated worker progress.
-    if journal.committed_state.is_some() {
-        fs::remove_file(dir.join(JOURNAL)).map_err(|e| e.to_string())?;
-        sync_dir(dir)?;
-        return Ok(true);
-    }
-    for (name, backup) in [
-        ("definition.json", journal.definition.as_ref()),
-        ("state.json", Some(&journal.state)),
-    ] {
-        let Some(backup) = backup else { continue };
-        if fs::read(dir.join(name)).ok().as_deref() == Some(backup.bytes()) {
-            continue;
-        }
-        if name == "definition.json" {
-            resume_write_failure("snapshot").map_err(|e| e.to_string())?;
-        }
-        resume_write_failure("rollback").map_err(|e| e.to_string())?;
-        replace(dir, name, backup.bytes())?;
-    }
-    if journal.remove_definition {
-        match fs::remove_file(dir.join("definition.json")) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    sync_dir(dir)?;
-    // Do not apply the publication-only removal fault to rollback cleanup.
+    // An unmatched target must not overwrite unrelated worker progress.
     fs::remove_file(dir.join(JOURNAL)).map_err(|e| e.to_string())?;
-    if let Err(error) = sync_dir(dir) {
-        // Retain retry information when durability of cleanup is uncertain.
-        replace(dir, JOURNAL, &bytes)
-            .and_then(|()| sync_dir(dir))
-            .map_err(|preserve| {
-                format!(
-                    "recovery directory sync failed: {error}; preserving journal failed: {preserve}"
-                )
-            })?;
-        return Err(error);
-    }
+    sync_dir(dir)?;
     Ok(true)
 }
 
@@ -416,8 +336,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("state.json"), b"{}").unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        let legacy = b"{ \"model\" : \"old\" }\n";
-        store.initialize_definition(legacy).unwrap();
+        let initial = b"{ \"model\" : \"old\" }\n";
+        store.initialize_definition(initial).unwrap();
         let expected = store.state_tree();
         let metadata = json!({"requested_selection":{"model":"new"},"resolved_selection":{"model":"provider/new"}});
         store
@@ -435,7 +355,7 @@ mod tests {
             store
                 .read_definition_revision(history[0]["id"].as_str().unwrap())
                 .unwrap(),
-            legacy
+            initial
         );
         assert_eq!(history[1]["predecessor"], history[0]["id"]);
         assert_eq!(
@@ -461,7 +381,7 @@ mod tests {
         let history = state["definition_history"].as_array().unwrap();
         assert_eq!(history.len(), 3);
         assert!(history[0]["predecessor"].is_null());
-        for (index, bytes) in [legacy.as_slice(), b"new snapshot", b"third snapshot\n"]
+        for (index, bytes) in [initial.as_slice(), b"new snapshot", b"third snapshot\n"]
             .into_iter()
             .enumerate()
         {
@@ -648,8 +568,9 @@ mod tests {
         fs::write(
             dir.path().join(JOURNAL),
             serde_json::to_vec(&json!({
-                "state": "{}", "definition": "backup", "remove_definition": true,
-                "committed_state": "{\"resume_publication_id\":\"unpublished\"}"
+                "committed_state": "{\"resume_publication_id\":\"unpublished\"}",
+                "committed": false,
+                "invalidate_finished": false
             }))
             .unwrap(),
         )
@@ -821,9 +742,9 @@ mod tests {
         fs::write(
             dir.path().join(JOURNAL),
             serde_json::to_vec(&json!({
-                "state": original,
                 "committed_state": target.to_string(),
-                "committed": false
+                "committed": false,
+                "invalidate_finished": false
             }))
             .unwrap(),
         )
@@ -892,135 +813,5 @@ mod tests {
         write.unwrap();
         atomic.unwrap();
         assert!(publication.is_err());
-    }
-
-    #[test]
-    fn failed_rollback_preserves_string_journal_for_recovery() {
-        {
-            let fault = "metadata-and-rollback";
-            let dir = tempfile::tempdir().unwrap();
-            let store = seed(dir.path());
-            let original = fs::read(dir.path().join("state.json")).unwrap();
-            let journal = json!({
-                "state": String::from_utf8(original.clone()).unwrap(),
-                "definition": "{\"model\":\"old\"}"
-            });
-            fs::write(
-                dir.path().join(JOURNAL),
-                serde_json::to_vec(&journal).unwrap(),
-            )
-            .unwrap();
-            fs::write(dir.path().join("definition.json"), b"interrupted snapshot").unwrap();
-            set_resume_write_failure(Some(fault));
-            let result = store.recover_resume();
-            set_resume_write_failure(None);
-            assert!(result.unwrap_err().to_string().contains("rollback"));
-            let journal: Value =
-                serde_json::from_slice(&fs::read(dir.path().join(JOURNAL)).unwrap()).unwrap();
-            assert!(journal["state"].is_string());
-            assert!(journal["definition"].is_string());
-            assert!(store.recover_resume().unwrap());
-            assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), original);
-            assert!(!store.recover_resume().unwrap());
-        }
-    }
-
-    #[test]
-    fn committed_publication_survives_restart_with_journal() {
-        for fault in ["journal-removal", "journal-removal-and-rollback"] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = seed(dir.path());
-            set_resume_write_failure(Some(fault));
-            let result = store.publish_resume(
-                json!({"status":"running"}).as_object().unwrap(),
-                Some(b"new snapshot"),
-            );
-            set_resume_write_failure(None);
-            result.unwrap();
-            let committed = fs::read(dir.path().join("state.json")).unwrap();
-            assert!(dir.path().join(JOURNAL).exists());
-            drop(store);
-            let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-            reopened.recover_resume().unwrap();
-            assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), committed);
-            assert_eq!(
-                fs::read(dir.path().join("definition.json")).unwrap(),
-                b"new snapshot"
-            );
-            assert!(!reopened.recover_resume().unwrap());
-        }
-    }
-
-    #[test]
-    fn recovery_requires_explicit_commit_evidence() {
-        for legacy in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = seed(dir.path());
-            let original = fs::read_to_string(dir.path().join("state.json")).unwrap();
-            set_resume_write_failure(Some("journal-removal"));
-            let result = store.publish_resume(
-                json!({"status":"running"}).as_object().unwrap(),
-                Some(b"new snapshot"),
-            );
-            set_resume_write_failure(None);
-            result.unwrap();
-            let mut journal: Value =
-                serde_json::from_slice(&fs::read(dir.path().join(JOURNAL)).unwrap()).unwrap();
-            journal.as_object_mut().unwrap().remove("committed");
-            if legacy {
-                journal.as_object_mut().unwrap().remove("committed_state");
-            }
-            fs::write(
-                dir.path().join(JOURNAL),
-                serde_json::to_vec(&journal).unwrap(),
-            )
-            .unwrap();
-            assert!(store.recover_resume().unwrap());
-            if legacy {
-                assert_eq!(
-                    fs::read_to_string(dir.path().join("state.json")).unwrap(),
-                    original
-                );
-                assert_eq!(
-                    fs::read(dir.path().join("definition.json")).unwrap(),
-                    br#"{"model":"old"}"#
-                );
-            } else {
-                assert_ne!(
-                    fs::read_to_string(dir.path().join("state.json")).unwrap(),
-                    original
-                );
-                assert_eq!(store.state_tree()["status"], "running");
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_precommit_journal_restores_definition() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = seed(dir.path());
-        let original = fs::read_to_string(dir.path().join("state.json")).unwrap();
-        let journal = json!({"state":original,"definition":b"old snapshot".to_vec()});
-        fs::write(
-            dir.path().join(JOURNAL),
-            serde_json::to_vec(&journal).unwrap(),
-        )
-        .unwrap();
-        fs::write(dir.path().join("definition.json"), b"uncommitted snapshot").unwrap();
-        // Valid JSON from an unrelated writer is not proof of a legacy commit.
-        fs::write(
-            dir.path().join("state.json"),
-            br#"{"status":"paused","cost":99}"#,
-        )
-        .unwrap();
-        assert!(store.recover_resume().unwrap());
-        assert_eq!(
-            fs::read(dir.path().join("definition.json")).unwrap(),
-            b"old snapshot"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("state.json")).unwrap(),
-            original
-        );
     }
 }

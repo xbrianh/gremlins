@@ -251,63 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keys_are_unsupported_descriptor_fields_not_chat_preflight_errors() {
-        let object = "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value";
-        for key in ["id", "stage", "stage_id", "execution_id", "stage_run_id"] {
-            for target in [
-                None,
-                Some(json!({"id":"run", "nonce":7})),
-                Some(json!("r:run:x:invocation")),
-            ] {
-                for value in [Value::Null, json!("old")] {
-                    let mut request = json!({"op":"chat", "text":"fix", "nonce":7});
-                    if let Some(target) = &target {
-                        request["target"] = target.clone();
-                    }
-                    request[key] = value;
-                    if target.as_ref().is_some_and(Value::is_string) {
-                        assert!(chat_preflight(&request).is_ok());
-                        assert_eq!(
-                            descriptor(&request).unwrap_err(),
-                            format!("unsupported input field '{key}'")
-                        );
-                    } else {
-                        let expected = if target.is_none() {
-                            "missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'"
-                        } else {
-                            object
-                        };
-                        assert_eq!(chat_preflight(&request).unwrap_err(), expected);
-                        assert_eq!(descriptor(&request).unwrap_err(), expected);
-                    }
-                }
-            }
-            let mut input = request();
-            input[key] = Value::Null;
-            assert_eq!(
-                descriptor(&input).unwrap_err(),
-                format!("unsupported input field '{key}'")
-            );
-        }
-        for target in [
-            json!({}),
-            json!({"id":"run", "stage_run_id":"invocation", "nonce":7}),
-            json!({"execution_id":null}),
-        ] {
-            let mut request = chat(target);
-            request["text"] = Value::Null;
-            assert_eq!(chat_preflight(&request).unwrap_err(), object);
-            assert_eq!(descriptor(&request).unwrap_err(), object);
-            request["op"] = json!("input");
-            request.as_object_mut().unwrap().remove("text");
-            assert_eq!(
-                descriptor(&request).unwrap_err(),
-                "missing or invalid 'target'; use 'target' CorrId string"
-            );
-        }
-    }
-
-    #[test]
     fn invalid_fields_and_targets_preserve_request_ids_in_error_frames() {
         for op in ["input", "chat"] {
             let mut base = json!({"op":op, "req_id":"r", "target":"r:run:x:invocation", "nonce":7});

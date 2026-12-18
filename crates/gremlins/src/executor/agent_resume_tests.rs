@@ -2,14 +2,16 @@ use super::{pipeline_conversation_uri, pipeline_history, run_agent};
 use crate::artifacts::uri::Uri;
 use crate::builders::agent::AgentBuilder;
 use crate::clients::backend::{Backend, ClientError, RunParams};
-use crate::clients::client::{install_test_backend, ModelURI};
+use crate::clients::client::install_test_backend;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::definition::StaticDefinition;
+use crate::executor::chat_conversation::conversation_to_json;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::state::{FileSystemStateStore, StateData};
 use crate::executor::test_harness::GremlinBuilder;
 use crate::executor::RunError;
+use crate::model_uri::ModelURI;
 use rig_core::completion::Message;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -21,7 +23,7 @@ async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
     store
         .write_into_registry(
             &Uri::parse(&saved).unwrap(),
-            &serde_json::to_string(&vec![Message::user("saved execution only")]).unwrap(),
+            &conversation_to_json(&[Message::user("saved execution only")], None).unwrap(),
         )
         .await
         .unwrap();
@@ -52,7 +54,7 @@ async fn long_structural_paths_can_save_and_reload_checkpoints() {
     store
         .write_into_registry(
             &Uri::parse(&uri).unwrap(),
-            &serde_json::to_string(&vec![Message::user("saved")]).unwrap(),
+            &conversation_to_json(&[Message::user("saved")], None).unwrap(),
         )
         .await
         .unwrap();
@@ -73,7 +75,10 @@ async fn unsaved_agent_execution_starts_without_history() {
     let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
     assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
     store
-        .write_into_registry(&Uri::parse(&uri).unwrap(), "[]")
+        .write_into_registry(
+            &Uri::parse(&uri).unwrap(),
+            &conversation_to_json(&[], None).unwrap(),
+        )
         .await
         .unwrap();
     assert!(pipeline_history(&store, &uri).await.unwrap().is_none());
@@ -189,7 +194,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
             .state
             .write_into_registry(
                 &Uri::parse(&uri).unwrap(),
-                &serde_json::to_string(&vec![Message::user("obsolete checkpoint")]).unwrap(),
+                &conversation_to_json(&[Message::user("obsolete checkpoint")], None).unwrap(),
             )
             .await
             .unwrap();
@@ -220,7 +225,7 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
             .state
             .write_into_registry(
                 &Uri::parse(&uri).unwrap(),
-                &serde_json::to_string(&vec![Message::user("obsolete checkpoint")]).unwrap(),
+                &conversation_to_json(&[Message::user("obsolete checkpoint")], None).unwrap(),
             )
             .await
             .unwrap();

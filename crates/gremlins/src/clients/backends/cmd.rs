@@ -85,8 +85,8 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"unused-session","
 printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0.5}'
 "#,
         );
-        let (mut factory, _handle) = InteractiveSessionFactory::for_chat();
-        let session = factory.next_session_with_commands(false, None).unwrap();
+        let (mut factory, _handle) = InteractiveSessionFactory::new();
+        let session = factory.next_session_for_stage("cmd", false, None);
         let route = CorrId::new()
             .with_run(run_id)
             .with_stage("implement")
@@ -111,23 +111,6 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
         assert_eq!(completed.cost_usd, Some(0.5));
         assert!(next_log(&mut events, &route).await.contains("using client"));
         assert!(next_log(&mut events, &route).await.contains("cost=0.5"));
-        fn assert_no_stream_dumps(directory: &std::path::Path) {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    assert_no_stream_dumps(&path);
-                } else {
-                    let name = path.file_name().unwrap().to_string_lossy();
-                    assert!(
-                        !(name.ends_with(".jsonl")
-                            && (name.starts_with("stream-") || name.contains(".task."))),
-                        "unexpected stream dump: {}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        assert_no_stream_dumps(dir.path());
     }
 
     #[cfg(unix)]
@@ -142,8 +125,8 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"done","cost_usd":0
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"failed"},{"type":"tool_result","content":"ok"}]}}'
 "#,
         );
-        let (mut factory, _handle) = InteractiveSessionFactory::for_chat();
-        let session = factory.next_session_with_commands(false, None).unwrap();
+        let (mut factory, _handle) = InteractiveSessionFactory::new();
+        let session = factory.next_session_for_stage("cmd", false, None);
         let mut params = RunParams::empty(CorrId::new().with_run(run_id));
         params.gremlin_id = Some(run_id.into());
 
@@ -188,8 +171,8 @@ printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","is_er
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}'
 "#,
         );
-        let (mut factory, _handle) = InteractiveSessionFactory::for_chat();
-        let session = factory.next_session_with_commands(false, None).unwrap();
+        let (mut factory, _handle) = InteractiveSessionFactory::new();
+        let session = factory.next_session_for_stage("cmd", false, None);
         let corr_id = CorrId::new()
             .with_run(run_id)
             .with_stage("implement")

@@ -1,15 +1,14 @@
 //! Client specifiers and lazy backend construction.
 //!
-//! The model specifier grammar lives in [`crate::model_uri::ModelURI`] (re-exported
-//! from this module for backwards compatibility). This module owns the set of
-//! providers the harness can actually construct ([`is_known_provider`]), and
+//! The model specifier grammar lives in [`crate::model_uri::ModelURI`].
+//! This module owns the providers the harness can construct ([`is_known_provider`]) and
 //! [`Client`], which turns a [`ModelURI`] into a live [`Backend`] on first use.
 //!
 //! Backends are built lazily and memoised behind [`Client::get_or_build_backend`]
 //! so that parsing a definition never requires credentials: whichever process
 //! eventually runs a stage is the one that pays for resolving the API key.
 
-pub use crate::model_uri::ModelURI;
+use crate::model_uri::ModelURI;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -234,21 +233,6 @@ impl Client {
     pub fn extra_params(&self) -> &IndexMap<String, String> {
         self.uri.extra_params()
     }
-
-    /// Whether the effective allowlist permits `name`.
-    ///
-    /// The `cmd` backend has no native tool layer (its model is the shell
-    /// command itself), so even though its `native_block` looks like the
-    /// native backend's, none of the native tools are present.
-    pub fn has_tool(&self, name: &str) -> bool {
-        if self.uri.provider() == "cmd" {
-            return false;
-        }
-        self.native_block
-            .get("allowed_tools")
-            .map(|tools| tools.iter().any(|tool| tool == name))
-            .unwrap_or(false)
-    }
 }
 
 impl std::fmt::Display for Client {
@@ -425,16 +409,6 @@ pub(crate) async fn run_naked(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_allowlist_has_seven_tools() {
-        let block = default_native_block();
-        let tools = block.get("allowed_tools").unwrap();
-        assert_eq!(tools.len(), 7);
-        for name in ["Bash", "Edit", "Read", "Write", "Grep", "Glob", "Landscape"] {
-            assert!(tools.contains(&name.to_string()), "missing {name}");
-        }
-    }
 
     #[test]
     fn unknown_provider_rejected() {

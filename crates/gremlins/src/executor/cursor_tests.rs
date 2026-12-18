@@ -5,8 +5,9 @@ use crate::{
     builders::{
         agent::AgentBuilder, artifacts::output, composite::SequenceBuilder, exec::ExecBuilder,
     },
-    clients::{client::ModelURI, CancelToken},
+    clients::CancelToken,
     definition::StageSpec,
+    model_uri::ModelURI,
 };
 use serde_json::Value;
 use std::{path::Path, time::Duration};

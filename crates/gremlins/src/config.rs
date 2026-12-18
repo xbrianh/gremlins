@@ -587,14 +587,6 @@ impl Config {
         self.max_landscape_tool_tokens
     }
 
-    pub fn turn_retry_schedule(&self) -> &[f64] {
-        &self.backoff.turn_retry
-    }
-
-    pub fn timeout_retry_schedule(&self) -> &[f64] {
-        &self.backoff.timeout_retry
-    }
-
     pub fn overlay_dirname(&self) -> &'static str {
         OVERLAY_DIRNAME
     }

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 #[cfg(test)]
 use std::collections::HashSet;
 
-use crate::clients::client::ModelURI;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::node::StageSpec;
 
@@ -708,7 +708,7 @@ fn bootstrap_to_json(bootstrap: &Bootstrap) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clients::client::ModelURI;
+    use crate::model_uri::ModelURI;
     use crate::schemas::bootstrap::{InputSource, InputSources};
     use crate::stage_spec::agent::Agent;
     use crate::stage_spec::composite::StageAttrs;

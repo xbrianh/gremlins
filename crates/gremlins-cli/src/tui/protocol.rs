@@ -1,7 +1,6 @@
 //! Native bus identities.
 
 use super::render_context::Target;
-use crate::daemon_client::Execution;
 use gremlins::log_record::LogRecord;
 use serde_json::Value;
 
@@ -28,18 +27,9 @@ impl<'a> StreamFrame<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Invocation {
-    pub run_id: String,
-    pub stage: String,
-    pub stage_type: String,
-    pub stage_run_id: String,
-}
-
 struct Identity<'a> {
     run_id: &'a str,
     stage: Option<&'a str>,
-    stage_type: Option<&'a str>,
     stage_run_id: &'a str,
 }
 
@@ -49,20 +39,9 @@ impl<'a> Identity<'a> {
         Some(Self {
             run_id: corr.run()?,
             stage: corr.stage(),
-            stage_type: corr.stage_type(),
             stage_run_id: corr.stage_run_id()?,
         })
     }
-}
-
-pub(super) fn invocation_from_record(record: &LogRecord) -> Option<Invocation> {
-    let identity = Identity::from_record(record)?;
-    Some(Invocation {
-        run_id: identity.run_id.to_owned(),
-        stage: identity.stage?.to_owned(),
-        stage_type: identity.stage_type?.to_owned(),
-        stage_run_id: identity.stage_run_id.to_owned(),
-    })
 }
 
 pub(super) fn watch_target_from_record(record: &LogRecord) -> Option<Target> {
@@ -76,19 +55,6 @@ pub(super) fn stream_identity_from_record(record: &LogRecord) -> Option<(String,
         identity.stage.unwrap_or_default().to_owned(),
         identity.stage_run_id.to_owned(),
     ))
-}
-
-impl Execution {
-    /// Native watch identity, independent of debugger attachment metadata.
-    pub(super) fn from_bus_frame(frame: &Value) -> Option<Self> {
-        let record = LogRecord::from_value(frame).ok()?;
-        let identity = Identity::from_record(&record)?;
-        Some(Self {
-            run_id: identity.run_id.to_owned(),
-            stage_run_id: identity.stage_run_id.to_owned(),
-            nonce: 0,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -121,9 +87,6 @@ mod tests {
             StreamFrame::classify(&record),
             StreamFrame::Record(_)
         ));
-        let parsed = LogRecord::from_value(&record).unwrap();
-        assert!(invocation_from_record(&parsed).is_none());
-        assert!(Execution::from_bus_frame(&record).is_some());
         for other in [
             Value::Null,
             json!(9),
@@ -135,27 +98,14 @@ mod tests {
     }
 
     #[test]
-    fn identity_projections_preserve_their_distinct_requirements() {
-        for (corr_id, stage, stage_type) in [
-            ("r:run:x:exact", None, None),
-            ("r:run:x:exact:y:agent", None, Some("agent")),
-            ("r:run:s:chat:x:exact", Some("chat"), None),
-            ("r:run:s:chat:x:exact:y:agent", Some("chat"), Some("agent")),
+    fn stream_identity_preserves_optional_stage() {
+        for (corr_id, stage) in [
+            ("r:run:x:exact", None),
+            ("r:run:s:chat:x:exact", Some("chat")),
         ] {
             let frame = json!({"ts": 1, "seq": 1, "corr_id": corr_id,
                 "event": {"type": "stream_chunk", "text": "hello"}});
-            let execution = Execution::from_bus_frame(&frame).unwrap();
-            assert_eq!(execution.run_id, "run");
-            assert_eq!(execution.stage_run_id, "exact");
-            assert_eq!(execution.nonce, 0);
             let record = LogRecord::from_value(&frame).unwrap();
-            let invocation = stage.zip(stage_type).map(|(stage, stage_type)| Invocation {
-                run_id: "run".into(),
-                stage: stage.into(),
-                stage_type: stage_type.into(),
-                stage_run_id: "exact".into(),
-            });
-            assert_eq!(invocation_from_record(&record), invocation);
             assert_eq!(
                 stream_identity_from_record(&record),
                 Some((
@@ -163,13 +113,6 @@ mod tests {
                     stage.unwrap_or_default().into(),
                     "exact".into()
                 ))
-            );
-            assert_eq!(
-                watch_target_from_record(&record),
-                Some(match stage {
-                    Some(stage) => Target::invocation("run", stage, "exact"),
-                    None => Target::project(&"r:run:x:exact".parse().unwrap()).unwrap(),
-                })
             );
         }
     }
@@ -184,13 +127,11 @@ mod tests {
             let frame = json!({"ts": 1, "seq": 1, "corr_id": corr_id,
                 "event": {"type": "stream_chunk", "text": "hello"}});
             let record = LogRecord::from_value(&frame).unwrap();
-            assert!(invocation_from_record(&record).is_none(), "{corr_id}");
             assert_eq!(
                 watch_target_from_record(&record).is_some(),
                 record.corr_id.run().is_some()
             );
             assert!(stream_identity_from_record(&record).is_none(), "{corr_id}");
-            assert!(Execution::from_bus_frame(&frame).is_none(), "{corr_id}");
         }
     }
 
@@ -217,33 +158,6 @@ mod tests {
                 expected.as_ref(),
                 "{corr}"
             );
-        }
-    }
-
-    #[test]
-    fn native_bus_identity_needs_no_debugger_metadata() {
-        let frame = json!({"ts": 1, "seq": 1,
-            "corr_id":"r:session_chat:s:chat:k:2.a3f1:x:invocation:y:agent",
-            "event": {"type":"stream_chunk", "text":"hello"}});
-        let execution = Execution::from_bus_frame(&frame).unwrap();
-        assert_eq!(execution.run_id, "session_chat");
-        assert_eq!(execution.stage_run_id, "invocation");
-        assert_eq!(execution.nonce, 0);
-        let record = LogRecord::from_value(&frame).unwrap();
-        let invocation = invocation_from_record(&record).unwrap();
-        assert_eq!(invocation.stage, "chat");
-        assert_eq!(invocation.stage_type, "agent");
-        for value in [
-            Value::Null,
-            json!(""),
-            json!("r:session_chat"),
-            json!(9),
-            json!("r:session_chat:s:chat:y:agent"),
-            json!("s:chat:x:invocation:y:agent"),
-        ] {
-            let mut invalid = frame.clone();
-            invalid["corr_id"] = value;
-            assert!(Execution::from_bus_frame(&invalid).is_none());
         }
     }
 }

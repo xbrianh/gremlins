@@ -13,13 +13,8 @@ use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, SubscriberRegi
 
 /// Set up interactive channels and the run-owned log.
 pub(crate) fn setup_gremlin_channels(gremlin: &mut Gremlin) -> (InteractiveHandle, RunLog) {
-    let (sessions, interactive_handle) = if gremlin.state.read_str("kind") == "chat" {
-        InteractiveSessionFactory::for_chat()
-    } else {
-        InteractiveSessionFactory::for_pipeline()
-    };
+    let (sessions, interactive_handle) = InteractiveSessionFactory::new();
     interactive_handle.set_input_registry(gremlin.execution_inputs.clone());
-    sessions.set_run_id(gremlin.id.to_string());
     gremlin.interactive_sessions = Some(sessions);
     gremlin.is_daemon_run = true;
 

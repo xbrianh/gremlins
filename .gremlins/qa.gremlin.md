@@ -1,5 +1,5 @@
 ---
-description: Checks, tests, reviews and fixes a range of commits that already exists, then squash-merges the range with its fixes on landing. Use to review work that is already committed on a branch. Does not implement a plan.
+description: Checks, tests, reviews and fixes a range of commits that already exists, and on landing squashes its fixes into one commit on the branch you land from. Use to review work that is already committed on a branch. Does not implement a plan.
 
 arguments.target-ref: string?
 arguments.base-ref: string?
@@ -28,8 +28,9 @@ The commits under QA are `git diff <base-ref>..<target-ref>`. The worktree
 is checked out at `target-ref`; the diff and structural report are computed
 relative to `base-ref`. QA runs format + check + test, performs semantic
 and structural review, addresses the findings, re-verifies, and writes a
-commit message. `gremlins land` then squash-merges the worktree (and any
-QA fixes) back into the main branch.
+commit message. `gremlins land` then squashes the QA fixes into a single
+commit on the branch checked out where it runs; the commits under QA are
+left as they are.
 
 # @bootstrap
 
