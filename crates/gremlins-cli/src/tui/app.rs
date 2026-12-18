@@ -607,6 +607,12 @@ impl App {
     }
 
     pub fn watch_target(&self) -> Option<Target> {
+        if let Some(run_id) = &self.watch_following {
+            let tree = self.watch_tree.as_ref()?;
+            return (tree.run_id == *run_id)
+                .then(|| tree.cursor_target())
+                .flatten();
+        }
         let key = self.watch_selection.as_deref()?;
         if let Some(execution) = self.live_executions.get(key) {
             return Some(execution.target());
