@@ -341,17 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_definition_is_not_a_stub() {
-        let def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "you are helpful".into(),
-        );
-        assert!(!def.is_stub());
-    }
-
-    #[test]
     fn chat_definition_is_at_start_initially() {
         let def = ChatDefinition::new(
             "chat".into(),

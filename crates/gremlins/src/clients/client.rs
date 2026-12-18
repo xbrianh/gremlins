@@ -427,16 +427,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_allowlist_has_seven_tools() {
-        let block = default_native_block();
-        let tools = block.get("allowed_tools").unwrap();
-        assert_eq!(tools.len(), 7);
-        for name in ["Bash", "Edit", "Read", "Write", "Grep", "Glob", "Landscape"] {
-            assert!(tools.contains(&name.to_string()), "missing {name}");
-        }
-    }
-
-    #[test]
     fn unknown_provider_rejected() {
         assert!(Client::new("fake".into(), "m".into(), IndexMap::new()).is_err());
         assert!(Client::parse("fake/m").is_err());

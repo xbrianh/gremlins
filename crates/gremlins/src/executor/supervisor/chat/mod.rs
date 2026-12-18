@@ -16,12 +16,10 @@ mod payload;
 mod turn;
 mod turn_runner;
 
-// Re-exported for the supervisor test module, which reaches these leaf
-// helpers as `super::chat::{add_usage_stats, usage_stats_from_state}`.
 pub(crate) use self::payload::PromptMsg;
 pub(crate) use super::chat_handle::ChatGremlinHandle;
 #[cfg(test)]
-pub(crate) use payload::{add_usage_stats, usage_stats_from_state};
+pub(crate) use payload::usage_stats_from_state;
 pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
 
 use std::collections::HashMap;
