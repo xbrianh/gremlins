@@ -48,13 +48,18 @@ fmt-check:
 
 # --- Lint ---
 
+CLIPPY = cargo clippy --workspace --all-targets --all-features
+
 clippy:
-	cargo clippy -q --workspace --all-targets --all-features -- -D warnings -A deprecated
+	$(CLIPPY) -q -- -D warnings -A deprecated
 
 # --- Autoformat ---
 
+# `clippy --fix` rebuilds every workspace crate from scratch, so run it only
+# when the incremental check finds something; a clean check is then reused
+# by `make check`.
 autoformat: fmt
-	cargo clippy --fix --workspace --all-targets --all-features --allow-dirty
+	$(CLIPPY) -q -- -D warnings -A deprecated || $(CLIPPY) --fix --allow-dirty
 
 # --- Build ---
 
