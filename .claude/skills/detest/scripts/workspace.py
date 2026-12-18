@@ -127,6 +127,11 @@ class Workspace:
             fn.ids = self._ids_for(fn)
         return fns
 
+    def test_details(self) -> dict[str, dict]:
+        return {i: {"file": self.rel(fn.path), "line": fn.line,
+                    "body_lines": len(self.sources[fn.path].lines_between(*fn.body))}
+                for fn in self.test_fns() for i in fn.ids}
+
     def _ids_for(self, fn: TestFn) -> list[str]:
         chain = _inline_mod_chain(self.sources[fn.path], fn.body[0])
         return [

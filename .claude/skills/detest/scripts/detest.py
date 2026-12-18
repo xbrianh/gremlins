@@ -41,7 +41,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     found = negatives.scan(ws, args.package)
     results = None if args.negatives_only else _coverage(ws, args, out, scope)
-    analysis = None if results is None else overlap.analyse(_passing(results))
+    analysis = None if results is None else overlap.analyse(_passing(results), ws.test_details())
     print(report.write(ws, out, scope, found, derived.flags(ws), results, analysis))
 
 

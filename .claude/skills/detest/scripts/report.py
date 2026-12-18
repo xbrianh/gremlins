@@ -30,7 +30,8 @@ def write(ws: Workspace, out: Path, scope: str, negatives: dict, derived: dict[s
 def _overlap_json(overlap: dict | None) -> dict | None:
     if overlap is None:
         return None
-    return dict(overlap, partial=[asdict(n) for n in overlap["partial"]])
+    return dict(overlap, **{key: [asdict(n) for n in overlap[key]]
+                            for key in ("partial", "contained_elsewhere")})
 
 
 def _labeller(ws: Workspace, negatives: dict, derived: dict[str, list[str]]):
@@ -54,6 +55,8 @@ def _markdown(data: dict, overlap: dict | None, label) -> str:
         return "\n".join(out)
     out += _no_lines(overlap["no_production_lines"], label)
     out += _clusters(overlap["clusters"], label)
+    out += _contained_elsewhere(overlap["contained_elsewhere"], label)
+    out += _cost_ranking(overlap["cost_ranking"], label)
     out += _partial(overlap["partial"], label)
     return "\n".join(out)
 
@@ -93,7 +96,7 @@ def _clusters(clusters: list[dict], label) -> list[str]:
         out.append("")
         for t in cluster["tests"]:
             rel = relations.get(t)
-            note = f" — {rel['relation']} of `{_short(rel['of'])}`" if rel else " — root"
+            note = f" — {rel['relation']} of {label(rel['of'])}" if rel else " — root"
             out.append(f"- {label(t)}{note}")
         out.append("")
     return out
@@ -105,7 +108,32 @@ def _partial(neighbours: list, label) -> list[str]:
         files = Counter(l.rsplit(":", 1)[0] for l in n.own_lines)
         own = ", ".join(f"{f} ({c})" for f, c in files.most_common())
         out.append(f"- {n.containment:.3f} {label(n.test)}"
-                   f" vs `{_short(n.neighbour)}`; own lines: {own}")
+                   f" vs {label(n.neighbour)}; own lines: {own}")
+    return out + [""]
+
+
+def _contained_elsewhere(neighbours: list, label) -> list[str]:
+    out = [f"## Contained in a test elsewhere ({len(neighbours)})", ""]
+    return out + [f"- {label(n.test)} — {n.relation} of {label(n.neighbour)}"
+                  for n in neighbours] + [""]
+
+
+def _cost_ranking(ranking: list[dict], label) -> list[str]:
+    out = [f"## Test cost against contribution ({len(ranking)})", "",
+           "Body lines include braces and blank lines. Added share is weighted coverage not",
+           "reached by the nearest neighbour; without one, all coverage is added.",
+           "Among measured costs, nothing added comes first, largest body first;",
+           "then least added share per body line. Missing body lengths are unranked.",
+           "This is a reading order, not a cut-off.", ""]
+    unranked = False
+    for r in ranking:
+        if r["body_lines"] is None and not unranked:
+            out += ["", "### Unranked — body length unavailable", ""]
+            unranked = True
+        neighbour = f" vs {label(r['neighbour'])}" if r["neighbour"] else " (no neighbour)"
+        body = f"body {r['body_lines']} lines; " if r["body_lines"] is not None else ""
+        out.append(f"- {label(r['test'])}: {body}"
+                   f"adds {r['added_share']:.3f} weighted share, {r['added_lines']} lines{neighbour}")
     return out + [""]
 
 

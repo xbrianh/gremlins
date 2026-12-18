@@ -22,7 +22,7 @@ class Neighbour:
     own_lines: list[str]
 
 
-def analyse(coverage: dict[str, frozenset[str]]) -> dict:
+def analyse(coverage: dict[str, frozenset[str]], tests: dict[str, dict]) -> dict:
     reached = {t: lines for t, lines in coverage.items() if lines}
     index: dict[str, set[str]] = defaultdict(set)
     for test, lines in reached.items():
@@ -30,18 +30,40 @@ def analyse(coverage: dict[str, frozenset[str]]) -> dict:
             index[line].add(test)
     weight = {line: math.log(len(reached) / len(tests)) for line, tests in index.items()}
     neighbours = [n for t in reached if (n := _nearest(t, reached, index, weight))]
+    local = [n for t in reached if (n := _local_container(t, reached, index, weight, tests))]
     return {
         "no_production_lines": sorted(t for t, lines in coverage.items() if not lines),
-        "clusters": _clusters(neighbours),
+        "clusters": _clusters(local),
+        "contained_elsewhere": [n for n in neighbours if n.relation != "partial"
+                                and _elsewhere(n, tests)],
+        "cost_ranking": _cost_ranking(coverage, neighbours, weight, tests),
         "partial": sorted((n for n in neighbours if n.relation == "partial"),
                           key=lambda n: (-n.containment, n.test)),
     }
 
 
-def _nearest(test: str, reached, index, weight) -> Neighbour | None:
+def _candidates(test: str, reached, index) -> set[str]:
     lines = reached[test]
     rarest = min(len(index[l]) for l in lines)
-    candidates = set().union(*(index[l] for l in lines if len(index[l]) == rarest)) - {test}
+    return set().union(*(index[l] for l in lines if len(index[l]) == rarest)) - {test}
+
+
+def _local_container(test: str, reached, index, weight, tests) -> Neighbour | None:
+    file = tests.get(test, {}).get("file")
+    if file is None:
+        return None
+    lines = reached[test]
+    candidates = [c for c in _candidates(test, reached, index)
+                  if tests.get(c, {}).get("file") == file and lines <= reached[c]]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda c: (-len(reached[c]), c))
+    return _neighbour(test, best, lines, reached[best], weight, sum(weight[l] for l in lines))
+
+
+def _nearest(test: str, reached, index, weight) -> Neighbour | None:
+    lines = reached[test]
+    candidates = _candidates(test, reached, index)
     total = sum(weight[l] for l in lines)
     if not candidates:
         return None
@@ -60,6 +82,31 @@ def _neighbour(test, best, lines, other, weight, total) -> Neighbour:
                      sorted(lines - other))
 
 
+def _elsewhere(n: Neighbour, tests: dict[str, dict]) -> bool:
+    return (n.test in tests and n.neighbour in tests
+            and tests[n.test]["file"] != tests[n.neighbour]["file"])
+
+
+def _cost_ranking(coverage, neighbours, weight, tests) -> list[dict]:
+    nearest = {n.test: n for n in neighbours}
+    ranking = []
+    for test, lines in coverage.items():
+        n = nearest.get(test)
+        own = set(n.own_lines) if n else lines
+        total = sum(weight[l] for l in lines)
+        added = (sum(weight[l] for l in own) / total if total else
+                 len(own) / len(lines) if lines else 0.0)
+        body = tests.get(test, {}).get("body_lines")
+        ranking.append({"test": test, "neighbour": n.neighbour if n else None,
+                        "body_lines": body, "added_share": added,
+                        "added_lines": len(own)})
+    return sorted(ranking, key=lambda r: (
+        (True, False, 0, r["test"]) if r["body_lines"] is None else
+        (False, r["added_lines"] != 0,
+         r["added_share"] / max(1, r["body_lines"]) if r["added_lines"] else
+         -r["body_lines"], r["test"])))
+
+
 def _clusters(neighbours: list[Neighbour]) -> list[dict]:
     parent: dict[str, str] = {}
 
@@ -68,11 +115,10 @@ def _clusters(neighbours: list[Neighbour]) -> list[dict]:
             t = parent[t]
         return t
 
-    dominated = [n for n in neighbours if n.relation != "partial"]
-    for n in dominated:
+    for n in neighbours:
         parent[find(n.test)] = find(n.neighbour)
     groups: dict[str, list[Neighbour]] = defaultdict(list)
-    for n in dominated:
+    for n in neighbours:
         groups[find(n.test)].append(n)
     clusters = [_cluster(members) for members in groups.values()]
     return sorted(clusters, key=lambda c: (-len(c["tests"]), c["tests"][0]))
