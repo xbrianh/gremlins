@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Stdout};
+use std::ops::Range;
 
 use crossterm::{
     cursor, execute,
@@ -1149,35 +1150,47 @@ struct ColumnWidths {
 }
 
 impl ColumnWidths {
-    fn line(&self, cursor: &str, identity: [&str; 4], metrics: &[String; 7]) -> String {
+    fn line(
+        &self,
+        cursor: &str,
+        identity: [&str; 4],
+        metrics: &[String; 7],
+    ) -> (String, Option<Range<usize>>) {
         use unicode_segmentation::UnicodeSegmentation;
 
         let widths = [self.id, self.status, self.stage, self.definition];
-        let text = identity
-            .into_iter()
-            .zip(widths)
-            .map(|(value, width)| pad_to_display_width(&truncate_str(value, width), width))
-            .collect::<Vec<_>>()
-            .join("  ");
-        let mut line = format!("{cursor} {text}");
+        let mut line = format!("{cursor} ");
+        let mut glyph_range = None;
+        for (index, (value, width)) in identity.into_iter().zip(widths).enumerate() {
+            if index > 0 {
+                line.push_str("  ");
+            }
+            let cell = truncate_str(value, width);
+            if index == 1 && !value.is_empty() && cell == value {
+                glyph_range = Some(line.len()..line.len() + cell.len());
+            }
+            line.push_str(&pad_to_display_width(&cell, width));
+        }
         for (value, width) in metrics.iter().zip(&self.metrics) {
             let padding =
                 width.saturating_sub(unicode_width::UnicodeWidthStr::width(value.as_str()));
             line.push_str(&format!("  {}{value}", " ".repeat(padding)));
         }
-        let Some(mut remaining) = self.clip_width else {
-            return line;
-        };
-        line.graphemes(true)
-            .take_while(|glyph| {
-                let width = unicode_width::UnicodeWidthStr::width(*glyph);
-                if width > remaining {
-                    return false;
-                }
-                remaining -= width;
-                true
-            })
-            .collect()
+        if let Some(mut remaining) = self.clip_width {
+            line = line
+                .graphemes(true)
+                .take_while(|glyph| {
+                    let width = unicode_width::UnicodeWidthStr::width(*glyph);
+                    if width > remaining {
+                        return false;
+                    }
+                    remaining -= width;
+                    true
+                })
+                .collect();
+        }
+        let glyph_range = glyph_range.filter(|range| range.end <= line.len());
+        (line, glyph_range)
     }
 
     fn from_runs(runs: &[(&str, &ActiveRun)]) -> Self {
@@ -1318,17 +1331,14 @@ impl RunsView {
 
         let sel = if selected { "▶" } else { " " };
         let glyph = run_status(run);
-        let text = w.line(
+        let (text, glyph_range) = w.line(
             sel,
             [id, glyph, &run.stage, &run.definition],
             &run_usage_cells(run),
         );
-        let glyph_start =
-            sel.len() + 1 + pad_to_display_width(&truncate_str(id, w.id), w.id).len() + 2;
-        let glyph_end = glyph_start + glyph.len();
-        if selected || text.get(glyph_start..glyph_end) != Some(glyph) {
+        let Some(glyph_range) = glyph_range.filter(|_| !selected) else {
             return Line::from(Span::styled(text, style));
-        }
+        };
         let color = match run.status.as_str() {
             "running" => DEFAULT_THEME.sunburst,
             "done" => DEFAULT_THEME.success,
@@ -1337,9 +1347,9 @@ impl RunsView {
             _ => DEFAULT_THEME.text,
         };
         Line::from(vec![
-            Span::styled(text[..glyph_start].to_owned(), style),
-            Span::styled(glyph, style.fg(color)),
-            Span::styled(text[glyph_end..].to_owned(), style),
+            Span::styled(text[..glyph_range.start].to_owned(), style),
+            Span::styled(text[glyph_range.clone()].to_owned(), style.fg(color)),
+            Span::styled(text[glyph_range.end..].to_owned(), style),
         ])
     }
 
@@ -1442,7 +1452,7 @@ impl RunsView {
             .add_modifier(Modifier::BOLD);
 
         // Column-header row using the same computed widths.
-        let col_header = widths.line(
+        let (col_header, _) = widths.line(
             " ",
             ["ID", "", "STAGE", "DEF"],
             &USAGE_HEADERS.map(str::to_string),
