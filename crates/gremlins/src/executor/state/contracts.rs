@@ -126,8 +126,13 @@ impl std::io::Seek for StreamReader {
     }
 }
 
-/// A stream only grows and has one writer at a time. `write` may only buffer;
-/// `flush` returns once all bytes written so far are visible to readers. `close`
+/// The size of a stream part, in bytes (1 MiB).
+pub const STREAM_PART_SIZE: usize = 1024 * 1024;
+
+/// A stream only grows and has one writer at a time. `write` may buffer, but
+/// once a writer holds at least a part of unflushed bytes, `write` flushes them
+/// before it returns, as `flush` would. Flushing early only makes bytes visible
+/// sooner. `flush` returns once all bytes written so far are visible to readers. `close`
 /// flushes, then gives up the stream. `sync` flushes and makes all prior bytes
 /// durable across power failure (including the directory entry on first sync).
 /// Memory stores treat `sync` as `flush`. Neither `flush` nor `close` promises

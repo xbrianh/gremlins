@@ -1,6 +1,8 @@
 //! Directoryless state store shared by tests.
 
-use super::contracts::{MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter};
+use super::contracts::{
+    MissingArtifact, StateError, StateStore, StreamChunk, StreamWriter, STREAM_PART_SIZE,
+};
 use super::fields::patch_map;
 use super::*;
 use std::sync::Mutex;
@@ -30,7 +32,18 @@ impl Drop for MemoryStreamWriter {
 #[async_trait::async_trait]
 impl StreamWriter for MemoryStreamWriter {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
-        self.pending.extend_from_slice(bytes);
+        let room = STREAM_PART_SIZE - self.pending.len();
+        if bytes.len() < room {
+            self.pending.extend_from_slice(bytes);
+            return Ok(());
+        }
+        let (prefix, remainder) = bytes.split_at(room);
+        self.pending.extend_from_slice(prefix);
+        self.flush().await?;
+        for chunk in remainder.chunks(STREAM_PART_SIZE) {
+            self.pending.extend_from_slice(chunk);
+            self.flush().await?;
+        }
         Ok(())
     }
 

@@ -384,7 +384,9 @@ committed immutable revision rather than the editable `definition.json` file.
 
 Append-only command logs use `StateStore::append_stream(name).await`, which
 returns an owned `StreamWriter`, rather than a synchronous blob writer.
-`write` buffers bytes; `flush` publishes them for `read_stream(name, start..end)`
+`write` may buffer bytes; once a writer holds at least one part (1 MiB) of
+unflushed bytes, it flushes them before returning. Flushing early only makes
+bytes visible sooner. `flush` publishes them for `read_stream(name, start..end)`
 byte-range reads, and `close` flushes and releases the writer. Dropping a writer
 keeps flushed bytes and releases the stream after any in-progress flush ends.
 A stream only grows and has one live writer; reopening continues at its end.

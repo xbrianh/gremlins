@@ -1,4 +1,4 @@
-use super::contracts::{StateError, StreamChunk, StreamWriter};
+use super::contracts::{StateError, StreamChunk, StreamWriter, STREAM_PART_SIZE};
 use super::filesystem::{check_writer, BlockingWriters};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -83,7 +83,18 @@ impl StreamWriter for AppendWriter {
         if self.flushing.is_some() {
             self.flush().await?;
         }
-        self.pending.extend_from_slice(bytes);
+        let room = STREAM_PART_SIZE - self.pending.len();
+        if bytes.len() < room {
+            self.pending.extend_from_slice(bytes);
+            return Ok(());
+        }
+        let (prefix, remainder) = bytes.split_at(room);
+        self.pending.extend_from_slice(prefix);
+        self.flush().await?;
+        for chunk in remainder.chunks(STREAM_PART_SIZE) {
+            self.pending.extend_from_slice(chunk);
+            self.flush().await?;
+        }
         Ok(())
     }
 
