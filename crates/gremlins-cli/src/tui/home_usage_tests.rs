@@ -60,6 +60,7 @@ fn listing(id: &str, usage: RunUsage) -> RunListing {
     view.status = "running".into();
     view.usage = usage;
     RunListing {
+        root_stage: String::new(),
         view,
         launch_cmd: String::new(),
     }

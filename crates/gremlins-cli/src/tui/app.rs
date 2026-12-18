@@ -1152,6 +1152,7 @@ mod tests {
         view.project_root.clear();
         view.usage = Default::default();
         super::RunListing {
+            root_stage: String::new(),
             view,
             launch_cmd: String::new(),
         }

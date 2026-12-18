@@ -710,6 +710,7 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
     assert!(f.tree().take_usage_request().is_some());
     let snapshot = f.read();
     let listing = RunListing {
+        root_stage: String::new(),
         view: f.gremlin.status_view(),
         launch_cmd: String::new(),
     };
