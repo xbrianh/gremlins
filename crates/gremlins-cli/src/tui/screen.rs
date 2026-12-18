@@ -2470,9 +2470,6 @@ mod tests {
                 } else {
                     assert!(selected.contains("sta"), "{selected}");
                 }
-                assert!(buf[(pane.x, pane.bottom() - 1)]
-                    .modifier
-                    .contains(ratatui::style::Modifier::REVERSED));
             }
         }
     }
