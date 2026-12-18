@@ -1111,15 +1111,14 @@ fn run_usage_cells(run: &ActiveRun) -> [String; 7] {
     .listing_cells()
 }
 
-fn run_status(run: &ActiveRun) -> String {
-    let glyph = match run.status.as_str() {
+fn run_status(run: &ActiveRun) -> &'static str {
+    match run.status.as_str() {
         "running" => motif::glyph::RUNNING,
         "done" => motif::glyph::DONE,
         "failed" => motif::glyph::FAILED,
         "stopped" => motif::glyph::STOPPED,
         _ => motif::glyph::DONE,
-    };
-    format!("{glyph} {}", run.status)
+    }
 }
 
 /// Pad `s` with trailing spaces so its terminal display width equals
@@ -1184,7 +1183,7 @@ impl ColumnWidths {
     fn from_runs(runs: &[(&str, &ActiveRun)]) -> Self {
         let mut w = ColumnWidths {
             id: 2,
-            status: 6,
+            status: 0,
             stage: 5,
             definition: 4,
             metrics: USAGE_HEADERS
@@ -1204,7 +1203,7 @@ impl ColumnWidths {
             w.id = w.id.max(unicode_width::UnicodeWidthStr::width(raw_id));
             w.status = w
                 .status
-                .max(unicode_width::UnicodeWidthStr::width(raw_status.as_str()));
+                .max(unicode_width::UnicodeWidthStr::width(raw_status));
             w.stage = w
                 .stage
                 .max(unicode_width::UnicodeWidthStr::width(raw_stage));
@@ -1220,11 +1219,11 @@ impl ColumnWidths {
 
     /// Retain the longest metric prefix that fits beside the identity minima.
     fn clamp(&mut self, max_width: usize) {
-        const IDENTITY_MIN: usize = 2 + 6 + 5 + 4;
+        let identity_min = 2 + self.status + 5 + 4;
         const OVERHEAD: usize = 2 + 3 * 2;
-        self.clip_width = (max_width < OVERHEAD + IDENTITY_MIN).then_some(max_width);
+        self.clip_width = (max_width < OVERHEAD + identity_min).then_some(max_width);
         while !self.metrics.is_empty()
-            && OVERHEAD + IDENTITY_MIN + self.metrics.iter().map(|w| w + 2).sum::<usize>()
+            && OVERHEAD + identity_min + self.metrics.iter().map(|w| w + 2).sum::<usize>()
                 > max_width
         {
             self.metrics.pop();
@@ -1235,7 +1234,7 @@ impl ColumnWidths {
         if text_desired <= text_budget {
             return;
         }
-        let mins = [2usize, 6, 5, 4]; // id, status, stage, definition
+        let mins = [2usize, self.status, 5, 4]; // id, status, stage, definition
         let cols = [
             &mut self.id,
             &mut self.status,
@@ -1318,12 +1317,30 @@ impl RunsView {
         };
 
         let sel = if selected { "▶" } else { " " };
+        let glyph = run_status(run);
         let text = w.line(
             sel,
-            [id, &run_status(run), &run.stage, &run.definition],
+            [id, glyph, &run.stage, &run.definition],
             &run_usage_cells(run),
         );
-        Line::from(Span::styled(text, style))
+        let glyph_start =
+            sel.len() + 1 + pad_to_display_width(&truncate_str(id, w.id), w.id).len() + 2;
+        let glyph_end = glyph_start + glyph.len();
+        if selected || text.get(glyph_start..glyph_end) != Some(glyph) {
+            return Line::from(Span::styled(text, style));
+        }
+        let color = match run.status.as_str() {
+            "running" => DEFAULT_THEME.sunburst,
+            "done" => DEFAULT_THEME.success,
+            "failed" => DEFAULT_THEME.danger,
+            "stopped" => DEFAULT_THEME.accent_secondary,
+            _ => DEFAULT_THEME.text,
+        };
+        Line::from(vec![
+            Span::styled(text[..glyph_start].to_owned(), style),
+            Span::styled(glyph, style.fg(color)),
+            Span::styled(text[glyph_end..].to_owned(), style),
+        ])
     }
 
     fn invocation_row(invocation: &LiveExecution, selected: bool) -> Line<'static> {
@@ -1427,7 +1444,7 @@ impl RunsView {
         // Column-header row using the same computed widths.
         let col_header = widths.line(
             " ",
-            ["ID", "STATUS", "STAGE", "DEF"],
+            ["ID", "", "STAGE", "DEF"],
             &USAGE_HEADERS.map(str::to_string),
         );
 
@@ -2229,7 +2246,7 @@ mod tests {
         assert!(left.contains('◈'), "{left}");
         let text = dump_buffer(&buf);
         assert!(!text.contains("g r e m l i n s"));
-        assert!(!text.contains("STATUS"));
+        assert!(!text.contains("DEF"));
     }
 
     fn scrolling_tree() -> crate::tui::stage_tree::StageTree {
@@ -4345,8 +4362,8 @@ mod tests {
             ["0", "7", "123", "100%", "90k", "12", "$12.5000"],
         ];
         let mut wide = None;
-        // At 45 cells exactly the first four metrics fit beside identity minima.
-        for (width, metric_count) in [(240, 7), (45, 4), (240, 7), (4, 0)] {
+        // At 40 cells exactly the first four metrics fit beside identity minima.
+        for (width, metric_count) in [(240, 7), (40, 4), (240, 7), (4, 0)] {
             let area = Rect::new(0, 0, width, 20);
             let mut buf = Buffer::empty(area);
             view.render_table(area, &mut buf, &ctx);
@@ -4371,6 +4388,19 @@ mod tests {
                 .expect("first run remains visible");
             if metric_count > 0 {
                 assert_eq!(first, 3);
+                for y in [first, first + 1] {
+                    assert_eq!(buf[(6, y)].symbol(), motif::glyph::RUNNING);
+                    assert_eq!(buf[(5, y)].symbol(), " ");
+                    assert_eq!(buf[(7, y)].symbol(), " ");
+                }
+                assert_eq!(buf[(6, first + 1)].fg, DEFAULT_THEME.sunburst);
+                assert_eq!(buf[(2, first + 1)].fg, DEFAULT_THEME.text);
+                assert_eq!(buf[(9, first + 1)].fg, DEFAULT_THEME.text);
+                for x in [0, 2, 6, 9] {
+                    assert_eq!(buf[(x, first)].fg, DEFAULT_THEME.midnight);
+                    assert_eq!(buf[(x, first)].bg, DEFAULT_THEME.cursor);
+                    assert!(buf[(x, first)].modifier.contains(Modifier::BOLD));
+                }
             }
             let rows = [row(first), row(first + 1)];
             assert!(rows[0].starts_with("▶ "), "{rows:?}");
@@ -4382,7 +4412,7 @@ mod tests {
                 assert!(UnicodeWidthStr::width(text.as_str()) <= width as usize);
             }
             assert_eq!(
-                header.split_whitespace().skip(4).collect::<Vec<_>>(),
+                header.split_whitespace().skip(3).collect::<Vec<_>>(),
                 &USAGE_HEADERS[..metric_count],
                 "{header}"
             );
