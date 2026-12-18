@@ -818,26 +818,8 @@ impl TranscriptWidget {
         // Re-render the full accumulator so appended chunks merge into the
         // retained response instead of replacing it, but skip the leading
         // lines already committed to scrollback by overflow.
-        let style = Style::default().fg(DEFAULT_THEME.text);
-        let lines: Vec<Line<'static>> = if self.response.is_literal() {
-            // Every restored newline terminates a record, not an extra row.
-            // Unlike `lines()`, splitting on '\n' also preserves literal CRs.
-            self.response
-                .text()
-                .split_terminator('\n')
-                .map(|record| Line::from(Span::styled(record.to_owned(), style)))
-                .collect()
-        } else {
-            markdown::render(
-                self.response.text(),
-                style,
-                self.last_width.saturating_sub(1),
-            )
-        };
-        let mut retained = lines
-            .into_iter()
-            .skip(self.response.drained_lines())
-            .peekable();
+        let lines = self.render_response_lines();
+        let mut retained = lines.into_iter().map(|mapped| mapped.line).peekable();
         self.response_gap = !self.response.is_literal()
             && !self.response_gap_drained
             && self.boundary_needs_gap(start, retained.peek());
@@ -846,6 +828,44 @@ impl TranscriptWidget {
         }
         for line in retained {
             self.scrollable.push(line);
+        }
+    }
+
+    /// Reparse authoritative text, then resume at the first unseen source position.
+    fn render_response_lines(&self) -> Vec<markdown::MappedLine> {
+        let style = Style::default().fg(DEFAULT_THEME.text);
+        let lines = if self.response.is_literal() {
+            // Every restored newline terminates a record, not an extra row.
+            // Unlike `lines()`, splitting on '\n' also preserves literal CRs.
+            let mut source = 0;
+            self.response
+                .text()
+                .split_terminator('\n')
+                .map(|record| {
+                    let line = markdown::MappedLine::literal(
+                        Line::from(Span::styled(record.to_owned(), style)),
+                        source,
+                    );
+                    source += record.len() + 1;
+                    line
+                })
+                .collect()
+        } else {
+            markdown::render_response(
+                self.response.text(),
+                style,
+                self.last_width.saturating_sub(1),
+            )
+        };
+        if let Some(cursor) = self.response.cursor() {
+            let mut lines = lines.into_iter();
+            let first = lines.find_map(|line| line.resume(cursor));
+            first.into_iter().chain(lines).collect()
+        } else {
+            lines
+                .into_iter()
+                .skip(self.response.drained_lines())
+                .collect()
         }
     }
 
@@ -969,12 +989,8 @@ impl TranscriptWidget {
         let fifo_rows = available_rows
             .saturating_sub(tool_rows)
             .saturating_sub(gaps);
-        let (_overflow_rows, overflow_lines): (_, Vec<_>) =
+        let (_overflow_rows, mut overflow_lines): (_, Vec<_>) =
             split_overflow(&self.scrollable, fifo_rows, inner);
-        if overflow_lines.is_empty() {
-            return Vec::new();
-        }
-
         let drained = overflow_lines.len();
         // Count the drained lines that belonged to the response region so a
         // later rebuild skips them instead of emitting them to scrollback a
@@ -1004,6 +1020,26 @@ impl TranscriptWidget {
                 self.separator_index = None;
             } else {
                 *s -= drained;
+            }
+        }
+        // Once older FIFO lines have drained, commit complete wrapped rows
+        // of a tall final response line. The newest (possibly incomplete) row stays live.
+        if fifo_rows > 0
+            && inner > 0
+            && self.scrollable.len() == 1
+            && self.response_start == Some(0)
+            && !self.response_gap
+        {
+            let line = &self.scrollable.visible_lines()[0];
+            let prefix_rows = line_wrapped_height(line, inner).saturating_sub(fifo_rows as usize);
+            if prefix_rows > 0 {
+                let (prefix, tail, bytes) = split_wrapped_line(line, inner, prefix_rows);
+                self.scrollable.remove(0);
+                self.scrollable.push(tail);
+                if let Some(mapped) = self.render_response_lines().into_iter().next() {
+                    self.response.set_cursor(mapped.cursor_at(bytes));
+                }
+                overflow_lines.extend(prefix);
             }
         }
         overflow_lines
@@ -1112,6 +1148,9 @@ impl LiveAreaWidget for TranscriptWidget {
     }
 
     fn finalize(&mut self, width: u16) {
+        if self.last_width != width {
+            self.response.mark_dirty();
+        }
         self.last_width = width;
         self.rebuild_separator(width);
         self.rebuild_response();

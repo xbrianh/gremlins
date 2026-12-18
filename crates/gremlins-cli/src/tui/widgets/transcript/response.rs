@@ -5,6 +5,8 @@ pub(super) struct ResponseStream {
     literal: bool,
     /// Rendered response content already emitted to scrollback; excludes layout gaps.
     drained_lines: usize,
+    /// Source position through which response content has been committed.
+    cursor: Option<crate::tui::markdown::SourceCursor>,
 }
 
 impl ResponseStream {
@@ -28,6 +30,14 @@ impl ResponseStream {
         self.drained_lines
     }
 
+    pub(super) fn cursor(&self) -> Option<crate::tui::markdown::SourceCursor> {
+        self.cursor
+    }
+
+    pub(super) fn set_cursor(&mut self, cursor: crate::tui::markdown::SourceCursor) {
+        self.cursor = Some(cursor);
+    }
+
     pub(super) fn mark_clean(&mut self) {
         self.dirty = false;
     }
@@ -38,10 +48,14 @@ impl ResponseStream {
 
     pub(super) fn add_drained_lines(&mut self, lines: usize) {
         self.drained_lines += lines;
+        if lines > 0 {
+            self.cursor = None;
+        }
     }
 
     pub(super) fn reset_drained_lines(&mut self) {
         self.drained_lines = 0;
+        self.cursor = None;
     }
 
     pub(super) fn set_literal(&mut self) {
@@ -65,15 +79,13 @@ impl ResponseStream {
         if suffix.is_empty() {
             return false;
         }
-        if !self.is_empty() {
-            self.reset_drained_lines();
-        }
         self.accumulator.push_str(suffix);
         self.mark_dirty();
         true
     }
 
     pub(super) fn take_for_seal(&mut self) -> String {
+        self.cursor = None;
         std::mem::take(&mut self.accumulator)
     }
 
@@ -166,21 +178,6 @@ mod tests {
         assert!(stream.is_dirty());
         assert!(stream.is_literal());
         assert_eq!(stream.drained_lines(), 0);
-    }
-
-    #[test]
-    fn changed_reconcile_resets_drained_except_on_empty_accumulator() {
-        let mut stream = ResponseStream::default();
-        stream.set_literal();
-        stream.add_drained_lines(4);
-        assert!(stream.reconcile("partial"));
-        assert_eq!(stream.drained_lines(), 4);
-        stream.mark_clean();
-        assert!(stream.reconcile("partial complete"));
-        assert_eq!(stream.text(), "partial complete");
-        assert_eq!(stream.drained_lines(), 0);
-        assert!(stream.is_dirty());
-        assert!(stream.is_literal());
     }
 
     #[test]

@@ -3165,48 +3165,85 @@ mod tests {
 
     #[test]
     fn compose_in_progress_tall_response_overflows_and_tail_visible() {
-        let cols: u16 = 40;
-        let rows: u16 = 8;
-        let (mut live_area, app) = chat_test_area(cols, rows);
+        let (mut live_area, app) = chat_test_area(40, 8);
+        live_area.submit_prompt("question".to_string());
 
-        // Completed content before the turn.
-        live_area.push_transcript_line("banner".to_string());
-        live_area.submit_prompt("hi".to_string());
-
-        // A response far taller than the viewport, still in-progress (no
-        // `finish_turn`).
-        let body: String = (0..40)
-            .map(|i| format!("response line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        live_area.replace_response(&body);
-
-        compose(&mut live_area, &app, None).unwrap();
-
-        // In-progress overflow now commits to terminal scrollback.
-        assert!(
-            !live_area.scrollback().is_empty(),
-            "in-progress response taller than viewport must overflow"
-        );
-
-        // The tail (most recent content) is visible in the rendered frame;
-        // the oldest content has overflowed into scrollback. The response is
-        // a single wrapped line, so its head is above the visible window
-        // rather than in scrollback.
+        let assert_words = |live: &LiveArea<TestBackend>, expected: &[String], stage: &str| {
+            let history = backend_scrollback(live.backend()).join("\n");
+            let visible = dump_buffer(live.backend().buffer());
+            let combined = format!("{history}\n{visible}");
+            let actual: Vec<_> = combined
+                .split_whitespace()
+                .map(|token| token.strip_prefix("**").unwrap_or(token))
+                .filter(|token| token.starts_with("word"))
+                .collect();
+            assert_eq!(actual, expected, "{stage}:\n{combined}");
+        };
+        let mut words = Vec::new();
+        let mut answer = String::from("**");
+        live_area.push_response("**");
+        for i in 0..100 {
+            let word = format!("word{i:03}");
+            let chunk = format!("{word} ");
+            words.push(word);
+            answer.push_str(&chunk);
+            live_area.push_response(&chunk);
+            compose(&mut live_area, &app, None).unwrap();
+        }
+        assert_words(&live_area, &words, "streamed response before completion");
+        let history = backend_scrollback(live_area.backend()).join("\n");
         let visible = dump_buffer(live_area.backend().buffer());
         assert!(
-            visible.contains("response line 39"),
-            "the most recent response line must be visible: {visible}"
+            history.contains("word000"),
+            "response head must reach terminal history: {history}"
         );
         assert!(
-            !visible.contains("response line 0"),
-            "the oldest response line must not be visible: {visible}"
+            visible.contains("word099"),
+            "response tail must remain visible: {visible}"
         );
         assert!(
-            live_area.scrollback().iter().any(|l| l.contains("▍» hi")),
-            "the prompt must overflow into scrollback: {:?}",
-            live_area.scrollback()
+            !visible.contains("word000"),
+            "response head must leave the frame: {visible}"
         );
+
+        compose(&mut live_area, &app, None).unwrap();
+        assert_words(&live_area, &words, "unchanged compose");
+
+        for i in 100..110 {
+            let word = format!("word{i:03}");
+            let chunk = if i == 100 {
+                format!("{word}** ")
+            } else {
+                format!("{word} ")
+            };
+            answer.push_str(&chunk);
+            live_area.push_response(&chunk);
+            words.push(word);
+            compose(&mut live_area, &app, None).unwrap();
+            assert_words(&live_area, &words, "continued streaming");
+        }
+
+        words.push("word110".to_string());
+        answer.push_str("word110");
+        live_area.reconcile_response(&answer);
+        compose(&mut live_area, &app, None).unwrap();
+        assert_words(&live_area, &words, "authoritative full-text reconciliation");
+
+        live_area.push_reasoning_text("thinking\n");
+        live_area.flush_reasoning();
+        live_area.set_reasoning_title("clanking · ↑100 · ↓111");
+        live_area.finish_turn();
+        compose(&mut live_area, &app, None).unwrap();
+        assert_words(&live_area, &words, "finished with reasoning stats");
+
+        live_area.submit_prompt("next?".to_string());
+        compose(&mut live_area, &app, None).unwrap();
+        assert_words(&live_area, &words, "next prompt");
+        live_area.push_response("word111");
+        words.push("word111".to_string());
+        compose(&mut live_area, &app, None).unwrap();
+        assert_words(&live_area, &words, "first word of next response");
+        assert!(dump_buffer(live_area.backend().buffer()).contains("word111"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::tui::buffer::{line_wrapped_height, tail_window, wrapped_height, LineBuffer};
 use crate::tui::theme::DEFAULT_THEME;
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, CellWidth},
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
@@ -154,6 +154,178 @@ pub(super) fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Split off up to `prefix_rows` complete rows of a single wrapped line.
+///
+/// Uses Paragraph's `Wrap { trim: false }` semantics, including whitespace
+/// discarded at wrap boundaries and graphemes wider than the viewport. The
+/// suffix is unwrapped text, ready to wrap again. Styles, span boundaries, and
+/// line alignment are retained. Width zero or a zero row budget consumes nothing.
+///
+/// The byte count addresses the concatenation of `Span::styled_graphemes`
+/// symbols (not terminal cells or raw input bytes). It counts displayed bytes
+/// up to the first retained grapheme after wrap-boundary whitespace is discarded,
+/// including discarded whitespace. Commits stop at a complete-row boundary
+/// before the first overwide grapheme, preserving it in the suffix for a wider
+/// viewport. Control-containing graphemes filtered by ratatui are not counted.
+/// Request fewer than the total rows to retain an uncommitted final row.
+pub(super) fn split_wrapped_line(
+    line: &Line<'static>,
+    width: u16,
+    prefix_rows: usize,
+) -> (Vec<Line<'static>>, Line<'static>, usize) {
+    if width == 0 || prefix_rows == 0 {
+        return (Vec::new(), line.clone(), 0);
+    }
+    let symbols = rendered_symbols(line);
+    let rows = wrapped_symbol_rows(&symbols, width);
+    let blocked = symbols.iter().position(|symbol| symbol.width > width);
+    let safe_rows = blocked.map_or(rows.len(), |blocked| {
+        rows.iter()
+            .take_while(|row| row.last().is_some_and(|&index| index < blocked))
+            .count()
+    });
+    let count = prefix_rows.min(safe_rows);
+    if count == 0 {
+        return (Vec::new(), line.clone(), 0);
+    }
+    let boundary = rows
+        .get(count)
+        .and_then(|row| row.first())
+        .copied()
+        .unwrap_or(symbols.len());
+    let boundary = blocked.map_or(boundary, |blocked| boundary.min(blocked));
+    let consumed = symbols[..boundary]
+        .iter()
+        .map(|symbol| symbol.text.len())
+        .sum();
+    let prefix = rows[..count]
+        .iter()
+        .map(|row| symbols_to_line(line, &symbols, row.iter().copied()))
+        .collect();
+    let suffix = symbols_to_line(line, &symbols, boundary..symbols.len());
+    (prefix, suffix, consumed)
+}
+
+struct RenderedSymbol<'a> {
+    text: &'a str,
+    span: usize,
+    whitespace: bool,
+    width: u16,
+}
+
+fn rendered_symbols<'a>(line: &'a Line<'_>) -> Vec<RenderedSymbol<'a>> {
+    line.spans
+        .iter()
+        .enumerate()
+        .flat_map(|(span, source)| {
+            source
+                .styled_graphemes(Style::default())
+                .map(move |grapheme| RenderedSymbol {
+                    text: grapheme.symbol,
+                    span,
+                    whitespace: grapheme.is_whitespace(),
+                    width: grapheme.symbol.cell_width(),
+                })
+        })
+        .collect()
+}
+
+fn symbols_to_line(
+    source: &Line<'static>,
+    symbols: &[RenderedSymbol<'_>],
+    indices: impl IntoIterator<Item = usize>,
+) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut previous_span = None;
+    for index in indices {
+        let symbol = &symbols[index];
+        if previous_span == Some(symbol.span) {
+            spans
+                .last_mut()
+                .expect("previous span exists")
+                .content
+                .to_mut()
+                .push_str(symbol.text);
+        } else {
+            spans.push(Span::styled(
+                symbol.text.to_owned(),
+                source.spans[symbol.span].style,
+            ));
+            previous_span = Some(symbol.span);
+        }
+    }
+    Line {
+        spans,
+        style: source.style,
+        alignment: source.alignment,
+    }
+}
+
+/// Mirrors ratatui-widgets 0.3.2 reflow::WordWrapper::process_input with
+/// trim=false. The unstable rendered-line-info API provides counts/widths,
+/// not wrapped graphemes or source offsets, so it cannot supply this boundary.
+fn wrapped_symbol_rows(symbols: &[RenderedSymbol<'_>], width: u16) -> Vec<Vec<usize>> {
+    use std::collections::VecDeque;
+
+    let mut rows = Vec::new();
+    let mut line = Vec::new();
+    let mut word = Vec::new();
+    let mut whitespace: VecDeque<usize> = VecDeque::new();
+    let (mut line_width, mut word_width, mut whitespace_width) = (0, 0, 0);
+    let mut non_whitespace_previous = false;
+    for (index, symbol) in symbols.iter().enumerate() {
+        if symbol.width > width {
+            continue;
+        }
+        let word_found = non_whitespace_previous && symbol.whitespace;
+        let overflow = line.is_empty() && word_width + whitespace_width + symbol.width > width;
+        if word_found || overflow {
+            line.extend(whitespace.drain(..));
+            line_width += whitespace_width;
+            line.append(&mut word);
+            line_width += word_width;
+            whitespace_width = 0;
+            word_width = 0;
+        }
+        if line_width >= width
+            || (symbol.width > 0 && line_width + whitespace_width + word_width >= width)
+        {
+            let mut remaining = width.saturating_sub(line_width);
+            rows.push(std::mem::take(&mut line));
+            line_width = 0;
+            while let Some(&front) = whitespace.front() {
+                let symbol_width = symbols[front].width;
+                if symbol_width > remaining {
+                    break;
+                }
+                whitespace_width -= symbol_width;
+                remaining -= symbol_width;
+                whitespace.pop_front();
+            }
+            if symbol.whitespace && whitespace.is_empty() {
+                continue;
+            }
+        }
+        if symbol.whitespace {
+            whitespace_width += symbol.width;
+            whitespace.push_back(index);
+        } else {
+            word_width += symbol.width;
+            word.push(index);
+        }
+        non_whitespace_previous = !symbol.whitespace;
+    }
+    line.extend(whitespace);
+    line.append(&mut word);
+    if !line.is_empty() {
+        rows.push(line);
+    }
+    if rows.is_empty() {
+        rows.push(Vec::new());
+    }
+    rows
+}
+
 /// Find a prefix of `buffer` that does not fit within `available_rows`.
 ///
 /// The head is drained unconditionally; an in-progress turn is treated like
@@ -181,9 +353,9 @@ pub(super) fn split_overflow(
     let mut dropped = 0usize;
     let mut drop_count = 0usize;
     // Drain the head until the remaining content fits, but never drain the
-    // final line: a single line that wraps taller than the viewport must
-    // stay in the FIFO so the tail-anchored renderer can show its wrapped
-    // tail. Overflowing preceding lines is enough to make room.
+    // final line here: transcript partial-line handling commits its complete
+    // wrapped prefix separately while retaining the uncommitted suffix. Other
+    // callers keep that line for the tail-anchored renderer.
     while total - dropped > available && drop_count + 1 < lines.len() {
         dropped += line_wrapped_height(&lines[drop_count], width);
         drop_count += 1;
