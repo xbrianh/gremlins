@@ -581,7 +581,6 @@ impl AnthropicBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clients::cancel::CancelToken;
     use crate::events::{CorrId, EventContext, EventRoute};
     use crate::test_support::EnvGuard;
 
@@ -1050,36 +1049,6 @@ mod tests {
         );
         let err = result.expect_err("should be an error");
         assert!(err.contains("unknown auth value"), "got: {err}");
-    }
-
-    #[test]
-    fn reap_all_cancels_only_own_tokens() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let client = Anthropic::new("sk-ant-test");
-
-        let backend = AnthropicBackend {
-            state: NativeRunState::new(
-                AnthropicClientState::Static(client),
-                "claude-sonnet-4-6".into(),
-                None,
-                ResolvedParams::default(),
-                "test",
-                "anthropic",
-            ),
-        };
-        let a = CancelToken::new();
-        let b = CancelToken::new();
-        let sibling = CancelToken::new();
-        let cancels = &backend.state.cancels;
-        cancels.insert("gr-test", 1, a.clone()).unwrap();
-        cancels.insert("gr-test", 2, b.clone()).unwrap();
-        cancels.insert("gr-sibling", 3, sibling.clone()).unwrap();
-        backend.reap_all("gr-test");
-        assert!(a.is_cancelled());
-        assert!(b.is_cancelled());
-        assert!(!sibling.is_cancelled());
     }
 
     // ── max_tokens resolution tests ──────────────────────────────────

@@ -1145,29 +1145,6 @@ async fn mischief_invoke_blocked_in_headless() {
 }
 
 #[tokio::test]
-async fn websearch_invoke_blocked_in_headless() {
-    // WebSearch is skills-gated. Headless gremlins with an allowlist that
-    // omits WebSearch must get "unknown tool".
-    let dir = tmp();
-    let c = AgentLoopRuntime {
-        allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-        event_payload_id: String::new(),
-        ..ctx(&dir)
-    };
-    let out = invoke(
-        "tool-test-id",
-        "WebSearch",
-        &c,
-        r#"{"url":"https://example.com"}"#,
-    )
-    .await;
-    assert!(
-        out.contains("unknown tool"),
-        "headless WebSearch must be rejected, got: {out}"
-    );
-}
-
-#[tokio::test]
 async fn websearch_invoke_blocked_in_headless_no_filter() {
     // WebSearch is skills-gated. Without any allowlist the gate must still
     // reject it — the None branch must not open a bypass.

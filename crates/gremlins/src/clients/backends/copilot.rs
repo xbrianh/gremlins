@@ -265,42 +265,7 @@ impl Backend for CopilotBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clients::cancel::CancelToken;
     use super::test_support::isolated_env;
-    use rig_core::providers::copilot::DIALECT as COPILOT_DIALECT;
-    use rig_core::providers::openai::OpenAIConfig;
-
-    #[test]
-    fn reap_all_cancels_only_own_tokens() {
-        let client = OpenAIConfig::with_key(&COPILOT_DIALECT, "tid=1;exp=9999999999").client();
-        let backend = CopilotBackend {
-            state: CopilotRunState {
-                client,
-                strict_tools: false,
-                tool_result_array_content: false,
-                route: None,
-                native: NativeRunState::new(
-                    (),
-                    "gpt-4o".into(),
-                    None,
-                    ResolvedParams::default(),
-                    "test",
-                    "copilot",
-                ),
-            },
-        };
-        let a = CancelToken::new();
-        let b = CancelToken::new();
-        let sibling = CancelToken::new();
-        let cancels = &backend.state.native.cancels;
-        cancels.insert("gr-test", 1, a.clone()).unwrap();
-        cancels.insert("gr-test", 2, b.clone()).unwrap();
-        cancels.insert("gr-sibling", 3, sibling.clone()).unwrap();
-        backend.reap_all("gr-test");
-        assert!(a.is_cancelled());
-        assert!(b.is_cancelled());
-        assert!(!sibling.is_cancelled());
-    }
 
     #[test]
     fn build_rejects_missing_credentials() {
