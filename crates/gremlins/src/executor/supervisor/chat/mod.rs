@@ -166,6 +166,14 @@ pub(crate) async fn handle_chat(
     //
     // Check `is_closed` first so a dead session gets an accurate message
     // rather than the misleading "session busy" error.
+    let wake = request.get("wake").and_then(Value::as_bool) == Some(true);
+    // Done reaches the UI before accounting and re-parking finish. Only
+    // automatic wakes wait for that turn; ordinary prompts still fail fast.
+    if wake {
+        if let Some(mut current) = session_task.get_current_turn().await {
+            let _ = current.done.wait_for(|done| *done).await;
+        }
+    }
     if session_task.is_closed().await {
         let resp = error_response("session closed");
         let _ = writer.write_json_line(&resp).await;
@@ -263,7 +271,6 @@ pub(crate) async fn handle_chat(
     //    out of the session, installs a fresh per-turn cancel token, runs the
     //    stage, and re-parks it. A `false` reply means the task has exited —
     //    drop the stale handle and report the failure.
-    let wake = request.get("wake").and_then(Value::as_bool) == Some(true);
     let (wake_decision, decision_rx) = if wake {
         let (decision, decided) = tokio::sync::oneshot::channel();
         (Some(decision), Some(decided))

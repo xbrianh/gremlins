@@ -164,6 +164,36 @@ fn ack(reply: oneshot::Sender<Result<ReplyEnvelope, String>>, run: &str) {
 }
 
 #[tokio::test]
+async fn empty_wake_skips_enqueue_confirmation_only_for_wake_requests() {
+    let mut f = Fixture::new();
+    let wake = tokio::spawn(
+        f.session
+            .submit_chat_request(async { json!({"wake":true, "turn":"wake-one"}) }),
+    );
+    let _reader = bounded(f.opens.recv()).await.unwrap().accept("reserved");
+    let (request, reply) = bounded(f.requests.recv()).await.unwrap();
+    assert_eq!(request["wake"], true);
+    let empty = || ReplyEnvelope {
+        value: json!({"type":"ok", "started":false, "__client_reply_order":99}),
+        order: 1,
+    };
+    reply.send(Ok(empty())).unwrap();
+    assert_eq!(
+        bounded(wake).await.unwrap().unwrap(),
+        json!({"type":"ok", "started":false})
+    );
+    f.no_events();
+
+    let prompt = tokio::spawn(f.submit("ordinary"));
+    f.request("ordinary").await.send(Ok(empty())).unwrap();
+    assert_eq!(
+        bounded(prompt).await.unwrap().unwrap_err(),
+        "unexpected session_chat enqueue acknowledgment"
+    );
+    f.session.close().await;
+}
+
+#[tokio::test]
 async fn prompts_reuse_watch_and_deliver_output_before_ack() {
     let mut f = Fixture::new();
     let first = tokio::spawn(f.submit("one"));

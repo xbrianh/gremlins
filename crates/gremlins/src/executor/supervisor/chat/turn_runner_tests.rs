@@ -36,6 +36,51 @@ async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
     assert_eq!(definition.next_stage().await.unwrap().name(), "chat-0001");
 }
 
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
+    use super::{CancelToken, TurnRunner, TurnRunnerCfg};
+    use crate::executor::supervisor::{
+        run_registry::RunRegistry, session_task::spawn_session_task,
+    };
+    use tokio::sync::watch;
+
+    let sandbox = crate::test_support::Sandbox::new();
+    let suffix = crate::executor::state::token_hex(8);
+    let id = format!("chat-interrupt-{suffix}");
+    let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
+    let gremlin =
+        super::super::create_chat_gremlin(&id, &model, "", sandbox.path(), &Default::default())
+            .unwrap();
+    let checkpoint = gremlin.definition.clone_box();
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let (_subscriber, mut events) = subscribe_run(&id);
+    let mut runner = TurnRunner::new(TurnRunnerCfg {
+        corr_id: CorrId::new().with_run(&id).with_turn_token("setup"),
+        id,
+        turn: Some("setup".into()),
+        turn_cancel: CancelToken::new(),
+        persistent: CancelToken::new(),
+        registry,
+        session_task: session.clone(),
+        done: Arc::new(watch::channel(false).0),
+        hard: Arc::default(),
+        notice_receipt: None,
+    });
+    runner.turn_cancel.cancel();
+    runner.stop_before_stage(gremlin, checkpoint).await;
+    assert!(matches!(events.try_recv().unwrap().into_kind(),
+        EventKind::Ended { reason } if reason == "interrupted"));
+    session.teardown(true).await;
+}
+
 #[test]
 fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
     let id = format!("turn-bookkeeping-{}", crate::executor::state::token_hex(16));
@@ -321,6 +366,27 @@ async fn background_notices_follow_wake_delivery() {
     .unwrap();
     receipt.restore();
 
+    // Model a Done already delivered to the UI with cleanup still pending.
+    let (finished, done) = tokio::sync::watch::channel(false);
+    let cancel = super::CancelToken::new();
+    session
+        .set_current_turn(super::super::CurrentTurn {
+            id: handle.id.clone(),
+            turn: Some("previous".into()),
+            cancel: cancel.clone(),
+            done,
+            hard: Arc::default(),
+        })
+        .await;
+    let cleanup = session.clone();
+    tokio::spawn(async move {
+        while finished.receiver_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        cleanup.clear_current_turn(cancel).await;
+        finished.send(true).unwrap();
+    });
+
     // One wake consumes the completion; a second wake must not create a turn.
     for index in 0..2 {
         let token = format!("notice-turn-{index}");
@@ -332,15 +398,19 @@ async fn background_notices_follow_wake_delivery() {
             "project_root": sandbox.path(),
             "wake": true,
         });
-        handle_session_op(
-            "chat",
-            &request,
-            &writer,
-            "wake-session",
-            &registry,
-            &session,
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            handle_session_op(
+                "chat",
+                &request,
+                &writer,
+                "wake-session",
+                &registry,
+                &session,
+            ),
         )
-        .await;
+        .await
+        .expect("wake admission must finish after cleanup");
         if index == 1 {
             let parked = session
                 .take_gremlin(&handle.id)

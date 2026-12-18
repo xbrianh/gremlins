@@ -1,6 +1,6 @@
 use super::{command_streams::CommandStreams, runtime::AgentLoopRuntime};
 use crate::core::paths::project_root;
-use crate::executor::state::contracts::StreamWriter;
+use crate::executor::state::contracts::{StateError, StreamWriter};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
@@ -325,7 +325,7 @@ impl RunningCommand {
         let pump = Pump {
             child,
             reader,
-            writer,
+            writer: BatchedWriter::new(writer),
             guard,
             ctx,
             id: id.to_owned(),
@@ -382,12 +382,42 @@ async fn wait_and_disarm(
     .await
 }
 
+// A continuously readable pipe may never reach WouldBlock. Publish at least
+// every eight reads (at most 64 KiB) even when the pipe never drains.
+const READS_PER_FLUSH: usize = 8;
+
+struct BatchedWriter {
+    inner: Box<dyn StreamWriter>,
+    reads: usize,
+}
+
+impl BatchedWriter {
+    fn new(inner: Box<dyn StreamWriter>) -> Self {
+        Self { inner, reads: 0 }
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        self.inner.write(bytes).await?;
+        self.reads += 1;
+        if self.reads == READS_PER_FLUSH {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), StateError> {
+        self.inner.flush().await?;
+        self.reads = 0;
+        Ok(())
+    }
+}
+
 /// All mutable process, pipe, storage and live-output state has one task owner.
 pub(super) struct Pump {
     guard: ProcessGroupGuard,
     child: tokio::process::Child,
     reader: AsyncFd<std::fs::File>,
-    writer: Box<dyn StreamWriter>,
+    writer: BatchedWriter,
     ctx: AgentLoopRuntime,
     id: String,
     call: String,
@@ -591,7 +621,7 @@ impl Pump {
         self.snapshot().await;
         self.emit(true).await;
         self.flush().await;
-        if let Err(e) = self.writer.close().await {
+        if let Err(e) = self.writer.inner.close().await {
             self.incomplete = Some(e.to_string());
         }
         Completion {
@@ -602,5 +632,24 @@ impl Pump {
             streams: self.streams,
             stream_id: self.stream_id,
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn continuous_reads_publish_each_batch_before_pipe_drains() {
+    use crate::executor::state::memory_store::MemoryStore;
+
+    let streams = CommandStreams::new(Arc::new(MemoryStore::default()));
+    let (id, writer) = streams.open().await.unwrap();
+    let mut writer = BatchedWriter::new(writer);
+    let mut expected = Vec::new();
+    for byte in *b"ab" {
+        for _ in 0..READS_PER_FLUSH {
+            writer.write(&[byte]).await.unwrap();
+            expected.push(byte);
+        }
+        let visible = streams.read(&id, 0..expected.len() as u64).unwrap();
+        assert_eq!(visible.bytes, expected);
     }
 }

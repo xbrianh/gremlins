@@ -89,7 +89,8 @@ impl TurnRunner {
         self.restore_notices();
         // Restore both the consumed slot and any prior interruption notice.
         gremlin.definition = checkpoint;
-        if self.hard.load(Ordering::Relaxed) {
+        let hard = self.hard.load(Ordering::Relaxed);
+        if hard {
             if let Some(chat) = gremlin
                 .definition
                 .as_any_mut()
@@ -99,8 +100,13 @@ impl TurnRunner {
             }
         }
         self.reinsert(gremlin).await;
+        let reason = if hard || self.persistent.is_cancelled() {
+            "cancelled before stage started"
+        } else {
+            "interrupted"
+        };
         self.write_event(EventKind::Ended {
-            reason: "cancelled before stage started".into(),
+            reason: reason.into(),
         })
         .await;
         self.clear_turn_and_signal().await;

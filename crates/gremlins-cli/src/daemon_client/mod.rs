@@ -368,6 +368,7 @@ impl DaemonSession {
             {
                 return Err(chat::RETIRED.into());
             }
+            let wake = request["wake"] == true;
             let mut response = session.transport.send(request, epoch).await?;
             drop(send_guard);
             if session.epoch.load(Ordering::SeqCst) != epoch
@@ -376,7 +377,9 @@ impl DaemonSession {
             {
                 return Err(chat::RETIRED.into());
             }
-            if response.value["type"] != "error" {
+            let empty_wake =
+                wake && response.value["type"] == "ok" && response.value["started"] == false;
+            if response.value["type"] != "error" && !empty_wake {
                 session
                     .chat
                     .confirmed_ordered(
