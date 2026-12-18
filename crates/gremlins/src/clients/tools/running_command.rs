@@ -3,7 +3,7 @@ use crate::core::paths::project_root;
 use crate::executor::state::contracts::StreamWriter;
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{poll_fn, Future},
     io::Read,
     os::fd::{AsRawFd, OwnedFd},
     pin::Pin,
@@ -52,7 +52,7 @@ impl ProcessGroupGuard {
 #[cfg(unix)]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        if let Some(pgid) = *self.pgid.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(pgid) = self.pgid.lock().unwrap_or_else(|e| e.into_inner()).take() {
             unsafe {
                 libc::killpg(pgid as i32, libc::SIGKILL);
             }
@@ -229,7 +229,7 @@ pub(super) struct Control {
     snapshot: Mutex<Option<oneshot::Sender<Snapshot>>>,
 }
 impl Control {
-    pub(super) fn request_stop(&self) {
+    pub(super) fn request_stop(&self) -> bool {
         let pgid = self.pgid.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pgid) = *pgid {
             unsafe {
@@ -237,6 +237,9 @@ impl Control {
             }
             self.stopping.store(true, Ordering::Release);
             self.changed.notify_one();
+            true
+        } else {
+            false
         }
     }
     pub(super) fn detach(&self) {
@@ -360,12 +363,31 @@ impl RunningCommand {
         })
     }
 }
+async fn wait_and_disarm(
+    child: &mut tokio::process::Child,
+    pgid: &Mutex<Option<u32>>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let wait = child.wait();
+    tokio::pin!(wait);
+    poll_fn(|cx| {
+        // Reaping makes the ID reusable, so it must be disarmed before a stop
+        // request can acquire the slot again.
+        let mut pgid = pgid.lock().unwrap_or_else(|e| e.into_inner());
+        let result = wait.as_mut().poll(cx);
+        if matches!(result, std::task::Poll::Ready(Ok(_))) {
+            *pgid = None;
+        }
+        result
+    })
+    .await
+}
+
 /// All mutable process, pipe, storage and live-output state has one task owner.
 pub(super) struct Pump {
+    guard: ProcessGroupGuard,
     child: tokio::process::Child,
     reader: AsyncFd<std::fs::File>,
     writer: Box<dyn StreamWriter>,
-    guard: ProcessGroupGuard,
     ctx: AgentLoopRuntime,
     id: String,
     call: String,
@@ -420,14 +442,18 @@ impl Pump {
 
     async fn read_chunk(&mut self, buf: &mut [u8]) -> bool {
         let limit = self.remaining.unwrap_or(buf.len()).min(buf.len());
-        let result = self
-            .reader
-            .try_io(tokio::io::Interest::READABLE, |mut file| {
-                file.read(&mut buf[..limit])
-            });
+        let result = if self.remaining.is_some() {
+            self.reader.get_ref().read(&mut buf[..limit])
+        } else {
+            self.reader
+                .try_io(tokio::io::Interest::READABLE, |mut file| {
+                    file.read(&mut buf[..limit])
+                })
+        };
         match result {
             Ok(0) => {
                 self.eof = true;
+                self.flush().await;
             }
             Ok(n) => {
                 if let Some(left) = &mut self.remaining {
@@ -454,7 +480,7 @@ impl Pump {
 
     async fn begin_drain(&mut self) {
         if self.status.is_none() {
-            let result = self.child.wait().await;
+            let result = wait_and_disarm(&mut self.child, &self.control.pgid).await;
             self.record_status(result);
         }
         // Bounded kernel snapshot: escaped descendants cannot hold drain open.
@@ -492,7 +518,8 @@ impl Pump {
         tokio::select! {
             biased;
             _ = self.control.changed.notified() => { true }
-            result = self.child.wait(), if self.status.is_none() => self.record_status(result),
+            result = wait_and_disarm(&mut self.child, &self.control.pgid),
+                if self.eof && self.status.is_none() => self.record_status(result),
             ready = self.reader.readable(), if !self.eof => {
                 if let Err(e) = ready {
                     self.incomplete = Some(e.to_string());

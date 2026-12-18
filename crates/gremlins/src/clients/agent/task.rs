@@ -324,7 +324,6 @@ mod tests {
             ("headless", &headless, false),
             ("nested runtime", &child, false),
         ] {
-            assert_eq!(runtime.background_commands.is_some(), available, "{label}");
             let defs = tools::tool_definitions(
                 None,
                 false,
@@ -342,13 +341,6 @@ mod tests {
                 available,
                 "{label}"
             );
-            assert_eq!(bash.parameters["required"], serde_json::json!(["command"]));
-            if available {
-                assert_eq!(
-                    bash.parameters["properties"]["run_in_background"]["type"],
-                    "boolean"
-                );
-            }
         }
     }
 

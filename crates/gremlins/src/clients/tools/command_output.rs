@@ -25,7 +25,7 @@ pub(super) fn stored_result(
     end: Option<u64>,
 ) -> String {
     match render_stored(streams, stream_id, prefix, end) {
-        Ok(text) => text,
+        Ok(text) => cap_plain(text),
         Err(e) => cap_plain(format!(
             "{prefix}[output incomplete: {e}; bash://{stream_id}]"
         )),
@@ -94,4 +94,24 @@ fn render_excerpt(
     }
     text.push_str(&tail[start..]);
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::state::memory_store::MemoryStore;
+    use crate::test_support::EnvGuard;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn stored_metadata_honors_five_byte_budget() {
+        let mut env = EnvGuard::lock();
+        env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
+        let streams = CommandStreams::new(Arc::new(MemoryStore::default()));
+        let (id, _writer) = streams.open().await.unwrap();
+        for (prefix, end) in [("[timeout]\n", 0), ("", 100)] {
+            let text = stored_result(&streams, &id, prefix, Some(end));
+            assert!(text.len() <= 5, "{text:?}");
+        }
+    }
 }

@@ -109,7 +109,7 @@ async fn handoff_command(
         .expect("validated background table")
         .start(running);
     let Some(preview) = preview else {
-        return (prefix, None);
+        return (cap_plain(prefix), None);
     };
     let snapshot = match preview.await {
         Ok(snapshot) => snapshot,

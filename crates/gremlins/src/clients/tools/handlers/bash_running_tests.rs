@@ -63,29 +63,6 @@ async fn wait_for_output(ctx: &AgentLoopRuntime, uri: &str, expected: &str) {
 }
 
 #[tokio::test]
-async fn explicit_background_returns_before_completion_and_read_works_while_running() {
-    let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::for_run("bash-running-test");
-    let mut ctx = runtime(Some(commands.clone()));
-    ctx.cwd = Some(dir.path().to_path_buf());
-    let conv = ConversationStub::new("");
-    let args = serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string();
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        invoke_with_conversation("explicit", "Bash", &ctx, &args, &conv),
-    )
-    .await
-    .expect("explicit background must return without waiting for release");
-    assert!(result.output.starts_with("[running in background]\n"));
-    assert_eq!(result.exit_code, None);
-    let uri = stream_uri(&result.output);
-    wait_for_output(&ctx, uri, "1|before\n").await;
-    std::fs::write(dir.path().join("release"), "").unwrap();
-    wait_for_output(&ctx, uri, "1|before\n2|after\n").await;
-    commands.stop_all().await;
-}
-
-#[tokio::test]
 async fn background_survives_dropping_turn_future() {
     let dir = tempfile::tempdir().unwrap();
     let commands = BackgroundCommands::for_run("bash-running-test");
@@ -94,14 +71,18 @@ async fn background_survives_dropping_turn_future() {
     let turn_ctx = ctx.clone();
     let (sender, receiver) = oneshot::channel();
     let mut turn = Box::pin(async move {
-        let result = invoke(
+        let conv = ConversationStub::new("");
+        let result = invoke_with_conversation(
             "turn-bash",
             "Bash",
             &turn_ctx,
             &serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string(),
+            &conv,
         )
         .await;
-        sender.send(result).unwrap();
+        assert!(result.output.starts_with("[running in background]\n"));
+        assert_eq!(result.exit_code, None);
+        sender.send(result.output).unwrap();
         std::future::pending::<()>().await;
     });
     let output = tokio::time::timeout(Duration::from_secs(10), async {
@@ -117,6 +98,51 @@ async fn background_survives_dropping_turn_future() {
     drop(turn);
     std::fs::write(dir.path().join("release"), "").unwrap();
     wait_for_output(&ctx, uri, "1|before\n2|after\n").await;
+    commands.stop_all().await;
+}
+
+#[tokio::test]
+async fn background_output_is_readable_after_pipe_closure_before_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let commands = BackgroundCommands::for_run("bash-running-test");
+    let mut ctx = runtime(Some(commands.clone()));
+    ctx.cwd = Some(dir.path().to_path_buf());
+    ctx.command_streams = Some(CommandStreams::new(Arc::new(
+        crate::executor::state::FileSystemStateStore::from_path(dir.path().join("store")),
+    )));
+    let (output, code) = bash_invoke(
+        &ctx,
+        &serde_json::json!({
+            "command": "printf 'marker\\n'; exec 1>&- 2>&-; while [ ! -f release ]; do sleep 0.01; done",
+            "run_in_background": true,
+        })
+        .to_string(),
+        "closed-output",
+    )
+    .await;
+    assert_eq!(code, None);
+    let uri = stream_uri(&output);
+    wait_for_output(&ctx, uri, "1|marker\n").await;
+    assert_eq!(commands.list()[0]["state"], "running");
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    commands.stop_all().await;
+    assert_eq!(read_stream(&ctx, uri).await, "1|marker\n");
+}
+
+#[tokio::test]
+async fn explicit_background_metadata_honors_five_byte_budget() {
+    let mut env = crate::test_support::EnvGuard::lock();
+    env.set("GREMLINS_MAX_TOOL_OUTPUT_BYTES", "5");
+    let commands = BackgroundCommands::for_run("bash-running-test");
+    let ctx = runtime(Some(commands.clone()));
+    let (output, code) = bash_invoke(
+        &ctx,
+        r#"{"command":"sleep 10","run_in_background":true}"#,
+        "tiny-cap",
+    )
+    .await;
+    assert!(output.len() <= 5, "{output:?}");
+    assert_eq!(code, None);
     commands.stop_all().await;
 }
 

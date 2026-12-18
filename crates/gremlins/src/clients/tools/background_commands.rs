@@ -131,7 +131,14 @@ impl BackgroundCommands {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let id = resolve(&entries, prefix)?;
             let entry = &entries[&id];
-            let header = format!("[{}; bash://{}]\n", state(entry), id);
+            let mut header = format!("[{}; bash://{}]\n", state(entry), id);
+            if let Some(reason) = entry
+                .completion
+                .as_ref()
+                .and_then(|done| done.incomplete.as_ref())
+            {
+                header.push_str(&format!("[output incomplete: {reason}]\n"));
+            }
             (id, entry.streams.clone(), header)
         };
         Ok(super::util::blocking_string(move || {
@@ -149,8 +156,9 @@ impl BackgroundCommands {
                 .control
                 .as_ref()
                 .ok_or_else(|| format!("background command {id} has already finished"))?;
-            entry.stopped = true;
-            control.request_stop();
+            if control.request_stop() {
+                entry.stopped = true;
+            }
             (id, entry.task.clone())
         };
         if let Some(task) = task {

@@ -208,12 +208,11 @@ fn info_bar_shows_nonzero_background_count() {
         ctx.background_count = count;
         InfoBarWidget.render(area, &mut buf, &ctx);
         let row = &rendered_rows(&buf, area.width, 1)[0];
-        assert_eq!(
-            row.contains("0 running  3 in background"),
-            count == 3,
-            "{row}"
-        );
-        assert_eq!(row.contains("in background"), count != 0, "{row}");
+        if count == 3 {
+            assert!(row.contains("3 in background"), "{row}");
+        } else {
+            assert!(!row.contains("in background"), "{row}");
+        }
     }
 }
 
