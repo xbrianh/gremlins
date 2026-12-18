@@ -1,15 +1,14 @@
 //! Client specifiers and lazy backend construction.
 //!
-//! The model specifier grammar lives in [`crate::model_uri::ModelURI`] (re-exported
-//! from this module for backwards compatibility). This module owns the set of
-//! providers the harness can actually construct ([`is_known_provider`]), and
+//! The model specifier grammar lives in [`crate::model_uri::ModelURI`].
+//! This module owns the providers the harness can construct ([`is_known_provider`]) and
 //! [`Client`], which turns a [`ModelURI`] into a live [`Backend`] on first use.
 //!
 //! Backends are built lazily and memoised behind [`Client::get_or_build_backend`]
 //! so that parsing a definition never requires credentials: whichever process
 //! eventually runs a stage is the one that pays for resolving the API key.
 
-pub use crate::model_uri::ModelURI;
+use crate::model_uri::ModelURI;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

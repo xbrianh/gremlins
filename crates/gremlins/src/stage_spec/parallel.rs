@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::clients::client::ModelURI;
+use crate::model_uri::ModelURI;
 use crate::stage_spec::composite::StageAttrs;
 
 /// How a group decides to fail once individual children have errored.

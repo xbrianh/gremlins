@@ -10,8 +10,8 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::clients::client::ModelURI;
 use crate::definition::r#static::loader::{StageEntry, StageNode};
+use crate::model_uri::ModelURI;
 use crate::schemas::error::SchemaError;
 use crate::stage_spec::agent::Agent;
 use crate::stage_spec::composite::StageAttrs;

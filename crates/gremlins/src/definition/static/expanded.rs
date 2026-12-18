@@ -1214,8 +1214,8 @@ mod tests {
     use crate::builders::artifacts::output;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::builders::exec::ExecBuilder;
-    use crate::clients::client::ModelURI;
     use crate::definition::GremlinDefinition;
+    use crate::model_uri::ModelURI;
     use crate::stage_spec::parallel::ErrorPolicy;
     use crate::test_support::Sandbox;
     use std::fs;

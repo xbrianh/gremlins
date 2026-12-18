@@ -49,7 +49,7 @@ use serde_json::{Map, Value};
 
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
-use crate::clients::client::{Client, ModelURI};
+use crate::clients::client::Client;
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
@@ -63,6 +63,7 @@ use crate::executor::state::contracts::{
 use crate::executor::state::{self, StateData};
 use crate::executor::str_field;
 use crate::executor::RunError;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 
 /// Configuration knobs for [`Gremlin::init`].

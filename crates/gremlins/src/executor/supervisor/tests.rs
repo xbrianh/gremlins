@@ -13,7 +13,8 @@ use super::{
     create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
     handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
 };
-use crate::clients::client::{Client, ModelURI};
+use crate::clients::client::Client;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
 use serde_json::Value;

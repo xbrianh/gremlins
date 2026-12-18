@@ -19,7 +19,7 @@ use crate::{
     clients::{
         backend::{Backend, ClientError, RunParams},
         cancel::CancelToken,
-        client::{install_test_backend, ModelURI},
+        client::install_test_backend,
         execution_input::{Delivery, InputRejected, INPUT_CAPACITY},
         interactive::{
             InteractiveHandle, InteractiveSession, InteractiveSessionFactory as Sessions,
@@ -28,6 +28,7 @@ use crate::{
     },
     definition::{ExecutorStage, StageSpec},
     events::{CorrId, DispatchEvent, EventKind, EventKind::*},
+    model_uri::ModelURI,
     test_support::{assert_contains, position, within, Sandbox, Subscription},
 };
 use gremlins_magic_bus::HIERARCHY_SEPARATOR;

@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 
-use crate::clients::client::ModelURI;
 use crate::config;
 use crate::core::text::truncate;
 #[cfg(test)]
@@ -22,6 +21,7 @@ use crate::executor::gremlin::GremlinConfig;
 use crate::executor::model_resolution::resolve_model_spec;
 use crate::executor::model_resolution::AgentClient;
 use crate::executor::parallel::run_parallel;
+use crate::model_uri::ModelURI;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};

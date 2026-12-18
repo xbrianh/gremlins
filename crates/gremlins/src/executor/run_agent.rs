@@ -13,8 +13,6 @@ use crate::artifacts::resolve::collect_checkout_keys;
 use crate::clients::agent::done_assess::DoneAssessment;
 use crate::clients::backend::{ClientError, RunParams};
 #[cfg(test)]
-use crate::clients::client::ModelURI;
-#[cfg(test)]
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::protocol::UsageStats;
 use crate::config;
@@ -33,6 +31,8 @@ use crate::executor::chat_conversation::{
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::Checkout;
 use crate::executor::{stage_failed, RunError};
+#[cfg(test)]
+use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
 use indexmap::IndexMap;
 use rig_core::completion::Message;

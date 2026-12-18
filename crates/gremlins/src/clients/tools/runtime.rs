@@ -16,8 +16,8 @@ pub(crate) struct ToolOutcome {
     pub output: String,
     /// Structured process exit code, when the tool ran a process.
     ///
-    /// Additive only: tools that do not run a process leave this `None`, and
-    /// Bash keeps the `[exit N]\n` text prefix for backward compatibility.
+    /// Tools that do not run a process leave this `None`. Bash also emits the
+    /// `[exit N]\n` text prefix as part of its model-facing contract.
     pub exit_code: Option<i32>,
 }
 

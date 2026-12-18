@@ -1,4 +1,4 @@
-//! Compatibility fields are read projections of the durable cursor.
+//! Stage and model-path fields are read projections of the durable cursor.
 use serde_json::{Map, Value};
 
 pub(crate) fn is_projected(key: &str) -> bool {

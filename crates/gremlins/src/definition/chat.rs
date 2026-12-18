@@ -18,9 +18,9 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 
-use crate::clients::client::ModelURI;
 use crate::clients::conversation::PromptCacheKey;
 use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
+use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
 use crate::stage_spec::done_check::require_answer_text;

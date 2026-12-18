@@ -11,7 +11,7 @@ pub(super) fn child_id(parent: &str, group_name: &str, ordinal: u64, child: &str
     format!("{parent}{HIERARCHY_SEPARATOR}{group_name}{HIERARCHY_SEPARATOR}{ordinal}{HIERARCHY_SEPARATOR}{child}")
 }
 
-/// Write-only record; reads use projections to preserve legacy/partial entries.
+/// Write-only record; reads use projections to preserve partial entries.
 #[derive(Serialize)]
 struct ParallelTry<'a> {
     scope: &'a str,

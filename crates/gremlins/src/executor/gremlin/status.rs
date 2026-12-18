@@ -88,9 +88,9 @@ pub struct GremlinStatus {
     pub attempt: String,
     pub kind: String,
     pub bail_info: Option<Map<String, Value>>,
-    /// Typed usage from the same snapshot as the raw compatibility fields.
+    /// Typed usage from the same snapshot as the raw recorded usage.
     pub usage: RunUsage,
-    /// Raw recorded usage, retained for existing JSON/CLI consumers.
+    /// Raw recorded usage for JSON/CLI consumers.
     pub token_usage: Option<Value>,
     pub total_cost_usd: Option<f64>,
     recorded: Map<String, Value>,
@@ -181,12 +181,12 @@ impl GremlinStatus {
         display_recorded(&self.recorded["ended_at"])
     }
 
-    /// Recorded exit code, preserving numeric and legacy string values.
+    /// Recorded exit code, preserving numeric and string values.
     pub fn exit_code_display(&self) -> String {
         display_recorded(&self.recorded["exit_code"])
     }
 
-    /// Recorded process ID, preserving numeric and legacy string values.
+    /// Recorded process ID, preserving numeric and string values.
     pub fn pid_display(&self) -> String {
         display_recorded(&self.recorded["pid"])
     }

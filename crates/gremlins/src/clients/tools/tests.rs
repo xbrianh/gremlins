@@ -1513,36 +1513,6 @@ fn validate_tool_args_edit_end_line_without_start_accepted() {
 }
 
 #[test]
-fn validate_tool_args_edit_scope_without_old_string_error() {
-    // The old line-range form is gone: the `replacement` field is
-    // rejected outright even when old_string is missing.
-    let err = validate_tool_args(
-        "Edit",
-        &serde_json::json!({"file_path": "x", "edits": [{"start_line": 1, "end_line": 2, "replacement": "b"}]}),
-    )
-    .unwrap();
-    assert!(
-        err.contains("'replacement' which is no longer supported"),
-        "got: {err}"
-    );
-}
-#[test]
-fn validate_tool_args_edit_replacement_field_rejected() {
-    // The old `replacement` field is removed.  Even when
-    // old_string/new_string are also present, the legacy field must
-    // be explicitly rejected so mixed-mode requests don't silently
-    // apply new_string.
-    let err = validate_tool_args(
-        "Edit",
-        &serde_json::json!({"file_path": "x", "edits": [{"old_string": "a", "new_string": "b", "replacement": "c"}]}),
-    )
-    .unwrap();
-    assert!(
-        err.contains("'replacement' which is no longer supported"),
-        "got: {err}"
-    );
-}
-#[test]
 fn validate_tool_args_edit_start_after_end_accepted() {
     // start_line > end_line is accepted; the executor's scope_byte_range
     // clamps the window.

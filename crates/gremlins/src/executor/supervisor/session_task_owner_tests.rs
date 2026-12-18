@@ -1,6 +1,6 @@
 use super::super::create_chat_gremlin;
 use super::*;
-use crate::clients::client::ModelURI;
+use crate::model_uri::ModelURI;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 

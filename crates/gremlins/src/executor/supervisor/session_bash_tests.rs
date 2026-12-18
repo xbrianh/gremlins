@@ -1,9 +1,9 @@
 use super::*;
-use crate::clients::client::ModelURI;
 use crate::clients::tools::{
     command_streams::CommandStreams, handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode,
 };
 use crate::events::{CorrId, EventContext, EventRoute};
+use crate::model_uri::ModelURI;
 use crate::test_support::Sandbox;
 use serde_json::json;
 

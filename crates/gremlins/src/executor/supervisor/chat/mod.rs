@@ -29,11 +29,12 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 
-use crate::clients::client::{Client as ModelClient, ModelURI};
+use crate::clients::client::Client as ModelClient;
 use crate::config;
 use crate::definition::ChatDefinition;
 use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::state;
+use crate::model_uri::ModelURI;
 
 use super::input_rules;
 use super::rpc::ReplyWriter as SharedWriter;
