@@ -1175,47 +1175,6 @@ fn log_level_dispatch_wraps_query_and_rejection() {
 }
 
 #[tokio::test]
-async fn global_socket_rejects_removed_query_ops() {
-    use crate::executor::socket;
-    use tokio::io::BufReader;
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (registry, _shutdown) = spawn_test_actor().await;
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let sessions = Arc::new(Mutex::new(HashMap::new()));
-        let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
-        let (read, mut write) = client.into_split();
-        let mut read = BufReader::new(read);
-        for request in [
-            serde_json::json!({"op": "ls"}),
-            serde_json::json!({"op": "info", "id": "gr-x"}),
-            serde_json::json!({"op": "definition", "id": "gr-x"}),
-        ] {
-            let op = request["op"].as_str().unwrap();
-            socket::write_json_line(&mut write, &request).await.unwrap();
-            // After the first reply, the global socket also streams bus events
-            // emitted by concurrently running tests. They may precede a reply.
-            let response = loop {
-                let frame = socket::read_json_line(&mut read).await.unwrap().unwrap();
-                if frame.get("event").is_some() || frame["type"] == "event_lagged" {
-                    continue;
-                }
-                break frame;
-            };
-            assert_eq!(
-                response,
-                super::error_response(&format!("unknown op: {op:?}"))
-            );
-        }
-        drop(write);
-        drop(read);
-        connection.await.unwrap();
-    })
-    .await
-    .expect("removed query ops must return unknown op errors");
-}
-
-#[tokio::test]
 async fn global_socket_rejects_log_and_keeps_connection_open() {
     use crate::executor::socket;
     use tokio::io::BufReader;

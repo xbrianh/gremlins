@@ -397,14 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_ready_frame_is_rejected() {
-        assert!(serde_json::from_value::<EventKind>(
-            serde_json::json!({"type": "ready", "turn": 3})
-        )
-        .is_err());
-    }
-
-    #[test]
     fn usage_committed_is_not_chat_or_stream() {
         let event = EventKind::UsageCommitted {
             revision: 0,

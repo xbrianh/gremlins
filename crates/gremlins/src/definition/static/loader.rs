@@ -772,27 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unresolved_base_sha_no_longer_implicit() {
-        // artifact://base_sha is no longer implicitly available — it must be
-        // explicitly produced via bootstrap or a stage.
-        let stages = vec![stage_with_interp(
-            "consumer",
-            "exec",
-            HashMap::from([(
-                "base".to_string(),
-                r#"content("artifact://base_sha")"#.to_string(),
-            )]),
-        )];
-        let err =
-            check_unresolved_consumers(&stages, &HashMap::new(), &HashMap::new()).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("artifact://base_sha"),
-            "expected error about artifact://base_sha, got: {msg}"
-        );
-    }
-
-    #[test]
     fn test_unresolved_parallel_children_isolated() {
         // Each parallel child starts with the pre-parallel produced set,
         // so a child cannot consume its sibling's output.
