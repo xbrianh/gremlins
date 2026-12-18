@@ -87,13 +87,19 @@ Split the approved findings into plans of one gremlin's worth each: a coherent a
 - **File name:** `plans/detest/<YYYY-MM-DD>-<package>-<slug>.md`. The `plans/` folder is gitignored; that is intended.
 - **Earlier plans:** skip findings an existing plan in `plans/detest/` already covers. A plan whose named tests no longer exist has landed.
 
+A detest plan removes redundant and worthless checking: the second and third copies of a promise, and checks that state none. It does not remove coverage; every promise worth stating stays stated, once. Its outcome is fewer tests and less test code, and it must not move the same burden somewhere else. Implementers tend to refactor tests instead of deleting them, so the plan has to rule that out in so many words. Prefer findings whose fix is plain deletion. When a fix truly needs a merge or a rewrite, name the exact case or test it adds, and add nothing else.
+
 Follow the anatomy in `.gremlins/prompts/plan.md`: an H1 title, Goal, Changes, Constraints and guardrails, Verification. In detest plans:
-- **Changes:** name the tests to delete or merge by module and function name, not by line number. For each merge, say which test survives and what it gains.
-- **Constraints:** always include the following, addressed to the implementer and the reviewers:
-  - Delete tests outright.
+- **Goal:** say that the purpose is to remove redundant and worthless checking, not coverage, and that every promise worth stating stays stated by a surviving test.
+- **Changes:** name each test or assertion to delete by module and function name, not by line number. Name every test or assertion the plan allows to be added, and say which promise it states. Don't ask for renames or tidying of surviving tests.
+- **Constraints:** always include these, addressed to the implementer and the reviewers:
+  - Delete tests and assertions outright. A deleted test's assertions go with it: never move them into surviving tests, helpers or new tests.
+  - Add no test functions and no assertions except those the plan names. Don't rename, restructure or tidy surviving tests.
   - Never invert a deleted test, or add a test asserting that removed behavior is gone.
-  - Don't change production behavior unless the finding is Complicated behavior and the plan says how to simplify.
-- **Verification:** name every promise the deleted tests touched that is still worth stating, and the surviving test that states it.
+  - Don't change production behavior, unless the finding is Complicated behavior and the plan says how to simplify.
+  - If a test or assertion the plan deletes turns out to state a promise no surviving test states, stop and report it instead of moving its assertions.
+  - Reviewers: report a diff that adds test functions or assertions beyond what the plan names, or that moves assertions out of deleted tests. Don't ask to restore what the deleted tests checked; the surviving tests named under Verification state it.
+- **Verification:** name every promise the deleted tests touched that is still worth stating, and the surviving test that already states it. Say that the change adds no tests or assertions beyond those the plan names.
 
 ## 7. Output
 
