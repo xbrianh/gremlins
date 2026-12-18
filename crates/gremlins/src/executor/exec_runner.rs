@@ -239,7 +239,6 @@ pub async fn prepare_exec(
     // same env var name.
     let mut substitution_env: HashMap<String, String> = HashMap::new();
     let mut key_to_env: HashMap<String, String> = HashMap::new();
-    let mut used_names: HashMap<String, u32> = HashMap::new();
     let cmds: Vec<String> = raw_cmds
         .iter()
         .map(|c| {
@@ -250,7 +249,6 @@ pub async fn prepare_exec(
                 framework_subs,
                 &mut substitution_env,
                 &mut key_to_env,
-                &mut used_names,
             )
         })
         .collect();

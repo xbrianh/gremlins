@@ -253,7 +253,6 @@ pub async fn prepare_agent(
                 framework_subs,
                 &mut env,
                 &mut HashMap::new(),
-                &mut HashMap::new(),
             );
             DoneCommand { source, env }
         });
