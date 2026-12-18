@@ -5,6 +5,8 @@ use gremlins::executor::gremlin::{GremlinStatus, RunUsage};
 
 use crate::display::ColumnSpec;
 
+pub(crate) const USAGE_HEADERS: [&str; 7] = ["↑", "↓", "∴", "%", "Σ↑", "↻", "$"];
+
 pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
     use ColumnSpec::{ClampedLeft, Left, Right};
     [
@@ -14,13 +16,13 @@ pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
         Left("DATE"),
         Left("PROJECT"),
         Right("◷"),
-        Right("↑"),
-        Right("↓"),
-        Right("∴"),
-        Right("%"),
-        Right("Σ↑"),
-        Right("↻"),
-        Right("$"),
+        Right(USAGE_HEADERS[0]),
+        Right(USAGE_HEADERS[1]),
+        Right(USAGE_HEADERS[2]),
+        Right(USAGE_HEADERS[3]),
+        Right(USAGE_HEADERS[4]),
+        Right(USAGE_HEADERS[5]),
+        Right(USAGE_HEADERS[6]),
         ClampedLeft("LAUNCH"),
     ]
 };
@@ -130,6 +132,7 @@ impl Usage {
 
     /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
     pub fn listing_cells(&self) -> [String; 7] {
+        let [_, _, _, cache, cost] = self.summary_cells(self.prompt_tokens);
         let uncached_input = self
             .prompt_tokens
             .zip(self.cached_input_tokens)
@@ -138,26 +141,9 @@ impl Usage {
             listing_tokens(uncached_input),
             listing_tokens(self.completion_tokens),
             listing_tokens(self.reasoning_tokens),
-            format_cache_pct(self.prompt_tokens, self.cached_input_tokens),
+            cache,
             listing_tokens(self.prompt_tokens),
             listing_tokens(self.turns),
-            format_cost_usd(self.cost_usd),
-        ]
-    }
-
-    /// Prompt, completion, reasoning, cache ratio, cache creation, turns, cost.
-    /// The cache denominator may differ from the displayed cumulative prompt count.
-    pub fn cells(&self, cache_prompt: Option<u64>) -> [String; 7] {
-        let [prompt, completion, reasoning, cache, cost] = self.summary_cells(cache_prompt);
-        [
-            prompt,
-            completion,
-            reasoning,
-            cache,
-            format_token_count(self.cache_creation_input_tokens),
-            self.turns
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "-".into()),
             cost,
         ]
     }
@@ -456,11 +442,6 @@ mod tests {
         });
         let usage = Usage::from_json(Some(&value), Some(0.0));
         assert_eq!(usage.cached_input_tokens, Some(0));
-        assert_eq!(
-            usage.cells(usage.prompt_tokens),
-            ["0", "0", "0", "-", "0", "0", "$0.0000"]
-        );
-        assert_eq!(Usage::default().cells(None), ["-"; 7]);
     }
 
     #[test]
@@ -470,10 +451,6 @@ mod tests {
             "cached_input_tokens": 250, "cache_creation_input_tokens": 4000, "turns": 5000
         });
         let usage = Usage::from_json(Some(&value), Some(1.25));
-        assert_eq!(
-            usage.cells(usage.prompt_tokens),
-            ["1,000", "2,000", "3,000", "25%", "4,000", "5000", "$1.2500"]
-        );
         assert_eq!(
             usage.summary_cells(usage.prompt_tokens),
             ["1,000", "2,000", "3,000", "25%", "$1.2500"]
@@ -495,11 +472,8 @@ mod tests {
         };
         for (denominator, expected_cache) in [(Some(1_000), "75%"), (Some(0), "-"), (None, "-")] {
             let summary = usage.summary_cells(denominator);
-            let full = usage.cells(denominator);
             assert_eq!(summary[0], "10,000");
             assert_eq!(summary[3], expected_cache);
-            assert_eq!(full[0], summary[0]);
-            assert_eq!(full[3], summary[3]);
         }
     }
 
