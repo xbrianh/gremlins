@@ -268,12 +268,6 @@ impl StateData {
         }
     }
 
-    /// Delete the whole `parallel_attempts` map.
-    pub fn clear_parallel_attempts(&self) {
-        self.store
-            .patch(&["parallel_attempts".to_string()], &Map::new());
-    }
-
     pub fn write_terminal_state(&self, exit_code: i32) {
         if self.gremlin_id.as_deref().unwrap_or("").is_empty() {
             return;
@@ -1038,19 +1032,6 @@ mod tests {
             d.patch_parallel_attempt("bail-child", "attempt-bail");
             let raw = read_state_json(Some(&sf));
             assert_eq!(raw["parallel_attempts"]["bail-child"], "attempt-bail");
-        });
-    }
-
-    #[test]
-    fn clear_parallel_attempts_removes_key() {
-        with_sandbox(None, |sandbox| {
-            let sf = seed(sandbox, "gr-test");
-            let d = StateData::open("gr-test").unwrap();
-            d.patch_parallel_attempt("a", "attempt-a");
-            d.clear_parallel_attempts();
-            assert!(read_state_json(Some(&sf))
-                .get("parallel_attempts")
-                .is_none());
         });
     }
 

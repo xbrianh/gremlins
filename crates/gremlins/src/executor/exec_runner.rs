@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::artifacts::uri::Uri;
-use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ProcResult, ShellResult};
+use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ShellResult};
 use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::state::contracts::StateStore;
@@ -367,50 +367,6 @@ pub async fn run_shell(
         }
         Err(e) => Err(ExecError::Proc(e)),
     }
-}
-
-/// Post-process a ProcResult into a ShellResult (log writing, bail detection).
-pub fn process_shell_result(
-    prepared: &ExecPrepared,
-    result: ProcResult,
-) -> Result<ShellResult, ExecError> {
-    let name = &prepared.name;
-
-    let raw_output = {
-        let mut buf = result.stdout.clone();
-        buf.extend_from_slice(&result.stderr);
-        buf
-    };
-    let raw_output_str = String::from_utf8_lossy(&raw_output).to_string();
-    let shell_output = raw_output_str.trim().to_string();
-    let shell_stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
-    let shell_rc = result.returncode;
-
-    // Always emit the exec completion line on the output correlation route,
-    // even when there is no gremlin_id.
-    {
-        use crate::events::EventKind;
-        let event = EventKind::info(format!(
-            "exec: done rc={shell_rc} output_len={}",
-            raw_output_str.len(),
-        ));
-        emit_corr_event(&prepared.output_corr_id, event);
-    }
-
-    // A non-zero exit is always an error.
-    if shell_rc != 0 {
-        return Err(ExecError::NonZeroExit {
-            name: name.clone(),
-            rc: shell_rc,
-            output: Some(shell_output.clone()),
-        });
-    }
-
-    Ok(ShellResult {
-        output: shell_output,
-        stderr: shell_stderr,
-        rc: shell_rc,
-    })
 }
 
 /// Phase 3: commit produced artifacts into the localized state store.

@@ -141,11 +141,6 @@ impl ProviderEntry {
         self.base_url.as_ref().map(|s| s.0.as_str())
     }
 
-    /// Set the provider's API key.
-    pub fn set_api_key(&mut self, v: String) {
-        self.api_key = Some(StrictString(v));
-    }
-
     /// Set the provider's OAuth client id.
     pub fn set_client_id(&mut self, v: String) {
         self.client_id = Some(StrictString(v));

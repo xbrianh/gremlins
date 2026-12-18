@@ -124,7 +124,6 @@ pub(crate) struct InteractiveSessionFactory {
     handle: InteractiveHandle,
     current: Option<Arc<ExecutionLifetime>>,
     next_nonce: u64,
-    prepared: Option<InteractiveSession>,
 }
 
 impl Drop for InteractiveSessionFactory {
@@ -144,7 +143,6 @@ impl InteractiveSessionFactory {
                 handle: handle.clone(),
                 current: None,
                 next_nonce: 1,
-                prepared: None,
             },
             handle,
         )
@@ -167,7 +165,7 @@ impl InteractiveSessionFactory {
         accepts_commands: bool,
         cancel: Option<&CancelToken>,
     ) -> Result<InteractiveSession, &'static str> {
-        self.next_session_with_identity(None, accepts_commands, cancel)
+        Ok(self.mint(None, accepts_commands, cancel))
     }
 
     pub(crate) fn next_session_for_stage(
@@ -176,53 +174,7 @@ impl InteractiveSessionFactory {
         accepts_commands: bool,
         cancel: Option<&CancelToken>,
     ) -> Result<InteractiveSession, &'static str> {
-        self.next_session_with_identity(Some(stage_run_id), accepts_commands, cancel)
-    }
-
-    fn next_session_with_identity(
-        &mut self,
-        stage_run_id: Option<&str>,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> Result<InteractiveSession, &'static str> {
-        if let Some(session) = self.prepared.take() {
-            if stage_run_id.is_some_and(|id| session.target.stage_run_id() != Some(id)) {
-                return Err("interactive session identity disagrees with stage invocation");
-            }
-            if session.accepts_commands() != accepts_commands {
-                return Err("prepared interactive session capability disagrees with backend");
-            }
-            if let Some(cancel) = cancel {
-                cancel.listen(session.lifetime.clone());
-            }
-            return Ok(session);
-        }
-        Ok(self.mint(stage_run_id, accepts_commands, cancel))
-    }
-
-    pub(crate) fn discard_prepared(&mut self) {
-        drop(self.prepared.take());
-    }
-
-    pub(crate) fn prepare_next_with_commands(
-        &mut self,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> String {
-        let session = self.mint(None, accepts_commands, cancel);
-        let id = session.target.stage_run_id.clone().unwrap();
-        self.prepared = Some(session);
-        id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_target_with_commands(
-        &mut self,
-        accepts_commands: bool,
-        cancel: Option<&CancelToken>,
-    ) -> DebugTarget {
-        self.prepare_next_with_commands(accepts_commands, cancel);
-        self.handle.target()
+        Ok(self.mint(Some(stage_run_id), accepts_commands, cancel))
     }
 
     fn mint(
@@ -396,9 +348,6 @@ impl InteractiveSession {
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> DebugTarget {
         self.target.clone()
-    }
-    pub(crate) fn accepts_commands(&self) -> bool {
-        self.target.commands_supported
     }
 }
 

@@ -85,45 +85,6 @@ pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
     }
 }
 
-pub fn run_or_raise(cmd: &[String], cwd: Option<&Path>) -> Result<String, ProcError> {
-    let r = run(cmd, cwd, true, None)?;
-    Ok(String::from_utf8_lossy(&r.stdout).trim().to_string())
-}
-
-pub fn run_quiet(cmd: &[String], cwd: Option<&Path>) -> Result<ProcResult, ProcError> {
-    if cmd.is_empty() {
-        return Err(ProcError::EmptyCommand);
-    }
-    let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..]);
-    c.stdout(std::process::Stdio::null());
-    c.stderr(std::process::Stdio::null());
-    if let Some(dir) = cwd {
-        c.current_dir(dir);
-    }
-    let status = c.status().map_err(ProcError::Io)?;
-    Ok(ProcResult {
-        returncode: exit_code(&status),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    })
-}
-
-pub fn run_ok(cmd: &[String], cwd: Option<&Path>) -> Result<bool, io::Error> {
-    if cmd.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
-    }
-    let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..]);
-    c.stdout(std::process::Stdio::null());
-    c.stderr(std::process::Stdio::null());
-    if let Some(dir) = cwd {
-        c.current_dir(dir);
-    }
-    let status = c.status()?;
-    Ok(status.success())
-}
-
 pub fn run(
     cmd: &[String],
     cwd: Option<&Path>,
@@ -322,27 +283,6 @@ impl Drop for CancelToken {
             }
         }
     }
-}
-
-pub async fn run_ok_async(cmd: &[String], cwd: Option<&Path>) -> Result<bool, io::Error> {
-    if cmd.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
-    }
-    let mut c = tokio::process::Command::new(&cmd[0]);
-    c.args(&cmd[1..]);
-    c.stdout(std::process::Stdio::null());
-    c.stderr(std::process::Stdio::null());
-    c.kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.as_std_mut().process_group(0);
-    }
-    if let Some(dir) = cwd {
-        c.current_dir(dir);
-    }
-    let status = c.status().await?;
-    Ok(status.success())
 }
 
 pub async fn run_async(
@@ -1757,28 +1697,6 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn test_run_ok_success() {
-        assert!(run_ok(&["true".to_string()], None).unwrap());
-    }
-
-    #[test]
-    fn test_run_ok_failure() {
-        assert!(!run_ok(&["false".to_string()], None).unwrap());
-    }
-
-    #[test]
-    fn test_run_ok_missing_command() {
-        let err = run_ok(&["_nonexistent_command_xyzzy_".to_string()], None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn test_run_ok_empty_cmd() {
-        let err = run_ok(&[], None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
     fn test_run_success() {
         let r = run(&["true".to_string()], None, false, None).unwrap();
         assert_eq!(r.returncode, 0);
@@ -1946,54 +1864,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_quiet_failure() {
-        let r = run_quiet(&["false".to_string()], None).unwrap();
-        assert_ne!(r.returncode, 0);
-    }
-
-    #[test]
-    fn test_run_quiet_missing_command() {
-        let err = run_quiet(&["_nonexistent_command_xyzzy_".to_string()], None).unwrap_err();
-        match err {
-            ProcError::Io(e) => {
-                #[cfg(unix)]
-                assert_eq!(e.kind(), io::ErrorKind::NotFound);
-            }
-            _ => panic!("expected Io error, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_quiet_empty_cmd() {
-        let err = run_quiet(&[], None).unwrap_err();
-        match err {
-            ProcError::EmptyCommand => {}
-            _ => panic!("expected EmptyCommand, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_quiet_with_cwd() {
-        let r = run_quiet(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                r#"test "$(pwd)" = /"#.to_string(),
-            ],
-            Some(Path::new("/")),
-        )
-        .unwrap();
-        assert_eq!(r.returncode, 0);
-    }
-
-    #[test]
-    fn test_run_quiet_stdout_not_captured() {
-        let r = run_quiet(&["echo".to_string(), "hello".to_string()], None).unwrap();
-        assert_eq!(r.returncode, 0);
-        assert!(r.stdout.is_empty());
-    }
-
-    #[test]
     fn test_run_missing_command() {
         let err = run(
             &["_nonexistent_command_xyzzy_".to_string()],
@@ -2009,84 +1879,6 @@ mod tests {
             }
             _ => panic!("expected Io error, got {err}"),
         }
-    }
-
-    #[test]
-    fn test_run_or_raise_success() {
-        let out = run_or_raise(&["echo".to_string(), "hello".to_string()], None).unwrap();
-        assert_eq!(out, "hello");
-    }
-
-    #[test]
-    fn test_run_or_raise_nonzero_exit() {
-        let err = run_or_raise(&["false".to_string()], None).unwrap_err();
-        match err {
-            ProcError::CalledProcessError(..) => {}
-            _ => panic!("expected CalledProcessError, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_or_raise_missing_command() {
-        let err = run_or_raise(&["_nonexistent_command_xyzzy_".to_string()], None).unwrap_err();
-        match err {
-            ProcError::Io(e) => {
-                #[cfg(unix)]
-                assert_eq!(e.kind(), io::ErrorKind::NotFound);
-            }
-            _ => panic!("expected Io error, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_or_raise_empty_cmd() {
-        let err = run_or_raise(&[], None).unwrap_err();
-        match err {
-            ProcError::EmptyCommand => {}
-            _ => panic!("expected EmptyCommand, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_or_raise_with_cwd() {
-        let out = run_or_raise(&["pwd".to_string()], Some(Path::new("/"))).unwrap();
-        assert_eq!(out, "/");
-    }
-
-    // -- run_ok_async tests --
-
-    #[tokio::test]
-    async fn test_run_ok_async_failure() {
-        assert!(!run_ok_async(&["false".to_string()], None).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_run_ok_async_missing_command() {
-        let err = run_ok_async(&["_nonexistent_command_xyzzy_".to_string()], None)
-            .await
-            .unwrap_err();
-        #[cfg(unix)]
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[tokio::test]
-    async fn test_run_ok_async_empty_cmd() {
-        let err = run_ok_async(&[], None).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[tokio::test]
-    async fn test_run_ok_async_with_cwd() {
-        assert!(run_ok_async(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                r#"test "$(pwd)" = /"#.to_string(),
-            ],
-            Some(Path::new("/")),
-        )
-        .await
-        .unwrap());
     }
 
     // -- run_async tests --

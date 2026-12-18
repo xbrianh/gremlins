@@ -147,9 +147,6 @@ pub(crate) async fn run_agent_with_client(
         unreachable!("run_agent is only called for agent stages")
     };
 
-    // Chat turns publish their stage run identity before TurnStarted. If setup
-    // fails before we take that prepared session, revoke it rather than leaving
-    // the announced execution live. Pipeline sessions are not published yet.
     let is_chat = gremlin.state.read_str("kind") == "chat";
     let stage_path = gremlin.state.read_str("model_stage_path");
     let pipeline_uri = (!is_chat && !stage_path.is_empty())
@@ -180,26 +177,10 @@ pub(crate) async fn run_agent_with_client(
                 enclosing_task_models,
                 stage_task_models.as_ref(),
             )
-        };
-    let task_models_by_kind = match task_models_by_kind {
-        Ok(models) => models,
-        Err(error) => {
-            if is_chat {
-                gremlin.discard_prepared_interactive_session();
-            }
-            return Err(stage_failed(&agent.name, error));
         }
-    };
+        .map_err(|error| stage_failed(&agent.name, error))?;
 
-    let client = match client {
-        Ok(client) => client,
-        Err(error) => {
-            if is_chat {
-                gremlin.discard_prepared_interactive_session();
-            }
-            return Err(error);
-        }
-    };
+    let client = client?;
     let super::model_resolution::AgentClient {
         client,
         preparation,
@@ -207,15 +188,9 @@ pub(crate) async fn run_agent_with_client(
     // Resolve the actual backend before preparing a session. Lookup failures
     // are real stage failures; don't silently publish a command-disabled
     // session and then retry backend selection inside Client::run.
-    let backend = match client.get_or_build_backend() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if is_chat {
-                gremlin.discard_prepared_interactive_session();
-            }
-            return Err(stage_failed(&agent.name, error));
-        }
-    };
+    let backend = client
+        .get_or_build_backend()
+        .map_err(|error| stage_failed(&agent.name, error))?;
     let accepts_commands = backend.accepts_commands();
     // Input and output share the actual invocation identity.
     let session =

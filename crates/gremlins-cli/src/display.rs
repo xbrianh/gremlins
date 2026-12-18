@@ -100,38 +100,6 @@ pub(crate) fn pad_to_display_width(s: &str, target: usize) -> String {
     result
 }
 
-/// Extract the definition-name prefix from a launch string — the first
-/// whitespace-delimited token. This is the part users recognize and use to
-/// distinguish definitions.
-#[allow(dead_code)]
-pub(crate) fn definition_name_prefix(launch: &str) -> &str {
-    launch.split_whitespace().next().unwrap_or("")
-}
-
-/// Compute a preferred minimum LAUNCH display width from the longest
-/// definition-name prefix across all rows. The returned width includes room
-/// for the ellipsis so similarly-prefixed definitions stay distinguishable
-/// even when truncated.
-///
-/// Returns `None` when no rows carry a recognizable prefix.
-#[allow(dead_code)]
-pub(crate) fn compute_min_launch_width_from_rows(
-    rows: &[Vec<String>],
-    launch_col: usize,
-) -> Option<usize> {
-    let max_name_width = rows
-        .iter()
-        .filter_map(|row| row.get(launch_col))
-        .map(|cell| definition_name_prefix(cell))
-        .map(UnicodeWidthStr::width)
-        .max()
-        .unwrap_or(0);
-    if max_name_width == 0 {
-        return None;
-    }
-    Some(max_name_width + ELLIPSIS_DISPLAY_WIDTH)
-}
-
 /// Truncate `s` to fit within `target_width` display columns, appending a
 /// single Unicode ellipsis `…` (U+2026) when truncated. Returns the original
 /// string unchanged when it already fits.
@@ -378,47 +346,6 @@ mod tests {
         assert_eq!(UnicodeWidthStr::width(result.as_str()), 5);
         assert!(result.starts_with("hi"), "expected hi prefix: {result}");
         assert!(result.ends_with("   "), "expected 3 spaces: {result:?}");
-    }
-
-    // ── definition_name_prefix ──
-
-    #[test]
-    fn prefix_extracts_first_token() {
-        assert_eq!(definition_name_prefix("gremlins run --verbose"), "gremlins");
-        assert_eq!(
-            definition_name_prefix("long-definition-name --flag value"),
-            "long-definition-name"
-        );
-    }
-
-    #[test]
-    fn prefix_returns_empty_for_blank() {
-        assert_eq!(definition_name_prefix(""), "");
-        assert_eq!(definition_name_prefix("   "), "");
-    }
-
-    #[test]
-    fn prefix_single_token() {
-        assert_eq!(definition_name_prefix("solo"), "solo");
-    }
-
-    // ── compute_min_launch_width_from_rows ──
-
-    #[test]
-    fn min_launch_from_definition_prefixes() {
-        let rows = vec![
-            vec!["short-name --flag".into()],
-            vec!["very-long-definition-name --verbose --flag value".into()],
-        ];
-        let min = compute_min_launch_width_from_rows(&rows, 0);
-        // "very-long-definition-name" = 25 + 1 ellipsis = 26
-        assert_eq!(min, Some(26));
-    }
-
-    #[test]
-    fn min_launch_returns_none_for_empty_launch_col() {
-        let rows = vec![vec![String::new()]];
-        assert_eq!(compute_min_launch_width_from_rows(&rows, 0), None);
     }
 
     // ── truncate_to_width ──

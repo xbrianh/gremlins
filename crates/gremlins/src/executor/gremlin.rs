@@ -555,47 +555,6 @@ impl Gremlin {
         )
     }
 
-    /// Mint the next interactive session eagerly and return its stage_run_id.
-    ///
-    /// Chat turns call this at turn start to announce the stage run identity
-    /// before `run_agent` asks for the session via
-    /// [`Self::next_interactive_session`], which then hands back the prepared
-    /// session instead of minting another one.
-    #[allow(dead_code)]
-    pub(crate) fn prepare_interactive_session(&mut self) -> Option<String> {
-        self.prepare_interactive_session_with_commands(true)
-    }
-
-    /// Prepare and publish a chat execution with its command capability fixed.
-    pub(crate) fn prepare_interactive_session_with_commands(
-        &mut self,
-        accepts_commands: bool,
-    ) -> Option<String> {
-        self.interactive_sessions.as_mut().map(|sessions| {
-            sessions.prepare_next_with_commands(accepts_commands, self.cancel_token.as_deref())
-        })
-    }
-
-    /// Capture the execution prepared on this gremlin, even if its run ID is reused.
-    #[cfg(test)]
-    pub(crate) fn prepare_interactive_target_with_commands(
-        &mut self,
-        accepts_commands: bool,
-    ) -> Option<crate::clients::interactive::DebugTarget> {
-        self.interactive_sessions.as_mut().map(|sessions| {
-            sessions.prepare_target_with_commands(accepts_commands, self.cancel_token.as_deref())
-        })
-    }
-
-    /// Drop an eagerly prepared interactive session when turn setup aborts
-    /// before the stage runner consumes it. The session drop revokes the
-    /// published stage run identity and wakes any observers of that execution.
-    pub(crate) fn discard_prepared_interactive_session(&mut self) {
-        if let Some(sessions) = self.interactive_sessions.as_mut() {
-            sessions.discard_prepared();
-        }
-    }
-
     /// Reconstruct a handle from a persisted state directory, without touching
     /// the definition, the client, or the environment.
     ///
@@ -1021,22 +980,6 @@ mod tests {
         assert_eq!(gremlin.exit_code(), Some(17));
         gremlin.state.store_handle().clear_finished().unwrap();
         assert!(!gremlin.is_finished(), "finished checks must not be cached");
-    }
-
-    #[tokio::test]
-    async fn aborting_prepared_chat_turn_ends_only_that_execution() {
-        let (_sandbox, mut gremlin) = GremlinBuilder::new([]).stub().id("gr-prepared").build();
-        let (sessions, handle) = crate::clients::interactive::InteractiveSessionFactory::for_chat();
-        gremlin.interactive_sessions = Some(sessions);
-        let stage_run_id = gremlin
-            .prepare_interactive_session_with_commands(true)
-            .unwrap();
-        let target = handle.target();
-        assert_eq!(handle.target().stage_run_id(), Some(stage_run_id.as_str()));
-
-        gremlin.discard_prepared_interactive_session();
-        assert!(target.end_signal().is_ended());
-        assert_eq!(handle.target().stage_run_id(), Some(stage_run_id.as_str()));
     }
 
     #[test]

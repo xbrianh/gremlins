@@ -280,9 +280,8 @@ impl TurnRunner {
         }
     }
 
-    pub(super) async fn abort(&mut self, mut gremlin: Gremlin, message: &str) {
+    pub(super) async fn abort(&mut self, gremlin: Gremlin, message: &str) {
         self.restore_notices();
-        gremlin.discard_prepared_interactive_session();
         let message = match gremlin.flush_accounting().await {
             Ok(()) => message.to_string(),
             Err(error) => {

@@ -233,21 +233,6 @@ impl Client {
     pub fn extra_params(&self) -> &IndexMap<String, String> {
         self.uri.extra_params()
     }
-
-    /// Whether the effective allowlist permits `name`.
-    ///
-    /// The `cmd` backend has no native tool layer (its model is the shell
-    /// command itself), so even though its `native_block` looks like the
-    /// native backend's, none of the native tools are present.
-    pub fn has_tool(&self, name: &str) -> bool {
-        if self.uri.provider() == "cmd" {
-            return false;
-        }
-        self.native_block
-            .get("allowed_tools")
-            .map(|tools| tools.iter().any(|tool| tool == name))
-            .unwrap_or(false)
-    }
 }
 
 impl std::fmt::Display for Client {
