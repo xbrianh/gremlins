@@ -25,6 +25,26 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// A single-request connection, without a session or reconnection policy.
+pub(super) struct DedicatedReader {
+    reader: BufReader<UnixStream>,
+}
+
+impl DedicatedReader {
+    pub(super) async fn next_frame(&mut self) -> Result<Option<Value>, String> {
+        socket::read_json_line(&mut self.reader).await
+    }
+}
+
+pub(super) async fn open_dedicated(request: Value) -> Result<DedicatedReader, String> {
+    let mut stream = bootstrap::connect(true).await?;
+    bootstrap::check_version(&mut stream).await?;
+    socket::write_json_line(&mut stream, &request).await?;
+    Ok(DedicatedReader {
+        reader: BufReader::new(stream),
+    })
+}
+
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, PartialEq)]
 pub(crate) struct ReplyEnvelope {

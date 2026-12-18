@@ -12,7 +12,7 @@ gremlins = { path = "../gremlins" }
 gremlins-magic-bus = { path = "../gremlins-magic-bus" }
 regex = "1"
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 serde_json = "1"
 serde_yaml = "0.9"
 libc = "0.2"

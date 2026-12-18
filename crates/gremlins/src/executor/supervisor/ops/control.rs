@@ -72,6 +72,27 @@ pub(crate) async fn stop_session_chat_gremlin(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) -> Value {
+    handle_launch_inner(request, registry, None).await
+}
+
+/// Register the first-attempt receipt before launching, even for immediate exits.
+pub(crate) async fn handle_launch_wait(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+) -> (
+    Value,
+    tokio::sync::oneshot::Receiver<super::super::run_registry::LaunchOutcome>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ack = handle_launch_inner(request, registry, Some(tx)).await;
+    (ack, rx)
+}
+
+async fn handle_launch_inner(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
+) -> Value {
     let log_level = match parse_launch_log_level(request) {
         Ok(level) => level,
         Err(e) => return error_response(&e),
@@ -167,15 +188,24 @@ pub(crate) async fn handle_launch(request: &Value, registry: &Arc<RunRegistry>) 
         .map(|arg| shell_escape(&arg))
         .collect::<Vec<_>>()
         .join(" ");
-    launch_initialized(registry, gremlin, &definition_name, launch_cmd, log_level).await
+    launch_initialized_with_outcome(
+        registry,
+        gremlin,
+        &definition_name,
+        launch_cmd,
+        log_level,
+        outcome,
+    )
+    .await
 }
 
-async fn launch_initialized(
+async fn launch_initialized_with_outcome(
     registry: &Arc<RunRegistry>,
     gremlin: Gremlin,
     definition_name: &str,
     launch_cmd: String,
     log_level: Option<RunLogLevel>,
+    outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
 ) -> Value {
     let mut patch = serde_json::json!({
         "metadata": { "cli": { "launch_cmd": launch_cmd } }
@@ -191,7 +221,14 @@ async fn launch_initialized(
     let id = gremlin.id.to_string();
 
     registry
-        .launch_run_detached(gremlin, "starting", None, definition_name, true)
+        .launch_run_with_outcome(
+            gremlin,
+            "starting".into(),
+            None,
+            definition_name.into(),
+            true,
+            outcome,
+        )
         .await;
 
     ok_response(serde_json::json!({"id": id}))

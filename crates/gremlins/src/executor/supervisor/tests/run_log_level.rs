@@ -410,7 +410,13 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
         .await;
     assert_eq!(events::run_log_level(&id), RunLogLevel::Warn);
     let expected = probe(&id, false, false);
-    registry.handle_run_finished(id.clone(), 0, false).await;
+    registry
+        .handle_run_finished(
+            id.clone(),
+            crate::executor::run::RunCompletion::Exit(0),
+            false,
+        )
+        .await;
     persisted(&id, &expected);
     assert!(!registry.contains_run(&id).await);
     assert_eq!(events::run_log_level(&id), RunLogLevel::Debug);

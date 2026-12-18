@@ -343,11 +343,28 @@ These flags are accepted by every gremlin definition:
 | `--parent <id>` | Parent gremlin ID (used by boss to track child ownership) |
 | `--print-id` | Print the gremlin ID to stdout after launch |
 | `--print-id-only` | Print only the gremlin id on stdout; suppress the launch banner |
-| `--wait` | Block until the spawned gremlin exits; return its exit code |
+| `--wait` | Wait for this launched pipeline's first outcome; accepts placement before the definition or after definition arguments. Prints and flushes the run ID immediately, with no further stdout. |
 | `--base-ref <ref>` | Git ref to branch the worktree from; defaults to `"HEAD"` (current branch). When the definition declares an `arguments.base_ref` header setting, this flag overrides it. |
 | `--model <spec>` | `provider/model` string supplying the definition default only when the Markdown header has no `model` |
 | `--telemetry` / `-v` | Enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log |
 | `--log-level LEVEL` | Reserved launch option, not a pipeline argument: save the run threshold from launch (`off`, `error`, `warn`, `info`, `debug`, exact lowercase). Example: `gremlins launch --log-level debug DEFINITION`, where `DEFINITION` is a pipeline name. |
+
+With `--wait`, stdout contains only the immediately flushed run ID; diagnostics
+use stderr. The command waits for this launch's first pipeline outcome, including
+for ephemeral runs, not for a child or a later resume. Shell exit codes are:
+
+| Code | Meaning |
+|---|---|
+| `0` | Confirmed pipeline success |
+| `1` | Confirmed run failure (not the stage's exit code) |
+| `2` | Invalid invocation, including invalid definition arguments |
+| `3` | Bail |
+| `4` | Explicit stop |
+| `5` | Launch failed or outcome cannot be confirmed, including a lost connection |
+| `130` | Ctrl-C while waiting; the run continues unchanged |
+
+An accepted launch alone is not success. Bail and stop end this wait even if the
+same ID is immediately resumed. Without `--wait`, launches remain detached.
 
 #### Per-definition flags
 

@@ -5,6 +5,7 @@ use futures::FutureExt;
 use crate::clients::client::Client;
 use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::executor::gremlin::Gremlin;
+use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
 use crate::executor::state;
 
@@ -40,39 +41,45 @@ pub(crate) fn setup_gremlin_channels(gremlin: &mut Gremlin) -> (InteractiveHandl
 pub(crate) async fn run_gremlin_task(
     mut gremlin: Gremlin,
     resume_from: Option<&str>,
-) -> (i32, Gremlin) {
+) -> (RunCompletion, Gremlin) {
     // Catch unwinds while retaining the gremlin and its accounting collector.
-    let result = std::panic::AssertUnwindSafe(gremlin.run(resume_from))
+    let result = std::panic::AssertUnwindSafe(gremlin.drive_run(resume_from))
         .catch_unwind()
         .await;
-    let mut exit_code = match result {
-        Ok(Ok(ec)) => ec,
-        Ok(Err(error)) => {
+    let result = match result {
+        Ok(Ok((Ok(RunCompletion::Bail), Err(error)))) => {
             record_run_error(
                 gremlin.id.as_str(),
                 &gremlin.state.store_handle(),
                 &error.to_string(),
             );
-            1
+            Ok(RunCompletion::Bail)
         }
-        Err(_) => {
-            record_run_error(
-                gremlin.id.as_str(),
-                &gremlin.state.store_handle(),
-                "run task panicked",
-            );
-            1
-        }
+        Ok(Ok((outcome, finish_result))) => Gremlin::complete_run(outcome, finish_result),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(crate::executor::RunError::Message(
+            "run task panicked".into(),
+        )),
     };
+    let mut completion = result.unwrap_or_else(|error| {
+        record_run_error(
+            gremlin.id.as_str(),
+            &gremlin.state.store_handle(),
+            &error.to_string(),
+        );
+        RunCompletion::Exit(1)
+    });
     if let Err(error) = gremlin.flush_accounting().await {
         record_run_error(
             gremlin.id.as_str(),
             &gremlin.state.store_handle(),
             &format!("accounting flush failed: {error}"),
         );
-        exit_code = 1;
+        if completion != RunCompletion::Bail {
+            completion = RunCompletion::Exit(1);
+        }
     }
-    (exit_code, gremlin)
+    (completion, gremlin)
 }
 
 /// Persist and publish failures before the terminal state is exposed.

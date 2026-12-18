@@ -260,7 +260,9 @@ async fn handle_connection(
             break;
         }
 
-        if op == "watch" || op == "input" {
+        let launch_wait =
+            op == "launch" && request.get("wait").and_then(Value::as_bool) == Some(true);
+        if op == "watch" || op == "input" || launch_wait {
             // Stop the global event-forwarding task before handing
             // off to the scoped attachment handler.  If a prior
             // request already opened the event gate, unrelated
@@ -271,7 +273,9 @@ async fn handle_connection(
             event_handle.abort();
             drop(event_sub);
             let _ = event_handle.await;
-            if op == "input" {
+            if launch_wait {
+                serve_launch_wait(&request, &registry, reader, &writer.for_request(&request)).await;
+            } else if op == "input" {
                 input::handle_input(
                     &request,
                     &registry,
@@ -314,6 +318,33 @@ async fn handle_connection(
 
     // After this connection drops the `ConnectionGuard` will fire a
     // `connection_down`, which triggers idle-shutdown inside the registry.
+}
+
+/// A dedicated receipt connection owns only observation, never the run lifetime.
+async fn serve_launch_wait<R: tokio::io::AsyncBufRead + Unpin>(
+    request: &Value,
+    registry: &Arc<RunRegistry>,
+    mut reader: R,
+    writer: &SharedWriter,
+) {
+    let (ack, receipt) = ops::control::handle_launch_wait(request, registry).await;
+    if writer.write_json_line(&ack).await.is_err() || ack["type"] != "ok" {
+        return;
+    }
+    let id = ack["id"].clone();
+    tokio::select! {
+        outcome = receipt => {
+            // A dropped sender is not confirmation of any outcome.
+            if let Ok(outcome) = outcome {
+                let _ = writer.write_json_line(&serde_json::json!({
+                    "type": "launch_outcome", "id": id, "outcome": outcome,
+                })).await;
+            }
+        }
+        _ = async {
+            while let Ok(Some(_)) = socket::read_json_line(&mut reader).await {}
+        } => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
