@@ -63,6 +63,14 @@ impl Execution {
         (self.status, self.timing.start, self.timing.end)
     }
 
+    pub fn interval(&self) -> RowInterval {
+        RowInterval {
+            start: self.timing.start,
+            end: self.timing.end,
+            running: self.status == Status::Running,
+        }
+    }
+
     pub fn key(&self) -> RowKey {
         RowKey::Execution {
             path: self.path.clone(),
@@ -256,26 +264,12 @@ impl Executions {
         self.live.contains(key) || self.pending_live.contains(key)
     }
 
-    pub fn row_intervals(&self) -> impl Iterator<Item = (RowKey, RowInterval)> + '_ {
-        let mut counts = HashMap::<&str, usize>::new();
+    pub fn by_stage(&self) -> HashMap<&str, Vec<&Execution>> {
+        let mut stages = HashMap::<&str, Vec<&Execution>>::new();
         for entry in &self.recorded {
-            *counts.entry(&entry.path).or_default() += 1;
+            stages.entry(&entry.path).or_default().push(entry);
         }
-        self.recorded.iter().map(move |entry| {
-            let key = if counts[entry.path.as_str()] < 2 {
-                RowKey::Stage(entry.path.clone())
-            } else {
-                entry.key()
-            };
-            (
-                key,
-                RowInterval {
-                    start: entry.timing.start,
-                    end: entry.timing.end,
-                    running: entry.status == Status::Running,
-                },
-            )
-        })
+        stages
     }
 
     pub fn rows_for(&self, parent: &StageRow) -> std::vec::IntoIter<StageRow> {

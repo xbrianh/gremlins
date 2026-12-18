@@ -655,15 +655,16 @@ mod tests {
         running.show_runs();
         running.watch_following = Some(id.clone());
         seeded.observe_record(&live_boundary("b", true, 120));
-        for (now, expected) in [(123, "3s"), (124, "4s")] {
+        for (now, span, expected) in [(123, "2m03s", "3s"), (124, "2m04s", "4s")] {
             let (cells, _, _) = render(&seeded, &running, now, 240, height);
-            assert_eq!(cells[&stage], "-");
+            assert_eq!(cells[&stage], span);
             assert_eq!(cells[&execution("invocation")], "1m34s");
             assert_eq!(cells[&execution("b")], expected);
         }
         seeded.observe_record(&live_boundary("b", false, 125));
         for now in [125, 600] {
             let (cells, _, _) = render(&seeded, &running, now, 240, height);
+            assert_eq!(cells[&stage], "2m05s");
             assert_eq!(cells[&execution("b")], "5s");
             assert_eq!(cells[&execution("invocation")], "1m34s");
         }
@@ -734,7 +735,7 @@ mod tests {
                     .map(|position| buffer[position].symbol())
                     .collect();
                 let label = if watch {
-                    "root: whole run; attempt: elapsed"
+                    "root: whole run; stage: span incl. gaps; attempt: elapsed"
                 } else {
                     crate::presentation::DURATION_LABEL
                 };

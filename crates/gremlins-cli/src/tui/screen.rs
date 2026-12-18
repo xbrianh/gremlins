@@ -1507,7 +1507,7 @@ impl RunsView {
         self.duration_legend_layout(
             area,
             2.max(footer.saturating_add(WATCH_STREAM_MIN_BODY_ROWS)),
-            "root: whole run; attempt: elapsed",
+            "root: whole run; stage: span incl. gaps; attempt: elapsed",
         )
     }
 
