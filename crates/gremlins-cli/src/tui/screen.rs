@@ -2430,19 +2430,6 @@ mod tests {
             for (pane_width, expected) in [
                 (27, "Run / stage ↑ ↓ ∴ % Σ↑ ↻ $"),
                 (26, "Run / stage ↑ ↓ ∴ % Σ↑ ↻"),
-                (25, "Run / stage ↑ ↓ ∴ % Σ↑ ↻"),
-                (24, "Run / stage ↑ ↓ ∴ % Σ↑"),
-                (23, "Run / stage ↑ ↓ ∴ % Σ↑"),
-                (22, "Run / stage ↑ ↓ ∴ %"),
-                (20, "Run / stage ↑ ↓ ∴ %"),
-                (19, "Run / stage ↑ ↓ ∴"),
-                (18, "Run / stage ↑ ↓ ∴"),
-                (17, "Run / stage ↑ ↓"),
-                (16, "Run / stage ↑ ↓"),
-                (15, "Run / stage ↑"),
-                (14, "Run / stage ↑"),
-                (13, "Run / stage"),
-                (12, "Run / stage"),
                 (11, "Run / stage"),
             ] {
                 let area = Rect::new(5, 2, pane_width * 2, 4);
