@@ -257,7 +257,6 @@ git -C "$GREMLINS_PROJECT_ROOT" rev-parse HEAD > {base_sha}
 ```
 
 ```env
-export CARGO_INCREMENTAL=0
 export PATH="${GREMLINS_PROJECT_ROOT}/.gremlins/bin:${PATH}"
 ```
 ````

@@ -56,7 +56,7 @@ clippy:
 # --- Autoformat ---
 
 autoformat: fmt
-	cargo clippy --fix --all-targets --allow-dirty
+	cargo clippy --fix --workspace --all-targets --all-features --allow-dirty
 
 # --- Build ---
 
