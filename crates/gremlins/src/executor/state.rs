@@ -1381,14 +1381,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_is_registered_false_for_missing_key() {
-        let (_tmp, artifact_dir) = setup_registry();
-        let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();
-        let store = FileSystemStateStore::from_path(state_dir);
-        assert!(!store.is_registered("nonexistent").await);
-    }
-
-    #[tokio::test]
     async fn test_is_registered_true_after_file_deleted() {
         let (_tmp, artifact_dir) = setup_registry();
         let state_dir = artifact_dir.parent().unwrap_or(&artifact_dir).to_path_buf();

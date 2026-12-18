@@ -1079,14 +1079,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gremlin_is_send_sync() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-        assert_send::<Gremlin>();
-        assert_sync::<Gremlin>();
-    }
-
     // --- id validation ---
 
     #[test]

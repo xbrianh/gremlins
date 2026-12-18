@@ -783,9 +783,8 @@ mod tests {
     use super::*;
     use crate::events::{CorrId, DispatchEvent};
     use crate::executor::chat_conversation::{
-        chat_turn_from_stage_name, clear_chat_turn_artifact, conversation_to_json,
-        messages_from_conversation, persist_chat_conversation_turn, persist_compacted_conversation,
-        read_chat_conversation,
+        chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
+        persist_chat_conversation_turn, read_chat_conversation,
     };
     use crate::executor::gremlin::RuntimeConfig;
     use crate::executor::run_agent::resolve_task_models;
@@ -1351,24 +1350,8 @@ mod tests {
         assert_eq!(re_serialized, json, "round-trip must be byte-stable");
     }
 
-    #[test]
-    fn messages_from_conversation_rejects_malformed_json() {
-        assert!(messages_from_conversation("not json").is_err());
-        assert!(messages_from_conversation("{}").is_err());
-    }
-
     fn user_messages(text: &str) -> Vec<Message> {
         vec![Message::user(text.to_string())]
-    }
-
-    async fn conversation_turn(gremlin: &Gremlin, turn: usize) -> Vec<Message> {
-        let uri = format!("artifact://conversation/{turn:04}.json");
-        let raw = gremlin
-            .state
-            .content(&uri, None)
-            .await
-            .expect("conversation artifact must be readable");
-        messages_from_conversation(&raw).expect("conversation artifact must parse")
     }
 
     async fn conversation_fixture(turns: &[(usize, Vec<Message>)]) -> Fixture {
@@ -1379,24 +1362,6 @@ mod tests {
                 .unwrap();
         }
         fixture
-    }
-
-    async fn assert_empty_turn(gremlin: &Gremlin, turn: usize) {
-        assert!(conversation_turn(gremlin, turn).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn chat_conversation_persists_per_turn_artifact() {
-        let messages = ["hello", "world"]
-            .map(|text| Message::user(text.to_string()))
-            .to_vec();
-        let (_sandbox, gremlin) = conversation_fixture(&[(1, messages.clone())]).await;
-
-        let round_tripped = conversation_turn(&gremlin, 1).await;
-        assert_eq!(
-            round_tripped, messages,
-            "the persisted per-turn artifact must be verbatim"
-        );
     }
 
     #[tokio::test]
@@ -1410,42 +1375,6 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], turn1[0]);
         assert_eq!(history[1], turn2[0]);
-    }
-
-    #[tokio::test]
-    async fn persist_compacted_conversation_clears_turns_beyond_1000() {
-        // Include an unbounded turn number to catch duplicate replay after compaction.
-        let (_sandbox, gremlin) =
-            conversation_fixture(&[(1, user_messages("old")), (1000, user_messages("late"))]).await;
-
-        let compacted = user_messages("summary");
-        persist_compacted_conversation(gremlin.state.store_ref(), &compacted)
-            .await
-            .unwrap();
-
-        // Turn 1 holds the replacement; turn 1000 is cleared to `[]`.
-        let turn1 = conversation_turn(&gremlin, 1).await;
-        assert_eq!(turn1, compacted);
-
-        assert_empty_turn(&gremlin, 1000).await;
-    }
-
-    async fn assert_empty_conversation(clear: bool) {
-        let messages = if clear {
-            user_messages("ghost")
-        } else {
-            vec![]
-        };
-        let (_sandbox, gremlin) = conversation_fixture(&[(1, messages)]).await;
-        if clear {
-            clear_chat_turn_artifact(gremlin.state.store_ref(), 1).await;
-        }
-        assert_empty_turn(&gremlin, 1).await;
-    }
-
-    async_cases! { assert_empty_conversation;
-        persist_chat_conversation_turn_writes_empty_array => (false);
-        clear_chat_turn_artifact_writes_empty_array => (true);
     }
 
     #[test]

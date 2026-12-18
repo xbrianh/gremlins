@@ -8,29 +8,4 @@
 //! chat module and [`super::super::chat_handle`] share a neutral prompt type
 //! without creating a dependency cycle.
 
-#[cfg(test)]
-use serde_json::Value;
-
-#[cfg(test)]
-use crate::events::UsageStats;
-
 pub(crate) use super::super::prompt_msg::PromptMsg;
-
-/// Read persisted `state.json.token_usage` as [`UsageStats`].
-#[cfg(test)]
-pub(crate) fn usage_stats_from_state(value: Option<&Value>) -> UsageStats {
-    let obj = value
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    UsageStats {
-        prompt_tokens: obj.get("prompt_tokens").and_then(|v| v.as_u64()),
-        completion_tokens: obj.get("completion_tokens").and_then(|v| v.as_u64()),
-        cached_input_tokens: obj.get("cached_input_tokens").and_then(|v| v.as_u64()),
-        cache_creation_input_tokens: obj
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64()),
-        reasoning_tokens: obj.get("reasoning_tokens").and_then(|v| v.as_u64()),
-        turns: obj.get("turns").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-    }
-}

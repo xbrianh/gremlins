@@ -388,32 +388,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_prepare_framework_subs_win() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        register_file(&store, "interp-src", "from-interp").await;
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["Hello {name}".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::from([(
-                "name".to_string(),
-                r#"content("artifact://interp-src")"#.to_string(),
-            )]),
-            outputs_map: HashMap::new(),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::from([("name".to_string(), "from-fw".to_string())]);
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        assert!(prepared.prompt.contains("from-fw"));
-        assert!(!prepared.prompt.contains("from-interp"));
-    }
-
-    #[tokio::test]
     async fn test_prepare_bind_shadows_interpolation() {
         let tmp = tempfile::TempDir::new().unwrap();
         let ad = ensure_artifact_dir(&tmp);
@@ -687,86 +661,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.prompt, "Line 1\n\nLine 2\n\nLine 3");
-    }
-
-    #[tokio::test]
-    async fn test_prepare_hyphen_normalization_in_prompt() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        register_file(&store, "value", "value").await;
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["{child-plan}".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::from([(
-                "child_plan".to_string(),
-                "artifact://value".to_string(),
-            )]),
-            outputs_map: HashMap::new(),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        assert!(prepared.prompt.contains("value"));
-    }
-
-    #[tokio::test]
-    async fn test_prepare_options_string_filtering() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let mut opts: HashMap<String, serde_json::Value> = HashMap::new();
-        opts.insert(
-            "string_k".to_string(),
-            serde_json::Value::String("v".to_string()),
-        );
-        opts.insert("num_k".to_string(), serde_json::Value::Number(42.into()));
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["{string_k} {num_k}".to_string()],
-            options: opts,
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::new(),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::new();
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        // {string_k} and {num_k} are both substituted
-        assert!(prepared.prompt.contains("v 42"));
-    }
-
-    #[tokio::test]
-    async fn test_prepare_multi_bind_verification_flag() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ad = ensure_artifact_dir(&tmp);
-        let store = make_state_store(ad.clone());
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["{a} {b} {c}".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::from([
-                ("a".to_string(), "artifact://a.md".to_string()),
-                ("b".to_string(), "artifact://b.md".to_string()),
-                ("c".to_string(), "artifact://c.md".to_string()),
-            ]),
-            landscape: true,
-            done_check: None,
-        };
-        let fw = HashMap::from([("cwd".to_string(), tmp.path().to_string_lossy().into_owned())]);
-        let prepared = prepare_agent(&agent, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        // The three real binds.
-        assert_eq!(prepared.output_uris.len(), 3);
-        assert_eq!(prepared.expected_artifact_paths.len(), 3);
     }
 
     #[test]

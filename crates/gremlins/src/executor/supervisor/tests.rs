@@ -8,7 +8,6 @@ mod resume_model;
 mod resume_runtime_default;
 mod run_log_level;
 
-use super::chat::usage_stats_from_state;
 use super::{
     create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
     handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
@@ -145,36 +144,6 @@ fn parallel_runtime_keys_classifies_markers_relative_to_target() {
     assert!(!at_last.is_rerun("artifact://1/group/done/child-a"));
     assert!(!at_last.is_rerun("artifact://child-a/report.md"));
     assert!(!at_last.is_rerun("artifact://project/README.md"));
-}
-
-#[test]
-fn usage_stats_from_state_reads_persisted_usage_and_defaults_missing_state() {
-    let state = serde_json::json!({
-        "prompt_tokens": 11,
-        "completion_tokens": 12,
-        "cached_input_tokens": 13,
-        "cache_creation_input_tokens": 14,
-        "reasoning_tokens": 15,
-        "turns": 3
-    });
-
-    let stats = usage_stats_from_state(Some(&state));
-
-    assert_eq!(stats.prompt_tokens, Some(11));
-    assert_eq!(stats.completion_tokens, Some(12));
-    assert_eq!(stats.cached_input_tokens, Some(13));
-    assert_eq!(stats.cache_creation_input_tokens, Some(14));
-    assert_eq!(stats.reasoning_tokens, Some(15));
-    assert_eq!(stats.turns, 3);
-
-    let stats = usage_stats_from_state(None);
-
-    assert_eq!(stats.prompt_tokens, None);
-    assert_eq!(stats.completion_tokens, None);
-    assert_eq!(stats.cached_input_tokens, None);
-    assert_eq!(stats.cache_creation_input_tokens, None);
-    assert_eq!(stats.reasoning_tokens, None);
-    assert_eq!(stats.turns, 0);
 }
 
 #[test]
