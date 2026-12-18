@@ -101,6 +101,9 @@ enum Cmds {
         model: Option<String>,
     },
     /// List gremlins from the state root as a plain-column table.
+    #[command(
+        after_help = "Listing metrics (run totals):\n  ◷  Duration: whole-run wall time, including pauses\n  ↑  Tokens up: cache writes (cache creation input tokens only)\n  ↓  Tokens down: completion tokens\n  ∴  Reasoning: reasoning tokens\n  %  Cached input: cached input tokens / prompt tokens, rounded to a whole percent\n  Σ↑ Total tokens up: all prompt input, including cached tokens\n  ↻  Turns: total turns\n  $  Cost: total USD, to four decimal places"
+    )]
     Ls {
         /// Only list gremlins whose `project_root` is the current directory.
         #[arg(long)]
@@ -583,21 +586,7 @@ async fn serve_daemon(lock_fd: i32) -> Result<(), String> {
 // ls & status
 // ---------------------------------------------------------------------------
 
-const LIST_HEADERS: [&str; 13] = [
-    "ID",
-    "STATUS",
-    "STAGE",
-    "DATE",
-    "PROJECT",
-    "LAUNCH",
-    "TOKENS IN",
-    "TOKENS OUT",
-    "REASONING",
-    "Cached input %",
-    "NEW",
-    "TURNS",
-    "COST",
-];
+use presentation::LIST_COLUMNS;
 
 async fn ls(here: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
@@ -606,7 +595,7 @@ async fn ls(here: bool) -> Result<(), String> {
         .map(|path| path.canonicalize().unwrap_or(path))
         .unwrap_or_else(|_| PathBuf::from("."));
 
-    let headers = LIST_HEADERS;
+    let now = chrono::Utc::now();
     let mut rows: Vec<Vec<String>> = Vec::new();
 
     for listing in list_runs() {
@@ -625,18 +614,24 @@ async fn ls(here: bool) -> Result<(), String> {
             }
         }
 
-        rows.push(ls_row(gremlins::executor::gremlin::RunListing {
-            view,
-            launch_cmd: listing.launch_cmd,
-        }));
+        rows.push(ls_row(
+            gremlins::executor::gremlin::RunListing {
+                view,
+                launch_cmd: listing.launch_cmd,
+            },
+            now,
+        ));
     }
 
     rows.sort_by(|a, b| a[3].cmp(&b[3]));
-    print_table(&headers, &mut rows);
+    print_table(&LIST_COLUMNS, &mut rows);
     Ok(())
 }
 
-fn ls_row(listing: gremlins::executor::gremlin::RunListing) -> Vec<String> {
+fn ls_row(
+    listing: gremlins::executor::gremlin::RunListing,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
     let view = listing.view;
     let project = view.project_root.to_string_lossy();
     let project_display = Path::new(project.as_ref())
@@ -644,16 +639,13 @@ fn ls_row(listing: gremlins::executor::gremlin::RunListing) -> Vec<String> {
         .and_then(|n| n.to_str())
         .unwrap_or(project.as_ref());
     let usage = presentation::Usage::from_json(view.token_usage.as_ref(), view.total_cost_usd);
-    let mut row = vec![
-        view.id,
-        view.status,
-        view.stage,
-        view.started_at,
-        project_display.to_string(),
+    presentation::listing_row(
+        &view,
+        project_display.to_owned(),
         listing.launch_cmd,
-    ];
-    row.extend(usage.cells(usage.prompt_tokens));
-    row
+        &usage,
+        now,
+    )
 }
 
 /// The fallback arm for `gremlins <id>`: an unknown subcommand is exactly the
@@ -1663,7 +1655,7 @@ async fn bundle(definition: &str) -> Result<(), String> {
 // print_table
 // ---------------------------------------------------------------------------
 
-fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
+fn print_table(columns: &[display::ColumnSpec], rows: &mut [Vec<String>]) {
     // When stdout is a terminal, fit the LAUNCH column within the terminal
     // width so the table never wraps.
     let term_width = if std::io::stdout().is_terminal() {
@@ -1673,7 +1665,7 @@ fn print_table(headers: &[&str], rows: &mut [Vec<String>]) {
     } else {
         None
     };
-    for line in display::render_table(headers, rows, term_width, display::FinalColumn::Verbatim) {
+    for line in display::render_table(columns, rows, term_width, display::FinalColumn::Verbatim) {
         println!("{line}");
     }
 }
@@ -2422,50 +2414,6 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn ls_usage_columns_preserve_reasoning_new_and_turns() {
-        let _sandbox = LandSandbox::new();
-        use gremlins::executor::state::FileSystemStateStore;
-
-        let store = FileSystemStateStore::create(
-            "gr-ls-usage",
-            json!({
-                "id": "gr-ls-usage", "status": "done",
-                "token_usage": {
-                    "prompt_tokens": 1000, "completion_tokens": 36,
-                    "reasoning_tokens": 5, "cached_input_tokens": 260,
-                    "cache_creation_input_tokens": 17, "turns": 4
-                },
-                "total_cost_usd": 0.25
-            })
-            .as_object()
-            .unwrap(),
-            false,
-        )
-        .unwrap();
-        let gremlin = Gremlin::from("gr-ls-usage").unwrap();
-        let mut rows = vec![ls_row(gremlins::executor::gremlin::RunListing {
-            view: gremlin.status_view(),
-            launch_cmd: "gremlins launch pipeline".into(),
-        })];
-        assert_eq!(
-            &rows[0][6..],
-            ["1,000", "36", "5", "26%", "17", "4", "$0.2500"]
-        );
-        let lines = display::render_table(
-            &LIST_HEADERS,
-            &mut rows,
-            None,
-            display::FinalColumn::Verbatim,
-        )
-        .collect::<Vec<_>>();
-        for (header, value) in [("REASONING", "5"), ("NEW", "17"), ("TURNS", "4")] {
-            let column = lines[0].find(header).unwrap();
-            assert_eq!(&lines[1][column..column + value.len()], value);
-        }
-        drop(store);
-    }
-
     #[test]
     fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
         use gremlins::executor::state::contracts::StateStore;

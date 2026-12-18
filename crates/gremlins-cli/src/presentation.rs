@@ -1,6 +1,87 @@
 //! Shared usage parsing and presentation.
 
-use gremlins::executor::gremlin::RunUsage;
+use chrono::{DateTime, Utc};
+use gremlins::executor::gremlin::{GremlinStatus, RunUsage};
+
+use crate::display::ColumnSpec;
+
+pub(crate) const LIST_COLUMNS: [ColumnSpec; 14] = {
+    use ColumnSpec::{ClampedLeft, Left, Right};
+    [
+        Left("ID"),
+        Left("STATUS"),
+        Left("STAGE"),
+        Left("DATE"),
+        Left("PROJECT"),
+        Right("◷"),
+        Right("↑"),
+        Right("↓"),
+        Right("∴"),
+        Right("%"),
+        Right("Σ↑"),
+        Right("↻"),
+        Right("$"),
+        ClampedLeft("LAUNCH"),
+    ]
+};
+
+pub(crate) fn listing_row(
+    view: &GremlinStatus,
+    project: String,
+    launch: String,
+    usage: &Usage,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut row = vec![
+        view.id.clone(),
+        view.status.clone(),
+        view.stage.clone(),
+        view.started_at.clone(),
+        project,
+        listing_duration(
+            &view.started_at,
+            &view.ended_at_display(),
+            view.status == "running",
+            now,
+        ),
+    ];
+    row.extend(usage.listing_cells());
+    row.push(launch);
+    row
+}
+
+/// Strict RFC 3339 timestamps; invalid, missing, or reversed intervals are absent.
+/// Running rows use `now`, ignoring any stale recorded end time.
+pub(crate) fn listing_duration(
+    started: &str,
+    ended: &str,
+    running: bool,
+    now: DateTime<Utc>,
+) -> String {
+    let Ok(start) = DateTime::parse_from_rfc3339(started) else {
+        return "-".into();
+    };
+    let end = if running {
+        now
+    } else {
+        let Ok(end) = DateTime::parse_from_rfc3339(ended) else {
+            return "-".into();
+        };
+        end.with_timezone(&Utc)
+    };
+    let elapsed = end.signed_duration_since(start);
+    if elapsed < chrono::Duration::zero() {
+        return "-".into();
+    }
+    let seconds = elapsed.num_seconds();
+    match seconds {
+        0 => "<1s".into(),
+        1..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        3600..=86399 => format!("{}h{:02}m", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{}d{:02}h", seconds / 86400, seconds / 3600 % 24),
+    }
+}
 
 /// Read a canonical nonnegative integer counter from a usage object.
 pub(crate) fn usage_field(usage: Option<&serde_json::Value>, field: &str) -> Option<u64> {
@@ -45,6 +126,19 @@ impl Usage {
             turns: usage_field(usage, "turns"),
             cost_usd: cost,
         }
+    }
+
+    /// Writes, completion, reasoning, cache ratio, cumulative prompt, turns, cost.
+    pub fn listing_cells(&self) -> [String; 7] {
+        [
+            listing_tokens(self.cache_creation_input_tokens),
+            listing_tokens(self.completion_tokens),
+            listing_tokens(self.reasoning_tokens),
+            format_cache_pct(self.prompt_tokens, self.cached_input_tokens),
+            listing_tokens(self.prompt_tokens),
+            listing_tokens(self.turns),
+            format_cost_usd(self.cost_usd),
+        ]
     }
 
     /// Prompt, completion, reasoning, cache ratio, cache creation, turns, cost.
@@ -105,6 +199,45 @@ pub(crate) fn format_cost_usd(v: Option<f64>) -> String {
         Some(c) => format!("${c:.4}"),
         None => "-".to_string(),
     }
+}
+
+/// Listing-only SI counts rounded half-up to three significant digits, capped at B.
+/// Integer arithmetic avoids precision loss and overflow even at `u64::MAX`.
+pub(crate) fn listing_tokens(value: Option<u64>) -> String {
+    let Some(value) = value else {
+        return "-".into();
+    };
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let value = u128::from(value);
+    let digits = value.ilog10() + 1;
+    let quantum = 10_u128.pow(digits - 3);
+    let rounded = (value + quantum / 2) / quantum * quantum;
+    let suffixes = ["", "k", "M", "B"];
+    let mut unit = 0;
+    let mut scale = 1_u128;
+    while rounded >= scale * 1_000 && unit + 1 < suffixes.len() {
+        scale *= 1_000;
+        unit += 1;
+    }
+    let decimals = 2_usize.saturating_sub((rounded / scale).ilog10() as usize);
+    let factor = 10_u128.pow(decimals as u32);
+    let scaled = rounded * factor / scale;
+    let mut text = if decimals == 0 {
+        scaled.to_string()
+    } else {
+        format!(
+            "{}.{:0width$}",
+            scaled / factor,
+            scaled % factor,
+            width = decimals
+        )
+    };
+    if decimals > 0 {
+        text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+    }
+    format!("{text}{}", suffixes[unit])
 }
 
 /// Compact counts: raw below 1000, one-decimal thousands, two-decimal
@@ -285,6 +418,74 @@ mod tests {
             assert_eq!(full[0], summary[0]);
             assert_eq!(full[3], summary[3]);
         }
+    }
+
+    #[test]
+    fn listing_rounding_boundaries() {
+        for (value, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1k"),
+            (1_004, "1k"),
+            (1_005, "1.01k"),
+            (9_994, "9.99k"),
+            (9_995, "10k"),
+            (99_949, "99.9k"),
+            (99_950, "100k"),
+            (999_499, "999k"),
+            (999_500, "1M"),
+            (1_234_999, "1.23M"),
+            (1_235_000, "1.24M"),
+            (999_500_000, "1B"),
+            (999_500_000_000, "1000B"),
+            (1_235_000_000_000, "1240B"),
+            (u64::MAX, "18400000000B"),
+        ] {
+            assert_eq!(listing_tokens(Some(value)), expected, "{value}");
+        }
+        assert_eq!(listing_tokens(None), "-");
+    }
+
+    #[test]
+    fn listing_duration_boundaries() {
+        let start = "2026-01-01T00:00:00Z";
+        let base = DateTime::parse_from_rfc3339(start)
+            .unwrap()
+            .with_timezone(&Utc);
+        for (seconds, expected) in [
+            (0, "<1s"),
+            (1, "1s"),
+            (59, "59s"),
+            (60, "1m00s"),
+            (61, "1m01s"),
+            (94, "1m34s"),
+            (3599, "59m59s"),
+            (3600, "1h00m"),
+            (3660, "1h01m"),
+            (3720, "1h02m"),
+            (86399, "23h59m"),
+            (86400, "1d00h"),
+            (90000, "1d01h"),
+            (187200, "2d04h"),
+        ] {
+            let now = base + chrono::Duration::seconds(seconds);
+            assert_eq!(listing_duration(start, "bad", true, now), expected);
+            assert_eq!(
+                listing_duration(start, &now.to_rfc3339(), false, base),
+                expected
+            );
+        }
+        let subsecond = base + chrono::Duration::milliseconds(999);
+        assert_eq!(listing_duration(start, "", true, subsecond), "<1s");
+        assert_eq!(
+            listing_duration(start, &subsecond.to_rfc3339(), false, base),
+            "<1s"
+        );
+        let earlier = base - chrono::Duration::milliseconds(1);
+        assert_eq!(
+            listing_duration(start, &earlier.to_rfc3339(), false, base),
+            "-"
+        );
     }
 
     #[test]
