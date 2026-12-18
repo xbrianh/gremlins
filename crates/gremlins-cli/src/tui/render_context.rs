@@ -148,22 +148,11 @@ pub struct ActiveRun {
 const HOME_USAGE_SEPARATOR: &str = " · ↑";
 
 impl ActiveRun {
-    /// Project run totals onto a turn title. Stats titles separate their prefix
-    /// from input usage with ` · ↑`; plain titles are preserved as the prefix.
+    /// Project HOME accounting without changing the stored turn title.
     pub fn home_usage_title(&self, title: Option<&str>) -> String {
-        use crate::presentation::{compact_tokens, format_cache_pct, REASONING_PLACEHOLDER_TITLE};
-        // A lifecycle placeholder is not an accounting row. Without run totals,
-        // retain the real per-turn statistics already supplied by TurnComplete.
-        if let Some(title) = title {
-            if title == REASONING_PLACEHOLDER_TITLE
-                || (title.contains(HOME_USAGE_SEPARATOR)
-                    && self.prompt_tokens.is_none()
-                    && self.completion_tokens.is_none()
-                    && self.reasoning_tokens.is_none()
-                    && self.cached_input_tokens.is_none())
-            {
-                return title.to_owned();
-            }
+        use crate::presentation::{HomeUsageTitle, Usage, REASONING_PLACEHOLDER_TITLE};
+        if title == Some(REASONING_PLACEHOLDER_TITLE) {
+            return REASONING_PLACEHOLDER_TITLE.to_owned();
         }
         let title = title
             .filter(|title| !title.trim().is_empty())
@@ -171,41 +160,39 @@ impl ActiveRun {
         let (prefix, stats) = title
             .split_once(HOME_USAGE_SEPARATOR)
             .unwrap_or((title, ""));
-        let mut fields = stats.split(" · ");
-        let prompt = fields
-            .next()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("-");
-        let remaining: Vec<_> = fields.collect();
+        let mut usage = HomeUsageTitle::from_usage(&Usage {
+            prompt_tokens: self.prompt_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            completion_tokens: self.completion_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            ..Default::default()
+        });
         let retained = |marker: &str| {
-            remaining
-                .iter()
+            stats
+                .split(" · ")
                 .find_map(|field| field.strip_prefix(marker))
                 .unwrap_or("-")
+                .to_owned()
         };
-        let project = |value: Option<u64>, fallback: &str| {
-            value.map_or_else(|| fallback.to_owned(), |value| compact_tokens(Some(value)))
-        };
-        // A cache percentage needs both run counters. A partial run snapshot
-        // must not erase the percentage already supplied by the turn.
-        let cache = match (self.prompt_tokens, self.cached_input_tokens) {
-            (Some(prompt), Some(cached)) => format_cache_pct(Some(prompt), Some(cached)),
-            _ => remaining
-                .iter()
-                .find_map(|field| {
-                    field
-                        .strip_prefix("Cached input % ")
-                        .or_else(|| field.strip_prefix("cache "))
-                })
+        if self.prompt_tokens.is_none() && self.cached_input_tokens.is_none() {
+            usage.input = stats
+                .split(" · ")
+                .next()
+                .filter(|s| !s.is_empty())
                 .unwrap_or("-")
-                .to_owned(),
-        };
-        format!(
-            "{prefix}{HOME_USAGE_SEPARATOR}{} · ↓{} · ∴{} · Cached input % {cache}",
-            project(self.prompt_tokens, prompt),
-            project(self.completion_tokens, retained("↓")),
-            project(self.reasoning_tokens, retained("∴")),
-        )
+                .to_owned();
+            usage.total_input = retained("Σ↑");
+        }
+        if self.prompt_tokens.is_none() || self.cached_input_tokens.is_none() {
+            usage.cache = retained("Cached input % ");
+        }
+        if self.completion_tokens.is_none() {
+            usage.completion = retained("↓");
+        }
+        if self.reasoning_tokens.is_none() {
+            usage.reasoning = retained("∴");
+        }
+        format!("{prefix} · {usage}")
     }
 
     pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {

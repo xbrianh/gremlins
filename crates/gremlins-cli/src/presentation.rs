@@ -309,6 +309,57 @@ pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
     )
 }
 
+/// HOME counters retain their formatted fields when only part of a run is known.
+pub(crate) struct HomeUsageTitle {
+    pub input: String,
+    pub completion: String,
+    pub reasoning: String,
+    pub cache: String,
+    pub total_input: String,
+}
+
+impl HomeUsageTitle {
+    pub fn from_usage(usage: &Usage) -> Self {
+        Self {
+            input: compact_tokens(
+                usage
+                    .prompt_tokens
+                    .zip(usage.cached_input_tokens)
+                    .and_then(|(prompt, cached)| prompt.checked_sub(cached)),
+            ),
+            completion: compact_tokens(usage.completion_tokens),
+            reasoning: compact_tokens(usage.reasoning_tokens),
+            cache: format_cache_pct(usage.prompt_tokens, usage.cached_input_tokens),
+            total_input: compact_tokens(usage.prompt_tokens),
+        }
+    }
+}
+
+impl std::fmt::Display for HomeUsageTitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "↑{} · ↓{} · ∴{} · Cached input % {} · Σ↑{}",
+            self.input, self.completion, self.reasoning, self.cache, self.total_input
+        )
+    }
+}
+
+pub(crate) fn home_stats_title(
+    turn: usize,
+    stats: Option<&serde_json::Value>,
+    totals: Option<&serde_json::Value>,
+) -> String {
+    let stats = Usage::from_json(stats, None);
+    let mut totals = Usage::from_json(totals, None);
+    totals.completion_tokens = totals.completion_tokens.or(stats.completion_tokens);
+    totals.reasoning_tokens = totals.reasoning_tokens.or(stats.reasoning_tokens);
+    format!(
+        "{REASONING_PLACEHOLDER_TITLE} · turn {turn} · {}",
+        HomeUsageTitle::from_usage(&totals)
+    )
+}
+
 /// Build the reasoning-stream stats title shown on each `TurnComplete`:
 /// the `clanking` header label followed by the turn number and the compact
 /// per-turn and cumulative token/cache summary.

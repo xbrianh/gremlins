@@ -8,7 +8,9 @@ use super::{
     screen::{new_reasoning_band, LiveArea},
     screen_app,
 };
-use crate::presentation::{stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE};
+use crate::presentation::{
+    home_stats_title, REASONING_COMPLETED_TITLE, REASONING_PLACEHOLDER_TITLE,
+};
 
 /// Ctrl+C is treated as a reset key (exactly like Esc). A second press
 /// within this window quits the TUI; a later press becomes a fresh first
@@ -253,7 +255,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 let totals_json = totals
                     .as_ref()
                     .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null));
-                reasoning.set_title(&stats_title(
+                reasoning.set_title(&home_stats_title(
                     turn,
                     stats_json.as_ref(),
                     totals_json.as_ref(),
