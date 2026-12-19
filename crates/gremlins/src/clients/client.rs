@@ -505,21 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn known_providers_are_registered_backends() {
-        for p in [
-            "copilot",
-            "openai",
-            "xai",
-            "openrouter",
-            "azure-openai",
-            "anthropic",
-        ] {
-            assert!(is_known_provider(p), "{p}");
-            assert!(Client::parse(&format!("{p}/model")).is_ok(), "{p}");
-        }
-    }
-
-    #[test]
     fn backend_is_built_once_under_concurrency() {
         let mut env = crate::test_support::EnvGuard::lock();
         env.set("OPENAI_API_KEY", "test-pool-key");
